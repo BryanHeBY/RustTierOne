@@ -1187,7 +1187,8 @@ def test_ip_port_configuration(args, cleanup, root, rust, stock, moon_id, root_a
     host = {4: "172.26.9.22", 6: "fd26:9::22"}
     selected = [f"--local-addresses={host[4]}/24,{host[6]}/64", "--follow-device-addresses"] if args.host_addresses else []
     offload = ["--offload"] if args.ip_port_offload else []
-    with (rust.home / "daemon.log").open("w") as output:
+    log = rust.home / "daemon.log"
+    with log.open("w") as output:
         rust.process = subprocess.Popen(
             [*rust.prefix, args.ip_port, rust.home, f"{underlay}:{PORT}", network, *selected, *offload],
             stdout=output, stderr=subprocess.STDOUT,
@@ -1268,9 +1269,38 @@ def test_ip_port_configuration(args, cleanup, root, rust, stock, moon_id, root_a
             if any(entry.get("lladdr") for entry in neighbors):
                 raise RuntimeError(f"the port still answered neighbor discovery for {old}")
         remaining = {*replacement.values(), *external.values()}
-        if link_at(1280, remaining, absent | set(host.values())) != index:
+        absent |= set(host.values())
+        if link_at(1280, remaining, absent) != index:
             raise RuntimeError("the host address update changed the TUN device or controller address policy")
+        expected = remaining
+        current = replacement
         print("The shared TUN replaced host-owned IPv4 and IPv6 addresses and stopped answering for the old ones", flush=True)
+
+    def observed_status(status):
+        if rust.process.poll() is not None:
+            raise RuntimeError(f"embedded TUN host exited with {rust.process.returncode}")
+        return f"TUN network status changed to Some({status})" in log.read_text()
+
+    revision.write_text("4\n", encoding="ascii")
+    until("the shared TUN to observe controller denial", lambda: observed_status("AccessDenied"), seconds=90)
+    retained = expected if args.host_addresses else set(external.values())
+    removed = absent if args.host_addresses else absent | set(current.values())
+    if until("address policy on the denied TUN", lambda: link_at(1280, retained, removed)) != index:
+        raise RuntimeError("controller denial recreated the caller's TUN")
+    for family in (4, 6):
+        if ping(stock, current[family]) or ping(rust, stock_addresses[family]):
+            raise RuntimeError(f"the denied TUN still exchanged IPv{family} traffic")
+
+    revision.write_text("5\n", encoding="ascii")
+    until("the shared TUN to observe reauthorization", lambda: observed_status("Ok"))
+    if until("addresses on the reauthorized TUN", lambda: link_at(1280, expected, absent)) != index:
+        raise RuntimeError("reauthorization recreated the caller's TUN")
+    for family in (4, 6):
+        until(f"stock to resolve reauthorized IPv{family}", lambda: ping(stock, current[family]))
+        tcp_round_trip(rust, stock, stock_addresses[family], expected_peer=current[family])
+        tcp_round_trip(stock, rust, current[family], expected_peer=stock_addresses[family])
+    exchange_multicast(rust, stock, device, stock_device, current, stock_addresses)
+    print("Controller denial stopped IPv4 and IPv6 traffic, and the same TUN recovered unicast and multicast", flush=True)
 
 
 def test_moon_management(directory, rust, stock, stock_cli, moon_id):

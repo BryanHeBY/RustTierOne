@@ -60,7 +60,7 @@ class FixtureController : public NetworkController {
 		}
 		uint64_t revision = 0;
 		std::ifstream(home / "tun-revision") >> revision;
-		if (revision <= tun_revision || revision > 3) {
+		if (revision <= tun_revision || revision > 5) {
 			return;
 		}
 		tun_revision = revision;
@@ -218,6 +218,13 @@ class FixtureController : public NetworkController {
 
 	void serve_tun(uint64_t request, const Address& peer, unsigned int host)
 	{
+		if (tun_revision == 4 && host == 2) {
+			// The core sends a denial only in response to a configuration request.
+			if (request) {
+				sender->ncSendError(tun_network, request, peer, NC_ERROR_ACCESS_DENIED, nullptr, 0);
+			}
+			return;
+		}
 		NetworkConfig config;
 		config.networkId = tun_network;
 		config.issuedTo = peer;

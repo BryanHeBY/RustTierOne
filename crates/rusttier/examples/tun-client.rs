@@ -216,14 +216,20 @@ async fn monitor_configuration(
     let index = device.if_index()?;
     let mut scan = interval(Duration::from_secs(1));
     scan.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut status = Some(NetworkStatus::Ok);
     loop {
         tokio::select! {
             changed = configuration.changed() => {
                 if changed.is_err() {
                     return Ok(());
                 }
-                let config = configuration.borrow_and_update().clone()
-                    .filter(|config| config.status == NetworkStatus::Ok);
+                let snapshot = configuration.borrow_and_update().clone();
+                let next_status = snapshot.as_ref().map(|config| config.status);
+                if status != next_status {
+                    eprintln!("TUN network status changed to {next_status:?}");
+                    status = next_status;
+                }
+                let config = snapshot.filter(|config| config.status == NetworkStatus::Ok);
                 if let Some(config) = &config {
                     let new_mtu = u16::try_from(config.mtu).map_err(io::Error::other)?;
                     if new_mtu != mtu {
