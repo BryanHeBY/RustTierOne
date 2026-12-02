@@ -159,10 +159,14 @@ fn load_or_create_token(path: &Path) -> io::Result<String> {
 }
 
 fn write_private(path: &Path, value: &[u8]) -> io::Result<()> {
+    stage_private(path, value)?.persist(path)?;
+    fs::File::open(path.parent().unwrap())?.sync_all()
+}
+
+fn stage_private(path: &Path, value: &[u8]) -> io::Result<tempfile::NamedTempFile> {
     let parent = path.parent().unwrap();
     let mut staging = tempfile::NamedTempFile::new_in(parent)?;
     staging.write_all(value)?;
     staging.as_file().sync_all()?;
-    staging.persist(path)?;
-    fs::File::open(parent)?.sync_all()
+    Ok(staging)
 }

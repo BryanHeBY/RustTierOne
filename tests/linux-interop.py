@@ -1183,6 +1183,70 @@ def test_cli_compat(rust, stock, stock_cli, network, ports):
     print("Address selectors and both setting forms worked against Rust and stock daemons", flush=True)
 
 
+def test_config_api(args, cleanup, rust, stock, info):
+    def request(node, method, path, body=None, authenticated=True):
+        script = """
+import http.client
+import json
+from pathlib import Path
+import sys
+
+home, port, method, path, body, auth = sys.argv[1:]
+headers = {"Content-Type": "application/json"}
+if auth == "True":
+    headers["x-zt1-auth"] = (Path(home) / "authtoken.secret").read_text().strip()
+connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=5)
+connection.request(method, path, body or None, headers)
+response = connection.getresponse()
+data = response.read()
+print(json.dumps([response.status, json.loads(data) if data else None]))
+"""
+        result = run(*node.prefix, sys.executable, "-c", script, node.home, PORT, method, path,
+                     json.dumps(body) if body is not None else "", str(authenticated))
+        return json.loads(result.stdout)
+
+    def listen_ports(node):
+        status = node.request("info")
+        if status:
+            return {endpoint.rsplit("/", 1)[-1] for endpoint in status["config"]["settings"]["listeningOn"]}
+        return set()
+
+    path = "/config/settings"
+    for node, binary in ((rust, args.rusttierd), (stock, args.upstream)):
+        until(f"{node.label} second UDP port", lambda: listen_ports(node) == {PORT, "10993"})
+        code, health = request(node, "GET", "/health", authenticated=False)
+        if code != 200 or set(health) != {"online", "versionMajor", "versionMinor", "versionRev",
+                                          "versionBuild", "version", "clock"}:
+            raise RuntimeError(f"{node.label} returned unexpected unauthenticated health: {code}, {health}")
+        if health["version"] != UPSTREAM_VERSION or type(health["online"]) is not bool or health["clock"] <= 0:
+            raise RuntimeError(f"{node.label} returned invalid health values: {health}")
+        if request(node, "POST", path, {"allowSecondaryPort": False}, authenticated=False)[0] != 401:
+            raise RuntimeError(f"{node.label} accepted an unauthenticated configuration update")
+        status, config = request(node, "GET", "/config")
+        if status != 200 or config["settings"]["allowSecondaryPort"] is not True:
+            raise RuntimeError(f"{node.label} lost its initial config")
+        posted = {"allowSecondaryPort": False, "extension": {"alpha": 1, "beta": 2}}
+        put = {"extension": {"beta": 3}}
+        for method, body in (("POST", posted), ("PUT", put)):
+            if request(node, method, path, body) != [200, {}]:
+                raise RuntimeError(f"{node.label} failed the settings {method}")
+        config["settings"].update(posted)
+        config["settings"].update(put)
+        file = node.home / "local.conf"
+        if request(node, "GET", "/config") != [200, config] or json.loads(file.read_text()) != config:
+            raise RuntimeError(f"{node.label} returned a different settings merge from its file")
+        if node.rust and file.stat().st_mode & 0o777 != 0o600:
+            raise RuntimeError("rusttierd did not write local.conf privately")
+        if listen_ports(node) != {PORT, "10993"}:
+            raise RuntimeError(f"{node.label} changed its active sockets before restarting")
+        stop(node.process)
+        node.start(cleanup, binary)
+        until(f"{node.label} to restart with one UDP port", lambda: listen_ports(node) == {PORT})
+        if request(node, "GET", "/config") != [200, config] or node.request("info")["address"] != info[node]["address"]:
+            raise RuntimeError(f"{node.label} lost its settings or identity on restart")
+    print("Both daemons exposed loopback health and applied persisted settings after restart", flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -1212,6 +1276,13 @@ def test(directory, args, cleanup, nodes):
     rust = Node(directory / "rust", args.rusttierctl, rust_namespace.prefix, rust=True)
     stock = Node(directory / "stock", stock_cli, stock_namespace.prefix)
     nodes.extend([root, rust, stock])
+
+    if args.config_api:
+        for node in (rust, stock):
+            (node.home / "local.conf").write_text(json.dumps({
+                "settings": {"allowSecondaryPort": True, "secondaryPort": 10993, "portMappingEnabled": False},
+                "fixture": {"case": "configuration"},
+            }), encoding="utf-8")
 
     if args.diagnostics:
         (rust.home / "local.conf").write_text(json.dumps({
@@ -1299,6 +1370,11 @@ def test(directory, args, cleanup, nodes):
     if args.cli_compat:
         test_cli_compat(rust, stock, stock_cli, network, ports)
         return
+    if args.config_api:
+        test_config_api(args, cleanup, rust, stock, info)
+        for version in (4, 6):
+            until(f"IPv{version} traffic after restart", lambda: ping(rust, addresses[stock][version]))
+        return
     if args.bonding:
         test_bonding(rust, stock, stock_cli, info[stock]["address"], addresses[rust], addresses[stock])
         return
@@ -1352,6 +1428,8 @@ def main():
                           help="test both CLIs' diagnostic exports against the daemons")
     scenario.add_argument("--cli-compat", action="store_true",
                           help="test address queries and network setting syntax against both daemons")
+    scenario.add_argument("--config-api", action="store_true",
+                          help="test loopback health and persistent configuration against both daemons")
     scenario.add_argument("--bonding", action="store_true", help="test active-backup failover over two physical links")
     scenario.add_argument("--bonding-custom", action="store_true",
                           help="test named default and per-peer policies with configured interfaces")
@@ -1374,6 +1452,8 @@ def main():
         parser.error("--diagnostics runs a separate test")
     if args.cli_compat and args.exit_node:
         parser.error("--cli-compat runs a separate test")
+    if args.config_api and args.exit_node:
+        parser.error("--config-api runs a separate test")
     if not args.isolated:
         return subprocess.call(["unshare", "-Urn", sys.executable, __file__, "--isolated", *sys.argv[1:]])
 

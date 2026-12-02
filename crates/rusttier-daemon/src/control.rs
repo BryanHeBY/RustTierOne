@@ -1,3 +1,4 @@
+use std::fs;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
+use crate::config::LocalConfig;
 use crate::policy::{NetworkPolicies, PolicyUpdate};
 use crate::tap::{TapState, TapStates};
 use crate::wire::TransportStatus;
@@ -30,7 +32,7 @@ struct Control {
     policies: NetworkPolicies,
     transport: TransportStatus,
     home_dir: Arc<PathBuf>,
-    local_config: Arc<Map<String, Value>>,
+    local_config: Arc<Mutex<Map<String, Value>>>,
 }
 
 pub fn router(
@@ -45,6 +47,10 @@ pub fn router(
     Router::new()
         .route("/status", get(status))
         .route("/config", get(configuration))
+        .route(
+            "/config/settings",
+            post(update_settings).put(update_settings),
+        )
         .route("/peer", get(peers))
         .route("/peer/{id}", get(peer))
         .route("/bond/show/{id}", get(bond_show))
@@ -68,6 +74,7 @@ pub fn router(
             Arc::<[u8]>::from(token.as_bytes()),
             authenticate,
         ))
+        .route("/health", get(health))
         .with_state(Control {
             node,
             version: rusttier::core_version(),
@@ -76,7 +83,7 @@ pub fn router(
             policies,
             transport,
             home_dir: Arc::new(home_dir),
-            local_config: Arc::new(local_config),
+            local_config: Arc::new(Mutex::new(local_config)),
         })
 }
 
@@ -96,11 +103,7 @@ async fn authenticate(
 async fn status(State(control): State<Control>) -> Result {
     let status = control.node.status().await.map_err(node_error)?;
     let topology = control.node.topology_status().await.map_err(node_error)?;
-    let (major, minor, revision) = control.version;
-    let clock = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let mut config = control.local_config.as_ref().clone();
+    let mut config = control.local_config.lock().await.clone();
     let mut settings = match config.remove("settings") {
         Some(Value::Object(settings)) => settings,
         _ => Map::new(),
@@ -120,25 +123,83 @@ async fn status(State(control): State<Control>) -> Result {
         ),
     );
     config.insert("settings".into(), Value::Object(settings));
-    Ok(Json(json!({
-        "address": status.id.to_string(),
-        "publicIdentity": status.public_identity,
-        "online": status.online,
-        "tcpFallbackActive": control.transport.relay.active(),
+    let mut response = health_json(status.online, control.version);
+    response["address"] = json!(status.id.to_string());
+    response["publicIdentity"] = json!(status.public_identity);
+    response["tcpFallbackActive"] = json!(control.transport.relay.active());
+    response["config"] = Value::Object(config);
+    response["planetWorldId"] = json!(topology.planet_world_id);
+    response["planetWorldTimestamp"] = json!(topology.planet_world_timestamp);
+    Ok(Json(response))
+}
+
+async fn health(State(control): State<Control>) -> Result {
+    let online = control.node.is_online().await.map_err(node_error)?;
+    Ok(Json(health_json(online, control.version)))
+}
+
+fn health_json(online: bool, (major, minor, revision): (i32, i32, i32)) -> Value {
+    let clock = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    json!({
+        "online": online,
         "versionMajor": major,
         "versionMinor": minor,
         "versionRev": revision,
         "versionBuild": 0,
         "version": format!("{major}.{minor}.{revision}"),
         "clock": clock.as_millis() as u64,
-        "config": config,
-        "planetWorldId": topology.planet_world_id,
-        "planetWorldTimestamp": topology.planet_world_timestamp,
-    })))
+    })
 }
 
 async fn configuration(State(control): State<Control>) -> Json<Value> {
-    Json(Value::Object(control.local_config.as_ref().clone()))
+    Json(Value::Object(control.local_config.lock().await.clone()))
+}
+
+async fn update_settings(State(control): State<Control>, body: Bytes) -> Result {
+    let changes: Map<String, Value> =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    // Keep the file and memory update together if the HTTP client disconnects.
+    let mut current = control.local_config.lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let mut config = current.clone();
+        if !changes.is_empty() {
+            let settings = config
+                .entry("settings")
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            settings.extend(changes);
+        }
+        let parsed: LocalConfig = serde_json::from_value(Value::Object(config.clone()))
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        parsed
+            .settings
+            .bonding()
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        parsed
+            .settings
+            .relay()
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let bytes = serde_json::to_vec_pretty(&config).map_err(config_error)?;
+        let path = control.home_dir.join("local.conf");
+        let directory = fs::File::open(control.home_dir.as_path()).map_err(config_error)?;
+        crate::stage_private(&path, &bytes)
+            .map_err(config_error)?
+            .persist(path)
+            .map_err(config_error)?;
+        *current = config;
+        directory.sync_all().map_err(config_error)?;
+        Ok(Json(json!({})))
+    })
+    .await
+    .map_err(config_error)?
+}
+
+fn config_error(error: impl std::fmt::Display) -> StatusCode {
+    eprintln!("rusttierd could not persist local.conf: {error}");
+    StatusCode::INTERNAL_SERVER_ERROR
 }
 
 async fn peers(State(control): State<Control>) -> Result {
@@ -605,6 +666,65 @@ mod tests {
             (StatusCode::OK, Some(json!({})))
         );
 
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_serializes_settings_updates_and_reports_write_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DirectoryStateStore::open(dir.path()).unwrap();
+        let runtime = NodeRuntime::start(store, Detached, NodeOptions::default())
+            .await
+            .unwrap();
+        let app = router(
+            runtime.handle(),
+            TOKEN,
+            TapStates::default(),
+            NetworkPolicies::open(dir.path()).unwrap(),
+            TransportStatus::test_fixture(9993),
+            dir.path().to_owned(),
+            Map::new(),
+        );
+        let path = "/config/settings";
+        let file = dir.path().join("local.conf");
+        for body in [
+            "[",
+            "[]",
+            r#"{"allowSecondaryPort":"off"}"#,
+            r#"{"tcpFallbackRelay":"invalid"}"#,
+        ] {
+            assert_eq!(
+                call(&app, "POST", path, body).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert!(!file.exists());
+
+        fs::create_dir(&file).unwrap();
+        let secondary = r#"{"allowSecondaryPort":false}"#;
+        assert_eq!(
+            call(&app, "POST", path, secondary).await.0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(call(&app, "GET", "/config", "").await.1, Some(json!({})));
+        fs::remove_dir(&file).unwrap();
+
+        let (first, second) = tokio::join!(
+            call(&app, "POST", path, secondary),
+            call(&app, "PUT", path, r#"{"extension":{"value":1}}"#),
+        );
+        assert_eq!(first, (StatusCode::OK, Some(json!({}))));
+        assert_eq!(second, first);
+        let expected =
+            json!({"settings": {"allowSecondaryPort": false, "extension": {"value": 1}}});
+        assert_eq!(
+            call(&app, "GET", "/config", "").await.1,
+            Some(expected.clone())
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),
+            expected
+        );
         runtime.shutdown().await.unwrap();
     }
 
