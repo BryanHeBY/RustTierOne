@@ -288,6 +288,8 @@ Use the same fixture with `--oidc-controller` to run the Rust daemon through HTT
 
 Run it with `--cli-compat` to compare status, peer, network, and membership text across both CLIs and daemons. It also compares address queries, checks copied home token discovery and precedence, and confirms that both setting forms update real TAP addresses.
 
+Run with `--adhoc` to exercise the controllerless IPv6 ad-hoc network on both clients. The test checks each client's 6plane address and ICMP traffic, opens TCP connections at both ends of the configured port range, and verifies that listeners on the adjacent ports are unreachable. Use `--underlay-family 6` to repeat the scenario over IPv6 UDP.
+
 ## License
 
 Original RustTier code is [Apache-2.0](LICENSE). The [vendored ZeroTier One snapshot](vendor/zerotier-one/UPSTREAM.md) retains the upstream MPL-2.0 terms and the original notices for its third-party code.

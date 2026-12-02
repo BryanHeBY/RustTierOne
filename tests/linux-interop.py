@@ -120,15 +120,15 @@ TCP_SERVER = """
 import socket
 import sys
 
-address = sys.argv[1]
+address, port, *expected_peer = sys.argv[1:]
 family = socket.AF_INET6 if ':' in address else socket.AF_INET
-with socket.create_server((address, 0), family=family) as server:
+with socket.create_server((address, int(port)), family=family) as server:
     server.settimeout(8)
     print(server.getsockname()[1], flush=True)
     connection, _ = server.accept()
     with connection:
         connection.settimeout(8)
-        if len(sys.argv) > 2 and connection.getpeername()[0] != sys.argv[2]:
+        if expected_peer and connection.getpeername()[0] != expected_peer[0]:
             raise SystemExit('unexpected TCP source address')
         with connection.makefile('rb') as stream:
             connection.sendall(stream.read())
@@ -456,19 +456,64 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     print("RustTier migrated the stock identity, linked Moon and membership, peer cache and TAP policy, and skipped an occupied name", flush=True)
 
 
-def tcp_round_trip(source, destination, address, expected_peer=None):
+@contextmanager
+def tcp_listener(destination, address, *, port=0, expected_peer=None):
     peer = [expected_peer] if expected_peer else []
-    server = subprocess.Popen([*destination.prefix, sys.executable, "-c", TCP_SERVER, address, *peer],
+    server = subprocess.Popen([*destination.prefix, sys.executable, "-c", TCP_SERVER, address, str(port), *peer],
                               stdout=subprocess.PIPE, text=True)
     try:
         with server.stdout as output:
-            if not select.select([output], [], [], 5)[0] or not (port := output.readline().strip()):
+            if not select.select([output], [], [], 5)[0] or not (bound_port := output.readline().strip()):
                 raise RuntimeError(f"{destination.label} TCP listener did not start")
-        run(*source.prefix, sys.executable, "-c", TCP_CLIENT, address, port)
-        if server.wait(timeout=5) != 0:
-            raise RuntimeError(f"{destination.label} TCP listener failed")
+        yield server, bound_port
     finally:
         stop(server)
+
+
+def tcp_round_trip(source, destination, address, expected_peer=None, *, port=0):
+    with tcp_listener(destination, address, port=port, expected_peer=expected_peer) as (server, bound_port):
+        run(*source.prefix, sys.executable, "-c", TCP_CLIENT, address, bound_port)
+        if server.wait(timeout=5) != 0:
+            raise RuntimeError(f"{destination.label} TCP listener failed")
+
+
+def test_adhoc_network(rust, stock):
+    first, last = 24420, 24421
+    network = f"ff{first:04x}{last:04x}000000"
+    addresses = {}
+    for node in (rust, stock):
+        port = node.join(network)
+        if port["name"] != f"adhoc-{first:04x}-{last:04x}" or port["type"] != "PUBLIC":
+            raise RuntimeError(f"{node.label} did not configure the expected public ad-hoc network")
+        assigned = [ipaddress.ip_interface(address) for address in port["assignedAddresses"]]
+        if len(assigned) != 1 or assigned[0].version != 6 or assigned[0].network.prefixlen != 40:
+            raise RuntimeError(f"{node.label} did not receive a single 6plane assignment: {assigned}")
+        addresses[node] = str(assigned[0].ip)
+        until(f"{node.label} to install its ad-hoc address",
+              lambda: addresses[node] in interface_addresses(node, port["portDeviceName"]))
+
+    blocked_connection = """
+import socket
+import sys
+
+address, port = sys.argv[1:]
+try:
+    with socket.create_connection((address, int(port)), timeout=1.5):
+        raise SystemExit('connected to a blocked port')
+except TimeoutError:
+    pass
+"""
+    for source, destination in ((rust, stock), (stock, rust)):
+        address = addresses[destination]
+        until(f"{source.label} IPv6 ad-hoc connectivity", lambda: ping(source, address))
+        for port in (first, last):
+            tcp_round_trip(source, destination, address, expected_peer=addresses[source], port=port)
+        for port in (first - 1, last + 1):
+            with tcp_listener(destination, address, port=port) as (_, bound_port):
+                run(*source.prefix, sys.executable, "-c", blocked_connection, address, bound_port)
+        tcp_round_trip(source, destination, address, port=first)
+    print("The IPv6 ad-hoc network carried ICMP and enforced both TCP port boundaries in both directions",
+          flush=True)
 
 
 def cached_network_config(network, node_id, addresses, default_gateways, *, managed_routes=()):
@@ -3716,6 +3761,10 @@ def test(directory, args, cleanup, nodes):
         until(f"{node.home.name} path to Moon", lambda: preferred_path(node, moon_id))
     print("Both clients reached the isolated Moon", flush=True)
 
+    if args.adhoc:
+        test_adhoc_network(rust, stock)
+        return
+
     # The pinned core assigns IPv4 and 6plane addresses without a controller.
     network = f"ff0a{moon_id}01"
     root.join(network)
@@ -3842,6 +3891,8 @@ def main():
                           help="test a non-root Rust daemon, retained capabilities, and state across restarts")
     scenario.add_argument("--cli-compat", action="store_true",
                           help="compare text output, address queries, and network settings against both daemons")
+    scenario.add_argument("--adhoc", action="store_true",
+                          help="verify IPv6-only ad-hoc addressing and TCP port boundaries")
     scenario.add_argument("--config-api", action="store_true",
                           help="test loopback health and persistent configuration against both daemons")
     scenario.add_argument("--local-reload", action="store_true",
@@ -3904,6 +3955,8 @@ def main():
         parser.error("--daemon-user runs a separate test")
     if args.cli_compat and args.exit_node:
         parser.error("--cli-compat runs a separate test")
+    if args.adhoc and args.exit_node:
+        parser.error("--adhoc runs a separate test")
     if args.config_api and args.exit_node:
         parser.error("--config-api runs a separate test")
     if args.local_reload and args.exit_node:
