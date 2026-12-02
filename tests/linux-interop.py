@@ -793,6 +793,14 @@ def test_managed_scope(args, cleanup, idtool, rust, stock):
             if local_http(node, "PUT", f"/network/{network}", {})[0] != 200:
                 raise RuntimeError("the original client did not refresh managed routes")
 
+        file.write_text("allowManaged=off\n", encoding="ascii")
+        device = start()
+        if next(port for port in node.request("listnetworks") if port["nwid"] == network)["allowManaged"]:
+            raise RuntimeError(f"{node.label} did not honor the saved allowManaged=off policy")
+        expect("legacy disabled policy", device, {}, {})
+        stop(node.process)
+        file.unlink()
+
         device = start()
         refresh_after_tap_ready(device)
         expect("private routes and addresses", device, local_addresses, private_routes)
@@ -841,8 +849,34 @@ def test_managed_scope(args, cleanup, idtool, rust, stock):
             allowlist_policy = file.read_text(encoding="ascii")
             if not allowlist_policy.startswith("allowManaged=10.0.0.0/8,"):
                 raise RuntimeError("the restored allowlist was not saved in the original file format")
+            stop(node.process)
+            other = "ff5f645f65000000"
+            (networks / f"{other}.conf").touch()
+            malformed = networks / f"{other}.local.conf"
+            original = "allowManaged=fc00::/7,invalid-prefix\n"
+            malformed.write_text(original, encoding="ascii")
+            device = start()
+            expect("valid policy alongside a malformed one", device, addresses, routes)
+
+            def other_port():
+                port = node.request("network", other)
+                return port if port and port["status"] == "OK" and port["portDeviceName"] != "-" else None
+
+            broken = until("TAP with the malformed saved policy", other_port)
+            other_device = broken["portDeviceName"]
+            other_address = overlay_addresses(broken)[6]
+            if broken["allowManaged"] or other_address in interface_addresses(node, other_device):
+                raise RuntimeError("a malformed allowlist enabled managed networking")
+            result = node.command("set", other, "allowManaged=true", check=False)
+            if result.returncode == 0 or malformed.read_text(encoding="ascii") != original:
+                raise RuntimeError("the API overwrote the malformed policy with an unrestricted setting")
+            malformed.write_text("allowManaged=fc00::/7\n", encoding="ascii")
+            node.command("set", other, "allowManaged=true")
+            until("repaired policy to install its managed address",
+                  lambda: other_address in interface_addresses(node, other_device))
     print("Both clients matched IPv4 and IPv6 managed scopes, CIDR containment and self-gateway filtering", flush=True)
     print("Toggling kept both clients restricted, and RustTier preserved the allowlist across restart", flush=True)
+    print("A malformed policy isolated its managed addresses and recovered after repair without a daemon restart", flush=True)
 
 
 def install_cached_network(idtool, root, rust, stock, exit_routes=False):

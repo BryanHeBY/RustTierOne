@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::io::{self, Read};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,6 +17,7 @@ pub struct NetworkPolicy {
     pub default_route: bool,
     pub dns: bool,
     whitelist: Vec<IpNet>,
+    load_failed: bool,
 }
 
 impl Default for NetworkPolicy {
@@ -27,11 +28,12 @@ impl Default for NetworkPolicy {
             default_route: false,
             dns: false,
             whitelist: Vec::new(),
+            load_failed: false,
         }
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyUpdate {
     allow_managed: Option<bool>,
@@ -70,14 +72,11 @@ impl NetworkPolicy {
         let mut saved_whitelist = Vec::new();
         for (key, value) in contents.lines().filter_map(|line| line.split_once('=')) {
             let value = value.trim();
-            let boolean = || match value.to_ascii_lowercase().as_str() {
-                "1" | "true" | "t" => Some(true),
-                "0" | "false" | "f" => Some(false),
-                _ => None,
-            };
+            let enabled = matches!(value.as_bytes().first(), Some(b'1' | b't' | b'T'));
             match key.trim() {
                 "allowManaged" if value.is_empty() => {}
-                "allowManaged" if boolean().is_some() => policy.managed = boolean().unwrap(),
+                // ZeroTier One uses the first byte for legacy values up to five bytes.
+                "allowManaged" if value.len() <= 5 => policy.managed = enabled,
                 "allowManaged" => {
                     policy.whitelist = parse_whitelist(value)?;
                     policy.managed = true;
@@ -85,9 +84,9 @@ impl NetworkPolicy {
                 "allowManagedWhitelist" if !value.is_empty() => {
                     saved_whitelist = parse_whitelist(value)?;
                 }
-                "allowGlobal" => policy.global = boolean().unwrap_or(false),
-                "allowDefault" => policy.default_route = boolean().unwrap_or(false),
-                "allowDNS" => policy.dns = boolean().unwrap_or(false),
+                "allowGlobal" => policy.global = enabled,
+                "allowDefault" => policy.default_route = enabled,
+                "allowDNS" => policy.dns = enabled,
                 _ => {}
             }
         }
@@ -125,6 +124,22 @@ impl NetworkPolicy {
     }
 }
 
+fn read_policy(path: &Path) -> io::Result<NetworkPolicy> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "network policy must be a regular file",
+        ));
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    NetworkPolicy::parse(&contents)
+}
+
 fn parse_whitelist(value: &str) -> io::Result<Vec<IpNet>> {
     value
         .split(',')
@@ -153,11 +168,21 @@ impl NetworkPolicies {
                         .and_then(|name| name.strip_suffix(".local.conf"))
                         && stem.len() == 16
                         && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        && entry.path().is_file()
                         && let Ok(id) = u64::from_str_radix(stem, 16)
                     {
-                        let contents = fs::read_to_string(entry.path())?;
-                        policies.insert(id, NetworkPolicy::parse(&contents)?);
+                        let path = entry.path();
+                        let policy = read_policy(&path).unwrap_or_else(|error| {
+                            eprintln!(
+                                "rusttierd disabled managed settings for {id:016x}: {}: {error}",
+                                path.display()
+                            );
+                            NetworkPolicy {
+                                managed: false,
+                                load_failed: true,
+                                ..NetworkPolicy::default()
+                            }
+                        });
+                        policies.insert(id, policy);
                     }
                 }
             }
@@ -184,7 +209,16 @@ impl NetworkPolicies {
 
     // The management API serializes network operations, including file writes.
     pub fn update(&self, network: u64, update: PolicyUpdate) -> io::Result<()> {
-        let current = self.get(network);
+        if update == PolicyUpdate::default() {
+            return Ok(());
+        }
+        let previous = self.get(network);
+        let path = self.path(network);
+        let current = if previous.load_failed {
+            read_policy(&path)?
+        } else {
+            previous.clone()
+        };
         let mut next = current.clone();
         if let Some(managed) = update.allow_managed {
             next.managed = managed;
@@ -197,7 +231,9 @@ impl NetworkPolicies {
                 .mode(0o700)
                 .recursive(true)
                 .create(self.directory.as_ref())?;
-            super::write_private(&self.path(network), next.serialize().as_bytes())?;
+            super::write_private(&path, next.serialize().as_bytes())?;
+        }
+        if next != previous {
             self.policies.send_modify(|policies| {
                 policies.insert(network, next);
             });
