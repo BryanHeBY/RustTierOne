@@ -27,16 +27,22 @@ int64_t now_ms()
 // This controller serves fixed challenges and configurations on an isolated link.
 class FixtureController : public NetworkController {
 	Sender* sender = nullptr;
+	Identity signer;
 	std::filesystem::path home;
 	std::string issuer;
 	uint64_t tun_network = 0;
 	uint64_t tun_revision = 1;
 	std::map<Address, unsigned int> tun_members;
+	std::map<Address, unsigned int> private_members;
 
   public:
 	FixtureController(std::filesystem::path home, std::string issuer) : home(std::move(home)), issuer(std::move(issuer)) {}
 
-	void init(const Identity&, Sender* link) override { sender = link; }
+	void init(const Identity& identity, Sender* link) override
+	{
+		signer = identity;
+		sender = link;
+	}
 
 	void push_tun_update()
 	{
@@ -100,6 +106,9 @@ class FixtureController : public NetworkController {
 				serve_tun(request, peer, member->second);
 				return;
 			}
+			case 5:
+				serve_private(network, request, identity);
+				return;
 			default:
 				return;
 		}
@@ -107,6 +116,37 @@ class FixtureController : public NetworkController {
 	}
 
   private:
+	void serve_private(uint64_t network, uint64_t request, const Identity& identity)
+	{
+		const auto peer = identity.address();
+		const auto member = private_members.try_emplace(peer, private_members.size() + 1).first;
+		if (member->second == 2 && std::filesystem::is_regular_file(home / "deny-private-member")) {
+			sender->ncSendError(network, request, peer, NC_ERROR_ACCESS_DENIED, nullptr, 0);
+			return;
+		}
+		NetworkConfig config;
+		config.networkId = network;
+		config.issuedTo = peer;
+		config.revision = 1;
+		config.timestamp = now_ms();
+		config.type = ZT_NETWORK_TYPE_PRIVATE;
+		config.flags = ZT_NETWORKCONFIG_FLAG_ENABLE_BROADCAST;
+		config.multicastLimit = 64;
+		config.mtu = 1500;
+		config.credentialTimeMaxDelta = ZT_NETWORKCONFIG_DEFAULT_CREDENTIAL_TIME_DFL_MAX_DELTA;
+		config.com = CertificateOfMembership(config.timestamp, config.credentialTimeMaxDelta, network, identity);
+		if (!config.com.sign(signer)) {
+			std::abort();
+		}
+		const auto number = std::to_string(member->second);
+		config.staticIpCount = 2;
+		config.staticIps[0] = InetAddress(("172.28.5." + number + "/24").c_str());
+		config.staticIps[1] = InetAddress(("fd28:5::" + number + "/64").c_str());
+		config.ruleCount = 1;
+		config.rules[0].t = (uint8_t)ZT_NETWORK_RULE_ACTION_ACCEPT;
+		sender->ncSendConfig(network, request, peer, config, false);
+	}
+
 	void serve_tun(uint64_t request, const Address& peer, unsigned int host)
 	{
 		NetworkConfig config;

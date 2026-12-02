@@ -5,6 +5,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,9 +13,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
     AddressPrefix, BondConfig, BondPolicy, Error, EthernetFrame, Host, IpPort, Moon, NetworkConfig,
-    Node, NodeEvent, NodeId, NodeOptions, NodeStatus, OutgoingPacket, PathFamily, PeerInfo,
-    PhysicalPathConfig, PortOperation, SocketInfo, StateStore, TopologyStatus, WirePacket,
-    WireTransport,
+    NetworkStatus, Node, NodeEvent, NodeId, NodeOptions, NodeStatus, OutgoingPacket, PathFamily,
+    PeerInfo, PhysicalPathConfig, PortOperation, SocketInfo, StateStore, TopologyStatus,
+    WirePacket, WireTransport,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -357,7 +358,7 @@ impl NodeHandle {
 
 pub struct FramePort {
     sender: FrameSender,
-    frames: mpsc::Receiver<OwnedFrame>,
+    frames: mpsc::Receiver<AuthorizedPacket<OwnedFrame>>,
     configuration: watch::Receiver<Option<NetworkConfig>>,
 }
 
@@ -366,12 +367,33 @@ impl FramePort {
         self.configuration.clone()
     }
 
+    /// Receive an Ethernet frame from the current authorized session.
     pub async fn receive(&mut self) -> Option<OwnedFrame> {
-        self.frames.recv().await
+        self.receive_authorized().await.map(|packet| packet.payload)
     }
 
     pub async fn send(&self, frame: OwnedFrame) -> Result<(), RuntimeError> {
         self.sender.send(frame).await
+    }
+
+    pub(crate) fn token(&self) -> Arc<PortToken> {
+        self.sender.token.clone()
+    }
+
+    pub(crate) fn authorization(&self) -> Option<u64> {
+        self.sender.token.authorization()
+    }
+
+    pub(crate) async fn receive_authorized(&mut self) -> Option<AuthorizedPacket<OwnedFrame>> {
+        receive_authorized(&mut self.frames, &self.sender.token).await
+    }
+
+    pub(crate) async fn send_authorized(
+        &self,
+        frame: OwnedFrame,
+        authorization: Option<u64>,
+    ) -> Result<(), RuntimeError> {
+        self.sender.send_authorized(frame, authorization).await
     }
 
     /// Create an independent send handle for this port's existing binding.
@@ -407,13 +429,32 @@ impl FramePort {
 pub struct FrameSender {
     node: NodeHandle,
     network: u64,
-    token: Arc<()>,
+    token: Arc<PortToken>,
 }
 
 impl FrameSender {
+    /// Send a frame while the network is authorized. A frame queued before a
+    /// change to authorization is discarded if that authorization has expired.
     pub async fn send(&self, frame: OwnedFrame) -> Result<(), RuntimeError> {
+        self.send_authorized(frame, self.token.authorization())
+            .await
+    }
+
+    async fn send_authorized(
+        &self,
+        frame: OwnedFrame,
+        authorization: Option<u64>,
+    ) -> Result<(), RuntimeError> {
         self.node
-            .request(|reply| Command::Frame(self.network, self.token.clone(), frame, reply))
+            .request(|reply| {
+                Command::Frame(
+                    self.network,
+                    self.token.clone(),
+                    authorization,
+                    frame,
+                    reply,
+                )
+            })
             .await
     }
 }
@@ -445,19 +486,35 @@ enum Command {
     Orbit(u64, Option<u64>, Reply<()>),
     Deorbit(u64, Reply<()>),
     OpenPort(u64, Reply<PortChannels>),
-    Multicast(u64, Option<Arc<()>>, [u8; 6], u32, bool, Reply<()>),
-    Frame(u64, Arc<()>, OwnedFrame, Reply<()>),
+    Multicast(u64, Option<Arc<PortToken>>, [u8; 6], u32, bool, Reply<()>),
+    Frame(u64, Arc<PortToken>, Option<u64>, OwnedFrame, Reply<()>),
+}
+
+pub(crate) struct PortToken(AtomicU64);
+
+impl PortToken {
+    pub(crate) fn authorization(&self) -> Option<u64> {
+        // Odd generations authorize delivery. A revoke and subsequent grant
+        // advance the generation so frames queued before the revoke expire.
+        let generation = self.0.load(Ordering::Acquire);
+        (generation & 1 != 0).then_some(generation)
+    }
+}
+
+pub(crate) struct AuthorizedPacket<T> {
+    pub(crate) authorization: u64,
+    pub(crate) payload: T,
 }
 
 struct PortChannels {
-    token: Arc<()>,
-    frames: mpsc::Receiver<OwnedFrame>,
+    token: Arc<PortToken>,
+    frames: mpsc::Receiver<AuthorizedPacket<OwnedFrame>>,
     configuration: watch::Receiver<Option<NetworkConfig>>,
 }
 
 struct PortBinding {
-    token: Arc<()>,
-    frames: mpsc::Sender<OwnedFrame>,
+    token: Arc<PortToken>,
+    frames: mpsc::Sender<AuthorizedPacket<OwnedFrame>>,
     configuration: watch::Sender<Option<NetworkConfig>>,
 }
 
@@ -492,9 +549,13 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
 
     fn deliver_frame(&mut self, network: u64, frame: EthernetFrame<'_>) {
         if let Some(port) = self.ports.borrow().get(&network)
+            && let Some(authorization) = port.token.authorization()
             && let Ok(slot) = port.frames.try_reserve()
         {
-            slot.send(OwnedFrame::from_borrowed(frame));
+            slot.send(AuthorizedPacket {
+                authorization,
+                payload: OwnedFrame::from_borrowed(frame),
+            });
         }
     }
 
@@ -735,13 +796,12 @@ fn handle_command(
             };
             let _ = reply.send(result);
         }
-        Command::Frame(network, token, frame, reply) => {
-            let result = if port_owns_network(ports, network, &token) {
-                node.send_frame(unix_ms()?, network, frame.as_borrowed(), deadline)
-                    .map_err(Into::into)
-            } else {
-                Err(RuntimeError::PortClosed(network))
-            };
+        Command::Frame(network, token, authorization, frame, reply) => {
+            let result =
+                validate_frame_sender(ports, network, &token, authorization).and_then(|()| {
+                    node.send_frame(unix_ms()?, network, frame.as_borrowed(), deadline)
+                        .map_err(Into::into)
+                });
             let _ = reply.send(result);
         }
     }
@@ -751,11 +811,46 @@ fn handle_command(
     Ok(())
 }
 
-fn port_owns_network(ports: &Ports, network: u64, token: &Arc<()>) -> bool {
+pub(crate) async fn receive_authorized<T>(
+    frames: &mut mpsc::Receiver<AuthorizedPacket<T>>,
+    token: &PortToken,
+) -> Option<AuthorizedPacket<T>> {
+    while let Some(frame) = frames.recv().await {
+        if token.authorization() == Some(frame.authorization) {
+            return Some(frame);
+        }
+    }
+    None
+}
+
+fn port_owns_network(ports: &Ports, network: u64, token: &Arc<PortToken>) -> bool {
     ports
         .borrow()
         .get(&network)
         .is_some_and(|port| !port.frames.is_closed() && Arc::ptr_eq(token, &port.token))
+}
+
+fn validate_frame_sender(
+    ports: &Ports,
+    network: u64,
+    token: &Arc<PortToken>,
+    authorization: Option<u64>,
+) -> Result<(), RuntimeError> {
+    if !port_owns_network(ports, network, token) {
+        return Err(RuntimeError::PortClosed(network));
+    }
+    if authorization.is_none() || token.authorization() != authorization {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "frame authorization is unavailable",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn is_authorized(config: Option<&NetworkConfig>) -> bool {
+    config.is_some_and(|config| config.status == NetworkStatus::Ok)
 }
 
 fn open_port(
@@ -769,7 +864,9 @@ fn open_port(
     {
         return Err(RuntimeError::PortInUse(network));
     }
-    let token = Arc::new(());
+    let token = Arc::new(PortToken(AtomicU64::new(u64::from(is_authorized(
+        config.as_ref(),
+    )))));
     let (frames_tx, frames) = mpsc::channel(PACKET_CAPACITY);
     let (config_tx, configuration) = watch::channel(config);
     ports.insert(
@@ -792,6 +889,9 @@ fn update_configuration(port: &PortBinding, next: Option<NetworkConfig>) {
         if *current == next {
             return false;
         }
+        if is_authorized(current.as_ref()) != is_authorized(next.as_ref()) {
+            port.token.0.fetch_add(1, Ordering::Release);
+        }
         *current = next;
         true
     });
@@ -804,4 +904,130 @@ fn unix_ms() -> io::Result<i64> {
         .as_millis()
         .try_into()
         .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use super::*;
+    use crate::{IncomingPacket, ManagedDns};
+
+    struct NoWire;
+
+    impl WireTransport for NoWire {
+        async fn receive(&self, _: &mut [u8]) -> io::Result<IncomingPacket> {
+            pending().await
+        }
+
+        async fn send(&self, _: OutgoingPacket) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_ports_discard_frames_when_authorization_changes() {
+        let network = 0x123456789a000005;
+        let config = NetworkConfig {
+            id: network,
+            mac: [2, 0, 0, 0, 0, 1],
+            name: String::new(),
+            status: NetworkStatus::Ok,
+            public: false,
+            mtu: 1500,
+            dhcp: false,
+            bridge: false,
+            broadcast_enabled: false,
+            port_error: 0,
+            revision: 1,
+            assigned_addresses: Vec::new(),
+            routes: Vec::new(),
+            dns: ManagedDns {
+                domain: String::new(),
+                servers: Vec::new(),
+            },
+            authentication_url: String::new(),
+            sso: None,
+        };
+        let (outgoing, _) = mpsc::channel(1);
+        let (events, _) = broadcast::channel(1);
+        let mut host = RuntimeHost {
+            ports: Rc::new(RefCell::new(HashMap::new())),
+            outgoing,
+            events,
+            transport: Arc::new(NoWire),
+        };
+        let mut port = open_port(network, &mut host.ports.borrow_mut(), None).unwrap();
+        let denied = |status| matches!(status, Err(RuntimeError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied);
+        assert!(denied(validate_frame_sender(
+            &host.ports,
+            network,
+            &port.token,
+            None
+        )));
+
+        host.configure_port(PortOperation::Up, config.clone())
+            .unwrap();
+        let old = port.token.authorization();
+        assert!(validate_frame_sender(&host.ports, network, &port.token, old).is_ok());
+        let mut updated = config.clone();
+        updated.mtu = 1800;
+        host.configure_port(PortOperation::Update, updated.clone())
+            .unwrap();
+        assert_eq!(port.token.authorization(), old);
+
+        let frame = |payload| EthernetFrame {
+            source: [2, 0, 0, 0, 0, 2],
+            destination: config.mac,
+            ether_type: 0x800,
+            vlan_id: 0,
+            payload,
+        };
+        host.deliver_frame(network, frame(b"before"));
+        updated.status = NetworkStatus::AccessDenied;
+        host.configure_port(PortOperation::Update, updated).unwrap();
+        host.deliver_frame(network, frame(b"denied"));
+        assert_eq!(port.frames.len(), 1);
+        assert!(denied(validate_frame_sender(
+            &host.ports,
+            network,
+            &port.token,
+            old
+        )));
+
+        host.configure_port(PortOperation::Update, config.clone())
+            .unwrap();
+        assert!(denied(validate_frame_sender(
+            &host.ports,
+            network,
+            &port.token,
+            old
+        )));
+        assert!(
+            validate_frame_sender(
+                &host.ports,
+                network,
+                &port.token,
+                port.token.authorization()
+            )
+            .is_ok()
+        );
+        host.deliver_frame(network, frame(b"after"));
+        let received = tokio::time::timeout(
+            Duration::from_secs(1),
+            receive_authorized(&mut port.frames, &port.token),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(received.payload.payload, b"after");
+
+        host.deliver_frame(network, frame(b"before shutdown"));
+        host.configure_port(PortOperation::Down, config).unwrap();
+        assert!(
+            receive_authorized(&mut port.frames, &port.token)
+                .await
+                .is_none()
+        );
+    }
 }

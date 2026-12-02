@@ -3,12 +3,14 @@ mod neighbor;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::runtime::{AuthorizedPacket, PortToken, receive_authorized};
 use crate::{AddressPrefix, FramePort, NetworkConfig, NetworkStatus, OwnedFrame, RuntimeError};
 use neighbor::{
     ALL_NODES, ARP, ArpMessage, BROADCAST, Discovery, IPV6, IpHeader, Mac, advertise, discovery,
@@ -30,7 +32,7 @@ type Reply = oneshot::Sender<io::Result<()>>;
 /// device configuration, and underlay sockets with the caller.
 pub struct IpPort {
     sender: IpSender,
-    incoming: mpsc::Receiver<Vec<u8>>,
+    incoming: mpsc::Receiver<AuthorizedPacket<Vec<u8>>>,
     configuration: watch::Receiver<Option<NetworkConfig>>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<Result<(), RuntimeError>>,
@@ -40,12 +42,13 @@ impl IpPort {
     /// Take ownership of a network's frame port and start it on the current Tokio runtime.
     pub fn from_frame_port(port: FramePort) -> Self {
         let configuration = port.configuration();
+        let token = port.token();
         let (outgoing, requests) = mpsc::channel(QUEUE_CAPACITY);
         let (received, incoming) = mpsc::channel(QUEUE_CAPACITY);
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(run(port, requests, received, stopped));
         Self {
-            sender: IpSender { outgoing },
+            sender: IpSender { outgoing, token },
             incoming,
             configuration,
             stop,
@@ -89,7 +92,9 @@ impl IpPort {
 
     /// Read the next bare IPv4 or IPv6 packet. This can be canceled safely.
     pub async fn receive(&mut self) -> Option<Vec<u8>> {
-        self.incoming.recv().await
+        receive_authorized(&mut self.incoming, &self.sender.token)
+            .await
+            .map(|packet| packet.payload)
     }
 
     /// Release the multicast subscriptions and its frame port.
@@ -103,6 +108,7 @@ impl IpPort {
 #[derive(Clone)]
 pub struct IpSender {
     outgoing: mpsc::Sender<Command>,
+    token: Arc<PortToken>,
 }
 
 impl IpSender {
@@ -112,6 +118,7 @@ impl IpSender {
             Command::Send(Packet {
                 packet,
                 via: None,
+                authorization: self.token.authorization(),
                 reply: Some(reply),
             })
         })
@@ -124,6 +131,7 @@ impl IpSender {
             Command::Send(Packet {
                 packet,
                 via: Some(gateway),
+                authorization: self.token.authorization(),
                 reply: Some(reply),
             })
         })
@@ -140,6 +148,7 @@ impl IpSender {
             .try_send(Command::Send(Packet {
                 packet,
                 via: gateway,
+                authorization: self.token.authorization(),
                 reply: None,
             }))
             .map_err(|error| match error {
@@ -189,6 +198,7 @@ enum Command {
 struct Packet {
     packet: Vec<u8>,
     via: Option<IpAddr>,
+    authorization: Option<u64>,
     reply: Option<Reply>,
 }
 
@@ -303,6 +313,7 @@ fn matching_bits(a: IpAddr, b: IpAddr) -> u32 {
 #[derive(Default)]
 struct Adapter {
     link: Option<Link>,
+    authorization: Option<u64>,
     neighbors: HashMap<IpAddr, (Mac, Instant)>,
     pending: HashMap<IpAddr, Pending>,
     groups: BTreeSet<IpAddr>,
@@ -312,7 +323,7 @@ struct Adapter {
 async fn run(
     mut port: FramePort,
     mut requests: mpsc::Receiver<Command>,
-    received: mpsc::Sender<Vec<u8>>,
+    received: mpsc::Sender<AuthorizedPacket<Vec<u8>>>,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), RuntimeError> {
     let mut adapter = Adapter::default();
@@ -352,7 +363,7 @@ async fn run(
                     }
                     None => return Ok(()),
                 },
-                packet = port.receive() => {
+                packet = port.receive_authorized() => {
                     let Some(packet) = packet else { return Ok(()) };
                     adapter.receive(packet, &port, &received).await?;
                 }
@@ -372,10 +383,12 @@ impl Adapter {
         link: Option<Link>,
         port: &FramePort,
     ) -> Result<(), RuntimeError> {
-        if self.link == link {
+        let authorization = port.authorization();
+        if self.link == link && self.authorization == authorization {
             return Ok(());
         }
         self.link = link;
+        self.authorization = authorization;
         self.neighbors.clear();
         for (_, pending) in self.pending.drain() {
             fail_pending(pending, io::ErrorKind::NetworkUnreachable);
@@ -426,6 +439,10 @@ impl Adapter {
             fail(request.reply, io::ErrorKind::NotConnected);
             return;
         };
+        if request.authorization.is_none() || request.authorization != self.authorization {
+            fail(request.reply, io::ErrorKind::PermissionDenied);
+            return;
+        }
         let Some(header) = IpHeader::parse(&request.packet) else {
             fail(request.reply, io::ErrorKind::InvalidData);
             return;
@@ -487,8 +504,11 @@ impl Adapter {
             fail(request.reply, io::ErrorKind::AddrNotAvailable);
             return;
         };
-        if let Err(error) = port.send(probe.clone()).await {
-            fail(request.reply, io::Error::other(error));
+        if let Err(error) = port
+            .send_authorized(probe.clone(), request.authorization)
+            .await
+        {
+            fail(request.reply, runtime_io(error));
             return;
         }
         self.pending.insert(
@@ -513,7 +533,7 @@ impl Adapter {
                 if pending.attempts == MAX_PROBES {
                     expired.push(*address);
                 } else {
-                    port.send(pending.probe.clone()).await?;
+                    send_control(port, pending.probe.clone(), self.authorization).await?;
                     pending.attempts += 1;
                     pending.retry_at = now + PROBE_INTERVAL;
                 }
@@ -529,10 +549,17 @@ impl Adapter {
 
     async fn receive(
         &mut self,
-        mut packet: OwnedFrame,
+        packet: AuthorizedPacket<OwnedFrame>,
         port: &FramePort,
-        received: &mpsc::Sender<Vec<u8>>,
+        received: &mpsc::Sender<AuthorizedPacket<Vec<u8>>>,
     ) -> Result<(), RuntimeError> {
+        let AuthorizedPacket {
+            authorization,
+            payload: mut packet,
+        } = packet;
+        if self.authorization != Some(authorization) {
+            return Ok(());
+        }
         let Some(link) = &self.link else {
             return Ok(());
         };
@@ -564,7 +591,8 @@ impl Adapter {
                     self.resolved(arp.source_ip.into(), local, arp.source_mac, port)
                         .await;
                 }
-                port.send(
+                send_control(
+                    port,
                     ArpMessage {
                         reply: true,
                         source_mac: local,
@@ -573,6 +601,7 @@ impl Adapter {
                         target_ip: arp.source_ip,
                     }
                     .into_frame(),
+                    Some(authorization),
                 )
                 .await?;
             }
@@ -600,8 +629,12 @@ impl Adapter {
                         self.resolved(source.into(), local, packet.source, port)
                             .await;
                     }
-                    port.send(advertise(local, packet.source, target, source))
-                        .await?;
+                    send_control(
+                        port,
+                        advertise(local, packet.source, target, source),
+                        Some(authorization),
+                    )
+                    .await?;
                 }
                 Some(Discovery::Advertisement {
                     target,
@@ -617,7 +650,10 @@ impl Adapter {
             }
             return Ok(());
         }
-        let _ = received.try_send(packet.payload);
+        let _ = received.try_send(AuthorizedPacket {
+            authorization,
+            payload: packet.payload,
+        });
         Ok(())
     }
 
@@ -644,11 +680,32 @@ impl Adapter {
 async fn send_data(port: &FramePort, source: Mac, destination: Mac, protocol: u16, packet: Packet) {
     if !packet.canceled() {
         let result = port
-            .send(frame(source, destination, protocol, packet.packet))
+            .send_authorized(
+                frame(source, destination, protocol, packet.packet),
+                packet.authorization,
+            )
             .await;
         if let Some(reply) = packet.reply {
-            let _ = reply.send(result.map_err(io::Error::other));
+            let _ = reply.send(result.map_err(runtime_io));
         }
+    }
+}
+
+async fn send_control(
+    port: &FramePort,
+    frame: OwnedFrame,
+    authorization: Option<u64>,
+) -> Result<(), RuntimeError> {
+    match port.send_authorized(frame, authorization).await {
+        Err(RuntimeError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        result => result,
+    }
+}
+
+fn runtime_io(error: RuntimeError) -> io::Error {
+    match error {
+        RuntimeError::Io(error) => error,
+        other => io::Error::other(other),
     }
 }
 

@@ -342,6 +342,10 @@ async fn membership_and_shutdown_continue_while_wire_send_is_pending() {
             configuration.borrow_and_update().as_ref().unwrap().status,
             NetworkStatus::RequestingConfiguration,
         );
+        assert!(matches!(
+            port.send(frame()).await,
+            Err(RuntimeError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
         assert!(!node.is_online().await.unwrap());
 
         node.leave(network).await.unwrap();

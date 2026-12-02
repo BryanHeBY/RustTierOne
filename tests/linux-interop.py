@@ -2910,6 +2910,73 @@ def test_metrics(args, cleanup, root, rust, stock, info, network, addresses):
     print("Both daemons exported authenticated Prometheus metrics with live traffic counters", flush=True)
 
 
+def test_private_network(args, cleanup, root, rust, stock, moon_id, root_address):
+    network = f"{moon_id}000005"
+    with (root.home / "daemon.log").open("w") as output:
+        root.process = subprocess.Popen([args.private_controller, root.home, root_address, moon_id],
+                                        stdout=output, stderr=subprocess.STDOUT)
+    cleanup.callback(stop, root.process)
+
+    stock.start(cleanup, args.upstream)
+    until("stock private client management API", lambda: stock.request("info"))
+    stock_port = stock.join(network)
+    stock_addresses = overlay_addresses(stock_port)
+    if stock_port["type"] != "PRIVATE":
+        raise RuntimeError("the original client was not in a private network")
+
+    deny = root.home / "deny-private-member"
+    deny.touch()
+    rust.start(cleanup, args.rusttierd)
+    info = until("Rust private client management API", lambda: rust.request("info"))
+    rust.command("join", network)
+
+    def status(expected):
+        return next((entry for entry in rust.request("listnetworks") or []
+                     if entry["nwid"] == network and entry["status"] == expected), None)
+
+    def active():
+        port = status("OK") or {}
+        return port if port.get("portDeviceName", "-") != "-" else None
+
+    denied = until("initial private membership denial", lambda: status("ACCESS_DENIED"))
+    if denied["portDeviceName"] != "-":
+        raise RuntimeError("the Rust client created an interface without authorization")
+    deny.unlink()
+
+    def assert_private_traffic():
+        port = until("authorized private TAP", active)
+        if port["type"] != "PRIVATE":
+            raise RuntimeError("the Rust client was not in a private network")
+        addresses = overlay_addresses(port)
+        for family in (4, 6):
+            until(f"private IPv{family} traffic to the original client",
+                  lambda: ping(rust, stock_addresses[family]))
+            until(f"private IPv{family} address ready for incoming traffic",
+                  lambda: ping(stock, addresses[family]))
+            tcp_round_trip(stock, rust, addresses[family], expected_peer=stock_addresses[family])
+        return port["portDeviceName"], addresses
+
+    device, addresses = assert_private_traffic()
+    rust.command("set", network, "allowDNS=true")
+    print("The original and Rust clients exchanged dual-stack traffic using signed private memberships", flush=True)
+    deny.touch()
+    denied = until("controller denial after the automatic configuration refresh",
+                   lambda: status("ACCESS_DENIED"), seconds=90)
+    if denied["portDeviceName"] != "-" or not denied["allowDNS"]:
+        raise RuntimeError("authorization loss did not hide the TAP or retain local policy")
+    until("private TAP removed on denial", lambda: run(
+        *rust.prefix, "ip", "link", "show", "dev", device, check=False,
+    ).returncode != 0)
+    for family in (4, 6):
+        if ping(stock, addresses[family]):
+            raise RuntimeError(f"the denied client still answered in IPv{family}")
+    deny.unlink()
+    _, restored = assert_private_traffic()
+    if restored != addresses or rust.request("info")["address"] != info["address"]:
+        raise RuntimeError("reauthorization changed the client identity or assigned addresses")
+    print("Denial removed the TAP and stopped traffic, and reauthorization restored traffic on the same identity", flush=True)
+
+
 def test_sso_challenges(args, cleanup, root, rust, stock, moon, root_address):
     with (root.home / "daemon.log").open("w") as output:
         root.process = subprocess.Popen([args.sso_controller, root.home, root_address, moon],
@@ -3232,6 +3299,9 @@ def test(directory, args, cleanup, nodes):
     if args.sso_controller:
         test_sso_challenges(args, cleanup, root, rust, stock, moon_id, root_address)
         return
+    if args.private_controller:
+        test_private_network(args, cleanup, root, rust, stock, moon_id, root_address)
+        return
     if args.oidc_controller:
         test_oidc_login(directory, args, cleanup, root, rust, moon_id, root_address)
         return
@@ -3432,6 +3502,8 @@ def main():
                           help="test Prometheus metric families, live counters and authentication")
     scenario.add_argument("--sso-controller", type=Path,
                           help="test wire-level SSO challenges with the isolated controller fixture")
+    scenario.add_argument("--private-controller", type=Path,
+                          help="test signed private membership, denial, and reauthorization")
     scenario.add_argument("--sso-template", action="store_true",
                           help="compare SSO callback templates with the SSO-enabled upstream package")
     scenario.add_argument("--oidc-controller", type=Path,
@@ -3492,6 +3564,8 @@ def main():
         parser.error("--managed-scope runs a separate test")
     if args.sso_controller and (args.underlay_family != 4 or args.exit_node):
         parser.error("--sso-controller requires an IPv4 underlay and runs separately")
+    if args.private_controller and (args.underlay_family != 4 or args.exit_node):
+        parser.error("--private-controller requires an IPv4 underlay and runs separately")
     if args.sso_template and args.exit_node:
         parser.error("--sso-template runs a separate test")
     if args.oidc_controller and (args.underlay_family != 4 or args.exit_node):
@@ -3521,6 +3595,8 @@ def main():
         args.ip_port_controller = args.ip_port_controller.resolve(strict=True)
     if args.sso_controller:
         args.sso_controller = args.sso_controller.resolve(strict=True)
+    if args.private_controller:
+        args.private_controller = args.private_controller.resolve(strict=True)
     if args.oidc_controller:
         args.oidc_controller = args.oidc_controller.resolve(strict=True)
     nodes = []

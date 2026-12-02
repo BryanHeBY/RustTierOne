@@ -34,6 +34,8 @@ The `rusttier` crate provides a single-owner native node and an async `NodeRunti
 
 Hosts with an existing L3 TUN can open an `IpPort` with `NodeHandle::ip_port`. It resolves IPv4 neighbors with ARP and IPv6 neighbors with NDP. Clone its `IpSender` for the TUN read loop and call `enqueue` with each packet and its optional next hop. This keeps the read loop moving while the port resolves a neighbor. Use `IpPort::receive` to write packets back to the TUN. The caller still owns the device, routes, DNS, and physical UDP sockets. The [TUN host example](crates/rusttier/examples/tun-client.rs) uses a caller-supplied Tokio UDP socket and a Linux TUN.
 
+`FramePort` and `IpPort` deliver traffic only while the network configuration reports `OK`. Losing authorization invalidates packets queued by either port, including those waiting for neighbor resolution. The same port can resume traffic when the controller authorizes the network again.
+
 For MeowZ, dispatch ZeroTier-bound packets from the existing TUN receive loop and send received overlay packets through the existing device writer. Provide complete IP packets and use the existing virtio-net normalization path when offload is enabled. Observe `IpPort::configuration` so MeowZ can apply assigned overlay addresses and the MTU according to its routing policy.
 
 When the shared TUN uses host-selected addresses, call `IpPort::set_local_addresses` with the addresses and prefixes the host wants the overlay to resolve. Include the link-local IPv6 address when the host uses one. The port updates ARP and IPv6 neighbor discovery when this list changes. Pass `None` to return to the controller's assigned addresses and the port's derived link-local address.
@@ -227,6 +229,8 @@ Run it with `--web-app` to compare opt-in app hosting against the original daemo
 Run it with `--metrics` to verify Prometheus metric families, byte counters under live traffic, and read-only metrics tokens against both daemons. The `--tcp-relay` test also verifies that TCP relay bytes are counted separately.
 
 Build `sh tests/build-sso-controller.sh /tmp/rusttier-sso-controller` and pass the path via `--sso-controller` to test both clients against a fixture that sends legacy browser and version 1 OIDC challenges over the ZeroTier wire protocol.
+
+Pass the fixture via `--private-controller` to test signed private memberships against the original client. The scenario waits for the automatic configuration refresh and checks that denial removes the TAP and interrupts traffic. It then checks that reauthorization restores both address families and retains the local network policy and node identity.
 
 Run with `--sso-template` and use the SSO-enabled original package as `--upstream` to compare custom callback error pages. The `--oidc-controller` case also checks both successful and failed callbacks with a template and the built-in fallback.
 
