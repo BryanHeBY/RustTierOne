@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::future::pending;
 use std::io;
 use std::sync::Arc;
@@ -5,7 +6,8 @@ use std::time::Duration;
 
 use rusttier::{
     AddressPrefix, DirectoryStateStore, IncomingPacket, NetworkStatus, NodeOptions, NodeRuntime,
-    OutgoingPacket, OwnedFrame, PeerRole, RuntimeError, StateKey, StateStore, WireTransport,
+    OutgoingPacket, OwnedFrame, PeerRole, RuntimeError, StateKey, StateStore, TransportMetrics,
+    WireTransport, export_metrics,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
@@ -234,6 +236,76 @@ async fn ip_port_reloads_host_addresses_without_changing_controller_assignments(
         configuration.borrow().as_ref().unwrap().assigned_addresses,
         controller_addresses
     );
+    port.shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ip_port_replaces_multicast_groups_and_retains_shared_mac_membership() {
+    let directory = tempfile::tempdir().unwrap();
+    let (tx, _outgoing) = mpsc::unbounded_channel();
+    let runtime = NodeRuntime::start(
+        DirectoryStateStore::open(directory.path()).unwrap(),
+        HeldEgress(tx),
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let node = runtime.handle();
+    let network = 0xff0a000000000a01;
+    node.join(network).await.unwrap();
+    let port = node.ip_port(network).await.unwrap();
+    timeout(
+        Duration::from_secs(5),
+        port.configuration().wait_for(|config| {
+            config
+                .as_ref()
+                .is_some_and(|config| config.status == NetworkStatus::Ok)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let sender = port.sender();
+    sender.set_multicast_groups(BTreeSet::new()).await.unwrap();
+    let count = || {
+        let metric =
+            format!("zt_network_multicast_groups_subscribed{{network_id=\"{network:016x}\"}} ");
+        let metrics =
+            String::from_utf8(export_metrics(TransportMetrics::default()).unwrap()).unwrap();
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(&metric))
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+    };
+    let baseline = count();
+    let ipv4 = "239.192.66.43".parse().unwrap();
+    let alias = "239.64.66.43".parse().unwrap();
+    let ipv6 = "ff15::1942".parse().unwrap();
+    sender
+        .set_multicast_groups(BTreeSet::from([ipv4, alias, ipv6]))
+        .await
+        .unwrap();
+    assert_eq!(count(), baseline + 2);
+    sender
+        .set_multicast_groups(BTreeSet::from([alias]))
+        .await
+        .unwrap();
+    assert_eq!(count(), baseline + 1);
+    let invalid = "127.0.0.1".parse().unwrap();
+    assert_eq!(
+        sender
+            .set_multicast_groups(BTreeSet::from([invalid]))
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(count(), baseline + 1);
+    sender.set_multicast_groups(BTreeSet::new()).await.unwrap();
+    assert_eq!(count(), baseline);
     port.shutdown().await.unwrap();
     runtime.shutdown().await.unwrap();
 }

@@ -678,6 +678,78 @@ def test_exit_node(cleanup, rust, stock, stock_namespace, network):
     print("Stock ZeroTier forwarded IPv4 and IPv6 TCP through the exit routes; disabling allowDefault and leaving both cleaned them up", flush=True)
 
 
+MULTICAST_RECEIVER = """
+import socket
+import struct
+import sys
+
+device, group = sys.argv[1:]
+index = socket.if_nametoindex(device)
+family = socket.AF_INET6 if ':' in group else socket.AF_INET
+with socket.socket(family, socket.SOCK_DGRAM) as receiver:
+    receiver.bind(('', 0))
+    packed = socket.inet_pton(family, group)
+    if family == socket.AF_INET6:
+        receiver.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, packed + struct.pack('=I', index))
+    else:
+        receiver.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                            struct.pack('=4s4si', packed, b'\\0' * 4, index))
+    print(receiver.getsockname()[1], flush=True)
+    while True:
+        data, peer = receiver.recvfrom(1200)
+        if data == b'rusttier multicast':
+            print(peer[0], flush=True)
+            break
+"""
+
+MULTICAST_SENDER = """
+import socket
+import sys
+
+device, source, group, port = sys.argv[1:]
+family = socket.AF_INET6 if ':' in group else socket.AF_INET
+with socket.socket(family, socket.SOCK_DGRAM) as sender:
+    sender.bind((source, 0))
+    if family == socket.AF_INET6:
+        index = socket.if_nametoindex(device)
+        sender.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, index)
+        target = (group, int(port), 0, index)
+    else:
+        sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(source))
+        target = (group, int(port))
+    sender.sendto(b'rusttier multicast', target)
+"""
+
+
+def multicast_round_trip(source, source_device, source_address, destination, device, group):
+    with subprocess.Popen([*destination.prefix, sys.executable, "-c", MULTICAST_RECEIVER, device, group],
+                          stdout=subprocess.PIPE, text=True) as receiver:
+        try:
+            if not select.select([receiver.stdout], [], [], 5)[0]:
+                raise RuntimeError(f"{destination.label} did not join {group}")
+            port = receiver.stdout.readline().strip()
+            if not port.isdigit():
+                raise RuntimeError(f"{destination.label} did not open a socket for {group}")
+
+            def packet_arrived():
+                run(*source.prefix, sys.executable, "-c", MULTICAST_SENDER,
+                    source_device, source_address, group, port)
+                return select.select([receiver.stdout], [], [], .35)[0]
+
+            until(f"{group} multicast from {source.label} to {destination.label}", packet_arrived)
+            peer = receiver.stdout.readline().strip()
+            if ipaddress.ip_address(peer) != ipaddress.ip_address(source_address):
+                raise RuntimeError(f"{group} arrived from {peer} instead of {source_address}")
+        finally:
+            stop(receiver)
+
+
+def exchange_multicast(rust, stock, rust_device, stock_device, rust_addresses, stock_addresses):
+    for family, to_rust, to_stock in ((4, "239.192.66.43", "239.192.66.44"), (6, "ff15::1942", "ff15::1943")):
+        multicast_round_trip(stock, stock_device, stock_addresses[family], rust, rust_device, to_rust)
+        multicast_round_trip(rust, rust_device, rust_addresses[family], stock, stock_device, to_stock)
+
+
 def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, underlay):
     for node in (root, stock):
         until(f"{node.label} management API", lambda: node.request("info"))
@@ -716,6 +788,8 @@ def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, und
         tcp_round_trip(rust, stock, stock_addresses[family], expected_peer=client_addresses[family])
         tcp_round_trip(stock, rust, client_addresses[family], expected_peer=stock_addresses[family])
     print("A caller-owned TUN exchanged IPv4 and IPv6 with a stock ZeroTier TAP using ARP and NDP", flush=True)
+    exchange_multicast(rust, stock, device, stock_port["portDeviceName"], client_addresses, stock_addresses)
+    print("The shared TUN and stock TAP exchanged IPv4 and IPv6 UDP multicast using kernel socket joins", flush=True)
     if args.host_addresses:
         scoped = f"{link_local}%{stock_port['portDeviceName']}"
         until("stock to the host-selected IPv6 link-local address", lambda: ping(stock, scoped))
@@ -3177,6 +3251,8 @@ def test(directory, args, cleanup, nodes):
     tcp_round_trip(rust, stock, addresses[stock][4])
     tcp_round_trip(stock, rust, addresses[rust][6])
     rust_device = ports[rust]["portDeviceName"]
+    exchange_multicast(rust, stock, rust_device, ports[stock]["portDeviceName"], addresses[rust], addresses[stock])
+    print("The Rust and stock TAP devices exchanged IPv4 and IPv6 UDP multicast", flush=True)
     assigned = set(addresses[rust].values())
     rust.command("set", network, "allowManaged=false")
     until("managed addresses removed", lambda: assigned.isdisjoint(interface_addresses(rust, rust_device)))

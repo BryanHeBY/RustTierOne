@@ -157,6 +157,18 @@ impl IpSender {
             .await
     }
 
+    /// Replace the host's IPv4 and IPv6 multicast memberships for this port.
+    ///
+    /// A TUN host can call this with the current kernel socket memberships.
+    /// Address resolution and other link subscriptions are managed separately.
+    pub async fn set_multicast_groups(&self, groups: BTreeSet<IpAddr>) -> io::Result<()> {
+        if groups.iter().any(|address| !address.is_multicast()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.request(|reply| Command::MulticastGroups(groups, reply))
+            .await
+    }
+
     async fn request(&self, command: impl FnOnce(Reply) -> Command) -> io::Result<()> {
         let (reply, result) = oneshot::channel();
         self.outgoing
@@ -170,6 +182,7 @@ impl IpSender {
 enum Command {
     Send(Packet),
     Multicast(IpAddr, bool, Reply),
+    MulticastGroups(BTreeSet<IpAddr>, Reply),
     LocalAddresses(Option<Vec<AddressPrefix>>, Reply),
 }
 
@@ -322,6 +335,10 @@ async fn run(
                     Some(Command::Send(packet)) => adapter.send(packet, &port).await,
                     Some(Command::Multicast(address, subscribe, reply)) => {
                         if subscribe { adapter.groups.insert(address); } else { adapter.groups.remove(&address); }
+                        let _ = reply.send(adapter.sync_groups(&port).await.map_err(io::Error::other));
+                    }
+                    Some(Command::MulticastGroups(groups, reply)) => {
+                        adapter.groups = groups;
                         let _ = reply.send(adapter.sync_groups(&port).await.map_err(io::Error::other));
                     }
                     Some(Command::LocalAddresses(addresses, reply)) => {

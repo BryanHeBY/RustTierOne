@@ -1,14 +1,20 @@
 //! Example host for an L3 TUN, with its own physical UDP socket.
 
-use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::time::Duration;
+use std::{fs, io};
 
 use rusttier::{
-    AddressPrefix, DirectoryStateStore, NetworkStatus, NodeOptions, NodeRuntime, UdpTransport,
+    AddressPrefix, DirectoryStateStore, IpSender, NetworkStatus, NodeOptions, NodeRuntime,
+    UdpTransport,
 };
 use tokio::net::UdpSocket;
+use tokio::time::{MissedTickBehavior, interval};
 use tun_rs::{DeviceBuilder, Layer};
+
+const DEVICE_NAME: &str = "rusttier-ip";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -64,7 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .clone();
 
     let device = DeviceBuilder::new()
-        .name("rusttier-ip")
+        .name(DEVICE_NAME)
         .layer(Layer::L3)
         .mtu(config.mtu.try_into()?)
         .build_async()?;
@@ -113,10 +119,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok::<_, io::Error>(())
     };
-    tokio::select! { result = send => result?, result = receive => result? }
+    tokio::select! {
+        result = send => result?,
+        result = receive => result?,
+        result = monitor_multicast(&sender) => result?,
+    }
     ip.shutdown().await?;
     runtime.shutdown().await?;
     Ok(())
+}
+
+async fn monitor_multicast(sender: &IpSender) -> io::Result<()> {
+    let mut tick = interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut previous = BTreeSet::new();
+    loop {
+        tick.tick().await;
+        let groups = tokio::task::spawn_blocking(|| {
+            Ok::<_, io::Error>(memberships(
+                &read_optional("/proc/net/igmp")?,
+                &read_optional("/proc/net/igmp6")?,
+                DEVICE_NAME,
+            ))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        if groups != previous {
+            sender.set_multicast_groups(groups.clone()).await?;
+            previous = groups;
+        }
+    }
+}
+
+fn read_optional(path: &str) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+
+fn memberships(ipv4: &str, ipv6: &str, device: &str) -> BTreeSet<IpAddr> {
+    let mut groups = BTreeSet::new();
+    let mut selected = false;
+    for line in ipv4.lines() {
+        let mut fields = line.split_whitespace();
+        if !line.starts_with('\t') {
+            selected = fields.nth(1).map(|field| field.trim_end_matches(':')) == Some(device);
+        } else if selected
+            && let Some(raw) = fields
+                .next()
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        {
+            // The kernel prints the IPv4 address as a native-endian word.
+            groups.insert(Ipv4Addr::from(raw.to_ne_bytes()).into());
+        }
+    }
+    for line in ipv6.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.nth(1) == Some(device)
+            && let Some(raw) = fields
+                .next()
+                .and_then(|hex| u128::from_str_radix(hex, 16).ok())
+        {
+            groups.insert(Ipv6Addr::from(raw).into());
+        }
+    }
+    groups.retain(IpAddr::is_multicast);
+    groups
 }
 
 fn parse_address(value: &str) -> io::Result<AddressPrefix> {
