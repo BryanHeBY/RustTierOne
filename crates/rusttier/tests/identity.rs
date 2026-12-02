@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::rc::Rc;
 use std::thread::{self, ThreadId};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusttier::{
     DirectoryStateStore, Error, EthernetFrame, Host, NetworkConfig, NetworkStatus, Node,
@@ -114,6 +114,43 @@ fn shares_the_upstream_peer_cache_and_migrates_older_rusttier_entries() {
     store.save(key, None).unwrap();
     assert!(store.load(key).unwrap().is_none());
     assert!(!legacy.exists() && !canonical.exists());
+}
+
+#[test]
+fn peer_cache_pruning_checks_age_name_and_type() {
+    let home = tempfile::tempdir().unwrap();
+    let store = DirectoryStateStore::open(home.path()).unwrap();
+    let peers = home.path().join("peers.d");
+    std::fs::create_dir(&peers).unwrap();
+    let cutoff = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let stale = cutoff - Duration::from_secs(1);
+    for (name, modified) in [
+        ("0123456789.peer", stale),
+        ("0123456789", stale),
+        ("012345678a.peer", cutoff),
+        ("012345678b", cutoff + Duration::from_secs(1)),
+        ("notes.peer", stale),
+    ] {
+        let file = std::fs::File::create(peers.join(name)).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+    let link = peers.join("012345678c.peer");
+    std::os::unix::fs::symlink("notes.peer", &link).unwrap();
+    let subdirectory = peers.join("012345678d.peer");
+    std::fs::create_dir(&subdirectory).unwrap();
+
+    assert_eq!(
+        store.try_clone().unwrap().prune_peer_cache(cutoff).unwrap(),
+        2
+    );
+    assert!(!peers.join("0123456789.peer").exists());
+    assert!(!peers.join("0123456789").exists());
+    for name in ["012345678a.peer", "012345678b", "notes.peer"] {
+        assert!(peers.join(name).is_file());
+    }
+    assert!(link.is_symlink());
+    assert!(subdirectory.is_dir());
+    assert_eq!(store.prune_peer_cache(cutoff).unwrap(), 0);
 }
 
 #[test]

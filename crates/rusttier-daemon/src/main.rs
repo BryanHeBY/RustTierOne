@@ -225,6 +225,8 @@ async fn run_session(
         .map_err(|error| format!("could not bind management TCP port {port}: {error}"))?;
     let token = load_or_create_token(&home.join(TOKEN_FILE))?;
     let metrics_token = load_or_create_token(&home.join(METRICS_TOKEN_FILE))?;
+    let peer_cache = store.disk.try_clone()?;
+    lifecycle::prune_old_peers(&peer_cache).await;
     let runtime = NodeRuntime::start(store, transport, live.options).await?;
     #[cfg(feature = "trace")]
     let trace_task = tokio::spawn(log_native_trace(runtime.handle().events()));
@@ -280,8 +282,10 @@ async fn run_session(
     discovery.publish(port)?;
     let (stop_wire, wire_shutdown) = oneshot::channel();
     let (stop_reload, reload_shutdown) = oneshot::channel();
+    let (stop_cache, cache_shutdown) = oneshot::channel();
     let reload_task = tokio::spawn(reload.run(reload_shutdown));
     let wire_task = tokio::spawn(interfaces.run(runtime.handle(), identity, wire_shutdown));
+    let cache_task = tokio::spawn(lifecycle::maintain_peer_cache(peer_cache, cache_shutdown));
     let tap_task = tap_workers.as_ref().map(|workers| {
         workers
             .handle()
@@ -297,6 +301,7 @@ async fn run_session(
     });
     startup.ready();
     server.await;
+    let _ = stop_cache.send(());
     let _ = stop_reload.send(());
     let _ = reload_task.await;
     let _ = stop_metrics.send(());
@@ -311,6 +316,7 @@ async fn run_session(
     };
     let _ = stop_wire.send(());
     let _ = wire_task.await;
+    let _ = cache_task.await;
     let node_shutdown = runtime.shutdown().await;
     #[cfg(feature = "trace")]
     let _ = trace_task.await;

@@ -2,6 +2,8 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use rusttier_sys as ffi;
 
@@ -52,6 +54,7 @@ pub trait StateStore {
 pub struct DirectoryStateStore {
     root: PathBuf,
     _lock: File,
+    peer_cache: Arc<Mutex<()>>,
 }
 
 impl DirectoryStateStore {
@@ -73,7 +76,11 @@ impl DirectoryStateStore {
             ));
         }
         lock.try_lock()?;
-        Ok(Self { root, _lock: lock })
+        Ok(Self {
+            root,
+            _lock: lock,
+            peer_cache: Arc::default(),
+        })
     }
 
     /// Keep exclusive ownership of the state directory after the store is dropped.
@@ -88,7 +95,53 @@ impl DirectoryStateStore {
         Ok(Self {
             root: self.root.clone(),
             _lock: self._lock.try_clone()?,
+            peer_cache: Arc::clone(&self.peer_cache),
         })
+    }
+
+    /// Remove regular files in `peers.d` in either supported cache format whose
+    /// modification times are strictly before the cutoff. Cloned stores
+    /// serialize this scan with peer loads and saves.
+    pub fn prune_peer_cache(&self, older_than: SystemTime) -> io::Result<usize> {
+        let _peers = self.lock_peer_cache()?;
+        let directory = self.root.join("peers.d");
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(0),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        }
+        let mut removed = 0;
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let id = name.strip_suffix(".peer").unwrap_or(name);
+            if id.len() != 10 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                continue;
+            }
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if metadata.is_file()
+                && metadata.modified()? < older_than
+                && remove_if_exists(&entry.path())?
+            {
+                removed += 1;
+            }
+        }
+        if removed != 0 {
+            File::open(directory)?.sync_all()?;
+        }
+        Ok(removed)
+    }
+
+    fn lock_peer_cache(&self) -> io::Result<MutexGuard<'_, ()>> {
+        self.peer_cache
+            .lock()
+            .map_err(|_| io::Error::other("peer cache lock poisoned"))
     }
 
     fn path(&self, key: StateKey) -> PathBuf {
@@ -112,6 +165,9 @@ impl DirectoryStateStore {
 
 impl StateStore for DirectoryStateStore {
     fn load(&mut self, key: StateKey) -> io::Result<Option<Vec<u8>>> {
+        let _peers = matches!(key, StateKey::Peer(_))
+            .then(|| self.lock_peer_cache())
+            .transpose()?;
         match read_if_exists(&self.path(key))? {
             Some(value) => Ok(Some(value)),
             None => self
@@ -121,6 +177,9 @@ impl StateStore for DirectoryStateStore {
     }
 
     fn save(&mut self, key: StateKey, value: Option<&[u8]>) -> io::Result<()> {
+        let _peers = matches!(key, StateKey::Peer(_))
+            .then(|| self.lock_peer_cache())
+            .transpose()?;
         let path = self.path(key);
         let parent = path.parent().expect("state paths always have a parent");
         let legacy = self.legacy_peer_path(key);

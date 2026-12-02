@@ -7,9 +7,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use rusttier::{Error as NodeError, RuntimeError, StateKey, StateStore};
+use rusttier::{DirectoryStateStore, Error as NodeError, RuntimeError, StateKey, StateStore};
+use tokio::sync::oneshot;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::{Options, write_private};
 
@@ -17,7 +19,39 @@ const PID_FILE: &str = "zerotier-one.pid";
 const PORT_FILE: &str = "zerotier-one.port";
 const READY: &str = "rusttierd ready";
 const STARTUP_ERROR: &str = "rusttierd startup failed: ";
+const PEER_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const PEER_CACHE_SCAN_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub async fn prune_old_peers(cache: &DirectoryStateStore) {
+    let Some(cutoff) = SystemTime::now().checked_sub(PEER_CACHE_MAX_AGE) else {
+        return;
+    };
+    let result = async {
+        let cache = cache.try_clone()?;
+        tokio::task::spawn_blocking(move || cache.prune_peer_cache(cutoff))
+            .await
+            .map_err(io::Error::other)?
+    }
+    .await;
+    if let Err(error) = result {
+        eprintln!("rusttierd could not prune the peer cache: {error}");
+    }
+}
+
+pub async fn maintain_peer_cache(cache: DirectoryStateStore, mut stop: oneshot::Receiver<()>) {
+    let mut scan = interval_at(
+        Instant::now() + PEER_CACHE_SCAN_INTERVAL,
+        PEER_CACHE_SCAN_INTERVAL,
+    );
+    scan.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = &mut stop => return,
+            _ = scan.tick() => prune_old_peers(&cache).await,
+        }
+    }
+}
 
 pub fn ignore_diagnostic_signals() -> io::Result<()> {
     for signal in [
@@ -276,6 +310,38 @@ mod tests {
     use rusttier::{DirectoryStateStore, Node, NodeOptions};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_cache_maintenance_repeats_each_hour() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = DirectoryStateStore::open(home.path()).unwrap();
+        let key = StateKey::Peer(0x123456789a);
+        let path = home.path().join("peers.d/123456789a.peer");
+        let (stop, shutdown) = oneshot::channel();
+        let task = tokio::spawn(maintain_peer_cache(store.try_clone().unwrap(), shutdown));
+        tokio::task::yield_now().await;
+
+        for _ in 0..2 {
+            store.save(key, Some(b"expired peer")).unwrap();
+            File::open(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - PEER_CACHE_MAX_AGE - Duration::from_secs(60))
+                .unwrap();
+            tokio::time::advance(PEER_CACHE_SCAN_INTERVAL - Duration::from_secs(2)).await;
+            assert!(path.is_file());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while path.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        stop.send(()).unwrap();
+        task.await.unwrap();
+    }
 
     #[test]
     fn collision_rotation_preserves_the_old_secret_and_membership() {

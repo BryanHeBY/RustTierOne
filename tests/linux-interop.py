@@ -524,9 +524,20 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     if not all(entry.is_symlink() for entry in (moon_cache, network_cache, settings)):
         raise RuntimeError("the original daemon did not retain the state links for migration")
 
+    expired_files = [peer_cache.parent / name for name in ("123456789a.peer", "123456789b")]
+    unrelated = peer_cache.parent / "migration-notes"
+    old = time.time() - 31 * 24 * 60 * 60
+    for entry in (*expired_files, unrelated):
+        entry.write_bytes(b"test fixture")
+        os.utime(entry, (old, old))
     migrating.rust, migrating.cli = True, rust_cli
     migrating.start(cleanup, args.rusttierd)
     until("restored linked Moon definition", lambda: loaded_moon() == original_moon)
+    if any(entry.exists() for entry in expired_files):
+        raise RuntimeError("the migrating daemon kept expired peer cache files")
+    if not peer_cache.is_file() or unrelated.read_bytes() != b"test fixture":
+        raise RuntimeError("peer cache pruning removed fresh cached state or unrelated files")
+    print("Migration preserved the current peer cache and retired expired caches in both formats", flush=True)
     check_interface(restored_port(), legacy)
     if migrating.request("info")["address"] != original["address"]:
         raise RuntimeError("migration changed the ZeroTier node identity")
