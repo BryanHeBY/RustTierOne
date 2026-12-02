@@ -90,6 +90,8 @@ Set `settings.enableMetrics` to `true` in `local.conf` to export Prometheus clie
 
 If `rusttierctl listnetworks` shows `AUTHENTICATION_REQUIRED`, open the displayed login URL in a browser on the machine running the daemon. The authenticated network API also reports `ssoEnabled`, `authenticationURL`, and `authenticationExpiryTime`. For OIDC, the daemon starts a browser login through a one-time callback at `http://localhost:9993/sso` and renews authorization when the provider supplies a refresh token. If the daemon uses a custom HTTP port, register the corresponding callback URL with the provider. The node requests fresh network configuration once the authorization service accepts the verified ID token. [ZeroTier SSO documentation](https://docs.zerotier.com/sso/)
 
+Place `sso-auth.template.html` in the state directory to customize the browser's `/sso` result page. The template receives the hexadecimal `networkId`, the boolean `isError`, and the human-readable `messageText`. Use `exists("networkId")` to check whether the callback matched a login or `default(networkId, "")` to supply a fallback value. Templates support HTML-escaped variable interpolation and Jinja conditionals, including Inja's `else if` and `##` line statements. The daemon reads the template for each callback and uses the built-in page if the file is unavailable or cannot be rendered. [ZeroTier One 1.16.2 callback handler](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/service/OneService.cpp#L2496)
+
 Embedded hosts can use the `rusttier-oidc` crate with the version 1 challenge from `NetworkConfig::sso`. The host supplies its browser callback and can request updated network configuration through `NodeHandle::request_network_configuration` after a login or refresh.
 
 Use `rusttierctl listmoons` to inspect loaded Moon definitions, `rusttierctl orbit <world-id> <seed-id>` to request a definition from a seed, or `rusttierctl deorbit <world-id>` to remove it. With a signed `.moon` file already under `moons.d`, `rusttierctl orbit <world-id>` loads it directly. The upstream CLI can use the same local Moon API.
@@ -157,6 +159,8 @@ Run it with `--web-app` to compare opt-in app hosting against the original daemo
 Run it with `--metrics` to verify Prometheus metric families, byte counters under live traffic, and read-only metrics tokens against both daemons. The `--tcp-relay` test also verifies that TCP relay bytes are counted separately.
 
 Build `sh tests/build-sso-controller.sh /tmp/rusttier-sso-controller` and pass the path via `--sso-controller` to test both clients against a fixture that sends legacy browser and version 1 OIDC challenges over the ZeroTier wire protocol.
+
+Run with `--sso-template` and use the SSO-enabled original package as `--upstream` to compare custom callback error pages. The `--oidc-controller` case also checks both successful and failed callbacks with a template and the built-in fallback.
 
 Use the same fixture with `--oidc-controller` to run the Rust daemon through HTTPS provider discovery, browser login with PKCE, controller authorization and token refresh. This scenario requires OpenSSL to issue a temporary test certificate and sign test tokens.
 

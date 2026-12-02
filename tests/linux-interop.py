@@ -2052,11 +2052,36 @@ def test_sso_challenges(args, cleanup, root, rust, stock, moon, root_address):
     print("Both daemons reported authenticated SSO challenges from the isolated controller", flush=True)
 
 
+def test_sso_template(args, cleanup, rust, stock):
+    path = "/sso?error=access_denied&error_description=Try+again"
+    for node, binary, expected in ((rust, args.rusttierd, 400), (stock, args.upstream, 500)):
+        node.start(cleanup, binary)
+        until(f"{node.label} management API", lambda: node.request("info"))
+        base = local_http(node, "GET", path, token=None)
+        if base[0] != expected:
+            raise RuntimeError(f"{node.label} callback is unavailable. Use the SSO-enabled upstream package.")
+
+        template = node.home / "sso-auth.template.html"
+        template.write_text(
+            '{% if false %}wrong{% else if isError %}<main>Rejected</main>{% endif %}'
+            '\n## if isError and not exists("networkId")\n<p>{{ messageText }}</p>\n## endif\n',
+            encoding="utf-8",
+        )
+        status, media, body = local_http(node, "GET", path, token=None)
+        if status != expected or not (media or "").startswith("text/html") or "<main>Rejected</main>" not in body:
+            raise RuntimeError(f"{node.label} did not render the customized SSO callback: {status}, {body!r}")
+        if '<p>' not in body or "messageText" in body or "## if" in body or "wrong" in body:
+            raise RuntimeError(f"{node.label} SSO template did not evaluate its line statements or message")
+        if local_http(node, "GET", "/status", token=None)[0] != 401:
+            raise RuntimeError("serving the browser callback affected management authentication")
+    print("Both daemons rendered the configured SSO callback template with the error and message fields", flush=True)
+
+
 def test_oidc_login(directory, args, cleanup, root, rust, moon, root_address):
     import http.client
     import os
     import ssl
-    from urllib.parse import urlsplit
+    from urllib.parse import parse_qs, urlencode, urlsplit
 
     import oidc_provider
 
@@ -2085,11 +2110,14 @@ def test_oidc_login(directory, args, cleanup, root, rust, moon, root_address):
     url = until("controller challenge to expose a browser link", login_url)
     tls = ssl.create_default_context(cafile=provider.certificate)
 
-    def browser_redirect():
+    def authorization_location():
         code, authorize, body = local_http(rust, "GET", urlsplit(url).path, token=None, response_header="Location")
         if code != 303 or not authorize or not authorize.startswith(provider.issuer + "/authorize?"):
             raise RuntimeError(f"unexpected RustTier browser redirect: {code}, {body}")
-        parsed = urlsplit(authorize)
+        return urlsplit(authorize)
+
+    def browser_redirect():
+        parsed = authorization_location()
         connection = http.client.HTTPSConnection(parsed.hostname, parsed.port, context=tls, timeout=5)
         connection.request("GET", parsed.path + "?" + parsed.query)
         response = connection.getresponse()
@@ -2103,20 +2131,39 @@ def test_oidc_login(directory, args, cleanup, root, rust, moon, root_address):
     invalid = browser_redirect()
     if local_http(rust, "GET", "/sso?code=rejected&state=wrong", token=None)[0] != 400 or provider.token_requests:
         raise RuntimeError("a mismatched browser state reached the token endpoint")
-    if local_http(rust, "GET", invalid, token=None)[0] != 502 or provider.central_requests:
+    template = rust.home / "sso-auth.template.html"
+    template.write_text("{% if %}", encoding="utf-8")
+    status, _, body = local_http(rust, "GET", "/sso?state=wrong", token=None)
+    if status != 400 or "login link or callback has expired" not in body:
+        raise RuntimeError("the malformed template displaced the default page")
+    template.write_text(
+        '<main data-network="{{ default(networkId, "") }}">{% if isError %}Failed{% else %}Authorized{% endif %}'
+        ' <p>{{ messageText }}</p></main>',
+        encoding="utf-8",
+    )
+    code, _, body = local_http(rust, "GET", invalid, token=None)
+    if code != 502 or f'<main data-network="{network}">Failed' not in body or provider.central_requests:
         raise RuntimeError("a mismatched ID token nonce reached the authorization service")
     if local_http(rust, "GET", invalid, token=None)[0] != 400:
         raise RuntimeError("the invalid callback remained usable after its first submission")
+    state = parse_qs(authorization_location().query)["state"][0]
+    denied = "/sso?" + urlencode({"state": state, "error": "access_denied", "error_description": "<b>provider text</b>"})
+    code, _, body = local_http(rust, "GET", denied, token=None)
+    if (code != 400 or f'<main data-network="{network}">Failed' not in body
+        or "identity provider declined" not in body or "provider text" in body):
+        raise RuntimeError("the declined callback did not report its matched network and safe error message")
     tampered = browser_redirect()
     if local_http(rust, "GET", tampered, token=None)[0] != 502 or provider.central_requests:
         raise RuntimeError("an ID token with an invalid signature reached the authorization service")
 
     valid = browser_redirect()
-    code, _, body = local_http(rust, "GET", valid, token=None)
-    if code != 200 or "Sign-in complete" not in body or provider.central_requests[:1] != ["fixture-state"]:
+    code, cache, body = local_http(rust, "GET", valid, token=None, response_header="Cache-Control")
+    if (code != 200 or cache != "no-store" or f'<main data-network="{network}">Authorized' not in body
+        or "Sign-in complete" not in body or provider.central_requests[:1] != ["fixture-state"]):
         raise RuntimeError(f"the verified token did not authorize network membership: {code}, {body}")
-    if local_http(rust, "GET", valid, token=None)[0] != 400:
-        raise RuntimeError("a successfully completed callback could be replayed")
+    code, referrer, body = local_http(rust, "GET", valid, token=None, response_header="Referrer-Policy")
+    if code != 400 or referrer != "no-referrer" or '<main data-network="">Failed' not in body:
+        raise RuntimeError("a replayed callback returned context from the completed login")
 
     def renewed():
         config = snapshot()
@@ -2201,6 +2248,9 @@ def test(directory, args, cleanup, nodes):
         return
     if args.web_app:
         test_web_app(args, cleanup, rust, stock, rust_address, stock_address, root_address)
+        return
+    if args.sso_template:
+        test_sso_template(args, cleanup, rust, stock)
         return
 
     if args.physical_paths:
@@ -2438,6 +2488,8 @@ def main():
                           help="test Prometheus metric families, live counters and authentication")
     scenario.add_argument("--sso-controller", type=Path,
                           help="test wire-level SSO challenges with the isolated controller fixture")
+    scenario.add_argument("--sso-template", action="store_true",
+                          help="compare SSO callback templates with the SSO-enabled upstream package")
     scenario.add_argument("--oidc-controller", type=Path,
                           help="test complete PKCE login and token refresh with an isolated OIDC provider")
     scenario.add_argument("--bonding", action="store_true", help="test active-backup failover over two physical links")
@@ -2480,6 +2532,8 @@ def main():
         parser.error("--physical-paths runs a separate test")
     if args.sso_controller and (args.underlay_family != 4 or args.exit_node):
         parser.error("--sso-controller requires an IPv4 underlay and runs separately")
+    if args.sso_template and args.exit_node:
+        parser.error("--sso-template runs a separate test")
     if args.oidc_controller and (args.underlay_family != 4 or args.exit_node):
         parser.error("--oidc-controller requires an IPv4 underlay and runs separately")
     if not args.isolated:

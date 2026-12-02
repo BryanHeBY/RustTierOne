@@ -1,5 +1,9 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -7,6 +11,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
+use minijinja::{Environment, State as TemplateState, Value, context, syntax::SyntaxConfig};
+use regex::Regex;
 use rusttier::{NetworkConfig, NetworkStatus, NodeHandle, OidcChallenge};
 use rusttier_oidc::{Client, PendingLogin, Session};
 use serde::Deserialize;
@@ -17,6 +23,7 @@ use tokio::time::{Instant, sleep};
 
 const ATTEMPT_DURATION: Duration = Duration::from_secs(600);
 const REFRESH_EARLY_MS: u64 = 30_000;
+const TEMPLATE_FILE: &str = "sso-auth.template.html";
 
 #[derive(Clone)]
 pub struct Sso(Arc<Inner>);
@@ -25,6 +32,7 @@ struct Inner {
     node: NodeHandle,
     client: Client,
     base: String,
+    template: PathBuf,
     entries: Mutex<HashMap<u64, Entry>>,
 }
 
@@ -65,11 +73,12 @@ pub struct View {
 }
 
 impl Sso {
-    pub fn new(node: NodeHandle, port: u16) -> Result<Self, rusttier_oidc::Error> {
+    pub fn new(node: NodeHandle, port: u16, home: &FsPath) -> Result<Self, rusttier_oidc::Error> {
         Ok(Self(Arc::new(Inner {
             node,
             client: Client::new()?,
             base: format!("http://localhost:{port}"),
+            template: home.join(TEMPLATE_FILE),
             entries: Mutex::new(HashMap::new()),
         })))
     }
@@ -199,14 +208,18 @@ impl Sso {
         }
     }
 
-    async fn exchange(&self, query: Callback) -> Result<(), BrowserError> {
-        let state = query.state.ok_or(BrowserError::Expired)?;
+    async fn exchange(&self, query: Callback) -> (Option<u64>, Result<(), BrowserError>) {
+        let Some(state) = query.state else {
+            return (None, Err(BrowserError::Expired));
+        };
         let (network, ticket, challenge, pending, mut active) = {
             let mut entries = self.0.entries.lock().unwrap();
-            let (&network, entry) = entries.iter_mut().find(|(_, entry)| {
+            let Some((&network, entry)) = entries.iter_mut().find(|(_, entry)| {
                 entry.created.elapsed() < ATTEMPT_DURATION
                     && matches!(&entry.phase, Phase::Waiting(pending) if pending.matches_state(&state))
-            }).ok_or(BrowserError::Expired)?;
+            }) else {
+                return (None, Err(BrowserError::Expired));
+            };
             let Phase::Waiting(pending) = std::mem::replace(&mut entry.phase, Phase::Exchanging)
             else {
                 unreachable!()
@@ -225,7 +238,7 @@ impl Sso {
                 if self.current_challenge(network).await.as_ref() == Some(&challenge) =>
             {
                 tokio::select! {
-                    _ = active.changed() => return Err(BrowserError::Expired),
+                    _ = active.changed() => return (Some(network), Err(BrowserError::Expired)),
                     result = pending.exchange(&state, code) => result.map_err(BrowserError::Oidc),
                 }
             }
@@ -234,15 +247,17 @@ impl Sso {
         };
         {
             let mut entries = self.0.entries.lock().unwrap();
-            let entry = entries
+            let Some(entry) = entries
                 .get_mut(&network)
                 .filter(|entry| entry.ticket == ticket)
-                .ok_or(BrowserError::Expired)?;
+            else {
+                return (Some(network), Err(BrowserError::Expired));
+            };
             let session = match result {
                 Ok(session) => session,
                 Err(error) => {
                     entry.phase = Phase::Ready;
-                    return Err(error);
+                    return (Some(network), Err(error));
                 }
             };
             let expires_at_ms = session.expires_at_ms();
@@ -262,7 +277,7 @@ impl Sso {
             };
         }
         let _ = self.0.node.request_network_configuration(network).await;
-        Ok(())
+        (Some(network), Ok(()))
     }
 }
 
@@ -351,27 +366,34 @@ async fn login(
     Path((network, ticket)): Path<(String, String)>,
 ) -> Response {
     let Ok(network) = u64::from_str_radix(&network, 16) else {
-        return browser_response(Err(BrowserError::Expired));
+        return BrowserPage::new(Err(BrowserError::Expired)).response(None);
     };
     let preparation = tokio::spawn(async move { sso.prepare(network, &ticket).await }).await;
-    match preparation {
-        Ok(Ok(location)) => private(Redirect::to(&location).into_response()),
-        Ok(Err(error)) => browser_response(Err(error)),
-        Err(_) => browser_response(Err(BrowserError::Busy)),
-    }
+    let error = match preparation {
+        Ok(Ok(location)) => return private(Redirect::to(&location).into_response()),
+        Ok(Err(error)) => error,
+        Err(_) => BrowserError::Busy,
+    };
+    BrowserPage::new(Err(error)).response(None)
 }
 
 async fn callback(
     State(sso): State<Sso>,
     query: Result<Query<Callback>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    let Ok(Query(query)) = query else {
-        return browser_response(Err(BrowserError::Expired));
+    let template = sso.0.template.clone();
+    let (network, result) = match query {
+        Ok(Query(query)) => tokio::spawn(async move { sso.exchange(query).await })
+            .await
+            .unwrap_or((None, Err(BrowserError::Busy))),
+        Err(_) => (None, Err(BrowserError::Expired)),
     };
-    let result = tokio::spawn(async move { sso.exchange(query).await })
+    let page = BrowserPage::new(result);
+    let body = tokio::task::spawn_blocking(move || page.render(&template, network))
         .await
-        .unwrap_or(Err(BrowserError::Busy));
-    browser_response(result)
+        .ok()
+        .flatten();
+    page.response(body)
 }
 
 enum BrowserError {
@@ -381,32 +403,94 @@ enum BrowserError {
     Oidc(rusttier_oidc::Error),
 }
 
-fn browser_response(result: Result<(), BrowserError>) -> Response {
-    let (status, message) = match result {
-        Ok(()) => (StatusCode::OK, "Sign-in complete. You can close this tab."),
-        Err(BrowserError::Expired) => (
-            StatusCode::BAD_REQUEST,
-            "This login link or callback has expired.",
-        ),
-        Err(BrowserError::Busy) => (
-            StatusCode::CONFLICT,
-            "A login request is already in progress.",
-        ),
-        Err(BrowserError::Denied) => (
-            StatusCode::BAD_REQUEST,
-            "The identity provider declined the login.",
-        ),
-        Err(BrowserError::Oidc(error)) => (StatusCode::BAD_GATEWAY, browser_oidc_error(&error)),
-    };
-    private(
-        (
-            status,
-            Html(format!(
-                "<!doctype html><title>RustTier sign-in</title><p>{message}</p>"
-            )),
+#[derive(Clone, Copy)]
+struct BrowserPage {
+    status: StatusCode,
+    message: &'static str,
+}
+
+impl BrowserPage {
+    fn new(result: Result<(), BrowserError>) -> Self {
+        let (status, message) = match result {
+            Ok(()) => (StatusCode::OK, "Sign-in complete. You can close this tab."),
+            Err(BrowserError::Expired) => (
+                StatusCode::BAD_REQUEST,
+                "This login link or callback has expired.",
+            ),
+            Err(BrowserError::Busy) => (
+                StatusCode::CONFLICT,
+                "A login request is already in progress.",
+            ),
+            Err(BrowserError::Denied) => (
+                StatusCode::BAD_REQUEST,
+                "The identity provider declined the login.",
+            ),
+            Err(BrowserError::Oidc(error)) => (StatusCode::BAD_GATEWAY, browser_oidc_error(&error)),
+        };
+        Self { status, message }
+    }
+
+    fn render(self, template: &FsPath, network: Option<u64>) -> Option<String> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(template)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut source = String::new();
+        file.read_to_string(&mut source).ok()?;
+
+        // Inja uses `else if` in both block tags and line statements.
+        static ELSE_IF: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?m)(\{%[-+]?\s*|^[ \t]*##[ \t]*)else[ \t]+if\b")
+                .expect("valid Inja conditional pattern")
+        });
+        let source = ELSE_IF.replace_all(&source, "${1}elif");
+        let mut env = Environment::new();
+        env.set_syntax(
+            SyntaxConfig::builder()
+                .line_statement_prefix("##")
+                .build()
+                .ok()?,
+        );
+        env.set_keep_trailing_newline(true);
+        env.set_fuel(Some(100_000));
+        env.add_function("exists", |state: &TemplateState<'_, '_>, name: &str| {
+            state
+                .lookup(name)
+                .is_some_and(|value| !value.is_undefined())
+        });
+        env.add_function("default", |value: Value, fallback: Value| {
+            if value.is_undefined() {
+                fallback
+            } else {
+                value
+            }
+        });
+        let network_id = network.map_or(Value::UNDEFINED, |id| Value::from(format!("{id:016x}")));
+        env.render_named_str(
+            TEMPLATE_FILE,
+            &source,
+            context! {
+                networkId => network_id,
+                isError => !self.status.is_success(),
+                messageText => self.message,
+            },
         )
-            .into_response(),
-    )
+        .ok()
+    }
+
+    fn response(self, body: Option<String>) -> Response {
+        let body = body.unwrap_or_else(|| {
+            format!(
+                "<!doctype html><title>RustTier sign-in</title><p>{}</p>",
+                self.message
+            )
+        });
+        private((self.status, Html(body)).into_response())
+    }
 }
 
 fn browser_oidc_error(error: &rusttier_oidc::Error) -> &'static str {

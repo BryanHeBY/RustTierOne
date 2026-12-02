@@ -131,7 +131,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         bonding: live.bonding,
         management: management.clone(),
     };
-    let sso = sso::Sso::new(runtime.handle(), port)
+    let sso = sso::Sso::new(runtime.handle(), port, &options.state_dir)
         .inspect_err(|error| eprintln!("rusttierd could not initialize OIDC: {error}"))
         .ok();
     let app = control::router(
