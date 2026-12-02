@@ -239,7 +239,7 @@ def cached_network_config(network, node_id, addresses, default_gateways):
     return b"\n".join(key.encode() + b"=" + escaped(value) for key, value in values.items())
 
 
-def install_exit_network(idtool, root, rust, stock):
+def install_cached_network(idtool, root, rust, stock, exit_routes=False):
     network = "abcde12345000001"
     for node, host in ((root, 3), (stock, 1), (rust, 2)):
         public = node.home / "identity.public"
@@ -248,14 +248,14 @@ def install_exit_network(idtool, root, rust, stock):
             (node.home / "identity.secret").chmod(0o600)
         node_id = public.read_text(encoding="ascii").split(":", 1)[0]
         addresses = [(f"172.25.59.{host}", 24), (f"fd29:34::{host}", 64)]
-        routes = [("0.0.0.0", "172.25.59.1"), ("::", "fd29:34::1")] if node is rust else []
+        routes = [("0.0.0.0", "172.25.59.1"), ("::", "fd29:34::1")] if exit_routes and node is rust else []
         networks = node.home / "networks.d"
         networks.mkdir()
         (networks / f"{network}.conf").write_bytes(cached_network_config(network, node_id, addresses, routes))
     return network
 
 
-def test_exit_node(cleanup, rust, stock, stock_namespace, network):
+def connect_exit_network(cleanup, stock, stock_namespace):
     destination = NetworkNamespace(cleanup, "destination")
     ip("link", "add", "wan-exit", "type", "veth", "peer", "name", "wan-server")
     ip("link", "set", "wan-exit", "netns", str(stock_namespace.pid))
@@ -267,7 +267,11 @@ def test_exit_node(cleanup, rust, stock, stock_namespace, network):
     run(*stock.prefix, "sysctl", "-qw", "net.ipv4.ip_forward=1", "net.ipv6.conf.all.forwarding=1")
     run(*destination.prefix, "ip", "route", "add", "172.25.59.0/24", "via", "198.51.100.1")
     run(*destination.prefix, "ip", "-6", "route", "add", "fd29:34::/64", "via", "2001:db8:717::1")
+    return destination
 
+
+def test_exit_node(cleanup, rust, stock, stock_namespace, network):
+    destination = connect_exit_network(cleanup, stock, stock_namespace)
     stock.join(network)
     client_port = rust.join(network)
     client_tap = client_port["portDeviceName"]
@@ -294,6 +298,54 @@ def test_exit_node(cleanup, rust, stock, stock_namespace, network):
     if any(uses_tap(target) for target, _ in endpoints):
         raise RuntimeError("exit routes remained after leaving")
     print("Stock ZeroTier forwarded IPv4 and IPv6 TCP through the exit routes; disabling allowDefault and leaving both cleaned them up", flush=True)
+
+
+def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, underlay):
+    for node in (root, stock):
+        until(f"{node.label} management API", lambda: node.request("info"))
+    root.join(network)
+    stock_addresses = overlay_addresses(stock.join(network))
+    device = "rusttier-ip"
+    client_addresses = {4: "172.25.59.2", 6: "fd29:34::2"}
+    gateways = [stock_addresses[4], stock_addresses[6]] if args.exit_node else []
+    listen = f"[{underlay}]:{PORT}" if ":" in underlay else f"{underlay}:{PORT}"
+    with (rust.home / "daemon.log").open("w") as output:
+        rust.process = subprocess.Popen(
+            [*rust.prefix, args.ip_port, rust.home, listen, network, *gateways],
+            stdout=output, stderr=subprocess.STDOUT,
+        )
+    cleanup.callback(stop, rust.process)
+
+    def ready():
+        if rust.process.poll() is not None:
+            raise RuntimeError(f"embedded TUN host exited with {rust.process.returncode}")
+        link = run(*rust.prefix, "ip", "link", "show", "dev", device, check=False)
+        return link.returncode == 0 and set(client_addresses.values()).issubset(interface_addresses(rust, device))
+
+    until("caller-owned TUN assignments", ready)
+    link = json.loads(run(*rust.prefix, "ip", "-j", "-d", "link", "show", "dev", device).stdout)[0]
+    if link.get("linkinfo", {}).get("info_data", {}).get("type") != "tun":
+        raise RuntimeError(f"the embedded client did not use an L3 TUN: {link}")
+    for family in (4, 6):
+        until(f"L3 IPv{family} to stock", lambda: ping(rust, stock_addresses[family]))
+        until(f"L3 IPv{family} to Rust", lambda: ping(stock, client_addresses[family]))
+        tcp_round_trip(rust, stock, stock_addresses[family], expected_peer=client_addresses[family])
+        tcp_round_trip(stock, rust, client_addresses[family], expected_peer=stock_addresses[family])
+    print("A caller-owned TUN exchanged IPv4 and IPv6 with a stock ZeroTier TAP using ARP and NDP", flush=True)
+
+    if args.exit_node:
+        destination = connect_exit_network(cleanup, stock, stock_namespace)
+        for family, target in ((4, "198.51.100.5"), (6, "2001:db8:717::5")):
+            route = f"{target}/{'32' if family == 4 else '128'}"
+            run(*rust.prefix, "ip", f"-{family}", "route", "add", route, "dev", device)
+            until(f"routed L3 IPv{family} through the stock gateway", lambda: ping(rust, target))
+            tcp_round_trip(rust, destination, target, expected_peer=client_addresses[family])
+        print("The TUN host sent IPv4 and IPv6 via explicit next hops while controlling its own routes", flush=True)
+
+    stop(rust.process)
+    until("caller-owned TUN removed after host exit", lambda: run(
+        *rust.prefix, "ip", "link", "show", "dev", device, check=False,
+    ).returncode != 0)
 
 
 def test_moon_management(directory, rust, stock, stock_cli, moon_id):
@@ -502,7 +554,10 @@ def test(directory, args, cleanup, nodes):
 
     additional_addresses = ("10.249.20.1",) if args.port_mapping else ()
     moon_id = install_moon(directory, idtool, root, (rust, stock), root_address, additional_addresses)
-    exit_network = install_exit_network(idtool, root, rust, stock) if args.exit_node else None
+    cached_network = (
+        install_cached_network(idtool, root, rust, stock, exit_routes=args.exit_node and not args.ip_port)
+        if args.exit_node or args.ip_port else None
+    )
     root.start(cleanup, args.upstream)
     stock.start(cleanup, args.upstream)
     if args.tcp_relay:
@@ -510,6 +565,9 @@ def test(directory, args, cleanup, nodes):
         return
     if args.port_mapping:
         test_port_mapping(args, cleanup, rust, stock, root, moon_id, root_address)
+        return
+    if args.ip_port:
+        test_ip_port(args, cleanup, rust, stock, root, cached_network, stock_namespace, rust_address)
         return
     rust.start(cleanup, args.rusttierd)
     info = {node: until(f"{node.home.name} management API", lambda: node.request("info"))
@@ -549,8 +607,8 @@ def test(directory, args, cleanup, nodes):
             *node.prefix, "ip", "link", "show", "dev", port["portDeviceName"], check=False,
         ).returncode != 0)
     print(f"RustTierOne and ZeroTier One {UPSTREAM_VERSION} passed IPv4/IPv6 overlay traffic over an IPv{args.underlay_family} underlay, policy changes, and TAP cleanup")
-    if exit_network is not None:
-        test_exit_node(cleanup, rust, stock, stock_namespace, exit_network)
+    if cached_network is not None:
+        test_exit_node(cleanup, rust, stock, stock_namespace, cached_network)
     test_moon_management(directory, rust, stock, stock_cli, moon_id)
 
 
@@ -565,6 +623,7 @@ def main():
     scenario.add_argument("--tcp-relay", type=Path, help="test forced and automatic fallback using an upstream tcp-proxy executable")
     scenario.add_argument("--port-mapping", choices=("nat-pmp", "upnp", "upnp-permanent"),
                           help="test a port mapping protocol and direct packet delivery")
+    scenario.add_argument("--ip-port", type=Path, help="test the caller-owned L3 TUN example")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if (args.tcp_relay or args.port_mapping) and (args.underlay_family != 4 or args.exit_node):
@@ -577,6 +636,8 @@ def main():
     args.rusttierctl = args.rusttierctl.resolve(strict=True)
     if args.tcp_relay:
         args.tcp_relay = args.tcp_relay.resolve(strict=True)
+    if args.ip_port:
+        args.ip_port = args.ip_port.resolve(strict=True)
     nodes = []
     with tempfile.TemporaryDirectory(prefix="rusttier-interop-") as directory:
         try:

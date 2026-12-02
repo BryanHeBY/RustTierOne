@@ -84,6 +84,38 @@ fn frame() -> OwnedFrame {
 }
 
 #[tokio::test]
+async fn ip_port_releases_its_network_binding_with_a_sender_still_alive() {
+    let directory = tempfile::tempdir().unwrap();
+    let (tx, _outgoing) = mpsc::unbounded_channel();
+    let runtime = NodeRuntime::start(
+        DirectoryStateStore::open(directory.path()).unwrap(),
+        HeldEgress(tx),
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let node = runtime.handle();
+    let network = 0xff0a000000000001;
+    let port = node.ip_port(network).await.unwrap();
+    let sender = port.sender();
+    assert_eq!(
+        sender.send(Vec::new()).await.unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert!(
+        matches!(node.frame_port(network).await, Err(RuntimeError::PortInUse(id)) if id == network)
+    );
+    port.shutdown().await.unwrap();
+    assert_eq!(
+        sender.send(Vec::new()).await.unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    let replacement = node.frame_port(network).await.unwrap();
+    drop(replacement);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn membership_and_shutdown_continue_while_wire_send_is_pending() {
     let directory = tempfile::tempdir().unwrap();
     let (tx, mut outgoing) = mpsc::unbounded_channel();

@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
-    Error, EthernetFrame, Host, Moon, NetworkConfig, Node, NodeEvent, NodeId, NodeOptions,
+    Error, EthernetFrame, Host, IpPort, Moon, NetworkConfig, Node, NodeEvent, NodeId, NodeOptions,
     NodeStatus, OutgoingPacket, PeerInfo, PortOperation, StateStore, WirePacket, WireTransport,
 };
 
@@ -247,6 +247,11 @@ impl NodeHandle {
             network,
             port,
         })
+    }
+
+    /// Open an IP port for a caller-owned L3 device or userspace stack.
+    pub async fn ip_port(&self, network: u64) -> Result<IpPort, RuntimeError> {
+        Ok(IpPort::from_frame_port(self.frame_port(network).await?))
     }
 
     pub async fn multicast(

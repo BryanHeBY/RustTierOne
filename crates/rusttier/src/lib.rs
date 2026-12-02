@@ -1,6 +1,7 @@
 //! Safe host interfaces for the vendored ZeroTier One core.
 
 mod host;
+mod ip;
 mod moon;
 mod net;
 mod node;
@@ -12,6 +13,7 @@ pub use host::{
     AddressPrefix, EthernetFrame, Host, ManagedDns, ManagedRoute, NetworkConfig, NetworkStatus,
     NodeEvent, PeerInfo, PeerPath, PeerRole, PortOperation, WirePacket,
 };
+pub use ip::{IpPort, IpSender};
 pub use moon::{Moon, MoonRoot};
 pub use net::is_global_underlay_address;
 pub use node::{Error, Node, NodeId, NodeOptions, NodeStatus};

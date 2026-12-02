@@ -1,0 +1,605 @@
+mod neighbor;
+
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
+
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, MissedTickBehavior};
+
+use crate::{AddressPrefix, FramePort, NetworkConfig, NetworkStatus, OwnedFrame, RuntimeError};
+use neighbor::{
+    ALL_NODES, ARP, ArpMessage, BROADCAST, Discovery, IPV6, IpHeader, Mac, advertise, discovery,
+    frame, link_local, multicast_mac, resolution_group, solicit, unicast_mac,
+};
+
+const QUEUE_CAPACITY: usize = 64;
+const PER_NEIGHBOR_CAPACITY: usize = 8;
+const NEIGHBOR_CAPACITY: usize = 1024;
+const NEIGHBOR_LIFETIME: Duration = Duration::from_secs(120);
+const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_PROBES: u8 = 6;
+type Group = (Mac, u32);
+type Reply = oneshot::Sender<io::Result<()>>;
+
+/// An IP packet endpoint for a caller-owned TUN or userspace IP stack.
+///
+/// The port handles Ethernet neighbor discovery and leaves route selection,
+/// device configuration, and underlay sockets with the caller.
+pub struct IpPort {
+    sender: IpSender,
+    incoming: mpsc::Receiver<Vec<u8>>,
+    configuration: watch::Receiver<Option<NetworkConfig>>,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<Result<(), RuntimeError>>,
+}
+
+impl IpPort {
+    /// Take ownership of a network's frame port and start it on the current Tokio runtime.
+    pub fn from_frame_port(port: FramePort) -> Self {
+        let configuration = port.configuration();
+        let (outgoing, requests) = mpsc::channel(QUEUE_CAPACITY);
+        let (received, incoming) = mpsc::channel(QUEUE_CAPACITY);
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(run(port, requests, received, stopped));
+        Self {
+            sender: IpSender { outgoing },
+            incoming,
+            configuration,
+            stop,
+            task,
+        }
+    }
+
+    pub fn sender(&self) -> IpSender {
+        self.sender.clone()
+    }
+
+    pub fn configuration(&self) -> watch::Receiver<Option<NetworkConfig>> {
+        self.configuration.clone()
+    }
+
+    /// Read the next bare IPv4 or IPv6 packet. This can be canceled safely.
+    pub async fn receive(&mut self) -> Option<Vec<u8>> {
+        self.incoming.recv().await
+    }
+
+    /// Release the multicast subscriptions and its frame port.
+    pub async fn shutdown(self) -> Result<(), RuntimeError> {
+        let _ = self.stop.send(());
+        self.task.await.map_err(io::Error::other)?
+    }
+}
+
+/// A cloneable sender for use alongside the IP port's receive loop.
+#[derive(Clone)]
+pub struct IpSender {
+    outgoing: mpsc::Sender<Command>,
+}
+
+impl IpSender {
+    /// Send a complete IPv4 or IPv6 packet to an on-link destination.
+    pub async fn send(&self, packet: Vec<u8>) -> io::Result<()> {
+        self.request(|reply| {
+            Command::Send(Packet {
+                packet,
+                via: None,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Send a routed IP packet through the caller-selected on-link gateway.
+    pub async fn send_via(&self, packet: Vec<u8>, gateway: IpAddr) -> io::Result<()> {
+        self.request(|reply| {
+            Command::Send(Packet {
+                packet,
+                via: Some(gateway),
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Offer a packet to the bounded queue without waiting for its neighbor.
+    ///
+    /// Use this in a TUN read loop so resolving one destination does not
+    /// stop packets to other destinations. Invalid packets and packets that
+    /// cannot be resolved are dropped. Use `send` or `send_via` for feedback.
+    pub fn enqueue(&self, packet: Vec<u8>, gateway: Option<IpAddr>) -> io::Result<()> {
+        self.outgoing
+            .try_send(Command::Send(Packet {
+                packet,
+                via: gateway,
+                reply: None,
+            }))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                mpsc::error::TrySendError::Closed(_) => io::ErrorKind::BrokenPipe.into(),
+            })
+    }
+
+    /// Subscribe to or leave an IP multicast group on this network.
+    pub async fn multicast(&self, address: IpAddr, subscribe: bool) -> io::Result<()> {
+        if multicast_mac(address).is_none() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.request(|reply| Command::Multicast(address, subscribe, reply))
+            .await
+    }
+
+    async fn request(&self, command: impl FnOnce(Reply) -> Command) -> io::Result<()> {
+        let (reply, result) = oneshot::channel();
+        self.outgoing
+            .send(command(reply))
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        result.await.map_err(|_| io::ErrorKind::BrokenPipe)?
+    }
+}
+
+enum Command {
+    Send(Packet),
+    Multicast(IpAddr, bool, Reply),
+}
+
+struct Packet {
+    packet: Vec<u8>,
+    via: Option<IpAddr>,
+    reply: Option<Reply>,
+}
+
+impl Packet {
+    fn canceled(&self) -> bool {
+        self.reply.as_ref().is_some_and(Reply::is_closed)
+    }
+}
+
+struct Pending {
+    probe: OwnedFrame,
+    retry_at: Instant,
+    attempts: u8,
+    packets: Vec<(Packet, u16)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Link {
+    mac: Mac,
+    addresses: Vec<AddressPrefix>,
+    mtu: usize,
+    broadcast: bool,
+}
+
+impl Link {
+    fn new(config: &NetworkConfig) -> Option<Self> {
+        if config.status != NetworkStatus::Ok {
+            return None;
+        }
+        let mut addresses = config.assigned_addresses.clone();
+        if !addresses
+            .iter()
+            .any(|addr| matches!(addr.address, IpAddr::V6(ip) if ip.is_unicast_link_local()))
+        {
+            addresses.push(AddressPrefix {
+                address: link_local(config.mac).into(),
+                prefix_len: 64,
+            });
+        }
+        Some(Self {
+            mac: config.mac,
+            addresses,
+            mtu: config.mtu as usize,
+            broadcast: config.broadcast_enabled,
+        })
+    }
+
+    fn owns(&self, address: IpAddr) -> bool {
+        self.addresses.iter().any(|entry| entry.address == address)
+    }
+
+    fn is_broadcast(&self, address: IpAddr) -> bool {
+        let IpAddr::V4(address) = address else {
+            return false;
+        };
+        if address == Ipv4Addr::BROADCAST {
+            return true;
+        }
+        self.addresses.iter().any(|entry| {
+            let IpAddr::V4(local) = entry.address else {
+                return false;
+            };
+            if !(1..=30).contains(&entry.prefix_len) {
+                return false;
+            }
+            let host_mask = u32::MAX >> entry.prefix_len;
+            u32::from(address) == (u32::from(local) | host_mask)
+        })
+    }
+
+    fn probe(&self, next: IpAddr, source: IpAddr) -> Option<OwnedFrame> {
+        let source = if self.owns(source) {
+            source
+        } else {
+            self.addresses
+                .iter()
+                .filter(|address| address.address.is_ipv4() == next.is_ipv4())
+                .max_by_key(|address| matching_bits(address.address, next))?
+                .address
+        };
+        match (source, next) {
+            (IpAddr::V4(source_ip), IpAddr::V4(target_ip)) => Some(
+                ArpMessage {
+                    reply: false,
+                    source_mac: self.mac,
+                    source_ip,
+                    target_mac: [0; 6],
+                    target_ip,
+                }
+                .into_frame(),
+            ),
+            (IpAddr::V6(source), IpAddr::V6(next)) => Some(solicit(self.mac, source, next)),
+            _ => None,
+        }
+    }
+}
+
+fn matching_bits(a: IpAddr, b: IpAddr) -> u32 {
+    match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros(),
+        (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b)).leading_zeros(),
+        _ => 0,
+    }
+}
+
+#[derive(Default)]
+struct Adapter {
+    link: Option<Link>,
+    neighbors: HashMap<IpAddr, (Mac, Instant)>,
+    pending: HashMap<IpAddr, Pending>,
+    groups: BTreeSet<IpAddr>,
+    subscribed: BTreeSet<Group>,
+}
+
+async fn run(
+    mut port: FramePort,
+    mut requests: mpsc::Receiver<Command>,
+    received: mpsc::Sender<Vec<u8>>,
+    mut stop: oneshot::Receiver<()>,
+) -> Result<(), RuntimeError> {
+    let mut adapter = Adapter::default();
+    let mut configuration = port.configuration();
+    let mut timer = tokio::time::interval(Duration::from_millis(250));
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let result = async {
+        let initial = configuration.borrow_and_update().as_ref().and_then(Link::new);
+        adapter.configure(initial, &port).await?;
+        loop {
+            tokio::select! {
+                _ = &mut stop => return Ok(()),
+                change = configuration.changed() => {
+                    if change.is_err() { return Ok(()) }
+                    let link = configuration.borrow_and_update().as_ref().and_then(Link::new);
+                    adapter.configure(link, &port).await?;
+                }
+                request = requests.recv() => match request {
+                    Some(Command::Send(packet)) => adapter.send(packet, &port).await,
+                    Some(Command::Multicast(address, subscribe, reply)) => {
+                        if subscribe { adapter.groups.insert(address); } else { adapter.groups.remove(&address); }
+                        let _ = reply.send(adapter.sync_groups(&port).await.map_err(io::Error::other));
+                    }
+                    None => return Ok(()),
+                },
+                packet = port.receive() => {
+                    let Some(packet) = packet else { return Ok(()) };
+                    adapter.receive(packet, &port, &received).await?;
+                }
+                _ = timer.tick(), if !adapter.pending.is_empty() => adapter.retry(&port).await?,
+            }
+        }
+    }.await;
+    for (mac, adi) in adapter.subscribed {
+        let _ = port.multicast(mac, adi, false).await;
+    }
+    result
+}
+
+impl Adapter {
+    async fn configure(
+        &mut self,
+        link: Option<Link>,
+        port: &FramePort,
+    ) -> Result<(), RuntimeError> {
+        if self.link == link {
+            return Ok(());
+        }
+        self.link = link;
+        self.neighbors.clear();
+        for (_, pending) in self.pending.drain() {
+            fail_pending(pending, io::ErrorKind::NetworkUnreachable);
+        }
+        self.sync_groups(port).await
+    }
+
+    async fn sync_groups(&mut self, port: &FramePort) -> Result<(), RuntimeError> {
+        let mut wanted = BTreeSet::new();
+        if let Some(link) = &self.link {
+            wanted.extend(
+                link.addresses
+                    .iter()
+                    .map(|address| resolution_group(address.address)),
+            );
+            wanted.extend(
+                self.groups
+                    .iter()
+                    .filter_map(|address| multicast_mac(*address).map(|mac| (mac, 0))),
+            );
+            wanted.insert((multicast_mac(ALL_NODES.into()).unwrap(), 0));
+            if link.broadcast {
+                wanted.insert((BROADCAST, 0));
+            }
+        }
+        for (mac, adi) in self
+            .subscribed
+            .difference(&wanted)
+            .copied()
+            .collect::<Vec<_>>()
+        {
+            port.multicast(mac, adi, false).await?;
+            self.subscribed.remove(&(mac, adi));
+        }
+        for (mac, adi) in wanted
+            .difference(&self.subscribed)
+            .copied()
+            .collect::<Vec<_>>()
+        {
+            port.multicast(mac, adi, true).await?;
+            self.subscribed.insert((mac, adi));
+        }
+        Ok(())
+    }
+
+    async fn send(&mut self, request: Packet, port: &FramePort) {
+        let Some(link) = &self.link else {
+            fail(request.reply, io::ErrorKind::NotConnected);
+            return;
+        };
+        let Some(header) = IpHeader::parse(&request.packet) else {
+            fail(request.reply, io::ErrorKind::InvalidData);
+            return;
+        };
+        if header.length != request.packet.len() || header.length > link.mtu {
+            fail(request.reply, io::ErrorKind::InvalidData);
+            return;
+        }
+        let hop = request.via.unwrap_or(header.destination);
+        if hop.is_ipv4() != header.destination.is_ipv4() || hop.is_unspecified() {
+            fail(request.reply, io::ErrorKind::InvalidInput);
+            return;
+        }
+        let broadcast = link.is_broadcast(header.destination);
+        let destination = if broadcast {
+            Some(BROADCAST)
+        } else {
+            multicast_mac(header.destination)
+        };
+        if request.via.is_some()
+            && (destination.is_some() || multicast_mac(hop).is_some() || link.is_broadcast(hop))
+        {
+            fail(request.reply, io::ErrorKind::InvalidInput);
+            return;
+        }
+        if broadcast && !link.broadcast {
+            fail(request.reply, io::ErrorKind::PermissionDenied);
+            return;
+        }
+        let now = Instant::now();
+        let destination = destination.or_else(|| {
+            self.neighbors
+                .get(&hop)
+                .filter(|(_, expiry)| *expiry > now)
+                .map(|(mac, _)| *mac)
+        });
+        if let Some(mac) = destination {
+            send_data(port, link.mac, mac, header.ether_type, request).await;
+            return;
+        }
+        let count: usize = self
+            .pending
+            .values()
+            .map(|pending| pending.packets.len())
+            .sum();
+        if count >= QUEUE_CAPACITY {
+            fail(request.reply, io::ErrorKind::WouldBlock);
+            return;
+        }
+        if let Some(pending) = self.pending.get_mut(&hop) {
+            if pending.packets.len() < PER_NEIGHBOR_CAPACITY {
+                pending.packets.push((request, header.ether_type));
+            } else {
+                fail(request.reply, io::ErrorKind::WouldBlock);
+            }
+            return;
+        }
+        let Some(probe) = link.probe(hop, header.source) else {
+            fail(request.reply, io::ErrorKind::AddrNotAvailable);
+            return;
+        };
+        if let Err(error) = port.send(probe.clone()).await {
+            fail(request.reply, io::Error::other(error));
+            return;
+        }
+        self.pending.insert(
+            hop,
+            Pending {
+                probe,
+                retry_at: now + PROBE_INTERVAL,
+                attempts: 1,
+                packets: vec![(request, header.ether_type)],
+            },
+        );
+    }
+
+    async fn retry(&mut self, port: &FramePort) -> Result<(), RuntimeError> {
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        for (address, pending) in &mut self.pending {
+            pending.packets.retain(|(packet, _)| !packet.canceled());
+            if pending.packets.is_empty() {
+                expired.push(*address);
+            } else if now >= pending.retry_at {
+                if pending.attempts == MAX_PROBES {
+                    expired.push(*address);
+                } else {
+                    port.send(pending.probe.clone()).await?;
+                    pending.attempts += 1;
+                    pending.retry_at = now + PROBE_INTERVAL;
+                }
+            }
+        }
+        for address in expired {
+            if let Some(pending) = self.pending.remove(&address) {
+                fail_pending(pending, io::ErrorKind::HostUnreachable);
+            }
+        }
+        Ok(())
+    }
+
+    async fn receive(
+        &mut self,
+        mut packet: OwnedFrame,
+        port: &FramePort,
+        received: &mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), RuntimeError> {
+        let Some(link) = &self.link else {
+            return Ok(());
+        };
+        if packet.vlan_id != 0
+            || packet.source == link.mac
+            || !unicast_mac(packet.source)
+            || (packet.destination != link.mac && packet.destination[0] & 1 == 0)
+        {
+            return Ok(());
+        }
+        let local = link.mac;
+        if packet.ether_type == ARP {
+            let Some(arp) = ArpMessage::parse(&packet.payload) else {
+                return Ok(());
+            };
+            if arp.source_mac != packet.source || !link.owns(arp.target_ip.into()) {
+                return Ok(());
+            }
+            if arp.reply {
+                if arp.target_mac == local && self.pending.contains_key(&arp.source_ip.into()) {
+                    self.resolved(arp.source_ip.into(), local, arp.source_mac, port)
+                        .await;
+                }
+            } else {
+                if !arp.source_ip.is_unspecified()
+                    && !arp.source_ip.is_multicast()
+                    && !link.is_broadcast(arp.source_ip.into())
+                {
+                    self.resolved(arp.source_ip.into(), local, arp.source_mac, port)
+                        .await;
+                }
+                port.send(
+                    ArpMessage {
+                        reply: true,
+                        source_mac: local,
+                        source_ip: arp.target_ip,
+                        target_mac: arp.source_mac,
+                        target_ip: arp.source_ip,
+                    }
+                    .into_frame(),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        let Some(header) = IpHeader::parse(&packet.payload) else {
+            return Ok(());
+        };
+        if header.ether_type != packet.ether_type || header.length > link.mtu {
+            return Ok(());
+        }
+        packet.payload.truncate(header.length);
+        if packet.ether_type == IPV6
+            && let Some(message) = discovery(&packet.payload)
+        {
+            match message {
+                Some(Discovery::Solicitation {
+                    source,
+                    target,
+                    source_mac,
+                }) if link.owns(target.into())
+                    && source_mac.is_none_or(|mac| mac == packet.source) =>
+                {
+                    if !source.is_unspecified() && source_mac.is_some() {
+                        self.resolved(source.into(), local, packet.source, port)
+                            .await;
+                    }
+                    port.send(advertise(local, packet.source, target, source))
+                        .await?;
+                }
+                Some(Discovery::Advertisement {
+                    target,
+                    target_mac,
+                    solicited: true,
+                }) if target_mac == packet.source
+                    && link.owns(header.destination)
+                    && self.pending.contains_key(&target.into()) =>
+                {
+                    self.resolved(target.into(), local, target_mac, port).await;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        let _ = received.try_send(packet.payload);
+        Ok(())
+    }
+
+    async fn resolved(&mut self, address: IpAddr, local: Mac, remote: Mac, port: &FramePort) {
+        if self.neighbors.len() >= NEIGHBOR_CAPACITY
+            && let Some(oldest) = self
+                .neighbors
+                .iter()
+                .min_by_key(|(_, (_, expiry))| *expiry)
+                .map(|(ip, _)| *ip)
+        {
+            self.neighbors.remove(&oldest);
+        }
+        self.neighbors
+            .insert(address, (remote, Instant::now() + NEIGHBOR_LIFETIME));
+        if let Some(pending) = self.pending.remove(&address) {
+            for (packet, ether_type) in pending.packets {
+                send_data(port, local, remote, ether_type, packet).await;
+            }
+        }
+    }
+}
+
+async fn send_data(port: &FramePort, source: Mac, destination: Mac, protocol: u16, packet: Packet) {
+    if !packet.canceled() {
+        let result = port
+            .send(frame(source, destination, protocol, packet.packet))
+            .await;
+        if let Some(reply) = packet.reply {
+            let _ = reply.send(result.map_err(io::Error::other));
+        }
+    }
+}
+
+fn fail(reply: Option<Reply>, error: impl Into<io::Error>) {
+    if let Some(reply) = reply {
+        let _ = reply.send(Err(error.into()));
+    }
+}
+
+fn fail_pending(pending: Pending, kind: io::ErrorKind) {
+    for (packet, _) in pending.packets {
+        fail(packet.reply, kind);
+    }
+}

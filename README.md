@@ -8,6 +8,10 @@ The initial native build supports Linux with a Rust toolchain, a C++17 compiler,
 
 The `rusttier` crate provides a single-owner native node and an async `NodeRuntime`. The caller supplies a `WireTransport` and a state store. A `FramePort` delivers Ethernet frames and network configuration updates for a joined network.
 
+Hosts with an existing L3 TUN can open an `IpPort` with `NodeHandle::ip_port`. It resolves IPv4 neighbors with ARP and IPv6 neighbors with NDP. Clone its `IpSender` for the TUN read loop and call `enqueue` with each packet and its optional next hop. This keeps the read loop moving while the port resolves a neighbor. Use `IpPort::receive` to write packets back to the TUN. The caller still owns the device, routes, DNS, and physical UDP sockets. The [TUN host example](crates/rusttier/examples/tun-client.rs) uses a caller-supplied Tokio UDP socket and a Linux TUN.
+
+For MeowZ, dispatch ZeroTier-bound packets from the existing TUN receive loop and send received overlay packets through the existing device writer. Provide complete IP packets and use the existing virtio-net normalization path when offload is enabled. Observe `IpPort::configuration` so MeowZ can apply assigned overlay addresses and the MTU according to its routing policy.
+
 Run `cargo test -p rusttier -- --ignored` to exercise the caller-owned UDP transport over real loopback sockets.
 
 Run the upstream self-test against the vendored core with the pinned source archive linked in [UPSTREAM.md](vendor/zerotier-one/UPSTREAM.md). The test script verifies the archive and extracts the test and its support headers into a temporary build directory. Its TCP and UDP cases use loopback port 60002.
@@ -60,6 +64,8 @@ Pass `--exit-node` to also test IPv4 and IPv6 TCP forwarding through the upstrea
 Run a separate relay test with `--tcp-relay /path/to/tcp-proxy`, using the relay executable built from the pinned upstream source. This case uses `nft` in the isolated client namespace. It verifies forced relay, automatic fallback when the firewall blocks UDP, and the return to direct UDP when the firewall rule is removed.
 
 Run the interop test with `--port-mapping nat-pmp`, `--port-mapping upnp`, or `--port-mapping upnp-permanent` to exercise isolated gateways. These cases use `nft` and `sysctl` in the private network namespace to forward the advertised port and verify direct traffic from the original client.
+
+Build the embedded host with `cargo build -p rusttier --example tun-client` and run the interop test with `--ip-port target/debug/examples/tun-client`. This exercises ARP and NDP with a stock ZeroTier TAP and sends IPv4 and IPv6 ICMP and TCP through the caller-owned TUN. Add `--exit-node` to test explicit next hops through the stock gateway.
 
 ## License
 
