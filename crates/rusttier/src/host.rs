@@ -1,0 +1,210 @@
+use std::ffi::{CStr, c_char};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+
+use rusttier_sys as ffi;
+
+use crate::net;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetworkStatus {
+    RequestingConfiguration,
+    Ok,
+    AccessDenied,
+    NotFound,
+    PortError,
+    ClientTooOld,
+    AuthenticationRequired,
+    Unknown(u32),
+}
+
+impl From<ffi::ZT_VirtualNetworkStatus> for NetworkStatus {
+    fn from(status: ffi::ZT_VirtualNetworkStatus) -> Self {
+        match status {
+            ffi::ZT_NETWORK_STATUS_REQUESTING_CONFIGURATION => Self::RequestingConfiguration,
+            ffi::ZT_NETWORK_STATUS_OK => Self::Ok,
+            ffi::ZT_NETWORK_STATUS_ACCESS_DENIED => Self::AccessDenied,
+            ffi::ZT_NETWORK_STATUS_NOT_FOUND => Self::NotFound,
+            ffi::ZT_NETWORK_STATUS_PORT_ERROR => Self::PortError,
+            ffi::ZT_NETWORK_STATUS_CLIENT_TOO_OLD => Self::ClientTooOld,
+            ffi::ZT_NETWORK_STATUS_AUTHENTICATION_REQUIRED => Self::AuthenticationRequired,
+            value => Self::Unknown(value),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AddressPrefix {
+    pub address: IpAddr,
+    pub prefix_len: u8,
+}
+
+impl AddressPrefix {
+    fn from_native(address: &ffi::sockaddr_storage) -> Option<Self> {
+        let address = net::from_native(address)?;
+        let limit = if address.is_ipv4() { 32 } else { 128 };
+        (address.port() <= limit).then(|| Self {
+            address: address.ip(),
+            prefix_len: address.port() as u8,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagedRoute {
+    pub target: AddressPrefix,
+    pub via: Option<IpAddr>,
+    pub flags: u16,
+    pub metric: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagedDns {
+    pub domain: String,
+    pub servers: Vec<IpAddr>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetworkConfig {
+    pub id: u64,
+    pub mac: [u8; 6],
+    pub name: String,
+    pub status: NetworkStatus,
+    pub public: bool,
+    pub mtu: u32,
+    pub dhcp: bool,
+    pub bridge: bool,
+    pub broadcast_enabled: bool,
+    pub port_error: i32,
+    pub revision: u64,
+    pub assigned_addresses: Vec<AddressPrefix>,
+    pub routes: Vec<ManagedRoute>,
+    pub dns: ManagedDns,
+    pub authentication_url: String,
+}
+
+impl NetworkConfig {
+    pub(crate) fn from_native(config: &ffi::ZT_VirtualNetworkConfig) -> Self {
+        let addresses = &config.assignedAddresses;
+        let routes = &config.routes;
+        Self {
+            id: config.nwid,
+            mac: decode_mac(config.mac),
+            name: native_string(&config.name),
+            status: config.status.into(),
+            public: config.type_ == ffi::ZT_NETWORK_TYPE_PUBLIC,
+            mtu: config.mtu,
+            dhcp: config.dhcp != 0,
+            bridge: config.bridge != 0,
+            broadcast_enabled: config.broadcastEnabled != 0,
+            port_error: config.portError,
+            revision: config.netconfRevision as _,
+            assigned_addresses: addresses
+                [..addresses.len().min(config.assignedAddressCount as usize)]
+                .iter()
+                .filter_map(AddressPrefix::from_native)
+                .collect(),
+            routes: routes[..routes.len().min(config.routeCount as usize)]
+                .iter()
+                .filter_map(|route| {
+                    Some(ManagedRoute {
+                        target: AddressPrefix::from_native(&route.target)?,
+                        via: net::from_native(&route.via).map(|address| address.ip()),
+                        flags: route.flags,
+                        metric: route.metric,
+                    })
+                })
+                .collect(),
+            dns: ManagedDns {
+                domain: native_string(&config.dns.domain),
+                servers: config
+                    .dns
+                    .server_addr
+                    .iter()
+                    .filter_map(|server| net::from_native(server).map(|address| address.ip()))
+                    .collect(),
+            },
+            authentication_url: native_string(&config.authenticationURL),
+        }
+    }
+}
+
+fn native_string(value: &[c_char]) -> String {
+    // SAFETY: c_char is one byte wide and all bit patterns are valid u8.
+    let bytes = unsafe { std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), value.len()) };
+    match CStr::from_bytes_until_nul(bytes) {
+        Ok(value) => value.to_string_lossy().into_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+pub(crate) fn decode_mac(value: u64) -> [u8; 6] {
+    let [_, _, a, b, c, d, e, f] = value.to_be_bytes();
+    [a, b, c, d, e, f]
+}
+
+pub(crate) fn encode_mac([a, b, c, d, e, f]: [u8; 6]) -> u64 {
+    u64::from_be_bytes([0, 0, a, b, c, d, e, f])
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortOperation {
+    Up,
+    Update,
+    Down,
+    Destroy,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NodeEvent {
+    Up,
+    Online,
+    Offline,
+    Down,
+    IdentityCollision,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WirePacket<'a> {
+    /// Native socket identifier, with -1 selecting an available socket.
+    pub socket: i64,
+    pub remote: SocketAddr,
+    pub ttl: u32,
+    pub payload: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EthernetFrame<'a> {
+    pub source: [u8; 6],
+    pub destination: [u8; 6],
+    pub ether_type: u16,
+    /// The native frame's VLAN identifier. Zero denotes an untagged frame.
+    pub vlan_id: u16,
+    pub payload: &'a [u8],
+}
+
+/// Synchronous callbacks on the node's owner thread. Borrowed bytes are valid
+/// for the duration of the callback. Implementations using async I/O should
+/// enqueue owned data and return immediately.
+pub trait Host {
+    fn send_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()>;
+    fn deliver_frame(&mut self, network: u64, frame: EthernetFrame<'_>);
+    fn configure_port(&mut self, operation: PortOperation, config: NetworkConfig)
+    -> io::Result<()>;
+
+    fn on_event(&mut self, _event: NodeEvent) {}
+}
+
+pub(crate) struct Detached;
+
+impl Host for Detached {
+    fn send_wire(&mut self, _: WirePacket<'_>) -> io::Result<()> {
+        Err(io::ErrorKind::NotConnected.into())
+    }
+
+    fn deliver_frame(&mut self, _: u64, _: EthernetFrame<'_>) {}
+
+    fn configure_port(&mut self, _: PortOperation, _: NetworkConfig) -> io::Result<()> {
+        Err(io::ErrorKind::NotConnected.into())
+    }
+}

@@ -1,9 +1,15 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusttier::{DirectoryStateStore, Error, Node, NodeOptions, StateKey, StateStore};
+use rusttier::{
+    DirectoryStateStore, Error, EthernetFrame, Host, NetworkConfig, NetworkStatus, Node,
+    NodeOptions, PortOperation, StateKey, StateStore, WirePacket,
+};
 
 struct MemoryStore<'a>(&'a mut HashMap<StateKey, Vec<u8>>);
 
@@ -115,4 +121,63 @@ fn failed_identity_read_never_writes_replacement_state() {
         _ => panic!("expected a state error"),
     }
     assert_eq!(store.saved, 0);
+}
+
+#[derive(Default)]
+struct HostObserved {
+    wire: Vec<SocketAddr>,
+    ports: Vec<(PortOperation, NetworkConfig)>,
+}
+
+struct RecordingHost(Rc<RefCell<HostObserved>>);
+
+impl Host for RecordingHost {
+    fn send_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()> {
+        self.0.borrow_mut().wire.push(packet.remote);
+        Ok(())
+    }
+
+    fn deliver_frame(&mut self, _: u64, _: EthernetFrame<'_>) {}
+
+    fn configure_port(
+        &mut self,
+        operation: PortOperation,
+        config: NetworkConfig,
+    ) -> io::Result<()> {
+        self.0.borrow_mut().ports.push((operation, config));
+        Ok(())
+    }
+}
+
+#[test]
+fn drives_network_membership_and_native_timers_with_a_rust_host() {
+    let observed = Rc::new(RefCell::new(HostObserved::default()));
+    let mut storage = HashMap::new();
+    let now = now_ms();
+    let mut node = Node::with_host(
+        MemoryStore(&mut storage),
+        RecordingHost(observed.clone()),
+        NodeOptions::default(),
+        now,
+    )
+    .unwrap();
+
+    let network = 0x123456789a000001;
+    node.join(network).unwrap();
+    let config = node.network(network).unwrap();
+    assert_eq!(config.id, network);
+    assert_eq!(config.status, NetworkStatus::RequestingConfiguration);
+    assert_eq!(observed.borrow().ports[0].0, PortOperation::Up);
+    let deadline = node.background_tasks(now).unwrap();
+    assert!(deadline > now);
+    assert!(!observed.borrow().wire.is_empty());
+
+    node.leave(network).unwrap();
+    assert!(node.network(network).is_none());
+    assert_eq!(
+        observed.borrow().ports.last().unwrap().0,
+        PortOperation::Destroy
+    );
+    drop(node);
+    assert!(!storage.contains_key(&StateKey::Network(network)));
 }

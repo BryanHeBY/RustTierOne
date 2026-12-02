@@ -253,6 +253,7 @@ dependencies = [
 name = "rusttier"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rusttier-sys",
  "tempfile",
 ]
