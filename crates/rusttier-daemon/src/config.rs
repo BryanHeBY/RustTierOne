@@ -46,6 +46,7 @@ pub struct Settings {
     pub primary_port: Option<u16>,
     pub enable_metrics: bool,
     pub enable_web_server: bool,
+    pub vault: Option<crate::vault::Settings>,
     allow_management_from: Option<Vec<String>>,
     allow_secondary_port: Option<bool>,
     secondary_port: u16,

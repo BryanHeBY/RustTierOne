@@ -70,6 +70,10 @@ Run `rusttierd -d <state-directory>` to start a detached process. The launcher r
 
 When the core reports a fatal identity collision, `rusttierd` saves the old key as `identity.secret.saved_after_collision`, starts with a new identity, and rejoins saved networks. Private networks may require a controller to authorize the new address. Embedded hosts can wait for the runtime to stop with `NodeHandle::wait_for_stop` and read the error from `NodeRuntime::shutdown`. [ZeroTier One 1.16.2 identity recovery](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/one.cpp#L2057)
 
+For Vault-backed identity storage, set `settings.vault.vaultURL` and `settings.vault.vaultToken` in `local.conf`. `VAULT_ADDR`, `VAULT_TOKEN`, and `VAULT_PATH` override the corresponding file values. Give each node a dedicated KV v1 or cubbyhole record. The default path is `cubbyhole/zerotier`, and `settings.vault.vaultPath` selects a different path. Vault settings take effect at daemon startup. [Vault KV v1 API](https://developer.hashicorp.com/vault/api-docs/secret/kv/kv-v1)
+
+The daemon reads the identity before starting the native node. It writes the public and private fields together and verifies the record before retiring matching local identity files. When Vault is temporarily unavailable, a valid existing local key can keep the node running. A Vault-only node requires its remote key to start. Conflicting identities stop startup and keep both keys. Management responses and `rusttierctl dump` omit the configured Vault token.
+
 The daemon uses `/dev/net/tun` and `CAP_NET_ADMIN` to create a Linux TAP interface for each authorized network. It reconciles assigned addresses, routes, and multicast subscriptions. `allowManaged` controls address and route installation, and `allowGlobal` opts into globally scoped prefixes. With `allowDefault` enabled, a controller-provided default route is installed as two `/1` routes while the node is online. Device-bound UDP can still use the physical default route, and more-specific LAN routes retain priority. Settings are stored in `networks.d/<network-id>.local.conf`. Use `--headless` for control-only operation without host interfaces.
 
 For Ethernet bridging, the controller designates the RustTier member as an active bridge. The `bridge` field in `rusttierctl listnetworks --json` reports this permission. Attach the TAP and the LAN interface to a Linux bridge. For manually managed addresses, set `allowManaged=false` on the network and assign the addresses to the bridge device. [ZeroTier Layer 2 bridge setup](https://docs.zerotier.com/bridging/)
@@ -217,6 +221,8 @@ Pass `--multicore` to check two real TAP queues, worker affinity on the CPUs gra
 Pass `--state-migration` to start with the original daemon and hand its state directory to RustTier. The test checks the node identity, saved membership, Moon definition, managed address policy, legacy TAP name, and fallback when that name is occupied. It loads the membership, Moon, and policy through symbolic links to existing files.
 
 Pass `--daemon-lifecycle` to check background launch against the original daemon. The test verifies readiness, startup error propagation, PID and port discovery, exclusive state ownership, recovery after a forced exit, Unix signals, and cleanup of a stalled management request and a real TAP.
+
+After building the workspace, run `python3 tests/vault-identity.py` to exercise identity migration and restart against a KV v1 fixture on private loopback. It also checks failed writes, conflicting identities, local fallback, and credential redaction.
 
 Pass `--daemon-user <account>` to verify the real process credentials, retained network capabilities, TAP traffic with the original client, and state across daemon restarts. Use an existing non-root account. An unprivileged test launcher needs `getsubids` and subordinate UID/GID ranges that can map the account's IDs in the test namespace.
 

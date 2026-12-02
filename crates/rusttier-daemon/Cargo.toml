@@ -35,6 +35,7 @@ netlink-sys = "0.8"
 nix = { version = "0.31", features = ["process", "user"] }
 percent-encoding = "2"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 route_manager = { version = "0.2", features = ["async"] }
 rustix = { version = "1", features = ["fs", "thread"] }
 rusttier = { path = "../rusttier" }
@@ -49,3 +50,4 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi
 tower = { version = "0.5", features = ["util"] }
 tun-rs = { version = "2.8", features = ["async_tokio"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
+zeroize = "1"

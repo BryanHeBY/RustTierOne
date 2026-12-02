@@ -168,6 +168,7 @@ async fn status(State(control): State<Control>) -> Result {
     let status = control.node.status().await.map_err(node_error)?;
     let topology = control.node.topology_status().await.map_err(node_error)?;
     let mut config = control.local_config.lock().await.clone();
+    crate::vault::redact(&mut config);
     let mut settings = match config.remove("settings") {
         Some(Value::Object(settings)) => settings,
         _ => Map::new(),
@@ -218,7 +219,9 @@ fn health_json(online: bool, (major, minor, revision): (i32, i32, i32)) -> Value
 }
 
 async fn configuration(State(control): State<Control>) -> Json<Value> {
-    Json(Value::Object(control.local_config.lock().await.clone()))
+    let mut config = control.local_config.lock().await.clone();
+    crate::vault::redact(&mut config);
+    Json(Value::Object(config))
 }
 
 async fn update_settings(State(control): State<Control>, body: Bytes) -> Result {

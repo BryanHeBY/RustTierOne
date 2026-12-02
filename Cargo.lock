@@ -2553,6 +2553,7 @@ dependencies = [
  "nix 0.31.4",
  "percent-encoding",
  "regex",
+ "reqwest",
  "route_manager",
  "rustix",
  "rusttier",
@@ -2567,6 +2568,7 @@ dependencies = [
  "tower",
  "tun-rs",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]

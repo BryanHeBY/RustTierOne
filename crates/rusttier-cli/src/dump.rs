@@ -29,13 +29,23 @@ pub async fn export(
             .body(Full::default())?;
         query(client, request).await
     };
-    let (status, networks, peers) = tokio::time::timeout(Duration::from_secs(10), async {
+    let (mut status, networks, peers) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::try_join!(get("/status"), get("/network"), get("/peer"))
     })
     .await??;
+    redact_vault_token(&mut status, "/config/settings/vault");
     let config_path = state_dir.join("local.conf");
     let config = match fs::read_to_string(&config_path) {
-        Ok(config) => Some(config),
+        Ok(config) => Some(match serde_json::from_str::<Value>(&config) {
+            Ok(mut parsed) => {
+                if redact_vault_token(&mut parsed, "/settings/vault") {
+                    serde_json::to_string_pretty(&parsed)?
+                } else {
+                    config
+                }
+            }
+            Err(_) => "local.conf could not be parsed".into(),
+        }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(format!("could not read {}: {error}", config_path.display()).into());
@@ -65,6 +75,13 @@ pub async fn export(
         write_report(&mut io::stdout().lock(), &report, json_output)?;
     }
     Ok(())
+}
+
+fn redact_vault_token(value: &mut Value, path: &str) -> bool {
+    value
+        .pointer_mut(path)
+        .and_then(Value::as_object_mut)
+        .is_some_and(|vault| vault.remove("vaultToken").is_some())
 }
 
 fn write_report(

@@ -11,6 +11,7 @@ mod reload;
 mod routes;
 mod sso;
 mod tap;
+mod vault;
 mod web;
 mod wire;
 
@@ -114,9 +115,43 @@ async fn run(
     let (stop, shutdown) = watch::channel(false);
     let daemon = async {
         while !*shutdown.borrow() {
-            match run_session(options, home, store.try_clone()?, startup, shutdown.clone()).await {
+            let discovery = lifecycle::RuntimeFiles::claim(home)?;
+            startup.attach_log(home)?;
+            let config = config::LocalConfig::load(home)
+                .map_err(|error| format!("could not read local.conf: {error}"))?;
+            let vault = vault::Vault::configure(config.0.settings.vault.as_ref())?;
+            let identity = match &vault {
+                Some(vault) => vault.prepare(&mut store).await?,
+                None => None,
+            };
+            let session_store = vault::SessionStore {
+                disk: store.try_clone()?,
+                identity: identity.clone(),
+            };
+            match run_session(
+                options,
+                home,
+                session_store,
+                config,
+                discovery,
+                startup,
+                shutdown.clone(),
+            )
+            .await
+            {
                 Err(error) if lifecycle::is_identity_collision(error.as_ref()) => {
-                    lifecycle::backup_colliding_identity(home, &mut store)?;
+                    match (vault, identity) {
+                        (Some(vault), Some(identity)) => {
+                            vault.replace_colliding_identity(home, &identity).await?
+                        }
+                        (Some(_), None) => {
+                            return Err(io::Error::other(
+                                "cannot rotate an identity while Vault is unavailable",
+                            )
+                            .into());
+                        }
+                        (None, _) => lifecycle::backup_colliding_identity(home, &mut store)?,
+                    }
                     eprintln!("rusttierd saved the colliding identity and retired it");
                 }
                 result => return result,
@@ -149,15 +184,16 @@ async fn run(
 async fn run_session(
     options: &Options,
     home: &Path,
-    store: DirectoryStateStore,
+    store: vault::SessionStore,
+    (local_config, source_config): (
+        config::LocalConfig,
+        serde_json::Map<String, serde_json::Value>,
+    ),
+    discovery: lifecycle::RuntimeFiles<'_>,
     startup: &mut lifecycle::Startup,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error>> {
-    let discovery = lifecycle::RuntimeFiles::claim(home)?;
-    startup.attach_log(home)?;
     let policies = policy::NetworkPolicies::open(home)?;
-    let (local_config, source_config) = config::LocalConfig::load(home)
-        .map_err(|error| format!("could not read local.conf: {error}"))?;
     let live = reload::LiveSettings::parse(&local_config, home, options.bind)?;
     let source = Arc::new(Mutex::new(source_config));
     let settings = &local_config.settings;
