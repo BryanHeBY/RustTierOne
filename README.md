@@ -102,6 +102,8 @@ Run it with `--bonding-custom` to test a named default profile and a peer-specif
 
 Run it with `--bonding-policy broadcast`, `--bonding-policy balance-rr`, `--bonding-policy balance-xor`, or `--bonding-policy balance-aware` to check how each policy sends UDP traffic on two physical links. The test compares on-wire packet IDs for broadcast, counts round-robin bursts, verifies per-flow link selection for both balancing policies, and repeats the traffic after taking one interface down.
 
+Run it with `--bonding-quality` to test latency-based migration with both links up. This case needs `tc` and the Linux `netem` queue discipline. It adds delay to one link, checks established and new UDP flows on the other, then removes the delay and verifies that the recovered link carries new flows again.
+
 ## License
 
 Original RustTier code is [Apache-2.0](LICENSE). The [vendored ZeroTier One snapshot](vendor/zerotier-one/UPSTREAM.md) retains the upstream MPL-2.0 terms and the original notices for its third-party code.

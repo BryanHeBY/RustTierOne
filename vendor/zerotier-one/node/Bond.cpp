@@ -569,7 +569,7 @@ void Bond::recordOutgoingPacket(const SharedPtr<Path>& path, uint64_t packetId, 
 	}
 }
 
-void Bond::recordIncomingPacket(const SharedPtr<Path>& path, uint64_t packetId, uint16_t payloadLength, Packet::Verb verb, int32_t flowId, int64_t now)
+void Bond::recordIncomingPacket(const SharedPtr<Path>& path, uint64_t packetId, uint16_t payloadLength, Packet::Verb verb, int32_t flowId, int64_t now, uint64_t echoReplyId)
 {
 	bool isFrame = (verb == Packet::Packet::VERB_ECHO || verb == Packet::VERB_FRAME || verb == Packet::VERB_EXT_FRAME);
 	bool shouldRecord = (packetId & (ZT_QOS_ACK_DIVISOR - 1) && (verb != Packet::VERB_ACK) && (verb != Packet::VERB_QOS_MEASUREMENT));
@@ -577,6 +577,14 @@ void Bond::recordIncomingPacket(const SharedPtr<Path>& path, uint64_t packetId, 
 	int pathIdx = getNominatedPathIdx(path);
 	if (pathIdx == ZT_MAX_PEER_NETWORK_PATHS) {
 		return;
+	}
+	auto& nominated = _paths[pathIdx];
+	if (echoReplyId && nominated.echoSentAt && nominated.echoId == echoReplyId) {
+		const int64_t elapsed = now - nominated.echoSentAt;
+		if (elapsed >= 0 && elapsed / 2 <= UINT16_MAX) {
+			nominated.latencySamples.push(elapsed / 2);
+		}
+		nominated.echoSentAt = 0;
 	}
 	// Take note of the time that this previously-dead path received a packet
 	if (! _paths[pathIdx].alive) {
@@ -687,7 +695,7 @@ int32_t Bond::generateQoSPacket(int pathIdx, int64_t now, char* qosBuffer)
 	return len;
 }
 
-bool Bond::assignFlowToBondedPath(SharedPtr<Flow>& flow, int64_t now)
+bool Bond::assignFlowToBondedPath(SharedPtr<Flow>& flow, int64_t now, bool avoidDegraded)
 {
 	if (! _numBondedPaths) {
 		debug("unable to assign flow %x (bond has no links)", flow->id);
@@ -708,14 +716,16 @@ bool Bond::assignFlowToBondedPath(SharedPtr<Flow>& flow, int64_t now)
 		for (unsigned int offset = 0; offset < _numBondedPaths; ++offset) {
 			const unsigned int index = _realIdxMap[(start + offset) % _numBondedPaths];
 			const auto& path = _paths[index];
-			if (! path.p || ! path.eligible) {
+			if (! path.p || ! path.eligible || (avoidDegraded && path.shouldAvoid)) {
 				continue;
 			}
 			if (! path.shouldAvoid && capacityThreshold <= path.relativeLinkCapacity) {
 				selected = index;
 				break;
 			}
-			if (best == ZT_MAX_PEER_NETWORK_PATHS || path.relativeQuality > _paths[best].relativeQuality) {
+			if (best == ZT_MAX_PEER_NETWORK_PATHS
+				|| (! path.shouldAvoid && _paths[best].shouldAvoid)
+				|| (path.shouldAvoid == _paths[best].shouldAvoid && path.relativeQuality > _paths[best].relativeQuality)) {
 				best = index;
 			}
 		}
@@ -990,6 +1000,11 @@ void Bond::processBackgroundBondTasks(void* tPtr, int64_t now)
 					if ((_peer->remoteVersionProtocol() >= 5) && (! ((_peer->remoteVersionMajor() == 1) && (_peer->remoteVersionMinor() == 1) && (_peer->remoteVersionRevision() == 0)))) {
 						Packet outp(_peer->address(), RR->identity.address(), Packet::VERB_ECHO);	// ECHO (this is our bond's heartbeat)
 						outp.armor(_peer->key(), true, false, _peer->aesKeysIfSupported(), _peer->identity());
+						if (_policy == ZT_BOND_POLICY_BALANCE_AWARE
+							&& (! _paths[i].echoSentAt || (now - _paths[i].echoSentAt) >= _failoverInterval)) {
+							_paths[i].echoId = outp.packetId();
+							_paths[i].echoSentAt = now;
+						}
 						RR->node->expectReplyTo(outp.packetId());
 						RR->node->putPacket(tPtr, _paths[i].p->localSocket(), _paths[i].p->address(), outp.data(), outp.size());
 						_paths[i].p->_lastOut = now;
@@ -1350,7 +1365,11 @@ void Bond::estimatePathQuality(int64_t now)
 
 		absoluteQuality[i] = 0;
 		totQuality = 0;
-		// Normalize raw observations according to sane limits and/or user specified values
+		if (_paths[i].latencySamples.count() >= ZT_QOS_SHORTTERM_SAMPLE_WIN_MIN_REQ_SIZE) {
+			_paths[i].latency = _paths[i].latencySamples.mean();
+			_paths[i].latencyVariance = _paths[i].latencySamples.stddev();
+		}
+		// Normalize current observations according to default or user-defined limits.
 		lat[i] = 1.0 / expf(4 * Utils::normalize(_paths[i].latency, 0, _qw[ZT_QOS_LAT_MAX_IDX], 0, 1));
 		pdv[i] = 1.0 / expf(4 * Utils::normalize(_paths[i].latencyVariance, 0, _qw[ZT_QOS_PDV_MAX_IDX], 0, 1));
 		plr[i] = 1.0 / expf(4 * Utils::normalize(_paths[i].packetLossRatio, 0, _qw[ZT_QOS_PLR_MAX_IDX], 0, 1));
@@ -1416,14 +1435,6 @@ void Bond::estimatePathQuality(int64_t now)
 		if (! _paths[i].p || ! _paths[i].allowed()) {
 			continue;
 		}
-		// Compute/Smooth average of real-world observations
-		if (_paths[i].latencySamples.count() >= ZT_QOS_SHORTTERM_SAMPLE_WIN_MIN_REQ_SIZE) {
-			_paths[i].latency = _paths[i].latencySamples.mean();
-		}
-		if (_paths[i].latencySamples.count() >= ZT_QOS_SHORTTERM_SAMPLE_WIN_MIN_REQ_SIZE) {
-			_paths[i].latencyVariance = _paths[i].latencySamples.stddev();
-		}
-
 		// Write values to external path object so that it can be propagated to the user
 		_paths[i].p->_latencyMean = _paths[i].latency;
 		_paths[i].p->_latencyVariance = _paths[i].latencyVariance;
@@ -1442,31 +1453,15 @@ void Bond::estimatePathQuality(int64_t now)
 		if (! _paths[i].p || ! _paths[i].allowed()) {
 			continue;
 		}
-		bool shouldAvoid = false;
-		if (! _paths[i].shouldAvoid) {
-			if (_paths[i].latency > _qw[ZT_QOS_LAT_MAX_IDX]) {
-				log("avoiding link %s because (lat %6.4f > %6.4f)", pathToStr(_paths[i].p).c_str(), _paths[i].latency, _qw[ZT_QOS_LAT_MAX_IDX]);
-				shouldAvoid = true;
-			}
-			if (_paths[i].latencyVariance > _qw[ZT_QOS_PDV_MAX_IDX]) {
-				log("avoiding link %s because (pdv %6.4f > %6.4f)", pathToStr(_paths[i].p).c_str(), _paths[i].latencyVariance, _qw[ZT_QOS_PDV_MAX_IDX]);
-				shouldAvoid = true;
-			}
-			if (_paths[i].packetErrorRatio > _qw[ZT_QOS_PER_MAX_IDX]) {
-				log("avoiding link %s because (per %6.4f > %6.4f)", pathToStr(_paths[i].p).c_str(), _paths[i].packetErrorRatio, _qw[ZT_QOS_PER_MAX_IDX]);
-				shouldAvoid = true;
-			}
-			if (_paths[i].packetLossRatio > _qw[ZT_QOS_PLR_MAX_IDX]) {
-				log("avoiding link %s because (plr %6.4f > %6.4f)", pathToStr(_paths[i].p).c_str(), _paths[i].packetLossRatio, _qw[ZT_QOS_PLR_MAX_IDX]);
-				shouldAvoid = true;
-			}
-			_paths[i].shouldAvoid = shouldAvoid;
-		}
-		else {
-			if (! shouldAvoid) {
-				log("no longer avoiding link %s", pathToStr(_paths[i].p).c_str());
-				_paths[i].shouldAvoid = false;
-			}
+		auto& path = _paths[i];
+		const bool shouldAvoid = ! path.eligible || path.latency > _qw[ZT_QOS_LAT_MAX_IDX]
+			|| path.latencyVariance > _qw[ZT_QOS_PDV_MAX_IDX] || path.packetLossRatio > _qw[ZT_QOS_PLR_MAX_IDX]
+			|| path.packetErrorRatio > _qw[ZT_QOS_PER_MAX_IDX];
+		if (path.shouldAvoid != shouldAvoid) {
+			log("%s link %s (latency %6.4f, delay variation %6.4f, loss %6.4f, errors %6.4f)",
+				shouldAvoid ? "avoiding" : "re-admitting", pathToStr(path.p).c_str(),
+				path.latency, path.latencyVariance, path.packetLossRatio, path.packetErrorRatio);
+			path.shouldAvoid = shouldAvoid;
 		}
 	}
 }
@@ -1513,14 +1508,12 @@ void Bond::processBalanceTasks(int64_t now)
 		Mutex::Lock _l(_flows_m);
 		std::map<int16_t, SharedPtr<Flow> >::iterator flow_it = _flows.begin();
 		while (flow_it != _flows.end()) {
-			if (_paths[flow_it->second->assignedPath].p) {
-				int originalPathIdx = flow_it->second->assignedPath;
-				if (_paths[originalPathIdx].shouldAvoid) {
-					if (assignFlowToBondedPath(flow_it->second, now)) {
-						_paths[originalPathIdx].assignedFlowCount--;
-						return;	  // Only move one flow at a time
-					}
+			auto& original = _paths[flow_it->second->assignedPath];
+			if (original.p && original.shouldAvoid && assignFlowToBondedPath(flow_it->second, now, true)) {
+				if (original.assignedFlowCount) {
+					--original.assignedFlowCount;
 				}
+				return;   // Only move one flow at a time
 			}
 			++flow_it;
 		}

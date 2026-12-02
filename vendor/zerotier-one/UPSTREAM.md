@@ -22,4 +22,6 @@ Direct HELLO and ECHO probes consult the existing host path-check callback. Endp
 
 Round-robin counts the first packet after a link rotation and excludes peer status queries from the stripe counter. Adaptive balancing treats default link capacities equally and retains a usable candidate before quality observations arrive. Balancing policies rebuild their path tables when a local socket is removed, and existing flows move to a surviving link. A peer without bonding enabled can keep a link eligible through ordinary traffic and keepalives.
 
+Adaptive balancing keeps a degraded path out of flow selection while it exceeds its quality limits. It uses direct authenticated ECHO replies to refresh latency on idle paths, so a path can return to service once it recovers.
+
 See [LICENSE.txt](LICENSE.txt) for the upstream license boundary and [LICENSE-MPL.txt](LICENSE-MPL.txt) for the core. Files under `ext/` retain their original terms and notices.

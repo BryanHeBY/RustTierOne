@@ -58,11 +58,11 @@ import socket
 import sys
 import time
 
-address, port, flows, per_flow, phase = sys.argv[1:]
+address, port, flows, per_flow, phase, base = sys.argv[1:]
 port, flows, per_flow, phase = map(int, (port, flows, per_flow, phase))
 for flow in range(flows):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-        sender.bind(('0.0.0.0', 44000 + flow))
+        sender.bind(('0.0.0.0', int(base) + flow))
         for seq in range(flow * per_flow, (flow + 1) * per_flow):
             sender.sendto(payload(phase, seq), (address, port))
             time.sleep(0.001)
@@ -875,7 +875,8 @@ def bond_server_line(process, label):
     return line.strip()
 
 
-def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, flows, per_flow, phase):
+def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, flows, per_flow, phase,
+                         source_port=44000):
     count = flows * per_flow
     capture = subprocess.Popen(
         [*rust.prefix, sys.executable, "-c", BOND_WIRE_CAPTURE, stock_id, PORT, str(count),
@@ -886,7 +887,7 @@ def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, fl
         if bond_server_line(capture, "wire capture") != "ready":
             raise RuntimeError("wire capture did not start")
         run(*rust.prefix, sys.executable, "-c", BOND_UDP_CLIENT, overlay, server_port,
-            str(flows), str(per_flow), str(phase))
+            str(flows), str(per_flow), str(phase), str(source_port))
         data, _ = capture.communicate(timeout=10)
         if capture.returncode != 0:
             raise RuntimeError("wire capture failed")
@@ -958,6 +959,94 @@ def test_bond_policy(rust, stock, stock_id, overlay, policy):
     print(f"{policy} used both physical links and delivered UDP traffic after loss of an interface", flush=True)
 
 
+def install_bond_quality_profile(rust, stock):
+    common = {"allowSecondaryPort": False, "portMappingEnabled": False}
+    rust_settings = {
+        **common,
+        "defaultBondingPolicy": "latency-sensitive",
+        "policies": {"latency-sensitive": {
+            "basePolicy": "balance-aware",
+            "failoverInterval": 1600,
+            "linkQuality": {"lat_max": 40, "lat_weight": 1},
+        }},
+    }
+    stock_settings = {**common, "defaultBondingPolicy": "active-backup"}
+    for node, settings in ((rust, rust_settings), (stock, stock_settings)):
+        (node.home / "local.conf").write_text(json.dumps({"settings": settings}), encoding="utf-8")
+
+
+def test_bond_quality(rust, stock, stock_id, overlay):
+    primary, backup = "node-rust", "backup-rust"
+    paths = {primary: "192.168.194.3", backup: "192.168.195.3"}
+    flows, per_flow, phases = 16, 10, 6
+
+    def link_state():
+        peer = rust.request("bond", "show", stock_id)
+        if peer and peer["bondingPolicyStr"] == "balance-aware" and peer["numAliveLinks"] == 2:
+            usable = {path["ifname"]: path for path in peer["paths"] if path["eligible"] and path["bonded"]}
+            if usable.keys() == paths.keys():
+                return usable
+        return None
+
+    until("both balance-aware links to be eligible", link_state, seconds=45)
+    server = subprocess.Popen(
+        [*stock.prefix, sys.executable, "-c", BOND_UDP_SERVER, overlay, str(flows * per_flow), str(phases)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        port = bond_server_line(server, "stock UDP receiver")
+        capture_bond_traffic(rust, stock_id, overlay, port, "balance-aware", paths, flows, per_flow, 0)
+        if bond_server_line(server, "stock UDP receiver") != "0":
+            raise RuntimeError("stock peer did not receive the two-link baseline")
+        until("existing flows on both links",
+              lambda: (links := link_state()) and all(path["assignedFlowCount"] for path in links.values()),
+              seconds=20)
+        run(*rust.prefix, "tc", "qdisc", "add", "dev", primary, "root", "netem", "delay", "120ms")
+        run(*stock.prefix, "tc", "qdisc", "add", "dev", "node-stock", "root", "netem", "delay", "120ms")
+
+        def flows_moved():
+            links = link_state()
+            if links and links[primary]["latencyMean"] > 40 and links[backup]["latencyMean"] < 40:
+                if links[primary]["assignedFlowCount"] == 0 and links[backup]["assignedFlowCount"] >= flows:
+                    return True
+            run(*rust.prefix, sys.executable, "-c", BOND_UDP_CLIENT, overlay, port,
+                str(flows), str(per_flow), "0", "44000")
+            return False
+
+        try:
+            until("existing flows to move off the delayed link", flows_moved, seconds=55)
+        except RuntimeError as error:
+            raise RuntimeError(f"{error}: {rust.request('bond', 'show', stock_id)}") from error
+        surviving = {backup: paths[backup]}
+        for phase in range(1, phases - 1):
+            if phase > 1:
+                time.sleep(2)
+            # The first batch keeps the original source ports, then new flows
+            # are allocated across more than one quality observation window.
+            base = 44000 if phase == 1 else 44000 + phase * flows
+            capture_bond_traffic(rust, stock_id, overlay, port, "balance-aware", surviving,
+                                 flows, per_flow, phase, base)
+            if bond_server_line(server, "stock UDP receiver") != str(phase):
+                raise RuntimeError("stock peer did not receive the payloads after quality-based migration")
+        if not link_state():
+            raise RuntimeError("both physical links must stay eligible during the quality test")
+        run(*rust.prefix, "tc", "qdisc", "del", "dev", primary, "root")
+        run(*stock.prefix, "tc", "qdisc", "del", "dev", "node-stock", "root")
+        try:
+            until("latency to recover on the idle link",
+                  lambda: (links := link_state()) and links[primary]["latencyMean"] < 30, seconds=65)
+        except RuntimeError as error:
+            raise RuntimeError(f"{error}: {rust.request('bond', 'show', stock_id)}") from error
+        capture_bond_traffic(rust, stock_id, overlay, port, "balance-aware", paths,
+                             flows, per_flow, phases - 1, 44500)
+        if bond_server_line(server, "stock UDP receiver") != str(phases - 1) or server.wait(timeout=5) != 0:
+            raise RuntimeError("stock peer did not receive the payloads after link recovery")
+    finally:
+        stop(server)
+    print("balance-aware migrated flows away from high latency and reused the link after it recovered",
+          flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -989,7 +1078,7 @@ def test(directory, args, cleanup, nodes):
     nodes.extend([root, rust, stock])
 
     other = None
-    if args.bonding or args.bonding_custom or args.bonding_policy:
+    if args.bonding or args.bonding_custom or args.bonding_policy or args.bonding_quality:
         ip("link", "add", "backup", "type", "bridge")
         ip("link", "set", "backup", "up")
         rust_namespace.attach("backup", "192.168.195.2", "backup")
@@ -1000,6 +1089,8 @@ def test(directory, args, cleanup, nodes):
             "portMappingEnabled": False,
             "defaultBondingPolicy": args.bonding_policy or "active-backup",
         }}), encoding="utf-8")
+    if args.bonding_quality:
+        install_bond_quality_profile(rust, stock)
     if args.bonding_custom:
         other_namespace = NetworkNamespace(cleanup, "other", "192.168.194.4")
         other_namespace.attach("backup", "192.168.195.4", "backup")
@@ -1066,6 +1157,9 @@ def test(directory, args, cleanup, nodes):
     if args.bonding_policy:
         test_bond_policy(rust, stock, info[stock]["address"], addresses[stock][4], args.bonding_policy)
         return
+    if args.bonding_quality:
+        test_bond_quality(rust, stock, info[stock]["address"], addresses[stock][4])
+        return
     if other:
         test_custom_bonding(rust, stock, other, info, addresses[rust], addresses[stock], network)
         return
@@ -1111,9 +1205,12 @@ def main():
                           help="test named default and per-peer policies with configured interfaces")
     scenario.add_argument("--bonding-policy", choices=BOND_POLICY_CASES,
                           help="check the selected policy's wire traffic on both physical links")
+    scenario.add_argument("--bonding-quality", action="store_true",
+                          help="check balance-aware flow migration when one link develops latency")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if (args.tcp_relay or args.port_mapping or args.bonding or args.bonding_custom or args.bonding_policy) and (
+    if (args.tcp_relay or args.port_mapping or args.bonding or args.bonding_custom
+        or args.bonding_policy or args.bonding_quality) and (
         args.underlay_family != 4 or args.exit_node
     ):
         parser.error("relay, port mapping, and bonding scenarios require an IPv4 underlay and run separately")

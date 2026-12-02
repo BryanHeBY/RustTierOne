@@ -99,7 +99,8 @@ void Peer::received(
 #ifndef ZT_NO_PEER_METRICS
 	_incoming_packet++;
 #endif
-	recordIncomingPacket(path, packetId, payloadLength, verb, flowId, now);
+	const uint64_t echoReplyId = (hops == 0 && verb == Packet::VERB_OK && inReVerb == Packet::VERB_ECHO) ? inRePacketId : 0;
+	recordIncomingPacket(path, packetId, payloadLength, verb, flowId, now, echoReplyId);
 
 	if (trustEstablished) {
 		_lastTrustEstablishedPacketReceived = now;
@@ -719,10 +720,10 @@ void Peer::recordIncomingInvalidPacket(const SharedPtr<Path>& path)
 	}
 }
 
-void Peer::recordIncomingPacket(const SharedPtr<Path>& path, const uint64_t packetId, uint16_t payloadLength, const Packet::Verb verb, const int32_t flowId, int64_t now)
+void Peer::recordIncomingPacket(const SharedPtr<Path>& path, const uint64_t packetId, uint16_t payloadLength, const Packet::Verb verb, const int32_t flowId, int64_t now, uint64_t echoReplyId)
 {
 	if (_localMultipathSupported && _bond) {
-		_bond->recordIncomingPacket(path, packetId, payloadLength, verb, flowId, now);
+		_bond->recordIncomingPacket(path, packetId, payloadLength, verb, flowId, now, echoReplyId);
 	}
 }
 

@@ -729,7 +729,7 @@ class Bond {
 	 * @param flowId Flow ID
 	 * @param now Current time
 	 */
-	void recordIncomingPacket(const SharedPtr<Path>& path, uint64_t packetId, uint16_t payloadLength, Packet::Verb verb, int32_t flowId, int64_t now);
+	void recordIncomingPacket(const SharedPtr<Path>& path, uint64_t packetId, uint16_t payloadLength, Packet::Verb verb, int32_t flowId, int64_t now, uint64_t echoReplyId);
 
 	/**
 	 * Determines the most appropriate path for packet and flow egress. This decision is made by
@@ -765,8 +765,9 @@ class Bond {
 	 *
 	 * @param flow Flow to be assigned
 	 * @param now Current time
+	 * @param avoidDegraded Require a path within the configured quality limits
 	 */
-	bool assignFlowToBondedPath(SharedPtr<Flow>& flow, int64_t now);
+	bool assignFlowToBondedPath(SharedPtr<Flow>& flow, int64_t now, bool avoidDegraded = false);
 
 	/**
 	 * Determine whether a path change should occur given the remote peer's reported utility and our
@@ -1213,6 +1214,8 @@ class Bond {
 			: lastAckSent(0)
 			, lastAckReceived(0)
 			, lastQoSReceived(0)
+			, echoId(0)
+			, echoSentAt(0)
 			, unackedBytes(0)
 			, packetsReceivedSinceLastAck(0)
 			, lastQoSMeasurement(0)
@@ -1343,6 +1346,8 @@ class Bond {
 		uint64_t lastAckSent;
 		uint64_t lastAckReceived;
 		uint64_t lastQoSReceived;
+		uint64_t echoId;
+		int64_t echoSentAt;
 		uint64_t unackedBytes;
 		uint64_t packetsReceivedSinceLastAck;
 
