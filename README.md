@@ -70,9 +70,11 @@ cargo run --bin rusttierctl -- -D ./node-state listnetworks --json
 
 Use `rusttierctl --help` for peer queries and membership commands. The ZeroTier One 1.16.2 CLI also supports `info`, `listpeers`, `listnetworks`, `join`, and `leave` against this daemon with `-D./node-state`. The HTTP API uses the `X-ZT1-Auth` header.
 
+Use `-H <ip>` to select an IPv4 or IPv6 management address, `-p <port>` to override the port, and `-T <token>` to override `authtoken.secret`. The switches also accept attached values such as `-H::1` and `-p9993`. A path such as `/config` or `/metrics` in place of a named command issues a GET and writes the response body directly to stdout. [ZeroTier CLI reference](https://docs.zerotier.com/cli/)
+
 Use `rusttierctl get <network-id> ip`, `ip4`, `ip6`, `ip6plane`, or `ip6prefix` to select assigned addresses. Text output uses one result per line and JSON output returns an array. Use either `set <network-id> allowManaged=false` or `set <network-id> allowManaged false` to change a network setting. The Rust CLI also accepts `listbonds`, `bond <node-id> show`, and `bond <node-id> rotate`.
 
-Run `rusttierctl -D ./node-state dump` to write `rusttier_dump.txt` in the current directory. Add `--output <path>` to select a file, or `--json` to print JSON to stdout. JSON can also be saved with `--output`. The report includes node status, networks, peers, the local configuration file, and interface addresses, MACs and MTUs. Report files created by the Rust CLI use mode 0600.
+Run `rusttierctl -D ./node-state dump` to write `rusttier_dump.txt` in the current directory. Add `--output <path>` to select a file, or `--json` to print JSON to stdout. JSON can also be saved with `--output`. The report includes status, networks and peers from the selected daemon, configuration from the selected state directory, and interface addresses, MACs and MTUs from the machine running the CLI. Report files created by the Rust CLI use mode 0600.
 
 The authenticated `GET /config` endpoint returns the stored `local.conf` configuration. Send a JSON object to `POST /config/settings` or `PUT /config/settings` to replace the specified keys under `settings`. Restart the daemon to apply the new settings. `GET /status` includes the effective transport settings, peer-observed UDP endpoints, and the signed planet's ID and timestamp. `GET /health` reports whether the node is online and its version without requiring an API token.
 
@@ -128,7 +130,7 @@ Run it with `--diagnostics` to check the original CLI's diagnostic export from t
 
 Run it with `--config-api` to verify health, authenticated configuration updates, and socket changes and network connectivity after restarting both daemons.
 
-Run it with `--management-api` to check both loopback listeners, remote source restrictions, and management and metrics token permissions. Repeat with `--underlay-family 6` to exercise remote IPv6 connections.
+Run it with `--management-api` to check both loopback listeners, remote source restrictions, and management and metrics token permissions. It also checks both CLIs' explicit connection switches and raw API responses. Repeat with `--underlay-family 6` to exercise remote IPv6 connections.
 
 Run it with `--metrics` to verify Prometheus metric families, byte counters under live traffic, and read-only metrics tokens against both daemons. The `--tcp-relay` test also verifies that TCP relay bytes are counted separately.
 

@@ -1234,6 +1234,25 @@ except ConnectionRefusedError:
     return json.loads(result.stdout)
 
 
+def explicit_cli(executable, node, host, source_prefix, *arguments, token="authtoken.secret"):
+    script = """
+import subprocess
+from pathlib import Path
+import sys
+
+executable, home, host, port, token_file, *args = sys.argv[1:]
+home = Path(home)
+token = (home / token_file).read_text().strip()
+result = subprocess.run([executable, f'-H{host}', f'-p{port}', f'-T{token}', f'-D{home / "no-discovery"}', *args],
+                        check=False, capture_output=True)
+sys.stdout.buffer.write(result.stdout)
+sys.stderr.buffer.write(result.stderr)
+sys.exit(result.returncode)
+"""
+    return run(*source_prefix, sys.executable, "-c", script, executable, node.home, host, PORT, token,
+               *arguments, check=False)
+
+
 def test_config_api(args, cleanup, rust, stock, info):
     def request(node, method, path, body=None, authenticated=True):
         status, _, data = local_http(node, method, path, body, "authtoken.secret" if authenticated else None)
@@ -1317,6 +1336,31 @@ def test_management_api(args, cleanup, rust, stock, root_address, rust_address, 
         request("/status", 200)
         request("/status", 401, token=metrics)
         request("/metrics", 200, token=metrics)
+        expected = node.request("info")["address"]
+        path = "/config?fixture=raw%20path"
+        code, _, raw = local_http(node, "GET", path, host=address, source_prefix=())
+        if code != 200:
+            raise RuntimeError(f"{node.label} rejected the raw configuration query")
+        for executable in (rust.cli, stock.cli):
+            status = explicit_cli(executable, node, address, (), "info", "-j")
+            if status.returncode != 0 or json.loads(status.stdout)["address"] != expected:
+                raise RuntimeError(f"{executable.name} did not query {node.label} using explicit connection flags")
+            config = explicit_cli(executable, node, address, (), path, "-j")
+            if config.returncode != 0 or config.stdout != raw:
+                raise RuntimeError(f"{executable.name} changed {node.label}'s raw configuration response")
+        diagnostic = explicit_cli(rust.cli, node, address, (), "dump", "-j")
+        if diagnostic.returncode != 0 or json.loads(diagnostic.stdout)["status"]["address"] != expected:
+            raise RuntimeError(f"the Rust CLI dump did not query remote node {node.label}")
+        membership = "123456789a000001"
+        joined = explicit_cli(rust.cli, node, address, (), "join", membership, "-j")
+        if joined.returncode != 0 or json.loads(joined.stdout)["nwid"] != membership:
+            raise RuntimeError(f"the Rust CLI could not join a network on remote node {node.label}")
+        if explicit_cli(rust.cli, node, address, (), "leave", membership).returncode != 0:
+            raise RuntimeError(f"the Rust CLI could not leave a network on remote node {node.label}")
+        request(f"/network/{membership}", 404)
+        denied = explicit_cli(rust.cli, node, address, (), "/status", token=metrics)
+        if denied.returncode == 0 or "401" not in denied.stderr or denied.stdout:
+            raise RuntimeError(f"the Rust CLI did not report {node.label}'s remote HTTP failure")
         forged_source = {"X-Forwarded-For": root_address, "Forwarded": f'for="{root_address}"'}
         request("/status", 401, source=other.prefix, headers=forged_source)
         request("/health", 401, source=other.prefix, token=None)
@@ -1391,6 +1435,9 @@ def test_metrics(args, cleanup, root, rust, stock, info, network, addresses):
         file = node.home / "metrics.prom"
         if not file.exists() or "# TYPE zt_data counter" not in file.read_text():
             raise RuntimeError(f"{node.label} did not write its Prometheus snapshot to disk")
+        raw = explicit_cli(rust.cli, node, "::1", node.prefix, "/metrics", token=token)
+        if raw.returncode != 0 or "# TYPE zt_data counter" not in raw.stdout or not raw.stdout.endswith("\n"):
+            raise RuntimeError(f"the Rust CLI did not preserve {node.label}'s plain-text metrics response")
 
     if local_http(rust, "PUT", "/config/settings", {"enableMetrics": False})[0] != 200:
         raise RuntimeError("failed to disable Rust metrics through the management API")

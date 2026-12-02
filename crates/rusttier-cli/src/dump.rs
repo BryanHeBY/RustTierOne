@@ -1,8 +1,7 @@
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
-use std::net::UdpSocket;
-use std::num::NonZeroU16;
+use std::net::{SocketAddr, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -18,14 +17,14 @@ use crate::{HttpClient, query};
 
 pub async fn export(
     client: &HttpClient,
-    port: NonZeroU16,
+    address: SocketAddr,
     auth: &HeaderValue,
     state_dir: &Path,
     output: Option<&Path>,
     json_output: bool,
 ) -> Result<(), Box<dyn Error>> {
     let get = |endpoint| async move {
-        let request = Request::get(format!("http://127.0.0.1:{port}{endpoint}"))
+        let request = Request::get(format!("http://{address}{endpoint}"))
             .header("x-zt1-auth", auth)
             .body(Full::default())?;
         query(client, request).await

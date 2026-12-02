@@ -1,6 +1,6 @@
 [package]
 name = "rusttier-cli"
-description = "Manage a local RustTier node"
+description = "Manage a RustTier node"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

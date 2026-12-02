@@ -3,7 +3,7 @@ mod dump;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,6 +14,7 @@ use clap::{Parser, Subcommand};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
+use hyper::http::uri::PathAndQuery;
 use hyper::{Method, Request};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -21,7 +22,7 @@ use hyper_util::rt::TokioExecutor;
 use serde_json::Value;
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, arg_required_else_help = true)]
 struct Options {
     /// Directory containing the daemon's port and authentication files.
     #[arg(
@@ -34,15 +35,26 @@ struct Options {
     /// Override the port published by the daemon.
     #[arg(short, long, global = true)]
     port: Option<NonZeroU16>,
+    /// IPv4 or IPv6 address of the daemon's HTTP API.
+    #[arg(short = 'H', long, global = true, default_value = "127.0.0.1")]
+    host: IpAddr,
+    /// Override the token from the state directory.
+    #[arg(short = 'T', long, global = true)]
+    token: Option<String>,
     /// Print JSON output.
     #[arg(short, long, global = true)]
     json: bool,
+    /// GET an absolute API path and write the response body unchanged.
+    #[arg(value_name = "PATH", value_parser = api_path)]
+    path: Option<PathAndQuery>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(skip)]
+    ApiPath(PathAndQuery),
     /// Show the node address, protocol version, and connectivity.
     #[command(visible_alias = "status")]
     Info,
@@ -219,6 +231,13 @@ fn interface_name(name: &str) -> Result<String, &'static str> {
     Ok(name.to_owned())
 }
 
+fn api_path(value: &str) -> Result<PathAndQuery, &'static str> {
+    if !value.starts_with('/') || value.starts_with("//") || value.contains('#') {
+        return Err("expected an API path beginning with a single slash, without a URL fragment");
+    }
+    value.parse().map_err(|_| "invalid API path or query")
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let mut args: Vec<_> = std::env::args_os().collect();
@@ -240,7 +259,12 @@ async fn main() -> ExitCode {
 }
 
 async fn run(options: Options) -> Result<(), Box<dyn Error>> {
-    let network_update = match &options.command {
+    let command = match (options.command, options.path) {
+        (Some(command), None) => command,
+        (None, Some(path)) => Command::ApiPath(path),
+        _ => return Err("expected one command or API path".into()),
+    };
+    let network_update = match &command {
         Command::Set { setting, value, .. } => Some((setting.property, setting.resolve(*value)?)),
         _ => None,
     };
@@ -256,21 +280,29 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
                 .map_err(|_| format!("invalid port in {}", path.display()))?
         }
     };
-    let path = options.state_dir.join("authtoken.secret");
-    let token = fs::read_to_string(&path)
-        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    let mut auth = HeaderValue::from_str(token.trim())
-        .map_err(|_| format!("invalid authentication token in {}", path.display()))?;
+    let mut auth = match options.token {
+        Some(token) => {
+            HeaderValue::from_str(token.trim()).map_err(|_| "invalid authentication token")?
+        }
+        None => {
+            let path = options.state_dir.join("authtoken.secret");
+            let token = fs::read_to_string(&path)
+                .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+            HeaderValue::from_str(token.trim())
+                .map_err(|_| format!("invalid authentication token in {}", path.display()))?
+        }
+    };
     if auth.is_empty() {
-        return Err(format!("missing authentication token in {}", path.display()).into());
+        return Err("missing authentication token".into());
     }
     auth.set_sensitive(true);
 
+    let address = SocketAddr::new(options.host, port.get());
     let client = Client::builder(TokioExecutor::new()).build_http();
-    if let Command::Dump { output } = &options.command {
+    if let Command::Dump { output } = &command {
         return dump::export(
             &client,
-            port,
+            address,
             &auth,
             &options.state_dir,
             output.as_deref(),
@@ -279,7 +311,8 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         .await;
     }
 
-    let (method, endpoint) = match &options.command {
+    let (method, endpoint) = match &command {
+        Command::ApiPath(path) => (Method::GET, path.to_string()),
         Command::Info => (Method::GET, "/status".into()),
         Command::Dump { .. } => unreachable!(),
         Command::ListPeers => (Method::GET, "/peer".into()),
@@ -307,11 +340,11 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         Command::Deorbit { id } => (Method::DELETE, format!("/moon/{id}")),
     };
     let mut builder = Request::builder()
-        .uri(format!("http://127.0.0.1:{port}{endpoint}"))
+        .uri(format!("http://{address}{endpoint}"))
         .header("x-zt1-auth", auth);
     let payload = if method == Method::POST {
         builder = builder.header(CONTENT_TYPE, "application/json");
-        match (network_update, &options.command) {
+        match (network_update, &command) {
             (Some((property, value)), _) => Bytes::from(serde_json::to_vec(
                 &serde_json::json!({ (property): value }),
             )?),
@@ -327,13 +360,14 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         Bytes::new()
     };
     let request = builder.method(method).body(Full::new(payload))?;
-    let response = tokio::time::timeout(Duration::from_secs(10), query(&client, request)).await??;
-    print_response(
-        &mut io::stdout().lock(),
-        options.command,
-        options.json,
-        &response,
-    )?;
+    let response =
+        tokio::time::timeout(Duration::from_secs(10), response_bytes(&client, request)).await??;
+    if matches!(command, Command::ApiPath(_)) {
+        io::stdout().lock().write_all(&response)?;
+        return Ok(());
+    }
+    let response = serde_json::from_slice(&response)?;
+    print_response(&mut io::stdout().lock(), command, options.json, &response)?;
     Ok(())
 }
 
@@ -343,16 +377,25 @@ async fn query(
     client: &HttpClient,
     request: Request<Full<Bytes>>,
 ) -> Result<Value, Box<dyn Error>> {
+    Ok(serde_json::from_slice(
+        &response_bytes(client, request).await?,
+    )?)
+}
+
+async fn response_bytes(
+    client: &HttpClient,
+    request: Request<Full<Bytes>>,
+) -> Result<Bytes, Box<dyn Error>> {
     let response = client.request(request).await?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("local daemon returned HTTP {status}").into());
+        return Err(format!("daemon returned HTTP {status}").into());
     }
     let body = Limited::new(response.into_body(), 16 * 1024 * 1024)
         .collect()
         .await
         .map_err(|error| format!("could not read daemon response: {error}"))?;
-    Ok(serde_json::from_slice(&body.to_bytes())?)
+    Ok(body.to_bytes())
 }
 
 fn print_response(
@@ -536,7 +579,8 @@ fn print_response(
                 writeln!(out, "No membership for {id}")?;
             }
         }
-        Command::Dump { .. }
+        Command::ApiPath(_)
+        | Command::Dump { .. }
         | Command::Peer { .. }
         | Command::Bond(BondCommand::Show { .. })
         | Command::Network { .. }
@@ -614,9 +658,36 @@ mod tests {
         let options =
             Options::try_parse_from(["rusttierctl", "join", "123456789A000001", "-j"]).unwrap();
         assert!(options.json);
-        assert!(matches!(options.command, Command::Join { id } if id == "123456789a000001"));
+        assert!(matches!(options.command, Some(Command::Join { id }) if id == "123456789a000001"));
         assert!(Options::try_parse_from(["rusttierctl", "join", "123456789/000001"]).is_err());
         assert!(Options::try_parse_from(["rusttierctl", "-p", "0", "info"]).is_err());
+    }
+
+    #[test]
+    fn parses_legacy_connection_switches_and_origin_form_paths() {
+        let options = Options::try_parse_from([
+            "rusttierctl",
+            "-H2001:db8::9",
+            "-p9993",
+            "-Tfixture",
+            "/config?key=a%2Fb",
+            "-j",
+        ])
+        .unwrap();
+        assert_eq!(options.host, "2001:db8::9".parse::<IpAddr>().unwrap());
+        assert_eq!(options.port.unwrap().get(), 9993);
+        assert_eq!(options.token.as_deref(), Some("fixture"));
+        assert_eq!(options.path.unwrap().as_str(), "/config?key=a%2Fb");
+        assert!(options.command.is_none());
+        assert!(options.json);
+        for path in [
+            "http://192.0.2.9/status",
+            "//192.0.2.9/status",
+            "/status#fragment",
+            "/status admin",
+        ] {
+            assert!(Options::try_parse_from(["rusttierctl", path]).is_err());
+        }
     }
 
     #[test]
