@@ -16,7 +16,7 @@ use route_manager::{AsyncRouteManager, RouteKind};
 use rusttier::{
     IncomingPacket, NodeHandle, NodeId, OutgoingPacket, PathFamily, SocketInfo, WireTransport,
 };
-use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::{task::JoinHandle, time::Instant};
@@ -877,7 +877,12 @@ impl WireTransport for LinuxTransport {
         };
         let mut result = Err(io::ErrorKind::NotConnected.into());
         for socket in sockets {
-            let next = send_packet(&socket, &packet, &self.traffic).await;
+            let next = packet.send_udp(&socket).await;
+            if next.is_ok() {
+                self.traffic
+                    .udp_sent
+                    .fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
+            }
             if result.is_err() {
                 result = next;
             }
@@ -902,34 +907,6 @@ impl WireTransport for LinuxTransport {
             local_port: binding.port,
         })
     }
-}
-
-async fn send_packet(
-    socket: &UdpSocket,
-    packet: &OutgoingPacket,
-    traffic: &Traffic,
-) -> io::Result<()> {
-    let options = SockRef::from(socket);
-    let old_ttl = if packet.ttl > 0 && packet.remote.is_ipv4() {
-        let old_ttl = options.ttl_v4()?;
-        options.set_ttl_v4(packet.ttl)?;
-        Some(old_ttl)
-    } else {
-        None
-    };
-    let result = socket.send_to(&packet.payload, packet.remote).await;
-    if let Ok(length) = &result {
-        traffic
-            .udp_sent
-            .fetch_add(*length as u64, Ordering::Relaxed);
-    }
-    if let Some(ttl) = old_ttl {
-        options.set_ttl_v4(ttl)?;
-    }
-    if result? != packet.payload.len() {
-        return Err(io::ErrorKind::WriteZero.into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

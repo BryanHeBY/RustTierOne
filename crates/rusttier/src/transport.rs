@@ -1,7 +1,10 @@
 use std::future::Future;
-use std::io;
-use std::net::SocketAddr;
+use std::io::{self, IoSlice};
+use std::net::{IpAddr, SocketAddr};
+use std::os::fd::AsRawFd;
 
+use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrStorage, sendmsg};
+use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 use crate::{NodeId, PathFamily, SocketInfo};
@@ -17,8 +20,56 @@ pub struct IncomingPacket {
 pub struct OutgoingPacket {
     pub socket: i64,
     pub remote: SocketAddr,
+    /// IPv4 TTL or IPv6 hop limit for this packet. Zero uses the socket's default.
     pub ttl: u32,
     pub payload: Vec<u8>,
+}
+
+impl OutgoingPacket {
+    /// Send through a socket selected by the host, applying the requested TTL or hop
+    /// limit to this datagram. The host is responsible for choosing the socket.
+    pub async fn send_udp(&self, socket: &UdpSocket) -> io::Result<()> {
+        let size = if self.ttl == 0 {
+            socket.send_to(&self.payload, self.remote).await?
+        } else {
+            let ttl = self.ttl.min(255) as libc::c_int;
+            let control = match self.remote.ip() {
+                IpAddr::V6(ip) if ip.to_ipv4_mapped().is_none() => {
+                    ControlMessage::Ipv6HopLimit(&ttl)
+                }
+                _ => ControlMessage::Ipv4Ttl(&ttl),
+            };
+            let remote = SockaddrStorage::from(self.remote);
+            let result = socket
+                .async_io(Interest::WRITABLE, || {
+                    sendmsg(
+                        socket.as_raw_fd(),
+                        &[IoSlice::new(&self.payload)],
+                        std::slice::from_ref(&control),
+                        MsgFlags::empty(),
+                        Some(&remote),
+                    )
+                    .map_err(Into::into)
+                })
+                .await;
+            match result {
+                // The core permits regular UDP on kernels without the ancillary option.
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP)
+                    ) =>
+                {
+                    socket.send_to(&self.payload, self.remote).await?
+                }
+                result => result?,
+            }
+        };
+        if size != self.payload.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    }
 }
 
 /// The physical transport used by the node. One receive and one send can
@@ -46,8 +97,8 @@ pub trait WireTransport: Send + Sync + 'static {
     }
 }
 
-/// A caller-supplied Tokio socket. It uses socket ID 0 and the socket's
-/// configured TTL. The caller can configure interface binding or platform
+/// A caller-supplied Tokio socket. It uses socket ID 0 and applies TTL or hop
+/// limit overrides per datagram. The caller can configure interface binding or platform
 /// VPN protection before handing it to the node. Its reactor must outlive the
 /// node runtime.
 pub struct UdpTransport(pub UdpSocket);
@@ -66,17 +117,16 @@ impl WireTransport for UdpTransport {
         if !matches!(packet.socket, -1 | 0) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let size = self.0.send_to(&packet.payload, packet.remote).await?;
-        if size != packet.payload.len() {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
-        Ok(())
+        packet.send_udp(&self.0).await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::IoSliceMut;
     use std::time::Duration;
+
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg, setsockopt, sockopt};
 
     use super::*;
 
@@ -103,5 +153,72 @@ mod tests {
         assert_eq!(packet.socket, 0);
         assert_eq!(packet.remote, first.0.local_addr().unwrap());
         assert_eq!(&buffer[..packet.length], b"RustTier datagram");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires permission to bind IPv4 and IPv6 loopback UDP sockets"]
+    async fn applies_packet_ttl_and_preserves_socket_defaults() {
+        for (source, destination, mapped) in [
+            ("127.0.0.1:0", "127.0.0.1:0", false),
+            ("[::1]:0", "[::1]:0", false),
+            ("[::]:0", "127.0.0.1:0", true),
+        ] {
+            let sender = UdpTransport(UdpSocket::bind(source).await.unwrap());
+            let receiver = UdpSocket::bind(destination).await.unwrap();
+            let address = receiver.local_addr().unwrap();
+            if address.is_ipv4() {
+                setsockopt(&receiver, sockopt::Ipv4RecvTtl, &true).unwrap();
+            } else {
+                setsockopt(&receiver, sockopt::Ipv6RecvHopLimit, &true).unwrap();
+            }
+            let remote = match address {
+                SocketAddr::V4(address) if mapped => {
+                    SocketAddr::new(address.ip().to_ipv6_mapped().into(), address.port())
+                }
+                address => address,
+            };
+            let transmitted_ttl = async |ttl| {
+                sender
+                    .send(OutgoingPacket {
+                        socket: 0,
+                        remote,
+                        ttl,
+                        payload: b"ttl".to_vec(),
+                    })
+                    .await
+                    .unwrap();
+                let mut buffer = [0; 3];
+                let received = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    receiver.async_io(Interest::READABLE, || {
+                        let mut payload = [IoSliceMut::new(&mut buffer)];
+                        let mut ancillary = nix::cmsg_space!(libc::c_int);
+                        let packet = recvmsg::<()>(
+                            receiver.as_raw_fd(),
+                            &mut payload,
+                            Some(&mut ancillary),
+                            MsgFlags::empty(),
+                        )?;
+                        assert_eq!(packet.bytes, 3);
+                        let ttl = packet.cmsgs()?.find_map(|message| match message {
+                            ControlMessageOwned::Ipv4Ttl(ttl)
+                            | ControlMessageOwned::Ipv6HopLimit(ttl) => Some(ttl),
+                            _ => None,
+                        });
+                        Ok(ttl.expect("kernel did not report the packet TTL"))
+                    }),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(&buffer, b"ttl");
+                received
+            };
+            let default_ttl = transmitted_ttl(0).await;
+            assert_eq!(transmitted_ttl(2).await, 2, "{remote}");
+            assert_eq!(transmitted_ttl(0).await, default_ttl, "{remote}");
+            assert_eq!(transmitted_ttl(300).await, 255, "{remote}");
+            assert_eq!(transmitted_ttl(0).await, default_ttl, "{remote}");
+        }
     }
 }

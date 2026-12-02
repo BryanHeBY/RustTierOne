@@ -2505,6 +2505,7 @@ name = "rusttier"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "nix 0.31.4",
  "rusttier-linux",
  "rusttier-sys",
  "tempfile",
