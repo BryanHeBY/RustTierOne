@@ -4,18 +4,31 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
-use rusttier::{DirectoryStateStore, NetworkStatus, NodeOptions, NodeRuntime, UdpTransport};
+use rusttier::{
+    AddressPrefix, DirectoryStateStore, NetworkStatus, NodeOptions, NodeRuntime, UdpTransport,
+};
 use tokio::net::UdpSocket;
 use tun_rs::{DeviceBuilder, Layer};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [home, underlay, network, gateways @ ..] = args.as_slice() else {
+    let [home, underlay, network, options @ ..] = args.as_slice() else {
         return Err(
-            "usage: tun-client STATE_DIR UNDERLAY_ADDRESS NETWORK_ID [IPV4_GATEWAY IPV6_GATEWAY]"
+            "usage: tun-client STATE_DIR UNDERLAY_ADDRESS NETWORK_ID [IPV4_GATEWAY IPV6_GATEWAY] [--local-addresses=ADDR/PREFIX,...]"
                 .into(),
         );
+    };
+    let (gateways, local_addresses) = match options.split_last() {
+        Some((last, remaining)) if last.starts_with("--local-addresses=") => {
+            let value = &last["--local-addresses=".len()..];
+            let addresses = value
+                .split(',')
+                .map(parse_address)
+                .collect::<io::Result<Vec<_>>>()?;
+            (remaining, Some(addresses))
+        }
+        _ => (options, None),
     };
     let (gateway4, gateway6) = match gateways {
         [] => (None, None),
@@ -55,11 +68,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(Layer::L3)
         .mtu(config.mtu.try_into()?)
         .build_async()?;
-    for address in config.assigned_addresses {
+    for address in local_addresses
+        .as_deref()
+        .unwrap_or(&config.assigned_addresses)
+    {
         match address.address {
             IpAddr::V4(ip) => device.add_address_v4(ip, address.prefix_len)?,
             IpAddr::V6(ip) => device.add_address_v6(ip, address.prefix_len)?,
         }
+    }
+    if local_addresses.is_some() {
+        ip.set_local_addresses(local_addresses).await?;
     }
 
     let sender = ip.sender();
@@ -98,4 +117,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ip.shutdown().await?;
     runtime.shutdown().await?;
     Ok(())
+}
+
+fn parse_address(value: &str) -> io::Result<AddressPrefix> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid address prefix {value}"),
+        )
+    };
+    let (address, prefix_len) = value.split_once('/').ok_or_else(invalid)?;
+    Ok(AddressPrefix {
+        address: address.parse().map_err(|_| invalid())?,
+        prefix_len: prefix_len.parse().map_err(|_| invalid())?,
+    })
 }

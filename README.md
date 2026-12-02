@@ -12,6 +12,8 @@ Hosts with an existing L3 TUN can open an `IpPort` with `NodeHandle::ip_port`. I
 
 For MeowZ, dispatch ZeroTier-bound packets from the existing TUN receive loop and send received overlay packets through the existing device writer. Provide complete IP packets and use the existing virtio-net normalization path when offload is enabled. Observe `IpPort::configuration` so MeowZ can apply assigned overlay addresses and the MTU according to its routing policy.
 
+When the shared TUN uses host-selected addresses, call `IpPort::set_local_addresses` with the addresses and prefixes the host wants the overlay to resolve. Include the link-local IPv6 address when the host uses one. The port updates ARP and IPv6 neighbor discovery when this list changes. Pass `None` to return to the controller's assigned addresses and the port's derived link-local address.
+
 Run `cargo test -p rusttier -- --ignored` to exercise the caller-owned UDP transport over real loopback sockets.
 
 Run the upstream self-test against the vendored core with the pinned source archive linked in [UPSTREAM.md](vendor/zerotier-one/UPSTREAM.md). The test script verifies the archive and extracts the test and its support headers into a temporary build directory. Its TCP and UDP cases use loopback port 60002.
@@ -146,7 +148,7 @@ Run a separate relay test with `--tcp-relay /path/to/tcp-proxy`, using the relay
 
 Run the interop test with `--port-mapping nat-pmp`, `--port-mapping upnp`, or `--port-mapping upnp-permanent` to exercise isolated gateways. These cases use `nft` and `sysctl` in the private network namespace to forward the advertised port and verify direct traffic from the original client. They also release and rebuild the mapping through live configuration changes.
 
-Build the embedded host with `cargo build -p rusttier --example tun-client` and run the interop test with `--ip-port target/debug/examples/tun-client`. This exercises ARP and NDP with a stock ZeroTier TAP and sends IPv4 and IPv6 ICMP and TCP through the caller-owned TUN. Add `--exit-node` to test explicit next hops through the stock gateway.
+Build the embedded host with `cargo build -p rusttier --example tun-client` and run the interop test with `--ip-port target/debug/examples/tun-client`. This exercises ARP and NDP with a stock ZeroTier TAP and sends IPv4 and IPv6 ICMP and TCP through the caller-owned TUN. Add `--host-addresses` to test host-selected IPv4, IPv6, and IPv6 link-local addresses, or `--exit-node` to test explicit next hops through the stock gateway.
 
 Run the interop test with `--path-policy` to verify the configured listen addresses, peer path exclusions, and actual native probes to the hinted endpoint. Run it with both underlay families.
 

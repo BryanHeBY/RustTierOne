@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rusttier::{
-    DirectoryStateStore, IncomingPacket, NetworkStatus, NodeOptions, NodeRuntime, OutgoingPacket,
-    OwnedFrame, PeerRole, RuntimeError, StateKey, StateStore, WireTransport,
+    AddressPrefix, DirectoryStateStore, IncomingPacket, NetworkStatus, NodeOptions, NodeRuntime,
+    OutgoingPacket, OwnedFrame, PeerRole, RuntimeError, StateKey, StateStore, WireTransport,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
@@ -149,6 +149,92 @@ async fn ip_port_releases_its_network_binding_with_a_sender_still_alive() {
     );
     let replacement = node.frame_port(network).await.unwrap();
     drop(replacement);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ip_port_reloads_host_addresses_without_changing_controller_assignments() {
+    let directory = tempfile::tempdir().unwrap();
+    let (tx, _outgoing) = mpsc::unbounded_channel();
+    let runtime = NodeRuntime::start(
+        DirectoryStateStore::open(directory.path()).unwrap(),
+        HeldEgress(tx),
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let node = runtime.handle();
+    let network = 0xff0a000000000001;
+    let port = node.ip_port(network).await.unwrap();
+    port.set_local_addresses(Some(Vec::new())).await.unwrap();
+    node.join(network).await.unwrap();
+    let mut configuration = port.configuration();
+    let controller_addresses = configuration
+        .wait_for(|config| {
+            config
+                .as_ref()
+                .is_some_and(|config| config.status == NetworkStatus::Ok)
+        })
+        .await
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .assigned_addresses
+        .clone();
+    assert!(
+        controller_addresses
+            .iter()
+            .any(|prefix| prefix.address.is_ipv4())
+    );
+    let sender = port.sender();
+    let mut packet = vec![0; 20];
+    packet[0] = 0x45;
+    packet[3] = 20;
+    packet[12..16].copy_from_slice(&[10, 10, 10, 1]);
+    packet[16..20].copy_from_slice(&[192, 0, 2, 10]);
+    // A send can reach the adapter before it sees the authorization change.
+    let unavailable = timeout(Duration::from_secs(2), async {
+        loop {
+            let error = sender.send(packet.clone()).await.unwrap_err().kind();
+            if error != io::ErrorKind::NotConnected {
+                break error;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(unavailable, io::ErrorKind::AddrNotAvailable);
+
+    let invalid = AddressPrefix {
+        address: "10.10.10.1".parse().unwrap(),
+        prefix_len: 33,
+    };
+    assert_eq!(
+        port.set_local_addresses(Some(vec![invalid]))
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    port.set_local_addresses(None).await.unwrap();
+    let mut pending = Box::pin(sender.send(packet));
+    assert!(
+        timeout(Duration::from_millis(50), &mut pending)
+            .await
+            .is_err()
+    );
+    port.set_local_addresses(Some(Vec::new())).await.unwrap();
+    let canceled = timeout(Duration::from_secs(1), &mut pending)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(canceled.kind(), io::ErrorKind::NetworkUnreachable);
+    assert_eq!(
+        configuration.borrow().as_ref().unwrap().assigned_addresses,
+        controller_addresses
+    );
+    port.shutdown().await.unwrap();
     runtime.shutdown().await.unwrap();
 }
 

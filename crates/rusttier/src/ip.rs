@@ -61,6 +61,32 @@ impl IpPort {
         self.configuration.clone()
     }
 
+    /// Use the addresses configured by the host for ARP and IPv6 neighbor discovery.
+    ///
+    /// `Some` replaces the port's address list, including its synthetic IPv6
+    /// link-local address. `None` returns to the controller's assigned addresses
+    /// and the synthetic link-local address. This does not configure the TUN,
+    /// routes, or the controller's network policies.
+    pub async fn set_local_addresses(
+        &self,
+        addresses: Option<Vec<AddressPrefix>>,
+    ) -> io::Result<()> {
+        if addresses.iter().flatten().any(|prefix| {
+            let max_prefix = if prefix.address.is_ipv4() { 32 } else { 128 };
+            prefix.prefix_len > max_prefix
+                || prefix.address.is_unspecified()
+                || prefix.address.is_multicast()
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid local IP address or prefix",
+            ));
+        }
+        self.sender
+            .request(|reply| Command::LocalAddresses(addresses, reply))
+            .await
+    }
+
     /// Read the next bare IPv4 or IPv6 packet. This can be canceled safely.
     pub async fn receive(&mut self) -> Option<Vec<u8>> {
         self.incoming.recv().await
@@ -144,6 +170,7 @@ impl IpSender {
 enum Command {
     Send(Packet),
     Multicast(IpAddr, bool, Reply),
+    LocalAddresses(Option<Vec<AddressPrefix>>, Reply),
 }
 
 struct Packet {
@@ -174,14 +201,20 @@ struct Link {
 }
 
 impl Link {
-    fn new(config: &NetworkConfig) -> Option<Self> {
+    fn current(
+        configuration: &mut watch::Receiver<Option<NetworkConfig>>,
+        local: Option<&[AddressPrefix]>,
+    ) -> Option<Self> {
+        let snapshot = configuration.borrow_and_update();
+        let config = snapshot.as_ref()?;
         if config.status != NetworkStatus::Ok {
             return None;
         }
-        let mut addresses = config.assigned_addresses.clone();
-        if !addresses
-            .iter()
-            .any(|addr| matches!(addr.address, IpAddr::V6(ip) if ip.is_unicast_link_local()))
+        let mut addresses = local.unwrap_or(&config.assigned_addresses).to_vec();
+        if local.is_none()
+            && !addresses
+                .iter()
+                .any(|addr| matches!(addr.address, IpAddr::V6(ip) if ip.is_unicast_link_local()))
         {
             addresses.push(AddressPrefix {
                 address: link_local(config.mac).into(),
@@ -271,17 +304,18 @@ async fn run(
 ) -> Result<(), RuntimeError> {
     let mut adapter = Adapter::default();
     let mut configuration = port.configuration();
+    let mut local: Option<Vec<AddressPrefix>> = None;
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let result = async {
-        let initial = configuration.borrow_and_update().as_ref().and_then(Link::new);
+        let initial = Link::current(&mut configuration, None);
         adapter.configure(initial, &port).await?;
         loop {
             tokio::select! {
                 _ = &mut stop => return Ok(()),
                 change = configuration.changed() => {
                     if change.is_err() { return Ok(()) }
-                    let link = configuration.borrow_and_update().as_ref().and_then(Link::new);
+                    let link = Link::current(&mut configuration, local.as_deref());
                     adapter.configure(link, &port).await?;
                 }
                 request = requests.recv() => match request {
@@ -289,6 +323,15 @@ async fn run(
                     Some(Command::Multicast(address, subscribe, reply)) => {
                         if subscribe { adapter.groups.insert(address); } else { adapter.groups.remove(&address); }
                         let _ = reply.send(adapter.sync_groups(&port).await.map_err(io::Error::other));
+                    }
+                    Some(Command::LocalAddresses(addresses, reply)) => {
+                        local = addresses;
+                        let link = Link::current(&mut configuration, local.as_deref());
+                        if let Err(error) = adapter.configure(link, &port).await {
+                            let _ = reply.send(Err(io::Error::other(error.to_string())));
+                            return Err(error);
+                        }
+                        let _ = reply.send(Ok(()));
                     }
                     None => return Ok(()),
                 },

@@ -672,14 +672,18 @@ def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, und
     for node in (root, stock):
         until(f"{node.label} management API", lambda: node.request("info"))
     root.join(network)
-    stock_addresses = overlay_addresses(stock.join(network))
+    stock_port = stock.join(network)
+    stock_addresses = overlay_addresses(stock_port)
     device = "rusttier-ip"
-    client_addresses = {4: "172.25.59.2", 6: "fd29:34::2"}
+    controller_addresses = {4: "172.25.59.2", 6: "fd29:34::2"}
+    client_addresses = {4: "172.25.59.22", 6: "fd29:34::22"} if args.host_addresses else controller_addresses
     gateways = [stock_addresses[4], stock_addresses[6]] if args.exit_node else []
+    link_local = "fe80::8722"
+    local = [f"--local-addresses={client_addresses[4]}/24,{client_addresses[6]}/64,{link_local}/64"] if args.host_addresses else []
     listen = f"[{underlay}]:{PORT}" if ":" in underlay else f"{underlay}:{PORT}"
     with (rust.home / "daemon.log").open("w") as output:
         rust.process = subprocess.Popen(
-            [*rust.prefix, args.ip_port, rust.home, listen, network, *gateways],
+            [*rust.prefix, args.ip_port, rust.home, listen, network, *gateways, *local],
             stdout=output, stderr=subprocess.STDOUT,
         )
     cleanup.callback(stop, rust.process)
@@ -691,6 +695,8 @@ def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, und
         return link.returncode == 0 and set(client_addresses.values()).issubset(interface_addresses(rust, device))
 
     until("caller-owned TUN assignments", ready)
+    if args.host_addresses and set(controller_addresses.values()) & interface_addresses(rust, device):
+        raise RuntimeError("the caller-owned TUN also received the controller's assignments")
     link = json.loads(run(*rust.prefix, "ip", "-j", "-d", "link", "show", "dev", device).stdout)[0]
     if link.get("linkinfo", {}).get("info_data", {}).get("type") != "tun":
         raise RuntimeError(f"the embedded client did not use an L3 TUN: {link}")
@@ -700,6 +706,10 @@ def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, und
         tcp_round_trip(rust, stock, stock_addresses[family], expected_peer=client_addresses[family])
         tcp_round_trip(stock, rust, client_addresses[family], expected_peer=stock_addresses[family])
     print("A caller-owned TUN exchanged IPv4 and IPv6 with a stock ZeroTier TAP using ARP and NDP", flush=True)
+    if args.host_addresses:
+        scoped = f"{link_local}%{stock_port['portDeviceName']}"
+        until("stock to the host-selected IPv6 link-local address", lambda: ping(stock, scoped))
+        print("The host used its own IPv4, IPv6 and link-local addresses on the shared TUN", flush=True)
 
     if args.exit_node:
         destination = connect_exit_network(cleanup, stock, stock_namespace)
@@ -3148,6 +3158,8 @@ def main():
     parser.add_argument("--rusttier-idtool", type=Path, help="generate both the Moon identity and signed world with this utility")
     parser.add_argument("--underlay-family", type=int, choices=(4, 6), default=4)
     parser.add_argument("--exit-node", action="store_true", help="also test IPv4 and IPv6 forwarding through the upstream client")
+    parser.add_argument("--host-addresses", action="store_true",
+                        help="use addresses chosen by the external TUN host with --ip-port")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--tcp-relay", type=Path, help="test forced and automatic fallback using an upstream tcp-proxy executable")
     scenario.add_argument("--port-mapping", choices=("nat-pmp", "upnp", "upnp-permanent"),
@@ -3205,6 +3217,8 @@ def main():
                           help="check balance-aware flow migration when one link develops packet loss")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.host_addresses and not args.ip_port:
+        parser.error("--host-addresses requires --ip-port")
     if (args.tcp_relay or args.port_mapping or args.bonding or args.bonding_custom or args.bonding_reload
         or args.bonding_policy or args.bonding_quality or args.bonding_loss) and (
         args.underlay_family != 4 or args.exit_node
