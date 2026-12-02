@@ -77,6 +77,12 @@ class Switch {
 	 */
 	bool isFlowAware();
 
+	struct LocalFrameReply {
+		MAC neighborSource;
+		uint8_t neighborAdvertisement[72];
+		bool loopback = false;
+	};
+
 	/**
 	 * Called when a packet comes from a local Ethernet tap
 	 *
@@ -88,8 +94,9 @@ class Switch {
 	 * @param vlanId VLAN ID or 0 if none
 	 * @param data Ethernet payload
 	 * @param len Frame length
+	 * @param reply Local loopback or neighbor advertisement to deliver after processing the frame
 	 */
-	void onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, const MAC& from, const MAC& to, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len);
+	void onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, const MAC& from, const MAC& to, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, LocalFrameReply& reply);
 
 	/**
 	 * Determines the next drop schedule for packets in the TX queue

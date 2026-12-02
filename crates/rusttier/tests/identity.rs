@@ -1,14 +1,15 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::rc::Rc;
+use std::thread::{self, ThreadId};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusttier::{
     DirectoryStateStore, Error, EthernetFrame, Host, NetworkConfig, NetworkStatus, Node,
-    NodeOptions, PortOperation, StateKey, StateStore, WirePacket,
+    NodeOptions, OwnedFrame, PortOperation, StateKey, StateStore, WirePacket,
 };
 
 struct MemoryStore<'a>(&'a mut HashMap<StateKey, Vec<u8>>);
@@ -127,6 +128,7 @@ fn failed_identity_read_never_writes_replacement_state() {
 struct HostObserved {
     wire: Vec<SocketAddr>,
     ports: Vec<(PortOperation, NetworkConfig)>,
+    frames: Vec<(ThreadId, u64, OwnedFrame)>,
 }
 
 struct RecordingHost(Rc<RefCell<HostObserved>>);
@@ -137,7 +139,19 @@ impl Host for RecordingHost {
         Ok(())
     }
 
-    fn deliver_frame(&mut self, _: u64, _: EthernetFrame<'_>) {}
+    fn deliver_frame(&mut self, network: u64, frame: EthernetFrame<'_>) {
+        self.0.borrow_mut().frames.push((
+            thread::current().id(),
+            network,
+            OwnedFrame {
+                source: frame.source,
+                destination: frame.destination,
+                ether_type: frame.ether_type,
+                vlan_id: frame.vlan_id,
+                payload: frame.payload.to_vec(),
+            },
+        ));
+    }
 
     fn configure_port(
         &mut self,
@@ -180,6 +194,96 @@ fn drives_network_membership_and_native_timers_with_a_rust_host() {
     );
     drop(node);
     assert!(!storage.contains_key(&StateKey::Network(network)));
+}
+
+#[test]
+fn delivers_local_loopback_and_neighbor_advertisements_on_the_owner_thread() {
+    let observed = Rc::new(RefCell::new(HostObserved::default()));
+    let mut storage = HashMap::new();
+    let now = now_ms();
+    let mut node = Node::with_host(
+        MemoryStore(&mut storage),
+        RecordingHost(observed.clone()),
+        NodeOptions::default(),
+        now,
+    )
+    .unwrap();
+    let network = 0xff0a000000000001;
+    node.join(network).unwrap();
+    node.request_network_configuration(network).unwrap();
+    let config = node.network(network).unwrap();
+    assert_eq!(config.status, NetworkStatus::Ok);
+    let mut deadline = 0;
+    node.send_frame(
+        now,
+        network,
+        EthernetFrame {
+            source: config.mac,
+            destination: config.mac,
+            ether_type: 0x0800,
+            vlan_id: 3,
+            payload: b"local frame",
+        },
+        &mut deadline,
+    )
+    .unwrap();
+
+    let local = config
+        .assigned_addresses
+        .iter()
+        .find_map(|prefix| match prefix.address {
+            IpAddr::V6(address) => Some(address.octets()),
+            IpAddr::V4(_) => None,
+        })
+        .unwrap();
+    let mut target = local;
+    // A different node address on the same 6plane network.
+    target[9] ^= 1;
+    let multicast = [0x33, 0x33, 0xff, target[13], target[14], target[15]];
+    let mut solicitation = [0_u8; 64];
+    solicitation[0] = 0x60;
+    solicitation[5] = 24;
+    solicitation[6] = 58;
+    solicitation[7] = 255;
+    solicitation[8..24].copy_from_slice(&local);
+    solicitation[24..40].copy_from_slice(&[
+        0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, target[13], target[14], target[15],
+    ]);
+    solicitation[40] = 135;
+    solicitation[48..64].copy_from_slice(&target);
+    node.send_frame(
+        now,
+        network,
+        EthernetFrame {
+            source: config.mac,
+            destination: multicast,
+            ether_type: 0x86dd,
+            vlan_id: 0,
+            payload: &solicitation,
+        },
+        &mut deadline,
+    )
+    .unwrap();
+
+    let observed = observed.borrow();
+    let replies = &observed.frames;
+    assert_eq!(replies.len(), 2);
+    for (thread, id, _) in replies {
+        assert_eq!(*thread, thread::current().id());
+        assert_eq!(*id, network);
+    }
+    let loopback = &replies[0].2;
+    assert_eq!(loopback.source, config.mac);
+    assert_eq!(loopback.destination, config.mac);
+    assert_eq!(loopback.ether_type, 0x0800);
+    assert_eq!(loopback.vlan_id, 3);
+    assert_eq!(loopback.payload, b"local frame");
+    let advertisement = &replies[1].2;
+    assert_eq!(advertisement.ether_type, 0x86dd);
+    assert_eq!(advertisement.destination, config.mac);
+    assert_eq!(advertisement.payload[40], 136);
+    assert_eq!(advertisement.payload[48..64], target);
+    assert_eq!(advertisement.payload[66..72], advertisement.source);
 }
 
 #[test]

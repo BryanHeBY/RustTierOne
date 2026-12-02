@@ -263,7 +263,7 @@ void Switch::onRemotePacket(void* tPtr, const int64_t localSocket, const InetAdd
 	}	// sanity check, should be caught elsewhere
 }
 
-void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, const MAC& from, const MAC& to, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len)
+void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, const MAC& from, const MAC& to, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, LocalFrameReply& reply)
 {
 	if (! network->hasConfig()) {
 		return;
@@ -425,7 +425,7 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 				if ((v6EmbeddedAddress) && (v6EmbeddedAddress != RR->identity.address())) {
 					const MAC peerMac(v6EmbeddedAddress, network->id());
 
-					uint8_t adv[72];
+					uint8_t* const adv = reply.neighborAdvertisement;
 					adv[0] = 0x60;
 					adv[1] = 0x00;
 					adv[2] = 0x00;
@@ -487,12 +487,7 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 					adv[42] = (checksum >> 8) & 0xff;
 					adv[43] = checksum & 0xff;
 
-					//
-					// call on separate background thread
-					// this prevents problems related to trying to do rx while inside of doing tx, such as acquiring same lock recursively
-					//
-
-					std::thread([=]() { RR->node->putFrame(tPtr, network->id(), network->userPtr(), peerMac, from, ZT_ETHERTYPE_IPV6, 0, adv, 72); }).detach();
+					reply.neighborSource = peerMac;
 
 					return;	  // NDP emulation done. We have forged a "fake" reply, so no need to send actual NDP query.
 				}	// else no NDP emulation
@@ -522,12 +517,8 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 		RR->mc->send(tPtr, RR->node->now(), network, Address(), multicastGroup, (fromBridged) ? from : MAC(), etherType, data, len);
 	}
 	else if (to == network->mac()) {
-		// Destination is this node, so just reinject it
-
-		//
-		// same pattern as putFrame call above
-		//
-		std::thread([=]() { RR->node->putFrame(tPtr, network->id(), network->userPtr(), from, to, etherType, vlanId, data, len); }).detach();
+		// Deliver to the local host after leaving the switch.
+		reply.loopback = true;
 	}
 	else if (to[0] == MAC::firstOctetForNetwork(network->id())) {
 		// Destination is another ZeroTier peer on the same network

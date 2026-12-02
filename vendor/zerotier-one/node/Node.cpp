@@ -229,7 +229,17 @@ ZT_ResultCode Node::processVirtualNetworkFrame(
 	_now = now;
 	SharedPtr<Network> nw(this->network(nwid));
 	if (nw) {
-		RR->sw->onLocalEthernet(tptr, nw, MAC(sourceMac), MAC(destMac), etherType, vlanId, frameData, frameLength);
+		const MAC source(sourceMac), dest(destMac);
+		Switch::LocalFrameReply reply;
+		RR->sw->onLocalEthernet(tptr, nw, source, dest, etherType, vlanId, frameData, frameLength, reply);
+		// Deliver locally generated frames after switch processing, while the
+		// frame payload and the host's callback context are still valid.
+		if (reply.neighborSource) {
+			putFrame(tptr, nwid, nw->userPtr(), reply.neighborSource, source, ZT_ETHERTYPE_IPV6, 0, reply.neighborAdvertisement, sizeof(reply.neighborAdvertisement));
+		}
+		else if (reply.loopback) {
+			putFrame(tptr, nwid, nw->userPtr(), source, dest, etherType, vlanId, frameData, frameLength);
+		}
 		return ZT_RESULT_OK;
 	}
 	else {
