@@ -2,6 +2,7 @@ mod config;
 mod control;
 mod dns;
 mod jsonp;
+mod lifecycle;
 mod management;
 mod metrics;
 mod policy;
@@ -27,14 +28,17 @@ use tokio::sync::{Mutex, oneshot, watch};
 
 const TOKEN_FILE: &str = "authtoken.secret";
 const METRICS_TOKEN_FILE: &str = "metricstoken.secret";
-const PORT_FILE: &str = "zerotier-one.port";
+const DEFAULT_STATE_DIR: &str = "/var/lib/rusttier-one";
 
 #[derive(Parser)]
 #[command(version, about)]
 struct Options {
-    /// State directory for this RustTier node.
-    #[arg(short = 'D', long, default_value = "/var/lib/rusttier-one")]
-    state_dir: PathBuf,
+    /// State directory for this RustTier node. Defaults to /var/lib/rusttier-one.
+    #[arg(short = 'D', long, conflicts_with = "home")]
+    state_dir: Option<PathBuf>,
+    /// State directory supplied as a positional argument.
+    #[arg(value_name = "STATE_DIR")]
+    home: Option<PathBuf>,
     /// UDP transport and loopback HTTP port. Use 0 to select a port automatically.
     #[arg(short, long)]
     port: Option<u16>,
@@ -44,11 +48,40 @@ struct Options {
     /// Run the node without creating Linux TAP interfaces.
     #[arg(long)]
     headless: bool,
+    /// Start a background daemon and return when it is ready.
+    #[arg(short = 'd', long)]
+    daemonize: bool,
+    #[arg(long, hide = true, conflicts_with = "daemonize")]
+    background_child: bool,
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::parse();
+    let home = options
+        .state_dir
+        .as_deref()
+        .or(options.home.as_deref())
+        .unwrap_or(Path::new(DEFAULT_STATE_DIR));
+    if options.daemonize {
+        return Ok(lifecycle::detach(&options, home)?);
+    }
+    let mut startup = lifecycle::Startup::new(options.background_child);
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(Box::<dyn Error>::from)
+        .and_then(|runtime| runtime.block_on(run(&options, home, &mut startup)));
+    if let Err(error) = &result {
+        startup.failed(error.as_ref());
+    }
+    result
+}
+
+async fn run(
+    options: &Options,
+    home: &Path,
+    startup: &mut lifecycle::Startup,
+) -> Result<(), Box<dyn Error>> {
     if !options.headless {
         fs::OpenOptions::new()
             .read(true)
@@ -56,15 +89,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .open("/dev/net/tun")
             .map_err(|error| format!("could not open /dev/net/tun: {error}"))?;
     }
-    let store = DirectoryStateStore::open(&options.state_dir)?;
-    let policies = policy::NetworkPolicies::open(&options.state_dir)?;
-    let (local_config, source_config) = config::LocalConfig::load(&options.state_dir)
+    let store = DirectoryStateStore::open(home).map_err(|error| {
+        format!(
+            "could not acquire state directory {}: {error}",
+            home.display()
+        )
+    })?;
+    let _state_lock = store.retain_lock()?;
+    let discovery = lifecycle::RuntimeFiles::claim(home)?;
+    startup.attach_log(home)?;
+    let policies = policy::NetworkPolicies::open(home)?;
+    let (local_config, source_config) = config::LocalConfig::load(home)
         .map_err(|error| format!("could not read local.conf: {error}"))?;
-    let live = reload::LiveSettings::parse(&local_config, &options.state_dir, options.bind)?;
+    let live = reload::LiveSettings::parse(&local_config, home, options.bind)?;
     let source = Arc::new(Mutex::new(source_config));
     let settings = &local_config.settings;
     let web_app = if settings.enable_web_server {
-        web::router(&options.state_dir)
+        web::router(home)
             .inspect_err(|error| eprintln!("rusttierd could not open the app directory: {error}"))
             .unwrap_or_default()
     } else {
@@ -75,17 +116,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .transpose()?;
     let management = management::Access::new(live.management_sources);
     let bonding_enabled = live.bonding.is_enabled();
-    let port_path = options.state_dir.join(PORT_FILE);
-    match fs::remove_file(&port_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-
     let taps = if options.headless {
         tap::TapStates::default()
     } else {
-        tap::TapStates::open(&options.state_dir)?
+        tap::TapStates::open(home)?
     };
     let (interfaces, transport, transport_status) = wire::Interfaces::bind(
         live.underlay,
@@ -96,8 +130,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let port = interfaces.port();
     let http = management::Listeners::bind(port, &management)
         .map_err(|error| format!("could not bind management TCP port {port}: {error}"))?;
-    let token = load_or_create_token(&options.state_dir.join(TOKEN_FILE))?;
-    let metrics_token = load_or_create_token(&options.state_dir.join(METRICS_TOKEN_FILE))?;
+    let token = load_or_create_token(&home.join(TOKEN_FILE))?;
+    let metrics_token = load_or_create_token(&home.join(METRICS_TOKEN_FILE))?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
 
@@ -113,7 +147,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .await?;
     }
     let identity = runtime.handle().status().await?.id;
-    let metrics_path = options.state_dir.join("metrics.prom");
+    let metrics_path = home.join("metrics.prom");
     let (metrics_enabled, metrics_options) = watch::channel(live.metrics);
     let (stop_metrics, metrics_task) = metrics::start(
         metrics_path.clone(),
@@ -121,7 +155,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         transport_status.traffic.clone(),
     );
     let reload = reload::Reload {
-        home: options.state_dir.clone(),
+        home: home.to_owned(),
         bind: options.bind,
         source: source.clone(),
         node: runtime.handle(),
@@ -132,7 +166,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         bonding: live.bonding,
         management: management.clone(),
     };
-    let sso = sso::Sso::new(runtime.handle(), port, &options.state_dir)
+    let sso = sso::Sso::new(runtime.handle(), port, home)
         .inspect_err(|error| eprintln!("rusttierd could not initialize OIDC: {error}"))
         .ok();
     let app = control::router(
@@ -142,7 +176,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         policies.clone(),
         transport_status,
         control::LocalManagement {
-            home_dir: options.state_dir.clone(),
+            home_dir: home.to_owned(),
             config: source,
             bind_override: options.bind,
             sso,
@@ -150,7 +184,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     )
     .merge(metrics::router(metrics_path, &token, &metrics_token))
     .merge(web_app);
-    write_private(&port_path, port.to_string().as_bytes())?;
+    discovery.publish(port)?;
     let (stop_wire, wire_shutdown) = oneshot::channel();
     let (stop_reload, reload_shutdown) = oneshot::channel();
     let reload_task = tokio::spawn(reload.run(reload_shutdown));
@@ -172,6 +206,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             _ = terminate.recv() => {},
         }
     });
+    startup.ready();
     let server_result = server.await;
     let _ = stop_reload.send(());
     let _ = reload_task.await;
@@ -187,12 +222,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     let _ = stop_wire.send(());
     let _ = wire_task.await;
-    let port_cleanup = fs::remove_file(&port_path);
     let node_shutdown = runtime.shutdown().await;
+    let discovery_cleanup = discovery.remove();
     server_result?;
     tap_shutdown?;
-    port_cleanup?;
     node_shutdown?;
+    discovery_cleanup?;
     Ok(())
 }
 

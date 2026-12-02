@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -1536,6 +1537,121 @@ sys.exit(result.returncode)
                *arguments, check=False)
 
 
+def test_daemon_lifecycle(args, cleanup, rust, stock):
+    import ctypes
+
+    # Reap background children once their launcher exits.
+    PR_SET_CHILD_SUBREAPER = 36
+    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "could not become a child subreaper")
+
+    def metadata(node, name):
+        path = node.home / f"zerotier-one.{name}"
+        return int(path.read_text()) if path.exists() else None
+
+    def info(node):
+        return json.loads(node.command("-j", "info").stdout)
+
+    def track(node):
+        pid = until(f"{node.label} background PID", lambda: metadata(node, "pid"))
+        descriptor = os.pidfd_open(pid)
+        cleanup.callback(os.close, descriptor)
+
+        def finish(sig=signal.SIGTERM):
+            try:
+                signal.pidfd_send_signal(descriptor, sig)
+            except ProcessLookupError:
+                pass
+            if not select.select([descriptor], [], [], 10)[0]:
+                signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                raise RuntimeError(f"{node.label} background process did not stop")
+            try:
+                return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            except ChildProcessError:
+                return None
+
+        cleanup.callback(finish)
+        return pid, finish
+
+    with (stock.home / "daemon.log").open("w") as logfile:
+        launch = subprocess.Popen(
+            [*stock.prefix, args.upstream, "-U", "-d", f"-p{PORT}", stock.home],
+            stdout=logfile, stderr=subprocess.STDOUT,
+        )
+        cleanup.callback(stop, launch)
+        if launch.wait(timeout=8) != 0:
+            raise RuntimeError("the original background launcher failed")
+    stock_pid, stock_stop = track(stock)
+    until("stock background management", lambda: stock.command("-j", "info", check=False).returncode == 0)
+    stock_id = info(stock)["address"]
+    refused = run(*stock.prefix, args.rusttierd, "--headless", "--port", "0", stock.home, check=False)
+    if refused.returncode == 0 or f"ZeroTier One process {stock_pid}" not in refused.stderr:
+        raise RuntimeError(f"RustTier did not detect the running original client: {refused.stderr}")
+    if metadata(stock, "pid") != stock_pid or metadata(stock, "port") != int(PORT) or info(stock)["address"] != stock_id:
+        raise RuntimeError("the refused migration touched the running original client's state")
+    launch_args = (args.rusttierd, "-d", "--headless", "--bind", "127.0.0.1", "-p0", rust.home)
+    config = rust.home / "local.conf"
+    config.write_text("{")
+    # A reused live PID from a different state directory is stale here.
+    (rust.home / "zerotier-one.pid").write_text(str(stock_pid))
+    (rust.home / "zerotier-one.port").write_text(PORT)
+    result = run(*rust.prefix, *launch_args, check=False)
+    if result.returncode == 0 or "could not read local.conf" not in result.stderr:
+        raise RuntimeError(f"the background launcher hid the startup failure: {result.stderr}")
+    if metadata(rust, "pid") is not None or metadata(rust, "port") is not None:
+        raise RuntimeError("a failed startup published PID or port metadata")
+    if stock_stop() != 0 or metadata(stock, "pid") is not None:
+        raise RuntimeError("the original daemon did not remove its PID on shutdown")
+    config.write_text(json.dumps({"settings": {
+        "allowSecondaryPort": False, "portMappingEnabled": False, "allowTcpFallbackRelay": False,
+    }}))
+
+    def start():
+        run(*rust.prefix, *launch_args)
+        # The launcher must not succeed before discovery and the management API are available.
+        pid, finish = track(rust)
+        port = metadata(rust, "port")
+        node_id = info(rust)["address"]
+        if os.getsid(pid) != pid or not port or not node_id:
+            raise RuntimeError("the daemon did not detach and publish its address")
+        return pid, port, node_id, finish
+
+    pid, port, node_id, finish = start()
+    for name in ("zerotier-one.pid", "zerotier-one.port", "rusttierd.log"):
+        if (rust.home / name).stat().st_mode & 0o777 != 0o600:
+            raise RuntimeError(f"the daemon did not create private {name}")
+    result = run(*rust.prefix, *launch_args, check=False)
+    if result.returncode == 0 or "could not acquire state directory" not in result.stderr:
+        raise RuntimeError(f"the second Rust process did not respect the state lock: {result.stderr}")
+    if (metadata(rust, "pid"), metadata(rust, "port"), info(rust)["address"]) != (pid, port, node_id):
+        raise RuntimeError("the rejected Rust process changed the active discovery files")
+    if finish(signal.SIGKILL) != -signal.SIGKILL:
+        raise RuntimeError("could not reproduce a crash with discovery files on disk")
+    if (metadata(rust, "pid"), metadata(rust, "port")) != (pid, port):
+        raise RuntimeError("the crash did not leave stale discovery files for the restart test")
+    next_pid, _, resumed_id, finish = start()
+    if next_pid == pid or resumed_id != node_id:
+        raise RuntimeError("restart did not recover the original identity and a live PID")
+    if finish() != 0 or metadata(rust, "pid") is not None or metadata(rust, "port") is not None:
+        raise RuntimeError("graceful shutdown left Rust discovery files")
+
+    with (rust.home / "daemon.log").open("w") as logfile:
+        foreground = subprocess.Popen(
+            [*rust.prefix, args.rusttierd, "--headless", "--port", "0", "-D", rust.home],
+            stdout=logfile, stderr=subprocess.STDOUT,
+        )
+        cleanup.callback(stop, foreground)
+    until("foreground discovery file", lambda: metadata(rust, "port"))
+    if metadata(rust, "pid") != foreground.pid or info(rust)["address"] != node_id:
+        raise RuntimeError("foreground startup did not publish its identity and PID")
+    foreground.send_signal(signal.SIGINT)
+    if foreground.wait(timeout=10) != 0 or metadata(rust, "pid") is not None or metadata(rust, "port") is not None:
+        raise RuntimeError("foreground SIGINT did not clean up discovery files")
+    print("Background startup reported readiness and errors, protected live state, and recovered from stale discovery files",
+          flush=True)
+
+
 def test_web_app(args, cleanup, rust, stock, rust_address, stock_address, root_address):
     for node, binary, address in ((rust, args.rusttierd, rust_address), (stock, args.upstream, stock_address)):
         file = node.home / "local.conf"
@@ -2320,6 +2436,9 @@ def test(directory, args, cleanup, nodes):
     if args.web_app:
         test_web_app(args, cleanup, rust, stock, rust_address, stock_address, root_address)
         return
+    if args.daemon_lifecycle:
+        test_daemon_lifecycle(args, cleanup, rust, stock)
+        return
     if args.sso_template:
         test_sso_template(args, cleanup, rust, stock)
         return
@@ -2545,6 +2664,8 @@ def main():
                           help="test parallel Linux TAP queues and CPU pinning")
     scenario.add_argument("--state-migration", action="store_true",
                           help="reuse a stock state directory and check legacy TAP names")
+    scenario.add_argument("--daemon-lifecycle", action="store_true",
+                          help="test background readiness, PID files, and exclusive state ownership")
     scenario.add_argument("--cli-compat", action="store_true",
                           help="test address queries and network setting syntax against both daemons")
     scenario.add_argument("--config-api", action="store_true",
@@ -2587,6 +2708,8 @@ def main():
         parser.error("--diagnostics runs a separate test")
     if args.state_migration and args.exit_node:
         parser.error("--state-migration runs a separate test")
+    if args.daemon_lifecycle and args.exit_node:
+        parser.error("--daemon-lifecycle runs a separate test")
     if args.cli_compat and args.exit_node:
         parser.error("--cli-compat runs a separate test")
     if args.config_api and args.exit_node:

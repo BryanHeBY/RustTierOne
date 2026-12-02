@@ -64,9 +64,21 @@ impl DirectoryStateStore {
             .create(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(root.join(".rusttier.lock"))?;
+        if !lock.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the node lock must be a regular file",
+            ));
+        }
         lock.try_lock()?;
         Ok(Self { root, _lock: lock })
+    }
+
+    /// Keep exclusive ownership of the state directory after the store is dropped.
+    pub fn retain_lock(&self) -> io::Result<impl Send + Sync + use<>> {
+        self._lock.try_clone()
     }
 
     fn path(&self, key: StateKey) -> PathBuf {

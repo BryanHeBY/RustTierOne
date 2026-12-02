@@ -1,0 +1,228 @@
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::{Options, write_private};
+
+const PID_FILE: &str = "zerotier-one.pid";
+const PORT_FILE: &str = "zerotier-one.port";
+const READY: &str = "rusttierd ready";
+const STARTUP_ERROR: &str = "rusttierd startup failed: ";
+
+pub fn detach(options: &Options, home: &Path) -> io::Result<()> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg("--background-child")
+        .arg("--state-dir")
+        .arg(home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(port) = options.port {
+        command.arg("--port").arg(port.to_string());
+    }
+    if let Some(address) = options.bind {
+        command.arg("--bind").arg(address.to_string());
+    }
+    if options.headless {
+        command.arg("--headless");
+    }
+    // The child calls only an async-signal-safe syscall before exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = command.spawn()?;
+    let mut output = BufReader::new(child.stdout.take().expect("launcher pipe"));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if output.read_line(&mut line)? == 0 {
+            return Err(io::Error::other(format!(
+                "background daemon exited before reporting readiness ({})",
+                child.wait()?
+            )));
+        }
+        let line = line.trim_end();
+        if line == READY {
+            return Ok(());
+        }
+        if let Some(error) = line.strip_prefix(STARTUP_ERROR) {
+            let _ = child.wait();
+            return Err(io::Error::other(error.to_owned()));
+        }
+    }
+}
+
+pub struct Startup {
+    pending: bool,
+    log: Option<File>,
+}
+
+impl Startup {
+    pub fn new(background_child: bool) -> Self {
+        Self {
+            pending: background_child,
+            log: None,
+        }
+    }
+
+    pub fn attach_log(&mut self, home: &Path) -> io::Result<()> {
+        if self.pending {
+            let log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(home.join("rusttierd.log"))?;
+            if !log.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rusttierd.log must be a regular file",
+                ));
+            }
+            redirect(&log, libc::STDERR_FILENO)?;
+            self.log = Some(log);
+        }
+        Ok(())
+    }
+
+    pub fn ready(&mut self) {
+        if let Some(log) = self.log.take() {
+            self.report(READY);
+            if let Err(error) = redirect(&log, libc::STDOUT_FILENO) {
+                eprintln!("rusttierd could not redirect background output: {error}");
+            }
+        }
+    }
+
+    pub fn failed(&mut self, error: &dyn std::error::Error) {
+        if self.pending {
+            self.report(&format!("{STARTUP_ERROR}{error}"));
+        }
+    }
+
+    fn report(&mut self, line: &str) {
+        self.pending = false;
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "{line}").and_then(|_| stdout.flush());
+    }
+}
+
+fn redirect(file: &File, target: libc::c_int) -> io::Result<()> {
+    // Both targets are standard descriptors for this process.
+    if unsafe { libc::dup2(file.as_raw_fd(), target) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub struct RuntimeFiles<'a>(Option<&'a Path>);
+
+impl<'a> RuntimeFiles<'a> {
+    pub fn claim(home: &'a Path) -> io::Result<Self> {
+        if let Some(pid) = stock_process(home)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("ZeroTier One process {pid} is using {}", home.display()),
+            ));
+        }
+        remove_discovery_files(home)?;
+        Ok(Self(Some(home)))
+    }
+
+    pub fn publish(&self, port: u16) -> io::Result<()> {
+        let home = self.0.expect("claimed runtime directory");
+        write_private(
+            &home.join(PID_FILE),
+            std::process::id().to_string().as_bytes(),
+        )?;
+        write_private(&home.join(PORT_FILE), port.to_string().as_bytes())
+    }
+
+    pub fn remove(mut self) -> io::Result<()> {
+        self.0.take().map_or(Ok(()), remove_discovery_files)
+    }
+}
+
+impl Drop for RuntimeFiles<'_> {
+    fn drop(&mut self) {
+        if let Some(home) = self.0 {
+            let _ = remove_discovery_files(home);
+        }
+    }
+}
+
+fn remove_discovery_files(home: &Path) -> io::Result<()> {
+    let port = remove_if_exists(&home.join(PORT_FILE));
+    let pid = remove_if_exists(&home.join(PID_FILE));
+    port.and(pid)
+}
+
+fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn stock_process(home: &Path) -> io::Result<Option<u32>> {
+    let mut raw = Vec::new();
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(home.join(PID_FILE))
+    {
+        Ok(file) if file.metadata()?.is_file() => file,
+        Ok(_) => return Ok(None),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    file.take(32).read_to_end(&mut raw)?;
+    let Ok(raw) = std::str::from_utf8(&raw) else {
+        return Ok(None);
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return Ok(None);
+    };
+    let process = Path::new("/proc").join(pid.to_string());
+    let Ok(arguments) = fs::read(process.join("cmdline")) else {
+        return Ok(None);
+    };
+    let mut arguments = arguments
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty());
+    if arguments
+        .next()
+        .and_then(|arg| Path::new(OsStr::from_bytes(arg)).file_name())
+        != Some(OsStr::new("zerotier-one"))
+    {
+        return Ok(None);
+    }
+    let state_arg = arguments
+        .rfind(|arg| !arg.starts_with(b"-"))
+        .unwrap_or(b"/var/lib/zerotier-one");
+    let state = Path::new(OsStr::from_bytes(state_arg));
+    let absolute = if state.is_absolute() {
+        state.to_owned()
+    } else {
+        process.join("cwd").join(state)
+    };
+    Ok((fs::canonicalize(absolute).ok().as_ref() == Some(&fs::canonicalize(home)?)).then_some(pid))
+}
