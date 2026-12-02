@@ -717,9 +717,10 @@ void Peer::refreshWirePaths(const int64_t* sockets, size_t count, bool hasIpv4, 
 		Mutex::Lock lock(_paths_m);
 		unsigned int kept = 0;
 		unsigned int i = 0;
-		for (; count && i < ZT_MAX_PEER_NETWORK_PATHS && _paths[i].p; ++i) {
+		for (; i < ZT_MAX_PEER_NETWORK_PATHS && _paths[i].p; ++i) {
 			const auto& path = _paths[i].p;
-			if (std::find(sockets, sockets + count, path->localSocket()) == sockets + count) {
+			const bool closed = count && std::find(sockets, sockets + count, path->localSocket()) != sockets + count;
+			if (! closed && RR->node->hostAllowsPath(nullptr, _id.address(), path->localSocket(), path->address())) {
 				if (kept != i) {
 					_paths[kept] = _paths[i];
 				}
@@ -737,7 +738,8 @@ void Peer::refreshWirePaths(const int64_t* sockets, size_t count, bool hasIpv4, 
 		}
 		auto retained = _retiredSocketEndpoints.begin();
 		for (const auto& endpoint : _retiredSocketEndpoints) {
-			if ((endpoint.isV4() && hasIpv4) || (endpoint.isV6() && hasIpv6)) {
+			const bool available = (endpoint.isV4() && hasIpv4) || (endpoint.isV6() && hasIpv6);
+			if (available && RR->node->hostAllowsPath(nullptr, _id.address(), -1, endpoint)) {
 				probe[probeCount++] = endpoint;
 			}
 			else {
@@ -745,6 +747,12 @@ void Peer::refreshWirePaths(const int64_t* sockets, size_t count, bool hasIpv4, 
 			}
 		}
 		_retiredSocketEndpoints.erase(retained, _retiredSocketEndpoints.end());
+	}
+	{
+		Mutex::Lock lock(_bond_m);
+		if (_bond) {
+			_bond->removeDisallowedPaths(now);
+		}
 	}
 	for (unsigned int i = 0; i < probeCount; ++i) {
 		attemptToContactAt(nullptr, -1, probe[i], now, true);

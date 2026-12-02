@@ -150,6 +150,8 @@ Use `settings.bind` in `local.conf` to select local underlay addresses and `sett
 
 Linux link and address notifications trigger UDP rebinding when a physical interface or address is removed. The daemon retires the affected socket IDs even when Linux reuses the same interface name, address, and index. Once sockets of the affected address family are available again, the core probes the previously known direct endpoints. Periodic discovery also runs as a fallback. [ZeroTier One 1.16.2 interface recreation report](https://github.com/zerotier/ZeroTierOne/issues/2622)
 
+When a live blacklist edit excludes an established direct path, the daemon retires that path from peer and bond selection. Clearing the exclusion lets the node probe the endpoint again without replacing the local UDP socket. Embedded hosts can call `NodeHandle::update_wire_endpoints` after changing their `allow_path` policy.
+
 Physical peer path checks exclude endpoints inside the daemon's TAP prefixes, including manually assigned addresses. The daemon refreshes the prefixes while the TAP is running. [ZeroTier One 1.16.2 path checks](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/service/OneService.cpp#L4073)
 
 Automatic underlay discovery uses the upstream address scopes and skips temporary IPv6 addresses when Linux exposes the address flags. An explicit `settings.bind` entry or `--bind` can opt into a specific temporary address. The management API stays available while a configured address is missing or waiting for duplicate address detection, and the daemon binds the address once it becomes usable. [ZeroTier One 1.16.2 interface discovery](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/osdep/Binder.hpp#L223)
@@ -298,7 +300,7 @@ Add `--ip-port-offload` to enable Linux TUN offload. The traffic test checks tha
 
 Build the fixture with `sh tests/build-sso-controller.sh /tmp/rusttier-test-controller` and add `--ip-port-controller /tmp/rusttier-test-controller` to the `--ip-port` test. The fixture signs new configurations while the TUN is active. The test checks address replacement and large IPv4 and IPv6 packets after an MTU increase, then checks that the lower MTU rejects them. Add `--host-addresses` to verify host-selected addresses during the same updates and replace those addresses live. The stock client must resolve the replacement addresses and receive no ARP or NDP response for the removed ones. The test also revokes and restores authorization, checking that traffic stops during denial and that the same TUN resumes IPv4 and IPv6 unicast and multicast.
 
-Run the interop test with `--path-policy` to verify the configured listen addresses, peer path exclusions, and native probes that resume after removing a manually assigned TAP prefix. Run it with both underlay families.
+Run the interop test with `--path-policy` to verify the configured listen addresses, peer path exclusions, and native probes that resume after removing a manually assigned TAP prefix. It applies and clears a peer blacklist while an open TCP connection switches between a direct path and the Moon. It also checks that a physical blacklist sends outbound traffic through the Moon until the exclusion is cleared. Run it with both underlay families.
 
 Run it with `--physical-paths` to verify legacy trusted paths and measure UDP packet sizes for per-prefix MTUs in both directions. Use `--underlay-family 6` to repeat the scenario over IPv6.
 
@@ -306,7 +308,7 @@ Run it with `--bonding` to test an active-backup bond against the original clien
 
 Run it with `--bonding-custom` to test a named default profile and a peer-specific override against two original clients. It checks the configured striping, failover timing, link capacity and MTU, and traffic over the configured spare link.
 
-Run it with `--bonding-reload` to update a profile, replace a peer's policy, and disable and re-enable bonding while an established TCP connection carries traffic. It measures the new wire MTU and checks that an unchanged peer retains a manual MTU override.
+Run it with `--bonding-reload` to blacklist a primary path, update a profile, replace a peer's policy, and disable and re-enable bonding while an established TCP connection carries traffic. It measures the new wire MTU and checks that an unchanged peer retains a manual MTU override.
 
 Run it with `--bonding-policy broadcast`, `--bonding-policy balance-rr`, `--bonding-policy balance-xor`, or `--bonding-policy balance-aware` to check how each policy sends UDP traffic on two physical links. The test compares on-wire packet IDs for broadcast, counts round-robin bursts, verifies per-flow link selection for both balancing policies, and repeats the traffic after taking one interface down.
 

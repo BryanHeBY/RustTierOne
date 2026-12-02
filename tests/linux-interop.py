@@ -414,6 +414,16 @@ def preferred_path(node, peer):
                  if path.get("preferred")), None)
 
 
+def reload_path_settings(node, section, settings):
+    config_file = node.home / "local.conf"
+    config = json.loads(config_file.read_text(encoding="utf-8"))
+    config[section] = settings
+    candidate = config_file.with_suffix(".next")
+    candidate.write_text(json.dumps(config), encoding="utf-8")
+    candidate.replace(config_file)
+    until(f"reloaded {section} path settings", lambda: (node.request("/config") or {}).get(section) == settings)
+
+
 def overlay_addresses(network):
     addresses = map(ipaddress.ip_interface, network["assignedAddresses"])
     return {address.version: str(address.ip) for address in addresses}
@@ -2100,7 +2110,8 @@ def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
     run(*rust.prefix, "ip", "address", "add", manual_address, "dev", device, "noprefixroute",
         *(["nodad"] if is_v6 else []))
     until("scan of the manual TAP address", reports_manual_address)
-    stock_addresses = overlay_addresses(stock.join(network))
+    stock_port = stock.join(network)
+    stock_addresses = overlay_addresses(stock_port)
     until("Rust through the Moon", lambda: ping(rust, stock_addresses[4]))
     until("stock through the Moon", lambda: ping(stock, rust_addresses[4]))
 
@@ -2126,8 +2137,9 @@ def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
     tcp_round_trip(rust, stock, stock_addresses[4])
     print(f"IPv{args.underlay_family} interface and prefix filters, peer blacklist, and the native hint probe passed", flush=True)
 
+    peer_policy = config["virtual"]
     stop(rust.process)
-    config["virtual"].clear()
+    config["virtual"] = {}
     config_file.write_text(json.dumps(config), encoding="utf-8")
     rust.start(cleanup, args.rusttierd)
     until("restarted daemon", lambda: rust.request("info"))
@@ -2135,6 +2147,30 @@ def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
     until("direct path after clearing peer policy",
           lambda: (preferred_path(rust, stock_id) or "").startswith(f"{remote}/"))
     print("Removing the per-peer blacklist restored the direct path", flush=True)
+
+    def has_direct_path():
+        return (preferred_path(rust, stock_id) or "").startswith(f"{remote}/")
+
+    physical_policy = config["physical"]
+    with persistent_tcp(rust, stock, stock_addresses[4]) as exchange:
+        reload_path_settings(rust, "virtual", peer_policy)
+        until("retirement of the established direct path after a peer blacklist edit",
+              lambda: not has_direct_path(), seconds=8)
+        exchange()
+        reload_path_settings(rust, "virtual", {})
+        until("restoration of the direct path after clearing the peer blacklist", has_direct_path, seconds=15)
+        exchange()
+        print("The live peer blacklist retired the direct path and preserved TCP through the Moon", flush=True)
+
+        reload_path_settings(rust, "physical", {**physical_policy, f"{remote}/{bits}": {"blacklist": True}})
+        until("retirement of the established direct path after a physical blacklist edit",
+              lambda: not has_direct_path(), seconds=8)
+        # The stock peer can still reply over the direct path whose packets we now drop.
+        group_round_trip(rust, device, rust_addresses[4], stock, stock_port["portDeviceName"], stock_addresses[4])
+        reload_path_settings(rust, "physical", physical_policy)
+        until("restoration of the direct path after clearing the physical blacklist", has_direct_path, seconds=15)
+        exchange()
+    print("The live physical blacklist sent outbound traffic through the Moon and restored the direct path", flush=True)
 
 
 def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_addresses):
@@ -2423,6 +2459,15 @@ def test_bond_reload(rust, stock, other, info, stock_addresses, network):
         raise RuntimeError("TCP relay was offered while bonding was active")
 
     with persistent_tcp(rust, stock, stock_addresses[4]) as exchange:
+        reload_path_settings(rust, "virtual", {stock_id: {"blacklist": ["192.168.194.3/32"]}})
+        until("established bond failover after blacklisting its primary path",
+              lambda: (preferred_path(rust, stock_id) or "").startswith("192.168.195.3/"), seconds=8)
+        exchange()
+        verify_wire_mtu(rust, other, "node-rust", "192.168.194.4", other_address, "960")
+        reload_path_settings(rust, "virtual", {})
+        until("both links available again after clearing the blacklist", lambda: active_link(stock_id, 1600))
+        exchange()
+
         policies = json.loads((rust.home / "local.conf").read_text())["settings"]["policies"]
         preferred = policies["preferred"]
         preferred["failoverInterval"] = "2000"
@@ -2454,7 +2499,7 @@ def test_bond_reload(rust, stock, other, info, stock_addresses, network):
             raise RuntimeError(f"{error}: stock={rust.request('peer', stock_id)!r}, "
                                f"other={rust.request('peer', other_id)!r}, relay={relay_allowed()}") from error
         exchange()
-    print("Live bonding changes preserved an established TCP connection and the unaffected peer's wire MTU",
+    print("Live path and bonding changes preserved an established TCP connection and the unaffected peer's wire MTU",
           flush=True)
 
 

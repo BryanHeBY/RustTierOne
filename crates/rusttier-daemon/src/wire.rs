@@ -414,11 +414,16 @@ impl Interfaces {
         let mut routes = None;
         let (mapper, mut mapping) = nat::Mapper::new(identity);
         loop {
+            let mut policy_changed = false;
             let change = tokio::select! {
                 _ = &mut stop => break,
                 result = mapping.changed() => { if result.is_err() { break; } None },
-                periodic = wait_for_transport_change(&mut poll, &mut policy, &mut self.requested) =>
-                    Some((interfaces::Changes::default(), periodic)),
+                _ = poll.tick() => Some((interfaces::Changes::default(), true)),
+                Ok(()) = policy.changed() => {
+                    policy_changed = true;
+                    Some((interfaces::Changes::default(), false))
+                },
+                Ok(()) = self.requested.changed() => Some((interfaces::Changes::default(), false)),
                 event = async {
                     match self.monitor.as_mut() {
                         Some(monitor) => monitor.changed().await,
@@ -495,7 +500,7 @@ impl Interfaces {
             let sockets = self.socket_ids();
             let retired: Vec<_> = advertised_sockets.difference(&sockets).copied().collect();
             advertised_sockets = sockets;
-            if published.as_ref() != Some(&current) || !retired.is_empty() {
+            if policy_changed || published.as_ref() != Some(&current) || !retired.is_empty() {
                 if node
                     .update_wire_endpoints(current.clone(), retired)
                     .await
@@ -724,19 +729,6 @@ impl Interfaces {
             return Err(error);
         }
         Ok(())
-    }
-}
-
-async fn wait_for_transport_change(
-    poll: &mut tokio::time::Interval,
-    policy: &mut watch::Receiver<UnderlayPolicy>,
-    requested: &mut watch::Receiver<TransportOptions>,
-) -> bool {
-    tokio::select! {
-        _ = poll.tick() => true,
-        _ = policy.changed() => false,
-        // The management sender is normally alive until the wire task stops.
-        Ok(()) = requested.changed() => false,
     }
 }
 

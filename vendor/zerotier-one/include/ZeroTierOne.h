@@ -2009,7 +2009,7 @@ ZT_SDK_API enum ZT_ResultCode ZT_RustTier_configureLocal(ZT_Node* node, const st
 /** Forget paths using closed host sockets and probe their peers from the current sockets. */
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_retireLocalSockets(ZT_Node* node, const int64_t* sockets, size_t count, int64_t now);
 
-/** Retire closed sockets, retrying their peer paths when that address family is available. */
+/** Retire paths on closed sockets or denied by the host, and retry them when allowed and reachable. */
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_refreshWirePaths(ZT_Node* node, const int64_t* sockets, size_t count, int hasIpv4, int hasIpv6, int64_t now);
 
 /** Owned node identity. Release an identity with ZT_RustTier_deleteIdentity. */

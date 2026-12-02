@@ -231,7 +231,8 @@ impl NodeHandle {
         self.update_wire_endpoints(endpoints, Vec::new()).await
     }
 
-    /// Publish current endpoints and retire closed socket IDs on the node owner thread.
+    /// Publish current endpoints and retire closed or disallowed paths on the node owner thread.
+    /// Call this with the same endpoints when the host's path policy changes.
     pub async fn update_wire_endpoints(
         &self,
         endpoints: Vec<SocketAddr>,

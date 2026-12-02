@@ -640,6 +640,9 @@ class Bond {
 	/** Whether this path's local interface is enabled and admitted by the bond. */
 	bool allowsPath(const SharedPtr<Path>& path);
 
+	/** Apply the host's current path policy to this peer's nominated paths. */
+	void removeDisallowedPaths(int64_t now);
+
 	/**
 	 * Inform the bond about the path that its peer (owning object) just learned about.
 	 * If the path is allowed to be used, it will be inducted into the bond on a trial
