@@ -33,6 +33,9 @@ class FixtureController : public NetworkController {
 	uint64_t tun_network = 0;
 	uint64_t tun_revision = 1;
 	std::map<Address, unsigned int> tun_members;
+	uint64_t route_network = 0;
+	uint64_t route_revision = 1;
+	std::map<Address, unsigned int> route_members;
 	struct PrivateMember {
 		Identity identity;
 		unsigned int host;
@@ -81,6 +84,22 @@ class FixtureController : public NetworkController {
 			if (member.host == 2 || is_bridge_revision()) {
 				serve_private(0, member);
 			}
+		}
+	}
+
+	void push_route_update()
+	{
+		if (route_members.empty()) {
+			return;
+		}
+		uint64_t revision = 0;
+		std::ifstream(home / "route-revision") >> revision;
+		if (revision <= route_revision || revision > 3) {
+			return;
+		}
+		route_revision = revision;
+		for (const auto& [peer, host] : route_members) {
+			serve_routes(0, peer, host);
 		}
 	}
 
@@ -135,6 +154,13 @@ class FixtureController : public NetworkController {
 				const auto peer = identity.address();
 				const auto member = private_members.try_emplace(peer, PrivateMember { identity, static_cast<unsigned int>(private_members.size() + 1) }).first;
 				serve_private(request, member->second);
+				return;
+			}
+			case 6: {
+				route_network = network;
+				const auto peer = identity.address();
+				const auto member = route_members.try_emplace(peer, route_members.size() + 1).first;
+				serve_routes(request, peer, member->second);
 				return;
 			}
 			default:
@@ -229,6 +255,33 @@ class FixtureController : public NetworkController {
 		std::snprintf(config.ssoState, sizeof(config.ssoState), "%s", state);
 		sender->ncSendConfig(network, request, identity.address(), config, false);
 	}
+
+	void serve_routes(uint64_t request, const Address& peer, unsigned int host)
+	{
+		NetworkConfig config;
+		config.networkId = route_network;
+		config.issuedTo = peer;
+		config.revision = route_revision;
+		config.timestamp = now_ms();
+		config.type = ZT_NETWORK_TYPE_PUBLIC;
+		config.flags = ZT_NETWORKCONFIG_FLAG_ENABLE_BROADCAST;
+		config.multicastLimit = 64;
+		config.mtu = 1500;
+		const auto number = std::to_string(host);
+		config.staticIpCount = 2;
+		config.staticIps[0] = InetAddress(("172.27.6." + number + "/24").c_str());
+		config.staticIps[1] = InetAddress(("fd27:6::" + number + "/64").c_str());
+		if (host != 1 && route_revision < 3) {
+			config.routeCount = 2;
+			config.routes[0].target = InetAddress("198.51.100.0/24");
+			config.routes[0].via = InetAddress(route_revision == 1 ? "172.27.6.1" : "172.27.6.11");
+			config.routes[1].target = InetAddress("2001:db8:717::/64");
+			config.routes[1].via = InetAddress(route_revision == 1 ? "fd27:6::1" : "fd27:6::11");
+		}
+		config.ruleCount = 1;
+		config.rules[0].t = ZT_NETWORK_RULE_ACTION_ACCEPT;
+		sender->ncSendConfig(route_network, request, peer, config, false);
+	}
 };
 
 struct Host {
@@ -307,6 +360,7 @@ int main(int argc, char** argv)
 	for (;;) {
 		controller.push_tun_update();
 		controller.push_private_update();
+		controller.push_route_update();
 		const auto now = now_ms();
 		if (now >= deadline && ZT_Node_processBackgroundTasks(node, nullptr, now, &deadline) != ZT_RESULT_OK) {
 			return 1;

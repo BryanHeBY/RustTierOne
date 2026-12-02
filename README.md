@@ -224,6 +224,8 @@ Run `python3 tests/idtool-interop.py --upstream /path/to/zerotier-one` to cross-
 
 Pass `--exit-node` to also test IPv4 and IPv6 TCP forwarding through the upstream client. This case needs `sysctl`, restores a cached test network with managed default routes, and reaches a TCP server in a third private namespace. The IPv4 exit uses a separate managed on-link route to reach its gateway. The test verifies route cleanup after disabling `allowDefault` and after leaving the network.
 
+Run with `--managed-route-updates /tmp/rusttier-test-controller` to exercise live updates from the signed controller fixture. The test changes the next hop, checks recovery after removing the managed routes from Linux, and then withdraws both routes through the controller. It verifies gateway selection, preservation of manually installed fallback routes, and IPv4 and IPv6 TCP through the original client. The fixture uses an IPv4 underlay. [Fixture build script](tests/build-sso-controller.sh)
+
 Run with `--managed-scope` to compare managed TAP addresses, gateway routes, and CIDR allowlists against the original daemon. This case also checks the priority of a matching physical LAN route.
 
 Run a separate relay test with `--tcp-relay /path/to/tcp-proxy`, using the relay executable built from the pinned upstream source. This case uses `nft` and `ss` in the isolated client namespace. It verifies changing the relay endpoint, switching between forced relay and UDP while running, automatic fallback when the firewall blocks UDP, and the return to direct UDP when the firewall rule is removed.

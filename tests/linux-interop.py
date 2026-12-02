@@ -805,7 +805,7 @@ def install_cached_network(idtool, root, rust, stock, exit_routes=False):
     return network
 
 
-def connect_exit_network(cleanup, stock, stock_namespace):
+def connect_exit_network(cleanup, stock, stock_namespace, *, overlay=("172.25.59.0/24", "fd29:34::/64")):
     destination = NetworkNamespace(cleanup, "destination")
     ip("link", "add", "wan-exit", "type", "veth", "peer", "name", "wan-server")
     ip("link", "set", "wan-exit", "netns", str(stock_namespace.pid))
@@ -815,9 +815,79 @@ def connect_exit_network(cleanup, stock, stock_namespace):
         assign_underlay(prefix, device, f"2001:db8:717::{host}")
         run(*prefix, "ip", "link", "set", device, "up")
     run(*stock.prefix, "sysctl", "-qw", "net.ipv4.ip_forward=1", "net.ipv6.conf.all.forwarding=1")
-    run(*destination.prefix, "ip", "route", "add", "172.25.59.0/24", "via", "198.51.100.1")
-    run(*destination.prefix, "ip", "-6", "route", "add", "fd29:34::/64", "via", "2001:db8:717::1")
+    run(*destination.prefix, "ip", "route", "add", overlay[0], "via", "198.51.100.1")
+    run(*destination.prefix, "ip", "-6", "route", "add", overlay[1], "via", "2001:db8:717::1")
     return destination
+
+
+def test_managed_route_updates(args, cleanup, root, rust, stock, stock_namespace, moon_id, root_address):
+    network = f"{moon_id}000006"
+    with (root.home / "daemon.log").open("w") as output:
+        root.process = subprocess.Popen([args.managed_route_updates, root.home, root_address, moon_id],
+                                        stdout=output, stderr=subprocess.STDOUT)
+    cleanup.callback(stop, root.process)
+    for node, executable in ((stock, args.upstream), (rust, args.rusttierd)):
+        node.start(cleanup, executable)
+        until(f"{node.label} management API", lambda: node.request("info"))
+    stock_tap = stock.join(network)["portDeviceName"]
+    for address in ("172.27.6.11/24", "fd27:6::11/64"):
+        run(*stock.prefix, "ip", "address", "add", address, "dev", stock_tap)
+    destination = connect_exit_network(cleanup, stock, stock_namespace, overlay=("172.27.6.0/24", "fd27:6::/64"))
+    client = rust.join(network)
+    device = client["portDeviceName"]
+    rust.command("set", network, "allowGlobal=true")
+    overlay = overlay_addresses(client)
+    targets = (
+        (4, "198.51.100.0/24", "198.51.100.5", "172.27.6.1", "172.27.6.11"),
+        (6, "2001:db8:717::/64", "2001:db8:717::5", "fd27:6::1", "fd27:6::11"),
+    )
+
+    def tap_index():
+        links = json.loads(run(*rust.prefix, "ip", "-j", "link", "show", "dev", device).stdout)
+        return links[0]["ifindex"]
+
+    def gateways(family, prefix):
+        entries = json.loads(run(*rust.prefix, "ip", f"-{family}", "-j", "route", "show", "exact", prefix,
+                                 "dev", device).stdout)
+        return {(entry.get("gateway"), entry.get("metric", 0)) for entry in entries}
+
+    def check_revision(revision):
+        def active_revision():
+            snapshot = rust.request("/network/" + network) or {}
+            return (snapshot.get("netconfRevision") == revision and snapshot.get("status") == "OK"
+                    and snapshot.get("portDeviceName") == device)
+
+        until(f"signed managed-route revision {revision}", active_revision)
+        for family, prefix, target, first, second in targets:
+            expected = ({(first, 5000)}, {(second, 5000), (first, 5900)}, {(first, 5900)})[revision - 1]
+            until(f"IPv{family} installed routes for revision {revision}",
+                  lambda: gateways(family, prefix) == expected)
+            chosen = json.loads(run(*rust.prefix, "ip", "-j", "route", "get", target).stdout)[0]
+            if chosen.get("dev") != device or chosen.get("gateway") != (second if revision == 2 else first):
+                raise RuntimeError(f"IPv{family} selected the wrong gateway for revision {revision}: {chosen}")
+            until(f"IPv{family} traffic through the stock router for revision {revision}",
+                  lambda: ping(rust, target))
+            tcp_round_trip(rust, destination, target, expected_peer=overlay[family])
+
+    index = tap_index()
+    check_revision(1)
+    for family, prefix, _, first, _ in targets:
+        run(*rust.prefix, "ip", f"-{family}", "route", "add", prefix, "via", first, "dev", device,
+            "metric", "5900")
+    revision_file = root.home / "route-revision"
+    revision_file.write_text("2\n", encoding="ascii")
+    check_revision(2)
+    for family, prefix, _, _, second in targets:
+        run(*rust.prefix, "ip", f"-{family}", "route", "del", prefix, "via", second, "dev", device,
+            "metric", "5000")
+    check_revision(2)
+
+    revision_file.write_text("3\n", encoding="ascii")
+    check_revision(3)
+    if tap_index() != index:
+        raise RuntimeError("the daemon recreated its TAP while reconciling managed routes")
+    print("Both managed routes changed, recovered after kernel deletion, and withdrew with the manual fallbacks intact",
+          flush=True)
 
 
 def test_exit_node(cleanup, rust, stock, stock_namespace, network):
@@ -3852,6 +3922,9 @@ def test(directory, args, cleanup, nodes):
     if args.private_controller:
         test_private_network(args, cleanup, root, rust, stock, moon_id, root_address)
         return
+    if args.managed_route_updates:
+        test_managed_route_updates(args, cleanup, root, rust, stock, stock_namespace, moon_id, root_address)
+        return
     if args.bridge_controller:
         test_ethernet_bridge(args, cleanup, root, rust, stock, moon_id, root_address)
         return
@@ -4070,6 +4143,8 @@ def main():
                           help="test wire-level SSO challenges with the isolated controller fixture")
     scenario.add_argument("--private-controller", type=Path,
                           help="test signed private membership, live flow rules, and reauthorization")
+    scenario.add_argument("--managed-route-updates", type=Path,
+                          help="test signed live changes to IPv4 and IPv6 managed routes")
     scenario.add_argument("--bridge-controller", type=Path,
                           help="test authenticated Ethernet bridging to a separate Linux LAN")
     scenario.add_argument("--sso-template", action="store_true",
@@ -4140,6 +4215,8 @@ def main():
         parser.error("--sso-controller requires an IPv4 underlay and runs separately")
     if args.private_controller and (args.underlay_family != 4 or args.exit_node):
         parser.error("--private-controller requires an IPv4 underlay and runs separately")
+    if args.managed_route_updates and (args.underlay_family != 4 or args.exit_node):
+        parser.error("--managed-route-updates requires an IPv4 underlay and runs separately")
     if args.bridge_controller and (args.underlay_family != 4 or args.exit_node):
         parser.error("--bridge-controller requires an IPv4 underlay and runs separately")
     if args.sso_template and args.exit_node:
@@ -4173,6 +4250,8 @@ def main():
         args.sso_controller = args.sso_controller.resolve(strict=True)
     if args.private_controller:
         args.private_controller = args.private_controller.resolve(strict=True)
+    if args.managed_route_updates:
+        args.managed_route_updates = args.managed_route_updates.resolve(strict=True)
     if args.bridge_controller:
         args.bridge_controller = args.bridge_controller.resolve(strict=True)
     if args.oidc_controller:
