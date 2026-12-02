@@ -2974,9 +2974,74 @@ def test_private_network(args, cleanup, root, rust, stock, moon_id, root_address
             tcp_round_trip(stock, rust, addresses[family], expected_peer=stock_addresses[family])
         return port["portDeviceName"], addresses
 
+    def receives_ipv4(source, source_ip, destination, destination_ip):
+        listener = """
+import socket
+import sys
+
+address, expected_source = sys.argv[1:]
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+    receiver.bind((address, 0))
+    receiver.settimeout(2)
+    print(receiver.getsockname()[1], flush=True)
+    try:
+        payload, (source, _) = receiver.recvfrom(128)
+    except TimeoutError:
+        sys.exit(1)
+    if payload != b'rusttier-flow-rule-test' or source != expected_source:
+        sys.exit(2)
+"""
+        sender = """
+import socket
+import sys
+
+source, destination, port = sys.argv[1:]
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+    udp.bind((source, 0))
+    for _ in range(3):
+        udp.sendto(b'rusttier-flow-rule-test', (destination, int(port)))
+"""
+        process = subprocess.Popen(
+            [*destination.prefix, sys.executable, "-c", listener, destination_ip, source_ip],
+            stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            with process.stdout as output:
+                if not select.select([output], [], [], 5)[0] or not (port := output.readline().strip()):
+                    raise RuntimeError("private flow rule UDP listener did not start")
+            run(*source.prefix, sys.executable, "-c", sender, source_ip, destination_ip, port)
+            result = process.wait(timeout=4)
+            if result not in (0, 1):
+                raise RuntimeError("private flow rule probe received the wrong payload or source")
+            return result == 0
+        finally:
+            stop(process)
+
     device, addresses = assert_private_traffic()
     rust.command("set", network, "allowDNS=true")
     print("The original and Rust clients exchanged dual-stack traffic using signed private memberships", flush=True)
+
+    def check_flow_rules(revision, allow_ipv4):
+        (root.home / "private-revision").write_text(str(revision), encoding="ascii")
+
+        def updated_port():
+            port = active()
+            return port if port and port["netconfRevision"] == revision else None
+
+        port = until(f"private flow rules revision {revision}", updated_port)
+        if port["portDeviceName"] != device or overlay_addresses(port) != addresses:
+            raise RuntimeError("a flow rule change altered the TAP or its addresses")
+        for source, source_ip, destination, destination_ip in (
+            (stock, stock_addresses[4], rust, addresses[4]),
+            (rust, addresses[4], stock, stock_addresses[4]),
+        ):
+            if receives_ipv4(source, source_ip, destination, destination_ip) != allow_ipv4:
+                raise RuntimeError(f"private flow rule {revision} did not apply to {source.label} → {destination.label}")
+        tcp_round_trip(stock, rust, addresses[6], expected_peer=stock_addresses[6])
+
+    check_flow_rules(2, False)
+    check_flow_rules(3, True)
+    print("Signed live flow rules blocked and restored IPv4 in both directions while IPv6 stayed available", flush=True)
     deny.touch()
     denied = until("controller denial after the automatic configuration refresh",
                    lambda: status("ACCESS_DENIED"), seconds=90)
@@ -3521,7 +3586,7 @@ def main():
     scenario.add_argument("--sso-controller", type=Path,
                           help="test wire-level SSO challenges with the isolated controller fixture")
     scenario.add_argument("--private-controller", type=Path,
-                          help="test signed private membership, denial, and reauthorization")
+                          help="test signed private membership, live flow rules, and reauthorization")
     scenario.add_argument("--sso-template", action="store_true",
                           help="compare SSO callback templates with the SSO-enabled upstream package")
     scenario.add_argument("--oidc-controller", type=Path,

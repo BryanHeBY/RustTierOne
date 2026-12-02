@@ -33,7 +33,13 @@ class FixtureController : public NetworkController {
 	uint64_t tun_network = 0;
 	uint64_t tun_revision = 1;
 	std::map<Address, unsigned int> tun_members;
-	std::map<Address, unsigned int> private_members;
+	struct PrivateMember {
+		Identity identity;
+		unsigned int host;
+	};
+	uint64_t private_network = 0;
+	uint64_t private_revision = 1;
+	std::map<Address, PrivateMember> private_members;
 
   public:
 	FixtureController(std::filesystem::path home, std::string issuer) : home(std::move(home)), issuer(std::move(issuer)) {}
@@ -57,6 +63,24 @@ class FixtureController : public NetworkController {
 		tun_revision = revision;
 		for (const auto& [peer, host] : tun_members) {
 			serve_tun(0, peer, host);
+		}
+	}
+
+	void push_private_update()
+	{
+		if (private_members.size() < 2) {
+			return;
+		}
+		uint64_t revision = 0;
+		std::ifstream(home / "private-revision") >> revision;
+		if (revision <= private_revision || revision > 3) {
+			return;
+		}
+		private_revision = revision;
+		for (const auto& [peer, member] : private_members) {
+			if (member.host == 2) {
+				serve_private(0, member);
+			}
 		}
 	}
 
@@ -106,9 +130,13 @@ class FixtureController : public NetworkController {
 				serve_tun(request, peer, member->second);
 				return;
 			}
-			case 5:
-				serve_private(network, request, identity);
+			case 5: {
+				private_network = network;
+				const auto peer = identity.address();
+			const auto member = private_members.try_emplace(peer, PrivateMember { identity, static_cast<unsigned int>(private_members.size() + 1) }).first;
+				serve_private(request, member->second);
 				return;
+			}
 			default:
 				return;
 		}
@@ -116,35 +144,38 @@ class FixtureController : public NetworkController {
 	}
 
   private:
-	void serve_private(uint64_t network, uint64_t request, const Identity& identity)
+	void serve_private(uint64_t request, const PrivateMember& member)
 	{
-		const auto peer = identity.address();
-		const auto member = private_members.try_emplace(peer, private_members.size() + 1).first;
-		if (member->second == 2 && std::filesystem::is_regular_file(home / "deny-private-member")) {
-			sender->ncSendError(network, request, peer, NC_ERROR_ACCESS_DENIED, nullptr, 0);
+		const auto peer = member.identity.address();
+		if (member.host == 2 && std::filesystem::is_regular_file(home / "deny-private-member")) {
+			sender->ncSendError(private_network, request, peer, NC_ERROR_ACCESS_DENIED, nullptr, 0);
 			return;
 		}
 		NetworkConfig config;
-		config.networkId = network;
+		config.networkId = private_network;
 		config.issuedTo = peer;
-		config.revision = 1;
+		config.revision = member.host == 2 ? private_revision : 1;
 		config.timestamp = now_ms();
 		config.type = ZT_NETWORK_TYPE_PRIVATE;
 		config.flags = ZT_NETWORKCONFIG_FLAG_ENABLE_BROADCAST;
 		config.multicastLimit = 64;
 		config.mtu = 1500;
 		config.credentialTimeMaxDelta = ZT_NETWORKCONFIG_DEFAULT_CREDENTIAL_TIME_DFL_MAX_DELTA;
-		config.com = CertificateOfMembership(config.timestamp, config.credentialTimeMaxDelta, network, identity);
+		config.com = CertificateOfMembership(config.timestamp, config.credentialTimeMaxDelta, private_network, member.identity);
 		if (!config.com.sign(signer)) {
 			std::abort();
 		}
-		const auto number = std::to_string(member->second);
+		const auto number = std::to_string(member.host);
 		config.staticIpCount = 2;
 		config.staticIps[0] = InetAddress(("172.28.5." + number + "/24").c_str());
 		config.staticIps[1] = InetAddress(("fd28:5::" + number + "/64").c_str());
-		config.ruleCount = 1;
-		config.rules[0].t = (uint8_t)ZT_NETWORK_RULE_ACTION_ACCEPT;
-		sender->ncSendConfig(network, request, peer, config, false);
+		if (config.revision == 2) {
+			config.rules[config.ruleCount].t = ZT_NETWORK_RULE_MATCH_ETHERTYPE;
+			config.rules[config.ruleCount++].v.etherType = 0x0800;
+			config.rules[config.ruleCount++].t = ZT_NETWORK_RULE_ACTION_DROP;
+		}
+		config.rules[config.ruleCount++].t = ZT_NETWORK_RULE_ACTION_ACCEPT;
+		sender->ncSendConfig(private_network, request, peer, config, false);
 	}
 
 	void serve_tun(uint64_t request, const Address& peer, unsigned int host)
@@ -263,6 +294,7 @@ int main(int argc, char** argv)
 	int64_t deadline = 0;
 	for (;;) {
 		controller.push_tun_update();
+		controller.push_private_update();
 		const auto now = now_ms();
 		if (now >= deadline && ZT_Node_processBackgroundTasks(node, nullptr, now, &deadline) != ZT_RESULT_OK) {
 			return 1;

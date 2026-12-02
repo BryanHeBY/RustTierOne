@@ -230,7 +230,7 @@ Run it with `--metrics` to verify Prometheus metric families, byte counters unde
 
 Build `sh tests/build-sso-controller.sh /tmp/rusttier-sso-controller` and pass the path via `--sso-controller` to test both clients against a fixture that sends legacy browser and version 1 OIDC challenges over the ZeroTier wire protocol.
 
-Pass the fixture via `--private-controller` to test signed private memberships against the original client. The scenario waits for the automatic configuration refresh and checks that denial removes the TAP and interrupts traffic. It then checks that reauthorization restores both address families and retains the local network policy and node identity.
+Pass the fixture via `--private-controller` to test signed private memberships against the original client. A live flow rule blocks IPv4 datagrams in both directions while IPv6 continues on the same TAP, and a later revision restores IPv4. The scenario also checks that denial removes the TAP and that reauthorization restores both address families, the local network policy, and the node identity.
 
 Run with `--sso-template` and use the SSO-enabled original package as `--upstream` to compare custom callback error pages. The `--oidc-controller` case also checks both successful and failed callbacks with a template and the built-in fallback.
 
