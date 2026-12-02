@@ -67,6 +67,7 @@ impl NetworkPolicy {
 
     fn parse(contents: &str) -> io::Result<Self> {
         let mut policy = Self::default();
+        let mut saved_whitelist = Vec::new();
         for (key, value) in contents.lines().filter_map(|line| line.split_once('=')) {
             let value = value.trim();
             let boolean = || match value.to_ascii_lowercase().as_str() {
@@ -78,17 +79,11 @@ impl NetworkPolicy {
                 "allowManaged" if value.is_empty() => {}
                 "allowManaged" if boolean().is_some() => policy.managed = boolean().unwrap(),
                 "allowManaged" => {
-                    policy.whitelist = value
-                        .split(',')
-                        .map(|cidr| cidr.trim().parse())
-                        .collect::<Result<_, _>>()
-                        .map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "invalid allowManaged CIDR list",
-                            )
-                        })?;
+                    policy.whitelist = parse_whitelist(value)?;
                     policy.managed = true;
+                }
+                "allowManagedWhitelist" if !value.is_empty() => {
+                    saved_whitelist = parse_whitelist(value)?;
                 }
                 "allowGlobal" => policy.global = boolean().unwrap_or(false),
                 "allowDefault" => policy.default_route = boolean().unwrap_or(false),
@@ -96,26 +91,46 @@ impl NetworkPolicy {
                 _ => {}
             }
         }
+        if policy.whitelist.is_empty() {
+            policy.whitelist = saved_whitelist;
+        }
         Ok(policy)
     }
 
     fn serialize(&self) -> String {
-        let managed = if self.managed && !self.whitelist.is_empty() {
-            self.whitelist
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        } else {
-            u8::from(self.managed).to_string()
+        let whitelist = self
+            .whitelist
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let managed = match (self.managed, whitelist.is_empty()) {
+            (true, false) => whitelist.as_str(),
+            (true, true) => "1",
+            (false, _) => "0",
         };
-        format!(
+        let mut config = format!(
             "allowManaged={managed}\nallowGlobal={}\nallowDefault={}\nallowDNS={}\n",
             u8::from(self.global),
             u8::from(self.default_route),
             u8::from(self.dns)
-        )
+        );
+        // A stock daemon can still read the enable flag and the enabled CIDR list.
+        if !self.managed && !whitelist.is_empty() {
+            config.push_str("allowManagedWhitelist=");
+            config.push_str(&whitelist);
+            config.push('\n');
+        }
+        config
     }
+}
+
+fn parse_whitelist(value: &str) -> io::Result<Vec<IpNet>> {
+    value
+        .split(',')
+        .map(|cidr| cidr.trim().parse())
+        .collect::<Result<_, _>>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid allowManaged CIDR list"))
 }
 
 #[derive(Clone)]
@@ -173,7 +188,6 @@ impl NetworkPolicies {
         let mut next = current.clone();
         if let Some(managed) = update.allow_managed {
             next.managed = managed;
-            next.whitelist.clear();
         }
         next.global = update.allow_global.unwrap_or(current.global);
         next.default_route = update.allow_default.unwrap_or(current.default_route);
@@ -251,7 +265,28 @@ mod tests {
         let reopened = NetworkPolicies::open(temp.path()).unwrap();
         assert!(reopened.get(id).dns);
         assert!(!allows(&reopened.get(id), "fd34::/16"));
-        reopened.remove(id).unwrap();
+
+        let set_managed = |policies: &NetworkPolicies, managed| {
+            policies
+                .update(
+                    id,
+                    PolicyUpdate {
+                        allow_managed: Some(managed),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        };
+        set_managed(&reopened, false);
+        let disabled = NetworkPolicies::open(temp.path()).unwrap();
+        assert!(!allows(&disabled.get(id), "10.0.0.0/9"));
+        assert!(!disabled.get(id).managed);
+        set_managed(&disabled, true);
+        let enabled = NetworkPolicies::open(temp.path()).unwrap();
+        assert!(allows(&enabled.get(id), "10.0.0.0/9"));
+        assert!(!allows(&enabled.get(id), "192.168.50.0/24"));
+        assert!(enabled.get(id).dns);
+        enabled.remove(id).unwrap();
         assert_eq!(
             NetworkPolicies::open(temp.path()).unwrap().get(id),
             unrestricted

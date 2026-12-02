@@ -114,6 +114,8 @@ Existing ZeroTier launch scripts can pass `-U` (`--keep-user`) to keep the launc
 
 The daemon uses ZeroTier's address scopes for `allowGlobal`. A comma-separated list of CIDRs in the per-network `allowManaged` file setting limits managed addresses and routes to prefixes contained in that list. Managed gateway routes use Linux metric 5000 so lower-metric physical routes with the same destination prefix retain priority. [ZeroTier One 1.16.2 managed network policy](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/service/OneService.cpp#L2997)
 
+Turning `allowManaged` off through the CLI keeps the CIDR list in `allowManagedWhitelist` while the policy is disabled. Turning it back on restores the same restrictions, including after a daemon restart, and writes the list using the original `allowManaged=<cidrs>` syntax.
+
 The daemon installs directly reachable IPv4 prefixes with link scope before adding gateway routes. This lets a managed route reach a gateway through a separate on-link prefix, even when the TAP only has an IPv4 `/32`. Managed IPv6 routes can coexist with routes for the same destination that match a specific source prefix.
 
 RustTier periodically restores missing assigned addresses on its TAP. It removes managed addresses by address and prefix, and enables IPv4 secondary address promotion on the TAP when the kernel allows it. [Linux `promote_secondaries`](https://docs.kernel.org/networking/ip-sysctl.html)
@@ -244,7 +246,7 @@ Pass `--exit-node` to also test IPv4 and IPv6 TCP forwarding through the upstrea
 
 Run with `--managed-route-updates /tmp/rusttier-test-controller` to exercise live updates from the signed controller fixture. The test changes the next hop, checks recovery after removing the managed routes from Linux, and then withdraws both routes through the controller. It verifies gateway selection, preservation of manually installed fallback routes, and IPv4 and IPv6 TCP through the original client. The fixture uses an IPv4 underlay. [Fixture build script](tests/build-sso-controller.sh)
 
-Run with `--managed-scope` to compare managed TAP addresses, gateway routes, and CIDR allowlists against the original daemon. This case also checks the priority of a matching physical LAN route.
+Run with `--managed-scope` to compare managed TAP addresses, gateway routes, and CIDR allowlists against the original daemon. This case checks the priority of a matching physical LAN route, toggles the policy on both clients, and restarts RustTier with management disabled before re-enabling its saved restrictions.
 
 Run a separate relay test with `--tcp-relay /path/to/tcp-proxy`, using the relay executable built from the pinned upstream source. This case uses `nft` and `ss` in the isolated client namespace. It verifies changing the relay endpoint, switching between forced relay and UDP while running, automatic fallback when the firewall blocks UDP, and the return to direct UDP when the firewall rule is removed.
 

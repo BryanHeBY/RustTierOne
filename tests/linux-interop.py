@@ -681,6 +681,8 @@ def test_managed_scope(args, cleanup, idtool, rust, stock):
     for prefix, gateway in route_specs.items():
         target = ipaddress.ip_network(prefix)
         advertised_routes.append((str(target.network_address), target.prefixlen, gateway))
+    allowlist_policy = ("allowManaged=10.0.0.0/8,192.0.2.0/24,fd71:32::/64,fd71:88::/64,198.18.0.0/16,240.0.0.0/4\n"
+                        "allowGlobal=1\nallowDefault=0\nallowDNS=0\n")
 
     for node, binary in ((rust, args.rusttierd), (stock, args.upstream)):
         public = node.home / "identity.public"
@@ -767,8 +769,7 @@ def test_managed_scope(args, cleanup, idtool, rust, stock):
         expect("all managed routes and addresses removed", device, {}, {})
         stop(node.process)
 
-        file.write_text("allowManaged=10.0.0.0/8,192.0.2.0/24,fd71:32::/64,fd71:88::/64,198.18.0.0/16,240.0.0.0/4\n"
-                        "allowGlobal=1\nallowDefault=0\nallowDNS=0\n", encoding="ascii")
+        file.write_text(allowlist_policy, encoding="ascii")
         device = start()
         refresh_after_tap_ready(device)
         addresses = {ip: length for ip, length in local_addresses.items() if length != 7}
@@ -779,7 +780,29 @@ def test_managed_scope(args, cleanup, idtool, rust, stock):
             if not file.read_text(encoding="ascii").startswith("allowManaged=10.0.0.0/8,"):
                 raise RuntimeError("updating an unrelated setting discarded the allowlist")
             expect("CIDR allowlist after an unrelated settings update", device, addresses, routes)
+        else:
+            # The original TAP uses a one-second cache when removing an address.
+            time.sleep(1.1)
+        node.command("set", network, "allowManaged=false")
+        expect("CIDR policy disabled", device, {}, {})
+        node.command("set", network, "allowManaged=true")
+        expect("restricted CIDR policy after toggling", device, addresses, routes)
+        if node.rust:
+            node.command("set", network, "allowManaged=false")
+            expect("CIDR policy disabled before restart", device, {}, {})
+            stop(node.process)
+            device = start()
+            if node.request("network", network)["allowManaged"]:
+                raise RuntimeError("restart re-enabled managed networking")
+            expect("CIDR policy still disabled after restart", device, {}, {})
+            node.command("set", network, "allowManaged=true")
+            expect("restricted CIDR policy after restart and re-enable", device, addresses, routes)
+            # The original daemon starts from the file RustTier saved on re-enable.
+            allowlist_policy = file.read_text(encoding="ascii")
+            if not allowlist_policy.startswith("allowManaged=10.0.0.0/8,"):
+                raise RuntimeError("the restored allowlist was not saved in the original file format")
     print("Both clients matched IPv4 and IPv6 managed scopes, CIDR containment and self-gateway filtering", flush=True)
+    print("Toggling kept both clients restricted, and RustTier preserved the allowlist across restart", flush=True)
 
 
 def install_cached_network(idtool, root, rust, stock, exit_routes=False):
