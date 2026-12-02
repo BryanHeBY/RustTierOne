@@ -319,15 +319,19 @@ class Bond {
 	 */
 	void startBond();
 
+	bool configure(uint8_t policy, void* user, ZT_RustTier_SocketInfoFunction socketInfo);
+	void clearBonds();
+	bool resolveSocket(uint64_t socket, char name[ZT_MAX_PHYSIFNAME], uint16_t& port);
+
 	/**
 	 * @return Whether this link is permitted to become a member of a bond.
 	 */
-	static bool linkAllowed(std::string& policyAlias, SharedPtr<Link> link);
+	bool linkAllowed(std::string& policyAlias, SharedPtr<Link> link);
 
 	/**
 	 * @return The minimum interval required to poll the active bonds to fulfill all active monitoring timing requirements.
 	 */
-	static int minReqMonitorInterval()
+	int minReqMonitorInterval()
 	{
 		return _minReqMonitorInterval;
 	}
@@ -335,7 +339,7 @@ class Bond {
 	/**
 	 * @return Whether the bonding layer is currently set up to be used.
 	 */
-	static bool inUse()
+	bool inUse()
 	{
 		return ! _bondPolicyTemplates.empty() || _defaultPolicy;
 	}
@@ -343,7 +347,7 @@ class Bond {
 	/**
 	 * Sets a pointer to an instance of _binder used by the Bond to get interface data
 	 */
-	static void setBinder(Binder* b)
+	void setBinder(Binder* b)
 	{
 		_binder = b;
 	}
@@ -401,7 +405,7 @@ class Bond {
 	 *
 	 * @param bp Bonding policy
 	 */
-	static void setBondingLayerDefaultPolicy(uint8_t bp)
+	void setBondingLayerDefaultPolicy(uint8_t bp)
 	{
 		_defaultPolicy = bp;
 	}
@@ -411,7 +415,7 @@ class Bond {
 	 *
 	 * @param alias Human-readable string alias for bonding policy
 	 */
-	static void setBondingLayerDefaultPolicyStr(std::string alias)
+	void setBondingLayerDefaultPolicyStr(std::string alias)
 	{
 		_defaultPolicyStr = alias;
 	}
@@ -422,7 +426,7 @@ class Bond {
 	 * @param policyAlias User-defined custom name for variant of bonding policy
 	 * @param link Pointer to new link definition
 	 */
-	static void addCustomLink(std::string& policyAlias, SharedPtr<Link> link);
+	void addCustomLink(std::string& policyAlias, SharedPtr<Link> link);
 
 	/**
 	 * Add a user-defined bonding policy that is based on one of the standard types.
@@ -430,7 +434,7 @@ class Bond {
 	 * @param newBond Pointer to custom Bond object
 	 * @return Whether a uniquely-named custom policy was successfully added
 	 */
-	static bool addCustomPolicy(const SharedPtr<Bond>& newBond);
+	bool addCustomPolicy(const SharedPtr<Bond>& newBond);
 
 	/**
 	 * Assigns a specific bonding policy
@@ -439,7 +443,7 @@ class Bond {
 	 * @param policyAlias
 	 * @return
 	 */
-	static bool assignBondingPolicyToPeer(int64_t identity, const std::string& policyAlias);
+	bool assignBondingPolicyToPeer(int64_t identity, const std::string& policyAlias);
 
 	/**
 	 * Get pointer to bond by a given peer ID
@@ -447,7 +451,7 @@ class Bond {
 	 * @param peer Remote peer ID
 	 * @return A pointer to the Bond
 	 */
-	static SharedPtr<Bond> getBondByPeerId(int64_t identity);
+	SharedPtr<Bond> getBondByPeerId(int64_t identity);
 
 	/**
 	 * Set MTU for link by given interface name and IP address (across all bonds)
@@ -457,7 +461,7 @@ class Bond {
 	 * @param ipStr IP address to match
 	 * @return Whether the MTU was set
 	 */
-	static bool setAllMtuByTuple(uint16_t mtu, const std::string& ifStr, const std::string& ipStr);
+	bool setAllMtuByTuple(uint16_t mtu, const std::string& ifStr, const std::string& ipStr);
 
 	/**
 	 * Set MTU for link by given interface name and IP address
@@ -476,14 +480,14 @@ class Bond {
 	 * @param peer Remote peer that this bond services
 	 * @return A pointer to the newly created Bond
 	 */
-	static SharedPtr<Bond> createBond(const RuntimeEnvironment* renv, const SharedPtr<Peer>& peer);
+	SharedPtr<Bond> createBond(const RuntimeEnvironment* renv, const SharedPtr<Peer>& peer);
 
 	/**
 	 * Remove a bond from the bond controller.
 	 *
 	 * @param peerId Remote peer that this bond services
 	 */
-	static void destroyBond(uint64_t peerId);
+	void destroyBond(uint64_t peerId);
 
 	/**
 	 * Periodically perform maintenance tasks for the bonding layer.
@@ -491,7 +495,7 @@ class Bond {
 	 * @param tPtr Thread pointer to be handed through to any callbacks called as a result of this call
 	 * @param now Current time
 	 */
-	static void processBackgroundTasks(void* tPtr, int64_t now);
+	void processBackgroundTasks(void* tPtr, int64_t now);
 
 	/**
 	 * Gets a reference to a physical link definition given a policy alias and a local socket.
@@ -510,53 +514,51 @@ class Bond {
 	 * @param ifname Alphanumeric human-readable name
 	 * @return Physical link definition
 	 */
-	static SharedPtr<Link> getLinkByName(const std::string& policyAlias, const std::string& ifname);
+	SharedPtr<Link> getLinkByName(const std::string& policyAlias, const std::string& ifname);
 
   private:
-	static Phy<Bond*>* _phy;
-
-	static Mutex _bonds_m;
-	static Mutex _links_m;
+	Mutex _bonds_m;
+	Mutex _links_m;
 
 	/**
 	 * The minimum required monitoring interval among all bonds
 	 */
-	static int _minReqMonitorInterval;
+	int _minReqMonitorInterval = ZT_BOND_FAILOVER_DEFAULT_INTERVAL;
 
 	/**
 	 * The default bonding policy used for new bonds unless otherwise specified.
 	 */
-	static uint8_t _defaultPolicy;
+	uint8_t _defaultPolicy = ZT_BOND_POLICY_NONE;
 
 	/**
 	 * The default bonding policy used for new bonds unless otherwise specified.
 	 */
-	static std::string _defaultPolicyStr;
+	std::string _defaultPolicyStr;
 
 	/**
 	 * All currently active bonds.
 	 */
-	static std::map<int64_t, SharedPtr<Bond> > _bonds;
+	std::map<int64_t, SharedPtr<Bond> > _bonds;
 
 	/**
 	 * Map of peers to custom bonding policies
 	 */
-	static std::map<int64_t, std::string> _policyTemplateAssignments;
+	std::map<int64_t, std::string> _policyTemplateAssignments;
 
 	/**
 	 * User-defined bonding policies (can be assigned to a peer)
 	 */
-	static std::map<std::string, SharedPtr<Bond> > _bondPolicyTemplates;
+	std::map<std::string, SharedPtr<Bond> > _bondPolicyTemplates;
 
 	/**
 	 * Set of links defined for a given bonding policy
 	 */
-	static std::map<std::string, std::vector<SharedPtr<Link> > > _linkDefinitions;
+	std::map<std::string, std::vector<SharedPtr<Link> > > _linkDefinitions;
 
 	/**
 	 * Set of link objects mapped to their physical interfaces
 	 */
-	static std::map<std::string, std::map<std::string, SharedPtr<Link> > > _interfaceToLinkMap;
+	std::map<std::string, std::map<std::string, SharedPtr<Link> > > _interfaceToLinkMap;
 
 	struct NominatedPath;
 	struct Flow;
@@ -1448,7 +1450,9 @@ class Bond {
 
 	std::string _policyAlias;	// Custom name given by the user to this bond type.
 
-	static Binder* _binder;
+	Binder* _binder = nullptr;
+	void* _socketInfoUser = nullptr;
+	ZT_RustTier_SocketInfoFunction _socketInfo = nullptr;
 
 	/**
 	 * Set of indices corresponding to paths currently included in the bond proper. This

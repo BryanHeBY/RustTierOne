@@ -12,6 +12,7 @@
 #include "Node.hpp"
 #include "Switch.hpp"
 
+#include <atomic>
 #include <cinttypes>   // for PRId64, etc. macros
 #include <cmath>
 #include <string>
@@ -23,24 +24,50 @@
 
 namespace ZeroTier {
 
-static unsigned char s_freeRandomByteCounter = 0;
+static std::atomic<unsigned char> s_freeRandomByteCounter(0);
 
-int Bond::_minReqMonitorInterval = ZT_BOND_FAILOVER_DEFAULT_INTERVAL;
-uint8_t Bond::_defaultPolicy = ZT_BOND_POLICY_NONE;
+bool Bond::configure(uint8_t policy, void* user, ZT_RustTier_SocketInfoFunction socketInfo)
+{
+	Mutex::Lock _l(_bonds_m);
+	if (policy > ZT_BOND_POLICY_BALANCE_AWARE || (policy != ZT_BOND_POLICY_NONE && ! socketInfo) || ! _bonds.empty()) {
+		return false;
+	}
+	_defaultPolicy = policy;
+	_defaultPolicyStr.clear();
+	_socketInfoUser = user;
+	_socketInfo = socketInfo;
+	return true;
+}
 
-Phy<Bond*>* Bond::_phy;
+bool Bond::resolveSocket(uint64_t socket, char name[ZT_MAX_PHYSIFNAME], uint16_t& port)
+{
+	memset(name, 0, ZT_MAX_PHYSIFNAME);
+	port = 0;
+	if (_socketInfo) {
+		const bool resolved = _socketInfo(_socketInfoUser, socket, name, &port) != 0;
+		name[ZT_MAX_PHYSIFNAME - 1] = 0;
+		return resolved && name[0];
+	}
+	if (_binder) {
+		_binder->getIfName(reinterpret_cast<PhySocket*>(static_cast<uintptr_t>(socket)), name, ZT_MAX_PHYSIFNAME - 1);
+	}
+	return name[0] != 0;
+}
 
-Binder* Bond::_binder;
-
-Mutex Bond::_bonds_m;
-Mutex Bond::_links_m;
-
-std::string Bond::_defaultPolicyStr;
-std::map<int64_t, SharedPtr<Bond> > Bond::_bonds;
-std::map<int64_t, std::string> Bond::_policyTemplateAssignments;
-std::map<std::string, SharedPtr<Bond> > Bond::_bondPolicyTemplates;
-std::map<std::string, std::vector<SharedPtr<Link> > > Bond::_linkDefinitions;
-std::map<std::string, std::map<std::string, SharedPtr<Link> > > Bond::_interfaceToLinkMap;
+void Bond::clearBonds()
+{
+	std::map<int64_t, SharedPtr<Bond> > active;
+	{
+		Mutex::Lock _l(_bonds_m);
+		active.swap(_bonds);
+	}
+	for (auto& entry : active) {
+		entry.second->stopBond();
+		if (entry.second->_peer) {
+			entry.second->_peer->clearBond();
+		}
+	}
+}
 
 bool Bond::linkAllowed(std::string& policyAlias, SharedPtr<Link> link)
 {
@@ -137,6 +164,9 @@ bool Bond::setMtuByTuple(uint16_t mtu, const std::string& ifStr, const std::stri
 
 SharedPtr<Bond> Bond::createBond(const RuntimeEnvironment* renv, const SharedPtr<Peer>& peer)
 {
+	if (renv->topology->role(peer->address()) != ZT_PEER_ROLE_LEAF) {
+		return SharedPtr<Bond>();
+	}
 	Mutex::Lock _l(_bonds_m);
 	int64_t identity = peer->identity().address().toInt();
 	Bond* bond = nullptr;
@@ -217,7 +247,10 @@ SharedPtr<Link> Bond::getLinkBySocket(const std::string& policyAlias, uint64_t l
 {
 	Mutex::Lock _l(_links_m);
 	char ifname[ZT_MAX_PHYSIFNAME] = {};
-	_binder->getIfName((PhySocket*)((uintptr_t)localSocket), ifname, sizeof(ifname) - 1);
+	uint16_t port = 0;
+	if (! resolveSocket(localSocket, ifname, port)) {
+		return SharedPtr<Link>();
+	}
 	std::string ifnameStr(ifname);
 	auto search = _interfaceToLinkMap[policyAlias].find(ifnameStr);
 	if (search == _interfaceToLinkMap[policyAlias].end()) {
@@ -294,7 +327,7 @@ void Bond::nominatePathToBond(const SharedPtr<Path>& path, int64_t now)
 	/**
 	 * Ensure the link is allowed and the path is not already present
 	 */
-	if (! RR->bc->linkAllowed(_policyAlias, getLinkBySocket(_policyAlias, path->localSocket(), true))) {
+	if (! RR->bc->linkAllowed(_policyAlias, RR->bc->getLinkBySocket(_policyAlias, path->localSocket(), true))) {
 		debug("link %s is not allowed according to user-specified rules", pathToStr(path).c_str());
 		return;
 	}
@@ -340,7 +373,8 @@ void Bond::nominatePathToBond(const SharedPtr<Path>& path, int64_t now)
 						_paths[i].ipvPref = sl->ipvPref();
 						_paths[i].mode = sl->mode();
 						_paths[i].enabled = sl->enabled();
-						_paths[i].localPort = _phy->getLocalPort((PhySocket*)((uintptr_t)path->localSocket()));
+						char interfaceName[ZT_MAX_PHYSIFNAME];
+						RR->bc->resolveSocket(path->localSocket(), interfaceName, _paths[i].localPort);
 						_paths[i].onlyPathOnLink = ! bFoundCommonLink;
 					}
 				}
@@ -1856,8 +1890,8 @@ void Bond::setBondParameters(int policy, SharedPtr<Bond> templateBond, bool useT
 {
 	// Sanity check for policy
 
-	_defaultPolicy = (_defaultPolicy <= ZT_BOND_POLICY_NONE || _defaultPolicy > ZT_BOND_POLICY_BALANCE_AWARE) ? ZT_BOND_POLICY_NONE : _defaultPolicy;
-	_policy = (policy <= ZT_BOND_POLICY_NONE || policy > ZT_BOND_POLICY_BALANCE_AWARE) ? _defaultPolicy : policy;
+	const int fallback = (RR && RR->bc) ? RR->bc->_defaultPolicy : ZT_BOND_POLICY_NONE;
+	_policy = (policy <= ZT_BOND_POLICY_NONE || policy > ZT_BOND_POLICY_BALANCE_AWARE) ? fallback : policy;
 
 	// Check if non-leaf to prevent spamming infrastructure
 	ZT_PeerRole role;

@@ -14,4 +14,6 @@ The core initializes complete C ABI network and peer snapshots so Rust can safel
 
 Direct HELLO and ECHO probes consult the existing host path-check callback. Endpoint hints also pass the core's normal path checks before probing.
 
+`ZT_RustTier_setBondingPolicy` configures the standard native multipath policies and supplies a callback for mapping host socket IDs to interface names and ports. Each node owns its bond registry, configuration, and link state.
+
 See [LICENSE.txt](LICENSE.txt) for the upstream license boundary and [LICENSE-MPL.txt](LICENSE-MPL.txt) for the core. Files under `ext/` retain their original terms and notices.

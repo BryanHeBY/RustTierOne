@@ -1,4 +1,4 @@
-use std::ffi::{CStr, c_int, c_uint, c_void};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::fmt;
 use std::io;
 use std::mem::MaybeUninit;
@@ -11,8 +11,8 @@ use rusttier_sys as ffi;
 
 use crate::host::{Detached, decode_mac, encode_mac};
 use crate::{
-    EthernetFrame, Host, Moon, NetworkConfig, NodeEvent, PathFamily, PeerInfo, PortOperation,
-    StateKey, StateStore, WirePacket, moon::collect_moon, net,
+    BondPolicy, EthernetFrame, Host, Moon, NetworkConfig, NodeEvent, PathFamily, PeerInfo,
+    PortOperation, StateKey, StateStore, WirePacket, moon::collect_moon, net,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -251,6 +251,14 @@ impl<S: StateStore> Node<S> {
                 }
             }
             ffi::ZT_RESULT_OK
+        })
+    }
+
+    /// Set the default policy before establishing bonds with peers.
+    pub fn set_bonding_policy(&mut self, policy: BondPolicy) -> Result<(), Error> {
+        self.call(|node| {
+            // SAFETY: The core stores the callback alongside the node's live host context.
+            unsafe { ffi::ZT_RustTier_setBondingPolicy(node, policy as u8, Some(socket_info::<S>)) }
         })
     }
 
@@ -607,6 +615,35 @@ unsafe extern "C" fn lookup_path<S: StateStore>(
         return 0;
     };
     unsafe { output.write(net::to_native(address)) };
+    1
+}
+
+unsafe extern "C" fn socket_info<S: StateStore>(
+    user: *mut c_void,
+    socket: u64,
+    name: *mut c_char,
+    port: *mut u16,
+) -> c_int {
+    // SAFETY: The native callback supplies the live context and writable output.
+    let callbacks = unsafe { &mut *user.cast::<Callbacks<S>>() };
+    let Some(info) = callbacks
+        .guard(|callbacks| callbacks.host.socket_info(socket))
+        .flatten()
+    else {
+        return 0;
+    };
+    let name_bytes = info.interface.as_bytes();
+    if name_bytes.is_empty()
+        || name_bytes.len() >= ffi::ZT_MAX_PHYSIFNAME as usize
+        || name_bytes.contains(&0)
+    {
+        return 0;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(name_bytes.as_ptr(), name.cast::<u8>(), name_bytes.len());
+        name.add(name_bytes.len()).write(0);
+        port.write(info.local_port);
+    }
     1
 }
 

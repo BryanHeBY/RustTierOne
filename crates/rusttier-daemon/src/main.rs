@@ -14,7 +14,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use rusttier::{DirectoryStateStore, NodeRuntime};
+use rusttier::{BondPolicy, DirectoryStateStore, NodeRuntime};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -54,7 +54,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .map_err(|error| format!("could not read local.conf: {error}"))?;
     let underlay = local_config.underlay(options.bind)?;
     let settings = &local_config.settings;
-    let relay = settings.relay()?;
+    let bonding = settings.bonding_policy()?;
+    let mut relay = settings.relay()?;
+    if bonding != BondPolicy::None {
+        relay.allowed = false;
+        relay.forced = false;
+    }
     let port_path = options.state_dir.join(PORT_FILE);
     match fs::remove_file(&port_path) {
         Ok(()) => {}
@@ -77,6 +82,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut terminate = signal(SignalKind::terminate())?;
 
     let runtime = NodeRuntime::start(store, transport, settings.node()).await?;
+    if bonding != BondPolicy::None {
+        runtime.handle().set_bonding_policy(bonding).await?;
+    }
     let identity = runtime.handle().status().await?.id;
     let app = control::router(
         runtime.handle(),

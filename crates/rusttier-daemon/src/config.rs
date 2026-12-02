@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use ipnet::IpNet;
-use rusttier::NodeOptions;
+use rusttier::{BondPolicy, NodeOptions};
 use serde::Deserialize;
 
 use crate::wire::{PeerPaths, PortOptions, RelaySettings, UnderlayPolicy};
@@ -48,6 +48,7 @@ pub struct Settings {
     low_bandwidth_mode: bool,
     bind: Option<Vec<IpAddr>>,
     interface_prefix_blacklist: Vec<String>,
+    default_bonding_policy: Option<String>,
 }
 
 impl LocalConfig {
@@ -106,6 +107,16 @@ impl LocalConfig {
 }
 
 impl Settings {
+    pub fn bonding_policy(&self) -> io::Result<BondPolicy> {
+        let policy = self.default_bonding_policy.as_deref().unwrap_or("none");
+        if policy.is_empty() {
+            return Ok(BondPolicy::None);
+        }
+        policy
+            .parse()
+            .map_err(|error| invalid(format!("{error}: {policy}")))
+    }
+
     pub fn ports(&self) -> PortOptions {
         PortOptions {
             secondary: self

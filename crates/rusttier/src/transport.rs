@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 
 use tokio::net::UdpSocket;
 
-use crate::{NodeId, PathFamily};
+use crate::{NodeId, PathFamily, SocketInfo};
 
 #[derive(Clone, Copy, Debug)]
 pub struct IncomingPacket {
@@ -37,6 +37,11 @@ pub trait WireTransport: Send + Sync + 'static {
 
     /// Synchronously supply a candidate endpoint for a known peer.
     fn path_hint(&self, _peer: NodeId, _family: PathFamily) -> Option<SocketAddr> {
+        None
+    }
+
+    /// Resolve a local socket for multipath bonding without blocking.
+    fn socket_info(&self, _socket: u64) -> Option<SocketInfo> {
         None
     }
 }

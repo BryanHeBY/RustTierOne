@@ -500,6 +500,15 @@ void Peer::tryMemorizedPath(void* tPtr, int64_t now)
 	}
 }
 
+void Peer::clearBond()
+{
+	{
+		Mutex::Lock _l(_bond_m);
+		_bond = SharedPtr<Bond>();
+	}
+	RR->bc->destroyBond(_id.address().toInt());
+}
+
 void Peer::performMultipathStateCheck(void* tPtr, int64_t now)
 {
 	Mutex::Lock _l(_bond_m);

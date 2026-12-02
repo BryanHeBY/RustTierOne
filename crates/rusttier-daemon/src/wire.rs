@@ -9,7 +9,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use route_manager::{AsyncRouteManager, RouteKind};
-use rusttier::{IncomingPacket, NodeHandle, NodeId, OutgoingPacket, PathFamily, WireTransport};
+use rusttier::{
+    IncomingPacket, NodeHandle, NodeId, OutgoingPacket, PathFamily, SocketInfo, WireTransport,
+};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
@@ -528,6 +530,16 @@ impl WireTransport for LinuxTransport {
 
     fn path_hint(&self, peer: NodeId, family: PathFamily) -> Option<SocketAddr> {
         self.underlay.policy().path_hint(peer, family)
+    }
+
+    fn socket_info(&self, socket: u64) -> Option<SocketInfo> {
+        let socket = i64::try_from(socket).ok()?;
+        let bindings = self.bindings.read().unwrap();
+        let (binding, _) = bindings.iter().find(|(_, bound)| bound.id == socket)?;
+        Some(SocketInfo {
+            interface: binding.site.name.clone(),
+            local_port: binding.port,
+        })
     }
 }
 

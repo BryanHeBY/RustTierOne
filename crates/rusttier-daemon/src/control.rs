@@ -356,6 +356,9 @@ fn peer_json(peer: PeerInfo, tunneled: bool) -> Value {
                 "preferred": path.preferred,
                 "localSocket": path.local_socket,
                 "localPort": path.local_port,
+                "ifname": path.interface,
+                "bonded": path.bonded,
+                "eligible": path.eligible,
             })
         })
         .collect();
@@ -368,6 +371,10 @@ fn peer_json(peer: PeerInfo, tunneled: bool) -> Value {
         "latency": peer.latency_ms.map_or(-1, i64::from),
         "role": role,
         "isBonded": peer.bonded,
+        "bondingPolicyCode": peer.bond_policy.map(|policy| policy as u8),
+        "bondingPolicyStr": peer.bond_policy.map(|policy| policy.name()),
+        "numAliveLinks": peer.alive_links,
+        "numTotalLinks": peer.total_links,
         "tunneled": tunneled,
         "paths": paths,
     })

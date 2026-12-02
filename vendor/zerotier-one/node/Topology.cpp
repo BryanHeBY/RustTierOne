@@ -432,6 +432,7 @@ void Topology::doPeriodicTasks(void* tPtr, int64_t now)
 		while (i.next(a, p)) {
 			if ((! (*p)->isAlive(now)) && (std::find(_upstreamAddresses.begin(), _upstreamAddresses.end(), *a) == _upstreamAddresses.end())) {
 				_savePeer(tPtr, *p);
+				(*p)->clearBond();
 				_peers.erase(*a);
 			}
 		}

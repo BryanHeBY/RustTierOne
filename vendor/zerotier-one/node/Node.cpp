@@ -175,6 +175,9 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 
 Node::~Node()
 {
+	if (RR->bc) {
+		RR->bc->clearBonds();
+	}
 	{
 		Mutex::Lock _l(_networks_m);
 		_networks.clear();	 // destroy all networks before shutdown
@@ -760,6 +763,11 @@ bool Node::hostAllowsPath(void* tPtr, const Address& ztaddr, const int64_t local
 	return ((! _cb.pathCheckFunction) || (_cb.pathCheckFunction(reinterpret_cast<ZT_Node*>(this), _uPtr, tPtr, ztaddr.toInt(), localSocket, reinterpret_cast<const struct sockaddr_storage*>(&remoteAddress)) != 0));
 }
 
+ZT_ResultCode Node::setBondingPolicy(uint8_t policy, ZT_RustTier_SocketInfoFunction socketInfo)
+{
+	return RR->bc->configure(policy, _uPtr, socketInfo) ? ZT_RESULT_OK : ZT_RESULT_ERROR_BAD_PARAMETER;
+}
+
 uint64_t Node::prng()
 {
 	// https://en.wikipedia.org/wiki/Xorshift#xorshift.2B
@@ -1087,6 +1095,14 @@ enum ZT_ResultCode ZT_Node_deorbit(ZT_Node* node, void* tptr, uint64_t moonWorld
 int ZT_RustTier_isGlobalAddress(const struct sockaddr_storage* address)
 {
 	return address && ZeroTier::InetAddress(address).ipScope() == ZeroTier::InetAddress::IP_SCOPE_GLOBAL;
+}
+
+enum ZT_ResultCode ZT_RustTier_setBondingPolicy(ZT_Node* node, uint8_t policy, ZT_RustTier_SocketInfoFunction socketInfo)
+{
+	if (! node) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	return reinterpret_cast<ZeroTier::Node*>(node)->setBondingPolicy(policy, socketInfo);
 }
 
 enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, ZT_MoonSnapshotFunction visitor)

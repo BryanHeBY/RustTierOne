@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
-    Error, EthernetFrame, Host, IpPort, Moon, NetworkConfig, Node, NodeEvent, NodeId, NodeOptions,
-    NodeStatus, OutgoingPacket, PathFamily, PeerInfo, PortOperation, StateStore, WirePacket,
-    WireTransport,
+    BondPolicy, Error, EthernetFrame, Host, IpPort, Moon, NetworkConfig, Node, NodeEvent, NodeId,
+    NodeOptions, NodeStatus, OutgoingPacket, PathFamily, PeerInfo, PortOperation, SocketInfo,
+    StateStore, WirePacket, WireTransport,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -206,6 +206,12 @@ impl NodeHandle {
             .await
     }
 
+    /// Set the default policy before establishing actual bonds.
+    pub async fn set_bonding_policy(&self, policy: BondPolicy) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::BondingPolicy(policy, reply))
+            .await
+    }
+
     pub async fn peers(&self) -> Result<Vec<PeerInfo>, RuntimeError> {
         self.request(Command::Peers).await
     }
@@ -325,6 +331,7 @@ enum Command {
     Online(Reply<bool>),
     Status(Reply<NodeStatus>),
     LocalEndpoints(Vec<SocketAddr>, Reply<()>),
+    BondingPolicy(BondPolicy, Reply<()>),
     Peers(Reply<Vec<PeerInfo>>),
     Join(u64, Reply<()>),
     Leave(u64, Reply<()>),
@@ -418,6 +425,10 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
 
     fn path_hint(&mut self, peer: NodeId, family: PathFamily) -> Option<SocketAddr> {
         self.transport.path_hint(peer, family)
+    }
+
+    fn socket_info(&mut self, socket: u64) -> Option<SocketInfo> {
+        self.transport.socket_info(socket)
     }
 }
 
@@ -534,6 +545,9 @@ fn handle_command(
         }
         Command::LocalEndpoints(endpoints, reply) => {
             let _ = reply.send(node.set_local_endpoints(&endpoints).map_err(Into::into));
+        }
+        Command::BondingPolicy(policy, reply) => {
+            let _ = reply.send(node.set_bonding_policy(policy).map_err(Into::into));
         }
         Command::Peers(reply) => {
             let _ = reply.send(node.peers().map_err(Into::into));

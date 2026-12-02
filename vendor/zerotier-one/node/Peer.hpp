@@ -615,6 +615,8 @@ class Peer {
 		return _bond;
 	}
 
+	void clearBond();
+
 	/**
 	 * @return The bonding policy used to reach this peer
 	 */

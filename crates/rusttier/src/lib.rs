@@ -1,5 +1,6 @@
 //! Safe host interfaces for the vendored ZeroTier One core.
 
+mod bond;
 mod host;
 mod ip;
 mod moon;
@@ -9,6 +10,7 @@ mod runtime;
 mod state;
 mod transport;
 
+pub use bond::{BondPolicy, SocketInfo};
 pub use host::{
     AddressPrefix, EthernetFrame, Host, ManagedDns, ManagedRoute, NetworkConfig, NetworkStatus,
     NodeEvent, PathFamily, PeerInfo, PeerPath, PeerRole, PortOperation, WirePacket,

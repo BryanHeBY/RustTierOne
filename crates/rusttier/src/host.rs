@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use rusttier_sys as ffi;
 
-use crate::{NodeId, net};
+use crate::{BondPolicy, NodeId, SocketInfo, net};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerRole {
@@ -21,6 +21,9 @@ pub struct PeerInfo {
     pub latency_ms: Option<u32>,
     pub role: PeerRole,
     pub bonded: bool,
+    pub bond_policy: Option<BondPolicy>,
+    pub alive_links: u8,
+    pub total_links: u8,
     pub paths: Vec<PeerPath>,
 }
 
@@ -33,6 +36,9 @@ pub struct PeerPath {
     pub local_port: u16,
     pub preferred: bool,
     pub expired: bool,
+    pub interface: String,
+    pub bonded: bool,
+    pub eligible: bool,
 }
 
 impl PeerInfo {
@@ -55,6 +61,12 @@ impl PeerInfo {
                 role => PeerRole::Unknown(role),
             },
             bonded: peer.isBonded,
+            bond_policy: peer
+                .isBonded
+                .then(|| BondPolicy::from_native(peer.bondingPolicy))
+                .flatten(),
+            alive_links: peer.numAliveLinks.try_into().unwrap_or_default(),
+            total_links: peer.numTotalLinks.try_into().unwrap_or_default(),
             paths: paths[..paths.len().min(peer.pathCount as usize)]
                 .iter()
                 .filter_map(|path| {
@@ -66,6 +78,9 @@ impl PeerInfo {
                         local_port: path.localPort,
                         preferred: path.preferred != 0,
                         expired: path.expired != 0,
+                        interface: native_string(&path.ifname),
+                        bonded: path.bonded != 0,
+                        eligible: path.eligible != 0,
                     })
                 })
                 .collect(),
@@ -286,6 +301,11 @@ pub trait Host {
 
     /// Return a known physical endpoint without blocking the node thread.
     fn path_hint(&mut self, _peer: NodeId, _family: PathFamily) -> Option<SocketAddr> {
+        None
+    }
+
+    /// Resolve a socket identifier to the physical interface and UDP port.
+    fn socket_info(&mut self, _socket: u64) -> Option<SocketInfo> {
         None
     }
 }

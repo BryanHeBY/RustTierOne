@@ -1985,6 +1985,12 @@ ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, 
 /** Returns whether an underlay address has global scope according to the core. */
 ZT_SDK_API int ZT_RustTier_isGlobalAddress(const struct sockaddr_storage* address);
 
+/** Resolve a host-owned socket to a NUL-terminated interface name and local port. */
+typedef int (*ZT_RustTier_SocketInfoFunction)(void*, uint64_t, char[ZT_MAX_PHYSIFNAME], uint16_t*);
+
+/** Set the standard bonding policy for new peers on this node, from 0 (none) to 5. */
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_setBondingPolicy(ZT_Node* node, uint8_t policy, ZT_RustTier_SocketInfoFunction socketInfo);
+
 /**
  * Get this node's 40-bit ZeroTier address
  *

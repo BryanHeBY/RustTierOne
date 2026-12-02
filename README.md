@@ -32,6 +32,8 @@ By default the daemon opens an auxiliary UDP port for additional direct paths an
 
 Use `settings.bind` in `local.conf` to select local underlay addresses and `settings.interfacePrefixBlacklist` to exclude interface names by prefix. A concrete `--bind` overrides the address list. A `physical` entry with `"blacklist": true` excludes a CIDR from binding and underlay traffic. Under `virtual`, use a peer's ten-digit node ID and set `blacklist` to exclude direct paths for that peer or `try` to supply numeric `IP/port` hints for a known peer that has no active direct path. When embedding the node, implement the nonblocking `WireTransport::allow_path` and `path_hint` hooks to supply your own policy. [ZeroTier local configuration](https://docs.zerotier.com/config/#local-configuration-options)
 
+Set `settings.defaultBondingPolicy` in `local.conf` to `active-backup`, `broadcast`, `balance-rr`, `balance-xor`, or `balance-aware` to enable the native multipath engine for direct peers. The default is `none`. Enabling bonding disables TCP fallback. Use `rusttierctl peer <node-id>` to inspect the policy and link state. Embedded hosts can implement `WireTransport::socket_info` and call `NodeHandle::set_bonding_policy` before exchanging traffic. [ZeroTier multipath](https://docs.zerotier.com/multipath/)
+
 `rusttierctl set <network-id> allowDNS=true` enables split DNS for the network's configured domain and servers. The daemon uses `systemd-resolved` on the local system bus and registers the domain for routing only. The resolver must be in the same network namespace, and the daemon needs permission to inspect its `/proc/<pid>/ns/net` and configure the link. The setting defaults to off. [systemd-resolved D-Bus API](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)
 
 In another terminal, use the Rust CLI with the same state directory.
@@ -70,6 +72,8 @@ Run the interop test with `--port-mapping nat-pmp`, `--port-mapping upnp`, or `-
 Build the embedded host with `cargo build -p rusttier --example tun-client` and run the interop test with `--ip-port target/debug/examples/tun-client`. This exercises ARP and NDP with a stock ZeroTier TAP and sends IPv4 and IPv6 ICMP and TCP through the caller-owned TUN. Add `--exit-node` to test explicit next hops through the stock gateway.
 
 Run the interop test with `--path-policy` to verify the configured listen addresses, peer path exclusions, and actual native probes to the hinted endpoint. Run it with both underlay families.
+
+Run it with `--bonding` to verify that two physical interfaces appear in an active-backup bond against the original client, then disconnect the preferred interface and send IPv4 and IPv6 traffic over the surviving link.
 
 ## License
 

@@ -103,12 +103,14 @@ class NetworkNamespace:
         self.pid = process.pid
         self.prefix = ("nsenter", "--net", f"--target={self.pid}", "--")
         run(*self.prefix, "ip", "link", "set", "lo", "up")
-        if address is None:
-            return
-        host_end = f"host-{label}"
-        child_end = f"node-{label}"
+        if address is not None:
+            self.attach("underlay", address)
+
+    def attach(self, bridge, address, prefix="node"):
+        host_end = f"{prefix}-{self.label}-br"
+        child_end = f"{prefix}-{self.label}"
         ip("link", "add", host_end, "type", "veth", "peer", "name", child_end)
-        ip("link", "set", host_end, "master", "underlay")
+        ip("link", "set", host_end, "master", bridge)
         ip("link", "set", host_end, "up")
         ip("link", "set", child_end, "netns", str(self.pid))
         assign_underlay(self.prefix, child_end, address)
@@ -591,6 +593,41 @@ def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
     print("Removing the per-peer blacklist restored the direct path", flush=True)
 
 
+def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_addresses):
+    def active_path():
+        peer = rust.request("peer", stock_id)
+        if not peer or peer.get("bondingPolicyCode") != 1 or peer["numAliveLinks"] < 2:
+            return None
+        interfaces = {path["ifname"] for path in peer["paths"]
+                      if path["eligible"] and path["localPort"] == int(PORT)}
+        if interfaces != {"node-rust", "backup-rust"}:
+            return None
+        return next((path["ifname"] for path in peer["paths"]
+                     if path["preferred"] and path["eligible"]), None)
+
+    try:
+        first = until("two active-backup links and a preferred path", active_path, seconds=45)
+    except RuntimeError as error:
+        raise RuntimeError(f"{error}: {rust.request('peer', stock_id)}") from error
+    bonds = run(*rust.prefix, stock_cli, f"-D{rust.home}", "bond", "list").stdout
+    if stock_id not in bonds or "active-backup" not in bonds:
+        raise RuntimeError(f"stock CLI did not show the active bond: {bonds!r}")
+    second = "backup-rust" if first == "node-rust" else "node-rust"
+    run(*rust.prefix, "ip", "link", "set", first, "down")
+
+    def switched_path():
+        peer = rust.request("peer", stock_id)
+        return peer and any(path["preferred"] and path["eligible"] and path["ifname"] == second
+                            for path in peer["paths"])
+
+    until(f"active-backup switching from {first} to {second}", switched_path, seconds=45)
+    until("IPv4 over the surviving link", lambda: ping(rust, stock_addresses[4]))
+    until("IPv6 over the surviving link", lambda: ping(stock, rust_addresses[6]))
+    tcp_round_trip(rust, stock, stock_addresses[4])
+    tcp_round_trip(stock, rust, rust_addresses[6])
+    print(f"Active-backup switched from {first} to {second} and preserved stock peer connectivity", flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -620,6 +657,17 @@ def test(directory, args, cleanup, nodes):
     rust = Node(directory / "rust", args.rusttierctl, rust_namespace.prefix, rust=True)
     stock = Node(directory / "stock", stock_cli, stock_namespace.prefix)
     nodes.extend([root, rust, stock])
+
+    if args.bonding:
+        ip("link", "add", "backup", "type", "bridge")
+        ip("link", "set", "backup", "up")
+        rust_namespace.attach("backup", "192.168.195.2", "backup")
+        stock_namespace.attach("backup", "192.168.195.3", "backup")
+        (rust.home / "local.conf").write_text(json.dumps({"settings": {
+            "allowSecondaryPort": False,
+            "portMappingEnabled": False,
+            "defaultBondingPolicy": "active-backup",
+        }}), encoding="utf-8")
 
     additional_addresses = ("10.249.20.1",) if args.port_mapping else ()
     moon_id = install_moon(directory, idtool, root, (rust, stock), root_address, additional_addresses)
@@ -666,6 +714,9 @@ def test(directory, args, cleanup, nodes):
     for version in (4, 6):
         until(f"IPv{version} Rust to upstream", lambda: ping(rust, addresses[stock][version]))
         until(f"IPv{version} upstream to Rust", lambda: ping(stock, addresses[rust][version]))
+    if args.bonding:
+        test_bonding(rust, stock, stock_cli, info[stock]["address"], addresses[rust], addresses[stock])
+        return
     until("Rust direct path", lambda: (preferred_path(rust, info[stock]["address"]) or "").startswith(f"{stock_address}/"))
     until("upstream direct path", lambda: (preferred_path(stock, info[rust]["address"]) or "").startswith(f"{rust_address}/"))
     tcp_round_trip(rust, stock, addresses[stock][4])
@@ -703,10 +754,11 @@ def main():
                           help="test a port mapping protocol and direct packet delivery")
     scenario.add_argument("--ip-port", type=Path, help="test the caller-owned L3 TUN example")
     scenario.add_argument("--path-policy", action="store_true", help="test physical path filtering and peer hints")
+    scenario.add_argument("--bonding", action="store_true", help="test active-backup failover over two physical links")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if (args.tcp_relay or args.port_mapping) and (args.underlay_family != 4 or args.exit_node):
-        parser.error("--tcp-relay and --port-mapping run separate tests over an IPv4 underlay")
+    if (args.tcp_relay or args.port_mapping or args.bonding) and (args.underlay_family != 4 or args.exit_node):
+        parser.error("--tcp-relay, --port-mapping, and --bonding run separate tests over an IPv4 underlay")
     if args.path_policy and args.exit_node:
         parser.error("--path-policy runs a separate test")
     if not args.isolated:
