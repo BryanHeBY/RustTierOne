@@ -1,6 +1,7 @@
 mod config;
 mod control;
 mod dns;
+mod jsonp;
 mod management;
 mod metrics;
 mod policy;

@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{StatusCode, header};
-use axum::middleware::{Next, from_fn_with_state};
-use axum::response::Response;
+use axum::middleware::{Next, from_fn, from_fn_with_state};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusttier::{AddressPrefix, Moon, NetworkConfig, NetworkStatus, NodeHandle, PeerInfo, PeerRole};
@@ -18,13 +18,40 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
 use crate::config::LocalConfig;
+use crate::jsonp;
 use crate::policy::{NetworkPolicies, PolicyUpdate};
 use crate::reload::LiveSettings;
 use crate::sso::Sso;
 use crate::tap::{TapState, TapStates};
 use crate::wire::TransportStatus;
 
-type Result = std::result::Result<Json<Value>, StatusCode>;
+type Result = std::result::Result<Json<Value>, ApiError>;
+
+enum ApiError {
+    Status(StatusCode),
+    Empty(StatusCode),
+    BondRotateFailed,
+    BondMtuRejected(&'static str),
+}
+
+impl From<StatusCode> for ApiError {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => status.into_response(),
+            Self::Empty(status) => jsonp::empty(status),
+            Self::BondRotateFailed => (StatusCode::BAD_REQUEST, Json(json!({}))).into_response(),
+            Self::BondMtuRejected(message) => {
+                (StatusCode::BAD_REQUEST, Json(json!(message))).into_response()
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Control {
@@ -87,6 +114,7 @@ pub fn router(
             authenticate,
         ))
         .route("/health", get(health))
+        .route_layer(from_fn(jsonp::render))
         .with_state(Control {
             node,
             version: rusttier::core_version(),
@@ -102,16 +130,12 @@ pub fn router(
         .merge(browser)
 }
 
-async fn authenticate(
-    State(token): State<Arc<[u8]>>,
-    request: Request,
-    next: Next,
-) -> std::result::Result<Response, StatusCode> {
-    let candidate = request_token(&request).ok_or(StatusCode::UNAUTHORIZED)?;
-    if !bool::from(candidate.ct_eq(&token)) {
-        return Err(StatusCode::UNAUTHORIZED);
+async fn authenticate(State(token): State<Arc<[u8]>>, request: Request, next: Next) -> Response {
+    if request_token(&request).is_some_and(|candidate| bool::from(candidate.ct_eq(&token))) {
+        next.run(request).await
+    } else {
+        (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response()
     }
-    Ok(next.run(request).await)
 }
 
 pub(crate) fn request_token(request: &Request) -> Option<Cow<'_, [u8]>> {
@@ -275,14 +299,18 @@ async fn bond_show(State(control): State<Control>, Path(id): Path<String>) -> Re
     let peer = peer_status(&control.node, &id)
         .await?
         .filter(|peer| peer.bond_details.is_some())
-        .ok_or(StatusCode::BAD_REQUEST)?;
+        .ok_or(ApiError::Empty(StatusCode::BAD_REQUEST))?;
     Ok(Json(peer_json(peer, control.transport.relay_active())))
 }
 
 async fn bond_rotate(State(control): State<Control>, Path(id): Path<String>) -> Result {
     let id = hex_id(&id, 10)?;
     if !control.node.rotate_bond(id).await.map_err(node_error)? {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(if control.transport.bonding_enabled() {
+            ApiError::BondRotateFailed
+        } else {
+            ApiError::Empty(StatusCode::BAD_REQUEST)
+        });
     }
     Ok(Json(json!({})))
 }
@@ -291,8 +319,15 @@ async fn bond_set_mtu(
     State(control): State<Control>,
     Path((mtu, interface, remote)): Path<(u16, String, IpAddr)>,
 ) -> Result {
+    let reject = |message| {
+        ApiError::BondMtuRejected(if control.transport.bonding_enabled() {
+            message
+        } else {
+            "Bonding layer isn't active yet"
+        })
+    };
     if mtu < 68 || interface.is_empty() || interface.as_bytes().contains(&0) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(reject("Specified MTU is not reasonable"));
     }
     if !control
         .node
@@ -300,7 +335,7 @@ async fn bond_set_mtu(
         .await
         .map_err(node_error)?
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(reject("Unable to find specified link"));
     }
     Ok(Json(json!({})))
 }
@@ -330,7 +365,7 @@ async fn orbit(State(control): State<Control>, Path(id): Path<String>, body: Byt
             Some(Value::String(seed)) => {
                 Some(hex_id(seed, 10).map_err(|_| StatusCode::BAD_REQUEST)?).filter(|&id| id != 0)
             }
-            Some(_) => return Err(StatusCode::BAD_REQUEST),
+            Some(_) => return Err(StatusCode::BAD_REQUEST.into()),
         }
     };
     let _mutation = control.mutations.lock().await;
@@ -402,7 +437,7 @@ async fn join(State(control): State<Control>, Path(id): Path<String>, body: Byte
     } else {
         let value: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
         if !value.is_object() {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(StatusCode::BAD_REQUEST.into());
         }
         serde_json::from_value(value).map_err(|_| StatusCode::BAD_REQUEST)?
     };
@@ -440,7 +475,7 @@ async fn network_snapshot(control: &Control, id: u64) -> Result {
         .await
         .map_err(node_error)?
         .map(|config| Json(network_json(config, control)))
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or(ApiError::Empty(StatusCode::NOT_FOUND))
 }
 
 fn hex_id(id: &str, width: usize) -> std::result::Result<u64, StatusCode> {

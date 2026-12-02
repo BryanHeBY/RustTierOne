@@ -340,6 +340,7 @@ impl Settings {
         Ok(TransportOptions {
             ports: self.ports(),
             relay,
+            bonding_enabled: false,
         })
     }
 }

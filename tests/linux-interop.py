@@ -1499,7 +1499,7 @@ if token_file:
     if carrier == "bearer":
         headers["Authorization"] = f"Bearer {token}"
     elif carrier == "query":
-        path += "?" + urlencode({"auth": token})
+        path += ("&" if "?" in path else "?") + urlencode({"auth": token})
     else:
         headers["x-zt1-auth"] = token
 connection = http.client.HTTPConnection(host, int(port), timeout=5)
@@ -1587,6 +1587,7 @@ def test_web_app(args, cleanup, rust, stock, rust_address, stock_address, root_a
             check("/app/demo", [301, "/app/demo/", ""], host=host, header="Location")
             check("/app/demo/settings?tab=2", [301, "/app/demo/settings/", ""], host=host, header="Location")
             check("/app/demo/settings/", [200, "text/html", "dashboard"], host=host)
+            check("/app/demo/settings/?jsonp=dashboard.ready", [200, "text/html", "dashboard"], host=host)
             check("/app/demo/chunk.js", [200, "text/javascript", "0123456789"], host=host)
             check("/app/demo/site.css", [200, "text/css", "body {}"], host=host)
             check("/app/flat", [200, "text/html", "flat"], host=host)
@@ -1781,6 +1782,75 @@ def test_local_reload(rust, stock, peer_id, local, alias, remote, overlay):
     print("Running daemon reloaded UDP bindings, MTUs, trusted paths and metrics while retaining valid settings", flush=True)
 
 
+def check_management_jsonp(node, rust_cli, stock_cli, address):
+    callback = "dashboard.$ready_2"
+    query = f"?jsonp={callback}"
+
+    def script(path, *, method="GET", status=200, host=address, source=(), **options):
+        code, media, body = local_http(node, method, path + query, host=host, source_prefix=source, **options)
+        if code != status or media != "application/javascript" or not body.startswith(callback + "(") or not body.endswith(");"):
+            raise RuntimeError(f"{node.label} JSONP returned {code}, {media}, {body[:80]!r} for {path}")
+        return json.loads(body[len(callback) + 1:-2])
+
+    for host in ("127.0.0.1", "::1"):
+        if script("/health", host=host, source=node.prefix, token=None)["version"] != UPSTREAM_VERSION:
+            raise RuntimeError(f"{node.label} wrapped incorrect health output over {host}")
+        code, media, body = local_http(node, "HEAD", "/health" + query, host=host, token=None)
+        if (code, media, body) != (200, "application/javascript", ""):
+            raise RuntimeError(f"{node.label} did not return JSONP HEAD metadata over {host}: {(code, media, body)}")
+        _, length, _ = local_http(node, "HEAD", "/health" + query, host=host, token=None, response_header="Content-Length")
+        if not length or int(length) <= len(callback) + 3:
+            raise RuntimeError(f"{node.label} did not report the size of the JSONP HEAD response")
+    expected = node.request("info")["address"]
+    for carrier in ("header", "bearer", "query"):
+        if script("/status", carrier=carrier)["address"] != expected:
+            raise RuntimeError(f"{node.label} JSONP returned a different node ID via {carrier}")
+    if script("/status", token=None, status=401) != {} or script("/status", token="metricstoken.secret", status=401) != {}:
+        raise RuntimeError(f"{node.label} did not return the expected authorization envelope")
+    if script("/metrics", token=None, status=401) != {}:
+        raise RuntimeError(f"{node.label} did not wrap its metrics authorization error")
+    for metrics_query in (query, "?jsonp=two%20words"):
+        code, media, _ = local_http(node, "GET", "/metrics" + metrics_query, token="metricstoken.secret")
+        if code != 200 or not (media or "").startswith("text/plain"):
+            raise RuntimeError(f"{node.label} altered the Prometheus representation")
+
+    if script("/network") != [] or script("/peer/1234567890") != {} or script("/moon/1234567890") != {}:
+        raise RuntimeError(f"{node.label} JSONP changed an empty collection or object")
+    if (script("/network/1234567890abcdef", status=404) is not None
+        or script("/bond/show/1234567890", status=400) is not None
+        or script("/bond/rotate/1234567890", method="PUT", status=400) is not None):
+        raise RuntimeError(f"{node.label} JSONP did not preserve null error bodies")
+    code, media, body = local_http(node, "GET", "/network/not-a-network" + query)
+    if (code, media, body) != (404, None, ""):
+        raise RuntimeError(f"{node.label} wrapped a route that did not produce JSON")
+
+    marker = "<sample>\u2028\u2029"
+    if script("/config/settings", method="PUT", body={"jsonpFixture": marker}) != {}:
+        raise RuntimeError(f"{node.label} JSONP settings update returned an unexpected acknowledgement")
+    if script("/config")["settings"]["jsonpFixture"] != marker:
+        raise RuntimeError(f"{node.label} JSONP settings update did not persist the value")
+    _, _, raw = local_http(node, "GET", "/config" + query, host=address, source_prefix=())
+    for executable in (rust_cli, stock_cli):
+        result = explicit_cli(executable, node, address, (), "/config" + query, "-j")
+        if result.returncode != 0 or result.stdout != raw:
+            raise RuntimeError(f"{executable.name} changed {node.label}'s raw JSONP response")
+    if node.rust:
+        if script("/bond/setmtu/900/lo/127.0.0.1", method="PUT", status=400) != "Bonding layer isn't active yet":
+            raise RuntimeError("the Rust daemon did not encode the bonding diagnostic as a string")
+        if marker in raw or "\\u003c" not in raw or "\\u2028" not in raw or "\\u2029" not in raw:
+            raise RuntimeError("the Rust daemon did not escape script-sensitive JSON characters")
+        for invalid in ("", "dashboard..ready", "two%20words", "123name", "one&jsonp=two"):
+            code, media, body = local_http(
+                node, "PUT", f"/config/settings?jsonp={invalid}", {"invalidCallbackFixture": True},
+            )
+            if (code, media, body) != (400, None, ""):
+                raise RuntimeError(f"the Rust daemon accepted invalid callback name {invalid!r}")
+        if "invalidCallbackFixture" in script("/config")["settings"]:
+            raise RuntimeError("a rejected JSONP request persisted configuration changes")
+        if local_http(node, "GET", "/health?jsonp=two%20words", token=None)[0] != 400:
+            raise RuntimeError("the Rust daemon emitted health output for an invalid callback name")
+
+
 def test_management_api(args, cleanup, rust, stock, root_address, rust_address, stock_address):
     allowed = str(ipaddress.ip_network(root_address))
     management = "authtoken.secret"
@@ -1903,6 +1973,7 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
         request("/status", 200)
         request("/status", 401, token=metrics)
         request("/metrics", 200, token=metrics)
+        check_management_jsonp(node, rust.cli, stock.cli, address)
         expected = node.request("info")["address"]
         path = "/config?fixture=raw%20path"
         code, _, raw = local_http(node, "GET", path, host=address, source_prefix=())

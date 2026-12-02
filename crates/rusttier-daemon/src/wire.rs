@@ -49,10 +49,12 @@ pub struct PortOptions {
 pub struct TransportOptions {
     pub ports: PortOptions,
     pub relay: RelaySettings,
+    pub bonding_enabled: bool,
 }
 
 impl TransportOptions {
     pub fn with_bonding(mut self, enabled: bool) -> Self {
+        self.bonding_enabled = enabled;
         if enabled {
             self.relay.allowed = false;
             self.relay.forced = false;
@@ -202,6 +204,10 @@ impl TransportStatus {
 
     pub fn relay_active(&self) -> bool {
         self.relay.read().unwrap().active()
+    }
+
+    pub fn bonding_enabled(&self) -> bool {
+        self.desired.borrow().bonding_enabled
     }
 
     pub fn config(&self) -> serde_json::Value {

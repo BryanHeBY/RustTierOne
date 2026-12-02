@@ -49,6 +49,7 @@ struct Endpoint {
 pub fn router(path: PathBuf, management_token: &str, metrics_token: &str) -> Router {
     Router::new()
         .route("/metrics", get(serve))
+        .route_layer(axum::middleware::from_fn(crate::jsonp::render))
         .with_state(Arc::new(Endpoint {
             path,
             management_token: management_token.as_bytes().into(),
