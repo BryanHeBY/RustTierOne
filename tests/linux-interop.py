@@ -793,6 +793,10 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
         raise RuntimeError("the CLI did not report its TCP relay connection")
     if (rust.request("peer", moon_id) or {}).get("tunneled") is not True:
         raise RuntimeError("the peer API did not report the tunnel")
+    peer_output = rust.command("peers").stdout.splitlines()
+    moon = next((line.split() for line in peer_output if line.startswith(f"{moon_id} ")), [])
+    if moon[4:5] != ["RELAY"] or not any(line.startswith("TCP relay active.") for line in peer_output):
+        raise RuntimeError("the peer table did not report the TCP relay")
     if relay.poll() is not None:
         raise RuntimeError("the upstream relay exited unexpectedly")
     assert_network_connectivity()
@@ -1720,10 +1724,46 @@ def test_diagnostics(directory, rust, stock, stock_cli, info, network, port, und
           flush=True)
 
 
-def test_cli_compat(rust, stock, stock_cli, network, ports):
-    for node in (rust, stock):
+def test_cli_compat(rust, stock, stock_cli, network, ports, info):
+    for node, remote in ((rust, stock), (stock, rust)):
         native = [*node.prefix, stock_cli, f"-D{node.home}"]
         rust_cli = [*node.prefix, rust.cli, f"-D{node.home}"]
+        for command in ("info", "status", "listnetworks"):
+            if run(*rust_cli, command).stdout != run(*native, command).stdout:
+                raise RuntimeError(f"{node.label} {command} text differs between the clients")
+
+        peer_id = info[remote]["address"]
+        path = until(f"{node.label} direct peer path", lambda: preferred_path(node, peer_id))
+        for command, prefix in (("listpeers", "200 listpeers "), ("peers", "")):
+            native_text = run(*native, command).stdout.splitlines()
+            rust_text = run(*rust_cli, command).stdout.splitlines()
+            start = 1 if prefix else 2
+            if not native_text or rust_text[:start] != native_text[:start]:
+                raise RuntimeError(f"{node.label} {command} text header differs between clients")
+            peer_rows = []
+            for text in (native_text, rust_text):
+                row = next((line.split() for line in text[start:] if line.startswith(f"{prefix}{peer_id} ")), [])
+                if not row:
+                    raise RuntimeError(f"{node.label} {command} omitted peer {peer_id}")
+                if prefix:
+                    endpoint, tx_age, rx_age = row[3].split(";")
+                    latency = row[4]
+                    comparable = [*row[:3], endpoint, *row[5:]]
+                else:
+                    link, tx_age, rx_age, endpoint = row[4:]
+                    if link != "DIRECT":
+                        raise RuntimeError(f"{node.label} {command} did not report a direct path")
+                    latency = row[3]
+                    comparable = [*row[:3], link, endpoint]
+                if endpoint != path or min(int(tx_age), int(rx_age), int(latency)) < -1:
+                    raise RuntimeError(f"{node.label} {command} reported a wrong path, age, or latency")
+                peer_rows.append(comparable)
+            if peer_rows[0] != peer_rows[1]:
+                raise RuntimeError(f"{node.label} {command} peer details differ between clients")
+            snapshot = json.loads(run(*rust_cli, "-j", command).stdout)
+            if not any(peer["address"] == peer_id and peer["paths"] for peer in snapshot):
+                raise RuntimeError(f"{node.label} {command} no longer provides the peer and its JSON paths")
+
         port = ports[node]
         assigned = [address.split("/", 1)[0] for address in port["assignedAddresses"]]
         by_family = {4: [], 6: []}
@@ -1768,6 +1808,14 @@ def test_cli_compat(rust, stock, stock_cli, network, ports):
                   lambda: set(assigned).issubset(interface_addresses(node, device)))
         except RuntimeError as error:
             raise RuntimeError(f"{error}: expected {assigned}, assigned {interface_addresses(node, device)}") from error
+
+    for node in (rust, stock):
+        native = [*node.prefix, stock_cli, f"-D{node.home}"]
+        rust_cli = [*node.prefix, rust.cli, f"-D{node.home}"]
+        for command in ("join", "leave"):
+            if run(*rust_cli, command, network).stdout != run(*native, command, network).stdout:
+                raise RuntimeError(f"{node.label} {command} text differs between clients")
+    print("Both CLIs matched peer, status, network, and membership text against Rust and stock daemons", flush=True)
     print("Address selectors and both setting forms worked against Rust and stock daemons", flush=True)
 
 
@@ -3078,7 +3126,7 @@ def test(directory, args, cleanup, nodes):
         test_diagnostics(directory, rust, stock, stock_cli, info, network, ports[rust], rust_address)
         return
     if args.cli_compat:
-        test_cli_compat(rust, stock, stock_cli, network, ports)
+        test_cli_compat(rust, stock, stock_cli, network, ports, info)
         return
     if args.config_api:
         test_config_api(args, cleanup, rust, stock, info)
@@ -3181,7 +3229,7 @@ def main():
     scenario.add_argument("--daemon-user", metavar="ACCOUNT",
                           help="test a non-root Rust daemon, retained capabilities, and state across restarts")
     scenario.add_argument("--cli-compat", action="store_true",
-                          help="test address queries and network setting syntax against both daemons")
+                          help="compare text output, address queries, and network settings against both daemons")
     scenario.add_argument("--config-api", action="store_true",
                           help="test loopback health and persistent configuration against both daemons")
     scenario.add_argument("--local-reload", action="store_true",

@@ -64,9 +64,11 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// List known peers and their preferred paths.
-    #[command(name = "listpeers", visible_alias = "peers")]
+    /// List known peers in the legacy script-readable format.
+    #[command(name = "listpeers")]
     ListPeers,
+    /// Show peer links, send and receive ages, and TCP relay status.
+    Peers,
     /// Show the JSON snapshot for a peer.
     Peer {
         #[arg(value_parser = hex_id::<10>)]
@@ -315,7 +317,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         Command::ApiPath(path) => (Method::GET, path.to_string()),
         Command::Info => (Method::GET, "/status".into()),
         Command::Dump { .. } => unreachable!(),
-        Command::ListPeers => (Method::GET, "/peer".into()),
+        Command::ListPeers | Command::Peers => (Method::GET, "/peer".into()),
         Command::Peer { id } => (Method::GET, format!("/peer/{id}")),
         Command::Bond(BondCommand::List) | Command::ListBonds => (Method::GET, "/peer".into()),
         Command::Bond(BondCommand::Show { id }) => (Method::GET, format!("/bond/show/{id}")),
@@ -448,38 +450,13 @@ fn print_response(
             };
             writeln!(
                 out,
-                "{} {} {connectivity}",
+                "200 info {} {} {connectivity}",
                 field(&response["address"]),
                 field(&response["version"])
             )?;
         }
-        Command::ListPeers => {
-            writeln!(out, "ADDRESS\tROLE\tVERSION\tLATENCY (MS)\tPREFERRED PATH")?;
-            for peer in response.as_array().ok_or("expected a peer list")? {
-                let path = peer["paths"].as_array().and_then(|paths| {
-                    paths
-                        .iter()
-                        .find(|path| path["preferred"].as_bool() == Some(true))
-                });
-                let path = path.map_or_else(|| "-".into(), |path| field(&path["address"]));
-                let version = if peer["versionMajor"]
-                    .as_i64()
-                    .is_some_and(|major| major >= 0)
-                {
-                    field(&peer["version"])
-                } else {
-                    "-".into()
-                };
-                let latency = peer["latency"]
-                    .as_u64()
-                    .map_or_else(|| "-".into(), |value| value.to_string());
-                writeln!(
-                    out,
-                    "{}\t{}\t{version}\t{latency}\t{path}",
-                    field(&peer["address"]),
-                    field(&peer["role"])
-                )?;
-            }
+        Command::ListPeers | Command::Peers => {
+            print_peers(out, response, matches!(command, Command::Peers))?;
         }
         Command::Bond(BondCommand::List) | Command::ListBonds => {
             writeln!(out, "PEER\tPOLICY\tLINKS")?;
@@ -508,27 +485,29 @@ fn print_response(
         Command::ListNetworks => {
             writeln!(
                 out,
-                "NETWORK\tNAME\tSTATUS\tTYPE\tDEVICE\tASSIGNED ADDRESSES"
+                "200 listnetworks <nwid> <name> <mac> <status> <type> <dev> <ZT assigned ips>"
             )?;
             for network in response.as_array().ok_or("expected a network list")? {
                 let addresses: Vec<_> = network["assignedAddresses"]
                     .as_array()
                     .into_iter()
                     .flatten()
+                    .filter(|address| address.is_string())
                     .map(field)
                     .collect();
                 writeln!(
                     out,
-                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    "200 listnetworks {} {} {} {} {} {} {}",
                     field(&network["nwid"]),
                     field(&network["name"]),
+                    field(&network["mac"]),
                     field(&network["status"]),
                     field(&network["type"]),
                     field(&network["portDeviceName"]),
                     if addresses.is_empty() {
                         "-".into()
                     } else {
-                        addresses.join(", ")
+                        addresses.join(",")
                     }
                 )?;
                 if network["ssoEnabled"].as_bool() == Some(true) {
@@ -556,7 +535,7 @@ fn print_response(
                 }
             }
         }
-        Command::Join { id } => writeln!(out, "Join requested for {id}")?,
+        Command::Join { .. } => writeln!(out, "200 join OK")?,
         Command::Orbit { id, .. } => {
             if response["waiting"].as_bool() == Some(true) {
                 writeln!(out, "Waiting for Moon {id}")?;
@@ -572,13 +551,7 @@ fn print_response(
                 writeln!(out, "{response}")?;
             }
         }
-        Command::Leave { id } => {
-            if response["result"].as_bool() == Some(true) {
-                writeln!(out, "Left {id}")?;
-            } else {
-                writeln!(out, "No membership for {id}")?;
-            }
-        }
+        Command::Leave { .. } => writeln!(out, "200 leave OK")?,
         Command::ApiPath(_)
         | Command::Dump { .. }
         | Command::Peer { .. }
@@ -587,6 +560,86 @@ fn print_response(
         | Command::Set { .. }
         | Command::ListMoons
         | Command::Moon { .. } => unreachable!(),
+    }
+    Ok(())
+}
+
+fn print_peers(out: &mut impl Write, response: &Value, pretty: bool) -> io::Result<()> {
+    let peers = response
+        .as_array()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expected a peer list"))?;
+    if pretty {
+        writeln!(out, "200 peers")?;
+        writeln!(
+            out,
+            "<ztaddr>   <ver>  <role> <lat> <link>   <lastTX> <lastRX> <path>"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "200 listpeers <ztaddr> <path> <latency> <version> <role>"
+        )?;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i128;
+    let age = |timestamp: &Value| match timestamp.as_u64() {
+        Some(timestamp) if timestamp != 0 => now - i128::from(timestamp),
+        _ => -1,
+    };
+    let mut any_tunneled = false;
+    for peer in peers {
+        let tunneled = peer["tunneled"].as_bool() == Some(true);
+        any_tunneled |= tunneled;
+        let path = peer["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|path| path["preferred"].as_bool() == Some(true))
+            .map(|path| {
+                (
+                    field(&path["address"]),
+                    age(&path["lastSend"]),
+                    age(&path["lastReceive"]),
+                )
+            });
+        let address = field(&peer["address"]);
+        let role = field(&peer["role"]);
+        let latency = peer["latency"].as_i64().unwrap_or_default();
+        let major = peer["versionMajor"].as_i64().unwrap_or(-1);
+        let version = if major >= 0 {
+            let minor = peer["versionMinor"].as_i64().unwrap_or(-1);
+            let revision = peer["versionRev"].as_i64().unwrap_or(-1);
+            format!("{major}.{minor}.{revision}")
+        } else {
+            "-".into()
+        };
+        if pretty {
+            write!(out, "{address} {version:<6} {role:<6} {latency:>5} ")?;
+            match path {
+                Some((endpoint, sent, received)) => {
+                    let link = if tunneled { "RELAY " } else { "DIRECT   " };
+                    writeln!(out, "{link}{sent:<8} {received:<8} {endpoint}")?;
+                }
+                None => writeln!(out, "RELAY")?,
+            }
+        } else {
+            let path = path.map_or_else(
+                || "-".into(),
+                |(endpoint, sent, received)| format!("{endpoint};{sent};{received}"),
+            );
+            writeln!(
+                out,
+                "200 listpeers {address} {path} {latency} {version} {role}"
+            )?;
+        }
+    }
+    if pretty && any_tunneled {
+        writeln!(
+            out,
+            "TCP relay active. Check whether outbound UDP is blocked."
+        )?;
     }
     Ok(())
 }
@@ -703,6 +756,43 @@ mod tests {
         let mut out = Vec::new();
         print_response(&mut out, Command::ListNetworks, true, &response).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), response);
+    }
+
+    #[test]
+    fn peer_table_distinguishes_relayed_paths_and_unavailable_ages() {
+        let peers = json!([
+            {"address": "123456789a", "role": "LEAF", "tunneled": true,
+             "versionMajor": 1, "versionMinor": 16, "versionRev": 2, "latency": 12,
+             "paths": [{"address": "192.0.2.1/9993", "preferred": false},
+                       {"address": "2001:db8::1/9993", "preferred": true, "lastSend": 0}]},
+            {"address": "123456789b", "role": "LEAF", "versionMajor": -1, "latency": -1}
+        ]);
+        let mut out = Vec::new();
+        print_response(&mut out, Command::ListPeers, false, &peers).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("200 listpeers 123456789a 2001:db8::1/9993;-1;-1 12 1.16.2 LEAF\n"));
+        assert!(text.contains("200 listpeers 123456789b - -1 - LEAF\n"));
+
+        let mut out = Vec::new();
+        print_response(&mut out, Command::Peers, false, &peers).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let mut rows = text.lines().skip(2).map(|row| row.split_whitespace());
+        assert!(rows.next().unwrap().eq([
+            "123456789a",
+            "1.16.2",
+            "LEAF",
+            "12",
+            "RELAY",
+            "-1",
+            "-1",
+            "2001:db8::1/9993"
+        ]));
+        assert!(
+            rows.next()
+                .unwrap()
+                .eq(["123456789b", "-", "LEAF", "-1", "RELAY"])
+        );
+        assert!(text.contains("TCP relay active."));
     }
 
     #[test]

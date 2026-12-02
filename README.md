@@ -116,7 +116,7 @@ cargo run --bin rusttierctl -- -D ./node-state info
 cargo run --bin rusttierctl -- -D ./node-state listnetworks --json
 ```
 
-Use `rusttierctl --help` for peer queries and membership commands. The ZeroTier One 1.16.2 CLI also supports `info`, `listpeers`, `listnetworks`, `join`, and `leave` against this daemon with `-D./node-state`. The HTTP API uses the `X-ZT1-Auth` header.
+Use `rusttierctl --help` for peer queries and membership commands. `listpeers` prints the ZeroTier text columns and appends send and receive ages to the preferred endpoint. `peers` shows the ages in separate columns with the direct or relay state. Ages are in milliseconds, and `-1` means the timestamp is unavailable. `listnetworks` includes the virtual MAC and assigned addresses. Use `-j` for JSON output. Both `rusttierctl` and the ZeroTier One 1.16.2 CLI can run these commands with `-D./node-state`. The HTTP API uses the `X-ZT1-Auth` header.
 
 Use `-H <ip>` to select an IPv4 or IPv6 management address, `-p <port>` to override the port, and `-T <token>` to override `authtoken.secret`. The switches also accept attached values such as `-H::1` and `-p9993`. A path such as `/config` or `/metrics` in place of a named command issues a GET and writes the response body directly to stdout. [ZeroTier CLI reference](https://docs.zerotier.com/cli/)
 
@@ -222,7 +222,7 @@ Run with `--sso-template` and use the SSO-enabled original package as `--upstrea
 
 Use the same fixture with `--oidc-controller` to run the Rust daemon through HTTPS provider discovery, browser login with PKCE, controller authorization and token refresh. This scenario requires OpenSSL to issue a temporary test certificate and sign test tokens.
 
-Run it with `--cli-compat` to compare address queries and confirm that both setting forms update real TAP addresses against ZeroTier One 1.16.2 and the Rust daemon.
+Run it with `--cli-compat` to compare status, peer, network, and membership text across both CLIs and daemons. It also compares address queries and confirms that both setting forms update real TAP addresses.
 
 ## License
 
