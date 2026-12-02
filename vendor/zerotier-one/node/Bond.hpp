@@ -461,7 +461,7 @@ class Bond {
 	 * @param ipStr IP address to match
 	 * @return Whether the MTU was set
 	 */
-	bool setAllMtuByTuple(uint16_t mtu, const std::string& ifStr, const std::string& ipStr);
+	bool setAllMtuByTuple(uint16_t mtu, const std::string& interfaceName, const InetAddress& remote);
 
 	/**
 	 * Set MTU for link by given interface name and IP address
@@ -471,7 +471,7 @@ class Bond {
 	 * @param ipStr IP address to match
 	 * @return Whether the MTU was set
 	 */
-	bool setMtuByTuple(uint16_t mtu, const std::string& ifStr, const std::string& ipStr);
+	bool setMtuByTuple(uint16_t mtu, const std::string& interfaceName, const InetAddress& remote);
 
 	/**
 	 * Add a new bond to the bond controller.

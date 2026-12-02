@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
@@ -212,6 +212,20 @@ impl NodeHandle {
             .await
     }
 
+    pub async fn rotate_bond(&self, peer: u64) -> Result<bool, RuntimeError> {
+        self.request(|reply| Command::RotateBond(peer, reply)).await
+    }
+
+    pub async fn set_bond_mtu(
+        &self,
+        mtu: u16,
+        interface: String,
+        remote: IpAddr,
+    ) -> Result<bool, RuntimeError> {
+        self.request(|reply| Command::BondMtu(mtu, interface, remote, reply))
+            .await
+    }
+
     pub async fn peers(&self) -> Result<Vec<PeerInfo>, RuntimeError> {
         self.request(Command::Peers).await
     }
@@ -332,6 +346,8 @@ enum Command {
     Status(Reply<NodeStatus>),
     LocalEndpoints(Vec<SocketAddr>, Reply<()>),
     BondingPolicy(BondPolicy, Reply<()>),
+    RotateBond(u64, Reply<bool>),
+    BondMtu(u16, String, IpAddr, Reply<bool>),
     Peers(Reply<Vec<PeerInfo>>),
     Join(u64, Reply<()>),
     Leave(u64, Reply<()>),
@@ -548,6 +564,15 @@ fn handle_command(
         }
         Command::BondingPolicy(policy, reply) => {
             let _ = reply.send(node.set_bonding_policy(policy).map_err(Into::into));
+        }
+        Command::RotateBond(peer, reply) => {
+            let _ = reply.send(node.rotate_bond(peer).map_err(Into::into));
+        }
+        Command::BondMtu(mtu, interface, remote, reply) => {
+            let _ = reply.send(
+                node.set_bond_mtu(mtu, &interface, remote)
+                    .map_err(Into::into),
+            );
         }
         Command::Peers(reply) => {
             let _ = reply.send(node.peers().map_err(Into::into));

@@ -125,13 +125,13 @@ SharedPtr<Bond> Bond::getBondByPeerId(int64_t identity)
 	return _bonds.count(identity) ? _bonds[identity] : SharedPtr<Bond>();
 }
 
-bool Bond::setAllMtuByTuple(uint16_t mtu, const std::string& ifStr, const std::string& ipStr)
+bool Bond::setAllMtuByTuple(uint16_t mtu, const std::string& interfaceName, const InetAddress& remote)
 {
 	Mutex::Lock _l(_bonds_m);
 	std::map<int64_t, SharedPtr<Bond> >::iterator bondItr = _bonds.begin();
 	bool found = false;
 	while (bondItr != _bonds.end()) {
-		if (bondItr->second->setMtuByTuple(mtu, ifStr, ipStr)) {
+		if (bondItr->second->setMtuByTuple(mtu, interfaceName, remote)) {
 			found = true;
 		}
 		++bondItr;
@@ -139,23 +139,16 @@ bool Bond::setAllMtuByTuple(uint16_t mtu, const std::string& ifStr, const std::s
 	return found;
 }
 
-bool Bond::setMtuByTuple(uint16_t mtu, const std::string& ifStr, const std::string& ipStr)
+bool Bond::setMtuByTuple(uint16_t mtu, const std::string& interfaceName, const InetAddress& remote)
 {
 	Mutex::Lock _lp(_paths_m);
 	bool found = false;
 	for (int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 		if (_paths[i].p) {
 			SharedPtr<Link> sl = getLink(_paths[i].p);
-			if (sl) {
-				if (sl->ifname() == ifStr) {
-					char ipBuf[64] = { 0 };
-					_paths[i].p->address().toIpString(ipBuf);
-					std::string newString = std::string(ipBuf);
-					if (newString == ipStr) {
-						_paths[i].p->_mtu = mtu;
-						found = true;
-					}
-				}
+			if (sl && sl->ifname() == interfaceName && _paths[i].p->address().ipsEqual(remote)) {
+				_paths[i].p->_mtu = mtu;
+				found = true;
 			}
 		}
 	}
@@ -1521,9 +1514,13 @@ bool Bond::abForciblyRotateLink()
 {
 	Mutex::Lock _l(_paths_m);
 	if (_policy == ZT_BOND_POLICY_ACTIVE_BACKUP) {
-		int prevPathIdx = _abPathIdx;
-		dequeueNextActiveBackupPath(RR->node->now());
-		log("active link rotated from %s to %s", pathToStr(_paths[prevPathIdx].p).c_str(), pathToStr(_paths[_abPathIdx].p).c_str());
+		if (! _abFailoverQueue.empty()) {
+			const int prevPathIdx = _abPathIdx;
+			dequeueNextActiveBackupPath(RR->node->now());
+			log("active link rotated from %s to %s",
+				prevPathIdx < ZT_MAX_PEER_NETWORK_PATHS ? pathToStr(_paths[prevPathIdx].p).c_str() : "-",
+				pathToStr(_paths[_abPathIdx].p).c_str());
+		}
 		return true;
 	}
 	return false;

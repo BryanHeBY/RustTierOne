@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,7 +7,7 @@ use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusttier::{AddressPrefix, Moon, NetworkConfig, NetworkStatus, NodeHandle, PeerInfo, PeerRole};
 use serde_json::{Value, json};
@@ -40,6 +41,12 @@ pub fn router(
         .route("/status", get(status))
         .route("/peer", get(peers))
         .route("/peer/{id}", get(peer))
+        .route("/bond/show/{id}", get(bond_show))
+        .route("/bond/rotate/{id}", post(bond_rotate).put(bond_rotate))
+        .route(
+            "/bond/setmtu/{mtu}/{interface}/{address}",
+            post(bond_set_mtu).put(bond_set_mtu),
+        )
         .route("/moon", get(moons))
         .route(
             "/moon/{id}",
@@ -111,13 +118,54 @@ async fn peers(State(control): State<Control>) -> Result {
 }
 
 async fn peer(State(control): State<Control>, Path(id): Path<String>) -> Result {
-    let id = hex_id(&id, 10)?;
-    let peers = control.node.peers().await.map_err(node_error)?;
-    let peer = peers.into_iter().find(|peer| peer.id.as_u64() == id);
+    let peer = peer_status(&control.node, &id).await?;
     Ok(Json(
         peer.map(|peer| peer_json(peer, control.transport.relay.active()))
             .unwrap_or_else(|| json!({})),
     ))
+}
+
+async fn peer_status(
+    node: &NodeHandle,
+    id: &str,
+) -> std::result::Result<Option<PeerInfo>, StatusCode> {
+    let id = hex_id(id, 10)?;
+    let peers = node.peers().await.map_err(node_error)?;
+    Ok(peers.into_iter().find(|peer| peer.id.as_u64() == id))
+}
+
+async fn bond_show(State(control): State<Control>, Path(id): Path<String>) -> Result {
+    let peer = peer_status(&control.node, &id)
+        .await?
+        .filter(|peer| peer.bond_details.is_some())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    Ok(Json(peer_json(peer, control.transport.relay.active())))
+}
+
+async fn bond_rotate(State(control): State<Control>, Path(id): Path<String>) -> Result {
+    let id = hex_id(&id, 10)?;
+    if !control.node.rotate_bond(id).await.map_err(node_error)? {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(Json(json!({})))
+}
+
+async fn bond_set_mtu(
+    State(control): State<Control>,
+    Path((mtu, interface, remote)): Path<(u16, String, IpAddr)>,
+) -> Result {
+    if mtu < 68 || interface.is_empty() || interface.as_bytes().contains(&0) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if !control
+        .node
+        .set_bond_mtu(mtu, interface, remote)
+        .await
+        .map_err(node_error)?
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(Json(json!({})))
 }
 
 async fn moons(State(control): State<Control>) -> Result {
@@ -343,14 +391,19 @@ fn peer_json(peer: PeerInfo, tunneled: bool) -> Value {
         PeerRole::Planet => "PLANET",
         PeerRole::Unknown(_) => "",
     };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
     let paths: Vec<_> = peer
         .paths
         .into_iter()
         .map(|path| {
-            json!({
+            let mut json = json!({
                 "address": format!("{}/{}", path.remote.ip(), path.remote.port()),
                 "lastSend": path.last_send,
                 "lastReceive": path.last_receive,
+                "trustedPathId": path.trusted_path_id,
                 "active": !path.expired,
                 "expired": path.expired,
                 "preferred": path.preferred,
@@ -359,10 +412,22 @@ fn peer_json(peer: PeerInfo, tunneled: bool) -> Value {
                 "ifname": path.interface,
                 "bonded": path.bonded,
                 "eligible": path.eligible,
-            })
+            });
+            if let Some(metrics) = path.metrics {
+                json["latencyMean"] = metrics.latency_mean.into();
+                json["latencyVariance"] = metrics.latency_variance.into();
+                json["packetLossRatio"] = metrics.packet_loss_ratio.into();
+                json["packetErrorRatio"] = metrics.packet_error_ratio.into();
+                json["assignedFlowCount"] = metrics.assigned_flow_count.into();
+                json["lastInAge"] = now.saturating_sub(path.last_receive).into();
+                json["lastOutAge"] = now.saturating_sub(path.last_send).into();
+                json["givenLinkSpeed"] = metrics.link_speed.into();
+                json["relativeQuality"] = metrics.relative_quality.into();
+            }
+            json
         })
         .collect();
-    json!({
+    let mut json = json!({
         "address": peer.id.to_string(),
         "versionMajor": major,
         "versionMinor": minor,
@@ -377,7 +442,15 @@ fn peer_json(peer: PeerInfo, tunneled: bool) -> Value {
         "numTotalLinks": peer.total_links,
         "tunneled": tunneled,
         "paths": paths,
-    })
+    });
+    if let Some(details) = peer.bond_details {
+        json["linkSelectMethod"] = details.link_select_method.into();
+        json["failoverInterval"] = details.failover_interval_ms.into();
+        json["upDelay"] = details.up_delay_ms.into();
+        json["downDelay"] = details.down_delay_ms.into();
+        json["packetsPerLink"] = details.packets_per_link.into();
+    }
+    json
 }
 
 #[cfg(test)]

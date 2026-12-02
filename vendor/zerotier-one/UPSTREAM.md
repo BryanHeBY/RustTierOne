@@ -16,4 +16,6 @@ Direct HELLO and ECHO probes consult the existing host path-check callback. Endp
 
 `ZT_RustTier_setBondingPolicy` configures the standard native multipath policies and supplies a callback for mapping host socket IDs to interface names and ports. Each node owns its bond registry, configuration, and link state.
 
+`ZT_RustTier_bondDetails`, `ZT_RustTier_rotateBond`, and `ZT_RustTier_setBondMtu` expose the native engine's bond settings, active-backup link rotation, and per-path MTU controls to the Rust management layer. Path MTU matching compares IP addresses independently of their text representation.
+
 See [LICENSE.txt](LICENSE.txt) for the upstream license boundary and [LICENSE-MPL.txt](LICENSE-MPL.txt) for the core. Files under `ext/` retain their original terms and notices.

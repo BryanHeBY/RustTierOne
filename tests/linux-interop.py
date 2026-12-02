@@ -38,16 +38,39 @@ with socket.create_server((address, 0), family=family) as server:
 """
 
 TCP_CLIENT = """
+import os
 import socket
 import sys
 
-payload = bytes(range(256)) * 512
+payload = os.urandom(128 * 1024)
 with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=8) as connection:
     connection.sendall(payload)
     connection.shutdown(socket.SHUT_WR)
     with connection.makefile('rb') as stream:
         if stream.read() != payload:
             raise SystemExit('TCP payload differed after the round trip')
+"""
+
+BOND_MTU_CAPTURE = """
+import socket
+import struct
+import sys
+
+interface, remote, port, mtu = sys.argv[1:]
+with socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3)) as capture:
+    capture.bind((interface, 3))
+    capture.settimeout(8)
+    print('ready', flush=True)
+    while True:
+        packet, address = capture.recvfrom(65535)
+        if address[2] != socket.PACKET_OUTGOING or address[1] != 0x800 or packet[9] != socket.IPPROTO_UDP:
+            continue
+        if packet[16:20] != socket.inet_aton(remote):
+            continue
+        udp = (packet[0] & 15) * 4
+        destination, length = struct.unpack_from('!HH', packet, udp + 2)
+        if destination == int(port) and length == int(mtu) + 8:
+            break
 """
 
 
@@ -602,6 +625,8 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
                       if path["eligible"] and path["localPort"] == int(PORT)}
         if interfaces != {"node-rust", "backup-rust"}:
             return None
+        if not any(path["bonded"] and path["eligible"] and not path["preferred"] for path in peer["paths"]):
+            return None
         return next((path["ifname"] for path in peer["paths"]
                      if path["preferred"] and path["eligible"]), None)
 
@@ -609,10 +634,39 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
         first = until("two active-backup links and a preferred path", active_path, seconds=45)
     except RuntimeError as error:
         raise RuntimeError(f"{error}: {rust.request('peer', stock_id)}") from error
-    bonds = run(*rust.prefix, stock_cli, f"-D{rust.home}", "bond", "list").stdout
-    if stock_id not in bonds or "active-backup" not in bonds:
-        raise RuntimeError(f"stock CLI did not show the active bond: {bonds!r}")
+    def stock_command(*args, check=True):
+        return run(*rust.prefix, stock_cli, f"-D{rust.home}", *args, check=check)
+
+    for bonds in (stock_command("bond", "list").stdout, rust.command("bond", "list").stdout):
+        if stock_id not in bonds or "active-backup" not in bonds:
+            raise RuntimeError(f"CLI did not show the active bond: {bonds!r}")
+    for details in (json.loads(stock_command("-j", "bond", stock_id, "show").stdout),
+                    rust.request("bond", "show", stock_id)):
+        if details["failoverInterval"] != 5000 or details["bondingPolicyStr"] != "active-backup":
+            raise RuntimeError(f"unexpected bond configuration: {details!r}")
+        if len(details["paths"]) != 2 or any("relativeQuality" not in path for path in details["paths"]):
+            raise RuntimeError(f"missing link metrics: {details!r}")
+    if rust.command("bond", "show", "0000000000", check=False).returncode == 0:
+        raise RuntimeError("bond show accepted an unknown peer")
+
     second = "backup-rust" if first == "node-rust" else "node-rust"
+    for rotate, expected in ((lambda: stock_command("bond", stock_id, "rotate"), second),
+                             (lambda: rust.command("bond", "rotate", stock_id), first)):
+        rotate()
+        try:
+            until(f"manual rotation to {expected}", lambda: active_path() == expected)
+        except RuntimeError as error:
+            raise RuntimeError(f"{error}: {rust.request('peer', stock_id)}") from error
+
+    remote = "192.168.194.3" if first == "node-rust" else "192.168.195.3"
+    stock_command("-j", "bond", "setmtu", "850", first, remote)
+    verify_bond_mtu(rust, stock, first, remote, stock_addresses[4], "850")
+    rust.command("bond", "setmtu", "900", first, remote)
+    verify_bond_mtu(rust, stock, first, remote, stock_addresses[4], "900")
+    if rust.command("bond", "setmtu", "900", first, "192.0.2.99", check=False).returncode == 0:
+        raise RuntimeError("bond setmtu accepted an unknown path")
+    print("Both CLIs inspected and rotated the bond and changed emitted UDP packet sizes", flush=True)
+
     run(*rust.prefix, "ip", "link", "set", first, "down")
 
     def switched_path():
@@ -626,6 +680,22 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
     tcp_round_trip(rust, stock, stock_addresses[4])
     tcp_round_trip(stock, rust, rust_addresses[6])
     print(f"Active-backup switched from {first} to {second} and preserved stock peer connectivity", flush=True)
+
+
+def verify_bond_mtu(rust, stock, interface, remote, overlay, mtu):
+    capture = subprocess.Popen(
+        [*rust.prefix, sys.executable, "-c", BOND_MTU_CAPTURE, interface, remote, PORT, mtu],
+        stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        with capture.stdout as output:
+            if not select.select([output], [], [], 5)[0] or output.readline() != "ready\n":
+                raise RuntimeError("could not capture outgoing UDP on the selected interface")
+        tcp_round_trip(rust, stock, overlay)
+        if capture.wait(timeout=9) != 0:
+            raise RuntimeError(f"no outgoing UDP datagram with the configured wire MTU {mtu}")
+    finally:
+        stop(capture)
 
 
 def test(directory, args, cleanup, nodes):

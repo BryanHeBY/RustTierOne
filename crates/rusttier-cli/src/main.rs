@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -50,6 +51,9 @@ enum Command {
         #[arg(value_parser = hex_id::<10>)]
         id: String,
     },
+    /// Inspect and manage multipath bonds.
+    #[command(subcommand)]
+    Bond(BondCommand),
     /// List joined virtual networks.
     #[command(name = "listnetworks", visible_alias = "networks")]
     ListNetworks,
@@ -102,6 +106,31 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum BondCommand {
+    /// List established bonds.
+    List,
+    /// Show the policy, path state, and link metrics for a peer.
+    Show {
+        #[arg(value_parser = hex_id::<10>)]
+        id: String,
+    },
+    /// Switch an active-backup bond to the next available link.
+    Rotate {
+        #[arg(value_parser = hex_id::<10>)]
+        id: String,
+    },
+    /// Set the wire MTU for bonded paths to an IP through a local interface.
+    #[command(name = "setmtu")]
+    SetMtu {
+        #[arg(value_parser = clap::value_parser!(u16).range(68..))]
+        mtu: u16,
+        #[arg(value_parser = interface_name)]
+        interface: String,
+        address: IpAddr,
+    },
+}
+
 #[derive(Clone)]
 struct NetworkSetting {
     property: &'static str,
@@ -144,6 +173,18 @@ fn moon_id(id: &str) -> Result<String, String> {
     }
 }
 
+fn interface_name(name: &str) -> Result<String, &'static str> {
+    if name.is_empty()
+        || matches!(name, "." | "..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err("expected a physical interface name");
+    }
+    Ok(name.to_owned())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     match run(Options::parse()).await {
@@ -182,6 +223,17 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         Command::Info => (Method::GET, "/status".into()),
         Command::ListPeers => (Method::GET, "/peer".into()),
         Command::Peer { id } => (Method::GET, format!("/peer/{id}")),
+        Command::Bond(BondCommand::List) => (Method::GET, "/peer".into()),
+        Command::Bond(BondCommand::Show { id }) => (Method::GET, format!("/bond/show/{id}")),
+        Command::Bond(BondCommand::Rotate { id }) => (Method::POST, format!("/bond/rotate/{id}")),
+        Command::Bond(BondCommand::SetMtu {
+            mtu,
+            interface,
+            address,
+        }) => (
+            Method::POST,
+            format!("/bond/setmtu/{mtu}/{interface}/{address}"),
+        ),
         Command::ListNetworks => (Method::GET, "/network".into()),
         Command::Network { id } | Command::Get { id, .. } => {
             (Method::GET, format!("/network/{id}"))
@@ -254,6 +306,7 @@ fn print_response(
         || matches!(
             command,
             Command::Peer { .. }
+                | Command::Bond(BondCommand::Show { .. })
                 | Command::Network { .. }
                 | Command::Set { .. }
                 | Command::ListMoons
@@ -309,6 +362,30 @@ fn print_response(
                 )?;
             }
         }
+        Command::Bond(BondCommand::List) => {
+            writeln!(out, "PEER\tPOLICY\tLINKS")?;
+            for peer in response.as_array().ok_or("expected a peer list")? {
+                if peer["isBonded"].as_bool() != Some(true) {
+                    continue;
+                }
+                writeln!(
+                    out,
+                    "{}\t{}\t{}/{}",
+                    field(&peer["address"]),
+                    field(&peer["bondingPolicyStr"]),
+                    peer["numAliveLinks"].as_u64().unwrap_or_default(),
+                    peer["numTotalLinks"].as_u64().unwrap_or_default(),
+                )?;
+            }
+        }
+        Command::Bond(BondCommand::Rotate { id }) => writeln!(out, "Rotated bond for {id}")?,
+        Command::Bond(BondCommand::SetMtu {
+            mtu,
+            interface,
+            address,
+        }) => {
+            writeln!(out, "Set MTU {mtu} for {interface} to {address}")?;
+        }
         Command::ListNetworks => {
             writeln!(
                 out,
@@ -361,6 +438,7 @@ fn print_response(
             }
         }
         Command::Peer { .. }
+        | Command::Bond(BondCommand::Show { .. })
         | Command::Network { .. }
         | Command::Set { .. }
         | Command::ListMoons

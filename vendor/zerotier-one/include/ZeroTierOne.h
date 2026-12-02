@@ -1991,6 +1991,19 @@ typedef int (*ZT_RustTier_SocketInfoFunction)(void*, uint64_t, char[ZT_MAX_PHYSI
 /** Set the standard bonding policy for new peers on this node, from 0 (none) to 5. */
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_setBondingPolicy(ZT_Node* node, uint8_t policy, ZT_RustTier_SocketInfoFunction socketInfo);
 
+typedef struct {
+	uint32_t failoverInterval;
+	uint16_t upDelay;
+	uint16_t downDelay;
+	int packetsPerLink;
+	uint8_t linkSelectMethod;
+} ZT_RustTier_BondDetails;
+
+/** Query or modify a bond on the node's owning thread. OK_IGNORED means no match or unsupported policy. */
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_bondDetails(ZT_Node* node, uint64_t peer, ZT_RustTier_BondDetails* details);
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_rotateBond(ZT_Node* node, uint64_t peer);
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_setBondMtu(ZT_Node* node, uint16_t mtu, const char* interfaceName, const struct sockaddr_storage* remote);
+
 /**
  * Get this node's 40-bit ZeroTier address
  *

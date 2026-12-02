@@ -1105,6 +1105,53 @@ enum ZT_ResultCode ZT_RustTier_setBondingPolicy(ZT_Node* node, uint8_t policy, Z
 	return reinterpret_cast<ZeroTier::Node*>(node)->setBondingPolicy(policy, socketInfo);
 }
 
+enum ZT_ResultCode ZT_RustTier_bondDetails(ZT_Node* node, uint64_t peer, ZT_RustTier_BondDetails* details)
+{
+	if (! node || ! details) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		const auto bond = reinterpret_cast<ZeroTier::Node*>(node)->bondController()->getBondByPeerId(peer);
+		if (! bond) {
+			return ZT_RESULT_OK_IGNORED;
+		}
+		*details = { bond->getFailoverInterval(), bond->getUpDelay(), bond->getDownDelay(),
+			bond->getPacketsPerLink(), bond->getLinkSelectMethod() };
+		return ZT_RESULT_OK;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
+enum ZT_ResultCode ZT_RustTier_rotateBond(ZT_Node* node, uint64_t peer)
+{
+	if (! node) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		const auto bond = reinterpret_cast<ZeroTier::Node*>(node)->bondController()->getBondByPeerId(peer);
+		return bond && bond->abForciblyRotateLink() ? ZT_RESULT_OK : ZT_RESULT_OK_IGNORED;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
+enum ZT_ResultCode ZT_RustTier_setBondMtu(ZT_Node* node, uint16_t mtu, const char* interfaceName, const struct sockaddr_storage* remote)
+{
+	if (! node || mtu < 68 || ! interfaceName || ! *interfaceName || ! remote || (remote->ss_family != AF_INET && remote->ss_family != AF_INET6)) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		const bool found = reinterpret_cast<ZeroTier::Node*>(node)->bondController()->setAllMtuByTuple(mtu, interfaceName, ZeroTier::InetAddress(remote));
+		return found ? ZT_RESULT_OK : ZT_RESULT_OK_IGNORED;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
 enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, ZT_MoonSnapshotFunction visitor)
 {
 	if (! node || ! visitor) {

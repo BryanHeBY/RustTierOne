@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use rusttier_sys as ffi;
 
-use crate::{BondPolicy, NodeId, SocketInfo, net};
+use crate::{BondDetails, BondPathMetrics, BondPolicy, NodeId, SocketInfo, net};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerRole {
@@ -22,6 +22,7 @@ pub struct PeerInfo {
     pub role: PeerRole,
     pub bonded: bool,
     pub bond_policy: Option<BondPolicy>,
+    pub bond_details: Option<BondDetails>,
     pub alive_links: u8,
     pub total_links: u8,
     pub paths: Vec<PeerPath>,
@@ -34,11 +35,13 @@ pub struct PeerPath {
     pub last_receive: u64,
     pub local_socket: u64,
     pub local_port: u16,
+    pub trusted_path_id: u64,
     pub preferred: bool,
     pub expired: bool,
     pub interface: String,
     pub bonded: bool,
     pub eligible: bool,
+    pub metrics: Option<BondPathMetrics>,
 }
 
 impl PeerInfo {
@@ -65,6 +68,7 @@ impl PeerInfo {
                 .isBonded
                 .then(|| BondPolicy::from_native(peer.bondingPolicy))
                 .flatten(),
+            bond_details: None,
             alive_links: peer.numAliveLinks.try_into().unwrap_or_default(),
             total_links: peer.numTotalLinks.try_into().unwrap_or_default(),
             paths: paths[..paths.len().min(peer.pathCount as usize)]
@@ -76,11 +80,21 @@ impl PeerInfo {
                         last_receive: path.lastReceive,
                         local_socket: path.localSocket,
                         local_port: path.localPort,
+                        trusted_path_id: path.trustedPathId,
                         preferred: path.preferred != 0,
                         expired: path.expired != 0,
                         interface: native_string(&path.ifname),
                         bonded: path.bonded != 0,
                         eligible: path.eligible != 0,
+                        metrics: peer.isBonded.then_some(BondPathMetrics {
+                            latency_mean: path.latencyMean,
+                            latency_variance: path.latencyVariance,
+                            packet_loss_ratio: path.packetLossRatio,
+                            packet_error_ratio: path.packetErrorRatio,
+                            assigned_flow_count: path.assignedFlowCount,
+                            link_speed: path.linkSpeed,
+                            relative_quality: path.relativeQuality,
+                        }),
                     })
                 })
                 .collect(),
