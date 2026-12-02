@@ -2416,10 +2416,11 @@ def check_cli_connection_errors(directory, clis):
                 result = run(cli, f"-D{missing}", *options, "/status", check=False, env=env)
                 if result.returncode != 2 or result.stdout or not result.stderr:
                     raise RuntimeError(f"{Path(cli).name} misreported missing port or token discovery")
-            result = run(cli, f"-p{port}", "-Tfixture-token", "/status", check=False, env=env)
-            refused = ("0 /status connection failed\n", "0 /status connection failed (2)\n")
-            if result.returncode != 1 or result.stdout not in refused or result.stderr:
-                raise RuntimeError(f"{Path(cli).name} misreported the refused raw API connection: {result.stdout!r}")
+            for command in (("/status",), ("join", "1234567890abcdef")):
+                result = run(cli, f"-p{port}", "-Tfixture-token", *command, check=False, env=env)
+                refused = tuple(f"0 {command[0]} connection failed{suffix}\n" for suffix in ("", " (2)"))
+                if result.returncode != 1 or result.stdout not in refused or result.stderr:
+                    raise RuntimeError(f"{Path(cli).name} misreported a refused {command[0]} connection: {result.stdout!r}")
 
 
 def check_cli_versions(directory, args, stock_cli):
@@ -2453,6 +2454,16 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
             or (result.returncode, result.stdout, result.stderr) != (1, expected_mtu_error, "")):
             raise RuntimeError(f"{node.label} CLI did not report that bonding is disabled")
         check_cli_auth_discovery(node, (stock_cli, rust.cli), run(*native, "info").stdout)
+        for command in (
+            ("join", network), ("leave", network), ("set", network, "allowManaged=false"),
+            ("orbit", moon_id, moon_id), ("deorbit", moon_id),
+        ):
+            cli_args = ("-Tinvalid-fixture-token", *command)
+            original = run(*native, *cli_args, check=False)
+            result = run(*rust_cli, *cli_args, check=False)
+            if (original.returncode != 1 or not original.stdout.startswith(f"401 {command[0]} ")
+                or (result.returncode, result.stdout, result.stderr) != (1, original.stdout, "")):
+                raise RuntimeError(f"{node.label} {command[0]} CLI did not report the original rejected operation")
 
         peer_id = info[remote]["address"]
         path = until(f"{node.label} direct peer path", lambda: preferred_path(node, peer_id))

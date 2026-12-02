@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use serde_json::Value;
 
-use crate::{BondCommand, Command, field};
+use crate::{BondCommand, Command, field, write_status_failure};
 
 pub fn print_failure(
     out: &mut impl Write,
@@ -36,8 +36,7 @@ pub fn print_failure(
             } else {
                 "bond"
             };
-            write!(out, "{status} {name} ")?;
-            out.write_all(body)?;
+            return write_status_failure(out, name, status, body);
         }
     }
     writeln!(out)

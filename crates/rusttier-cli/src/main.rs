@@ -142,6 +142,19 @@ enum Command {
     },
 }
 
+impl Command {
+    fn mutation_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Join { .. } => Some("join"),
+            Self::Leave { .. } => Some("leave"),
+            Self::Set { .. } => Some("set"),
+            Self::Orbit { .. } => Some("orbit"),
+            Self::Deorbit { .. } => Some("deorbit"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum BondCommand {
     /// List established bonds.
@@ -361,12 +374,18 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         Bytes::new()
     };
     let request = builder.method(method).body(Full::new(payload))?;
-    let response = match &command {
-        Command::ApiPath(path) => return raw_api(&client, request, path).await,
-        Command::Bond(_) | Command::ListBonds => {
+    let mutation = command.mutation_name();
+    let response = match (&command, mutation) {
+        (Command::ApiPath(path), _) => return raw_api(&client, request, path).await,
+        (Command::Bond(_) | Command::ListBonds, _) | (_, Some(_)) => {
             let (status, body) = request_output(&client, request).await;
             if status != StatusCode::OK.as_u16() {
-                bond::print_failure(&mut io::stdout().lock(), &command, status, &body)?;
+                let mut out = io::stdout().lock();
+                if let Some(name) = mutation {
+                    write_status_failure(&mut out, name, status, &body)?;
+                } else {
+                    bond::print_failure(&mut out, &command, status, &body)?;
+                }
                 return Ok(ExitCode::FAILURE);
             }
             body
@@ -469,10 +488,19 @@ async fn raw_api(
         out.write_all(&body)?;
         return Ok(ExitCode::SUCCESS);
     }
-    write!(out, "{status} {path} ")?;
-    out.write_all(&body)?;
-    writeln!(out)?;
+    write_status_failure(&mut out, path.as_str(), status, &body)?;
     Ok(ExitCode::FAILURE)
+}
+
+fn write_status_failure(
+    out: &mut impl Write,
+    name: &str,
+    status: u16,
+    body: &[u8],
+) -> io::Result<()> {
+    write!(out, "{status} {name} ")?;
+    out.write_all(body)?;
+    writeln!(out)
 }
 
 async fn request_output(client: &HttpClient, request: Request<Full<Bytes>>) -> (u16, Bytes) {
