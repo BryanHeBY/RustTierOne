@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use rusttier::{FramePort, NetworkConfig, NetworkStatus, NodeHandle, OwnedFrame};
+use rusttier_linux::{IpNet, ManagedAddresses};
 use tokio::task::{AbortHandle, JoinSet};
 use tun_rs::AsyncDevice;
 
@@ -14,12 +15,10 @@ use crate::dns::LinkDns;
 use crate::policy::{NetworkPolicies, NetworkPolicy};
 use crate::routes::ManagedRoutes;
 
-mod addresses;
 mod device;
 mod queues;
 mod workers;
 
-use addresses::ManagedAddresses;
 use queues::{TapQueues, write_frame};
 pub use workers::{TapWorkers, WorkerOptions};
 
@@ -347,29 +346,38 @@ impl Tap {
             self.device.enabled(true)?;
             self.mac = config.mac;
         }
-        self.addresses.configure(config, policy);
+        self.addresses.set_desired(
+            config
+                .assigned_addresses
+                .iter()
+                .filter_map(|prefix| IpNet::new(prefix.address, prefix.prefix_len).ok())
+                .filter(|&net| net.prefix_len() != 0 && policy.allows(net))
+                .collect(),
+        );
         self.reconcile_addresses().await?;
         Ok(())
     }
 
     async fn reconcile_addresses(&mut self) -> io::Result<bool> {
         self.addresses
-            .reconcile(self.interface.index, &self.name)
+            .reconcile(self.interface.index, &self.name, |error| {
+                eprintln!("rusttierd addresses for {}: {error}", self.name);
+            })
             .await
     }
 
     async fn apply_routes(&mut self, config: &NetworkConfig, policy: &NetworkPolicy, online: bool) {
         let addresses = self
             .addresses
-            .actual
+            .actual()
             .iter()
             .map(|net| net.addr())
             .collect::<Vec<_>>();
         let connected = self
             .addresses
-            .actual
+            .actual()
             .iter()
-            .filter(|net| self.addresses.desired.contains(net))
+            .filter(|net| self.addresses.desired().contains(net))
             .copied()
             .collect();
         self.routes
@@ -380,7 +388,7 @@ impl Tap {
     fn groups(&self) -> BTreeSet<MulticastGroup> {
         let mut groups: BTreeSet<_> = self
             .addresses
-            .actual
+            .actual()
             .iter()
             .map(|net| resolution_group(net.addr()))
             .collect();
@@ -607,7 +615,7 @@ mod tests {
         tap.apply(&config, &policy).await.unwrap();
         let assigned = |net: &str| {
             tap.addresses
-                .actual
+                .actual()
                 .contains(&net.parse::<IpNet>().unwrap())
         };
         assert!(!assigned("10.219.2.2/24"));

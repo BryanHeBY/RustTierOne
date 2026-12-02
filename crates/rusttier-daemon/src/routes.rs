@@ -9,8 +9,8 @@ use netlink_packet_route::route::{
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use route_manager::{AsyncRouteManager, Route};
 use rusttier::NetworkConfig;
+use rusttier_linux::netlink;
 
-use crate::netlink;
 use crate::policy::NetworkPolicy;
 
 const GATEWAY_METRIC: u32 = 5000;

@@ -827,6 +827,82 @@ def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, und
     ).returncode != 0)
 
 
+def test_ip_port_configuration(args, cleanup, root, rust, stock, moon_id, root_address, underlay):
+    network = f"{moon_id}000004"
+    with (root.home / "daemon.log").open("w") as output:
+        root.process = subprocess.Popen([args.ip_port_controller, root.home, root_address, moon_id],
+                                        stdout=output, stderr=subprocess.STDOUT)
+    cleanup.callback(stop, root.process)
+    stock.start(cleanup, args.upstream)
+    until("stock management API", lambda: stock.request("info"))
+    stock_device = stock.join(network)["portDeviceName"]
+
+    device = "rusttier-ip"
+    host = {4: "172.26.9.22", 6: "fd26:9::22"}
+    static = [f"--local-addresses={host[4]}/24,{host[6]}/64"] if args.host_addresses else []
+    with (rust.home / "daemon.log").open("w") as output:
+        rust.process = subprocess.Popen(
+            [*rust.prefix, args.ip_port, rust.home, f"{underlay}:{PORT}", network, *static],
+            stdout=output, stderr=subprocess.STDOUT,
+        )
+    cleanup.callback(stop, rust.process)
+
+    def link_at(expected_mtu, expected, absent=()):
+        if rust.process.poll() is not None:
+            raise RuntimeError(f"embedded TUN host exited with {rust.process.returncode}")
+        link = run(*rust.prefix, "ip", "-j", "link", "show", "dev", device, check=False)
+        if link.returncode != 0:
+            return None
+        snapshot = json.loads(link.stdout)[0]
+        addresses = interface_addresses(rust, device)
+        if snapshot["mtu"] == expected_mtu and set(expected) <= addresses and addresses.isdisjoint(absent):
+            return snapshot["ifindex"]
+
+    initial = {4: "172.26.1.2", 6: "fd26:1::2"}
+    updated = {4: "172.26.2.2", 6: "fd26:2::2"}
+    current = host if args.host_addresses else initial
+    index = until("initial managed TUN configuration", lambda: link_at(1450, current.values()))
+    external = {4: "192.0.2.98", 6: "fd26:a::98"}
+    run(*rust.prefix, "ip", "address", "add", f"{external[4]}/24", "dev", device)
+    run(*rust.prefix, "ip", "-6", "address", "add", f"{external[6]}/64", "dev", device)
+    if args.host_addresses:
+        stock_addresses = {4: "172.26.9.1", 6: "fd26:9::1"}
+        run(*stock.prefix, "ip", "address", "add", f"{stock_addresses[4]}/24", "dev", stock_device)
+        run(*stock.prefix, "ip", "-6", "address", "add", f"{stock_addresses[6]}/64", "dev", stock_device)
+    else:
+        stock_addresses = {4: "172.26.1.1", 6: "fd26:1::1"}
+    for address in stock_addresses.values():
+        until(f"initial traffic to {address}", lambda: ping(rust, address))
+
+    revision = root.home / "tun-revision"
+    revision.write_text("2\n", encoding="ascii")
+    current = host if args.host_addresses else updated
+    absent = {*initial.values(), *updated.values()} if args.host_addresses else set(initial.values())
+    expected = {*current.values(), *external.values()}
+    if until("live TUN address and MTU update", lambda: link_at(2300, expected, absent)) != index:
+        raise RuntimeError("the TUN was recreated during a configuration update")
+    until("stock daemon accepted signed revision 2", lambda: any(
+        entry["nwid"] == network and entry["netconfRevision"] == 2 for entry in stock.request("listnetworks") or []))
+    if not args.host_addresses:
+        stock_addresses = {4: "172.26.2.1", 6: "fd26:2::1"}
+
+    def large_ping(source, address):
+        return run(*source.prefix, "ping", "-n", "-c", "1", "-W", "1", "-M", "do",
+                   "-s", "1800", address, check=False).returncode == 0
+
+    for family in (4, 6):
+        until(f"larger IPv{family} packet after MTU increase", lambda: large_ping(rust, stock_addresses[family]))
+        tcp_round_trip(stock, rust, current[family], expected_peer=stock_addresses[family])
+    revision.write_text("3\n", encoding="ascii")
+    if until("live TUN MTU decrease", lambda: link_at(1280, expected, absent)) != index:
+        raise RuntimeError("the TUN was recreated during an MTU decrease")
+    for address in stock_addresses.values():
+        until(f"ordinary traffic after MTU decrease to {address}", lambda: ping(rust, address))
+        if large_ping(rust, address):
+            raise RuntimeError(f"the reduced MTU allowed an oversized packet to {address}")
+    print("Signed updates changed the live TUN MTU and preserved the expected managed and host addresses", flush=True)
+
+
 def test_moon_management(directory, rust, stock, stock_cli, moon_id):
     world_id = f"{int(moon_id, 16):016x}"
     expected = next(moon for moon in stock.request("listmoons") if moon["id"] == world_id)
@@ -3159,6 +3235,9 @@ def test(directory, args, cleanup, nodes):
     if args.oidc_controller:
         test_oidc_login(directory, args, cleanup, root, rust, moon_id, root_address)
         return
+    if args.ip_port_controller:
+        test_ip_port_configuration(args, cleanup, root, rust, stock, moon_id, root_address, rust_address)
+        return
     if args.path_policy or args.bonding_custom or args.bonding_reload:
         public = stock.home / "identity.public"
         secret = stock.home / "identity.secret"
@@ -3311,6 +3390,8 @@ def main():
     parser.add_argument("--exit-node", action="store_true", help="also test IPv4 and IPv6 forwarding through the upstream client")
     parser.add_argument("--host-addresses", action="store_true",
                         help="use addresses chosen by the external TUN host with --ip-port")
+    parser.add_argument("--ip-port-controller", type=Path,
+                        help="test signed live address and MTU changes with the isolated controller fixture")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--tcp-relay", type=Path, help="test forced and automatic fallback using an upstream tcp-proxy executable")
     scenario.add_argument("--port-mapping", choices=("nat-pmp", "upnp", "upnp-permanent"),
@@ -3370,6 +3451,8 @@ def main():
     args = parser.parse_args()
     if args.host_addresses and not args.ip_port:
         parser.error("--host-addresses requires --ip-port")
+    if args.ip_port_controller and (not args.ip_port or args.underlay_family != 4 or args.exit_node):
+        parser.error("--ip-port-controller requires --ip-port and an IPv4 underlay")
     if (args.tcp_relay or args.port_mapping or args.bonding or args.bonding_custom or args.bonding_reload
         or args.bonding_policy or args.bonding_quality or args.bonding_loss) and (
         args.underlay_family != 4 or args.exit_node
@@ -3434,6 +3517,8 @@ def main():
         args.tcp_relay = args.tcp_relay.resolve(strict=True)
     if args.ip_port:
         args.ip_port = args.ip_port.resolve(strict=True)
+    if args.ip_port_controller:
+        args.ip_port_controller = args.ip_port_controller.resolve(strict=True)
     if args.sso_controller:
         args.sso_controller = args.sso_controller.resolve(strict=True)
     if args.oidc_controller:

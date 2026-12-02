@@ -7,12 +7,14 @@ use std::time::Duration;
 use std::{fs, io};
 
 use rusttier::{
-    AddressPrefix, DirectoryStateStore, IpSender, NetworkStatus, NodeOptions, NodeRuntime,
-    UdpTransport,
+    AddressPrefix, DirectoryStateStore, IpSender, NetworkConfig, NetworkStatus, NodeOptions,
+    NodeRuntime, UdpTransport,
 };
+use rusttier_linux::{IpNet, ManagedAddresses};
 use tokio::net::UdpSocket;
+use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
-use tun_rs::{DeviceBuilder, Layer};
+use tun_rs::{AsyncDevice, DeviceBuilder, Layer};
 
 const DEVICE_NAME: &str = "rusttier-ip";
 
@@ -69,27 +71,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap()
         .clone();
 
+    let mtu = u16::try_from(config.mtu)?;
     let device = DeviceBuilder::new()
         .name(DEVICE_NAME)
         .layer(Layer::L3)
-        .mtu(config.mtu.try_into()?)
+        .mtu(mtu)
         .build_async()?;
-    let addresses = local_addresses
-        .as_deref()
-        .unwrap_or(&config.assigned_addresses);
-    for address in addresses {
-        match address.address {
-            IpAddr::V4(ip) => device.add_address_v4(ip, address.prefix_len)?,
-            IpAddr::V6(ip) => device.add_address_v6(ip, address.prefix_len)?,
-        }
-    }
-    if local_addresses.is_some() {
-        ip.set_local_addresses(local_addresses.clone()).await?;
+    let mut addresses = ManagedAddresses::default();
+    addresses.set_desired(desired_addresses(
+        local_addresses
+            .as_deref()
+            .unwrap_or(&config.assigned_addresses),
+    )?);
+    let host_addresses = local_addresses.is_some();
+    if host_addresses {
+        ip.set_local_addresses(local_addresses).await?;
     }
 
+    addresses
+        .reconcile(device.if_index()?, DEVICE_NAME, log_address_error)
+        .await?;
+    let (prefixes, on_link_prefixes) = watch::channel(addresses.actual().to_vec());
     let sender = ip.sender();
     let send = async {
-        let mut packet = vec![0; config.mtu as usize];
+        // Allocate once so a live MTU increase cannot truncate a TUN read.
+        let mut packet = vec![0; usize::from(u16::MAX)];
         loop {
             let size = device.recv(&mut packet).await?;
             if size == 0 {
@@ -106,7 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ),
                 _ => continue,
             };
-            let gateway = gateway.filter(|_| !on_link(destination, addresses));
+            let gateway = gateway.filter(|_| !on_link(destination, &on_link_prefixes.borrow()));
             if let Err(error) = sender.enqueue(packet[..size].to_vec(), gateway)
                 && error.kind() != io::ErrorKind::WouldBlock
             {
@@ -126,27 +132,77 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         result = send => result?,
         result = receive => result?,
         result = monitor_multicast(&sender) => result?,
+        result = monitor_configuration(&device, configuration, addresses, prefixes, host_addresses, mtu) => result?,
     }
     ip.shutdown().await?;
     runtime.shutdown().await?;
     Ok(())
 }
 
-fn on_link(destination: IpAddr, addresses: &[AddressPrefix]) -> bool {
+async fn monitor_configuration(
+    device: &AsyncDevice,
+    mut configuration: watch::Receiver<Option<NetworkConfig>>,
+    mut addresses: ManagedAddresses,
+    prefixes: watch::Sender<Vec<IpNet>>,
+    host_addresses: bool,
+    mut mtu: u16,
+) -> io::Result<()> {
+    let index = device.if_index()?;
+    let mut scan = interval(Duration::from_secs(1));
+    scan.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            changed = configuration.changed() => {
+                if changed.is_err() {
+                    return Ok(());
+                }
+                let config = configuration.borrow_and_update().clone()
+                    .filter(|config| config.status == NetworkStatus::Ok);
+                if let Some(config) = &config {
+                    let new_mtu = u16::try_from(config.mtu).map_err(io::Error::other)?;
+                    if new_mtu != mtu {
+                        device.set_mtu(new_mtu)?;
+                        mtu = new_mtu;
+                    }
+                }
+                if !host_addresses {
+                    let assigned = config.as_ref().map_or(&[][..], |config| config.assigned_addresses.as_slice());
+                    addresses.set_desired(desired_addresses(assigned)?);
+                }
+            }
+            _ = scan.tick() => {}
+        }
+        if addresses
+            .reconcile(index, DEVICE_NAME, log_address_error)
+            .await?
+        {
+            prefixes.send_replace(addresses.actual().to_vec());
+        }
+    }
+}
+
+fn log_address_error(error: &str) {
+    eprintln!("{DEVICE_NAME} addresses: {error}");
+}
+
+fn desired_addresses(addresses: &[AddressPrefix]) -> io::Result<BTreeSet<IpNet>> {
+    addresses
+        .iter()
+        .map(|prefix| {
+            IpNet::new(prefix.address, prefix.prefix_len)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })
+        .collect()
+}
+
+fn on_link(destination: IpAddr, addresses: &[IpNet]) -> bool {
     let local_scope = match destination {
         IpAddr::V4(ip) => ip.is_broadcast() || ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_unicast_link_local(),
     };
     local_scope
         || destination.is_multicast()
-        || addresses.iter().any(|prefix| {
-            let shared_bits = match (destination, prefix.address) {
-                (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros(),
-                (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b)).leading_zeros(),
-                _ => return false,
-            };
-            shared_bits >= u32::from(prefix.prefix_len)
-        })
+        || addresses.iter().any(|prefix| prefix.contains(&destination))
 }
 
 async fn monitor_multicast(sender: &IpSender) -> io::Result<()> {

@@ -8,6 +8,7 @@ use netlink_packet_route::RouteNetlinkMessage;
 use netlink_sys::{Socket, SocketAddr, constants::NETLINK_ROUTE};
 use tokio::io::{Interest, unix::AsyncFd};
 
+/// Send an interface or route change and wait for the kernel acknowledgement.
 pub async fn change(message: RouteNetlinkMessage, add: bool) -> io::Result<()> {
     let mut request = NetlinkMessage::from(message);
     request.header.flags = NLM_F_REQUEST | NLM_F_ACK;

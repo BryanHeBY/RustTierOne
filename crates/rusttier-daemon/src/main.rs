@@ -5,7 +5,6 @@ mod jsonp;
 mod lifecycle;
 mod management;
 mod metrics;
-mod netlink;
 mod policy;
 mod privileges;
 mod reload;

@@ -4,30 +4,40 @@ use std::io;
 use ipnet::IpNet;
 use netlink_packet_route::address::{AddressAttribute, AddressMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
-use rusttier::NetworkConfig;
 
 use crate::netlink;
-use crate::policy::NetworkPolicy;
 
+/// Reconciles exact addresses and prefixes on a single Linux interface.
+/// Only removes addresses it installed itself.
 #[derive(Default)]
-pub(super) struct ManagedAddresses {
-    pub(super) actual: Vec<IpNet>,
-    pub(super) desired: BTreeSet<IpNet>,
+pub struct ManagedAddresses {
+    actual: Vec<IpNet>,
+    desired: BTreeSet<IpNet>,
     owned: BTreeSet<IpNet>,
     last_error: Option<String>,
 }
 
 impl ManagedAddresses {
-    pub(super) fn configure(&mut self, config: &NetworkConfig, policy: &NetworkPolicy) {
-        self.desired = config
-            .assigned_addresses
-            .iter()
-            .filter_map(|prefix| IpNet::new(prefix.address, prefix.prefix_len).ok())
-            .filter(|&net| net.prefix_len() != 0 && policy.allows(net))
-            .collect();
+    pub fn set_desired(&mut self, addresses: BTreeSet<IpNet>) {
+        self.desired = addresses;
     }
 
-    pub(super) async fn reconcile(&mut self, index: u32, name: &str) -> io::Result<bool> {
+    pub fn actual(&self) -> &[IpNet] {
+        &self.actual
+    }
+
+    pub fn desired(&self) -> &BTreeSet<IpNet> {
+        &self.desired
+    }
+
+    /// Apply the desired set. Report newly observed mutation errors and retry
+    /// pending changes when called again. Return whether observed addresses changed.
+    pub async fn reconcile(
+        &mut self,
+        index: u32,
+        name: &str,
+        on_error: impl FnOnce(&str),
+    ) -> io::Result<bool> {
         let mut actual = list(index, name)?;
         self.owned.retain(|net| actual.contains(net));
         let mut failure = None;
@@ -78,7 +88,7 @@ impl ManagedAddresses {
         }
         if failure != self.last_error {
             if let Some(error) = &failure {
-                eprintln!("rusttierd addresses for {name}: {error}");
+                on_error(error);
             }
             self.last_error = failure;
         }

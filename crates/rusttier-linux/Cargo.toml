@@ -1,0 +1,17 @@
+[package]
+name = "rusttier-linux"
+description = "Linux host interface configuration for RustTier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+getifaddrs = "0.6"
+ipnet = "2"
+libc = "0.2"
+netlink-packet-core = "0.9"
+netlink-packet-route = "0.33"
+netlink-sys = "0.8"
+tokio = { version = "1", features = ["net", "time"] }

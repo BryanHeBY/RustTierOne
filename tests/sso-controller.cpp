@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <poll.h>
 #include <unistd.h>
 
@@ -23,16 +24,35 @@ int64_t now_ms()
 	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-// This controller serves fixed test challenges on an isolated link.
+// This controller serves fixed challenges and configurations on an isolated link.
 class FixtureController : public NetworkController {
 	Sender* sender = nullptr;
 	std::filesystem::path home;
 	std::string issuer;
+	uint64_t tun_network = 0;
+	uint64_t tun_revision = 1;
+	std::map<Address, unsigned int> tun_members;
 
   public:
 	FixtureController(std::filesystem::path home, std::string issuer) : home(std::move(home)), issuer(std::move(issuer)) {}
 
 	void init(const Identity&, Sender* link) override { sender = link; }
+
+	void push_tun_update()
+	{
+		if (tun_members.empty()) {
+			return;
+		}
+		uint64_t revision = 0;
+		std::ifstream(home / "tun-revision") >> revision;
+		if (revision <= tun_revision || revision > 3) {
+			return;
+		}
+		tun_revision = revision;
+		for (const auto& [peer, host] : tun_members) {
+			serve_tun(0, peer, host);
+		}
+	}
 
 	void request(uint64_t network, const InetAddress&, uint64_t request, const Identity& identity, const Dictionary<ZT_NETWORKCONFIG_METADATA_DICT_CAPACITY>&) override
 	{
@@ -73,6 +93,13 @@ class FixtureController : public NetworkController {
 				sender->ncSendConfig(network, request, identity.address(), config, false);
 				return;
 			}
+			case 4: {
+				tun_network = network;
+				const auto peer = identity.address();
+				const auto member = tun_members.try_emplace(peer, tun_members.size() + 1).first;
+				serve_tun(request, peer, member->second);
+				return;
+			}
 			default:
 				return;
 		}
@@ -80,6 +107,27 @@ class FixtureController : public NetworkController {
 	}
 
   private:
+	void serve_tun(uint64_t request, const Address& peer, unsigned int host)
+	{
+		NetworkConfig config;
+		config.networkId = tun_network;
+		config.issuedTo = peer;
+		config.revision = tun_revision;
+		config.timestamp = now_ms();
+		config.type = ZT_NETWORK_TYPE_PUBLIC;
+		config.flags = ZT_NETWORKCONFIG_FLAG_ENABLE_BROADCAST;
+		config.multicastLimit = 64;
+		config.mtu = tun_revision == 1 ? 1450 : (tun_revision == 2 ? 2300 : 1280);
+		const std::string subnet = tun_revision == 1 ? "1" : "2";
+		const std::string number = std::to_string(host);
+		config.staticIpCount = 2;
+		config.staticIps[0] = InetAddress(("172.26." + subnet + "." + number + "/24").c_str());
+		config.staticIps[1] = InetAddress(("fd26:" + subnet + "::" + number + "/64").c_str());
+		config.ruleCount = 1;
+		config.rules[0].t = ZT_NETWORK_RULE_ACTION_ACCEPT;
+		sender->ncSendConfig(tun_network, request, peer, config, false);
+	}
+
 	void serve_authorized(uint64_t network, uint64_t request, const Identity& identity, const char* state)
 	{
 		NetworkConfig config;
@@ -174,6 +222,7 @@ int main(int argc, char** argv)
 	pollfd listener { host.socket, POLLIN, 0 };
 	int64_t deadline = 0;
 	for (;;) {
+		controller.push_tun_update();
 		const auto now = now_ms();
 		if (now >= deadline && ZT_Node_processBackgroundTasks(node, nullptr, now, &deadline) != ZT_RESULT_OK) {
 			return 1;
