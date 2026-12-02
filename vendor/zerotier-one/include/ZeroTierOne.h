@@ -1959,6 +1959,29 @@ ZT_SDK_API enum ZT_ResultCode ZT_Node_orbit(ZT_Node* node, void* tptr, uint64_t 
  */
 ZT_SDK_API enum ZT_ResultCode ZT_Node_deorbit(ZT_Node* node, void* tptr, uint64_t moonWorldId);
 
+/** RustTier extension for querying signed Moon definitions held by the node. */
+typedef struct {
+	const char* publicIdentity;
+	const struct sockaddr_storage* stableEndpoints;
+	unsigned int stableEndpointCount;
+} ZT_MoonRootSnapshot;
+
+typedef struct {
+	uint64_t id;
+	uint64_t timestamp;
+	const uint8_t* signature;
+	unsigned int signatureLength;
+	const uint8_t* updatesMustBeSignedBy;
+	unsigned int updatesMustBeSignedByLength;
+	const ZT_MoonRootSnapshot* roots;
+	unsigned int rootCount;
+} ZT_MoonSnapshot;
+
+/** Return nonzero to continue. Snapshot pointers are valid only during this callback. */
+typedef int (*ZT_MoonSnapshotFunction)(void* user, const ZT_MoonSnapshot* snapshot);
+
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, ZT_MoonSnapshotFunction visitor);
+
 /**
  * Get this node's 40-bit ZeroTier address
  *

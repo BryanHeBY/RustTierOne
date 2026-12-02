@@ -8,4 +8,6 @@ After the import, the agent's `service/OneService.cpp` was patched to guard the 
 
 The core initializes complete C ABI network and peer snapshots so Rust can safely convert fixed-size strings and arrays. Network snapshots respect the multicast array's capacity and return null on allocation failure.
 
+`ZT_RustTier_queryMoons` visits borrowed snapshots of the core's loaded Moon definitions. The existing world parser, signature verification, orbit, and deorbit logic supply the data.
+
 See [LICENSE.txt](LICENSE.txt) for the upstream license boundary and [LICENSE-MPL.txt](LICENSE-MPL.txt) for the agent and core. Files under `ext/` retain their original terms and notices. The [OpenTelemetry license](ext/opentelemetry-cpp-1.21.0/LICENSE) accompanies the API-only header snapshot.

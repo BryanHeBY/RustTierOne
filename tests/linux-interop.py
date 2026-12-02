@@ -296,6 +296,31 @@ def test_exit_node(cleanup, rust, stock, stock_namespace, network):
     print("Stock ZeroTier forwarded IPv4 and IPv6 TCP through the exit routes; disabling allowDefault and leaving both cleaned them up", flush=True)
 
 
+def test_moon_management(directory, rust, stock, stock_cli, moon_id):
+    world_id = f"{int(moon_id, 16):016x}"
+    expected = next(moon for moon in stock.request("listmoons") if moon["id"] == world_id)
+    via_stock_cli = json.loads(run(*rust.prefix, stock_cli, f"-D{rust.home}", "listmoons").stdout)
+    if rust.request("moon", world_id) != expected or via_stock_cli != [expected]:
+        raise RuntimeError("Rust and stock ZeroTier reported different Moon definitions")
+    run(*rust.prefix, stock_cli, f"-D{rust.home}", "deorbit", moon_id)
+    cache = rust.home / "moons.d" / f"{world_id}.moon"
+    if cache.exists() or rust.request("listmoons") != []:
+        raise RuntimeError("deorbit did not clear the Moon and its cached definition")
+
+    shutil.copyfile(directory / cache.name, cache)
+    if rust.request("orbit", moon_id) != expected:
+        raise RuntimeError("orbit did not load the cached signed definition")
+    rust.command("deorbit", world_id)
+    pending = rust.request("orbit", moon_id, moon_id)
+    if not pending or pending.get("waiting") is not True:
+        raise RuntimeError("orbit did not report the pending seed request")
+    # The native core can wait for its next 60-second full HELLO on an existing path.
+    until("signed Moon fetched over the wire", lambda: rust.request("moon", world_id) == expected, seconds=75)
+    if cache.read_bytes() != (directory / cache.name).read_bytes():
+        raise RuntimeError("the fetched Moon differed from the signed definition")
+    print("Moon management matched the upstream API and restored the signed definition from its seed", flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -366,6 +391,7 @@ def test(directory, args, cleanup, nodes):
     print(f"RustTierOne and ZeroTier One {UPSTREAM_VERSION} passed IPv4/IPv6 overlay traffic over an IPv{args.underlay_family} underlay, policy changes, and TAP cleanup")
     if exit_network is not None:
         test_exit_node(cleanup, rust, stock, stock_namespace, exit_network)
+    test_moon_management(directory, rust, stock, stock_cli, moon_id)
 
 
 def main():

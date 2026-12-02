@@ -36,6 +36,8 @@ cargo run --bin rusttierctl -- -D ./node-state listnetworks --json
 
 Use `rusttierctl --help` for peer queries and membership commands. The ZeroTier One 1.16.2 CLI also supports `info`, `listpeers`, `listnetworks`, `join`, and `leave` against this daemon with `-D./node-state`. The HTTP API uses the `X-ZT1-Auth` header.
 
+Use `rusttierctl listmoons` to inspect loaded Moon definitions, `rusttierctl orbit <world-id> <seed-id>` to request a definition from a seed, or `rusttierctl deorbit <world-id>` to remove it. With a signed `.moon` file already under `moons.d`, `rusttierctl orbit <world-id>` loads it directly. The upstream CLI can use the same local Moon API.
+
 Run `unshare -Urn cargo test -p rusttier-daemon kernel_ -- --ignored --test-threads=1` on a Linux system with `ip` and access to `/dev/net/tun` to verify TAP creation, address configuration, managed routing, underlay egress with a default route, and cleanup in a private network namespace.
 
 After building the workspace, run `sh tests/linux-dns.sh` to test a DNS lookup and TAP cleanup with an isolated `systemd-resolved`. The test also needs `dbus-daemon`, `busctl`, `ip`, and `getsubids` with subordinate UID/GID mappings when run as an unprivileged user.
@@ -50,7 +52,7 @@ python3 tests/linux-interop.py --upstream /path/to/zerotier-one
 python3 tests/linux-interop.py --upstream /path/to/zerotier-one --underlay-family 6
 ```
 
-The test creates a signed Moon and two clients in private Linux network namespaces. It checks both peers' preferred underlay paths, sends IPv4 and IPv6 ICMP packets and TCP data through their TAP interfaces, toggles a network policy with both CLIs, and checks that leaving the network removes both interfaces. The namespaces have no route to the host's external networks.
+The test creates a signed Moon and two clients in private Linux network namespaces. It checks both peers' preferred underlay paths, sends IPv4 and IPv6 ICMP packets and TCP data through their TAP interfaces, toggles a network policy with both CLIs, and checks that leaving the network removes both interfaces. It also compares Moon definitions through the Rust and upstream CLIs, removes and reloads the cached definition, and fetches the original signed bytes from the seed. The namespaces have no route to the host's external networks.
 
 Pass `--exit-node` to also test IPv4 and IPv6 TCP forwarding through the upstream client. This case needs `sysctl`, restores a cached test network with managed default routes, and reaches a TCP server in a third private namespace. It verifies route cleanup after disabling `allowDefault` and after leaving the network.
 

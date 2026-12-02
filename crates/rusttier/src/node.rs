@@ -11,8 +11,8 @@ use rusttier_sys as ffi;
 
 use crate::host::{Detached, decode_mac, encode_mac};
 use crate::{
-    EthernetFrame, Host, NetworkConfig, NodeEvent, PeerInfo, PortOperation, StateKey, StateStore,
-    WirePacket, net,
+    EthernetFrame, Host, Moon, NetworkConfig, NodeEvent, PeerInfo, PortOperation, StateKey,
+    StateStore, WirePacket, moon::collect_moon, net,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -219,6 +219,24 @@ impl<S: StateStore> Node<S> {
             // SAFETY: The node is exclusively owned for this call.
             unsafe { ffi::ZT_Node_deorbit(node, ptr::null_mut(), world) }
         })
+    }
+
+    /// Copy the signed Moon definitions currently loaded by this node.
+    pub fn moons(&self) -> Result<Vec<Moon>, Error> {
+        let mut moons = Vec::new();
+        // SAFETY: This node is live, and the native query invokes the visitor
+        // synchronously while the output vector is exclusively borrowed.
+        let result = unsafe {
+            ffi::ZT_RustTier_queryMoons(
+                self.raw.as_ptr(),
+                ptr::from_mut(&mut moons).cast(),
+                Some(collect_moon),
+            )
+        };
+        if result != ffi::ZT_RESULT_OK {
+            return Err(Error::QueryFailed);
+        }
+        Ok(moons)
     }
 
     /// Publish the host's current local transport endpoints for peer discovery.

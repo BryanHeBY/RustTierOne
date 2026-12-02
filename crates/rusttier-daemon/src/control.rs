@@ -8,7 +8,7 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
-use rusttier::{AddressPrefix, NetworkConfig, NetworkStatus, NodeHandle, PeerInfo, PeerRole};
+use rusttier::{AddressPrefix, Moon, NetworkConfig, NetworkStatus, NodeHandle, PeerInfo, PeerRole};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
@@ -23,7 +23,7 @@ struct Control {
     node: NodeHandle,
     port: u16,
     version: (i32, i32, i32),
-    membership: Arc<Mutex<()>>,
+    mutations: Arc<Mutex<()>>,
     taps: TapStates,
     policies: NetworkPolicies,
 }
@@ -39,6 +39,11 @@ pub fn router(
         .route("/status", get(status))
         .route("/peer", get(peers))
         .route("/peer/{id}", get(peer))
+        .route("/moon", get(moons))
+        .route(
+            "/moon/{id}",
+            get(moon).post(orbit).put(orbit).delete(deorbit),
+        )
         .route("/network", get(networks))
         .route(
             "/network/{id}",
@@ -53,7 +58,7 @@ pub fn router(
             node,
             port,
             version: rusttier::core_version(),
-            membership: Arc::new(Mutex::new(())),
+            mutations: Arc::new(Mutex::new(())),
             taps,
             policies,
         })
@@ -107,6 +112,82 @@ async fn peer(State(control): State<Control>, Path(id): Path<String>) -> Result 
     Ok(Json(peer.map(peer_json).unwrap_or_else(|| json!({}))))
 }
 
+async fn moons(State(control): State<Control>) -> Result {
+    let moons = control.node.moons().await.map_err(node_error)?;
+    Ok(Json(Value::Array(
+        moons.into_iter().map(moon_json).collect(),
+    )))
+}
+
+async fn moon(State(control): State<Control>, Path(id): Path<String>) -> Result {
+    let id = moon_id(&id)?;
+    let moon = current_moon(&control.node, id).await?;
+    Ok(Json(moon.map(moon_json).unwrap_or_else(|| json!({}))))
+}
+
+async fn orbit(State(control): State<Control>, Path(id): Path<String>, body: Bytes) -> Result {
+    let id = moon_id(&id)?;
+    let seed = if body.is_empty() {
+        None
+    } else {
+        let options: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let options = options.as_object().ok_or(StatusCode::BAD_REQUEST)?;
+        match options.get("seed") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(seed)) => {
+                Some(hex_id(seed, 10).map_err(|_| StatusCode::BAD_REQUEST)?).filter(|&id| id != 0)
+            }
+            Some(_) => return Err(StatusCode::BAD_REQUEST),
+        }
+    };
+    let _mutation = control.mutations.lock().await;
+    control.node.orbit(id, seed).await.map_err(node_error)?;
+    let value = match current_moon(&control.node, id).await? {
+        Some(moon) => moon_json(moon),
+        None if seed.is_some() => json!({
+            "id": format!("{id:016x}"), "roots": [], "timestamp": 0, "signature": null,
+            "updatesMustBeSignedBy": null, "waiting": true,
+        }),
+        None => json!({}),
+    };
+    Ok(Json(value))
+}
+
+async fn deorbit(State(control): State<Control>, Path(id): Path<String>) -> Result {
+    let id = moon_id(&id)?;
+    let _mutation = control.mutations.lock().await;
+    control.node.deorbit(id).await.map_err(node_error)?;
+    Ok(Json(json!({"result": true})))
+}
+
+async fn current_moon(node: &NodeHandle, id: u64) -> std::result::Result<Option<Moon>, StatusCode> {
+    let moons = node.moons().await.map_err(node_error)?;
+    Ok(moons.into_iter().find(|moon| moon.id == id))
+}
+
+fn moon_id(id: &str) -> std::result::Result<u64, StatusCode> {
+    match id.len() {
+        10 | 16 => {
+            hex_id(id, id.len()).and_then(|id| (id != 0).then_some(id).ok_or(StatusCode::NOT_FOUND))
+        }
+        _ => Err(StatusCode::NOT_FOUND),
+    }
+}
+
+fn moon_json(moon: Moon) -> Value {
+    json!({
+        "id": format!("{:016x}", moon.id),
+        "timestamp": moon.timestamp,
+        "signature": hex::encode(moon.signature),
+        "updatesMustBeSignedBy": hex::encode(moon.updates_must_be_signed_by),
+        "roots": moon.roots.into_iter().map(|root| json!({
+            "identity": root.public_identity,
+            "stableEndpoints": root.stable_endpoints.into_iter().map(|addr| format!("{}/{}", addr.ip(), addr.port())).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "waiting": false,
+    })
+}
+
 async fn networks(State(control): State<Control>) -> Result {
     let networks = control.node.networks().await.map_err(node_error)?;
     Ok(Json(Value::Array(
@@ -132,7 +213,7 @@ async fn join(State(control): State<Control>, Path(id): Path<String>, body: Byte
         }
         serde_json::from_value(value).map_err(|_| StatusCode::BAD_REQUEST)?
     };
-    let _membership = control.membership.lock().await;
+    let _mutation = control.mutations.lock().await;
     control.policies.update(id, update).map_err(policy_error)?;
     control.node.join(id).await.map_err(node_error)?;
     network_snapshot(&control, id).await
@@ -140,7 +221,7 @@ async fn join(State(control): State<Control>, Path(id): Path<String>, body: Byte
 
 async fn leave(State(control): State<Control>, Path(id): Path<String>) -> Result {
     let id = hex_id(&id, 16)?;
-    let _membership = control.membership.lock().await;
+    let _mutation = control.mutations.lock().await;
     let joined = control
         .node
         .network(id)
@@ -393,6 +474,51 @@ mod tests {
             (StatusCode::OK, Some(json!({})))
         );
 
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn moon_operations_report_pending_seed_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let policies = NetworkPolicies::open(dir.path()).unwrap();
+        let store = DirectoryStateStore::open(dir.path()).unwrap();
+        let runtime = NodeRuntime::start(store, Detached, NodeOptions::default())
+            .await
+            .unwrap();
+        let app = router(
+            runtime.handle(),
+            TOKEN,
+            9993,
+            TapStates::default(),
+            policies,
+        );
+        let path = "/moon/0123456789";
+
+        assert_eq!(
+            call(&app, "GET", "/moon", "").await,
+            (StatusCode::OK, Some(json!([])))
+        );
+        assert_eq!(
+            call(&app, "POST", path, "{\"seed\":7}").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&app, "POST", path, "{}").await,
+            (StatusCode::OK, Some(json!({})))
+        );
+        let (status, value) = call(&app, "POST", path, "{\"seed\":\"123456789a\"}").await;
+        assert_eq!(status, StatusCode::OK);
+        let value = value.unwrap();
+        assert_eq!(value["waiting"], true);
+        assert_eq!(value["id"], "0000000123456789");
+        assert_eq!(
+            call(&app, "DELETE", "/moon/0000000123456789", "").await,
+            (StatusCode::OK, Some(json!({"result": true})))
+        );
+        assert_eq!(
+            call(&app, "GET", path, "").await,
+            (StatusCode::OK, Some(json!({})))
+        );
         runtime.shutdown().await.unwrap();
     }
 }

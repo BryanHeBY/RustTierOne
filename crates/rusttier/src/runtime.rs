@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
-    Error, EthernetFrame, Host, NetworkConfig, Node, NodeEvent, NodeId, NodeOptions, NodeStatus,
-    OutgoingPacket, PeerInfo, PortOperation, StateStore, WirePacket, WireTransport,
+    Error, EthernetFrame, Host, Moon, NetworkConfig, Node, NodeEvent, NodeId, NodeOptions,
+    NodeStatus, OutgoingPacket, PeerInfo, PortOperation, StateStore, WirePacket, WireTransport,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -230,6 +230,10 @@ impl NodeHandle {
             .await
     }
 
+    pub async fn moons(&self) -> Result<Vec<Moon>, RuntimeError> {
+        self.request(Command::Moons).await
+    }
+
     pub async fn deorbit(&self, world: u64) -> Result<(), RuntimeError> {
         self.request(|reply| Command::Deorbit(world, reply)).await
     }
@@ -320,6 +324,7 @@ enum Command {
     Leave(u64, Reply<()>),
     Network(u64, Reply<Option<NetworkConfig>>),
     Networks(Reply<Vec<NetworkConfig>>),
+    Moons(Reply<Vec<Moon>>),
     Orbit(u64, Option<u64>, Reply<()>),
     Deorbit(u64, Reply<()>),
     OpenPort(u64, Reply<PortChannels>),
@@ -538,6 +543,9 @@ fn handle_command(
         }
         Command::Orbit(world, seed, reply) => {
             let _ = reply.send(node.orbit(world, seed).map_err(Into::into));
+        }
+        Command::Moons(reply) => {
+            let _ = reply.send(node.moons().map_err(Into::into));
         }
         Command::Deorbit(world, reply) => {
             let _ = reply.send(node.deorbit(world).map_err(Into::into));

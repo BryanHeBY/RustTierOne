@@ -1095,6 +1095,7 @@ dependencies = [
  "clap",
  "getifaddrs",
  "getrandom",
+ "hex",
  "ipnet",
  "libc",
  "route_manager",

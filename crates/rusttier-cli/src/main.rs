@@ -80,6 +80,26 @@ enum Command {
         #[arg(value_parser = hex_id::<16>)]
         id: String,
     },
+    /// List loaded Moon definitions and their stable endpoints.
+    #[command(name = "listmoons", visible_alias = "moons")]
+    ListMoons,
+    /// Show the JSON definition for a Moon.
+    Moon {
+        #[arg(value_parser = moon_id)]
+        id: String,
+    },
+    /// Load a cached Moon or request its definition from a seed.
+    Orbit {
+        #[arg(value_parser = moon_id)]
+        id: String,
+        #[arg(value_parser = hex_id::<10>)]
+        seed: Option<String>,
+    },
+    /// Remove a Moon from this node.
+    Deorbit {
+        #[arg(value_parser = moon_id)]
+        id: String,
+    },
 }
 
 #[derive(Clone)]
@@ -111,6 +131,17 @@ fn hex_id<const DIGITS: usize>(id: &str) -> Result<String, String> {
         return Err(format!("expected a {DIGITS}-digit hexadecimal ID"));
     }
     Ok(id.to_ascii_lowercase())
+}
+
+fn moon_id(id: &str) -> Result<String, String> {
+    if id.bytes().all(|byte| byte == b'0') {
+        return Err("Moon ID must be nonzero".into());
+    }
+    match id.len() {
+        10 => hex_id::<10>(id),
+        16 => hex_id::<16>(id),
+        _ => Err("expected a 10- or 16-digit hexadecimal Moon ID".into()),
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -157,6 +188,10 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         }
         Command::Join { id } | Command::Set { id, .. } => (Method::POST, format!("/network/{id}")),
         Command::Leave { id } => (Method::DELETE, format!("/network/{id}")),
+        Command::ListMoons => (Method::GET, "/moon".into()),
+        Command::Moon { id } => (Method::GET, format!("/moon/{id}")),
+        Command::Orbit { id, .. } => (Method::POST, format!("/moon/{id}")),
+        Command::Deorbit { id } => (Method::DELETE, format!("/moon/{id}")),
     };
     let mut builder = Request::builder()
         .uri(format!("http://127.0.0.1:{port}{endpoint}"))
@@ -167,6 +202,9 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
             Command::Set { setting, .. } => Bytes::from(serde_json::to_vec(
                 &serde_json::json!({ (setting.property): setting.value }),
             )?),
+            Command::Orbit {
+                seed: Some(seed), ..
+            } => Bytes::from(serde_json::to_vec(&serde_json::json!({ "seed": seed }))?),
             _ => Bytes::from_static(b"{}"),
         }
     } else {
@@ -209,10 +247,17 @@ fn print_response(
             .ok_or_else(|| format!("unknown network property {property}"))?,
         _ => response,
     };
+    if matches!(command, Command::Orbit { .. }) && response.get("id").is_none() {
+        return Err("Moon definition unavailable; provide a seed or install a .moon file".into());
+    }
     if json
         || matches!(
             command,
-            Command::Peer { .. } | Command::Network { .. } | Command::Set { .. }
+            Command::Peer { .. }
+                | Command::Network { .. }
+                | Command::Set { .. }
+                | Command::ListMoons
+                | Command::Moon { .. }
         )
     {
         serde_json::to_writer_pretty(&mut *out, response)?;
@@ -293,6 +338,14 @@ fn print_response(
             }
         }
         Command::Join { id } => writeln!(out, "Join requested for {id}")?,
+        Command::Orbit { id, .. } => {
+            if response["waiting"].as_bool() == Some(true) {
+                writeln!(out, "Waiting for Moon {id}")?;
+            } else {
+                writeln!(out, "Orbiting Moon {id}")?;
+            }
+        }
+        Command::Deorbit { id } => writeln!(out, "Deorbited Moon {id}")?,
         Command::Get { .. } => {
             if response.is_string() {
                 writeln!(out, "{}", field(response))?;
@@ -307,7 +360,11 @@ fn print_response(
                 writeln!(out, "No membership for {id}")?;
             }
         }
-        Command::Peer { .. } | Command::Network { .. } | Command::Set { .. } => unreachable!(),
+        Command::Peer { .. }
+        | Command::Network { .. }
+        | Command::Set { .. }
+        | Command::ListMoons
+        | Command::Moon { .. } => unreachable!(),
     }
     Ok(())
 }

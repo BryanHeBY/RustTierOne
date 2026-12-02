@@ -1079,6 +1079,51 @@ enum ZT_ResultCode ZT_Node_deorbit(ZT_Node* node, void* tptr, uint64_t moonWorld
 	}
 }
 
+enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, ZT_MoonSnapshotFunction visitor)
+{
+	if (! node || ! visitor) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		const auto moons = reinterpret_cast<ZeroTier::Node*>(node)->moons();
+		for (const auto& moon : moons) {
+			ZT_MoonRootSnapshot roots[ZT_WORLD_MAX_ROOTS];
+			char identities[ZT_WORLD_MAX_ROOTS][ZT_IDENTITY_STRING_BUFFER_LENGTH];
+			struct sockaddr_storage addresses[ZT_WORLD_MAX_ROOTS][ZT_WORLD_MAX_STABLE_ENDPOINTS_PER_ROOT];
+			if (moon.roots().size() > ZT_WORLD_MAX_ROOTS) {
+				return ZT_RESULT_FATAL_ERROR_INTERNAL;
+			}
+			unsigned int rootCount = 0;
+			for (const auto& root : moon.roots()) {
+				if (root.stableEndpoints.size() > ZT_WORLD_MAX_STABLE_ENDPOINTS_PER_ROOT) {
+					return ZT_RESULT_FATAL_ERROR_INTERNAL;
+				}
+				root.identity.toString(false, identities[rootCount]);
+				unsigned int addressCount = 0;
+				for (const auto& address : root.stableEndpoints) {
+					addresses[rootCount][addressCount++] = address;
+				}
+				roots[rootCount] = { identities[rootCount], addresses[rootCount], addressCount };
+				++rootCount;
+			}
+			const ZT_MoonSnapshot snapshot = {
+				moon.id(), moon.timestamp(), moon.signature().data, sizeof(moon.signature().data),
+				moon.updatesMustBeSignedBy().data, sizeof(moon.updatesMustBeSignedBy().data), roots, rootCount
+			};
+			if (! visitor(user, &snapshot)) {
+				return ZT_RESULT_FATAL_ERROR_INTERNAL;
+			}
+		}
+		return ZT_RESULT_OK;
+	}
+	catch (const std::bad_alloc&) {
+		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
 uint64_t ZT_Node_address(ZT_Node* node)
 {
 	return reinterpret_cast<ZeroTier::Node*>(node)->address();
