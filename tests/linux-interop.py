@@ -159,12 +159,12 @@ class Node:
         return until(f"{self.home.name} TAP", active_port)
 
 
-def install_moon(directory, idtool, root, peers, address):
+def install_moon(directory, idtool, root, peers, address, additional_addresses=()):
     secret = root.home / "identity.secret"
     public = root.home / "identity.public"
     run(idtool, "generate", secret, public)
     moon = json.loads(run(idtool, "initmoon", public).stdout)
-    moon["roots"][0]["stableEndpoints"] = [f"{address}/{PORT}"]
+    moon["roots"][0]["stableEndpoints"] = [f"{ip}/{PORT}" for ip in (address, *additional_addresses)]
     config = directory / "moon.json"
     config.write_text(json.dumps(moon), encoding="utf-8")
     run(idtool, "genmoon", config, cwd=directory)
@@ -363,8 +363,8 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
     stop(rust.process)
     run(*rust_namespace.prefix, "nft", "-f", "-", input="""
     table inet rusttier_test {
-        chain input { type filter hook input priority 0; udp dport 9993 drop; }
-        chain output { type filter hook output priority 0; udp sport 9993 drop; }
+        chain input { type filter hook input priority 0; meta l4proto udp drop; }
+        chain output { type filter hook output priority 0; meta l4proto udp drop; }
     }
     """)
     configure_relay(rust, "192.0.0.1", False)
@@ -385,6 +385,89 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
     until("direct UDP recovery", direct, seconds=75)
     assert_network_connectivity()
     print("The TCP connection closed after UDP recovered and overlay traffic kept working", flush=True)
+
+
+def mapping_lan(namespace):
+    ip("link", "add", "gateway-lan", "type", "veth", "peer", "name", "node-rust")
+    ip("link", "set", "node-rust", "netns", str(namespace.pid))
+    assign_underlay((), "gateway-lan", "10.249.20.1")
+    ip("link", "set", "gateway-lan", "up")
+    assign_underlay(namespace.prefix, "node-rust", "10.249.20.2")
+    run(*namespace.prefix, "ip", "link", "set", "node-rust", "up")
+    run(*namespace.prefix, "ip", "route", "add", "default", "via", "10.249.20.1")
+
+
+def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
+    import mapping_gateway
+
+    local = "10.249.20.2"
+    secondary, tertiary = 36046, 36047
+    public_port = 43123 if args.port_mapping == "nat-pmp" else tertiary
+    run("sysctl", "-w", "net.ipv4.ip_forward=1")
+    run("nft", "-f", "-", input=f"""
+    table ip rusttier_test {{
+        chain packets {{
+            type nat hook prerouting priority dstnat;
+            iifname "underlay" ip daddr {external} udp dport {public_port} dnat to {local}:{tertiary}
+        }}
+        chain forward {{
+            type filter hook forward priority filter; policy drop;
+            ct state established,related accept
+            iifname "underlay" oifname "gateway-lan" ct status dnat udp dport {tertiary} accept
+        }}
+    }}
+    """)
+    requests = mapping_gateway.start(cleanup, args.port_mapping, "10.249.20.1", external, public_port)
+    config = {"settings": {"secondaryPort": secondary, "tertiaryPort": tertiary, "allowTcpFallbackRelay": False}}
+    (rust.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
+    rust.start(cleanup, args.rusttierd)
+
+    def runtime_config():
+        return (rust.request("info") or {}).get("config", {}).get("settings", {})
+
+    def mapped():
+        settings = runtime_config()
+        return settings if settings.get("portMappedAddress") == f"{external}/{public_port}" else None
+
+    settings = until(f"{args.port_mapping} public UDP endpoint", mapped)
+    listening = {f"{local}/{port}" for port in (PORT, secondary, tertiary)}
+    if set(settings["listeningOn"]) != listening:
+        raise RuntimeError("daemon did not bind the configured primary, secondary and tertiary ports")
+    if args.port_mapping == "nat-pmp":
+        until("NAT-PMP renewal", lambda: (tertiary, public_port, 600) in requests)
+    elif (local, tertiary, public_port, 600) not in requests:
+        raise RuntimeError("the UPnP gateway did not receive the requested mapping")
+    if args.port_mapping == "upnp-permanent" and (local, tertiary, public_port, 0) not in requests:
+        raise RuntimeError("the UPnP gateway did not receive a permanent mapping after rejecting the finite lease")
+    print(f"{args.port_mapping} negotiated {external}/{public_port} for UDP port {tertiary}", flush=True)
+
+    for node in (root, stock):
+        until(f"{node.label} management API", lambda: node.request("info"))
+    for node in (rust, stock):
+        until(f"{node.label} path to Moon", lambda: preferred_path(node, moon_id))
+    network = f"ff0a{moon_id}01"
+    root.join(network)
+    rust_status = rust.request("info")
+    rust_addresses = overlay_addresses(rust.join(network))
+    stock_addresses = overlay_addresses(stock.join(network))
+    until("overlay peer discovery", lambda: ping(stock, rust_addresses[4]))
+    until("mapped direct path to Rust", lambda: preferred_path(stock, rust_status["address"]) == f"{external}/{public_port}")
+    for family in (4, 6):
+        until(f"mapped path IPv{family} ping", lambda: ping(stock, rust_addresses[family]))
+    tcp_round_trip(stock, rust, rust_addresses[4])
+    tcp_round_trip(rust, stock, stock_addresses[6])
+    print(f"{args.port_mapping} mapped a distinct UDP port and a stock peer used it for direct traffic", flush=True)
+
+    release = (tertiary, 0, 0) if args.port_mapping == "nat-pmp" else (None, None, public_port, 0)
+    run(*rust.prefix, "ip", "route", "delete", "default")
+    until("mapping withdrawn when the gateway route disappeared", lambda: runtime_config().get("portMappedAddress", "") is None)
+    until("old gateway received mapping removal", lambda: requests.count(release) == 1)
+    run(*rust.prefix, "ip", "route", "add", "default", "via", "10.249.20.1")
+    until("mapping restored after the gateway route returned", mapped)
+
+    stop(rust.process)
+    until("gateway received explicit mapping removal on shutdown", lambda: requests.count(release) == 2)
+    print("The gateway received mapping removal when the daemon stopped", flush=True)
 
 
 def test(directory, args, cleanup, nodes):
@@ -408,19 +491,25 @@ def test(directory, args, cleanup, nodes):
     ip("link", "add", "underlay", "type", "bridge")
     assign_underlay((), "underlay", root_address)
     ip("link", "set", "underlay", "up")
-    rust_namespace = NetworkNamespace(cleanup, "rust", rust_address)
+    rust_namespace = NetworkNamespace(cleanup, "rust", None if args.port_mapping else rust_address)
     stock_namespace = NetworkNamespace(cleanup, "stock", stock_address)
+    if args.port_mapping:
+        mapping_lan(rust_namespace)
     root = Node(directory / "moon", stock_cli)
     rust = Node(directory / "rust", args.rusttierctl, rust_namespace.prefix, rust=True)
     stock = Node(directory / "stock", stock_cli, stock_namespace.prefix)
     nodes.extend([root, rust, stock])
 
-    moon_id = install_moon(directory, idtool, root, (rust, stock), root_address)
+    additional_addresses = ("10.249.20.1",) if args.port_mapping else ()
+    moon_id = install_moon(directory, idtool, root, (rust, stock), root_address, additional_addresses)
     exit_network = install_exit_network(idtool, root, rust, stock) if args.exit_node else None
     root.start(cleanup, args.upstream)
     stock.start(cleanup, args.upstream)
     if args.tcp_relay:
         test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust_namespace)
+        return
+    if args.port_mapping:
+        test_port_mapping(args, cleanup, rust, stock, root, moon_id, root_address)
         return
     rust.start(cleanup, args.rusttierd)
     info = {node: until(f"{node.home.name} management API", lambda: node.request("info"))
@@ -472,11 +561,14 @@ def main():
     parser.add_argument("--rusttierctl", default=Path("target/debug/rusttierctl"), type=Path)
     parser.add_argument("--underlay-family", type=int, choices=(4, 6), default=4)
     parser.add_argument("--exit-node", action="store_true", help="also test IPv4 and IPv6 forwarding through the upstream client")
-    parser.add_argument("--tcp-relay", type=Path, help="test forced and automatic fallback using an upstream tcp-proxy executable")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--tcp-relay", type=Path, help="test forced and automatic fallback using an upstream tcp-proxy executable")
+    scenario.add_argument("--port-mapping", choices=("nat-pmp", "upnp", "upnp-permanent"),
+                          help="test a port mapping protocol and direct packet delivery")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.tcp_relay and (args.underlay_family != 4 or args.exit_node):
-        parser.error("--tcp-relay runs a separate test over an IPv4 underlay")
+    if (args.tcp_relay or args.port_mapping) and (args.underlay_family != 4 or args.exit_node):
+        parser.error("--tcp-relay and --port-mapping run separate tests over an IPv4 underlay")
     if not args.isolated:
         return subprocess.call(["unshare", "-Urn", sys.executable, __file__, "--isolated", *sys.argv[1:]])
 

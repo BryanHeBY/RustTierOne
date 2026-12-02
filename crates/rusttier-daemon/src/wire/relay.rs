@@ -1,12 +1,9 @@
-use std::fs;
 use std::future::pending;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
-use std::path::Path;
 use std::time::Duration;
 
 use rusttier::{OutgoingPacket, is_global_underlay_address};
-use serde::Deserialize;
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
@@ -45,54 +42,6 @@ impl Default for RelaySettings {
 }
 
 impl RelaySettings {
-    pub fn load(home: &Path) -> io::Result<Self> {
-        #[derive(Default, Deserialize)]
-        #[serde(default, rename_all = "camelCase")]
-        struct Settings {
-            tcp_fallback_relay: Option<String>,
-            allow_tcp_fallback_relay: Option<bool>,
-            force_tcp_relay: Option<bool>,
-        }
-        #[derive(Deserialize)]
-        struct Config {
-            #[serde(default)]
-            settings: Settings,
-        }
-
-        let data = match fs::read(home.join("local.conf")) {
-            Ok(data) => data,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(error),
-        };
-        let config: Config = serde_json::from_slice(&data)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let mut relay = Self::default();
-        relay.allowed = config
-            .settings
-            .allow_tcp_fallback_relay
-            .unwrap_or(relay.allowed);
-        relay.forced = config.settings.force_tcp_relay.unwrap_or(relay.forced);
-        if let Some(address) = config.settings.tcp_fallback_relay {
-            let parsed = if let Some((ip, port)) = address.split_once('/') {
-                ip.parse::<IpAddr>()
-                    .ok()
-                    .zip(port.parse::<u16>().ok())
-                    .map(SocketAddr::from)
-            } else {
-                address.parse::<SocketAddr>().ok()
-            };
-            relay.address = parsed
-                .filter(|address| address.port() != 0)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid local.conf tcpFallbackRelay",
-                    )
-                })?;
-        }
-        Ok(relay)
-    }
-
     pub fn option_value(self) -> String {
         format!("{}/{}", self.address.ip(), self.address.port())
     }

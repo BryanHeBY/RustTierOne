@@ -17,6 +17,7 @@ clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
 getifaddrs = "0.6"
 hex = "0.4"
+igd-next = { version = "0.18.0", default-features = false, features = ["aio_tokio"] }
 ipnet = "2"
 libc = "0.2"
 route_manager = { version = "0.2", features = ["async"] }

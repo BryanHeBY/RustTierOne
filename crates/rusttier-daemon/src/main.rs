@@ -1,3 +1,4 @@
+mod config;
 mod control;
 mod dns;
 mod policy;
@@ -13,7 +14,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use rusttier::{DirectoryStateStore, NodeOptions, NodeRuntime};
+use rusttier::{DirectoryStateStore, NodeRuntime};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -27,8 +28,8 @@ struct Options {
     #[arg(short = 'D', long, default_value = "/var/lib/rusttier-one")]
     state_dir: PathBuf,
     /// UDP transport and loopback HTTP port. Use 0 to select a port automatically.
-    #[arg(short, long, default_value_t = 9993)]
-    port: u16,
+    #[arg(short, long)]
+    port: Option<u16>,
     /// Local IPv4 or IPv6 address. An unspecified address enables discovery of underlay interfaces.
     #[arg(long, default_value = "0.0.0.0")]
     bind: IpAddr,
@@ -49,8 +50,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let store = DirectoryStateStore::open(&options.state_dir)?;
     let policies = policy::NetworkPolicies::open(&options.state_dir)?;
-    let relay = wire::RelaySettings::load(&options.state_dir)
-        .map_err(|error| format!("could not read relay settings from local.conf: {error}"))?;
+    let settings = config::Settings::load(&options.state_dir)
+        .map_err(|error| format!("could not read local.conf: {error}"))?;
+    let relay = settings.relay()?;
     let port_path = options.state_dir.join(PORT_FILE);
     match fs::remove_file(&port_path) {
         Ok(()) => {}
@@ -59,25 +61,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let taps = tap::TapStates::default();
-    let (interfaces, transport, relay_status) =
-        wire::Interfaces::bind(options.bind, options.port, taps.clone(), relay)?;
+    let (interfaces, transport, transport_status) = wire::Interfaces::bind(
+        options.bind,
+        options.port.or(settings.primary_port).unwrap_or(9993),
+        taps.clone(),
+        relay,
+        settings.ports(),
+    )?;
     let port = interfaces.port();
     let http = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let token = load_or_create_token(&options.state_dir.join(TOKEN_FILE))?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
 
-    let runtime = NodeRuntime::start(store, transport, NodeOptions::default()).await?;
+    let runtime = NodeRuntime::start(store, transport, settings.node()).await?;
+    let identity = runtime.handle().status().await?.id;
     let app = control::router(
         runtime.handle(),
         &token,
-        port,
         taps.clone(),
         policies.clone(),
-        relay_status,
+        transport_status,
     );
     write_private(&port_path, port.to_string().as_bytes())?;
-    let wire_task = tokio::spawn(interfaces.run(runtime.handle()));
+    let (stop_wire, wire_shutdown) = tokio::sync::oneshot::channel();
+    let wire_task = tokio::spawn(interfaces.run(runtime.handle(), identity, wire_shutdown));
     let tap_task =
         (!options.headless).then(|| tokio::spawn(tap::run(runtime.handle(), taps, policies)));
 
@@ -92,7 +100,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         task.abort();
         let _ = task.await;
     }
-    wire_task.abort();
+    let _ = stop_wire.send(());
     let _ = wire_task.await;
     let port_cleanup = fs::remove_file(&port_path);
     let node_shutdown = runtime.shutdown().await;

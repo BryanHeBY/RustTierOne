@@ -637,6 +637,7 @@ mod tests {
             0,
             states.clone(),
             crate::wire::RelaySettings::default(),
+            crate::wire::PortOptions::default(),
         )
         .unwrap();
         let mut config = route_fixture();

@@ -24,6 +24,8 @@ The daemon uses `/dev/net/tun` and `CAP_NET_ADMIN` to create a Linux TAP interfa
 
 If public UDP traffic is unavailable for 60 seconds, the daemon can send IPv4 underlay packets through a TCP relay while continuing to try UDP. It switches back when public UDP traffic returns. Set `settings.allowTcpFallbackRelay` to `false` in the state directory's `local.conf` to disable fallback. Use `settings.tcpFallbackRelay` with an `IP/port` endpoint to select a relay, or set `settings.forceTcpRelay` to `true` to use TCP only. The relay uses ZeroTier's framed transport, and the protocol core still authenticates and encrypts overlay traffic. [ZeroTier TCP relay configuration](https://docs.zerotier.com/relay/)
 
+By default the daemon opens an auxiliary UDP port for additional direct paths and a separate UDP port for router mappings. It tries NAT-PMP on the physical IPv4 gateway, then UPnP IGD. It advertises the assigned endpoint to peers, renews it, and requests removal at shutdown. In `local.conf`, set `settings.allowSecondaryPort` or `settings.portMappingEnabled` to `false` to disable the corresponding port. Set `settings.secondaryPort` or `settings.tertiaryPort` to choose its number. `--port` overrides `settings.primaryPort`. Restart the daemon after editing these settings. In `rusttierctl info --json`, `config.settings.listeningOn` lists bound endpoints and `portMappedAddress` shows the current mapping. [ZeroTier local configuration](https://docs.zerotier.com/config/)
+
 `rusttierctl set <network-id> allowDNS=true` enables split DNS for the network's configured domain and servers. The daemon uses `systemd-resolved` on the local system bus and registers the domain for routing only. The resolver must be in the same network namespace, and the daemon needs permission to inspect its `/proc/<pid>/ns/net` and configure the link. The setting defaults to off. [systemd-resolved D-Bus API](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)
 
 In another terminal, use the Rust CLI with the same state directory.
@@ -56,6 +58,8 @@ The test creates a signed Moon and two clients in private Linux network namespac
 Pass `--exit-node` to also test IPv4 and IPv6 TCP forwarding through the upstream client. This case needs `sysctl`, restores a cached test network with managed default routes, and reaches a TCP server in a third private namespace. It verifies route cleanup after disabling `allowDefault` and after leaving the network.
 
 Run a separate relay test with `--tcp-relay /path/to/tcp-proxy`, using the relay executable built from the pinned upstream source. This case uses `nft` in the isolated client namespace. It verifies forced relay, automatic fallback when the firewall blocks UDP, and the return to direct UDP when the firewall rule is removed.
+
+Run the interop test with `--port-mapping nat-pmp`, `--port-mapping upnp`, or `--port-mapping upnp-permanent` to exercise isolated gateways. These cases use `nft` and `sysctl` in the private network namespace to forward the advertised port and verify direct traffic from the original client.
 
 ## License
 

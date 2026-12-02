@@ -1,0 +1,129 @@
+"""Local NAT-PMP and UPnP IGD fixtures for the Linux namespace test."""
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+import struct
+from threading import Event, Thread
+from xml.etree import ElementTree
+
+
+SERVICE = "urn:schemas-upnp-org:service:WANIPConnection:1"
+MULTICAST = "239.255.255.250"
+DEVICE = f"""<root><device><serviceList><service><serviceType>{SERVICE}</serviceType>
+<SCPDURL>/schema</SCPDURL><controlURL>/control</controlURL>
+</service></serviceList></device></root>"""
+ACTIONS = {
+    "AddPortMapping": (
+        "NewRemoteHost", "NewExternalPort", "NewProtocol", "NewInternalPort", "NewInternalClient",
+        "NewEnabled", "NewPortMappingDescription", "NewLeaseDuration",
+    ),
+    "DeletePortMapping": ("NewRemoteHost", "NewExternalPort", "NewProtocol"),
+    "GetExternalIPAddress": (),
+}
+SCHEMA = "<scpd><actionList>" + "".join(
+    f"<action><name>{action}</name><argumentList>"
+    + "".join(f"<argument><name>{arg}</name><direction>in</direction></argument>" for arg in args)
+    + "</argumentList></action>"
+    for action, args in ACTIONS.items()
+) + "</actionList></scpd>"
+
+
+def start(cleanup, protocol, internal, external, public_port):
+    requests = []
+    if protocol == "nat-pmp":
+        receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        receiver.bind((internal, 5351))
+
+        def respond(message, source):
+            if message == b"\0\0":
+                receiver.sendto(struct.pack("!BBHI4s", 0, 128, 0, 42, socket.inet_aton(external)), source)
+            elif len(message) == 12 and message[:4] == b"\0\1\0\0":
+                local_port, suggested, lifetime = struct.unpack("!HHI", message[4:])
+                requests.append((local_port, suggested, lifetime))
+                answer = struct.pack("!BBHIHHI", 0, 129, 0, 42, local_port,
+                                     public_port if lifetime else 0, 6 if lifetime else 0)
+                receiver.sendto(answer, source)
+    else:
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def reply(self, body, status=200):
+                payload = body.encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "text/xml")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                files = {"/device": DEVICE, "/schema": SCHEMA}
+                if self.path in files:
+                    self.reply(files[self.path])
+                else:
+                    self.send_error(404)
+
+            def do_POST(self):
+                action = self.headers["SOAPAction"].strip('"').rsplit("#", 1)[-1]
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                values = {node.tag: node.text for node in ElementTree.fromstring(data).iter()}
+                if action == "GetExternalIPAddress":
+                    response = f"<NewExternalIPAddress>{external}</NewExternalIPAddress>"
+                elif action == "AddPortMapping" and values.get("NewProtocol") == "UDP":
+                    lifetime = int(values["NewLeaseDuration"])
+                    requests.append((values["NewInternalClient"], int(values["NewInternalPort"]),
+                                     int(values["NewExternalPort"]), lifetime))
+                    if protocol == "upnp-permanent" and lifetime:
+                        self.reply("<Envelope><Body><Fault><detail><UPnPError><errorCode>725</errorCode>"
+                                   "<errorDescription>OnlyPermanentLeasesSupported</errorDescription>"
+                                   "</UPnPError></detail></Fault></Body></Envelope>", 500)
+                        return
+                    response = ""
+                elif action == "DeletePortMapping" and values.get("NewProtocol") == "UDP":
+                    requests.append((None, None, int(values["NewExternalPort"]), 0))
+                    response = ""
+                else:
+                    self.send_error(400)
+                    return
+                self.reply(f'<Envelope><Body><{action}Response>{response}</{action}Response></Body></Envelope>')
+
+        http = ThreadingHTTPServer((internal, 0), Handler)
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        cleanup.callback(http.server_close)
+        cleanup.callback(http.shutdown)
+        receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        receiver.bind(("", 1900))
+        membership = socket.inet_aton(MULTICAST) + socket.inet_aton(internal)
+        receiver.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
+        # Send SSDP responses from the address hosting the HTTP descriptions.
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sender.bind((internal, 0))
+        cleanup.callback(sender.close)
+
+        def respond(message, source):
+            if message.startswith(b"M-SEARCH "):
+                reply = f"HTTP/1.1 200 OK\r\nLOCATION: http://{internal}:{http.server_port}/device\r\n\r\n"
+                sender.sendto(reply.encode(), source)
+
+    stopped = Event()
+
+    def serve():
+        receiver.settimeout(0.2)
+        while not stopped.is_set():
+            try:
+                message, source = receiver.recvfrom(4096)
+            except TimeoutError:
+                continue
+            respond(message, source)
+
+    worker = Thread(target=serve, daemon=True)
+    worker.start()
+
+    def stop():
+        stopped.set()
+        worker.join(timeout=2)
+        receiver.close()
+
+    cleanup.callback(stop)
+    return requests

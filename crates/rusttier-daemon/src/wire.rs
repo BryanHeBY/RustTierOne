@@ -1,20 +1,22 @@
+mod nat;
 mod relay;
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use getifaddrs::InterfaceFlags;
-use rusttier::{IncomingPacket, NodeHandle, OutgoingPacket, WireTransport};
+use route_manager::{AsyncRouteManager, RouteKind};
+use rusttier::{IncomingPacket, NodeHandle, NodeId, OutgoingPacket, WireTransport};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::tap::TapStates;
-pub use relay::{RelaySettings, RelayStatus};
+pub use relay::RelaySettings;
 
 const INCOMING_CAPACITY: usize = 256;
 
@@ -23,6 +25,68 @@ struct Binding {
     index: u32,
     name: String,
     address: IpAddr,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SocketBinding {
+    site: Binding,
+    port: u16,
+}
+
+#[derive(Default)]
+pub struct PortOptions {
+    pub secondary: Option<u16>,
+    pub mapped: Option<u16>,
+}
+
+#[derive(Clone, Copy)]
+struct Ports {
+    primary: u16,
+    secondary: Option<u16>,
+    mapped: Option<u16>,
+}
+
+impl Ports {
+    fn select(primary: u16, options: PortOptions) -> io::Result<Self> {
+        let primary = select_port(primary, &[options.secondary, options.mapped])?;
+        let secondary = options
+            .secondary
+            .map(|port| select_port(port, &[Some(primary), options.mapped]))
+            .transpose()?;
+        let mapped = options
+            .mapped
+            .map(|port| select_port(port, &[Some(primary), secondary]))
+            .transpose()?;
+        Ok(Self {
+            primary,
+            secondary,
+            mapped,
+        })
+    }
+
+    fn all(self) -> impl Iterator<Item = u16> {
+        [Some(self.primary), self.secondary, self.mapped]
+            .into_iter()
+            .flatten()
+    }
+}
+
+fn select_port(configured: u16, excluded: &[Option<u16>]) -> io::Result<u16> {
+    if configured != 0 {
+        return Ok(configured);
+    }
+    for _ in 0..16 {
+        let port = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?
+            .local_addr()?
+            .port();
+        if !excluded.contains(&Some(port)) {
+            return Ok(port);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "could not allocate a distinct UDP port",
+    ))
 }
 
 struct BoundSocket {
@@ -43,7 +107,60 @@ struct Datagram {
     data: Vec<u8>,
 }
 
-type Bindings = Arc<RwLock<HashMap<Binding, BoundSocket>>>;
+type Bindings = Arc<RwLock<HashMap<SocketBinding, BoundSocket>>>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalEndpoints {
+    pub listening: Vec<SocketAddr>,
+    pub mapped: Option<SocketAddrV4>,
+}
+
+#[derive(Clone)]
+pub struct TransportStatus {
+    ports: Ports,
+    pub relay: relay::RelayStatus,
+    endpoints: watch::Receiver<LocalEndpoints>,
+}
+
+impl TransportStatus {
+    pub fn config(&self) -> serde_json::Value {
+        let endpoints = self.endpoints.borrow();
+        let listening: Vec<_> = endpoints
+            .listening
+            .iter()
+            .map(|addr| format!("{}/{}", addr.ip(), addr.port()))
+            .collect();
+        let mapped = endpoints
+            .mapped
+            .map(|addr| format!("{}/{}", addr.ip(), addr.port()));
+        serde_json::json!({
+            "primaryPort": self.ports.primary,
+            "secondaryPort": self.ports.secondary.unwrap_or(0),
+            "tertiaryPort": self.ports.mapped.unwrap_or(0),
+            "portMappingEnabled": self.ports.mapped.is_some(),
+            "listeningOn": listening,
+            "portMappedAddress": mapped,
+            "allowTcpFallbackRelay": self.relay.settings.allowed,
+            "forceTcpRelay": self.relay.settings.forced,
+            "tcpFallbackRelay": self.relay.settings.option_value()
+        })
+    }
+}
+
+#[cfg(test)]
+impl TransportStatus {
+    pub fn test_fixture(port: u16) -> Self {
+        Self {
+            ports: Ports {
+                primary: port,
+                secondary: None,
+                mapped: None,
+            },
+            relay: relay::RelayStatus::default(),
+            endpoints: watch::channel(LocalEndpoints::default()).1,
+        }
+    }
+}
 
 pub struct LinuxTransport {
     incoming: Mutex<mpsc::Receiver<Datagram>>,
@@ -52,13 +169,14 @@ pub struct LinuxTransport {
 }
 
 pub struct Interfaces {
-    port: u16,
+    ports: Ports,
     address: IpAddr,
     next_socket: i64,
     incoming: mpsc::Sender<Datagram>,
     bindings: Bindings,
     taps: TapStates,
     force_tcp_relay: bool,
+    published: watch::Sender<LocalEndpoints>,
 }
 
 impl Interfaces {
@@ -67,24 +185,28 @@ impl Interfaces {
         port: u16,
         taps: TapStates,
         relay: RelaySettings,
-    ) -> io::Result<(Self, LinuxTransport, RelayStatus)> {
-        let port = if port == 0 {
-            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?
-                .local_addr()?
-                .port()
-        } else {
-            port
-        };
+        options: PortOptions,
+    ) -> io::Result<(Self, LinuxTransport, TransportStatus)> {
+        let ports = Ports::select(
+            port,
+            if relay.forced {
+                PortOptions::default()
+            } else {
+                options
+            },
+        )?;
         let bindings = Bindings::default();
         let (incoming, datagrams) = mpsc::channel(INCOMING_CAPACITY);
+        let (published, endpoints) = watch::channel(LocalEndpoints::default());
         let mut interfaces = Self {
-            port,
+            ports,
             address,
             next_socket: 0,
             incoming,
             bindings: bindings.clone(),
             taps: taps.clone(),
             force_tcp_relay: relay.forced,
+            published,
         };
         match interfaces.refresh() {
             Err(error)
@@ -97,8 +219,12 @@ impl Interfaces {
                 format!("no usable underlay interface for {address}"),
             ));
         }
-        let (relay, status) =
+        let (relay, relay_status) =
             relay::Relay::start(relay, interfaces.incoming.clone(), address, taps);
+        interfaces.published.send_replace(LocalEndpoints {
+            listening: interfaces.endpoints(),
+            mapped: None,
+        });
         Ok((
             interfaces,
             LinuxTransport {
@@ -106,36 +232,126 @@ impl Interfaces {
                 bindings,
                 relay,
             },
-            status,
+            TransportStatus {
+                ports,
+                relay: relay_status,
+                endpoints,
+            },
         ))
     }
 
     pub fn port(&self) -> u16 {
-        self.port
+        self.ports.primary
     }
 
-    pub async fn run(mut self, node: NodeHandle) {
+    pub async fn run(
+        mut self,
+        node: NodeHandle,
+        identity: NodeId,
+        mut stop: oneshot::Receiver<()>,
+    ) {
         let mut poll = tokio::time::interval(Duration::from_secs(5));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut published = None;
         let mut last_error = None;
+        let mut routes = self
+            .ports
+            .mapped
+            .and_then(|_| AsyncRouteManager::new().ok());
+        let (mut mapper, mut mapping) = nat::Mapper::new(self.ports.mapped, identity);
+        let mut mapping_updates = self.ports.mapped.is_some();
         loop {
-            poll.tick().await;
-            let error = self.refresh().err().map(|error| error.to_string());
-            if error != last_error {
-                if let Some(error) = &error {
-                    eprintln!("rusttierd could not refresh underlay interfaces: {error}");
+            tokio::select! {
+                _ = &mut stop => break,
+                result = mapping.changed(), if mapping_updates => mapping_updates = result.is_ok(),
+                _ = poll.tick() => {
+                    let error = self.refresh().err().map(|error| error.to_string());
+                    if error != last_error {
+                        if let Some(error) = &error {
+                            eprintln!("rusttierd could not refresh underlay interfaces: {error}");
+                        }
+                        last_error = error;
+                    }
+                    if let Some(routes) = &mut routes {
+                        mapper.set_target(self.mapping_target(routes).await);
+                    }
                 }
-                last_error = error;
             }
-            let current = self.endpoints();
+            let listening = self.endpoints();
+            let mapped = mapper.endpoint(mapping.borrow_and_update().as_ref());
+            let status = LocalEndpoints { listening, mapped };
+            let current: Vec<_> = mapped
+                .map(Into::into)
+                .into_iter()
+                .chain(status.listening.iter().copied())
+                .collect();
             if published.as_ref() != Some(&current) {
                 if node.set_local_endpoints(current.clone()).await.is_err() {
-                    return;
+                    break;
                 }
                 published = Some(current);
             }
+            self.published.send_if_modified(|previous| {
+                if *previous == status {
+                    return false;
+                };
+                *previous = status;
+                true
+            });
         }
+        mapper.stop().await;
+    }
+
+    async fn mapping_target(&self, routes: &mut AsyncRouteManager) -> Option<nat::Target> {
+        let port = self.ports.mapped?;
+        let routes = routes.list().await.ok()?;
+        let bindings = self.bindings.read().unwrap();
+        routes
+            .iter()
+            .filter_map(|route| {
+                if route.prefix() != 0
+                    || route.table() != libc::RT_TABLE_MAIN
+                    || route.kind() != RouteKind::Unicast
+                {
+                    return None;
+                }
+                let IpAddr::V4(gateway) = route.gateway()? else {
+                    return None;
+                };
+                let index = route.if_index()?;
+                let preferred = route.pref_source();
+                let site = bindings
+                    .keys()
+                    .filter_map(|binding| {
+                        let site = &binding.site;
+                        if binding.port == port && site.index == index && site.address.is_ipv4() {
+                            Some(site)
+                        } else {
+                            None
+                        }
+                    })
+                    .max_by_key(|site| {
+                        let IpAddr::V4(address) = site.address else {
+                            unreachable!()
+                        };
+                        let matching_bits =
+                            (u32::from(address) ^ u32::from(gateway)).leading_zeros();
+                        (Some(site.address) == preferred, matching_bits, address)
+                    })?;
+                let IpAddr::V4(local) = site.address else {
+                    unreachable!()
+                };
+                Some((
+                    (route.metric().unwrap_or_default(), index, gateway),
+                    nat::Target {
+                        gateway,
+                        local: SocketAddrV4::new(local, port),
+                        device: site.name.clone(),
+                    },
+                ))
+            })
+            .min_by_key(|(priority, _)| *priority)
+            .map(|(_, target)| target)
     }
 
     fn endpoints(&self) -> Vec<SocketAddr> {
@@ -143,7 +359,7 @@ impl Interfaces {
             .read()
             .unwrap()
             .keys()
-            .map(|binding| SocketAddr::new(binding.address, self.port))
+            .map(|binding| SocketAddr::new(binding.site.address, binding.port))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -155,24 +371,32 @@ impl Interfaces {
         }
         let candidates = candidates(self.address, &self.taps)?;
         let mut bindings = self.bindings.write().unwrap();
-        bindings
-            .retain(|binding, socket| candidates.contains(binding) && !socket.reader.is_finished());
+        bindings.retain(|binding, socket| {
+            candidates.contains(&binding.site) && !socket.reader.is_finished()
+        });
         let mut last_error = None;
-        for binding in candidates {
+        for binding in candidates.into_iter().flat_map(|site| {
+            self.ports.all().map(move |port| SocketBinding {
+                site: site.clone(),
+                port,
+            })
+        }) {
             if bindings.contains_key(&binding) {
                 continue;
             }
-            let socket = match bind_socket(&binding, self.port) {
+            let socket = match bind_socket(&binding.site, binding.port) {
                 Ok(socket) => Arc::new(socket),
                 Err(error) => {
-                    last_error = Some(io::Error::new(
-                        error.kind(),
-                        format!(
-                            "could not bind {} on {}: {error}",
-                            SocketAddr::new(binding.address, self.port),
-                            binding.name,
-                        ),
-                    ));
+                    if binding.port == self.ports.primary {
+                        last_error = Some(io::Error::new(
+                            error.kind(),
+                            format!(
+                                "could not bind {} on {}: {error}",
+                                SocketAddr::new(binding.site.address, binding.port),
+                                binding.site.name,
+                            ),
+                        ));
+                    }
                     continue;
                 }
             };
@@ -181,7 +405,9 @@ impl Interfaces {
             let reader = tokio::spawn(read_socket(socket.clone(), id, self.incoming.clone()));
             bindings.insert(binding, BoundSocket { id, socket, reader });
         }
-        if bindings.is_empty()
+        if !bindings
+            .keys()
+            .any(|binding| binding.port == self.ports.primary)
             && let Some(error) = last_error
         {
             return Err(error);
@@ -300,7 +526,7 @@ impl WireTransport for LinuxTransport {
             .unwrap()
             .iter()
             .filter(|(binding, socket)| {
-                binding.address.is_ipv4() == packet.remote.is_ipv4()
+                binding.site.address.is_ipv4() == packet.remote.is_ipv4()
                     && (packet.socket == -1 || socket.id == packet.socket)
             })
             .map(|(_, socket)| socket.socket.clone())
