@@ -6,13 +6,17 @@ use std::time::Duration;
 use rusttier::ManagedDns;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use zbus::fdo::{self, DBusProxy};
-use zbus::names::{BusName, OwnedUniqueName};
+use zbus::fdo::{self, DBusProxy, PropertiesProxy};
+use zbus::names::{BusName, InterfaceName, OwnedUniqueName};
+use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy};
 
 const SERVICE: &str = "org.freedesktop.resolve1";
 const PATH: &str = "/org/freedesktop/resolve1";
 const INTERFACE: &str = "org.freedesktop.resolve1.Manager";
+const LINK_INTERFACE: &str = "org.freedesktop.resolve1.Link";
+
+type DnsAddresses = Vec<(i32, Vec<u8>)>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SplitDns {
@@ -52,6 +56,16 @@ impl SplitDns {
             domain: domain.to_ascii_lowercase(),
             servers,
         })
+    }
+
+    fn addresses(&self) -> DnsAddresses {
+        self.servers
+            .iter()
+            .map(|ip| match ip {
+                IpAddr::V4(ip) => (libc::AF_INET, ip.octets().to_vec()),
+                IpAddr::V6(ip) => (libc::AF_INET6, ip.octets().to_vec()),
+            })
+            .collect()
     }
 }
 
@@ -178,11 +192,14 @@ impl ResolvedLink {
         {
             self.applied = None;
         }
-        if desired.is_some()
-            && self
-                .applied
-                .as_ref()
-                .is_some_and(|applied| applied.settings == desired)
+        let resolver = Proxy::new(bus, owner.as_ref().clone(), PATH, INTERFACE).await?;
+        let previous = self
+            .applied
+            .as_ref()
+            .and_then(|state| state.settings.as_ref());
+        let already_written = desired.as_ref().filter(|next| Some(*next) == previous);
+        if let Some(expected) = already_written
+            && resolver_matches(&resolver, self.index, expected).await?
         {
             return Ok(());
         }
@@ -193,8 +210,7 @@ impl ResolvedLink {
         // Link indexes are scoped to a network namespace. A host bus may also
         // be mounted inside a container with a different network namespace.
         ensure_local_namespace(pid)?;
-        let resolver = Proxy::new(bus, owner.as_ref().clone(), PATH, INTERFACE).await?;
-        if self.applied.is_some() {
+        if self.applied.is_some() && already_written.is_none() {
             resolver
                 .call::<_, _, ()>("RevertLink", &(self.index,))
                 .await?;
@@ -223,6 +239,32 @@ impl ResolvedLink {
         self.applied.as_mut().unwrap().settings = Some(desired);
         Ok(())
     }
+}
+
+async fn resolver_matches(
+    resolver: &Proxy<'_>,
+    index: i32,
+    desired: &SplitDns,
+) -> zbus::Result<bool> {
+    let path: OwnedObjectPath = resolver.call("GetLink", &(index,)).await?;
+    let properties = PropertiesProxy::builder(resolver.connection())
+        .destination(resolver.destination().to_owned())?
+        .path(path)?
+        .build()
+        .await?;
+    let mut actual = properties
+        .get_all(InterfaceName::try_from(LINK_INTERFACE)?)
+        .await?;
+    let (Some(servers), Some(domains), Some(default)) = (
+        actual.remove("DNS"),
+        actual.remove("Domains"),
+        actual.remove("DefaultRoute"),
+    ) else {
+        return Ok(false);
+    };
+    Ok(DnsAddresses::try_from(servers)? == desired.addresses()
+        && Vec::<(String, bool)>::try_from(domains)? == [(desired.domain.clone(), true)]
+        && !bool::try_from(default)?)
 }
 
 fn ensure_local_namespace(pid: u32) -> io::Result<()> {
@@ -258,14 +300,6 @@ async fn ensure_local_bus(bus: &Connection) -> io::Result<()> {
 }
 
 async fn configure_resolver(resolver: &Proxy<'_>, index: i32, dns: &SplitDns) -> zbus::Result<()> {
-    let servers: Vec<_> = dns
-        .servers
-        .iter()
-        .map(|ip| match ip {
-            IpAddr::V4(ip) => (libc::AF_INET, ip.octets().to_vec()),
-            IpAddr::V6(ip) => (libc::AF_INET6, ip.octets().to_vec()),
-        })
-        .collect();
     resolver
         .call::<_, _, ()>("SetLinkDefaultRoute", &(index, false))
         .await?;
@@ -276,7 +310,7 @@ async fn configure_resolver(resolver: &Proxy<'_>, index: i32, dns: &SplitDns) ->
         )
         .await?;
     resolver
-        .call::<_, _, ()>("SetLinkDNS", &(index, servers))
+        .call::<_, _, ()>("SetLinkDNS", &(index, dns.addresses()))
         .await?;
     Ok(())
 }
@@ -290,6 +324,8 @@ mod tests {
     use zbus::connection::Builder;
 
     use super::*;
+
+    const MOCK_LINK: &str = "/org/freedesktop/resolve1/link/_17";
 
     #[test]
     fn selects_a_bounded_split_domain_and_usable_servers() {
@@ -365,6 +401,8 @@ mod tests {
                 .unwrap()
                 .name(SERVICE)
                 .unwrap()
+                .serve_at(MOCK_LINK, MockLink(manager.clone()))
+                .unwrap()
                 .serve_at(PATH, manager)
                 .unwrap()
                 .build()
@@ -396,6 +434,11 @@ mod tests {
 
     #[zbus::interface(name = "org.freedesktop.resolve1.Manager")]
     impl MockResolver {
+        fn get_link(&self, index: i32) -> OwnedObjectPath {
+            assert_eq!(index, 17);
+            OwnedObjectPath::try_from(MOCK_LINK).unwrap()
+        }
+
         fn set_link_default_route(&self, index: i32, default: bool) {
             self.calls
                 .lock()
@@ -424,6 +467,51 @@ mod tests {
 
         fn revert_link(&self, index: i32) {
             self.calls.lock().unwrap().push(Call::Revert(index));
+        }
+    }
+
+    struct MockLink(MockResolver);
+
+    impl MockLink {
+        fn last_value<T>(&self, pick: impl FnMut(&Call) -> Option<T>) -> Option<T> {
+            self.0
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .take_while(|call| !matches!(call, Call::Revert(_)))
+                .find_map(pick)
+        }
+    }
+
+    #[zbus::interface(name = "org.freedesktop.resolve1.Link")]
+    impl MockLink {
+        #[zbus(property, name = "DNS")]
+        fn dns(&self) -> DnsAddresses {
+            self.last_value(|call| match call {
+                Call::Servers(_, servers) => Some(servers.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+        }
+
+        #[zbus(property)]
+        fn domains(&self) -> Vec<(String, bool)> {
+            self.last_value(|call| match call {
+                Call::Domains(_, domains) => Some(domains.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+        }
+
+        #[zbus(property)]
+        fn default_route(&self) -> bool {
+            self.last_value(|call| match call {
+                Call::DefaultRoute(_, default) => Some(*default),
+                _ => None,
+            })
+            .unwrap_or(true)
         }
     }
 
@@ -552,7 +640,15 @@ mod tests {
         link.configure(&dns, true);
         wait_for_policy(&manager, index as i32, true).await;
         let path: OwnedObjectPath = manager.call("GetLink", &(index as i32,)).await.unwrap();
-        let dbus_link = Proxy::new(&bus, SERVICE, path, "org.freedesktop.resolve1.Link")
+        let dbus_link: Proxy<'_> = ProxyBuilder::new(&bus)
+            .destination(SERVICE)
+            .unwrap()
+            .path(path)
+            .unwrap()
+            .interface(LINK_INTERFACE)
+            .unwrap()
+            .cache_properties(CacheProperties::No)
+            .build()
             .await
             .unwrap();
         assert!(
@@ -601,6 +697,44 @@ mod tests {
             answer.unwrap().0,
             [(index as i32, libc::AF_INET, vec![192, 0, 2, 10])]
         );
+
+        manager
+            .call::<_, _, ()>("SetLinkLLMNR", &(index as i32, "no"))
+            .await
+            .unwrap();
+        manager
+            .call::<_, _, ()>("SetLinkDefaultRoute", &(index as i32, true))
+            .await
+            .unwrap();
+        assert!(
+            dbus_link
+                .get_property::<bool>("DefaultRoute")
+                .await
+                .unwrap()
+        );
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while dbus_link
+                .get_property::<bool>("DefaultRoute")
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            dbus_link.get_property::<String>("LLMNR").await.unwrap(),
+            "no"
+        );
+
+        manager
+            .call::<_, _, ()>("RevertLink", &(index as i32,))
+            .await
+            .unwrap();
+        // The same resolver process can lose a link's settings without its
+        // D-Bus owner changing. The active worker must restore them.
+        wait_for_policy(&manager, index as i32, true).await;
 
         link.configure(&dns, false);
         wait_for_policy(&manager, index as i32, false).await;
