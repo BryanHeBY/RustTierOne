@@ -282,7 +282,7 @@ Run it with `--diagnostics` to check the original CLI's diagnostic export from t
 
 Pass `--multicore` to check two real TAP queues, worker affinity on the CPUs granted by `taskset`, and queue cleanup after leaving the network. This case needs at least three available CPUs.
 
-Pass `--state-migration` to start with the original daemon and hand its state directory to RustTier. The test checks the node identity, saved membership, Moon definition, managed address policy, legacy TAP name, and fallback when that name is occupied. It loads the membership, Moon, and policy through symbolic links to existing files.
+Pass `--state-migration` to hand the original daemon's state to RustTier and then switch back. The test checks the identity, saved memberships, Moon definition, managed address policy, legacy TAP name, and fallback when that name is occupied. RustTier loads linked state and saves a new IPv6 membership and the updated policy. The original daemon restores both and exchanges TCP traffic on the existing IPv4 network and the new IPv6 network.
 
 Pass `--daemon-lifecycle` to check background launch against the original daemon. The test verifies readiness, automatic selection of a shared UDP and TCP port, fixed-port conflicts, PID and port discovery, exclusive state ownership, recovery after a forced exit, Unix signals, and cleanup of a stalled management request and a real TAP.
 

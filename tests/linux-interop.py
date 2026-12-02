@@ -561,11 +561,51 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
 
     original_link = legacy_link()
     migrating.start(cleanup, args.rusttierd)
-    check_interface(restored_port(), canonical)
+    migrated_port = restored_port()
+    check_interface(migrated_port, canonical)
     if legacy_link() != original_link:
         raise RuntimeError("the Rust daemon modified the existing TAP during a name collision")
     tcp_round_trip(migrating, stock, peer_ip)
     print("RustTier migrated the stock identity, linked Moon and membership, peer cache and TAP policy, and skipped an occupied name", flush=True)
+
+    migrating.command("set", network, "allowManaged=false")
+    address = overlay_addresses(migrated_port)[4]
+    until("RustTier to remove its migrated managed address",
+          lambda: address not in interface_addresses(migrating, canonical))
+    migrating.command("set", network, "allowManaged=true")
+    check_interface(restored_port(), canonical)
+    first_port, last_port = 24420, 24421
+    new_network = f"ff{first_port:04x}{last_port:04x}000000"
+    rust_joined = migrating.join(new_network)
+    if not (network_cache.parent / f"{new_network}.conf").is_file():
+        raise RuntimeError("RustTier did not persist its new membership")
+    stock_v6 = overlay_addresses(stock.join(new_network))[6]
+    until("IPv6 traffic on the new RustTier membership", lambda: ping(migrating, stock_v6))
+    tcp_round_trip(migrating, stock, stock_v6, port=first_port)
+    stop(migrating.process)
+    if legacy_link() != original_link:
+        raise RuntimeError("RustTier removed or modified the existing TAP on shutdown")
+    run(*migrating.prefix, "ip", "tuntap", "del", "dev", legacy, "mode", "tap")
+
+    migrating.rust, migrating.cli = False, stock_cli
+    migrating.start(cleanup, args.upstream)
+    returned = until("original daemon after rollback", lambda: migrating.request("info"))
+    if returned["address"] != original["address"] or loaded_moon() != original_moon:
+        raise RuntimeError("the original daemon did not recover its identity and Moon on rollback")
+    check_interface(restored_port(), legacy)
+
+    def restored_membership():
+        return next((port for port in migrating.request("listnetworks") or []
+                     if port["nwid"] == new_network and port["status"] == "OK" and port["portDeviceName"] != "-"), None)
+
+    joined = until("the original daemon to restore the RustTier membership", restored_membership)
+    if joined["assignedAddresses"] != rust_joined["assignedAddresses"]:
+        raise RuntimeError("the original daemon restored different addresses after rollback")
+    until("IPv4 traffic after migrating back to the original daemon", lambda: ping(migrating, peer_ip))
+    tcp_round_trip(migrating, stock, peer_ip)
+    until("IPv6 traffic on the restored membership", lambda: ping(migrating, stock_v6))
+    tcp_round_trip(migrating, stock, stock_v6, port=first_port)
+    print("The original daemon restored the RustTier-written state and carried TCP over both memberships", flush=True)
 
 
 @contextmanager
