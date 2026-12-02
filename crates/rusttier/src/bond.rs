@@ -65,7 +65,7 @@ impl BondConfig {
     pub fn is_enabled(&self) -> bool {
         !matches!(self.default_policy.as_str(), "" | "none")
             || !self.profiles.is_empty()
-            || !self.peers.is_empty()
+            || self.peers.values().any(|policy| policy != "none")
     }
 
     /// Check that the configuration can be applied by the native engine.
@@ -151,9 +151,14 @@ impl BondConfig {
             });
             link_sets.push(links);
         }
+        // When every policy is disabled, the explicit peer opt-outs are
+        // redundant. An empty native assignment list keeps the core's
+        // multipath layer idle as well.
+        let enabled = self.is_enabled();
         let assignments = self
             .peers
             .iter()
+            .filter(|_| enabled)
             .map(|(&peer, policy)| {
                 Ok(ffi::ZT_RustTier_BondAssignment {
                     peer,
@@ -289,4 +294,44 @@ pub struct BondPathMetrics {
 pub struct SocketInfo {
     pub interface: String,
     pub local_port: u16,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inactive_peer_assignments_keep_bonding_disabled() {
+        let peer = 0x123456789a;
+        let mut config = BondConfig {
+            peers: BTreeMap::from([(peer, "none".to_owned())]),
+            ..BondConfig::default()
+        };
+        assert!(!config.is_enabled());
+        config
+            .with_native(|native| {
+                assert_eq!(native.assignmentCount, 0);
+                Ok(())
+            })
+            .unwrap();
+
+        config.default_policy = "active-backup".into();
+        assert!(config.is_enabled());
+        config
+            .with_native(|native| {
+                assert_eq!(native.assignmentCount, 1);
+                Ok(())
+            })
+            .unwrap();
+
+        config.default_policy = "none".into();
+        config.peers.insert(peer, "active-backup".into());
+        assert!(config.is_enabled());
+        config
+            .with_native(|native| {
+                assert_eq!(native.assignmentCount, 1);
+                Ok(())
+            })
+            .unwrap();
+    }
 }

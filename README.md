@@ -156,7 +156,7 @@ A `physical` entry may also set `mtu` to bound ZeroTier's UDP payload size for i
 
 Set `settings.defaultBondingPolicy` in `local.conf` to `active-backup`, `broadcast`, `balance-rr`, `balance-xor`, or `balance-aware` to enable the native multipath engine for direct peers. The default is `none`. Enabling bonding disables TCP fallback. Use `rusttierctl peer <node-id>` to inspect the policy and link state. Embedded hosts can implement `WireTransport::socket_info` and call `NodeHandle::set_bonding_policy` to change the policy. [ZeroTier multipath](https://docs.zerotier.com/multipath/)
 
-Define named profiles under `settings.policies`. Select one with `defaultBondingPolicy` or override it for a ten-digit node ID under `peerSpecificBonds`. A profile can set `failoverInterval`, `upDelay`, `downDelay`, `linkSelectMethod`, `packetsPerLink`, and `linkQuality`. Use `links` to specify the participating interfaces and their primary or spare mode, failover order, capacity, IP family preference, and MTU. Embedded hosts use `NodeHandle::configure_bonding` for the same settings.
+Define named profiles under `settings.policies`. Select one with `defaultBondingPolicy` or override it for a ten-digit node ID under `peerSpecificBonds`. Use `none` to opt a peer out of bonding. With only peer opt-outs configured, TCP fallback remains available. A profile can set `failoverInterval`, `upDelay`, `downDelay`, `linkSelectMethod`, `packetsPerLink`, and `linkQuality`. Use `links` to specify the participating interfaces and their primary or spare mode, failover order, capacity, IP family preference, and MTU. Embedded hosts use `NodeHandle::configure_bonding` for the same settings.
 
 ```json
 {

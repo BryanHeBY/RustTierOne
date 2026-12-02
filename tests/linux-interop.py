@@ -1520,8 +1520,11 @@ def test_moon_management(directory, rust, stock, stock_cli, moon_id):
     print("Moon management matched the upstream API and restored the signed definition from its seed", flush=True)
 
 
-def configure_relay(rust, address, forced):
-    config = {"settings": {"tcpFallbackRelay": f"{address}/443", "forceTcpRelay": forced, "enableMetrics": True}}
+def configure_relay(rust, address, forced, peer):
+    config = {"settings": {
+        "tcpFallbackRelay": f"{address}/443", "forceTcpRelay": forced, "enableMetrics": True,
+        "peerSpecificBonds": {peer: "none"},
+    }}
     (rust.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
 
 
@@ -1555,7 +1558,7 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
     root.join(network)
     stock_addresses = overlay_addresses(stock.join(network))
 
-    configure_relay(rust, "192.0.0.1", True)
+    configure_relay(rust, "192.0.0.1", True, moon_id)
     rust.start(cleanup, args.rusttierd)
     until("forced TCP relay", tunneled)
     if rust.command("info").stdout.split()[-1] != "TUNNELED":
@@ -1610,7 +1613,7 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
         chain output { type filter hook output priority 0; meta l4proto udp drop; }
     }
     """)
-    configure_relay(rust, "192.0.0.1", False)
+    configure_relay(rust, "192.0.0.1", False, moon_id)
     rust.start(cleanup, args.rusttierd)
     starting = until("auto fallback daemon", lambda: rust.request("info"))
     if starting["tcpFallbackActive"]:
@@ -2383,11 +2386,12 @@ def test_bond_reload(rust, stock, other, info, stock_addresses, network):
         verify_wire_mtu(rust, stock, "node-rust", "192.168.194.3", stock_addresses[4], "920")
         verify_wire_mtu(rust, other, "node-rust", "192.168.194.4", other_address, "960")
 
-        update({"peerSpecificBonds": {stock_id: "broadcast"}})
-        until("the replacement broadcast bond", lambda: policy(stock_id) == 2)
+        update({"peerSpecificBonds": {stock_id: "broadcast", other_id: "none"}})
+        until("a replacement broadcast bond and a peer opted out of the default",
+              lambda: policy(stock_id) == 2 and policy(other_id) in (None, 0))
         exchange()
-        update({"defaultBondingPolicy": "none", "peerSpecificBonds": {}, "policies": {}})
-        until("both peers unbonded and TCP relay allowed",
+        update({"defaultBondingPolicy": "none", "peerSpecificBonds": {other_id: "none"}, "policies": {}})
+        until("peer opt-outs alone leave both peers unbonded and TCP relay allowed",
               lambda: policy(stock_id) in (None, 0) and policy(other_id) in (None, 0) and relay_allowed())
         exchange()
         update({"peerSpecificBonds": {stock_id: "active-backup"}})
@@ -3440,8 +3444,11 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
         stop(node.process)
         node.start(cleanup, binary)
         until(f"{node.label} to restart with one UDP port", lambda: listen_ports(node) == {PORT})
-        if request(node, "GET", "/config") != [200, config] or node.request("info")["address"] != info[node]["address"]:
+        status = node.request("info")
+        if request(node, "GET", "/config") != [200, config] or status["address"] != info[node]["address"]:
             raise RuntimeError(f"{node.label} lost its settings or identity on restart")
+        if status["config"]["settings"]["allowTcpFallbackRelay"] is not True:
+            raise RuntimeError(f"{node.label} disabled TCP fallback with only peer opt-outs configured")
     print("Configuration API persisted on both daemons, and Rust retried a conflicting live UDP port change", flush=True)
 
 
