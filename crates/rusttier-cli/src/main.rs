@@ -24,6 +24,9 @@ use serde_json::Value;
 #[derive(Parser)]
 #[command(version, about, arg_required_else_help = true)]
 struct Options {
+    /// Print the pinned ZeroTier One version.
+    #[arg(short = 'v', global = true)]
+    upstream_version: bool,
     /// Directory containing the daemon's port and authentication files.
     #[arg(
         short = 'D',
@@ -251,7 +254,12 @@ async fn main() -> ExitCode {
     }) {
         args.swap(bond + 1, bond + 2);
     }
-    match run(Options::parse_from(args)).await {
+    let options = Options::parse_from(args);
+    if options.upstream_version {
+        println!("{}", env!("RUSTTIER_UPSTREAM_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    match run(options).await {
         Ok(code) => code,
         Err(error) => {
             eprintln!("rusttierctl: {error}");

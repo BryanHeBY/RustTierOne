@@ -2398,6 +2398,20 @@ def check_cli_connection_errors(directory, clis):
                 raise RuntimeError(f"{Path(cli).name} misreported the refused raw API connection: {result.stdout!r}")
 
 
+def check_cli_versions(directory, args, stock_cli):
+    expected = run(stock_cli, "-v").stdout
+    if expected != UPSTREAM_VERSION + "\n":
+        raise RuntimeError("the original CLI did not identify the pinned ZeroTier release")
+    missing = directory / "version-without-state"
+    for executable, package in ((args.rusttierctl, "rusttier-cli"), (args.rusttierd, "rusttier-daemon")):
+        if run(executable, f"-D{missing}", "-v").stdout != expected:
+            raise RuntimeError(f"{package} did not report the pinned ZeroTier version offline")
+        if not run(executable, "--version").stdout.startswith(package + " "):
+            raise RuntimeError(f"{package} did not report its RustTier package version")
+    if missing.exists():
+        raise RuntimeError("a version query created a state directory")
+
+
 def test_cli_compat(rust, stock, stock_cli, network, ports, info):
     for node, remote in ((rust, stock), (stock, rust)):
         native = [*node.prefix, stock_cli, f"-D{node.home}"]
@@ -3852,6 +3866,7 @@ def test(directory, args, cleanup, nodes):
 
     ip("link", "set", "lo", "up")
     if args.cli_compat:
+        check_cli_versions(directory, args, stock_cli)
         check_cli_connection_errors(directory, (stock_cli, args.rusttierctl))
     ip("link", "add", "underlay", "type", "bridge")
     assign_underlay((), "underlay", root_address)

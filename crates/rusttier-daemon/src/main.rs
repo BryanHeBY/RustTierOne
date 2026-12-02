@@ -35,6 +35,9 @@ const DEFAULT_STATE_DIR: &str = "/var/lib/rusttier-one";
 #[derive(Parser)]
 #[command(version, about)]
 struct Options {
+    /// Print the linked ZeroTier One version.
+    #[arg(short = 'v')]
+    upstream_version: bool,
     /// State directory for this RustTier node. Defaults to /var/lib/rusttier-one.
     #[arg(short = 'D', long, conflicts_with = "home")]
     state_dir: Option<PathBuf>,
@@ -62,6 +65,11 @@ struct Options {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::parse();
+    if options.upstream_version {
+        let (major, minor, revision) = rusttier::core_version();
+        println!("{major}.{minor}.{revision}");
+        return Ok(());
+    }
     let home = options
         .state_dir
         .as_deref()
