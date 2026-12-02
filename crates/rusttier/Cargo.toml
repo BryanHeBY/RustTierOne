@@ -1,0 +1,12 @@
+[package]
+name = "rusttier"
+description = "Rust host interfaces for the ZeroTier One protocol core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+rusttier-sys = { path = "../rusttier-sys" }
+tempfile = "3.27"
