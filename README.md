@@ -165,6 +165,8 @@ Define named profiles under `settings.policies`. Select one with `defaultBonding
 
 Use `rusttierctl bond list` and `rusttierctl bond show <node-id>` to inspect established bonds and their link metrics. Use `rusttierctl bond rotate <node-id>` to advance an active-backup bond to the next available link. Use `rusttierctl bond setmtu <mtu> <interface> <remote-ip>` to update the underlay MTU of current bonded paths matching that local interface and remote IP. The daemon also serves the pinned upstream CLI's bond API.
 
+Bond commands use the ZeroTier text tables and acknowledgements. A rejected bond API request returns exit status `1`. An MTU diagnostic includes the server's reason, such as a missing path or a value outside the supported range. Pass `--json` for a structured successful response.
+
 `rusttierctl set <network-id> allowDNS=true` enables split DNS for the network's configured domain and servers. The daemon uses `systemd-resolved` on the local system bus and registers the domain for routing only. It periodically verifies the TAP's DNS servers, routing domain, and DNS default-route setting, then restores them if the resolver loses them. The resolver must be in the same network namespace, and the daemon needs permission to inspect its `/proc/<pid>/ns/net` and configure the link. The setting defaults to off. [systemd-resolved D-Bus API](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)
 
 In another terminal, use the Rust CLI with the same state directory.

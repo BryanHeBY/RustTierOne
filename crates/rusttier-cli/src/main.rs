@@ -1,3 +1,4 @@
+mod bond;
 mod dump;
 
 use std::error::Error;
@@ -158,8 +159,8 @@ enum BondCommand {
     /// Set the wire MTU for bonded paths to an IP through a local interface.
     #[command(name = "setmtu")]
     SetMtu {
-        #[arg(value_parser = clap::value_parser!(u16).range(68..))]
-        mtu: u16,
+        #[arg(value_parser = clap::value_parser!(u32).range(..=999_999))]
+        mtu: u32,
         #[arg(value_parser = interface_name)]
         interface: String,
         address: IpAddr,
@@ -360,11 +361,21 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         Bytes::new()
     };
     let request = builder.method(method).body(Full::new(payload))?;
-    if let Command::ApiPath(path) = &command {
-        return raw_api(&client, request, path).await;
-    }
-    let response =
-        tokio::time::timeout(Duration::from_secs(10), response_bytes(&client, request)).await??;
+    let response = match &command {
+        Command::ApiPath(path) => return raw_api(&client, request, path).await,
+        Command::Bond(_) | Command::ListBonds => {
+            let (status, body) = request_output(&client, request).await;
+            if status != StatusCode::OK.as_u16() {
+                bond::print_failure(&mut io::stdout().lock(), &command, status, &body)?;
+                return Ok(ExitCode::FAILURE);
+            }
+            body
+        }
+        _ => {
+            tokio::time::timeout(Duration::from_secs(10), response_bytes(&client, request))
+                .await??
+        }
+    };
     let response = serde_json::from_slice(&response)?;
     let mut out = io::stdout().lock();
     if let Command::Get { id, property } = command {
@@ -452,6 +463,19 @@ async fn raw_api(
     request: Request<Full<Bytes>>,
     path: &PathAndQuery,
 ) -> Result<ExitCode, Box<dyn Error>> {
+    let (status, body) = request_output(client, request).await;
+    let mut out = io::stdout().lock();
+    if status == StatusCode::OK.as_u16() {
+        out.write_all(&body)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    write!(out, "{status} {path} ")?;
+    out.write_all(&body)?;
+    writeln!(out)?;
+    Ok(ExitCode::FAILURE)
+}
+
+async fn request_output(client: &HttpClient, request: Request<Full<Bytes>>) -> (u16, Bytes) {
     let response = tokio::time::timeout(Duration::from_secs(10), async {
         let response = client.request(request).await.map_err(|error| {
             if error.is_connect() {
@@ -467,20 +491,11 @@ async fn raw_api(
         Ok::<_, String>((status, body))
     })
     .await;
-    let (status, body) = match response {
+    match response {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => (0, Bytes::from(error)),
         Err(_) => (0, Bytes::from_static(b"timed out")),
-    };
-    let mut out = io::stdout().lock();
-    if status == StatusCode::OK.as_u16() {
-        out.write_all(&body)?;
-        return Ok(ExitCode::SUCCESS);
     }
-    write!(out, "{status} {path} ")?;
-    out.write_all(&body)?;
-    writeln!(out)?;
-    Ok(ExitCode::FAILURE)
 }
 
 async fn query(
@@ -525,7 +540,6 @@ fn print_response(
         || matches!(
             command,
             Command::Peer { .. }
-                | Command::Bond(BondCommand::Show { .. })
                 | Command::Network { .. }
                 | Command::Set { .. }
                 | Command::ListMoons
@@ -557,29 +571,11 @@ fn print_response(
             print_peers(out, response, matches!(command, Command::Peers))?;
         }
         Command::Bond(BondCommand::List) | Command::ListBonds => {
-            writeln!(out, "PEER\tPOLICY\tLINKS")?;
-            for peer in response.as_array().ok_or("expected a peer list")? {
-                if peer["isBonded"].as_bool() != Some(true) {
-                    continue;
-                }
-                writeln!(
-                    out,
-                    "{}\t{}\t{}/{}",
-                    field(&peer["address"]),
-                    field(&peer["bondingPolicyStr"]),
-                    peer["numAliveLinks"].as_u64().unwrap_or_default(),
-                    peer["numTotalLinks"].as_u64().unwrap_or_default(),
-                )?;
-            }
+            bond::print_list(out, response.as_array().ok_or("expected a peer list")?)?;
         }
-        Command::Bond(BondCommand::Rotate { id }) => writeln!(out, "Rotated bond for {id}")?,
-        Command::Bond(BondCommand::SetMtu {
-            mtu,
-            interface,
-            address,
-        }) => {
-            writeln!(out, "Set MTU {mtu} for {interface} to {address}")?;
-        }
+        Command::Bond(BondCommand::Show { id }) => bond::print_details(out, &id, response)?,
+        Command::Bond(BondCommand::Rotate { .. }) => writeln!(out, "200 rotate OK")?,
+        Command::Bond(BondCommand::SetMtu { .. }) => writeln!(out, "200 setmtu OK")?,
         Command::ListNetworks => {
             writeln!(
                 out,
@@ -641,7 +637,6 @@ fn print_response(
         Command::ApiPath(_)
         | Command::Dump { .. }
         | Command::Peer { .. }
-        | Command::Bond(BondCommand::Show { .. })
         | Command::Network { .. }
         | Command::Get { .. }
         | Command::Set { .. }

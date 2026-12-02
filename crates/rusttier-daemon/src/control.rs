@@ -320,7 +320,7 @@ async fn bond_rotate(State(control): State<Control>, Path(id): Path<String>) -> 
 
 async fn bond_set_mtu(
     State(control): State<Control>,
-    Path((mtu, interface, remote)): Path<(u16, String, IpAddr)>,
+    Path((mtu, interface, remote)): Path<(u32, String, IpAddr)>,
 ) -> Result {
     let reject = |message| {
         ApiError::BondMtuRejected(if control.transport.bonding_enabled() {
@@ -329,7 +329,11 @@ async fn bond_set_mtu(
             "Bonding layer isn't active yet"
         })
     };
-    if mtu < 68 || interface.is_empty() || interface.as_bytes().contains(&0) {
+    let mtu = u16::try_from(mtu)
+        .ok()
+        .filter(|&mtu| mtu >= 68)
+        .ok_or_else(|| reject("Specified MTU is not reasonable"))?;
+    if interface.is_empty() || interface.as_bytes().contains(&0) {
         return Err(reject("Specified MTU is not reasonable"));
     }
     if !control

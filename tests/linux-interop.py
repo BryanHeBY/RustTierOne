@@ -1818,10 +1818,13 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
     def stock_command(*args, check=True):
         return run(*rust.prefix, stock_cli, f"-D{rust.home}", *args, check=check)
 
-    for bonds in (stock_command("bond", "list").stdout, rust.command("bond", "list").stdout,
-                  rust.command("listbonds").stdout):
-        if stock_id not in bonds or "active-backup" not in bonds:
-            raise RuntimeError(f"CLI did not show the active bond: {bonds!r}")
+    stock_bonds = stock_command("bond", "list").stdout
+    if stock_id not in stock_bonds or "active-backup" not in stock_bonds:
+        raise RuntimeError(f"the original CLI did not show the active bond: {stock_bonds!r}")
+    for command in (("bond", "list"), ("listbonds",)):
+        bonds = rust.command(*command).stdout
+        if bonds != stock_bonds:
+            raise RuntimeError(f"bond list text differs from the original CLI: {bonds!r}")
     for details in (json.loads(stock_command("-j", "bond", stock_id, "show").stdout),
                     rust.request("bond", "show", stock_id),
                     json.loads(rust.command("bond", stock_id, "show", "--json").stdout)):
@@ -1829,25 +1832,46 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
             raise RuntimeError(f"unexpected bond configuration: {details!r}")
         if len(details["paths"]) != 2 or any("relativeQuality" not in path for path in details["paths"]):
             raise RuntimeError(f"missing link metrics: {details!r}")
-    if rust.command("bond", "show", "0000000000", check=False).returncode == 0:
-        raise RuntimeError("bond show accepted an unknown peer")
+    reports = [command("bond", stock_id, "show").stdout.splitlines()
+               for command in (stock_command, rust.command)]
+    if reports[0][:8] != reports[1][:8]:
+        raise RuntimeError("bond show summaries differ between the two CLIs")
+    for report in reports:
+        if (len(report) != 18 or report[10] != "-" * 120 or report[15] != "-" * 120
+            or "node-rust" not in "\n".join(report[11:13])
+            or "backup-rust" not in "\n".join(report[11:13])
+            or any(len(row.split()) != 10 for row in report[16:18])):
+            raise RuntimeError(f"bond show omitted path interfaces or quality metrics: {report!r}")
+    for action in ("show", "rotate"):
+        original = stock_command("bond", "0000000000", action, check=False)
+        result = rust.command("bond", "0000000000", action, check=False)
+        if (result.returncode, result.stdout, result.stderr) != (1, original.stdout, "") or original.returncode != 1:
+            raise RuntimeError(f"bond {action} did not report the original unknown-peer failure")
 
     second = "backup-rust" if first == "node-rust" else "node-rust"
     for rotate, expected in ((lambda: stock_command("bond", stock_id, "rotate"), second),
                              (lambda: rust.command("bond", stock_id, "rotate"), first)):
-        rotate()
+        if rotate().stdout != "200 rotate OK\n":
+            raise RuntimeError("bond rotate did not report its successful rotation")
         try:
             until(f"manual rotation to {expected}", lambda: active_path() == expected)
         except RuntimeError as error:
             raise RuntimeError(f"{error}: {rust.request('peer', stock_id)}") from error
 
     remote = "192.168.194.3" if first == "node-rust" else "192.168.195.3"
-    stock_command("-j", "bond", "setmtu", "850", first, remote)
+    original_mtu = stock_command("-j", "bond", "setmtu", "850", first, remote).stdout
     verify_wire_mtu(rust, stock, first, remote, stock_addresses[4], "850")
-    rust.command("bond", "setmtu", "900", first, remote)
+    if rust.command("bond", "setmtu", "900", first, remote).stdout != original_mtu:
+        raise RuntimeError("bond setmtu text differs from the original CLI")
     verify_wire_mtu(rust, stock, first, remote, stock_addresses[4], "900")
-    if rust.command("bond", "setmtu", "900", first, "192.0.2.99", check=False).returncode == 0:
-        raise RuntimeError("bond setmtu accepted an unknown path")
+    missing = rust.command("bond", "setmtu", "900", first, "192.0.2.99", check=False)
+    if (missing.returncode, missing.stdout, missing.stderr) != (1, "400 Failed to set MTU: Unable to find specified link\n", ""):
+        raise RuntimeError("bond setmtu did not report the unknown path")
+    for mtu in ("67", "65536"):
+        bad_mtu = rust.command("bond", "setmtu", mtu, first, remote, check=False)
+        if (bad_mtu.returncode, bad_mtu.stdout, bad_mtu.stderr) != (1, "400 Failed to set MTU: Specified MTU is not reasonable\n", ""):
+            raise RuntimeError(f"bond setmtu did not report the invalid MTU {mtu}")
+    verify_wire_mtu(rust, stock, first, remote, stock_addresses[4], "900")
     print("Both CLIs inspected and rotated the bond and changed emitted UDP packet sizes", flush=True)
 
     run(*rust.prefix, "ip", "link", "set", first, "down")
@@ -2419,6 +2443,15 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
         for command in ("info", "status", "listnetworks"):
             if run(*rust_cli, command).stdout != run(*native, command).stdout:
                 raise RuntimeError(f"{node.label} {command} text differs between the clients")
+        for command in (("bond", "list"), ("listbonds",)):
+            if run(*rust_cli, *command).stdout != run(*native, *command).stdout:
+                raise RuntimeError(f"{node.label} empty bond list differs between the clients")
+        original = run(*native, "-j", "bond", "setmtu", "900", "lo", "127.0.0.1", check=False)
+        result = run(*rust_cli, "bond", "setmtu", "900", "lo", "127.0.0.1", check=False)
+        expected_mtu_error = "400 Failed to set MTU: Bonding layer isn't active yet\n"
+        if (original.returncode != 1 or (not node.rust and original.stdout != expected_mtu_error)
+            or (result.returncode, result.stdout, result.stderr) != (1, expected_mtu_error, "")):
+            raise RuntimeError(f"{node.label} CLI did not report that bonding is disabled")
         check_cli_auth_discovery(node, (stock_cli, rust.cli), run(*native, "info").stdout)
 
         peer_id = info[remote]["address"]
