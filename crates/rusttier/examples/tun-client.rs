@@ -74,17 +74,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(Layer::L3)
         .mtu(config.mtu.try_into()?)
         .build_async()?;
-    for address in local_addresses
+    let addresses = local_addresses
         .as_deref()
-        .unwrap_or(&config.assigned_addresses)
-    {
+        .unwrap_or(&config.assigned_addresses);
+    for address in addresses {
         match address.address {
             IpAddr::V4(ip) => device.add_address_v4(ip, address.prefix_len)?,
             IpAddr::V6(ip) => device.add_address_v6(ip, address.prefix_len)?,
         }
     }
     if local_addresses.is_some() {
-        ip.set_local_addresses(local_addresses).await?;
+        ip.set_local_addresses(local_addresses.clone()).await?;
     }
 
     let sender = ip.sender();
@@ -95,16 +95,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if size == 0 {
                 return Ok::<_, io::Error>(());
             }
-            let data = packet[..size].to_vec();
-            let gateway = match packet[0] >> 4 {
-                4 if size >= 20 && !matches!(packet[16], 224..=239 | 255) => {
-                    gateway4.map(Into::into)
-                }
-                6 if size >= 40 && packet[24] != 0xff => gateway6.map(Into::into),
-                4 | 6 => None,
+            let (destination, gateway) = match packet[0] >> 4 {
+                4 if size >= 20 => (
+                    Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).unwrap()).into(),
+                    gateway4.map(Into::into),
+                ),
+                6 if size >= 40 => (
+                    Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap()).into(),
+                    gateway6.map(Into::into),
+                ),
                 _ => continue,
             };
-            if let Err(error) = sender.enqueue(data, gateway)
+            let gateway = gateway.filter(|_| !on_link(destination, addresses));
+            if let Err(error) = sender.enqueue(packet[..size].to_vec(), gateway)
                 && error.kind() != io::ErrorKind::WouldBlock
             {
                 return Err(error);
@@ -127,6 +130,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ip.shutdown().await?;
     runtime.shutdown().await?;
     Ok(())
+}
+
+fn on_link(destination: IpAddr, addresses: &[AddressPrefix]) -> bool {
+    let local_scope = match destination {
+        IpAddr::V4(ip) => ip.is_broadcast() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    };
+    local_scope
+        || destination.is_multicast()
+        || addresses.iter().any(|prefix| {
+            let shared_bits = match (destination, prefix.address) {
+                (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros(),
+                (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b)).leading_zeros(),
+                _ => return false,
+            };
+            shared_bits >= u32::from(prefix.prefix_len)
+        })
 }
 
 async fn monitor_multicast(sender: &IpSender) -> io::Result<()> {

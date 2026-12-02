@@ -266,8 +266,10 @@ async fn ip_port_replaces_multicast_groups_and_retains_shared_mac_membership() {
     .await
     .unwrap()
     .unwrap();
+    // The adapter observes authorization independently of the public watch.
+    // Apply its default address groups before measuring the subscription count.
+    port.set_local_addresses(None).await.unwrap();
     let sender = port.sender();
-    sender.set_multicast_groups(BTreeSet::new()).await.unwrap();
     let count = || {
         let metric =
             format!("zt_network_multicast_groups_subscribed{{network_id=\"{network:016x}\"}} ");
