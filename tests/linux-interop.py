@@ -307,6 +307,107 @@ def install_moon(directory, idtool, root, peers, address, additional_addresses=(
     return moon["id"]
 
 
+def test_planet_updates(directory, args, cleanup, idtool, root, rust, stock, underlay_addresses):
+    root_address, *client_addresses = underlay_addresses
+    (rust.home / "local.conf").write_text(json.dumps({"settings": {
+        "allowSecondaryPort": False, "allowTcpFallbackRelay": False, "portMappingEnabled": False,
+    }}), encoding="utf-8")
+    secret = root.home / "identity.secret"
+    public = root.home / "identity.public"
+    run(idtool, "generate", secret, public)
+    initial_key = json.loads(run(idtool, "initmoon", public).stdout)
+    next_key = json.loads(run(idtool, "initmoon", public).stdout)
+    world_id = int(initial_key["id"], 16)
+    template = directory / "planet.json"
+
+    def sign(signer, successor):
+        world = {**signer, "worldType": "planet", "updatesMustBeSignedBy": successor["signingKey"]}
+        world["roots"] = [{**signer["roots"][0], "stableEndpoints": [f"{root_address}/{PORT}"]}]
+        template.write_text(json.dumps(world), encoding="utf-8")
+        run(idtool, "genmoon", template, cwd=directory)
+        data = (directory / f"{world_id:016x}.moon").read_bytes()
+        return int.from_bytes(data[9:17], "big"), data
+
+    initial = sign(initial_key, initial_key)
+    premature = sign(next_key, next_key)
+    rotation = sign(initial_key, next_key)
+    next_revision = sign(next_key, next_key)
+    timestamps = [world[0] for world in (initial, premature, rotation, next_revision)]
+    if timestamps != sorted(set(timestamps)):
+        raise RuntimeError("the signed Planet revisions do not have increasing timestamps")
+
+    clients = ((rust, args.rusttierd), (stock, args.upstream))
+    root_id = initial_key["id"]
+
+    def running_on(node, world):
+        status = node.request("info") or {}
+        return status.get("planetWorldId") == world_id and status.get("planetWorldTimestamp") == world[0]
+
+    def publish(world):
+        if hasattr(root, "process"):
+            stop(root.process)
+        (root.home / "planet").write_bytes(world[1])
+        root.start(cleanup, args.upstream)
+        until("root to publish the requested Planet revision", lambda: running_on(root, world))
+
+    def start_clients(expected):
+        for node, executable in clients:
+            node.start(cleanup, executable)
+        for node, _ in clients:
+            until(f"{node.label} to authenticate with the Planet root", lambda: preferred_path(node, root_id))
+            peers = node.request("listpeers")
+            if not any(peer["address"] == root_id and peer["role"] == "PLANET" for peer in peers):
+                raise RuntimeError(f"{node.label} did not recognize the configured Planet root")
+            until(f"{node.label} to accept Planet revision {expected[0]}", lambda: running_on(node, expected))
+            if (node.home / "planet").read_bytes() != expected[1]:
+                raise RuntimeError(f"{node.label} did not persist the expected Planet revision")
+            if node.request("listmoons") != []:
+                raise RuntimeError(f"{node.label} unexpectedly used a Moon")
+
+    for node, _ in clients:
+        (node.home / "planet").write_bytes(initial[1])
+    publish(initial)
+    start_clients(initial)
+
+    network = f"ff0a{root_id}01"
+    root.join(network)
+    overlays = {node: overlay_addresses(node.join(network)) for node, _ in clients}
+    for offered, expected in ((premature, initial), (rotation, rotation), (next_revision, next_revision)):
+        for node, _ in clients:
+            stop(node.process)
+        publish(offered)
+        # Each client starts with its own persisted file. Only the root receives the offered revision.
+        with ExitStack() as captures:
+            offers = []
+            if offered is premature:
+                # OK(HELLO) carries a packet header, acknowledgement fields,
+                # the client's observed InetAddress, and a length-prefixed world.
+                address_size = 3 + len(ipaddress.ip_address(root_address).packed)
+                payload_size = 28 + 22 + address_size + 2 + len(offered[1])
+                offers = [captures.enter_context(capture_udp_payload(root, "underlay", address, payload_size))
+                          for address in client_addresses]
+            start_clients(expected)
+            for capture in offers:
+                if capture.wait(timeout=9) != 0:
+                    raise RuntimeError("the root did not send the premature Planet revision")
+            if offers and not all(running_on(node, initial) for node, _ in clients):
+                raise RuntimeError("a client accepted the next signing key before rotation")
+
+    for family in (4, 6):
+        for source, target in ((rust, stock), (stock, rust)):
+            address = overlays[target][family]
+            until(f"{source.label} IPv{family} traffic after Planet key rotation", lambda: ping(source, address))
+            tcp_round_trip(source, target, address, expected_peer=overlays[source][family])
+
+    stop(root.process)
+    for node, executable in clients:
+        stop(node.process)
+        node.start(cleanup, executable)
+        until(f"{node.label} to restore the accepted Planet while isolated", lambda: running_on(node, next_revision))
+    print("Both clients rejected a premature Planet signer, followed the signed key rotation, and restored it offline",
+          flush=True)
+
+
 def preferred_path(node, peer):
     return next((path["address"] for entry in node.request("listpeers") or []
                  if entry["address"] == peer for path in entry["paths"]
@@ -1665,20 +1766,26 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
     print(f"Active-backup switched from {first} to {second} and preserved stock peer connectivity", flush=True)
 
 
-def verify_wire_mtu(source, destination, interface, remote, overlay, mtu):
+@contextmanager
+def capture_udp_payload(source, interface, remote, size):
     capture = subprocess.Popen(
-        [*source.prefix, sys.executable, "-c", WIRE_MTU_CAPTURE, interface, remote, PORT, mtu],
+        [*source.prefix, sys.executable, "-c", WIRE_MTU_CAPTURE, interface, remote, PORT, str(size)],
         stdout=subprocess.PIPE, text=True,
     )
     try:
         with capture.stdout as output:
             if not select.select([output], [], [], 5)[0] or output.readline() != "ready\n":
                 raise RuntimeError("could not capture outgoing UDP on the selected interface")
+        yield capture
+    finally:
+        stop(capture)
+
+
+def verify_wire_mtu(source, destination, interface, remote, overlay, mtu):
+    with capture_udp_payload(source, interface, remote, mtu) as capture:
         tcp_round_trip(source, destination, overlay)
         if capture.wait(timeout=9) != 0:
             raise RuntimeError(f"no outgoing UDP datagram with the configured wire MTU {mtu}")
-    finally:
-        stop(capture)
 
 
 def install_bond_profiles(rust, stock_id, *, reload=False):
@@ -3717,6 +3824,10 @@ def test(directory, args, cleanup, nodes):
         rust_namespace.attach("unused", "192.168.196.2", "unused")
         stock_namespace.attach("unused", "192.168.196.3", "unused")
 
+    if args.planet_updates:
+        test_planet_updates(directory, args, cleanup, args.rusttier_idtool or idtool, root, rust, stock,
+                            (root_address, rust_address, stock_address))
+        return
     additional_addresses = ("10.249.20.1",) if args.port_mapping else ()
     moon_id = install_moon(directory, args.rusttier_idtool or idtool, root,
                            (node for node in nodes if node is not root), root_address, additional_addresses)
@@ -3926,6 +4037,8 @@ def main():
                           help="compare text output, address queries, and network settings against both daemons")
     scenario.add_argument("--adhoc", action="store_true",
                           help="verify IPv6-only ad-hoc addressing and TCP port boundaries")
+    scenario.add_argument("--planet-updates", action="store_true",
+                          help="verify the trust chain and persistence of a private Planet")
     scenario.add_argument("--config-api", action="store_true",
                           help="test loopback health and persistent configuration against both daemons")
     scenario.add_argument("--local-reload", action="store_true",
@@ -3990,6 +4103,8 @@ def main():
         parser.error("--cli-compat runs a separate test")
     if args.adhoc and args.exit_node:
         parser.error("--adhoc runs a separate test")
+    if args.planet_updates and args.exit_node:
+        parser.error("--planet-updates runs a separate test")
     if args.config_api and args.exit_node:
         parser.error("--config-api runs a separate test")
     if args.local_reload and args.exit_node:

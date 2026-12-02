@@ -200,6 +200,8 @@ Use `rusttier-idtool generate <secret-file> [public-file]` to create a ZeroTier 
 
 Use `rusttier-idtool initmoon identity.public` to print a Moon template containing its signing secret. Set `umask 077` before redirecting it to a file. Edit the root's `stableEndpoints` with numeric `IP/port` entries, then run `rusttier-idtool genmoon moon.json`. Install the resulting `<world-id>.moon` in `moons.d`. The command also signs definitions with `worldType` set to `planet`. The same operations are available to embedded hosts through `WorldSigningKey` and `sign_world`.
 
+To bootstrap a private Planet, set `worldType` to `planet` and install the signed output as `planet` in the state directory of the root and each client before startup. A subsequent revision keeps the same world ID and uses a newer timestamp. Sign it with the key named by the previous revision's `updatesMustBeSignedBy`. To rotate that key, put the next public key in the new revision while signing it with the currently trusted key.
+
 Run `unshare -Urn cargo test -p rusttier-daemon kernel_ -- --ignored --test-threads=1` on a Linux system with `ip` and access to `/dev/net/tun` to verify TAP creation, address configuration, managed routing, underlay egress with a default route, and cleanup in a private network namespace.
 
 After building the workspace, run `sh tests/linux-dns.sh` to test a DNS lookup, DNS policy recovery, and TAP cleanup with an isolated `systemd-resolved`. The test also needs `dbus-daemon`, `busctl`, `ip`, and `getsubids` with subordinate UID/GID mappings when run as an unprivileged user.
@@ -291,6 +293,8 @@ Use the same fixture with `--oidc-controller` to run the Rust daemon through HTT
 Run it with `--cli-compat` to compare status, peer, network, and membership text across both CLIs and daemons. It also compares address queries, checks copied home token discovery and precedence, and confirms that both setting forms update real TAP addresses.
 
 Run with `--adhoc` to exercise the controllerless IPv6 ad-hoc network on both clients. The test checks each client's 6plane address and ICMP traffic, opens TCP connections at both ends of the configured port range, and verifies that listeners on the adjacent ports are unreachable. Use `--underlay-family 6` to repeat the scenario over IPv6 UDP.
+
+Run with `--planet-updates --rusttier-idtool target/debug/rusttier-idtool` to bootstrap both clients on a private Planet signed by the Rust tool. The isolated root offers a revision signed by an unannounced key, then the authorized rotation and a revision signed by the new key. The test observes the rejected update on the underlay, carries IPv4 and IPv6 TCP after rotation, and verifies that both clients restore the accepted revision while the root is stopped. Use `--underlay-family 6` to repeat it over IPv6 UDP.
 
 ## License
 
