@@ -1,0 +1,176 @@
+use std::error::Error;
+use std::fs;
+use std::io::{self, Write};
+use std::net::UdpSocket;
+use std::num::NonZeroU16;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::time::Duration;
+
+use getifaddrs::{AddressFamily, InterfaceFlags, Interfaces};
+use http_body_util::Full;
+use hyper::Request;
+use hyper::header::HeaderValue;
+use serde_json::{Value, json};
+
+use crate::{HttpClient, query};
+
+pub async fn export(
+    client: &HttpClient,
+    port: NonZeroU16,
+    auth: &HeaderValue,
+    state_dir: &Path,
+    output: Option<&Path>,
+    json_output: bool,
+) -> Result<(), Box<dyn Error>> {
+    let get = |endpoint| async move {
+        let request = Request::get(format!("http://127.0.0.1:{port}{endpoint}"))
+            .header("x-zt1-auth", auth)
+            .body(Full::default())?;
+        query(client, request).await
+    };
+    let (status, networks, peers) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(get("/status"), get("/network"), get("/peer"))
+    })
+    .await??;
+    let config_path = state_dir.join("local.conf");
+    let config = match fs::read_to_string(&config_path) {
+        Ok(config) => Some(config),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(format!("could not read {}: {error}", config_path.display()).into());
+        }
+    };
+    let report = json!({
+        "platform": std::env::consts::OS,
+        "status": status,
+        "networks": networks,
+        "peers": peers,
+        "localConfig": config,
+        "interfaces": interfaces()?,
+    });
+    let destination = output.or_else(|| (!json_output).then_some(Path::new("rusttier_dump.txt")));
+    if let Some(path) = destination {
+        let dir = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        write_report(&mut file, &report, json_output)?;
+        file.persist(path)?;
+        if !json_output {
+            println!("Wrote diagnostic report to {}", path.display());
+        }
+    } else {
+        write_report(&mut io::stdout().lock(), &report, json_output)?;
+    }
+    Ok(())
+}
+
+fn write_report(
+    out: &mut impl Write,
+    report: &Value,
+    json_output: bool,
+) -> Result<(), Box<dyn Error>> {
+    if json_output {
+        serde_json::to_writer_pretty(&mut *out, report)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "Platform {}",
+        report["platform"].as_str().unwrap_or("-")
+    )?;
+    writeln!(
+        out,
+        "Protocol version {}",
+        report["status"]["version"].as_str().unwrap_or("-")
+    )?;
+    for key in ["status", "networks", "peers"] {
+        writeln!(out, "\n{key}")?;
+        serde_json::to_writer_pretty(&mut *out, &report[key])?;
+        writeln!(out)?;
+    }
+    writeln!(out, "\nlocal.conf")?;
+    writeln!(
+        out,
+        "{}",
+        report["localConfig"].as_str().unwrap_or("None present")
+    )?;
+    writeln!(out, "\nNetwork interfaces")?;
+    serde_json::to_writer_pretty(&mut *out, &report["interfaces"])?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn interfaces() -> io::Result<Vec<Value>> {
+    let interfaces: Interfaces = getifaddrs::getifaddrs()?.collect();
+    let socket = UdpSocket::bind(("127.0.0.1", 0)).ok();
+    Ok(interfaces
+        .into_iter()
+        .filter(|(_, interface)| !interface.flags.contains(InterfaceFlags::LOOPBACK))
+        .map(|(index, interface)| {
+            let mac = interface
+                .address
+                .get(AddressFamily::Mac)
+                .and_then(|address| address.mac_addr())
+                .map(|octets| {
+                    octets
+                        .iter()
+                        .map(|octet| format!("{octet:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(":")
+                });
+            let addresses = interface
+                .address
+                .iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let ip = entry.ip_addr()?;
+                    Some(match entry.netmask() {
+                        Some(std::net::IpAddr::V4(mask)) => {
+                            format!("{ip}/{}", u32::from(mask).count_ones())
+                        }
+                        Some(std::net::IpAddr::V6(mask)) => {
+                            format!("{ip}/{}", u128::from(mask).count_ones())
+                        }
+                        None => ip.to_string(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            json!({
+                "index": index,
+                "name": interface.name,
+                "mtu": socket.as_ref().and_then(|socket| interface_mtu(socket, &interface.name)),
+                "mac": mac,
+                "addresses": addresses,
+            })
+        })
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+fn interface_mtu(socket: &UdpSocket, name: &str) -> Option<u32> {
+    if name.len() >= libc::IFNAMSIZ {
+        return None;
+    }
+    // SAFETY: Zeroing this C request initializes the name and its result union.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (output, input) in request.ifr_name.iter_mut().zip(name.bytes()) {
+        *output = input as libc::c_char;
+    }
+    // SAFETY: SIOCGIFMTU writes the MTU into this request for the live ioctl socket.
+    let result = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFMTU, &mut request) };
+    if result != 0 {
+        return None;
+    }
+    // SAFETY: A successful SIOCGIFMTU initialized this union member.
+    unsafe { request.ifr_ifru.ifru_mtu.try_into().ok() }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn interface_mtu(_: &UdpSocket, _: &str) -> Option<u32> {
+    None
+}

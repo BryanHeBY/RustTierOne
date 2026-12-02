@@ -68,6 +68,10 @@ cargo run --bin rusttierctl -- -D ./node-state listnetworks --json
 
 Use `rusttierctl --help` for peer queries and membership commands. The ZeroTier One 1.16.2 CLI also supports `info`, `listpeers`, `listnetworks`, `join`, and `leave` against this daemon with `-D./node-state`. The HTTP API uses the `X-ZT1-Auth` header.
 
+Run `rusttierctl -D ./node-state dump` to write `rusttier_dump.txt` in the current directory. Add `--output <path>` to select a file, or `--json` to print JSON to stdout. JSON can also be saved with `--output`. The report includes node status, networks, peers, the local configuration file, and interface addresses, MACs and MTUs. Report files created by the Rust CLI use mode 0600.
+
+The authenticated `GET /config` endpoint returns the configuration loaded from `local.conf` at startup. `GET /status` includes the effective transport settings, peer-observed UDP endpoints, and the signed planet's ID and timestamp.
+
 Use `rusttierctl listmoons` to inspect loaded Moon definitions, `rusttierctl orbit <world-id> <seed-id>` to request a definition from a seed, or `rusttierctl deorbit <world-id>` to remove it. With a signed `.moon` file already under `moons.d`, `rusttierctl orbit <world-id>` loads it directly. The upstream CLI can use the same local Moon API.
 
 Run `unshare -Urn cargo test -p rusttier-daemon kernel_ -- --ignored --test-threads=1` on a Linux system with `ip` and access to `/dev/net/tun` to verify TAP creation, address configuration, managed routing, underlay egress with a default route, and cleanup in a private network namespace.
@@ -105,6 +109,8 @@ Run it with `--bonding-policy broadcast`, `--bonding-policy balance-rr`, `--bond
 Run it with `--bonding-quality` to test latency-based migration with both links up. This case needs `tc` and the Linux `netem` queue discipline. It adds delay to one link, checks established and new UDP flows on the other, then removes the delay and verifies that the recovered link carries new flows again.
 
 Run it with `--bonding-loss` for the equivalent check with injected packet loss. The `packetLossRatio` field for a `balance-aware` path represents the fraction of recent round-trip probes that timed out. The policy uses it for the configured `linkQuality.plr_max` threshold.
+
+Run it with `--diagnostics` to check the original CLI's diagnostic export from the Rust daemon and the Rust CLI's export from the original daemon. It verifies configured and effective status, peer-observed UDP addresses, and the physical and virtual interfaces. Use `--underlay-family 6` for IPv6.
 
 ## License
 

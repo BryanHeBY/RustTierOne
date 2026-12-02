@@ -1,3 +1,5 @@
+mod dump;
+
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
@@ -14,6 +16,7 @@ use hyper::body::Bytes;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request};
 use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use serde_json::Value;
 
@@ -43,6 +46,12 @@ enum Command {
     /// Show the node address, protocol version, and connectivity.
     #[command(visible_alias = "status")]
     Info,
+    /// Export a diagnostic report with node, network, peer and interface data.
+    Dump {
+        /// Destination file. Defaults to rusttier_dump.txt for text reports.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// List known peers and their preferred paths.
     #[command(name = "listpeers", visible_alias = "peers")]
     ListPeers,
@@ -219,8 +228,22 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     }
     auth.set_sensitive(true);
 
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    if let Command::Dump { output } = &options.command {
+        return dump::export(
+            &client,
+            port,
+            &auth,
+            &options.state_dir,
+            output.as_deref(),
+            options.json,
+        )
+        .await;
+    }
+
     let (method, endpoint) = match &options.command {
         Command::Info => (Method::GET, "/status".into()),
+        Command::Dump { .. } => unreachable!(),
         Command::ListPeers => (Method::GET, "/peer".into()),
         Command::Peer { id } => (Method::GET, format!("/peer/{id}")),
         Command::Bond(BondCommand::List) => (Method::GET, "/peer".into()),
@@ -263,7 +286,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         Bytes::new()
     };
     let request = builder.method(method).body(Full::new(payload))?;
-    let response = tokio::time::timeout(Duration::from_secs(10), query(request)).await??;
+    let response = tokio::time::timeout(Duration::from_secs(10), query(&client, request)).await??;
     print_response(
         &mut io::stdout().lock(),
         options.command,
@@ -273,8 +296,12 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn query(request: Request<Full<Bytes>>) -> Result<Value, Box<dyn Error>> {
-    let client = Client::builder(TokioExecutor::new()).build_http();
+type HttpClient = Client<HttpConnector, Full<Bytes>>;
+
+async fn query(
+    client: &HttpClient,
+    request: Request<Full<Bytes>>,
+) -> Result<Value, Box<dyn Error>> {
     let response = client.request(request).await?;
     let status = response.status();
     if !status.is_success() {
@@ -437,7 +464,8 @@ fn print_response(
                 writeln!(out, "No membership for {id}")?;
             }
         }
-        Command::Peer { .. }
+        Command::Dump { .. }
+        | Command::Peer { .. }
         | Command::Bond(BondCommand::Show { .. })
         | Command::Network { .. }
         | Command::Set { .. }

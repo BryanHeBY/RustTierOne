@@ -50,7 +50,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let store = DirectoryStateStore::open(&options.state_dir)?;
     let policies = policy::NetworkPolicies::open(&options.state_dir)?;
-    let local_config = config::LocalConfig::load(&options.state_dir)
+    let (local_config, source_config) = config::LocalConfig::load(&options.state_dir)
         .map_err(|error| format!("could not read local.conf: {error}"))?;
     let underlay = local_config.underlay(options.bind)?;
     let settings = &local_config.settings;
@@ -92,6 +92,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         taps.clone(),
         policies.clone(),
         transport_status,
+        options.state_dir.clone(),
+        source_config,
     );
     write_private(&port_path, port.to_string().as_bytes())?;
     let (stop_wire, wire_shutdown) = tokio::sync::oneshot::channel();

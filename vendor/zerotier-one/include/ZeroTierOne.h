@@ -1982,6 +1982,18 @@ typedef int (*ZT_MoonSnapshotFunction)(void* user, const ZT_MoonSnapshot* snapsh
 
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, ZT_MoonSnapshotFunction visitor);
 
+/** Discover the current planet and the public endpoints observed by peers. */
+typedef struct {
+	uint64_t planetWorldId;
+	uint64_t planetWorldTimestamp;
+	const struct sockaddr_storage* surfaceAddresses;
+	unsigned int surfaceAddressCount;
+} ZT_RustTier_TopologySnapshot;
+
+/** Snapshot pointers are valid only during the callback. */
+typedef void (*ZT_RustTier_TopologySnapshotFunction)(void* user, const ZT_RustTier_TopologySnapshot* snapshot);
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryTopology(ZT_Node* node, void* user, ZT_RustTier_TopologySnapshotFunction visitor);
+
 /** Returns whether an underlay address has global scope according to the core. */
 ZT_SDK_API int ZT_RustTier_isGlobalAddress(const struct sockaddr_storage* address);
 

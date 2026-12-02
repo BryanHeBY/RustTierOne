@@ -43,6 +43,13 @@ pub struct NodeStatus {
     pub public_identity: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TopologyStatus {
+    pub planet_world_id: u64,
+    pub planet_world_timestamp: u64,
+    pub surface_addresses: Vec<SocketAddr>,
+}
+
 #[derive(Debug)]
 pub enum Error {
     Core(ffi::ZT_ResultCode),
@@ -188,6 +195,25 @@ impl<S: StateStore> Node<S> {
         unsafe {
             ffi::ZT_Node_status(self.raw.as_ptr(), status.as_mut_ptr());
             status.assume_init()
+        }
+    }
+
+    /// Return the signed planet's identity and the node's observed UDP endpoints.
+    pub fn topology_status(&self) -> Result<TopologyStatus, Error> {
+        let mut topology = None;
+        // SAFETY: The native query invokes the visitor synchronously with a
+        // live snapshot while the output is exclusively borrowed.
+        let result = unsafe {
+            ffi::ZT_RustTier_queryTopology(
+                self.raw.as_ptr(),
+                ptr::from_mut(&mut topology).cast(),
+                Some(copy_topology),
+            )
+        };
+        if result == ffi::ZT_RESULT_OK {
+            topology.ok_or(Error::QueryFailed)
+        } else {
+            Err(Error::Core(result))
         }
     }
 
@@ -501,6 +527,30 @@ impl<S: StateStore> Node<S> {
             code => Err(Error::Core(code)),
         }
     }
+}
+
+unsafe extern "C" fn copy_topology(
+    user: *mut c_void,
+    snapshot: *const ffi::ZT_RustTier_TopologySnapshot,
+) {
+    // SAFETY: The query supplies a valid output and a live snapshot on this thread.
+    let (topology, snapshot) = unsafe { (&mut *user.cast::<Option<TopologyStatus>>(), &*snapshot) };
+    let addresses = if snapshot.surfaceAddressCount == 0 {
+        &[]
+    } else {
+        // SAFETY: The native vector remains valid until the visitor returns.
+        unsafe {
+            slice::from_raw_parts(
+                snapshot.surfaceAddresses,
+                snapshot.surfaceAddressCount as usize,
+            )
+        }
+    };
+    *topology = Some(TopologyStatus {
+        planet_world_id: snapshot.planetWorldId,
+        planet_world_timestamp: snapshot.planetWorldTimestamp,
+        surface_addresses: addresses.iter().filter_map(net::from_native).collect(),
+    });
 }
 
 impl<S: StateStore> Drop for Node<S> {

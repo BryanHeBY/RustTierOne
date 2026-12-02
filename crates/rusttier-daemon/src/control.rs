@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,7 +11,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusttier::{AddressPrefix, Moon, NetworkConfig, NetworkStatus, NodeHandle, PeerInfo, PeerRole};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
@@ -28,6 +29,8 @@ struct Control {
     taps: TapStates,
     policies: NetworkPolicies,
     transport: TransportStatus,
+    home_dir: Arc<PathBuf>,
+    local_config: Arc<Map<String, Value>>,
 }
 
 pub fn router(
@@ -36,9 +39,12 @@ pub fn router(
     taps: TapStates,
     policies: NetworkPolicies,
     transport: TransportStatus,
+    home_dir: PathBuf,
+    local_config: Map<String, Value>,
 ) -> Router {
     Router::new()
         .route("/status", get(status))
+        .route("/config", get(configuration))
         .route("/peer", get(peers))
         .route("/peer/{id}", get(peer))
         .route("/bond/show/{id}", get(bond_show))
@@ -69,6 +75,8 @@ pub fn router(
             taps,
             policies,
             transport,
+            home_dir: Arc::new(home_dir),
+            local_config: Arc::new(local_config),
         })
 }
 
@@ -87,10 +95,31 @@ async fn authenticate(
 
 async fn status(State(control): State<Control>) -> Result {
     let status = control.node.status().await.map_err(node_error)?;
+    let topology = control.node.topology_status().await.map_err(node_error)?;
     let (major, minor, revision) = control.version;
     let clock = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
+    let mut config = control.local_config.as_ref().clone();
+    let mut settings = match config.remove("settings") {
+        Some(Value::Object(settings)) => settings,
+        _ => Map::new(),
+    };
+    if let Value::Object(runtime) = control.transport.config() {
+        settings.extend(runtime);
+    }
+    settings.insert("homeDir".into(), json!(control.home_dir.to_string_lossy()));
+    settings.insert(
+        "surfaceAddresses".into(),
+        json!(
+            topology
+                .surface_addresses
+                .iter()
+                .map(|endpoint| { format!("{}/{}", endpoint.ip(), endpoint.port()) })
+                .collect::<Vec<_>>()
+        ),
+    );
+    config.insert("settings".into(), Value::Object(settings));
     Ok(Json(json!({
         "address": status.id.to_string(),
         "publicIdentity": status.public_identity,
@@ -102,8 +131,14 @@ async fn status(State(control): State<Control>) -> Result {
         "versionBuild": 0,
         "version": format!("{major}.{minor}.{revision}"),
         "clock": clock.as_millis() as u64,
-        "config": {"settings": control.transport.config()}
+        "config": config,
+        "planetWorldId": topology.planet_world_id,
+        "planetWorldTimestamp": topology.planet_world_timestamp,
     })))
+}
+
+async fn configuration(State(control): State<Control>) -> Json<Value> {
+    Json(Value::Object(control.local_config.as_ref().clone()))
 }
 
 async fn peers(State(control): State<Control>) -> Result {
@@ -514,6 +549,8 @@ mod tests {
             TapStates::default(),
             policies,
             TransportStatus::test_fixture(9993),
+            dir.path().to_owned(),
+            Map::new(),
         );
 
         for candidate in [None, Some("baaaaaaaaaaaaaaaaaaaaaaa")] {
@@ -585,6 +622,8 @@ mod tests {
             TapStates::default(),
             policies,
             TransportStatus::test_fixture(9993),
+            dir.path().to_owned(),
+            Map::new(),
         );
         let path = "/moon/0123456789";
 

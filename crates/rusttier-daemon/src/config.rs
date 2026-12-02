@@ -9,6 +9,7 @@ use rusttier::{
     BondConfig, BondLink, BondLinkQuality, BondLinkSelection, BondPolicy, BondProfile, NodeOptions,
 };
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::wire::{PeerPaths, PortOptions, RelaySettings, UnderlayPolicy};
 
@@ -101,14 +102,19 @@ struct LinkQuality {
 }
 
 impl LocalConfig {
-    pub fn load(home: &Path) -> io::Result<Self> {
+    pub fn load(home: &Path) -> io::Result<(Self, Map<String, Value>)> {
         let data = match fs::read(home.join("local.conf")) {
             Ok(data) => data,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((Self::default(), Map::new()));
+            }
             Err(error) => return Err(error),
         };
-        serde_json::from_slice(&data)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        let source: Map<String, Value> = serde_json::from_slice(&data)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let parsed = serde_json::from_slice(&data)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok((parsed, source))
     }
 
     pub fn underlay(&self, cli_bind: Option<IpAddr>) -> io::Result<UnderlayPolicy> {

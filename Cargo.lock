@@ -1349,10 +1349,13 @@ name = "rusttier-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "getifaddrs",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

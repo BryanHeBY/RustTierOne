@@ -13,7 +13,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::{
     BondConfig, BondPolicy, Error, EthernetFrame, Host, IpPort, Moon, NetworkConfig, Node,
     NodeEvent, NodeId, NodeOptions, NodeStatus, OutgoingPacket, PathFamily, PeerInfo,
-    PortOperation, SocketInfo, StateStore, WirePacket, WireTransport,
+    PortOperation, SocketInfo, StateStore, TopologyStatus, WirePacket, WireTransport,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -198,6 +198,10 @@ impl NodeHandle {
         self.request(Command::Status).await
     }
 
+    pub async fn topology_status(&self) -> Result<TopologyStatus, RuntimeError> {
+        self.request(Command::TopologyStatus).await
+    }
+
     pub async fn set_local_endpoints(
         &self,
         endpoints: Vec<SocketAddr>,
@@ -350,6 +354,7 @@ type Reply<T> = oneshot::Sender<Result<T, RuntimeError>>;
 enum Command {
     Online(Reply<bool>),
     Status(Reply<NodeStatus>),
+    TopologyStatus(Reply<TopologyStatus>),
     LocalEndpoints(Vec<SocketAddr>, Reply<()>),
     BondingPolicy(BondPolicy, Reply<()>),
     ConfigureBonding(BondConfig, Reply<()>),
@@ -565,6 +570,9 @@ fn handle_command(
         }
         Command::Status(reply) => {
             let _ = reply.send(Ok(node.status()));
+        }
+        Command::TopologyStatus(reply) => {
+            let _ = reply.send(node.topology_status().map_err(Into::into));
         }
         Command::LocalEndpoints(endpoints, reply) => {
             let _ = reply.send(node.set_local_endpoints(&endpoints).map_err(Into::into));

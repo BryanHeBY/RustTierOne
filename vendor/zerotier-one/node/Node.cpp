@@ -1175,6 +1175,25 @@ enum ZT_ResultCode ZT_RustTier_setBondMtu(ZT_Node* node, uint16_t mtu, const cha
 	}
 }
 
+enum ZT_ResultCode ZT_RustTier_queryTopology(ZT_Node* node, void* user, ZT_RustTier_TopologySnapshotFunction visitor)
+{
+	if (! node || ! visitor) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		const auto native = reinterpret_cast<ZeroTier::Node*>(node);
+		const auto planet = native->planet();
+		const auto addresses = native->SurfaceAddresses();
+		const std::vector<sockaddr_storage> surface(addresses.begin(), addresses.end());
+		const ZT_RustTier_TopologySnapshot snapshot = { planet.id(), planet.timestamp(), surface.data(), static_cast<unsigned int>(surface.size()) };
+		visitor(user, &snapshot);
+		return ZT_RESULT_OK;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
 enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, ZT_MoonSnapshotFunction visitor)
 {
 	if (! node || ! visitor) {

@@ -21,7 +21,7 @@ pub use host::{
 pub use ip::{IpPort, IpSender};
 pub use moon::{Moon, MoonRoot};
 pub use net::is_global_underlay_address;
-pub use node::{Error, Node, NodeId, NodeOptions, NodeStatus};
+pub use node::{Error, Node, NodeId, NodeOptions, NodeStatus, TopologyStatus};
 pub use runtime::{FramePort, NodeHandle, NodeRuntime, OwnedFrame, RuntimeError, RuntimeEvent};
 pub use state::{DirectoryStateStore, StateKey, StateStore};
 pub use transport::{IncomingPacket, OutgoingPacket, UdpTransport, WireTransport};

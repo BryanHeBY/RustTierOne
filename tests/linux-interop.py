@@ -1063,6 +1063,73 @@ def test_bond_quality(rust, stock, stock_id, overlay, loss):
           flush=True)
 
 
+def test_diagnostics(directory, rust, stock, stock_cli, info, network, port, underlay):
+    rust_id, stock_id = (info[node]["address"] for node in (rust, stock))
+    source = (rust.home / "local.conf").read_text(encoding="utf-8")
+    config = json.loads(source)
+    upstream_cli = [*rust.prefix, stock_cli, f"-D{rust.home}"]
+    if json.loads(run(*upstream_cli, "/config").stdout) != config:
+        raise RuntimeError("GET /config did not preserve the loaded settings")
+
+    def observed_endpoint():
+        status = rust.request("info")
+        if status and f"{underlay}/{PORT}" in status["config"]["settings"]["surfaceAddresses"]:
+            return status
+        return None
+
+    status = until("the Rust node to report its observed UDP endpoint", observed_endpoint, seconds=30)
+    stock_status = stock.request("info")
+    for key in ("planetWorldId", "planetWorldTimestamp"):
+        if not status[key] or status[key] != stock_status[key]:
+            raise RuntimeError(f"the Rust and stock clients reported different {key}")
+    settings = status["config"]["settings"]
+    if settings["homeDir"] != str(rust.home) or settings["primaryPort"] != int(PORT):
+        raise RuntimeError(f"incorrect daemon paths or ports in status: {settings!r}")
+    if settings["allowSecondaryPort"] or status["config"]["fixture"] != config["fixture"]:
+        raise RuntimeError("runtime status lost fields from the loaded local configuration")
+
+    report = rust.request("dump")
+    if report["status"]["address"] != rust_id or report["localConfig"] != source:
+        raise RuntimeError("Rust diagnostics did not report the node and its local configuration")
+    if network not in {entry["nwid"] for entry in report["networks"]}:
+        raise RuntimeError("Rust diagnostics omitted the joined network")
+    if stock_id not in {entry["address"] for entry in report["peers"]}:
+        raise RuntimeError("Rust diagnostics omitted the original peer")
+    interfaces = {interface["name"]: interface for interface in report["interfaces"]}
+    if ipaddress.ip_address(underlay) not in {
+        ipaddress.ip_interface(address).ip for address in interfaces["node-rust"]["addresses"]
+    }:
+        raise RuntimeError("diagnostics omitted the underlay address")
+    if not interfaces["node-rust"]["mac"] or interfaces["node-rust"]["mtu"] != 1500:
+        raise RuntimeError("diagnostics omitted the underlay MAC or MTU")
+    if interfaces[port["portDeviceName"]]["mtu"] != port["mtu"]:
+        raise RuntimeError("the diagnostics TAP MTU differs from runtime status")
+
+    run(*rust.prefix, rust.cli, f"-D{rust.home}", "dump", cwd=directory)
+    text_report = (directory / "rusttier_dump.txt").read_text(encoding="utf-8")
+    if any(field not in text_report for field in (rust_id, stock_id, network, "local.conf", "node-rust")):
+        raise RuntimeError("the default Rust text dump lost diagnostic data")
+    output = directory / "report.json"
+    rust.command("-j", "dump", "-o", output)
+    if json.loads(output.read_text(encoding="utf-8"))["status"]["address"] != rust_id:
+        raise RuntimeError("Rust diagnostics did not save JSON to the requested file")
+    token = (rust.home / "authtoken.secret").read_text(encoding="ascii").strip()
+    if output.stat().st_mode & 0o777 != 0o600 or token in output.read_text(encoding="utf-8"):
+        raise RuntimeError("Rust diagnostic reports must be private and omit the daemon auth token")
+
+    run(*upstream_cli, "dump", cwd=directory)
+    stock_dump = (directory / "zerotier_dump.txt").read_text(encoding="utf-8")
+    if any(field not in stock_dump for field in (rust_id, stock_id, network, "planetWorldId", "local.conf")):
+        raise RuntimeError("the original CLI dump did not collect diagnostics from rusttierd")
+    upstream_report = json.loads(run(*stock.prefix, rust.cli, f"-D{stock.home}", "-j", "dump").stdout)
+    if upstream_report["status"]["address"] != stock_id or network not in {
+        entry["nwid"] for entry in upstream_report["networks"]
+    }:
+        raise RuntimeError("the Rust CLI dump did not collect diagnostics from the original daemon")
+    print("Both CLIs exported diagnostics against Rust and stock daemons with the expected status fields",
+          flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -1092,6 +1159,12 @@ def test(directory, args, cleanup, nodes):
     rust = Node(directory / "rust", args.rusttierctl, rust_namespace.prefix, rust=True)
     stock = Node(directory / "stock", stock_cli, stock_namespace.prefix)
     nodes.extend([root, rust, stock])
+
+    if args.diagnostics:
+        (rust.home / "local.conf").write_text(json.dumps({
+            "settings": {"allowSecondaryPort": False, "portMappingEnabled": False},
+            "fixture": {"case": "diagnostics"},
+        }), encoding="utf-8")
 
     other = None
     if args.bonding or args.bonding_custom or args.bonding_policy or args.bonding_quality or args.bonding_loss:
@@ -1167,6 +1240,9 @@ def test(directory, args, cleanup, nodes):
     for version in (4, 6):
         until(f"IPv{version} Rust to upstream", lambda: ping(rust, addresses[stock][version]))
         until(f"IPv{version} upstream to Rust", lambda: ping(stock, addresses[rust][version]))
+    if args.diagnostics:
+        test_diagnostics(directory, rust, stock, stock_cli, info, network, ports[rust], rust_address)
+        return
     if args.bonding:
         test_bonding(rust, stock, stock_cli, info[stock]["address"], addresses[rust], addresses[stock])
         return
@@ -1216,6 +1292,8 @@ def main():
                           help="test a port mapping protocol and direct packet delivery")
     scenario.add_argument("--ip-port", type=Path, help="test the caller-owned L3 TUN example")
     scenario.add_argument("--path-policy", action="store_true", help="test physical path filtering and peer hints")
+    scenario.add_argument("--diagnostics", action="store_true",
+                          help="test both CLIs' diagnostic exports against the daemons")
     scenario.add_argument("--bonding", action="store_true", help="test active-backup failover over two physical links")
     scenario.add_argument("--bonding-custom", action="store_true",
                           help="test named default and per-peer policies with configured interfaces")
@@ -1234,6 +1312,8 @@ def main():
         parser.error("relay, port mapping, and bonding scenarios require an IPv4 underlay and run separately")
     if args.path_policy and args.exit_node:
         parser.error("--path-policy runs a separate test")
+    if args.diagnostics and args.exit_node:
+        parser.error("--diagnostics runs a separate test")
     if not args.isolated:
         return subprocess.call(["unshare", "-Urn", sys.executable, __file__, "--isolated", *sys.argv[1:]])
 
