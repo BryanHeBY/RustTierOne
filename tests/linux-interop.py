@@ -3661,7 +3661,8 @@ def test_management_api(args, cleanup, rust, stock, root_address, rust_address, 
     def update_sources(node, sources):
         return local_http(node, "PUT", "/config/settings", {"allowManagementFrom": sources})[0]
 
-    def enable_while_running(node, address):
+    @contextmanager
+    def occupy_management_port(node, address):
         hold_listener = """
 import signal, socket, sys
 address, port = sys.argv[1:]
@@ -3676,7 +3677,13 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
         try:
             with hold.stdout as output:
                 if not select.select([output], [], [], 5)[0] or output.readline() != "ready\n":
-                    raise RuntimeError("could not reserve the external management address")
+                    raise RuntimeError(f"could not reserve management address {address}")
+            yield
+        finally:
+            stop(hold)
+
+    def enable_while_running(node, address):
+        with occupy_management_port(node, address):
             if update_sources(node, [allowed]) != 200:
                 raise RuntimeError("rusttierd rejected a valid management CIDR")
             until("management listener conflict reported", lambda: "could not update a management listener" in (
@@ -3684,8 +3691,6 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
             ).read_text())
             if local_http(node, "GET", "/status")[0] != 200:
                 raise RuntimeError("a conflicting remote listener prevented loopback management")
-        finally:
-            stop(hold)
         until("remote management listener bound after the conflict cleared", lambda: local_http(
             node, "GET", "/status", host=address, source_prefix=(),
         )[0] == 200)
@@ -3741,8 +3746,18 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
         (rust, args.rusttierd, rust_address, stock),
         (stock, args.upstream, stock_address, rust),
     ):
-        node.start(cleanup, binary)
-        until(f"{node.label} management API", lambda: node.request("info"))
+        if node.rust:
+            with occupy_management_port(node, "::1"):
+                node.start(cleanup, binary)
+                before = until("IPv4 management during the IPv6 port conflict", lambda: node.request("info"))
+            until("IPv6 loopback management to recover after a startup conflict", lambda: local_http(
+                node, "GET", "/status", host="::1",
+            )[0] == 200, seconds=8)
+            if node.request("info")["address"] != before["address"]:
+                raise RuntimeError("the node identity changed while recovering IPv6 loopback management")
+        else:
+            node.start(cleanup, binary)
+            until(f"{node.label} management API", lambda: node.request("info"))
 
         def request(path, status, *, source=(), token=management, headers=None):
             code, _, _ = local_http(node, "GET", path, token=token, host=address,

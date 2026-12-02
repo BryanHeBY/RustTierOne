@@ -23,6 +23,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tower::Service;
 
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const LISTENER_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct Access(watch::Sender<Vec<IpNet>>);
@@ -59,26 +60,32 @@ impl Listeners {
         let [listen_v4, listen_v6] = addresses(port, &access.borrow());
         let ipv4 = bind(listen_v4)?;
         let port = ipv4.local_addr()?.port();
-        let ipv6 = match bind(SocketAddr::new(listen_v6.ip(), port)) {
-            Ok(listener) => Some(listener),
+        let listen_v6 = SocketAddr::new(listen_v6.ip(), port);
+        let (ipv6, last_error) = match bind(listen_v6) {
+            Ok(listener) => (Some(listener), None),
             Err(error)
                 if listen_v6.ip().is_loopback()
                     && !(automatic_port && error.kind() == io::ErrorKind::AddrInUse) =>
             {
-                if !ipv6_unavailable(&error) {
+                let last_error =
+                    (!ipv6_unavailable(&error)).then(|| format!("{listen_v6}: {error}"));
+                if let Some(error) = &last_error {
                     eprintln!("rusttierd could not listen for IPv6 loopback management: {error}");
                 }
-                None
+                (None, last_error)
             }
             Err(error) => return Err(error),
         };
+        let next_retry = last_error
+            .as_ref()
+            .map(|_| Instant::now() + LISTENER_RETRY_DELAY);
         Ok(Self {
             port,
             ipv4: Some(ipv4),
             ipv6,
             access,
-            next_retry: None,
-            last_error: None,
+            next_retry,
+            last_error,
         })
     }
 
@@ -109,7 +116,7 @@ impl Listeners {
         self.next_retry = self
             .last_error
             .as_ref()
-            .map(|_| Instant::now() + Duration::from_secs(1));
+            .map(|_| Instant::now() + LISTENER_RETRY_DELAY);
     }
 }
 
