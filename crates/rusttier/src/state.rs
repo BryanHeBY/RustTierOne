@@ -75,24 +75,33 @@ impl DirectoryStateStore {
             StateKey::IdentitySecret => self.root.join("identity.secret"),
             StateKey::Planet => self.root.join("planet"),
             StateKey::Moon(id) => self.root.join("moons.d").join(format!("{id:016x}.moon")),
-            StateKey::Peer(id) => self.root.join("peers.d").join(format!("{id:010x}")),
+            StateKey::Peer(id) => self.root.join("peers.d").join(format!("{id:010x}.peer")),
             StateKey::Network(id) => self.root.join("networks.d").join(format!("{id:016x}.conf")),
+        }
+    }
+
+    fn legacy_peer_path(&self, key: StateKey) -> Option<PathBuf> {
+        match key {
+            StateKey::Peer(id) => Some(self.root.join("peers.d").join(format!("{id:010x}"))),
+            _ => None,
         }
     }
 }
 
 impl StateStore for DirectoryStateStore {
     fn load(&mut self, key: StateKey) -> io::Result<Option<Vec<u8>>> {
-        match fs::read(self.path(key)) {
-            Ok(value) => Ok(Some(value)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
+        match read_if_exists(&self.path(key))? {
+            Some(value) => Ok(Some(value)),
+            None => self
+                .legacy_peer_path(key)
+                .map_or(Ok(None), |path| read_if_exists(&path)),
         }
     }
 
     fn save(&mut self, key: StateKey, value: Option<&[u8]>) -> io::Result<()> {
         let path = self.path(key);
         let parent = path.parent().expect("state paths always have a parent");
+        let legacy = self.legacy_peer_path(key);
         if let Some(value) = value {
             create_private_directory(parent)?;
             let mut file = tempfile::Builder::new()
@@ -101,13 +110,21 @@ impl StateStore for DirectoryStateStore {
             file.write_all(value)?;
             file.as_file().sync_all()?;
             file.persist(&path)?;
-        } else if let Err(error) = fs::remove_file(path.as_path()) {
-            return match error.kind() {
-                io::ErrorKind::NotFound => Ok(()),
-                _ => Err(error),
-            };
+            File::open(parent)?.sync_all()?;
+            // Retire the old name only after its replacement is durable.
+            if let Some(legacy) = legacy
+                && remove_if_exists(&legacy)?
+            {
+                File::open(parent)?.sync_all()?;
+            }
+        } else {
+            // Delete the fallback first so a failed deletion cannot expose stale state.
+            let removed_legacy = legacy.as_deref().map_or(Ok(false), remove_if_exists)?;
+            if remove_if_exists(&path)? || removed_legacy {
+                File::open(parent)?.sync_all()?;
+            }
         }
-        File::open(parent)?.sync_all()
+        Ok(())
     }
 
     fn remembered_networks(&mut self) -> io::Result<Vec<u64>> {
@@ -116,6 +133,22 @@ impl StateStore for DirectoryStateStore {
 
     fn remembered_moons(&mut self) -> io::Result<Vec<u64>> {
         saved_ids(&self.root.join("moons.d"), ".moon")
+    }
+}
+
+fn read_if_exists(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_if_exists(path: &Path) -> io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

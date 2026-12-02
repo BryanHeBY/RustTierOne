@@ -2,18 +2,20 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use ipnet::IpNet;
 use rusttier::{FramePort, NetworkConfig, NetworkStatus, NodeHandle, OwnedFrame};
 use tokio::task::{AbortHandle, JoinSet};
-use tun_rs::{AsyncDevice, DeviceBuilder, Layer};
+use tun_rs::AsyncDevice;
 
 use crate::dns::LinkDns;
 use crate::policy::{NetworkPolicies, NetworkPolicy};
 use crate::routes::ManagedRoutes;
 
+mod device;
 mod queues;
 mod workers;
 
@@ -32,9 +34,17 @@ pub enum TapState {
 pub struct TapStates {
     states: Arc<RwLock<HashMap<u64, TapState>>>,
     interfaces: Arc<RwLock<HashSet<u32>>>,
+    legacy_names: Arc<HashMap<u64, String>>,
 }
 
 impl TapStates {
+    pub fn open(home: &Path) -> io::Result<Self> {
+        Ok(Self {
+            legacy_names: Arc::new(device::legacy_names(home)?),
+            ..Self::default()
+        })
+    }
+
     pub fn get(&self, network: u64) -> Option<TapState> {
         self.states.read().unwrap().get(&network).cloned()
     }
@@ -195,7 +205,15 @@ async fn bridge(
         if tap.is_none() {
             let device = Tap::open(&config, states, queue_count > 1)?;
             let queues = (queue_count > 1)
-                .then(|| TapQueues::attach(&device.device, port.sender(), device.mtu, queue_count))
+                .then(|| {
+                    TapQueues::attach(
+                        &device.device,
+                        &device.name,
+                        port.sender(),
+                        device.mtu,
+                        queue_count,
+                    )
+                })
                 .transpose()?;
             tap = Some((queues, device));
         }
@@ -281,15 +299,11 @@ struct Tap {
 impl Tap {
     fn open(config: &NetworkConfig, states: &TapStates, multi_queue: bool) -> io::Result<Self> {
         let mtu = validate_mtu(config.mtu)?;
-        let device = DeviceBuilder::new()
-            .layer(Layer::L2)
-            .name("rt%d")
-            .packet_information(false)
-            .multi_queue(multi_queue)
-            .mac_addr(config.mac)
-            .mtu(mtu)
-            .build_async()?;
-        let name = device.name()?;
+        let legacy = states.legacy_names.get(&config.id).map(String::as_str);
+        let (name, device) = device::create(config.id, legacy, multi_queue)?;
+        device.set_mtu(mtu)?;
+        device.set_mac_address(config.mac)?;
+        device.enabled(true)?;
         let index = device.if_index()?;
         let routes = ManagedRoutes::new(index)?;
         states.interfaces.write().unwrap().insert(index);

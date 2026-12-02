@@ -95,6 +95,28 @@ fn directory_store_excludes_another_owner_and_persists_deletion() {
 }
 
 #[test]
+fn shares_the_upstream_peer_cache_and_migrates_older_rusttier_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = DirectoryStateStore::open(root.path()).unwrap();
+    let key = StateKey::Peer(0x123456789a);
+    let legacy = root.path().join("peers.d/123456789a");
+    let canonical = legacy.with_extension("peer");
+    std::fs::create_dir(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, b"RustTier cache").unwrap();
+    assert_eq!(store.load(key).unwrap().unwrap(), b"RustTier cache");
+    std::fs::write(&canonical, b"ZeroTier cache").unwrap();
+    assert_eq!(store.load(key).unwrap().unwrap(), b"ZeroTier cache");
+
+    store.save(key, Some(b"updated cache")).unwrap();
+    assert_eq!(std::fs::read(&canonical).unwrap(), b"updated cache");
+    assert!(!legacy.exists());
+    std::fs::write(&legacy, b"obsolete cache").unwrap();
+    store.save(key, None).unwrap();
+    assert!(store.load(key).unwrap().is_none());
+    assert!(!legacy.exists() && !canonical.exists());
+}
+
+#[test]
 fn failed_identity_read_never_writes_replacement_state() {
     #[derive(Default)]
     struct FailedRead {

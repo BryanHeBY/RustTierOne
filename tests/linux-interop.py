@@ -346,6 +346,93 @@ def test_multicore(node, port, cpus):
     print(f"The TAP opened two kernel queues and pinned its workers to CPUs {cpus[:2]}", flush=True)
 
 
+def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_id):
+    network = f"ff0a{moon_id}01"
+    legacy = "overlay-keep"
+    for node in (root, stock):
+        until(f"{node.label} management API", lambda: node.request("info"))
+    root.join(network)
+    stock_port = stock.join(network)
+    canonical = stock_port["portDeviceName"]
+    peer_ip = overlay_addresses(stock_port)[4]
+    peer_id = stock.request("info")["address"]
+    peer_cache = migrating.home / "peers.d" / f"{peer_id}.peer"
+    devicemap = migrating.home / "devicemap"
+    devicemap.write_text(f"{network}={legacy}\n", encoding="ascii")
+    settings = migrating.home / "networks.d" / f"{network}.local.conf"
+    settings.parent.mkdir(exist_ok=True)
+    (settings.parent / f"{network}.conf").touch()
+    settings.write_text("allowManaged=10.0.0.0/8\nallowGlobal=0\nallowDefault=0\nallowDNS=0\n", encoding="ascii")
+    (migrating.home / "local.conf").write_text(json.dumps({"settings": {
+        "allowSecondaryPort": False, "allowTcpFallbackRelay": False, "portMappingEnabled": False,
+    }}), encoding="utf-8")
+
+    def check_interface(port, name):
+        if port["portDeviceName"] != name:
+            raise RuntimeError(f"expected the TAP name {name}, got {port['portDeviceName']}")
+        assigned = overlay_addresses(port)
+        try:
+            until(f"allowManaged policy on {name}", lambda: (
+                assigned[4] in (addresses := interface_addresses(migrating, name)) and assigned[6] not in addresses
+            ))
+        except RuntimeError as error:
+            actual = interface_addresses(migrating, name)
+            policy = settings.read_text(encoding="ascii") if settings.exists() else "missing"
+            raise RuntimeError(f"expected only assigned {assigned[4]} on {name}, got {actual}; policy {policy!r}") from error
+
+    def restored_port():
+        return until("restored ZeroTier membership and TAP", lambda: next((
+            port for port in migrating.request("listnetworks") or []
+            if port["nwid"] == network and port["status"] == "OK" and port["portDeviceName"] != "-"
+        ), None))
+
+    rust_cli = migrating.cli
+    migrating.rust, migrating.cli = False, stock_cli
+    migrating.start(cleanup, args.upstream)
+    original = until("original daemon before migration", lambda: migrating.request("info"))
+    check_interface(restored_port(), legacy)
+    until("IPv4 traffic before migration", lambda: ping(migrating, peer_ip))
+    tcp_round_trip(migrating, stock, peer_ip)
+    original_policy = settings.read_bytes()
+    stop(migrating.process)
+    until("original daemon released its TAP", lambda: run(
+        *migrating.prefix, "ip", "link", "show", "dev", legacy, check=False,
+    ).returncode != 0)
+    if not peer_cache.is_file():
+        raise RuntimeError("the original daemon did not leave a peer cache to migrate")
+
+    migrating.rust, migrating.cli = True, rust_cli
+    migrating.start(cleanup, args.rusttierd)
+    check_interface(restored_port(), legacy)
+    if migrating.request("info")["address"] != original["address"]:
+        raise RuntimeError("migration changed the ZeroTier node identity")
+    if settings.read_bytes() != original_policy:
+        raise RuntimeError("migration changed the original local network policy")
+    until("IPv4 traffic after migration", lambda: ping(migrating, peer_ip))
+    tcp_round_trip(migrating, stock, peer_ip)
+    stop(migrating.process)
+    until("Rust daemon released its migrated TAP", lambda: run(
+        *migrating.prefix, "ip", "link", "show", "dev", legacy, check=False,
+    ).returncode != 0)
+    if not peer_cache.is_file() or peer_cache.with_suffix("").exists():
+        raise RuntimeError("the migrated daemon used a different peer cache format")
+
+    # A pre-existing persistent TAP with the mapped name must never become a ZeroTier port.
+    run(*migrating.prefix, "ip", "tuntap", "add", "dev", legacy, "mode", "tap")
+    run(*migrating.prefix, "ip", "link", "set", "dev", legacy, "mtu", "1350", "address", "02:00:00:00:00:01")
+    def legacy_link():
+        [link] = json.loads(run(*migrating.prefix, "ip", "-j", "link", "show", "dev", legacy).stdout)
+        return link["ifindex"], link["address"], link["mtu"]
+
+    original_link = legacy_link()
+    migrating.start(cleanup, args.rusttierd)
+    check_interface(restored_port(), canonical)
+    if legacy_link() != original_link:
+        raise RuntimeError("the Rust daemon modified the existing TAP during a name collision")
+    tcp_round_trip(migrating, stock, peer_ip)
+    print("RustTier migrated the stock identity, membership, peer cache and TAP policy, and skipped an occupied name", flush=True)
+
+
 def tcp_round_trip(source, destination, address, expected_peer=None):
     peer = [expected_peer] if expected_peer else []
     server = subprocess.Popen([*destination.prefix, sys.executable, "-c", TCP_SERVER, address, *peer],
@@ -1748,6 +1835,9 @@ def test(directory, args, cleanup, nodes):
     if args.path_policy:
         test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id)
         return
+    if args.state_migration:
+        test_state_migration(args, cleanup, root, rust, stock, stock_cli, moon_id)
+        return
     cpus = ()
     if args.multicore:
         available = sorted(os.sched_getaffinity(0))
@@ -1863,6 +1953,8 @@ def main():
                           help="test both CLIs' diagnostic exports against the daemons")
     scenario.add_argument("--multicore", action="store_true",
                           help="test parallel Linux TAP queues and CPU pinning")
+    scenario.add_argument("--state-migration", action="store_true",
+                          help="reuse a stock state directory and check legacy TAP names")
     scenario.add_argument("--cli-compat", action="store_true",
                           help="test address queries and network setting syntax against both daemons")
     scenario.add_argument("--config-api", action="store_true",
@@ -1895,6 +1987,8 @@ def main():
         parser.error("--path-policy runs a separate test")
     if args.diagnostics and args.exit_node:
         parser.error("--diagnostics runs a separate test")
+    if args.state_migration and args.exit_node:
+        parser.error("--state-migration runs a separate test")
     if args.cli_compat and args.exit_node:
         parser.error("--cli-compat runs a separate test")
     if args.config_api and args.exit_node:

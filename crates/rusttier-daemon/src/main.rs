@@ -75,7 +75,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Err(error) => return Err(error.into()),
     }
 
-    let taps = tap::TapStates::default();
+    let taps = if options.headless {
+        tap::TapStates::default()
+    } else {
+        tap::TapStates::open(&options.state_dir)?
+    };
     let (interfaces, transport, transport_status) = wire::Interfaces::bind(
         underlay,
         options.port.or(settings.primary_port).unwrap_or(9993),

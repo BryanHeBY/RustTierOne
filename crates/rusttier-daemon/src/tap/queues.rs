@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tun_rs::AsyncDevice;
 
-use super::{HEADER_LEN, decode_frame, ethernet_header};
+use super::{HEADER_LEN, decode_frame, device, ethernet_header};
 
 const WRITE_CAPACITY: usize = 64;
 
@@ -21,13 +21,17 @@ pub(super) struct TapQueues {
 impl TapQueues {
     pub(super) fn attach(
         primary: &Arc<AsyncDevice>,
+        name: &str,
         sender: FrameSender,
         mtu: u16,
         count: usize,
     ) -> io::Result<Self> {
-        let devices = std::iter::once(Ok(primary.clone()))
-            .chain((1..count).map(|_| primary.try_clone().map(Arc::new)))
-            .collect::<io::Result<Vec<_>>>()?;
+        let index = primary.if_index()?;
+        let mut devices = Vec::with_capacity(count);
+        devices.push(primary.clone());
+        for _ in 1..count {
+            devices.push(Arc::new(device::attach_queue(name, index)?));
+        }
         let mut workers = JoinSet::new();
         let mtu = Arc::new(AtomicU16::new(mtu));
         let mut outgoing = Vec::with_capacity(count);

@@ -1,0 +1,114 @@
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::fd::{AsRawFd, IntoRawFd};
+use std::path::Path;
+
+use tun_rs::AsyncDevice;
+
+pub(super) fn legacy_names(home: &Path) -> io::Result<HashMap<u64, String>> {
+    let contents = match fs::read(home.join("devicemap")) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(contents
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let (id, name) = std::str::from_utf8(line)
+                .ok()?
+                .trim_end_matches('\r')
+                .split_once('=')?;
+            if id.len() != 16
+                || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || !valid_name(name)
+            {
+                return None;
+            }
+            Some((u64::from_str_radix(id, 16).ok()?, name.to_owned()))
+        })
+        .collect())
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < libc::IFNAMSIZ
+        && !matches!(name, "." | "..")
+        && !name.chars().any(|character| {
+            character.is_control()
+                || character.is_whitespace()
+                || matches!(character, '/' | ':' | '%' | '=')
+        })
+}
+
+pub(super) fn create(
+    network: u64,
+    legacy: Option<&str>,
+    multi_queue: bool,
+) -> io::Result<(String, AsyncDevice)> {
+    let candidates = legacy
+        .map(str::to_owned)
+        .into_iter()
+        .chain((0..(1_u64 << 40)).map(|trial| canonical_name(network, trial)));
+    for name in candidates {
+        // The first queue must create a new interface even if a persistent TAP is idle.
+        match open_queue(&name, multi_queue, true) {
+            Ok(device) => return Ok((name, device)),
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EBUSY | libc::EEXIST)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no ZeroTier TAP interface name is available",
+    ))
+}
+
+fn canonical_name(network: u64, trial: u64) -> String {
+    const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let value = (network ^ (network >> 24)).wrapping_add(trial);
+    let mut name = String::with_capacity(10);
+    name.push_str("zt");
+    for digit in (0..8).rev() {
+        name.push(char::from(BASE32[((value >> (digit * 5)) & 31) as usize]));
+    }
+    name
+}
+
+pub(super) fn attach_queue(name: &str, interface: u32) -> io::Result<AsyncDevice> {
+    let queue = open_queue(name, true, false)?;
+    if queue.if_index()? != interface {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the ZeroTier TAP interface changed while attaching a queue",
+        ));
+    }
+    Ok(queue)
+}
+
+fn open_queue(name: &str, multi_queue: bool, exclusive: bool) -> io::Result<AsyncDevice> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/net/tun")?;
+    // SAFETY: All-zero bytes form a valid ifreq. The name comes from the
+    // validated legacy map or the fixed-length canonical name generator.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (slot, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
+        *slot = byte as libc::c_char;
+    }
+    let mut flags = libc::IFF_TAP | libc::IFF_NO_PI;
+    if multi_queue {
+        flags |= libc::IFF_MULTI_QUEUE;
+    }
+    if exclusive {
+        flags |= libc::IFF_TUN_EXCL;
+    }
+    request.ifr_ifru.ifru_flags = flags as libc::c_short;
+    // SAFETY: The descriptor is open and the kernel reads and writes this ifreq synchronously.
+    if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The owned descriptor is configured as a TAP with IFF_NO_PI and no VNET header.
+    unsafe { AsyncDevice::from_fd(file.into_raw_fd()) }
+}

@@ -26,6 +26,8 @@ sh tests/upstream-selftest.sh /path/to/zerotier-one-1.16.2.tar.gz
 
 The daemon uses `/dev/net/tun` and `CAP_NET_ADMIN` to create a Linux TAP interface for each authorized network. It reconciles assigned addresses, routes, and multicast subscriptions. `allowManaged` controls address and route installation, and `allowGlobal` opts into globally scoped prefixes. With `allowDefault` enabled, a controller-provided default route is installed as two `/1` routes while the node is online. Device-bound UDP can still use the physical default route, and more-specific LAN routes retain priority. Settings are stored in `networks.d/<network-id>.local.conf`. Use `--headless` for control-only operation without host interfaces.
 
+To migrate a local ZeroTier One state directory, stop the original daemon and start `rusttierd --state-dir <directory>`. The daemon uses the existing node identity, peer cache, network memberships, and local network settings. On Linux, it uses the original client's stable `zt…` names and honors available interface names recorded in `devicemap`. An occupied name is skipped. [ZeroTier network state files](https://docs.zerotier.com/config/#configuration-files)
+
 Set `settings.multicoreEnabled` to `true` in `local.conf` to run TAP I/O on a separate Rust thread pool. `settings.concurrency` sets the worker and per-interface queue count. It defaults to two when at least four CPUs are available, and one otherwise. With `settings.cpuPinningEnabled` set to `true`, the workers pin to distinct CPUs from the process's allowed CPU mask. The native node retains its dedicated owner thread. [Linux multiqueue TUN/TAP](https://docs.kernel.org/networking/tuntap.html#multiqueue-tuntap-interface)
 
 If public UDP traffic is unavailable for 60 seconds, the daemon can send IPv4 underlay packets through a TCP relay while continuing to try UDP. It switches back when public UDP traffic returns. Set `settings.allowTcpFallbackRelay` to `false` in the state directory's `local.conf` to disable fallback. Use `settings.tcpFallbackRelay` with an `IP/port` endpoint to select a relay, or set `settings.forceTcpRelay` to `true` to use TCP only. The relay uses ZeroTier's framed transport, and the protocol core still authenticates and encrypts overlay traffic. [ZeroTier TCP relay configuration](https://docs.zerotier.com/relay/)
@@ -137,6 +139,8 @@ Run it with `--bonding-loss` for the equivalent check with injected packet loss.
 Run it with `--diagnostics` to check the original CLI's diagnostic export from the Rust daemon and the Rust CLI's export from the original daemon. It verifies configured and effective status, peer-observed UDP addresses, and the physical and virtual interfaces. Use `--underlay-family 6` for IPv6.
 
 Pass `--multicore` to check two real TAP queues, worker affinity on the CPUs granted by `taskset`, and queue cleanup after leaving the network. This case needs at least three available CPUs.
+
+Pass `--state-migration` to start with the original daemon and hand its state directory to RustTier. The test checks the node identity, saved membership, managed address policy, legacy TAP name, and fallback when that name is occupied.
 
 Run it with `--config-api` to verify health, authenticated configuration updates, and socket changes and network connectivity after restarting both daemons.
 
