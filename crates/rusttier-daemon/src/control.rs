@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
+use crate::policy::{NetworkPolicies, PolicyUpdate};
 use crate::tap::{TapState, TapStates};
 
 type Result = std::result::Result<Json<Value>, StatusCode>;
@@ -24,9 +25,16 @@ struct Control {
     version: (i32, i32, i32),
     membership: Arc<Mutex<()>>,
     taps: TapStates,
+    policies: NetworkPolicies,
 }
 
-pub fn router(node: NodeHandle, token: &str, port: u16, taps: TapStates) -> Router {
+pub fn router(
+    node: NodeHandle,
+    token: &str,
+    port: u16,
+    taps: TapStates,
+    policies: NetworkPolicies,
+) -> Router {
     Router::new()
         .route("/status", get(status))
         .route("/peer", get(peers))
@@ -47,6 +55,7 @@ pub fn router(node: NodeHandle, token: &str, port: u16, taps: TapStates) -> Rout
             version: rusttier::core_version(),
             membership: Arc::new(Mutex::new(())),
             taps,
+            policies,
         })
 }
 
@@ -103,7 +112,7 @@ async fn networks(State(control): State<Control>) -> Result {
     Ok(Json(Value::Array(
         networks
             .into_iter()
-            .map(|network| network_json(network, &control.taps))
+            .map(|network| network_json(network, &control))
             .collect(),
     )))
 }
@@ -114,16 +123,17 @@ async fn network(State(control): State<Control>, Path(id): Path<String>) -> Resu
 
 async fn join(State(control): State<Control>, Path(id): Path<String>, body: Bytes) -> Result {
     let id = hex_id(&id, 16)?;
-    if !body.is_empty() {
-        let settings: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-        if !settings
-            .as_object()
-            .is_some_and(|settings| settings.is_empty())
-        {
+    let update = if body.is_empty() {
+        PolicyUpdate::default()
+    } else {
+        let value: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if !value.is_object() {
             return Err(StatusCode::BAD_REQUEST);
         }
-    }
+        serde_json::from_value(value).map_err(|_| StatusCode::BAD_REQUEST)?
+    };
     let _membership = control.membership.lock().await;
+    control.policies.update(id, update).map_err(policy_error)?;
     control.node.join(id).await.map_err(node_error)?;
     network_snapshot(&control, id).await
 }
@@ -138,6 +148,7 @@ async fn leave(State(control): State<Control>, Path(id): Path<String>) -> Result
         .map_err(node_error)?
         .is_some();
     control.node.leave(id).await.map_err(node_error)?;
+    control.policies.remove(id).map_err(policy_error)?;
     Ok(Json(if joined {
         json!({"result": true})
     } else {
@@ -151,7 +162,7 @@ async fn network_snapshot(control: &Control, id: u64) -> Result {
         .network(id)
         .await
         .map_err(node_error)?
-        .map(|config| Json(network_json(config, &control.taps)))
+        .map(|config| Json(network_json(config, control)))
         .ok_or(StatusCode::NOT_FOUND)
 }
 
@@ -167,7 +178,12 @@ fn node_error(error: rusttier::RuntimeError) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
 
-fn network_json(config: NetworkConfig, taps: &TapStates) -> Value {
+fn policy_error(error: std::io::Error) -> StatusCode {
+    eprintln!("rusttierd could not persist network settings: {error}");
+    StatusCode::INTERNAL_SERVER_ERROR
+}
+
+fn network_json(config: NetworkConfig, control: &Control) -> Value {
     let mut status = match config.status {
         NetworkStatus::RequestingConfiguration => "REQUESTING_CONFIGURATION",
         NetworkStatus::Ok => "OK",
@@ -181,7 +197,7 @@ fn network_json(config: NetworkConfig, taps: &TapStates) -> Value {
     let mut device = "-".to_owned();
     let mut port_error = config.port_error;
     if config.status == NetworkStatus::Ok {
-        match taps.get(config.id) {
+        match control.taps.get(config.id) {
             Some(TapState::Ready(name)) => device = name,
             Some(TapState::Failed(error)) => {
                 status = "PORT_ERROR";
@@ -191,6 +207,7 @@ fn network_json(config: NetworkConfig, taps: &TapStates) -> Value {
         }
     }
     let [a, b, c, d, e, f] = config.mac;
+    let policy = control.policies.get(config.id);
     let mut value = json!({
         "id": format!("{:016x}", config.id),
         "nwid": format!("{:016x}", config.id),
@@ -205,6 +222,10 @@ fn network_json(config: NetworkConfig, taps: &TapStates) -> Value {
         "portError": port_error,
         "netconfRevision": config.revision,
         "portDeviceName": device,
+        "allowManaged": policy.managed,
+        "allowGlobal": policy.global,
+        "allowDefault": policy.default_route,
+        "allowDNS": policy.dns,
         "assignedAddresses": config.assigned_addresses.into_iter().map(prefix).collect::<Vec<_>>(),
         "routes": config.routes.into_iter().map(|route| json!({
             "target": prefix(route.target), "via": route.via, "flags": route.flags, "metric": route.metric,
@@ -317,7 +338,8 @@ mod tests {
             .await
             .unwrap();
         let node = runtime.handle();
-        let app = router(node.clone(), TOKEN, 9993, TapStates::default());
+        let policies = NetworkPolicies::open(dir.path()).unwrap();
+        let app = router(node.clone(), TOKEN, 9993, TapStates::default(), policies);
 
         for candidate in [None, Some("baaaaaaaaaaaaaaaaaaaaaaa")] {
             let mut request = Request::builder().method("POST").uri(NETWORK);
@@ -342,7 +364,7 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            call(&app, "POST", NETWORK, "{\"allowDefault\":true}")
+            call(&app, "POST", NETWORK, "{\"allowDefault\":\"true\"}")
                 .await
                 .0,
             StatusCode::BAD_REQUEST

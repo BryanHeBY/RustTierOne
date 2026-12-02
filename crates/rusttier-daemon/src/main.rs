@@ -1,4 +1,6 @@
 mod control;
+mod policy;
+mod routes;
 mod tap;
 
 use std::error::Error;
@@ -44,6 +46,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .map_err(|error| format!("could not open /dev/net/tun: {error}"))?;
     }
     let store = DirectoryStateStore::open(&options.state_dir)?;
+    let policies = policy::NetworkPolicies::open(&options.state_dir)?;
     let port_path = options.state_dir.join(PORT_FILE);
     match fs::remove_file(&port_path) {
         Ok(()) => {}
@@ -60,9 +63,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let runtime = NodeRuntime::start(store, UdpTransport(udp), NodeOptions::default()).await?;
     let taps = tap::TapStates::default();
-    let app = control::router(runtime.handle(), &token, port, taps.clone());
+    let app = control::router(
+        runtime.handle(),
+        &token,
+        port,
+        taps.clone(),
+        policies.clone(),
+    );
     write_private(&port_path, port.to_string().as_bytes())?;
-    let tap_task = (!options.headless).then(|| tokio::spawn(tap::run(runtime.handle(), taps)));
+    let tap_task =
+        (!options.headless).then(|| tokio::spawn(tap::run(runtime.handle(), taps, policies)));
 
     let server = axum::serve(http, app).with_graceful_shutdown(async move {
         tokio::select! {
@@ -120,9 +130,10 @@ fn load_or_create_token(path: &Path) -> io::Result<String> {
 }
 
 fn write_private(path: &Path, value: &[u8]) -> io::Result<()> {
-    let mut staging = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    let parent = path.parent().unwrap();
+    let mut staging = tempfile::NamedTempFile::new_in(parent)?;
     staging.write_all(value)?;
     staging.as_file().sync_all()?;
     staging.persist(path)?;
-    Ok(())
+    fs::File::open(parent)?.sync_all()
 }

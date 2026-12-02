@@ -5,9 +5,13 @@ use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use rusttier::{AddressPrefix, FramePort, NetworkConfig, NetworkStatus, NodeHandle, OwnedFrame};
+use ipnet::IpNet;
+use rusttier::{FramePort, NetworkConfig, NetworkStatus, NodeHandle, OwnedFrame};
 use tokio::task::{AbortHandle, JoinSet};
 use tun_rs::{AsyncDevice, DeviceBuilder, Layer};
+
+use crate::policy::{NetworkPolicies, NetworkPolicy};
+use crate::routes::ManagedRoutes;
 
 const HEADER_LEN: usize = 14;
 
@@ -34,7 +38,7 @@ impl TapStates {
     }
 }
 
-pub async fn run(node: NodeHandle, states: TapStates) {
+pub async fn run(node: NodeHandle, states: TapStates, policies: NetworkPolicies) {
     let mut membership = node.memberships();
     let mut tasks = JoinSet::new();
     let mut handles: HashMap<u64, AbortHandle> = HashMap::new();
@@ -50,7 +54,12 @@ pub async fn run(node: NodeHandle, states: TapStates) {
         });
         for network in networks {
             handles.entry(network).or_insert_with(|| {
-                tasks.spawn(serve_network(node.clone(), network, states.clone()))
+                tasks.spawn(serve_network(
+                    node.clone(),
+                    network,
+                    states.clone(),
+                    policies.clone(),
+                ))
             });
         }
         tokio::select! {
@@ -68,10 +77,15 @@ pub async fn run(node: NodeHandle, states: TapStates) {
     }
 }
 
-async fn serve_network(node: NodeHandle, network: u64, states: TapStates) {
+async fn serve_network(
+    node: NodeHandle,
+    network: u64,
+    states: TapStates,
+    policies: NetworkPolicies,
+) {
     loop {
         let result = match node.frame_port(network).await {
-            Ok(mut port) => run_port(&mut port, network, &states).await,
+            Ok(mut port) => run_port(&mut port, network, &states, &policies).await,
             Err(error) => Err(io::Error::other(error)),
         };
         if let Err(error) = result {
@@ -89,9 +103,14 @@ async fn serve_network(node: NodeHandle, network: u64, states: TapStates) {
 
 type MulticastGroup = ([u8; 6], u32);
 
-async fn run_port(port: &mut FramePort, network: u64, states: &TapStates) -> io::Result<()> {
+async fn run_port(
+    port: &mut FramePort,
+    network: u64,
+    states: &TapStates,
+    policies: &NetworkPolicies,
+) -> io::Result<()> {
     let mut subscriptions = BTreeSet::new();
-    let result = bridge(port, network, states, &mut subscriptions).await;
+    let result = bridge(port, network, states, policies, &mut subscriptions).await;
     for (mac, adi) in subscriptions {
         let _ = port.multicast(mac, adi, false).await;
     }
@@ -102,16 +121,28 @@ async fn bridge(
     port: &mut FramePort,
     network: u64,
     states: &TapStates,
+    policies: &NetworkPolicies,
     subscriptions: &mut BTreeSet<MulticastGroup>,
 ) -> io::Result<()> {
     let mut configuration = port.configuration();
+    let mut policy_updates = policies.subscribe();
     let mut tap = None;
     let mut buffer = vec![0; 65_536];
     let mut scan = tokio::time::interval(Duration::from_secs(1));
+    let mut route_retry = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    route_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         let config = configuration.borrow_and_update().clone();
         let Some(config) = config else { return Ok(()) };
+        let policy = policy_updates
+            .borrow_and_update()
+            .get(&network)
+            .cloned()
+            .unwrap_or_default();
         if config.status != NetworkStatus::Ok {
             tap = None;
             states.remove(network);
@@ -125,7 +156,8 @@ async fn bridge(
             tap = Some(Tap::open(&config)?);
         }
         let tap = tap.as_mut().unwrap();
-        tap.apply(&config)?;
+        tap.apply(&config, &policy)?;
+        tap.apply_routes(&config, &policy).await?;
         sync_groups(port, subscriptions, tap.groups()?).await?;
         states.set(network, TapState::Ready(tap.name.clone()));
 
@@ -137,6 +169,7 @@ async fn bridge(
                     }
                     break;
                 }
+                _ = policy_updates.changed() => break,
                 size = tap.device.recv(&mut buffer) => {
                     let size = size?;
                     if size == 0 {
@@ -155,6 +188,7 @@ async fn bridge(
                     }
                 }
                 _ = scan.tick() => sync_groups(port, subscriptions, tap.groups()?).await?,
+                _ = route_retry.tick() => tap.apply_routes(&config, &policy).await?,
             }
         }
     }
@@ -166,6 +200,7 @@ struct Tap {
     mac: [u8; 6],
     mtu: u16,
     addresses: BTreeSet<(IpAddr, u8)>,
+    routes: ManagedRoutes,
 }
 
 impl Tap {
@@ -179,16 +214,18 @@ impl Tap {
             .mtu(mtu)
             .build_async()?;
         let name = device.name()?;
+        let routes = ManagedRoutes::new(device.if_index()?)?;
         Ok(Self {
             device,
             name,
             mac: config.mac,
             mtu,
             addresses: BTreeSet::new(),
+            routes,
         })
     }
 
-    fn apply(&mut self, config: &NetworkConfig) -> io::Result<()> {
+    fn apply(&mut self, config: &NetworkConfig, policy: &NetworkPolicy) -> io::Result<()> {
         let mtu = validate_mtu(config.mtu)?;
         if mtu != self.mtu {
             self.device.set_mtu(mtu)?;
@@ -203,7 +240,11 @@ impl Tap {
         let addresses = config
             .assigned_addresses
             .iter()
-            .filter(|prefix| allows_address(prefix))
+            .filter(|prefix| {
+                prefix.prefix_len != 0
+                    && IpNet::new(prefix.address, prefix.prefix_len)
+                        .is_ok_and(|network| policy.allows(network))
+            })
             .map(|prefix| (prefix.address, prefix.prefix_len))
             .collect::<BTreeSet<_>>();
         let removed_ips: BTreeSet<_> = self
@@ -224,6 +265,22 @@ impl Tap {
             }
         }
         self.addresses = addresses;
+        Ok(())
+    }
+
+    async fn apply_routes(
+        &mut self,
+        config: &NetworkConfig,
+        policy: &NetworkPolicy,
+    ) -> io::Result<()> {
+        let addresses = if config.routes.is_empty() {
+            Vec::new()
+        } else {
+            self.device.addresses()?
+        };
+        self.routes
+            .apply(config, policy, &self.addresses, &addresses)
+            .await;
         Ok(())
     }
 
@@ -259,30 +316,6 @@ fn validate_mtu(mtu: u32) -> io::Result<u16> {
         ));
     }
     Ok(mtu as u16)
-}
-
-fn allows_address(prefix: &AddressPrefix) -> bool {
-    match prefix.address {
-        IpAddr::V4(ip) => {
-            let network = u32::from(ip);
-            // Include private, shared, documentation, and benchmark ranges used by managed networks.
-            const RANGES: [([u8; 4], u8); 8] = [
-                ([10, 0, 0, 0], 8),
-                ([100, 64, 0, 0], 10),
-                ([172, 16, 0, 0], 12),
-                ([192, 0, 2, 0], 24),
-                ([192, 168, 0, 0], 16),
-                ([198, 18, 0, 0], 15),
-                ([198, 51, 100, 0], 24),
-                ([203, 0, 113, 0], 24),
-            ];
-            RANGES.into_iter().any(|(range, len)| {
-                let mask = u32::MAX << (32 - len);
-                prefix.prefix_len >= len && network & mask == u32::from_be_bytes(range)
-            })
-        }
-        IpAddr::V6(ip) => ip.is_unique_local() && prefix.prefix_len >= 7,
-    }
 }
 
 fn resolution_group(address: IpAddr) -> MulticastGroup {
@@ -358,8 +391,8 @@ mod tests {
     use std::future::pending;
 
     use rusttier::{
-        DirectoryStateStore, IncomingPacket, NodeOptions, NodeRuntime, OutgoingPacket,
-        WireTransport,
+        AddressPrefix, DirectoryStateStore, IncomingPacket, ManagedDns, ManagedRoute, NodeOptions,
+        NodeRuntime, OutgoingPacket, WireTransport,
     };
 
     use super::*;
@@ -380,23 +413,13 @@ mod tests {
     }
 
     #[test]
-    fn address_and_multicast_inputs_match_linux_port_semantics() {
-        let address = |address: &str, prefix_len| AddressPrefix {
-            address: address.parse().unwrap(),
-            prefix_len,
-        };
-        assert!(allows_address(&address("10.12.34.56", 8)));
-        assert!(!allows_address(&address("10.12.34.56", 7)));
-        assert!(allows_address(&address("100.64.1.1", 24)));
-        assert!(allows_address(&address("fd12::12:3456", 64)));
-        assert!(!allows_address(&address("2001:4860::1", 64)));
-        assert!(!allows_address(&address("127.0.0.1", 32)));
+    fn multicast_inputs_match_linux_port_semantics() {
         assert_eq!(
-            resolution_group(address("10.12.34.56", 8).address),
+            resolution_group("10.12.34.56".parse().unwrap()),
             ([0xff; 6], 0x0a0c2238)
         );
         assert_eq!(
-            resolution_group(address("fd12::12:3456", 64).address),
+            resolution_group("fd12::12:3456".parse().unwrap()),
             ([0x33, 0x33, 0xff, 0x12, 0x34, 0x56], 0)
         );
         let devices = "2 rt0 1 0 333300000001\n3 rt1 2 0 01005e000001\n2 rt0 1 0 +33300000001";
@@ -404,6 +427,95 @@ mod tests {
             device_groups(devices, "rt0").collect::<Vec<_>>(),
             [([0x33, 0x33, 0, 0, 0, 1], 0)]
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires /dev/net/tun and CAP_NET_ADMIN in an isolated Linux network namespace"]
+    async fn kernel_managed_routes_are_reconciled() {
+        use route_manager::AsyncRouteManager;
+
+        let prefix = |ip: &str, prefix_len| AddressPrefix {
+            address: ip.parse().unwrap(),
+            prefix_len,
+        };
+        let mut config = NetworkConfig {
+            id: 1,
+            mac: [2, 0, 1, 2, 3, 4],
+            name: "route test".into(),
+            status: NetworkStatus::Ok,
+            public: false,
+            mtu: 1500,
+            dhcp: false,
+            bridge: false,
+            broadcast_enabled: true,
+            port_error: 0,
+            revision: 1,
+            assigned_addresses: vec![prefix("10.219.2.1", 24), prefix("fd18:1234::12", 64)],
+            routes: vec![
+                ManagedRoute {
+                    target: prefix("192.168.229.38", 24),
+                    via: Some("10.219.2.254".parse().unwrap()),
+                    metric: 71,
+                    flags: 0,
+                },
+                ManagedRoute {
+                    target: prefix("fd18:4321::", 64),
+                    via: None,
+                    metric: 72,
+                    flags: 0,
+                },
+                ManagedRoute {
+                    target: prefix("8.8.8.0", 24),
+                    via: None,
+                    metric: 73,
+                    flags: 0,
+                },
+            ],
+            dns: ManagedDns {
+                domain: String::new(),
+                servers: Vec::new(),
+            },
+            authentication_url: String::new(),
+        };
+        let policy = NetworkPolicy::default();
+        let mut tap = Tap::open(&config).unwrap();
+        let index = tap.device.if_index().unwrap();
+        let mut manager = AsyncRouteManager::new().unwrap();
+        tap.apply(&config, &policy).unwrap();
+        tap.apply_routes(&config, &policy).await.unwrap();
+        let routes = manager.list().await.unwrap();
+        let installed = |metric, routes: &[route_manager::Route]| {
+            routes
+                .iter()
+                .any(|route| route.if_index() == Some(index) && route.metric() == Some(metric))
+        };
+        assert!(routes.iter().any(|route| route.if_index() == Some(index)
+            && route.destination() == "192.168.229.0".parse::<IpAddr>().unwrap()
+            && route.gateway() == Some("10.219.2.254".parse().unwrap())
+            && route.metric() == Some(71)));
+        assert!(installed(72, &routes));
+        assert!(!installed(73, &routes));
+
+        let external = route_manager::Route::new("192.168.230.0".parse().unwrap(), 24)
+            .with_table(libc::RT_TABLE_MAIN)
+            .with_if_index(index)
+            .with_metric(174);
+        manager.add(&external).await.unwrap();
+        config.routes[0].via = Some("10.219.2.253".parse().unwrap());
+        config.routes.remove(1);
+        tap.apply_routes(&config, &policy).await.unwrap();
+        let routes = manager.list().await.unwrap();
+        assert!(routes.iter().any(|route| route.if_index() == Some(index)
+            && route.gateway() == Some("10.219.2.253".parse().unwrap())
+            && route.metric() == Some(71)));
+        assert!(!installed(72, &routes));
+        assert!(installed(174, &routes));
+
+        config.routes.clear();
+        tap.apply_routes(&config, &policy).await.unwrap();
+        let routes = manager.list().await.unwrap();
+        assert!(!installed(71, &routes));
+        assert!(installed(174, &routes));
     }
 
     struct Detached;
@@ -428,7 +540,8 @@ mod tests {
             .unwrap();
         let node = runtime.handle();
         let states = TapStates::default();
-        let task = tokio::spawn(run(node.clone(), states.clone()));
+        let policies = NetworkPolicies::open(directory.path()).unwrap();
+        let task = tokio::spawn(run(node.clone(), states.clone(), policies));
         let network = 0xff0a000000000001;
 
         // The native core gives this ad-hoc network an IPv4 /8 and a 6plane address locally.

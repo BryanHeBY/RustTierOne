@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -57,6 +58,18 @@ enum Command {
         #[arg(value_parser = hex_id::<16>)]
         id: String,
     },
+    /// Read a property of a joined network.
+    Get {
+        #[arg(value_parser = hex_id::<16>)]
+        id: String,
+        property: String,
+    },
+    /// Set allowManaged, allowGlobal, allowDefault, or allowDNS for a network.
+    Set {
+        #[arg(value_parser = hex_id::<16>)]
+        id: String,
+        setting: NetworkSetting,
+    },
     /// Request membership in a virtual network.
     Join {
         #[arg(value_parser = hex_id::<16>)]
@@ -67,6 +80,30 @@ enum Command {
         #[arg(value_parser = hex_id::<16>)]
         id: String,
     },
+}
+
+#[derive(Clone)]
+struct NetworkSetting {
+    property: &'static str,
+    value: bool,
+}
+
+impl FromStr for NetworkSetting {
+    type Err = &'static str;
+
+    fn from_str(setting: &str) -> Result<Self, Self::Err> {
+        let (property, value) = setting.split_once('=').ok_or("expected PROPERTY=VALUE")?;
+        let property = ["allowManaged", "allowGlobal", "allowDefault", "allowDNS"]
+            .into_iter()
+            .find(|&name| name == property)
+            .ok_or("unknown network setting")?;
+        let value = match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "t" => true,
+            "0" | "false" | "f" => false,
+            _ => return Err("expected true, false, 1, or 0"),
+        };
+        Ok(Self { property, value })
+    }
 }
 
 fn hex_id<const DIGITS: usize>(id: &str) -> Result<String, String> {
@@ -115,8 +152,10 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         Command::ListPeers => (Method::GET, "/peer".into()),
         Command::Peer { id } => (Method::GET, format!("/peer/{id}")),
         Command::ListNetworks => (Method::GET, "/network".into()),
-        Command::Network { id } => (Method::GET, format!("/network/{id}")),
-        Command::Join { id } => (Method::POST, format!("/network/{id}")),
+        Command::Network { id } | Command::Get { id, .. } => {
+            (Method::GET, format!("/network/{id}"))
+        }
+        Command::Join { id } | Command::Set { id, .. } => (Method::POST, format!("/network/{id}")),
         Command::Leave { id } => (Method::DELETE, format!("/network/{id}")),
     };
     let mut builder = Request::builder()
@@ -124,7 +163,12 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         .header("x-zt1-auth", auth);
     let payload = if method == Method::POST {
         builder = builder.header(CONTENT_TYPE, "application/json");
-        Bytes::from_static(b"{}")
+        match &options.command {
+            Command::Set { setting, .. } => Bytes::from(serde_json::to_vec(
+                &serde_json::json!({ (setting.property): setting.value }),
+            )?),
+            _ => Bytes::from_static(b"{}"),
+        }
     } else {
         Bytes::new()
     };
@@ -159,7 +203,18 @@ fn print_response(
     json: bool,
     response: &Value,
 ) -> Result<(), Box<dyn Error>> {
-    if json || matches!(command, Command::Peer { .. } | Command::Network { .. }) {
+    let response = match &command {
+        Command::Get { property, .. } => response
+            .get(property)
+            .ok_or_else(|| format!("unknown network property {property}"))?,
+        _ => response,
+    };
+    if json
+        || matches!(
+            command,
+            Command::Peer { .. } | Command::Network { .. } | Command::Set { .. }
+        )
+    {
         serde_json::to_writer_pretty(&mut *out, response)?;
         writeln!(out)?;
         return Ok(());
@@ -238,6 +293,13 @@ fn print_response(
             }
         }
         Command::Join { id } => writeln!(out, "Join requested for {id}")?,
+        Command::Get { .. } => {
+            if response.is_string() {
+                writeln!(out, "{}", field(response))?;
+            } else {
+                writeln!(out, "{response}")?;
+            }
+        }
         Command::Leave { id } => {
             if response["result"].as_bool() == Some(true) {
                 writeln!(out, "Left {id}")?;
@@ -245,7 +307,7 @@ fn print_response(
                 writeln!(out, "No membership for {id}")?;
             }
         }
-        Command::Peer { .. } | Command::Network { .. } => unreachable!(),
+        Command::Peer { .. } | Command::Network { .. } | Command::Set { .. } => unreachable!(),
     }
     Ok(())
 }

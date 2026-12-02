@@ -180,6 +180,11 @@ def ping(source, destination):
     return run(*source.prefix, "ping", f"-{version}", "-c1", "-W1", destination, check=False).returncode == 0
 
 
+def interface_addresses(node, device):
+    entries = json.loads(run(*node.prefix, "ip", "-j", "address", "show", "dev", device).stdout)
+    return {entry["local"] for link in entries for entry in link.get("addr_info", [])}
+
+
 def tcp_round_trip(source, destination, address):
     server = subprocess.Popen([*destination.prefix, sys.executable, "-c", TCP_SERVER, address],
                               stdout=subprocess.PIPE, text=True)
@@ -243,12 +248,21 @@ def test(directory, args, cleanup, nodes):
     until("upstream direct path", lambda: (preferred_path(stock, info[rust]["address"]) or "").startswith(f"{RUST_IP}/"))
     tcp_round_trip(rust, stock, addresses[stock][4])
     tcp_round_trip(stock, rust, addresses[rust][6])
+    rust_device = ports[rust]["portDeviceName"]
+    assigned = set(addresses[rust].values())
+    rust.command("set", network, "allowManaged=false")
+    until("managed addresses removed", lambda: assigned.isdisjoint(interface_addresses(rust, rust_device)))
+    run(*rust.prefix, stock_cli, f"-D{rust.home}", "set", network, "allowManaged=true")
+    until("managed addresses restored", lambda: assigned.issubset(interface_addresses(rust, rust_device)))
+    if rust.command("get", network, "allowManaged").stdout.strip() != "true":
+        raise RuntimeError("the Rust and upstream CLIs disagree on network settings")
+    until("IPv4 connectivity restored", lambda: ping(rust, addresses[stock][4]))
     for node, port in ports.items():
         node.command("leave", network)
         until(f"{node.home.name} TAP cleanup", lambda: run(
             *node.prefix, "ip", "link", "show", "dev", port["portDeviceName"], check=False,
         ).returncode != 0)
-    print(f"RustTierOne and ZeroTier One {UPSTREAM_VERSION} passed direct IPv4/IPv6 ICMP, TCP round trips, and TAP cleanup")
+    print(f"RustTierOne and ZeroTier One {UPSTREAM_VERSION} passed direct IPv4/IPv6 ICMP, TCP round trips, policy changes, and TAP cleanup")
 
 
 def main():
