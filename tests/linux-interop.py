@@ -820,6 +820,38 @@ def exchange_multicast(rust, stock, rust_device, stock_device, rust_addresses, s
         group_round_trip(rust, rust_device, rust_addresses[family], stock, stock_device, to_stock)
 
 
+def test_multicast_subscriptions(rust, stock, network, ports, addresses):
+    path = f"/network/{network}"
+    for node in (rust, stock):
+        for snapshot in (ports[node], node.request(path)):
+            groups = snapshot.get("multicastSubscriptions")
+            if not isinstance(groups, list) or any(set(group) != {"mac", "adi"} for group in groups):
+                raise RuntimeError(f"{node.label} omitted the native multicast subscription schema")
+
+    def subscriptions():
+        detail = rust.request(path)["multicastSubscriptions"]
+        listing = next(entry for entry in rust.request("listnetworks") if entry["nwid"] == network)
+        return detail, listing["multicastSubscriptions"]
+
+    arp = {"mac": "ff:ff:ff:ff:ff:ff", "adi": int(ipaddress.IPv4Address(addresses[rust][4]))}
+    until("IPv4 address-resolution subscription", lambda: all(arp in groups for groups in subscriptions()))
+    device = ports[rust]["portDeviceName"]
+    for address, mac in (("239.192.66.77", "01:00:5e:40:42:4d"), ("ff15::1977", "33:33:00:00:19:77")):
+        expected = {"mac": mac, "adi": 0}
+        with subprocess.Popen([*rust.prefix, sys.executable, "-c", GROUP_RECEIVER, device, address],
+                              stdout=subprocess.PIPE, text=True) as receiver:
+            try:
+                if not select.select([receiver.stdout], [], [], 5)[0] or not receiver.stdout.readline().strip().isdigit():
+                    raise RuntimeError(f"the multicast socket for {address} did not start")
+                until(f"the API to report the subscription for {address}",
+                      lambda: all(expected in groups for groups in subscriptions()))
+            finally:
+                stop(receiver)
+        until(f"the API to remove the subscription for {address}",
+              lambda: all(expected not in groups for groups in subscriptions()))
+    print("The Rust network API reported live IPv4 and IPv6 multicast changes and the ARP ADI", flush=True)
+
+
 def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, underlay):
     for node in (root, stock):
         until(f"{node.label} management API", lambda: node.request("info"))
@@ -3822,6 +3854,7 @@ def test(directory, args, cleanup, nodes):
     rust_device = ports[rust]["portDeviceName"]
     exchange_multicast(rust, stock, rust_device, ports[stock]["portDeviceName"], addresses[rust], addresses[stock])
     print("The Rust and stock TAP devices exchanged IPv4 and IPv6 UDP multicast", flush=True)
+    test_multicast_subscriptions(rust, stock, network, ports, addresses)
     assigned = set(addresses[rust].values())
     rust.command("set", network, "allowManaged=false")
     until("managed addresses removed", lambda: assigned.isdisjoint(interface_addresses(rust, rust_device)))

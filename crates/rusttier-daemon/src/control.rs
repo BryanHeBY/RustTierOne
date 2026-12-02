@@ -526,12 +526,11 @@ fn network_json(config: NetworkConfig, control: &Control) -> Value {
             None => {}
         }
     }
-    let [a, b, c, d, e, f] = config.mac;
     let policy = control.policies.get(config.id);
     let mut value = json!({
         "id": format!("{:016x}", config.id),
         "nwid": format!("{:016x}", config.id),
-        "mac": format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"),
+        "mac": mac_text(config.mac),
         "name": config.name,
         "status": status,
         "type": if config.public { "PUBLIC" } else { "PRIVATE" },
@@ -550,6 +549,9 @@ fn network_json(config: NetworkConfig, control: &Control) -> Value {
         "routes": config.routes.into_iter().map(|route| json!({
             "target": prefix(route.target), "via": route.via, "flags": route.flags, "metric": route.metric,
         })).collect::<Vec<_>>(),
+        "multicastSubscriptions": config.multicast_subscriptions.into_iter().map(|subscription| json!({
+            "mac": mac_text(subscription.mac), "adi": subscription.adi,
+        })).collect::<Vec<_>>(),
         "dns": {"domain": config.dns.domain, "servers": config.dns.servers},
     });
     if let Some(sso) = config.sso {
@@ -558,6 +560,10 @@ fn network_json(config: NetworkConfig, control: &Control) -> Value {
         value["authenticationExpiryTime"] = login.expires_at_ms.unwrap_or(sso.expires_at_ms).into();
     }
     value
+}
+
+fn mac_text([a, b, c, d, e, f]: [u8; 6]) -> String {
+    format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}")
 }
 
 fn prefix(value: AddressPrefix) -> String {

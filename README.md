@@ -168,6 +168,8 @@ cargo run --bin rusttierctl -- -D ./node-state listnetworks --json
 
 Use `rusttierctl --help` for peer queries and membership commands. `listpeers` prints the ZeroTier text columns and appends send and receive ages to the preferred endpoint. `peers` shows the ages in separate columns with the direct or relay state. Ages are in milliseconds, and `-1` means the timestamp is unavailable. `listnetworks` includes the virtual MAC and assigned addresses. Use `-j` for JSON output. Both `rusttierctl` and the ZeroTier One 1.16.2 CLI can run these commands with `-D./node-state`. The HTTP API uses the `X-ZT1-Auth` header.
 
+`GET /network` and `GET /network/<id>` include the current `multicastSubscriptions` array. Each entry reports a `mac` and numeric `adi`. For IPv4 ARP groups, the ADI distinguishes subscriptions that share the broadcast MAC. Embedded hosts can read the same snapshot through `NetworkConfig::multicast_subscriptions`.
+
 Use `-H <ip>` to select an IPv4 or IPv6 management address, `-p <port>` to override the port, and `-T <token>` to override `authtoken.secret`. The switches also accept attached values such as `-H::1` and `-p9993`. A path such as `/config` or `/metrics` in place of a named command issues a GET and writes the response body directly to stdout. [ZeroTier CLI reference](https://docs.zerotier.com/cli/)
 
 For delegated CLI access on Linux, store the copied management token in `~/.zeroTierOneAuthToken` with mode 0600. `rusttierctl` uses it when the state directory's `authtoken.secret` is empty, missing, or inaccessible. The selected daemon's port file must still be readable unless `-p` supplies its port. [ZeroTier One 1.16.2 CLI manual](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/doc/zerotier-cli.1.md)

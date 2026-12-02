@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rusttier::{
-    AddressPrefix, DirectoryStateStore, IncomingPacket, NetworkStatus, NodeOptions, NodeRuntime,
-    OutgoingPacket, OwnedFrame, PeerRole, RuntimeError, StateKey, StateStore, TransportMetrics,
-    WireTransport, export_metrics,
+    AddressPrefix, DirectoryStateStore, IncomingPacket, MulticastSubscription, NetworkStatus,
+    NodeOptions, NodeRuntime, OutgoingPacket, OwnedFrame, PeerRole, RuntimeError, StateKey,
+    StateStore, TransportMetrics, WireTransport, export_metrics,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
@@ -278,16 +278,41 @@ async fn ip_port_replaces_multicast_groups_and_retains_shared_mac_membership() {
     let ipv4 = "239.192.66.43".parse().unwrap();
     let alias = "239.64.66.43".parse().unwrap();
     let ipv6 = "ff15::1942".parse().unwrap();
+    let v4_group = MulticastSubscription {
+        mac: [1, 0, 0x5e, 0x40, 0x42, 0x2b],
+        adi: 0,
+    };
+    let v6_group = MulticastSubscription {
+        mac: [0x33, 0x33, 0, 0, 0x19, 0x42],
+        adi: 0,
+    };
+    let subscriptions = async || {
+        node.network(network)
+            .await
+            .unwrap()
+            .unwrap()
+            .multicast_subscriptions
+    };
     sender
         .set_multicast_groups(BTreeSet::from([ipv4, alias, ipv6]))
         .await
         .unwrap();
     assert_eq!(count(), baseline + 2);
+    let groups = subscriptions().await;
+    assert_eq!(groups.iter().filter(|group| **group == v4_group).count(), 1);
+    assert!(groups.contains(&v6_group));
+    assert_eq!(
+        node.networks().await.unwrap()[0].multicast_subscriptions,
+        groups
+    );
     sender
         .set_multicast_groups(BTreeSet::from([alias]))
         .await
         .unwrap();
     assert_eq!(count(), baseline + 1);
+    let groups = subscriptions().await;
+    assert!(groups.contains(&v4_group));
+    assert!(!groups.contains(&v6_group));
     let invalid = "127.0.0.1".parse().unwrap();
     assert_eq!(
         sender
@@ -300,6 +325,7 @@ async fn ip_port_replaces_multicast_groups_and_retains_shared_mac_membership() {
     assert_eq!(count(), baseline + 1);
     sender.set_multicast_groups(BTreeSet::new()).await.unwrap();
     assert_eq!(count(), baseline);
+    assert!(!subscriptions().await.contains(&v4_group));
     port.shutdown().await.unwrap();
     runtime.shutdown().await.unwrap();
 }

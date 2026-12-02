@@ -161,6 +161,14 @@ pub struct ManagedDns {
     pub servers: Vec<IpAddr>,
 }
 
+/// A multicast group subscribed by this node on a virtual network.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MulticastSubscription {
+    pub mac: [u8; 6],
+    /// Additional distinguishing information, usually zero except for IPv4 ARP groups.
+    pub adi: u32,
+}
+
 /// Authentication data supplied by the network controller.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkSso {
@@ -204,6 +212,8 @@ pub struct NetworkConfig {
     pub revision: u64,
     pub assigned_addresses: Vec<AddressPrefix>,
     pub routes: Vec<ManagedRoute>,
+    /// The node's local multicast subscriptions reported by the native snapshot.
+    pub multicast_subscriptions: Vec<MulticastSubscription>,
     pub dns: ManagedDns,
     pub authentication_url: String,
     pub sso: Option<NetworkSso>,
@@ -213,6 +223,7 @@ impl NetworkConfig {
     pub(crate) fn from_native(config: &ffi::ZT_VirtualNetworkConfig) -> Self {
         let addresses = &config.assignedAddresses;
         let routes = &config.routes;
+        let subscriptions = &config.multicastSubscriptions;
         Self {
             id: config.nwid,
             mac: decode_mac(config.mac),
@@ -239,6 +250,15 @@ impl NetworkConfig {
                         flags: route.flags,
                         metric: route.metric,
                     })
+                })
+                .collect(),
+            multicast_subscriptions: subscriptions[..subscriptions
+                .len()
+                .min(config.multicastSubscriptionCount as usize)]
+                .iter()
+                .map(|subscription| MulticastSubscription {
+                    mac: decode_mac(subscription.mac),
+                    adi: subscription.adi,
                 })
                 .collect(),
             dns: ManagedDns {

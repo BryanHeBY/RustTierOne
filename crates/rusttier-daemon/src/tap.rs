@@ -561,6 +561,7 @@ mod tests {
                     flags: 0,
                 },
             ],
+            multicast_subscriptions: Vec::new(),
             dns: ManagedDns {
                 domain: String::new(),
                 servers: Vec::new(),

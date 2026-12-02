@@ -999,6 +999,7 @@ mod tests {
             revision: 1,
             assigned_addresses: Vec::new(),
             routes: Vec::new(),
+            multicast_subscriptions: Vec::new(),
             dns: ManagedDns {
                 domain: String::new(),
                 servers: Vec::new(),
