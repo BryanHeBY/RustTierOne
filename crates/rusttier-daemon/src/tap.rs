@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -35,15 +35,15 @@ pub enum TapState {
 pub struct TapStates {
     states: Arc<RwLock<HashMap<u64, TapState>>>,
     interfaces: Arc<RwLock<HashMap<u32, Vec<IpNet>>>>,
-    legacy_names: Arc<HashMap<u64, String>>,
+    devicemap: Option<Arc<PathBuf>>,
 }
 
 impl TapStates {
-    pub fn open(home: &Path) -> io::Result<Self> {
-        Ok(Self {
-            legacy_names: Arc::new(device::legacy_names(home)?),
+    pub fn new(home: &Path) -> Self {
+        Self {
+            devicemap: Some(Arc::new(home.join("devicemap"))),
             ..Self::default()
-        })
+        }
     }
 
     pub fn get(&self, network: u64) -> Option<TapState> {
@@ -315,8 +315,13 @@ struct Tap {
 impl Tap {
     fn open(config: &NetworkConfig, states: &TapStates, multi_queue: bool) -> io::Result<Self> {
         let mtu = validate_mtu(config.mtu)?;
-        let legacy = states.legacy_names.get(&config.id).map(String::as_str);
-        let (name, device) = device::create(config.id, legacy, multi_queue)?;
+        let legacy = states.devicemap.as_deref().and_then(|path| {
+            device::legacy_name(path, config.id).unwrap_or_else(|error| {
+                eprintln!("rusttierd could not read {}: {error}", path.display());
+                None
+            })
+        });
+        let (name, device) = device::create(config.id, legacy.as_deref(), multi_queue)?;
         device.set_mtu(mtu)?;
         device.set_mac_address(config.mac)?;
         device.enabled(true)?;

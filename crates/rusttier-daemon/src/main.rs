@@ -302,7 +302,7 @@ async fn run_session(
     let taps = if options.headless {
         tap::TapStates::default()
     } else {
-        tap::TapStates::open(home)?
+        tap::TapStates::new(home)
     };
     let BoundService {
         interfaces,

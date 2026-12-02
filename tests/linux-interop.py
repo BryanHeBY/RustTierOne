@@ -465,7 +465,13 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     peer_id = stock.request("info")["address"]
     peer_cache = migrating.home / "peers.d" / f"{peer_id}.peer"
     devicemap = migrating.home / "devicemap"
-    devicemap.write_text(f"{network}={legacy}\n", encoding="ascii")
+
+    def write_devicemap(*mappings):
+        candidate = devicemap.with_suffix(".next")
+        candidate.write_text("".join(f"{identifier}={name}\n" for identifier, name in mappings), encoding="ascii")
+        candidate.replace(devicemap)
+
+    write_devicemap((network, legacy))
     settings = migrating.home / "networks.d" / f"{network}.local.conf"
     settings.parent.mkdir(exist_ok=True)
     settings_alias = settings.parent / f"{network.upper()}.local.conf"
@@ -523,7 +529,11 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     if not original_moon:
         raise RuntimeError("the original daemon did not restore the linked Moon definition")
     check_interface(restored_port(), legacy)
-    migrating.join(cased_network)
+    cased_device = "overlay-case"
+    write_devicemap((network, legacy), (cased_network, cased_device))
+    if migrating.join(cased_network)["portDeviceName"] != cased_device:
+        raise RuntimeError("the original daemon did not read the live devicemap update")
+    print("The original daemon applied an edited devicemap on its next TAP creation", flush=True)
     migrating.command("set", cased_network, "allowManaged=false")
     until("IPv4 traffic before migration", lambda: ping(migrating, peer_ip))
     tcp_round_trip(migrating, stock, peer_ip)
@@ -589,9 +599,15 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     migrated_port = restored_port()
     if cased_membership():
         raise RuntimeError("RustTier rejoined the departed membership after restarting")
-    if not migrating.join(cased_network)["allowManaged"]:
+    devicemap.unlink()
+    devicemap.mkdir()
+    rejoined = migrating.join(cased_network)
+    if not rejoined["allowManaged"]:
         raise RuntimeError("RustTier restored the old policy on an explicit rejoin")
+    if not rejoined["portDeviceName"].startswith("zt"):
+        raise RuntimeError("RustTier did not fall back to a canonical name when devicemap was unreadable")
     migrating.command("leave", cased_network)
+    devicemap.rmdir()
     check_interface(migrated_port, canonical)
     if legacy_link() != original_link:
         raise RuntimeError("the Rust daemon modified the existing TAP during a name collision")
@@ -610,7 +626,16 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     check_interface(restored_port(), canonical)
     first_port, last_port = 24420, 24421
     new_network = f"ff{first_port:04x}{last_port:04x}000000"
-    rust_joined = migrating.join(new_network)
+    live_device = "overlay-live"
+    with persistent_tcp(migrating, stock, peer_ip) as exchange:
+        write_devicemap((network, "overlay-renamed"), (new_network, live_device))
+        rust_joined = migrating.join(new_network)
+        if rust_joined["portDeviceName"] != live_device:
+            raise RuntimeError(f"RustTier used {rust_joined['portDeviceName']!r} instead of the live devicemap name")
+        if restored_port()["portDeviceName"] != canonical:
+            raise RuntimeError("editing devicemap renamed an existing TAP")
+        exchange()
+        write_devicemap((network, legacy), (new_network, live_device))
     if not (network_cache.parent / f"{new_network}.conf").is_file():
         raise RuntimeError("RustTier did not persist its new membership")
     stock_v6 = overlay_addresses(stock.join(new_network))[6]
@@ -635,8 +660,8 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
                      if port["nwid"] == new_network and port["status"] == "OK" and port["portDeviceName"] != "-"), None)
 
     joined = until("the original daemon to restore the RustTier membership", restored_membership)
-    if joined["assignedAddresses"] != rust_joined["assignedAddresses"]:
-        raise RuntimeError("the original daemon restored different addresses after rollback")
+    if joined["assignedAddresses"] != rust_joined["assignedAddresses"] or joined["portDeviceName"] != live_device:
+        raise RuntimeError("the original daemon restored different addresses or TAP name after rollback")
     until("IPv4 traffic after migrating back to the original daemon", lambda: ping(migrating, peer_ip))
     tcp_round_trip(migrating, stock, peer_ip)
     until("IPv6 traffic on the restored membership", lambda: ping(migrating, stock_v6))
