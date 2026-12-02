@@ -26,7 +26,7 @@ const RECORD_PREFIX: [u8; 3] = [0x17, 0x03, 0x03];
 const MIN_DATAGRAM: usize = 16;
 const IPV4_ADDRESS_LENGTH: usize = 7;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RelaySettings {
     pub address: SocketAddr,
     pub allowed: bool,
@@ -49,33 +49,19 @@ impl RelaySettings {
     }
 }
 
-#[derive(Clone)]
-pub struct RelayStatus {
-    pub settings: RelaySettings,
-    active: watch::Receiver<bool>,
-}
-
-impl RelayStatus {
-    pub fn active(&self) -> bool {
-        self.active.has_changed().is_ok() && *self.active.borrow()
-    }
-}
-
-#[cfg(test)]
-impl Default for RelayStatus {
-    fn default() -> Self {
-        Self {
-            settings: RelaySettings::default(),
-            active: watch::channel(false).1,
-        }
-    }
-}
-
 pub(super) struct Relay {
-    settings: RelaySettings,
+    pub settings: RelaySettings,
+    pub id: i64,
     outgoing: mpsc::Sender<RelayDatagram>,
     direct: watch::Sender<Instant>,
+    active: watch::Receiver<bool>,
     task: Option<JoinHandle<()>>,
+}
+
+struct RelayInput {
+    id: i64,
+    packets: mpsc::Sender<Datagram>,
+    traffic: Arc<Traffic>,
 }
 
 struct RelayDatagram {
@@ -86,33 +72,49 @@ struct RelayDatagram {
 impl Relay {
     pub(super) fn start(
         settings: RelaySettings,
+        id: i64,
         incoming: mpsc::Sender<Datagram>,
         underlay: Underlay,
         traffic: Arc<Traffic>,
-    ) -> (Self, RelayStatus) {
+        last_direct: Instant,
+    ) -> Self {
         let (outgoing, queued) = mpsc::channel(64);
-        let (direct, last_direct) = watch::channel(Instant::now());
+        let (direct, last_direct) = watch::channel(last_direct);
         let (connected, active) = watch::channel(false);
         let task = settings.allowed.then(|| {
             tokio::spawn(run(
                 settings,
-                incoming,
+                RelayInput {
+                    id,
+                    packets: incoming,
+                    traffic,
+                },
                 queued,
                 last_direct,
                 connected,
                 underlay,
-                traffic,
             ))
         });
-        (
-            Self {
-                settings,
-                outgoing,
-                direct,
-                task,
-            },
-            RelayStatus { settings, active },
-        )
+        Self {
+            settings,
+            id,
+            outgoing,
+            direct,
+            active,
+            task,
+        }
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.active.has_changed().is_ok() && *self.active.borrow()
+    }
+
+    pub(super) fn next_direct_time(&self) -> Instant {
+        if self.settings.allowed && !self.settings.forced {
+            *self.direct.borrow()
+        } else {
+            Instant::now()
+        }
     }
 
     pub(super) fn forced(&self) -> bool {
@@ -162,12 +164,11 @@ impl Drop for Relay {
 
 async fn run(
     settings: RelaySettings,
-    incoming: mpsc::Sender<Datagram>,
+    incoming: RelayInput,
     mut outgoing: mpsc::Receiver<RelayDatagram>,
     mut last_direct: watch::Receiver<Instant>,
     connected: watch::Sender<bool>,
     underlay: Underlay,
-    traffic: Arc<Traffic>,
 ) {
     while let Some(first) = outgoing.recv().await {
         if !settings.forced && last_direct.borrow().elapsed() < FALLBACK_AFTER {
@@ -184,7 +185,7 @@ async fn run(
             let greeting = [0x17, 0x03, 0x03, 0, 4, major as u8, minor as u8, high, low];
             if let Ok(Ok(())) = timeout(
                 WRITE_TIMEOUT,
-                write_counted(&mut stream, &greeting, &traffic.tcp_sent),
+                write_counted(&mut stream, &greeting, &incoming.traffic.tcp_sent),
             )
             .await
             {
@@ -195,7 +196,7 @@ async fn run(
                     loop {
                         timeout(
                             WRITE_TIMEOUT,
-                            write_counted(&mut write, &encode(&packet), &traffic.tcp_sent),
+                            write_counted(&mut write, &encode(&packet), &incoming.traffic.tcp_sent),
                         )
                         .await??;
                         let Some(next) = outgoing.recv().await else {
@@ -207,7 +208,7 @@ async fn run(
                 tokio::select! {
                     biased;
                     _ = direct_available(&mut last_direct, settings.forced) => {}
-                    _ = receive(read, &incoming, &traffic.tcp_received) => {}
+                    _ = receive(read, &incoming) => {}
                     _ = send => {}
                 }
                 connected.send_replace(false);
@@ -271,24 +272,20 @@ fn encode(packet: &RelayDatagram) -> Vec<u8> {
     record
 }
 
-async fn receive(
-    mut reader: impl AsyncRead + Unpin,
-    incoming: &mpsc::Sender<Datagram>,
-    received: &AtomicU64,
-) -> io::Result<()> {
+async fn receive(mut reader: impl AsyncRead + Unpin, incoming: &RelayInput) -> io::Result<()> {
     let mut record = Vec::new();
     loop {
         timeout(
             READ_TIMEOUT,
-            read_record(&mut reader, &mut record, received),
+            read_record(&mut reader, &mut record, &incoming.traffic.tcp_received),
         )
         .await??;
         let Some((remote, data)) = decode(&record)? else {
             continue;
         };
-        if let Ok(slot) = incoming.try_reserve() {
+        if let Ok(slot) = incoming.packets.try_reserve() {
             slot.send(Datagram {
-                id: SOCKET_ID,
+                id: incoming.id,
                 remote,
                 data: data.to_vec(),
             });

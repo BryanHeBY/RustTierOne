@@ -9,13 +9,14 @@ use serde_json::{Map, Value};
 use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::config::LocalConfig;
-use crate::wire::{TransportStatus, UnderlayPolicy};
+use crate::wire::{TransportOptions, TransportStatus, UnderlayPolicy};
 
 pub struct LiveSettings {
     pub underlay: UnderlayPolicy,
     pub options: NodeOptions,
     pub paths: Vec<(AddressPrefix, PhysicalPathConfig)>,
     pub metrics: bool,
+    pub transport: TransportOptions,
 }
 
 impl LiveSettings {
@@ -25,6 +26,7 @@ impl LiveSettings {
             options: config.settings.node(),
             paths: config.physical_paths(home)?,
             metrics: config.settings.enable_metrics,
+            transport: config.settings.transport()?,
         })
     }
 }
@@ -38,6 +40,7 @@ pub struct Reload {
     pub options: NodeOptions,
     pub paths: Vec<(AddressPrefix, PhysicalPathConfig)>,
     pub metrics: watch::Sender<bool>,
+    pub bonding_enabled: bool,
 }
 
 impl Reload {
@@ -89,6 +92,8 @@ impl Reload {
             self.paths = next.paths;
         }
         self.transport.set_policy(next.underlay);
+        self.transport
+            .set_transport(next.transport.with_bonding(self.bonding_enabled));
         self.metrics.send_if_modified(|enabled| {
             if *enabled == next.metrics {
                 return false;

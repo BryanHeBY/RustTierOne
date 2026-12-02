@@ -166,7 +166,7 @@ async fn status(State(control): State<Control>) -> Result {
     let mut response = health_json(status.online, control.version);
     response["address"] = json!(status.id.to_string());
     response["publicIdentity"] = json!(status.public_identity);
-    response["tcpFallbackActive"] = json!(control.transport.relay.active());
+    response["tcpFallbackActive"] = json!(control.transport.relay_active());
     response["config"] = Value::Object(config);
     response["planetWorldId"] = json!(topology.planet_world_id);
     response["planetWorldTimestamp"] = json!(topology.planet_world_timestamp);
@@ -246,7 +246,7 @@ fn config_error(error: impl std::fmt::Display) -> StatusCode {
 
 async fn peers(State(control): State<Control>) -> Result {
     let peers = control.node.peers().await.map_err(node_error)?;
-    let tunneled = control.transport.relay.active();
+    let tunneled = control.transport.relay_active();
     Ok(Json(Value::Array(
         peers
             .into_iter()
@@ -258,7 +258,7 @@ async fn peers(State(control): State<Control>) -> Result {
 async fn peer(State(control): State<Control>, Path(id): Path<String>) -> Result {
     let peer = peer_status(&control.node, &id).await?;
     Ok(Json(
-        peer.map(|peer| peer_json(peer, control.transport.relay.active()))
+        peer.map(|peer| peer_json(peer, control.transport.relay_active()))
             .unwrap_or_else(|| json!({})),
     ))
 }
@@ -277,7 +277,7 @@ async fn bond_show(State(control): State<Control>, Path(id): Path<String>) -> Re
         .await?
         .filter(|peer| peer.bond_details.is_some())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    Ok(Json(peer_json(peer, control.transport.relay.active())))
+    Ok(Json(peer_json(peer, control.transport.relay_active())))
 }
 
 async fn bond_rotate(State(control): State<Control>, Path(id): Path<String>) -> Result {

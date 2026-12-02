@@ -2006,6 +2006,9 @@ typedef struct {
 /** Replace the host's physical path table and update the node options on its owner thread. */
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_configureLocal(ZT_Node* node, const struct ZT_Node_Config* options, const ZT_RustTier_PhysicalPath* paths, size_t pathCount);
 
+/** Forget paths using closed host sockets and probe their peers from the current sockets. */
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_retireLocalSockets(ZT_Node* node, const int64_t* sockets, size_t count, int64_t now);
+
 /** Owned node identity. Release an identity with ZT_RustTier_deleteIdentity. */
 typedef struct ZT_RustTier_Identity ZT_RustTier_Identity;
 

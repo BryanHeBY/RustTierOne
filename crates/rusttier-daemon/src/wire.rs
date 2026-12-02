@@ -16,7 +16,7 @@ use rusttier::{
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::{task::JoinHandle, time::Instant};
 
 use crate::metrics::Traffic;
 use crate::tap::TapStates;
@@ -39,13 +39,29 @@ struct SocketBinding {
     port: u16,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PortOptions {
     pub secondary: Option<u16>,
     pub mapped: Option<u16>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransportOptions {
+    pub ports: PortOptions,
+    pub relay: RelaySettings,
+}
+
+impl TransportOptions {
+    pub fn with_bonding(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.relay.allowed = false;
+            self.relay.forced = false;
+        }
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Ports {
     primary: u16,
     secondary: Option<u16>,
@@ -55,13 +71,23 @@ struct Ports {
 impl Ports {
     fn select(primary: u16, options: PortOptions) -> io::Result<Self> {
         let primary = select_port(primary, &[options.secondary, options.mapped])?;
+        Self {
+            primary,
+            secondary: None,
+            mapped: None,
+        }
+        .reconfigure(options)
+    }
+
+    fn reconfigure(self, options: PortOptions) -> io::Result<Self> {
+        let primary = self.primary;
         let secondary = options
             .secondary
-            .map(|port| select_port(port, &[Some(primary), options.mapped]))
+            .map(|port| select_auxiliary(port, self.secondary, &[Some(primary), options.mapped]))
             .transpose()?;
         let mapped = options
             .mapped
-            .map(|port| select_port(port, &[Some(primary), secondary]))
+            .map(|port| select_auxiliary(port, self.mapped, &[Some(primary), secondary]))
             .transpose()?;
         Ok(Self {
             primary,
@@ -70,11 +96,37 @@ impl Ports {
         })
     }
 
+    fn active(self, forced: bool) -> Self {
+        if forced {
+            Self {
+                secondary: None,
+                mapped: None,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
     fn all(self) -> impl Iterator<Item = u16> {
         [Some(self.primary), self.secondary, self.mapped]
             .into_iter()
             .flatten()
     }
+}
+
+fn select_auxiliary(
+    configured: u16,
+    current: Option<u16>,
+    excluded: &[Option<u16>],
+) -> io::Result<u16> {
+    if configured == 0
+        && let Some(port) = current
+        && !excluded.contains(&Some(port))
+    {
+        return Ok(port);
+    }
+    select_port(configured, excluded)
 }
 
 fn select_port(configured: u16, excluded: &[Option<u16>]) -> io::Result<u16> {
@@ -114,20 +166,23 @@ struct Datagram {
 }
 
 type Bindings = Arc<RwLock<HashMap<SocketBinding, BoundSocket>>>;
+type SharedRelay = Arc<RwLock<relay::Relay>>;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LocalEndpoints {
-    pub listening: Vec<SocketAddr>,
-    pub mapped: Option<SocketAddrV4>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PublishedTransport {
+    ports: Ports,
+    relay: RelaySettings,
+    listening: Vec<SocketAddr>,
+    mapped: Option<SocketAddrV4>,
 }
 
 #[derive(Clone)]
 pub struct TransportStatus {
-    ports: Ports,
-    pub relay: relay::RelayStatus,
+    relay: SharedRelay,
     pub traffic: Arc<Traffic>,
-    endpoints: watch::Receiver<LocalEndpoints>,
+    published: watch::Receiver<PublishedTransport>,
     underlay: Underlay,
+    desired: watch::Sender<TransportOptions>,
 }
 
 impl TransportStatus {
@@ -135,26 +190,40 @@ impl TransportStatus {
         self.underlay.update(policy);
     }
 
+    pub fn set_transport(&self, options: TransportOptions) {
+        self.desired.send_if_modified(|current| {
+            if *current == options {
+                return false;
+            }
+            *current = options;
+            true
+        });
+    }
+
+    pub fn relay_active(&self) -> bool {
+        self.relay.read().unwrap().active()
+    }
+
     pub fn config(&self) -> serde_json::Value {
-        let endpoints = self.endpoints.borrow();
-        let listening: Vec<_> = endpoints
+        let published = self.published.borrow();
+        let listening: Vec<_> = published
             .listening
             .iter()
             .map(|addr| format!("{}/{}", addr.ip(), addr.port()))
             .collect();
-        let mapped = endpoints
+        let mapped = published
             .mapped
             .map(|addr| format!("{}/{}", addr.ip(), addr.port()));
         serde_json::json!({
-            "primaryPort": self.ports.primary,
-            "secondaryPort": self.ports.secondary.unwrap_or(0),
-            "tertiaryPort": self.ports.mapped.unwrap_or(0),
-            "portMappingEnabled": self.ports.mapped.is_some(),
+            "primaryPort": published.ports.primary,
+            "secondaryPort": published.ports.secondary.unwrap_or(0),
+            "tertiaryPort": published.ports.mapped.unwrap_or(0),
+            "portMappingEnabled": published.ports.mapped.is_some(),
             "listeningOn": listening,
             "portMappedAddress": mapped,
-            "allowTcpFallbackRelay": self.relay.settings.allowed,
-            "forceTcpRelay": self.relay.settings.forced,
-            "tcpFallbackRelay": self.relay.settings.option_value()
+            "allowTcpFallbackRelay": published.relay.allowed,
+            "forceTcpRelay": published.relay.forced,
+            "tcpFallbackRelay": published.relay.option_value()
         })
     }
 }
@@ -162,16 +231,35 @@ impl TransportStatus {
 #[cfg(test)]
 impl TransportStatus {
     pub fn test_fixture(port: u16) -> Self {
+        let underlay = Underlay::new(UnderlayPolicy::default(), TapStates::default());
+        let traffic = Arc::default();
+        let relay = RelaySettings {
+            allowed: false,
+            ..RelaySettings::default()
+        };
         Self {
-            ports: Ports {
-                primary: port,
-                secondary: None,
+            relay: Arc::new(RwLock::new(relay::Relay::start(
+                relay,
+                -1,
+                mpsc::channel(1).0,
+                underlay.clone(),
+                Arc::clone(&traffic),
+                Instant::now(),
+            ))),
+            traffic,
+            published: watch::channel(PublishedTransport {
+                ports: Ports {
+                    primary: port,
+                    secondary: None,
+                    mapped: None,
+                },
+                relay,
+                listening: Vec::new(),
                 mapped: None,
-            },
-            relay: relay::RelayStatus::default(),
-            traffic: Arc::default(),
-            endpoints: watch::channel(LocalEndpoints::default()).1,
-            underlay: Underlay::new(UnderlayPolicy::default(), TapStates::default()),
+            })
+            .1,
+            underlay,
+            desired: watch::channel(TransportOptions::default()).0,
         }
     }
 }
@@ -179,7 +267,7 @@ impl TransportStatus {
 pub struct LinuxTransport {
     incoming: Mutex<mpsc::Receiver<Datagram>>,
     bindings: Bindings,
-    relay: relay::Relay,
+    relay: SharedRelay,
     underlay: Underlay,
     traffic: Arc<Traffic>,
 }
@@ -190,8 +278,10 @@ pub struct Interfaces {
     incoming: mpsc::Sender<Datagram>,
     bindings: Bindings,
     underlay: Underlay,
-    force_tcp_relay: bool,
-    published: watch::Sender<LocalEndpoints>,
+    relay: SharedRelay,
+    options: TransportOptions,
+    requested: watch::Receiver<TransportOptions>,
+    published: watch::Sender<PublishedTransport>,
     traffic: Arc<Traffic>,
 }
 
@@ -200,39 +290,47 @@ impl Interfaces {
         policy: UnderlayPolicy,
         port: u16,
         taps: TapStates,
-        relay: RelaySettings,
-        options: PortOptions,
+        options: TransportOptions,
     ) -> io::Result<(Self, LinuxTransport, TransportStatus)> {
-        let ports = Ports::select(
-            port,
-            if relay.forced {
-                PortOptions::default()
-            } else {
-                options
-            },
-        )?;
+        let ports = Ports::select(port, options.ports)?;
         let bindings = Bindings::default();
         let (incoming, datagrams) = mpsc::channel(INCOMING_CAPACITY);
-        let (published, endpoints) = watch::channel(LocalEndpoints::default());
+        let (published, status) = watch::channel(PublishedTransport {
+            ports: ports.active(options.relay.forced),
+            relay: options.relay,
+            listening: Vec::new(),
+            mapped: None,
+        });
+        let (desired, requested) = watch::channel(options);
         let underlay = Underlay::new(policy, taps);
         let traffic = Arc::<Traffic>::default();
+        let relay = Arc::new(RwLock::new(relay::Relay::start(
+            options.relay,
+            relay::SOCKET_ID,
+            incoming.clone(),
+            underlay.clone(),
+            traffic.clone(),
+            Instant::now(),
+        )));
         let mut interfaces = Self {
             ports,
             next_socket: 0,
             incoming,
             bindings: bindings.clone(),
             underlay: underlay.clone(),
-            force_tcp_relay: relay.forced,
+            relay: relay.clone(),
+            options,
+            requested,
             published,
             traffic: traffic.clone(),
         };
-        match interfaces.refresh() {
+        match interfaces.refresh(ports, options.relay.forced, false) {
             Err(error)
                 if !underlay.policy().requires_binding()
                     && error.kind() == io::ErrorKind::AddrNotAvailable => {}
             result => result?,
         }
-        if !relay.forced
+        if !options.relay.forced
             && underlay.policy().requires_binding()
             && bindings.read().unwrap().is_empty()
         {
@@ -241,31 +339,24 @@ impl Interfaces {
                 "no usable underlay interface for the configured bind addresses",
             ));
         }
-        let (relay, relay_status) = relay::Relay::start(
-            relay,
-            interfaces.incoming.clone(),
-            underlay.clone(),
-            traffic.clone(),
-        );
-        interfaces.published.send_replace(LocalEndpoints {
-            listening: interfaces.endpoints(),
-            mapped: None,
-        });
+        interfaces
+            .published
+            .send_modify(|status| status.listening = interfaces.endpoints());
         Ok((
             interfaces,
             LinuxTransport {
                 incoming: Mutex::new(datagrams),
                 bindings,
-                relay,
+                relay: relay.clone(),
                 underlay: underlay.clone(),
                 traffic: traffic.clone(),
             },
             TransportStatus {
-                ports,
-                relay: relay_status,
+                relay,
                 traffic,
-                endpoints,
+                published: status,
                 underlay,
+                desired,
             },
         ))
     }
@@ -284,40 +375,54 @@ impl Interfaces {
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut policy = self.underlay.subscribe();
         let mut published = None;
+        let mut advertised_sockets = self.socket_ids();
         let mut last_error = None;
-        let mut routes = self
-            .ports
-            .mapped
-            .and_then(|_| AsyncRouteManager::new().ok());
-        let (mut mapper, mut mapping) = nat::Mapper::new(self.ports.mapped, identity);
-        let mut mapping_updates = self.ports.mapped.is_some();
+        let mut routes = None;
+        let (mapper, mut mapping) = nat::Mapper::new(identity);
         loop {
             tokio::select! {
                 _ = &mut stop => break,
-                result = mapping.changed(), if mapping_updates => mapping_updates = result.is_ok(),
-                _ = async { tokio::select! { _ = poll.tick() => {}, _ = policy.changed() => {} } } => {
-                    let error = self.refresh().err().map(|error| error.to_string());
+                result = mapping.changed() => { if result.is_err() { break; } },
+                _ = wait_for_transport_change(&mut poll, &mut policy, &mut self.requested) => {
+                    let error = self.apply_requested().err().map(|error| error.to_string());
                     if error != last_error {
                         if let Some(error) = &error {
                             eprintln!("rusttierd could not refresh underlay interfaces: {error}");
                         }
                         last_error = error;
                     }
-                    if let Some(routes) = &mut routes {
-                        mapper.set_target(self.mapping_target(routes).await);
+                    if self.ports.mapped.is_some() && !self.options.relay.forced {
+                        if routes.is_none() { routes = AsyncRouteManager::new().ok(); }
+                        if let Some(routes) = &mut routes {
+                            mapper.set_target(self.mapping_target(routes).await);
+                        }
+                    } else {
+                        mapper.set_target(None);
                     }
                 }
             }
             let listening = self.endpoints();
             let mapped = mapper.endpoint(mapping.borrow_and_update().as_ref());
-            let status = LocalEndpoints { listening, mapped };
+            let status = PublishedTransport {
+                ports: self.ports.active(self.options.relay.forced),
+                relay: self.options.relay,
+                listening,
+                mapped,
+            };
             let current: Vec<_> = mapped
                 .map(Into::into)
                 .into_iter()
                 .chain(status.listening.iter().copied())
                 .collect();
-            if published.as_ref() != Some(&current) {
-                if node.set_local_endpoints(current.clone()).await.is_err() {
+            let sockets = self.socket_ids();
+            let retired: Vec<_> = advertised_sockets.difference(&sockets).copied().collect();
+            advertised_sockets = sockets;
+            if published.as_ref() != Some(&current) || !retired.is_empty() {
+                if node
+                    .update_wire_endpoints(current.clone(), retired)
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 published = Some(current);
@@ -331,6 +436,35 @@ impl Interfaces {
             });
         }
         mapper.stop().await;
+    }
+
+    fn apply_requested(&mut self) -> io::Result<()> {
+        let next = *self.requested.borrow_and_update();
+        if next == self.options {
+            return self.refresh(self.ports, self.options.relay.forced, false);
+        }
+        // An automatic port that was released in forced mode may have been taken by another process.
+        let reusable = self
+            .ports
+            .active(self.options.relay.forced && !next.relay.forced);
+        let ports = reusable.reconfigure(next.ports)?;
+        let handle = self.relay.clone();
+        let mut relay = handle.write().unwrap();
+        let strict = self.ports != ports || self.options.relay.forced;
+        self.refresh(ports, next.relay.forced, strict)?;
+        if next.relay != self.options.relay {
+            *relay = relay::Relay::start(
+                next.relay,
+                relay.id - 1,
+                self.incoming.clone(),
+                self.underlay.clone(),
+                self.traffic.clone(),
+                relay.next_direct_time(),
+            );
+        }
+        self.ports = ports;
+        self.options = next;
+        Ok(())
     }
 
     async fn mapping_target(&self, routes: &mut AsyncRouteManager) -> Option<nat::Target> {
@@ -399,41 +533,73 @@ impl Interfaces {
             .collect()
     }
 
-    fn refresh(&mut self) -> io::Result<()> {
-        if self.force_tcp_relay {
+    fn socket_ids(&self) -> BTreeSet<i64> {
+        self.bindings
+            .read()
+            .unwrap()
+            .values()
+            .map(|binding| binding.id)
+            .collect()
+    }
+
+    fn refresh(&mut self, ports: Ports, forced: bool, strict: bool) -> io::Result<()> {
+        if forced {
+            self.bindings.write().unwrap().clear();
             return Ok(());
         }
         let candidates = self.underlay.bindings()?;
         let mut bindings = self.bindings.write().unwrap();
-        bindings.retain(|binding, socket| {
-            candidates.contains(&binding.site) && !socket.reader.is_finished()
-        });
-        let mut last_error = None;
-        for binding in candidates.into_iter().flat_map(|site| {
-            self.ports.all().map(move |port| SocketBinding {
+        bindings.retain(|_, socket| !socket.reader.is_finished());
+        let mut staged = HashMap::new();
+        let mut failures = HashMap::new();
+        for binding in candidates.iter().flat_map(|site| {
+            ports.all().map(move |port| SocketBinding {
                 site: site.clone(),
                 port,
             })
         }) {
-            if bindings.contains_key(&binding) {
+            if bindings.contains_key(&binding) || staged.contains_key(&binding) {
                 continue;
             }
-            let socket = match bind_socket(&binding.site, binding.port) {
-                Ok(socket) => Arc::new(socket),
+            match bind_socket(&binding.site, binding.port) {
+                Ok(socket) => {
+                    staged.insert(binding, socket);
+                }
                 Err(error) => {
-                    if binding.port == self.ports.primary {
-                        last_error = Some(io::Error::new(
+                    failures.insert(
+                        binding.port,
+                        io::Error::new(
                             error.kind(),
                             format!(
                                 "could not bind {} on {}: {error}",
                                 SocketAddr::new(binding.site.address, binding.port),
                                 binding.site.name,
                             ),
-                        ));
-                    }
-                    continue;
+                        ),
+                    );
                 }
-            };
+            }
+        }
+        let would_listen = |port| {
+            staged
+                .keys()
+                .chain(bindings.keys())
+                .any(|binding| binding.port == port && candidates.contains(&binding.site))
+        };
+        if strict {
+            for port in ports.all() {
+                if !would_listen(port)
+                    && let Some(error) = failures.remove(&port)
+                {
+                    return Err(error);
+                }
+            }
+        }
+        bindings.retain(|binding, _| {
+            candidates.contains(&binding.site) && ports.all().any(|port| port == binding.port)
+        });
+        for (binding, socket) in staged {
+            let socket = Arc::new(socket);
             let id = self.next_socket;
             self.next_socket += 1;
             let reader = tokio::spawn(read_socket(
@@ -444,14 +610,25 @@ impl Interfaces {
             ));
             bindings.insert(binding, BoundSocket { id, socket, reader });
         }
-        if !bindings
-            .keys()
-            .any(|binding| binding.port == self.ports.primary)
-            && let Some(error) = last_error
+        if !bindings.keys().any(|binding| binding.port == ports.primary)
+            && let Some(error) = failures.remove(&ports.primary)
         {
             return Err(error);
         }
         Ok(())
+    }
+}
+
+async fn wait_for_transport_change(
+    poll: &mut tokio::time::Interval,
+    policy: &mut watch::Receiver<UnderlayPolicy>,
+    requested: &mut watch::Receiver<TransportOptions>,
+) {
+    tokio::select! {
+        _ = poll.tick() => {},
+        _ = policy.changed() => {},
+        // The management sender is normally alive until the wire task stops.
+        Ok(()) = requested.changed() => {},
     }
 }
 
@@ -505,24 +682,34 @@ impl WireTransport for LinuxTransport {
             if !self.underlay.policy().allows_address(remote.ip()) {
                 continue;
             }
-            if id != relay::SOCKET_ID {
-                if !self
-                    .bindings
-                    .read()
-                    .unwrap()
-                    .values()
-                    .any(|binding| binding.id == id)
-                {
-                    continue;
+            let socket = {
+                let relay = self.relay.read().unwrap();
+                if id < 0 {
+                    if !relay.settings.allowed || id != relay.id {
+                        continue;
+                    }
+                    relay::SOCKET_ID
+                } else {
+                    if relay.forced()
+                        || !self
+                            .bindings
+                            .read()
+                            .unwrap()
+                            .values()
+                            .any(|binding| binding.id == id)
+                    {
+                        continue;
+                    }
+                    relay.record_direct(remote, data.len());
+                    id
                 }
-                self.relay.record_direct(remote, data.len());
-            }
+            };
             let dest = buffer
                 .get_mut(..data.len())
                 .ok_or(io::ErrorKind::InvalidData)?;
             dest.copy_from_slice(&data);
             return Ok(IncomingPacket {
-                socket: id,
+                socket,
                 remote,
                 length: data.len(),
             });
@@ -534,21 +721,25 @@ impl WireTransport for LinuxTransport {
         if !self.underlay.policy().allows_address(packet.remote.ip()) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let relayed = self.relay.enqueue(&packet);
-        if self.relay.forced() {
-            return Ok(());
-        }
-        let sockets: Vec<_> = self
-            .bindings
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|(binding, socket)| {
-                binding.site.address.is_ipv4() == packet.remote.is_ipv4()
-                    && (packet.socket == -1 || socket.id == packet.socket)
-            })
-            .map(|(_, socket)| socket.socket.clone())
-            .collect();
+        let (relayed, sockets) = {
+            let relay = self.relay.read().unwrap();
+            let relayed = relay.enqueue(&packet);
+            if relay.forced() {
+                return Ok(());
+            }
+            let sockets: Vec<_> = self
+                .bindings
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|(binding, socket)| {
+                    binding.site.address.is_ipv4() == packet.remote.is_ipv4()
+                        && (packet.socket == -1 || socket.id == packet.socket)
+                })
+                .map(|(_, socket)| socket.socket.clone())
+                .collect();
+            (relayed, sockets)
+        };
         let mut result = Err(io::ErrorKind::NotConnected.into());
         for socket in sockets {
             let next = send_packet(&socket, &packet, &self.traffic).await;

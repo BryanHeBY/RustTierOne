@@ -272,6 +272,7 @@ class Peer {
 	 * @param now Current time
 	 */
 	void resetWithinScope(void* tPtr, InetAddress::IpScope scope, int inetAddressFamily, int64_t now);
+	void retireLocalSockets(const int64_t* sockets, size_t count, int64_t now);
 
 	/**
 	 * @param now Current time

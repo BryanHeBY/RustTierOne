@@ -20,6 +20,8 @@ The core initializes the network SSO version and updates the authentication URL 
 
 `ZT_RustTier_configureLocal` updates the encrypted HELLO and low-bandwidth flags and replaces the host physical path table in one call on the node owner thread.
 
+`ZT_RustTier_retireLocalSockets` removes paths whose underlay sockets the host has closed and probes those peers through the sockets currently available.
+
 The `ZT_RustTier_*Identity` functions expose owned identity handles, native formatting, validation, and signatures to the Rust tooling.
 
 `ZT_RustTier_generateWorldKeyPair` and `ZT_RustTier_signWorld` expose the core's world signing and serialization to the Rust tooling for Moon and Planet definitions.

@@ -21,6 +21,8 @@
 #include "Trace.hpp"
 #include "Utils.hpp"
 
+#include <algorithm>
+
 namespace ZeroTier {
 
 static unsigned char s_freeRandomByteCounter = 0;
@@ -697,6 +699,35 @@ void Peer::resetWithinScope(void* tPtr, InetAddress::IpScope scope, int inetAddr
 		else {
 			break;
 		}
+	}
+}
+
+void Peer::retireLocalSockets(const int64_t* sockets, size_t count, int64_t now)
+{
+	InetAddress retired[ZT_MAX_PEER_NETWORK_PATHS];
+	unsigned int retiredCount = 0;
+	{
+		Mutex::Lock lock(_paths_m);
+		unsigned int kept = 0;
+		unsigned int i = 0;
+		for (; i < ZT_MAX_PEER_NETWORK_PATHS && _paths[i].p; ++i) {
+			const auto& path = _paths[i].p;
+			if (std::find(sockets, sockets + count, path->localSocket()) == sockets + count) {
+				if (kept != i) {
+					_paths[kept] = _paths[i];
+				}
+				++kept;
+			}
+			else if (std::find(retired, retired + retiredCount, path->address()) == retired + retiredCount) {
+				retired[retiredCount++] = path->address();
+			}
+		}
+		while (kept < i) {
+			_paths[kept++] = _PeerPath();
+		}
+	}
+	for (unsigned int i = 0; i < retiredCount; ++i) {
+		attemptToContactAt(nullptr, -1, retired[i], now, true);
 	}
 }
 

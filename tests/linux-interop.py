@@ -626,6 +626,14 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
         tcp_round_trip(rust, stock, stock_addresses[4])
         tcp_round_trip(stock, rust, rust_addresses[6])
 
+    def update_relay(settings):
+        code, _, _ = local_http(rust, "PUT", "/config/settings", settings)
+        if code != 200:
+            raise RuntimeError(f"the daemon rejected a live TCP relay update: {code}")
+
+    def relay_connections():
+        return run(*rust.prefix, "ss", "-Hnt", "state", "established", "dport", "=", ":443").stdout
+
     with (directory / "relay.log").open("w") as output:
         relay = subprocess.Popen([args.tcp_relay], stdout=output, stderr=subprocess.STDOUT)
     cleanup.callback(stop, relay)
@@ -658,6 +666,27 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
     if data_counters(metrics, "udp") != {"rx": 0, "tx": 0}:
         raise RuntimeError("forced TCP relay incorrectly reported UDP traffic")
     print("Forced TCP relay carried IPv4 and IPv6 overlay traffic through the upstream proxy", flush=True)
+
+    # The same pinned proxy also listens on a second address in this namespace.
+    assign_underlay((), "underlay", "192.0.0.19")
+    update_relay({"tcpFallbackRelay": "192.0.0.19/443"})
+    until("active session on the reloaded relay endpoint", lambda: "192.0.0.19:443" in relay_connections()
+          and "192.0.0.1:443" not in relay_connections() and tunneled())
+    assert_network_connectivity()
+    update_relay({"forceTcpRelay": False, "allowTcpFallbackRelay": False,
+                  "portMappingEnabled": False, "allowSecondaryPort": False})
+    until("the previous TCP relay session closed", lambda: not relay_connections())
+    until("UDP sockets restored after disabling forced relay", lambda: (
+        (status := rust.request("info")) and not status["tcpFallbackActive"]
+        and status["config"]["settings"]["listeningOn"] == [f"192.0.0.2/{PORT}"]
+    ))
+    assert_network_connectivity()
+    update_relay({"forceTcpRelay": True, "allowTcpFallbackRelay": True})
+    until("forced relay enabled while running", lambda: tunneled() and not (
+        rust.request("info")["config"]["settings"]["listeningOn"]
+    ))
+    assert_network_connectivity()
+    print("The running daemon changed relay endpoints and switched between TCP relay and UDP", flush=True)
 
     stop(rust.process)
     run(*rust_namespace.prefix, "nft", "-f", "-", input="""
@@ -764,9 +793,31 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     run(*rust.prefix, "ip", "route", "add", "default", "via", "10.249.20.1")
     until("mapping restored after the gateway route returned", mapped)
 
+    code, _, _ = local_http(rust, "PUT", "/config/settings", {
+        "portMappingEnabled": False, "allowSecondaryPort": False,
+    })
+    if code != 200:
+        raise RuntimeError("could not disable port mapping on the running daemon")
+    until("mapping and auxiliary UDP sockets released without restarting", lambda: (
+        (current := runtime_config()).get("portMappedAddress", "") is None
+        and current["listeningOn"] == [f"{local}/{PORT}"]
+    ))
+    until("gateway received mapping removal on reload", lambda: requests.count(release) == 2)
+    code, _, _ = local_http(rust, "PUT", "/config/settings", {
+        "portMappingEnabled": True, "allowSecondaryPort": True, "secondaryPort": secondary + 2,
+    })
+    if code != 200:
+        raise RuntimeError("could not enable port mapping on the running daemon")
+    new_listening = {f"{local}/{port}" for port in (PORT, secondary + 2, tertiary)}
+    until("mapping restored and auxiliary UDP port changed without restarting", lambda: (
+        (current := mapped()) and set(current["listeningOn"]) == new_listening
+    ))
+    until("peer traffic recovered after the mapped UDP socket was reopened", lambda: ping(stock, rust_addresses[4]))
+    tcp_round_trip(stock, rust, rust_addresses[4])
+
     stop(rust.process)
-    until("gateway received explicit mapping removal on shutdown", lambda: requests.count(release) == 2)
-    print("The gateway received mapping removal when the daemon stopped", flush=True)
+    until("gateway received explicit mapping removal on shutdown", lambda: requests.count(release) == 3)
+    print("The gateway received mapping removal after a live settings change and after shutdown", flush=True)
 
 
 def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
@@ -1379,6 +1430,33 @@ def test_config_api(args, cleanup, rust, stock, info):
     path = "/config/settings"
     for node, binary in ((rust, args.rusttierd), (stock, args.upstream)):
         until(f"{node.label} second UDP port", lambda: listen_ports(node) == {PORT, "10993"})
+        if node.rust:
+            [address, _] = node.request("info")["config"]["settings"]["listeningOn"][0].split("/")
+            hold_port = """
+import signal, socket, sys
+address = sys.argv[1]
+with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket.SOCK_DGRAM) as held:
+    held.bind((address, 12993))
+    print('ready', flush=True)
+    signal.pause()
+"""
+            hold = subprocess.Popen([*node.prefix, sys.executable, "-c", hold_port, address],
+                                    stdout=subprocess.PIPE, text=True)
+            try:
+                with hold.stdout as output:
+                    if not select.select([output], [], [], 5)[0] or output.readline() != "ready\n":
+                        raise RuntimeError("could not reserve the conflicting UDP port")
+                if request(node, "PUT", path, {"secondaryPort": 12993}) != [200, {}]:
+                    raise RuntimeError("could not persist the port change")
+                until("conflicting UDP port detected", lambda: "12993" in (node.home / "daemon.log").read_text())
+                if listen_ports(node) != {PORT, "10993"}:
+                    raise RuntimeError("a conflicting UDP port displaced the active sockets")
+            finally:
+                stop(hold)
+            until("saved port update applied after the conflict cleared", lambda: listen_ports(node) == {PORT, "12993"})
+            if request(node, "PUT", path, {"secondaryPort": 10993}) != [200, {}]:
+                raise RuntimeError("could not restore the previous secondary port")
+            until("restored secondary UDP port", lambda: listen_ports(node) == {PORT, "10993"})
         code, health = request(node, "GET", "/health", authenticated=False)
         if code != 200 or set(health) != {"online", "versionMajor", "versionMinor", "versionRev",
                                           "versionBuild", "version", "clock"}:
@@ -1402,14 +1480,14 @@ def test_config_api(args, cleanup, rust, stock, info):
             raise RuntimeError(f"{node.label} returned a different settings merge from its file")
         if node.rust and file.stat().st_mode & 0o777 != 0o600:
             raise RuntimeError("rusttierd did not write local.conf privately")
-        if listen_ports(node) != {PORT, "10993"}:
-            raise RuntimeError(f"{node.label} changed its active sockets before restarting")
+        if node.rust:
+            until("running daemon released its secondary port", lambda: listen_ports(node) == {PORT})
         stop(node.process)
         node.start(cleanup, binary)
         until(f"{node.label} to restart with one UDP port", lambda: listen_ports(node) == {PORT})
         if request(node, "GET", "/config") != [200, config] or node.request("info")["address"] != info[node]["address"]:
             raise RuntimeError(f"{node.label} lost its settings or identity on restart")
-    print("Both daemons exposed loopback health and applied persisted settings after restart", flush=True)
+    print("Configuration API persisted on both daemons, and Rust retried a conflicting live UDP port change", flush=True)
 
 
 def test_local_reload(rust, stock, peer_id, local, alias, remote, overlay):

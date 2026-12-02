@@ -207,7 +207,16 @@ impl NodeHandle {
         &self,
         endpoints: Vec<SocketAddr>,
     ) -> Result<(), RuntimeError> {
-        self.request(|reply| Command::LocalEndpoints(endpoints, reply))
+        self.update_wire_endpoints(endpoints, Vec::new()).await
+    }
+
+    /// Publish current endpoints and retire closed socket IDs on the node owner thread.
+    pub async fn update_wire_endpoints(
+        &self,
+        endpoints: Vec<SocketAddr>,
+        retired_sockets: Vec<i64>,
+    ) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::LocalEndpoints(endpoints, retired_sockets, reply))
             .await
     }
 
@@ -409,7 +418,7 @@ enum Command {
     Online(Reply<bool>),
     Status(Reply<NodeStatus>),
     TopologyStatus(Reply<TopologyStatus>),
-    LocalEndpoints(Vec<SocketAddr>, Reply<()>),
+    LocalEndpoints(Vec<SocketAddr>, Vec<i64>, Reply<()>),
     BondingPolicy(BondPolicy, Reply<()>),
     ConfigureBonding(BondConfig, Reply<()>),
     RotateBond(u64, Reply<bool>),
@@ -635,8 +644,12 @@ fn handle_command(
         Command::TopologyStatus(reply) => {
             let _ = reply.send(node.topology_status().map_err(Into::into));
         }
-        Command::LocalEndpoints(endpoints, reply) => {
-            let _ = reply.send(node.set_local_endpoints(&endpoints).map_err(Into::into));
+        Command::LocalEndpoints(endpoints, retired, reply) => {
+            let now = unix_ms()?;
+            let result = node
+                .set_local_endpoints(&endpoints)
+                .and_then(|()| node.retire_local_sockets(&retired, now));
+            let _ = reply.send(result.map_err(Into::into));
         }
         Command::BondingPolicy(policy, reply) => {
             let _ = reply.send(node.set_bonding_policy(policy).map_err(Into::into));

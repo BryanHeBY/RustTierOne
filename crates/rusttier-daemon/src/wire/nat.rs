@@ -33,72 +33,50 @@ pub(super) struct Published {
 }
 
 pub(super) struct Mapper {
-    targets: Option<watch::Sender<Option<Target>>>,
-    worker: Option<JoinHandle<()>>,
+    targets: watch::Sender<Option<Target>>,
+    worker: JoinHandle<()>,
 }
 
 impl Mapper {
-    pub(super) fn new(
-        port: Option<u16>,
-        identity: NodeId,
-    ) -> (Self, watch::Receiver<Option<Published>>) {
+    pub(super) fn new(identity: NodeId) -> (Self, watch::Receiver<Option<Published>>) {
         let (published, endpoint) = watch::channel(None);
-        let Some(port) = port else {
-            return (
-                Self {
-                    targets: None,
-                    worker: None,
-                },
-                endpoint,
-            );
-        };
         let (targets, requested) = watch::channel(None);
-        let description = format!("RustTier/{identity}@{port}");
-        let worker = tokio::spawn(run(requested, published, description));
-        (
-            Self {
-                targets: Some(targets),
-                worker: Some(worker),
-            },
-            endpoint,
-        )
+        let worker = tokio::spawn(run(requested, published, identity));
+        (Self { targets, worker }, endpoint)
     }
 
-    pub(super) fn set_target(&mut self, target: Option<Target>) {
-        if let Some(targets) = &self.targets {
-            targets.send_if_modified(|current| {
-                if *current == target {
-                    return false;
-                };
-                *current = target;
-                true
-            });
-        }
+    pub(super) fn set_target(&self, target: Option<Target>) {
+        self.targets.send_if_modified(|current| {
+            if *current == target {
+                return false;
+            }
+            *current = target;
+            true
+        });
     }
 
     pub(super) fn endpoint(&self, status: Option<&Published>) -> Option<SocketAddrV4> {
         let status = status?;
-        let wanted = self.targets.as_ref()?.borrow();
+        let wanted = self.targets.borrow();
         (wanted.as_ref() == Some(&status.target) && status.expiry > Instant::now())
             .then_some(status.address)
     }
 
-    pub(super) async fn stop(mut self) {
-        self.targets.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.await;
-        }
+    pub(super) async fn stop(self) {
+        drop(self.targets);
+        let _ = self.worker.await;
     }
 }
 
 async fn run(
     mut requested: watch::Receiver<Option<Target>>,
     published: watch::Sender<Option<Published>>,
-    description: String,
+    identity: NodeId,
 ) {
     while requested.has_changed().is_ok() {
         let target = requested.borrow_and_update().clone();
         if let Some(target) = target {
+            let description = format!("RustTier/{identity}@{}", target.local.port());
             run_target(&mut requested, &published, &target, &description).await;
         } else if requested.changed().await.is_err() {
             break;

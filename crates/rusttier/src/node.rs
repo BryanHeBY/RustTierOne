@@ -341,6 +341,16 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    /// Forget direct paths tied to closed host sockets and re-probe those peers.
+    pub fn retire_local_sockets(&mut self, sockets: &[i64], now_ms: i64) -> Result<(), Error> {
+        self.call(|node| {
+            // SAFETY: The owner keeps the initialized socket IDs live for the entire call.
+            unsafe {
+                ffi::ZT_RustTier_retireLocalSockets(node, sockets.as_ptr(), sockets.len(), now_ms)
+            }
+        })
+    }
+
     /// Set the default policy before establishing bonds with peers.
     pub fn set_bonding_policy(&mut self, policy: BondPolicy) -> Result<(), Error> {
         self.call(|node| {

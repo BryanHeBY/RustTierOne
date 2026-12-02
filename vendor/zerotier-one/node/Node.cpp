@@ -811,6 +811,14 @@ ZT_ResultCode Node::configureLocal(const ZT_Node_Config& options, const ZT_RustT
 	return ZT_RESULT_OK;
 }
 
+void Node::retireLocalSockets(const int64_t* sockets, size_t count, int64_t now)
+{
+	_now = now;
+	for (const auto& entry : RR->topology->allPeers()) {
+		entry.second->retireLocalSockets(sockets, count, now);
+	}
+}
+
 World Node::planet() const
 {
 	return RR->topology->planet();
@@ -1242,6 +1250,26 @@ enum ZT_ResultCode ZT_RustTier_configureLocal(ZT_Node* node, const ZT_Node_Confi
 	}
 	try {
 		return reinterpret_cast<ZeroTier::Node*>(node)->configureLocal(*options, paths, count);
+	}
+	catch (const std::bad_alloc&) {
+		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
+enum ZT_ResultCode ZT_RustTier_retireLocalSockets(ZT_Node* node, const int64_t* sockets, size_t count, int64_t now)
+{
+	if (! node || (! sockets && count != 0)) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	if (count == 0) {
+		return ZT_RESULT_OK;
+	}
+	try {
+		reinterpret_cast<ZeroTier::Node*>(node)->retireLocalSockets(sockets, count, now);
+		return ZT_RESULT_OK;
 	}
 	catch (const std::bad_alloc&) {
 		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;

@@ -66,11 +66,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .transpose()?;
     let management_sources = settings.management_sources()?;
     let bonding = settings.bonding()?;
-    let mut relay = settings.relay()?;
-    if bonding.is_enabled() {
-        relay.allowed = false;
-        relay.forced = false;
-    }
+    let bonding_enabled = bonding.is_enabled();
     let port_path = options.state_dir.join(PORT_FILE);
     match fs::remove_file(&port_path) {
         Ok(()) => {}
@@ -87,8 +83,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         live.underlay,
         options.port.or(settings.primary_port).unwrap_or(9993),
         taps.clone(),
-        relay,
-        settings.ports(),
+        live.transport.with_bonding(bonding_enabled),
     )?;
     let port = interfaces.port();
     let http = management::Listeners::bind(port, &management_sources)
@@ -103,7 +98,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .handle()
         .configure_local(live.options, live.paths.clone())
         .await?;
-    if bonding.is_enabled() {
+    if bonding_enabled {
         runtime.handle().configure_bonding(bonding).await?;
     }
     let identity = runtime.handle().status().await?.id;
@@ -123,6 +118,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         options: live.options,
         paths: live.paths,
         metrics: metrics_enabled,
+        bonding_enabled,
     };
     let sso = sso::Sso::new(runtime.handle(), port)
         .inspect_err(|error| eprintln!("rusttierd could not initialize OIDC: {error}"))

@@ -12,7 +12,7 @@ use rusttier::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::wire::{PeerPaths, PortOptions, RelaySettings, UnderlayPolicy};
+use crate::wire::{PeerPaths, PortOptions, RelaySettings, TransportOptions, UnderlayPolicy};
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -132,7 +132,7 @@ impl LocalConfig {
 
     pub fn validate(&self) -> io::Result<()> {
         self.settings.bonding()?;
-        self.settings.relay()?;
+        self.settings.transport()?;
         self.settings.management_sources()?;
         Ok(())
     }
@@ -304,7 +304,7 @@ impl Settings {
         Ok(config)
     }
 
-    pub fn ports(&self) -> PortOptions {
+    fn ports(&self) -> PortOptions {
         PortOptions {
             secondary: self
                 .allow_secondary_port
@@ -332,7 +332,7 @@ impl Settings {
         }
     }
 
-    pub fn relay(&self) -> io::Result<RelaySettings> {
+    pub fn transport(&self) -> io::Result<TransportOptions> {
         let mut relay = RelaySettings::default();
         relay.allowed = self.allow_tcp_fallback_relay.unwrap_or(relay.allowed);
         relay.forced = self.force_tcp_relay.unwrap_or(relay.forced);
@@ -340,7 +340,10 @@ impl Settings {
             relay.address = parse_endpoint(address)
                 .ok_or_else(|| invalid("invalid local.conf tcpFallbackRelay"))?;
         }
-        Ok(relay)
+        Ok(TransportOptions {
+            ports: self.ports(),
+            relay,
+        })
     }
 }
 
