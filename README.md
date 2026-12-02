@@ -74,7 +74,7 @@ Run `tun-client` with `--offload` to exercise the same packet boundary on Linux.
 
 When the shared TUN uses host-selected addresses, give a clone of `IpSender` to the task that applies address changes. Call `IpSender::set_local_addresses` with the addresses and prefixes the host wants the overlay to resolve. Include the link-local IPv6 address when the host uses one. The port updates ARP and IPv6 neighbor discovery while the device writer can continue calling `IpPort::receive`. Pass `None` to return to the controller's assigned addresses and the port's derived link-local address.
 
-For multicast, call `IpSender::set_multicast_groups` with the current IPv4 and IPv6 group memberships for the overlay. The Linux example reads kernel socket memberships from `/proc/net/igmp` and `/proc/net/igmp6` for its TUN. An embedded host can also update memberships individually with `IpSender::multicast`.
+For multicast, call `IpSender::set_multicast_groups` with the current IPv4 and IPv6 group memberships for the overlay. The Linux example reads kernel socket memberships from `/proc/net/igmp` and `/proc/net/igmp6` for its TUN. An embedded host can also update memberships individually with `IpSender::multicast`. Applications can use `NodeHandle::multicast` for subscriptions that should survive port replacement. Closing a `FramePort` or `IpPort` releases the port's own groups and preserves application subscriptions to the same groups.
 
 When started with explicit gateways, the TUN example uses them for unicast beyond the interface's configured prefixes. It sends on-link traffic, broadcast, and multicast directly through the IP port.
 

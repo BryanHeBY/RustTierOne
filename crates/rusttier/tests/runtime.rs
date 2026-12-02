@@ -323,10 +323,81 @@ async fn ip_port_replaces_multicast_groups_and_retains_shared_mac_membership() {
         io::ErrorKind::InvalidInput
     );
     assert_eq!(count(), baseline + 1);
+    node.multicast(network, v4_group.mac, v4_group.adi, true)
+        .await
+        .unwrap();
     sender.set_multicast_groups(BTreeSet::new()).await.unwrap();
+    assert_eq!(count(), baseline + 1);
+    assert!(subscriptions().await.contains(&v4_group));
+    node.multicast(network, v4_group.mac, v4_group.adi, false)
+        .await
+        .unwrap();
     assert_eq!(count(), baseline);
     assert!(!subscriptions().await.contains(&v4_group));
     port.shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_a_frame_port_releases_only_its_multicast_subscriptions() {
+    let directory = tempfile::tempdir().unwrap();
+    let (tx, _outgoing) = mpsc::unbounded_channel();
+    let runtime = NodeRuntime::start(
+        DirectoryStateStore::open(directory.path()).unwrap(),
+        HeldEgress(tx),
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let node = runtime.handle();
+    let network = 0xff0a000000000b01;
+    node.join(network).await.unwrap();
+    node.request_network_configuration(network).await.unwrap();
+    let port = node.frame_port(network).await.unwrap();
+    let mac = [1, 0, 0x5e, 0x40, 0x42, 0x2c];
+
+    port.multicast(mac, 0, true).await.unwrap();
+    port.multicast(mac, 1, true).await.unwrap();
+    node.multicast(network, mac, 0, true).await.unwrap();
+    node.multicast(network, mac, 0, false).await.unwrap();
+    let subscriptions = async || {
+        node.network(network)
+            .await
+            .unwrap()
+            .unwrap()
+            .multicast_subscriptions
+    };
+    assert!(
+        subscriptions()
+            .await
+            .contains(&MulticastSubscription { mac, adi: 0 })
+    );
+    node.multicast(network, mac, 0, true).await.unwrap();
+    let mut configuration = port.configuration();
+    drop(port);
+    timeout(Duration::from_secs(2), async {
+        while configuration.changed().await.is_ok() {}
+    })
+    .await
+    .unwrap();
+    let replacement = node.frame_port(network).await.unwrap();
+    let groups = subscriptions().await;
+    assert!(groups.contains(&MulticastSubscription { mac, adi: 0 }));
+    assert!(!groups.contains(&MulticastSubscription { mac, adi: 1 }));
+    replacement.multicast(mac, 1, true).await.unwrap();
+    drop(replacement);
+    let replacement = node.frame_port(network).await.unwrap();
+    assert!(
+        !subscriptions()
+            .await
+            .contains(&MulticastSubscription { mac, adi: 1 })
+    );
+    node.leave(network).await.unwrap();
+    drop(replacement);
+    node.join(network).await.unwrap();
+    node.request_network_configuration(network).await.unwrap();
+    let groups = subscriptions().await;
+    assert!(!groups.iter().any(|group| group.mac == mac));
     runtime.shutdown().await.unwrap();
 }
 

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
 use crate::{
     AddressPrefix, BondConfig, BondPolicy, Error, EthernetFrame, Host, IpPort, Moon, NetworkConfig,
@@ -361,6 +361,8 @@ impl NodeHandle {
         Ok(IpPort::from_frame_port(self.frame_port(network).await?))
     }
 
+    /// Update an application subscription independent of the current packet port.
+    /// It lasts until this method unsubscribes or the node leaves the network.
     pub async fn multicast(
         &self,
         network: u64,
@@ -384,7 +386,7 @@ impl NodeHandle {
 
 pub struct FramePort {
     sender: FrameSender,
-    frames: mpsc::Receiver<AuthorizedPacket<OwnedFrame>>,
+    frames: FrameQueue,
     configuration: watch::Receiver<Option<NetworkConfig>>,
 }
 
@@ -411,7 +413,7 @@ impl FramePort {
     }
 
     pub(crate) async fn receive_authorized(&mut self) -> Option<AuthorizedPacket<OwnedFrame>> {
-        receive_authorized(&mut self.frames, &self.sender.token).await
+        receive_authorized(&mut self.frames.receiver, &self.sender.token).await
     }
 
     pub(crate) async fn send_authorized(
@@ -427,7 +429,8 @@ impl FramePort {
         self.sender.clone()
     }
 
-    /// Update a subscription only while this port still owns the network binding.
+    /// Update a subscription owned by this port. Dropping it releases its
+    /// subscriptions while preserving groups requested through [`NodeHandle::multicast`].
     pub async fn multicast(
         &self,
         mac: [u8; 6],
@@ -447,6 +450,18 @@ impl FramePort {
                 )
             })
             .await
+    }
+}
+
+struct FrameQueue {
+    receiver: mpsc::Receiver<AuthorizedPacket<OwnedFrame>>,
+    retired_ports: Arc<Notify>,
+}
+
+impl Drop for FrameQueue {
+    fn drop(&mut self) {
+        self.receiver.close();
+        self.retired_ports.notify_one();
     }
 }
 
@@ -535,7 +550,7 @@ pub(crate) struct AuthorizedPacket<T> {
 
 struct PortChannels {
     token: Arc<PortToken>,
-    frames: mpsc::Receiver<AuthorizedPacket<OwnedFrame>>,
+    frames: FrameQueue,
     configuration: watch::Receiver<Option<NetworkConfig>>,
 }
 
@@ -551,6 +566,30 @@ struct RuntimeReady {
     id: NodeId,
     memberships: watch::Receiver<BTreeSet<u64>>,
 }
+
+type MulticastGroup = ([u8; 6], u32);
+
+#[derive(Default)]
+struct MulticastOwners {
+    application: BTreeSet<MulticastGroup>,
+    port: BTreeSet<MulticastGroup>,
+}
+
+impl MulticastOwners {
+    fn owned_mut(&mut self, port_scoped: bool) -> &mut BTreeSet<MulticastGroup> {
+        if port_scoped {
+            &mut self.port
+        } else {
+            &mut self.application
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.application.is_empty() && self.port.is_empty()
+    }
+}
+
+type MulticastOwnersByNetwork = HashMap<u64, MulticastOwners>;
 
 struct RuntimeHost<T> {
     ports: Ports,
@@ -673,6 +712,7 @@ async fn run(
         node.orbit(moon, None)?;
     }
     let (memberships, current) = watch::channel(networks.into_iter().collect());
+    let retired_ports = Arc::new(Notify::new());
     if ready
         .send(RuntimeReady {
             id: node.id(),
@@ -683,7 +723,7 @@ async fn run(
         return Ok(());
     }
     tokio::select! {
-        result = drive(node, transport.as_ref(), requests, ports, memberships) => result,
+        result = drive(node, transport.as_ref(), requests, ports, memberships, retired_ports) => result,
         () = send_packets(transport.as_ref(), packets, events) => Ok(()),
         _ = stopped => Ok(()),
     }
@@ -711,9 +751,11 @@ async fn drive(
     mut requests: mpsc::Receiver<Command>,
     ports: Ports,
     memberships: watch::Sender<BTreeSet<u64>>,
+    retired_ports: Arc<Notify>,
 ) -> Result<(), RuntimeError> {
     let mut deadline = unix_ms()?;
     let mut buffer = vec![0; DATAGRAM_BUFFER];
+    let mut multicast = MulticastOwnersByNetwork::new();
 
     loop {
         let now = unix_ms()?;
@@ -728,7 +770,7 @@ async fn drive(
         tokio::select! {
             request = requests.recv() => {
                 let Some(request) = request else { return Ok(()) };
-                handle_command(request, &mut node, &ports, &memberships, &mut deadline)?;
+                handle_command(request, &mut node, &ports, &memberships, &mut multicast, &retired_ports, &mut deadline)?;
             }
             packet = transport.receive(&mut buffer) => {
                 let packet = packet?;
@@ -737,6 +779,7 @@ async fn drive(
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad wire packet length"))?;
                 node.receive_wire(unix_ms()?, packet.socket, packet.remote, payload, &mut deadline)?;
             }
+            _ = retired_ports.notified() => reap_closed_ports(&mut node, &ports, &mut multicast)?,
             _ = tokio::time::sleep(delay) => {}
         }
     }
@@ -747,6 +790,8 @@ fn handle_command(
     node: &mut Node<impl StateStore>,
     ports: &Ports,
     memberships: &watch::Sender<BTreeSet<u64>>,
+    multicast: &mut MulticastOwnersByNetwork,
+    retired_ports: &Arc<Notify>,
     deadline: &mut i64,
 ) -> Result<(), RuntimeError> {
     match request {
@@ -795,6 +840,7 @@ fn handle_command(
             let result = node.leave(network);
             if result.is_ok() {
                 memberships.send_if_modified(|members| members.remove(&network));
+                multicast.remove(&network);
             }
             let _ = reply.send(result.map_err(Into::into));
         }
@@ -832,21 +878,30 @@ fn handle_command(
             let _ = reply.send(node.deorbit(world).map_err(Into::into));
         }
         Command::OpenPort(network, reply) => {
+            reap_closed_ports(node, ports, multicast)?;
             let _ = reply.send(open_port(
                 network,
                 &mut ports.borrow_mut(),
                 node.network(network),
+                retired_ports.clone(),
             ));
         }
         Command::Multicast(network, token, mac, adi, subscribe, reply) => {
-            let result = if token.is_some_and(|token| !port_owns_network(ports, network, &token)) {
+            let result = if token
+                .as_ref()
+                .is_some_and(|token| !port_owns_network(ports, network, token))
+            {
                 Err(RuntimeError::PortClosed(network))
-            } else if subscribe {
-                node.subscribe_multicast(network, mac, adi)
-                    .map_err(Into::into)
             } else {
-                node.unsubscribe_multicast(network, mac, adi)
-                    .map_err(Into::into)
+                update_multicast(
+                    node,
+                    multicast,
+                    network,
+                    token.is_some(),
+                    (mac, adi),
+                    subscribe,
+                )
+                .map_err(Into::into)
             };
             let _ = reply.send(result);
         }
@@ -861,6 +916,66 @@ fn handle_command(
     }
     if node.halted() {
         return Err(Error::Halted.into());
+    }
+    Ok(())
+}
+
+fn update_multicast(
+    node: &mut Node<impl StateStore>,
+    multicast: &mut MulticastOwnersByNetwork,
+    network: u64,
+    port_scoped: bool,
+    group @ (mac, adi): MulticastGroup,
+    subscribe: bool,
+) -> Result<(), Error> {
+    let group_is_shared = multicast
+        .get_mut(&network)
+        .is_some_and(|groups| groups.owned_mut(!port_scoped).contains(&group));
+    if !group_is_shared {
+        if subscribe {
+            node.subscribe_multicast(network, mac, adi)?;
+        } else {
+            node.unsubscribe_multicast(network, mac, adi)?;
+        }
+    }
+    if subscribe {
+        multicast
+            .entry(network)
+            .or_default()
+            .owned_mut(port_scoped)
+            .insert(group);
+    } else if let Some(groups) = multicast.get_mut(&network) {
+        groups.owned_mut(port_scoped).remove(&group);
+        if groups.is_empty() {
+            multicast.remove(&network);
+        }
+    }
+    Ok(())
+}
+
+fn reap_closed_ports(
+    node: &mut Node<impl StateStore>,
+    ports: &Ports,
+    multicast: &mut MulticastOwnersByNetwork,
+) -> Result<(), Error> {
+    let mut closed = Vec::new();
+    ports.borrow_mut().retain(|&network, port| {
+        let retired = port.frames.is_closed();
+        if retired {
+            closed.push(network);
+        }
+        !retired
+    });
+    for network in closed {
+        if let Some(groups) = multicast.get_mut(&network) {
+            for &(mac, adi) in groups.port.difference(&groups.application) {
+                node.unsubscribe_multicast(network, mac, adi)?;
+            }
+            groups.port.clear();
+            if groups.is_empty() {
+                multicast.remove(&network);
+            }
+        }
     }
     Ok(())
 }
@@ -911,11 +1026,10 @@ fn open_port(
     network: u64,
     ports: &mut HashMap<u64, PortBinding>,
     config: Option<NetworkConfig>,
+    retired_ports: Arc<Notify>,
 ) -> Result<PortChannels, RuntimeError> {
-    if ports
-        .get(&network)
-        .is_some_and(|port| !port.frames.is_closed())
-    {
+    // Closed ports are reaped before opening another, including their groups.
+    if ports.contains_key(&network) {
         return Err(RuntimeError::PortInUse(network));
     }
     let token = Arc::new(PortToken(AtomicU64::new(u64::from(is_authorized(
@@ -933,7 +1047,10 @@ fn open_port(
     );
     Ok(PortChannels {
         token,
-        frames,
+        frames: FrameQueue {
+            receiver: frames,
+            retired_ports,
+        },
         configuration,
     })
 }
@@ -1015,7 +1132,13 @@ mod tests {
             events,
             transport: Arc::new(NoWire),
         };
-        let mut port = open_port(network, &mut host.ports.borrow_mut(), None).unwrap();
+        let mut port = open_port(
+            network,
+            &mut host.ports.borrow_mut(),
+            None,
+            Arc::new(Notify::new()),
+        )
+        .unwrap();
         let denied = |status| matches!(status, Err(RuntimeError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied);
         assert!(denied(validate_frame_sender(
             &host.ports,
@@ -1045,7 +1168,7 @@ mod tests {
         updated.status = NetworkStatus::AccessDenied;
         host.configure_port(PortOperation::Update, updated).unwrap();
         host.deliver_frame(network, frame(b"denied"));
-        assert_eq!(port.frames.len(), 1);
+        assert_eq!(port.frames.receiver.len(), 1);
         assert!(denied(validate_frame_sender(
             &host.ports,
             network,
@@ -1073,7 +1196,7 @@ mod tests {
         host.deliver_frame(network, frame(b"after"));
         let received = tokio::time::timeout(
             Duration::from_secs(1),
-            receive_authorized(&mut port.frames, &port.token),
+            receive_authorized(&mut port.frames.receiver, &port.token),
         )
         .await
         .unwrap()
@@ -1083,7 +1206,7 @@ mod tests {
         host.deliver_frame(network, frame(b"before shutdown"));
         host.configure_port(PortOperation::Down, config).unwrap();
         assert!(
-            receive_authorized(&mut port.frames, &port.token)
+            receive_authorized(&mut port.frames.receiver, &port.token)
                 .await
                 .is_none()
         );
