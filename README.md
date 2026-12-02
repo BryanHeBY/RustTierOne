@@ -26,6 +26,8 @@ sh tests/upstream-selftest.sh /path/to/zerotier-one-1.16.2.tar.gz
 
 Run `rusttierd -d <state-directory>` to start a detached process. The launcher returns success after the management listener is ready and the daemon has published `zerotier-one.pid` and `zerotier-one.port`. Background output goes to `rusttierd.log` in the state directory. The foreground mode also publishes the PID. Each RustTier process holds the state directory lock through shutdown and removes its PID and port files on a graceful exit. A restart replaces stale discovery files from a crashed process. [ZeroTier One 1.16.2 startup](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/one.cpp#L2330)
 
+`SIGINT`, `SIGTERM`, and `SIGQUIT` request shutdown. The daemon stops accepting management connections and gives active requests two seconds to finish. It allows up to five seconds for asynchronous shutdown. `SIGHUP`, `SIGIO`, `SIGUSR1`, and `SIGUSR2` leave the daemon running. [ZeroTier One 1.16.2 signal handling](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/one.cpp#L2104)
+
 When the core reports a fatal identity collision, `rusttierd` saves the old key as `identity.secret.saved_after_collision`, starts with a new identity, and rejoins saved networks. Private networks may require a controller to authorize the new address. Embedded hosts can wait for the runtime to stop with `NodeHandle::wait_for_stop` and read the error from `NodeRuntime::shutdown`. [ZeroTier One 1.16.2 identity recovery](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/one.cpp#L2057)
 
 The daemon uses `/dev/net/tun` and `CAP_NET_ADMIN` to create a Linux TAP interface for each authorized network. It reconciles assigned addresses, routes, and multicast subscriptions. `allowManaged` controls address and route installation, and `allowGlobal` opts into globally scoped prefixes. With `allowDefault` enabled, a controller-provided default route is installed as two `/1` routes while the node is online. Device-bound UDP can still use the physical default route, and more-specific LAN routes retain priority. Settings are stored in `networks.d/<network-id>.local.conf`. Use `--headless` for control-only operation without host interfaces.
@@ -162,7 +164,7 @@ Pass `--multicore` to check two real TAP queues, worker affinity on the CPUs gra
 
 Pass `--state-migration` to start with the original daemon and hand its state directory to RustTier. The test checks the node identity, saved membership, managed address policy, legacy TAP name, and fallback when that name is occupied.
 
-Pass `--daemon-lifecycle` to check background launch against the original daemon. The test verifies readiness, startup error propagation, PID and port discovery, exclusive state ownership, and recovery following a forced exit.
+Pass `--daemon-lifecycle` to check background launch against the original daemon. The test verifies readiness, startup error propagation, PID and port discovery, exclusive state ownership, recovery after a forced exit, Unix signals, and cleanup of a stalled management request and a real TAP.
 
 Run it with `--config-api` to verify health, authenticated configuration updates, and network connectivity after restarting both daemons. The Rust daemon also retries a live port update after the conflicting socket closes.
 

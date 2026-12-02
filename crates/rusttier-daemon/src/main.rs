@@ -62,6 +62,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .as_deref()
         .or(options.home.as_deref())
         .unwrap_or(Path::new(DEFAULT_STATE_DIR));
+    lifecycle::ignore_diagnostic_signals()?;
     if options.daemonize {
         return Ok(lifecycle::detach(&options, home)?);
     }
@@ -70,7 +71,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .enable_all()
         .build()
         .map_err(Box::<dyn Error>::from)
-        .and_then(|runtime| runtime.block_on(run(&options, home, &mut startup)));
+        .and_then(|runtime| {
+            let result = runtime.block_on(run(&options, home, &mut startup));
+            runtime.shutdown_background();
+            result
+        });
     if let Err(error) = &result {
         startup.failed(error.as_ref());
     }
@@ -97,6 +102,7 @@ async fn run(
     })?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut quit = signal(SignalKind::quit())?;
     let (stop, shutdown) = watch::channel(false);
     let daemon = async {
         while !*shutdown.borrow() {
@@ -117,10 +123,17 @@ async fn run(
             tokio::select! {
                 _ = interrupt.recv() => {},
                 _ = terminate.recv() => {},
+                _ = quit.recv() => {},
             }
         } => {
             stop.send_replace(true);
-            daemon.await
+            match tokio::time::timeout(lifecycle::SHUTDOWN_TIMEOUT, daemon).await {
+                Ok(result) => result,
+                Err(_) => {
+                    eprintln!("rusttierd shutdown timed out");
+                    Ok(())
+                }
+            }
         }
     }
 }
@@ -230,18 +243,14 @@ async fn run_session(
     });
 
     let app = management::restrict(app, management);
-    let server = axum::serve(
-        http,
-        app.into_make_service_with_connect_info::<management::Peer>(),
-    )
-    .with_graceful_shutdown(async move {
+    let server = management::serve(http, app, async move {
         tokio::select! {
             _ = shutdown.wait_for(|stop| *stop) => {},
             _ = node.wait_for_stop() => {},
         }
     });
     startup.ready();
-    let server_result = server.await;
+    server.await;
     let _ = stop_reload.send(());
     let _ = reload_task.await;
     let _ = stop_metrics.send(());
@@ -258,7 +267,6 @@ async fn run_session(
     let _ = wire_task.await;
     let node_shutdown = runtime.shutdown().await;
     let discovery_cleanup = discovery.remove();
-    server_result?;
     tap_shutdown?;
     discovery_cleanup?;
     node_shutdown?;

@@ -1,19 +1,28 @@
 use std::future::pending;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::pin;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, Request, State, connect_info::Connected};
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
-use axum::serve::{IncomingStream, Listener};
+use axum::serve::Listener;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use ipnet::IpNet;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep_until};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until, timeout};
+use tower::Service;
+
+const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct Access(watch::Sender<Vec<IpNet>>);
@@ -193,14 +202,57 @@ async fn retry_at(retry: Option<Instant>) {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct Peer(SocketAddr);
-
-impl Connected<IncomingStream<'_, Listeners>> for Peer {
-    fn connect_info(stream: IncomingStream<'_, Listeners>) -> Self {
-        Self(*stream.remote_addr())
+pub async fn serve(mut listeners: Listeners, app: Router, shutdown: impl Future<Output = ()>) {
+    let mut shutdown = pin!(shutdown);
+    let mut connections = JoinSet::new();
+    let (drain, draining) = watch::channel(());
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            _ = connections.join_next(), if !connections.is_empty() => {},
+            (stream, remote) = listeners.accept() => {
+                connections.spawn(serve_connection(stream, remote, app.clone(), draining.clone()));
+            }
+        }
+    }
+    drop(listeners);
+    drop(drain);
+    let drained = timeout(HTTP_DRAIN_TIMEOUT, async {
+        while connections.join_next().await.is_some() {}
+    });
+    if drained.await.is_err() {
+        connections.shutdown().await;
     }
 }
+
+async fn serve_connection(
+    stream: TcpStream,
+    remote: SocketAddr,
+    app: Router,
+    mut draining: watch::Receiver<()>,
+) {
+    let service = service_fn(move |mut request: hyper::Request<Incoming>| {
+        request.extensions_mut().insert(Peer(remote));
+        app.clone().call(request)
+    });
+    let mut connection = pin!(
+        http1::Builder::new()
+            .timer(TokioTimer::new())
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades()
+    );
+    tokio::select! {
+        _ = &mut connection => {},
+        _ = draining.changed() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Peer(SocketAddr);
 
 pub fn restrict(app: Router, access: Access) -> Router {
     app.layer(from_fn_with_state(access, allow_source))
@@ -211,7 +263,7 @@ async fn allow_source(
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let Some(ConnectInfo(Peer(remote))) = request.extensions().get::<ConnectInfo<Peer>>() else {
+    let Some(Peer(remote)) = request.extensions().get::<Peer>() else {
         return Err(StatusCode::UNAUTHORIZED);
     };
     let address = remote.ip();

@@ -1681,6 +1681,13 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
     def info(node):
         return json.loads(node.command("-j", "info").stdout)
 
+    def diagnostic_signals(node, pid):
+        for sig in (signal.SIGHUP, signal.SIGUSR1, signal.SIGUSR2, signal.SIGIO):
+            before = info(node)["address"]
+            os.kill(pid, sig)
+            if info(node)["address"] != before or metadata(node, "pid") != pid:
+                raise RuntimeError(f"{node.label} stopped or changed identity after {sig.name}")
+
     def track(node):
         pid = until(f"{node.label} background PID", lambda: metadata(node, "pid"))
         descriptor = os.pidfd_open(pid)
@@ -1719,6 +1726,7 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
         raise RuntimeError(f"RustTier did not detect the running original client: {refused.stderr}")
     if metadata(stock, "pid") != stock_pid or metadata(stock, "port") != int(PORT) or info(stock)["address"] != stock_id:
         raise RuntimeError("the refused migration touched the running original client's state")
+    diagnostic_signals(stock, stock_pid)
     launch_args = (args.rusttierd, "-d", "--headless", "--bind", "127.0.0.1", "-p0", rust.home)
     config = rust.home / "local.conf"
     config.write_text("{")
@@ -1730,7 +1738,7 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
         raise RuntimeError(f"the background launcher hid the startup failure: {result.stderr}")
     if metadata(rust, "pid") is not None or metadata(rust, "port") is not None:
         raise RuntimeError("a failed startup published PID or port metadata")
-    if stock_stop() != 0 or metadata(stock, "pid") is not None:
+    if stock_stop(signal.SIGQUIT) != 0 or metadata(stock, "pid") is not None:
         raise RuntimeError("the original daemon did not remove its PID on shutdown")
     config.write_text(json.dumps({"settings": {
         "allowSecondaryPort": False, "portMappingEnabled": False, "allowTcpFallbackRelay": False,
@@ -1762,22 +1770,72 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
     next_pid, _, resumed_id, finish = start()
     if next_pid == pid or resumed_id != node_id:
         raise RuntimeError("restart did not recover the original identity and a live PID")
-    if finish() != 0 or metadata(rust, "pid") is not None or metadata(rust, "port") is not None:
-        raise RuntimeError("graceful shutdown left Rust discovery files")
+    if finish(signal.SIGQUIT) != 0 or metadata(rust, "pid") is not None or metadata(rust, "port") is not None:
+        raise RuntimeError("SIGQUIT did not clean up Rust discovery files")
+
+    _, port, _, finish = start()
+    pending_request = """
+import socket, sys
+from pathlib import Path
+
+home, port = sys.argv[1:]
+token = (Path(home) / "authtoken.secret").read_text().strip()
+headers = (
+    "POST /config/settings HTTP/1.1\\r\\nHost: localhost\\r\\n"
+    f"X-ZT1-Auth: {token}\\r\\nContent-Type: application/json\\r\\n"
+    "Content-Length: 32\\r\\nExpect: 100-continue\\r\\n\\r\\n"
+)
+with socket.create_connection(("127.0.0.1", int(port)), timeout=8) as client:
+    with client.makefile("rb") as response:
+        client.sendall(headers.encode())
+        if not response.readline().startswith(b"HTTP/1.1 100") or response.readline() != b"\\r\\n":
+            raise RuntimeError("daemon did not start reading the unfinished request")
+        print("ready", flush=True)
+        sys.stdin.read(1)
+        try:
+            if response.read(1):
+                raise RuntimeError("unfinished request received a final response")
+        except ConnectionResetError:
+            pass
+"""
+    blocked = subprocess.Popen(
+        [*rust.prefix, sys.executable, "-c", pending_request, rust.home, str(port)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    cleanup.callback(stop, blocked)
+    if not select.select([blocked.stdout], [], [], 8)[0] or blocked.stdout.readline().strip() != "ready":
+        raise RuntimeError("the unfinished HTTP request did not reach the daemon")
+    before = config.read_bytes()
+    started = time.monotonic()
+    if finish() != 0 or time.monotonic() - started > 6.5:
+        raise RuntimeError("the unfinished HTTP request held up SIGTERM")
+    _, error = blocked.communicate(input="\n", timeout=3)
+    if blocked.returncode != 0 or config.read_bytes() != before:
+        raise RuntimeError(f"the daemon did not cancel the unfinished configuration update: {error}")
+    if metadata(rust, "pid") is not None or metadata(rust, "port") is not None:
+        raise RuntimeError("the bounded SIGTERM shutdown left discovery files")
 
     with (rust.home / "daemon.log").open("w") as logfile:
         foreground = subprocess.Popen(
-            [*rust.prefix, args.rusttierd, "--headless", "--port", "0", "-D", rust.home],
+            [*rust.prefix, args.rusttierd, "--port", "0", "-D", rust.home],
             stdout=logfile, stderr=subprocess.STDOUT,
         )
+        rust.process = foreground
         cleanup.callback(stop, foreground)
     until("foreground discovery file", lambda: metadata(rust, "port"))
     if metadata(rust, "pid") != foreground.pid or info(rust)["address"] != node_id:
         raise RuntimeError("foreground startup did not publish its identity and PID")
+    diagnostic_signals(rust, foreground.pid)
+    tap = rust.join("ff0a010203000001")["portDeviceName"]
+    run(*rust.prefix, "ip", "link", "show", "dev", tap)
     foreground.send_signal(signal.SIGINT)
     if foreground.wait(timeout=10) != 0 or metadata(rust, "pid") is not None or metadata(rust, "port") is not None:
         raise RuntimeError("foreground SIGINT did not clean up discovery files")
+    if run(*rust.prefix, "ip", "link", "show", "dev", tap, check=False).returncode == 0:
+        raise RuntimeError("foreground SIGINT left a live TAP interface")
     print("Background startup reported readiness and errors, protected live state, and recovered from stale discovery files",
+          flush=True)
+    print("The daemons handled Unix lifecycle signals and RustTier canceled a stalled HTTP request on shutdown",
           flush=True)
 
 

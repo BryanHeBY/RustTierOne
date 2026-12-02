@@ -7,6 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use rusttier::{Error as NodeError, RuntimeError, StateKey, StateStore};
 
@@ -16,6 +17,23 @@ const PID_FILE: &str = "zerotier-one.pid";
 const PORT_FILE: &str = "zerotier-one.port";
 const READY: &str = "rusttierd ready";
 const STARTUP_ERROR: &str = "rusttierd startup failed: ";
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn ignore_diagnostic_signals() -> io::Result<()> {
+    for signal in [
+        libc::SIGHUP,
+        libc::SIGPIPE,
+        libc::SIGIO,
+        libc::SIGUSR1,
+        libc::SIGUSR2,
+    ] {
+        // SAFETY: These are Linux signal numbers. SIG_IGN installs no callback.
+        if unsafe { libc::signal(signal, libc::SIG_IGN) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 pub fn is_identity_collision(error: &(dyn std::error::Error + 'static)) -> bool {
     matches!(

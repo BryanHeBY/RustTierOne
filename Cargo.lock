@@ -2538,6 +2538,8 @@ dependencies = [
  "getifaddrs",
  "getrandom 0.4.3",
  "hex",
+ "hyper",
+ "hyper-util",
  "igd-next",
  "ipnet",
  "libc",
