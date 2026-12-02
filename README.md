@@ -76,6 +76,8 @@ The authenticated `GET /config` endpoint returns the stored `local.conf` configu
 
 Set `settings.enableMetrics` to `true` in `local.conf` and restart to export Prometheus client metrics. `GET /metrics` serves the snapshot from `metrics.prom`, which the daemon updates every five seconds in its state directory with mode 0600. Use `Authorization: Bearer <token>` with the value in `metricstoken.secret` to scrape the endpoint. The metrics token is scoped to `/metrics`. Metrics cover packet types and errors, network and peer activity, and bytes sent and received over UDP and TCP. [ZeroTier metrics tutorial](https://docs.zerotier.com/metrics-monitoring/)
 
+If a controller supplies a browser login URL, `rusttierctl listnetworks` displays it for a network in `AUTHENTICATION_REQUIRED` state. The authenticated network API also reports `ssoEnabled`, `authenticationURL`, and `authenticationExpiryTime`. Embedded hosts receive version 1 OIDC challenge parameters through `NetworkConfig::sso`. [ZeroTier SSO documentation](https://docs.zerotier.com/sso/)
+
 Use `rusttierctl listmoons` to inspect loaded Moon definitions, `rusttierctl orbit <world-id> <seed-id>` to request a definition from a seed, or `rusttierctl deorbit <world-id>` to remove it. With a signed `.moon` file already under `moons.d`, `rusttierctl orbit <world-id>` loads it directly. The upstream CLI can use the same local Moon API.
 
 Run `unshare -Urn cargo test -p rusttier-daemon kernel_ -- --ignored --test-threads=1` on a Linux system with `ip` and access to `/dev/net/tun` to verify TAP creation, address configuration, managed routing, underlay egress with a default route, and cleanup in a private network namespace.
@@ -119,6 +121,8 @@ Run it with `--diagnostics` to check the original CLI's diagnostic export from t
 Run it with `--config-api` to verify health, authenticated configuration updates, and socket changes and network connectivity after restarting both daemons.
 
 Run it with `--metrics` to verify Prometheus metric families, byte counters under live traffic, and read-only metrics tokens against both daemons. The `--tcp-relay` test also verifies that TCP relay bytes are counted separately.
+
+Build `sh tests/build-sso-controller.sh /tmp/rusttier-sso-controller` and pass the path via `--sso-controller` to test both clients against a fixture that sends legacy browser and version 1 OIDC challenges over the ZeroTier wire protocol.
 
 Run it with `--cli-compat` to compare address queries and confirm that both setting forms update real TAP addresses against ZeroTier One 1.16.2 and the Rust daemon.
 

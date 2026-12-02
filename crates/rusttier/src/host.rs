@@ -1,4 +1,5 @@
 use std::ffi::{CStr, c_char};
+use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 
@@ -160,6 +161,34 @@ pub struct ManagedDns {
     pub servers: Vec<IpAddr>,
 }
 
+/// Authentication data supplied by the network controller.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetworkSso {
+    pub version: u64,
+    /// Milliseconds since the Unix epoch. Zero means no expiration was supplied.
+    pub expires_at_ms: u64,
+    pub oidc: Option<OidcChallenge>,
+}
+
+/// OpenID Connect parameters for the authorization-code flow (SSO version 1).
+#[derive(Clone, Eq, PartialEq)]
+pub struct OidcChallenge {
+    pub issuer_url: String,
+    pub authorization_service_url: String,
+    pub client_id: String,
+    pub provider: String,
+    pub nonce: String,
+    pub state: String,
+}
+
+impl fmt::Debug for OidcChallenge {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OidcChallenge")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkConfig {
     pub id: u64,
@@ -177,6 +206,7 @@ pub struct NetworkConfig {
     pub routes: Vec<ManagedRoute>,
     pub dns: ManagedDns,
     pub authentication_url: String,
+    pub sso: Option<NetworkSso>,
 }
 
 impl NetworkConfig {
@@ -221,6 +251,18 @@ impl NetworkConfig {
                     .collect(),
             },
             authentication_url: native_string(&config.authenticationURL),
+            sso: config.ssoEnabled.then(|| NetworkSso {
+                version: config.ssoVersion,
+                expires_at_ms: u64::try_from(config.authenticationExpiryTime as i64).unwrap_or(0),
+                oidc: (config.ssoVersion == 1).then(|| OidcChallenge {
+                    issuer_url: native_string(&config.issuerURL),
+                    authorization_service_url: native_string(&config.centralAuthURL),
+                    client_id: native_string(&config.ssoClientID),
+                    provider: native_string(&config.ssoProvider),
+                    nonce: native_string(&config.ssoNonce),
+                    state: native_string(&config.ssoState),
+                }),
+            }),
         }
     }
 }

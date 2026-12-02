@@ -255,6 +255,7 @@ class Network {
 		_authenticationURL = (url) ? url : "";
 		_config.ssoEnabled = true;
 		_config.ssoVersion = 0;
+		_config.authenticationExpiryTime = 0;
 		_sendUpdateEvent(tPtr);
 	}
 

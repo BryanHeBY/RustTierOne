@@ -16,8 +16,9 @@ pub use bond::{
     BondPolicy, BondProfile, SocketInfo,
 };
 pub use host::{
-    AddressPrefix, EthernetFrame, Host, ManagedDns, ManagedRoute, NetworkConfig, NetworkStatus,
-    NodeEvent, PathFamily, PeerInfo, PeerPath, PeerRole, PortOperation, WirePacket,
+    AddressPrefix, EthernetFrame, Host, ManagedDns, ManagedRoute, NetworkConfig, NetworkSso,
+    NetworkStatus, NodeEvent, OidcChallenge, PathFamily, PeerInfo, PeerPath, PeerRole,
+    PortOperation, WirePacket,
 };
 pub use ip::{IpPort, IpSender};
 pub use metrics::{TransportMetrics, export_metrics};

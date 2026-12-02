@@ -1240,6 +1240,7 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 			Mutex::Lock _l(_lock);
 
 			_config = nconf;
+			_authenticationURL = nconf.ssoEnabled ? nconf.authenticationURL : "";
 			_lastConfigUpdate = RR->node->now();
 			_netconfFailure = NETCONF_FAILURE_NONE;
 
@@ -1250,7 +1251,6 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 		}
 
 		_portError = RR->node->configureVirtualNetworkPort(tPtr, _id, &_uPtr, (oldPortInitialized) ? ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE : ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP, &ctmp);
-		_authenticationURL = nconf.authenticationURL;
 
 		if (saveToDisk) {
 			Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>* const d = new Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>();
@@ -1831,6 +1831,8 @@ void Network::setAuthenticationRequired(void* tPtr, const char* issuerURL, const
 	_netconfFailure = NETCONF_FAILURE_AUTHENTICATION_REQUIRED;
 	_config.ssoEnabled = true;
 	_config.ssoVersion = 1;
+	_config.authenticationExpiryTime = 0;
+	_authenticationURL.clear();
 
 	Utils::scopy(_config.issuerURL, sizeof(_config.issuerURL), issuerURL);
 	Utils::scopy(_config.centralAuthURL, sizeof(_config.centralAuthURL), centralEndpoint);

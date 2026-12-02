@@ -529,6 +529,7 @@ mod tests {
                 servers: Vec::new(),
             },
             authentication_url: String::new(),
+            sso: None,
         }
     }
 

@@ -8,7 +8,7 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use http_body_util::{BodyExt, Full, Limited};
@@ -488,6 +488,29 @@ fn print_response(
                         addresses.join(", ")
                     }
                 )?;
+                if network["ssoEnabled"].as_bool() == Some(true) {
+                    if network["status"].as_str() == Some("AUTHENTICATION_REQUIRED") {
+                        writeln!(
+                            out,
+                            "    AUTH EXPIRED, URL: {}",
+                            field(&network["authenticationURL"])
+                        )?;
+                    } else if network["status"].as_str() == Some("OK") {
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default();
+                        if let Some(remaining) = network["authenticationExpiryTime"]
+                            .as_u64()
+                            .and_then(|expires| Duration::from_millis(expires).checked_sub(now))
+                        {
+                            writeln!(
+                                out,
+                                "    AUTH OK, expires in: {} seconds",
+                                remaining.as_secs()
+                            )?;
+                        }
+                    }
+                }
             }
         }
         Command::Join { id } => writeln!(out, "Join requested for {id}")?,

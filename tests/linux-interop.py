@@ -1340,6 +1340,47 @@ def test_metrics(args, cleanup, root, rust, stock, info, network, addresses):
     print("Both daemons exported authenticated Prometheus metrics with live traffic counters", flush=True)
 
 
+def test_sso_challenges(args, cleanup, root, rust, stock, moon, root_address):
+    with (root.home / "daemon.log").open("w") as output:
+        root.process = subprocess.Popen([args.sso_controller, root.home, root_address, moon],
+                                        stdout=output, stderr=subprocess.STDOUT)
+    cleanup.callback(stop, root.process)
+
+    def wait_for_network(node, network, status):
+        def check():
+            code, _, data = local_http(node, "GET", f"/network/{network}")
+            if code == 200 and (snapshot := json.loads(data))["status"] == status:
+                return snapshot
+        return until(f"{node.label} network {network} to report {status}", check)
+
+    login = "https://login.example.invalid/start?mode=legacy"
+    for node, binary in ((rust, args.rusttierd), (stock, args.upstream)):
+        node.start(cleanup, binary)
+        until(f"{node.label} management API", lambda: node.request("info"))
+        until(f"{node.label} path to SSO fixture", lambda: preferred_path(node, moon))
+        legacy, modern, authorized = [f"{moon}00000{index}" for index in (1, 2, 3)]
+        for network in (legacy, modern, authorized):
+            node.command("join", network)
+        pending = wait_for_network(node, legacy, "AUTHENTICATION_REQUIRED")
+        if pending["ssoEnabled"] is not True or pending["authenticationURL"] != login or pending["authenticationExpiryTime"] != 0:
+            raise RuntimeError(f"{node.label} lost the controller's browser login URL")
+        pending = wait_for_network(node, modern, "AUTHENTICATION_REQUIRED")
+        if pending["ssoEnabled"] is not True or pending["authenticationExpiryTime"] != 0:
+            raise RuntimeError(f"{node.label} did not report the OIDC challenge")
+        if any(value in json.dumps(pending) for value in ("fixture-nonce", "fixture-state", "rusttier-test")):
+            raise RuntimeError(f"{node.label} exposed the native OIDC challenge in its management response")
+        granted = wait_for_network(node, authorized, "OK")
+        if granted["ssoEnabled"] is not True or type(granted["authenticationExpiryTime"]) is not int:
+            raise RuntimeError(f"{node.label} omitted SSO metadata for an authorized network")
+        if node.rust and (granted["authenticationURL"] != login or granted["authenticationExpiryTime"] <= time.time() * 1000):
+            raise RuntimeError("rusttierd lost the controller's signed legacy SSO configuration")
+
+        cli = run(*node.prefix, rust.cli, f"-D{node.home}", "listnetworks").stdout
+        if f"AUTH EXPIRED, URL: {login}" not in cli or (node.rust and "AUTH OK, expires in:" not in cli):
+            raise RuntimeError(f"the Rust CLI omitted SSO status from {node.label}")
+    print("Both daemons reported authenticated SSO challenges from the isolated controller", flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -1418,6 +1459,9 @@ def test(directory, args, cleanup, nodes):
     additional_addresses = ("10.249.20.1",) if args.port_mapping else ()
     moon_id = install_moon(directory, idtool, root, (node for node in nodes if node is not root),
                            root_address, additional_addresses)
+    if args.sso_controller:
+        test_sso_challenges(args, cleanup, root, rust, stock, moon_id, root_address)
+        return
     if args.path_policy or args.bonding_custom:
         public = stock.home / "identity.public"
         secret = stock.home / "identity.secret"
@@ -1536,6 +1580,8 @@ def main():
                           help="test loopback health and persistent configuration against both daemons")
     scenario.add_argument("--metrics", action="store_true",
                           help="test Prometheus metric families, live counters and authentication")
+    scenario.add_argument("--sso-controller", type=Path,
+                          help="test wire-level SSO challenges with the isolated controller fixture")
     scenario.add_argument("--bonding", action="store_true", help="test active-backup failover over two physical links")
     scenario.add_argument("--bonding-custom", action="store_true",
                           help="test named default and per-peer policies with configured interfaces")
@@ -1562,6 +1608,8 @@ def main():
         parser.error("--config-api runs a separate test")
     if args.metrics and args.exit_node:
         parser.error("--metrics runs a separate test")
+    if args.sso_controller and (args.underlay_family != 4 or args.exit_node):
+        parser.error("--sso-controller requires an IPv4 underlay and runs separately")
     if not args.isolated:
         return subprocess.call(["unshare", "-Urn", sys.executable, __file__, "--isolated", *sys.argv[1:]])
 
@@ -1572,6 +1620,8 @@ def main():
         args.tcp_relay = args.tcp_relay.resolve(strict=True)
     if args.ip_port:
         args.ip_port = args.ip_port.resolve(strict=True)
+    if args.sso_controller:
+        args.sso_controller = args.sso_controller.resolve(strict=True)
     nodes = []
     with tempfile.TemporaryDirectory(prefix="rusttier-interop-") as directory:
         try:

@@ -8,6 +8,8 @@ The [GitHub source archive for that commit](https://codeload.github.com/zerotier
 
 The core initializes complete C ABI network and peer snapshots so Rust can safely convert fixed-size strings and arrays. Network snapshots respect the multicast array's capacity and return null on allocation failure.
 
+The core initializes the network SSO version and updates the authentication URL before notifying host callbacks. A fresh authentication challenge clears the previous expiration time and, for version 1, clears any earlier legacy URL.
+
 `ZT_RustTier_queryMoons` visits borrowed snapshots of the core's loaded Moon definitions. The existing world parser, signature verification, orbit, and deorbit logic supply the data.
 
 `ZT_RustTier_isGlobalAddress` exposes the core's address-scope classification for the Rust relay policy.

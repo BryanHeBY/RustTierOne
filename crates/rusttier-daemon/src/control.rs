@@ -491,8 +491,10 @@ fn network_json(config: NetworkConfig, control: &Control) -> Value {
         })).collect::<Vec<_>>(),
         "dns": {"domain": config.dns.domain, "servers": config.dns.servers},
     });
-    if !config.authentication_url.is_empty() {
+    if let Some(sso) = config.sso {
+        value["ssoEnabled"] = true.into();
         value["authenticationURL"] = config.authentication_url.into();
+        value["authenticationExpiryTime"] = sso.expires_at_ms.into();
     }
     value
 }

@@ -181,3 +181,64 @@ fn drives_network_membership_and_native_timers_with_a_rust_host() {
     drop(node);
     assert!(!storage.contains_key(&StateKey::Network(network)));
 }
+
+#[test]
+fn delivers_sso_parameters_with_the_first_network_configuration_callback() {
+    let now = now_ms();
+    let mut storage = HashMap::new();
+    let node = Node::new(MemoryStore(&mut storage), NodeOptions::default(), now).unwrap();
+    let id = node.id();
+    drop(node);
+
+    let legacy = 0x123456789a000001;
+    let modern = 0x123456789a000002;
+    let expires = now + 120_000;
+    let login = "https://login.example.invalid/start";
+    for (network, fields) in [
+        (legacy, format!("ssov=0\naurl={login}\naexpt={expires:x}")),
+        (modern, "ssov=1\niurl=https://issuer.example.invalid\nssoce=https://controller.example.invalid/sso\nsson=fixture-nonce\nssos=fixture-state\nssocid=fixture-client\nssop=keycloak".to_owned()),
+    ] {
+        let saved = format!("v=7\nnwid={network:016x}\nid={id}\nr=1\nts={now:x}\nt=1\nmtu=5dc\nssoe=1\n{fields}");
+        storage.insert(StateKey::Network(network), saved.into_bytes());
+    }
+    let observed = Rc::new(RefCell::new(HostObserved::default()));
+    let mut node = Node::with_host(
+        MemoryStore(&mut storage),
+        RecordingHost(observed.clone()),
+        NodeOptions::default(),
+        now,
+    )
+    .unwrap();
+    node.join(legacy).unwrap();
+    node.join(modern).unwrap();
+
+    let observed = observed.borrow();
+    let (_, config) = observed
+        .ports
+        .iter()
+        .find(|(operation, config)| *operation == PortOperation::Up && config.id == legacy)
+        .unwrap();
+    assert_eq!(config.authentication_url, login);
+    let sso = config.sso.as_ref().unwrap();
+    assert_eq!(sso.version, 0);
+    assert_eq!(sso.expires_at_ms, expires as u64);
+    assert!(sso.oidc.is_none());
+
+    let (_, config) = observed
+        .ports
+        .iter()
+        .find(|(operation, config)| *operation == PortOperation::Up && config.id == modern)
+        .unwrap();
+    let sso = config.sso.as_ref().unwrap();
+    assert_eq!(sso.version, 1);
+    let challenge = sso.oidc.as_ref().unwrap();
+    assert_eq!(challenge.issuer_url, "https://issuer.example.invalid");
+    assert_eq!(
+        challenge.authorization_service_url,
+        "https://controller.example.invalid/sso"
+    );
+    assert_eq!(challenge.client_id, "fixture-client");
+    assert_eq!(challenge.provider, "keycloak");
+    assert_eq!(challenge.nonce, "fixture-nonce");
+    assert_eq!(challenge.state, "fixture-state");
+}
