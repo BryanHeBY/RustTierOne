@@ -12,8 +12,8 @@ use rusttier_sys as ffi;
 use crate::host::{Detached, decode_mac, encode_mac};
 use crate::{
     AddressPrefix, BondConfig, BondDetails, BondPolicy, EthernetFrame, Host, Moon, NetworkConfig,
-    NodeEvent, PathFamily, PeerInfo, PhysicalPathConfig, PortOperation, StateKey, StateStore,
-    UserMessage, WirePacket, moon::collect_moon, net,
+    NodeEvent, PathFamily, PeerInfo, PhysicalPathConfig, PortOperation, RemoteTrace, StateKey,
+    StateStore, UserMessage, WirePacket, moon::collect_moon, net,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -968,33 +968,47 @@ unsafe extern "C" fn report_event<S: StateStore>(
 ) {
     // SAFETY: The user pointer owns the callback context until node deletion.
     let callbacks = unsafe { &mut *user.cast::<Callbacks<S>>() };
-    if event == ffi::ZT_EVENT_USER_MESSAGE {
-        if !metadata.is_null() {
+    callbacks.guard(|callbacks| match event {
+        ffi::ZT_EVENT_USER_MESSAGE if !metadata.is_null() => {
             // SAFETY: This event carries a ZT_UserMessage and readable bytes for this callback.
-            let message = unsafe { &*metadata.cast::<ffi::ZT_UserMessage>() };
-            let bytes = unsafe { payload(message.data, message.length) };
-            callbacks.guard(|callbacks| {
+            unsafe {
+                let message = &*metadata.cast::<ffi::ZT_UserMessage>();
                 callbacks.host.on_user_message(UserMessage {
                     origin: NodeId(message.origin),
                     type_id: message.typeId,
-                    payload: bytes,
+                    payload: payload(message.data, message.length),
                 });
-            });
+            }
         }
-        return;
-    }
-    let event = match event {
-        ffi::ZT_EVENT_UP => NodeEvent::Up,
-        ffi::ZT_EVENT_ONLINE => NodeEvent::Online,
-        ffi::ZT_EVENT_OFFLINE => NodeEvent::Offline,
-        ffi::ZT_EVENT_DOWN => NodeEvent::Down,
-        ffi::ZT_EVENT_FATAL_ERROR_IDENTITY_COLLISION => NodeEvent::IdentityCollision,
-        _ => return,
-    };
-    callbacks.guard(|callbacks| {
-        callbacks.host.on_event(event);
-        if matches!(event, NodeEvent::IdentityCollision) {
-            callbacks.fail(Error::IdentityCollision);
+        ffi::ZT_EVENT_TRACE if !metadata.is_null() => {
+            // SAFETY: The native trace supplies a NUL-terminated message for this call.
+            callbacks
+                .host
+                .on_trace(unsafe { CStr::from_ptr(metadata.cast()) });
+        }
+        ffi::ZT_EVENT_REMOTE_TRACE if !metadata.is_null() => {
+            // SAFETY: This event carries a ZT_RemoteTrace whose payload lives through the callback.
+            let trace = unsafe { &*metadata.cast::<ffi::ZT_RemoteTrace>() };
+            if !trace.data.is_null() && (1..=ffi::ZT_MAX_REMOTE_TRACE_SIZE).contains(&trace.len) {
+                callbacks.host.on_remote_trace(RemoteTrace {
+                    origin: NodeId(trace.origin),
+                    payload: unsafe { payload(trace.data.cast(), trace.len) },
+                });
+            }
+        }
+        code => {
+            let event = match code {
+                ffi::ZT_EVENT_UP => NodeEvent::Up,
+                ffi::ZT_EVENT_ONLINE => NodeEvent::Online,
+                ffi::ZT_EVENT_OFFLINE => NodeEvent::Offline,
+                ffi::ZT_EVENT_DOWN => NodeEvent::Down,
+                ffi::ZT_EVENT_FATAL_ERROR_IDENTITY_COLLISION => NodeEvent::IdentityCollision,
+                _ => return,
+            };
+            callbacks.host.on_event(event);
+            if matches!(event, NodeEvent::IdentityCollision) {
+                callbacks.fail(Error::IdentityCollision);
+            }
         }
     });
 }

@@ -190,6 +190,8 @@ async fn run_session(
     let token = load_or_create_token(&home.join(TOKEN_FILE))?;
     let metrics_token = load_or_create_token(&home.join(METRICS_TOKEN_FILE))?;
     let runtime = NodeRuntime::start(store, transport, live.options).await?;
+    #[cfg(feature = "trace")]
+    let trace_task = tokio::spawn(log_native_trace(runtime.handle().events()));
     runtime
         .handle()
         .configure_local(live.options, live.paths.clone())
@@ -274,11 +276,26 @@ async fn run_session(
     let _ = stop_wire.send(());
     let _ = wire_task.await;
     let node_shutdown = runtime.shutdown().await;
+    #[cfg(feature = "trace")]
+    let _ = trace_task.await;
     let discovery_cleanup = discovery.remove();
     tap_shutdown?;
     discovery_cleanup?;
     node_shutdown?;
     Ok(())
+}
+
+#[cfg(feature = "trace")]
+async fn log_native_trace(mut events: tokio::sync::broadcast::Receiver<rusttier::RuntimeEvent>) {
+    use tokio::sync::broadcast::error::RecvError;
+
+    loop {
+        match events.recv().await {
+            Ok(rusttier::RuntimeEvent::Trace(message)) => eprintln!("{message}"),
+            Ok(_) | Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => break,
+        }
+    }
 }
 
 fn load_or_create_token(path: &Path) -> io::Result<String> {

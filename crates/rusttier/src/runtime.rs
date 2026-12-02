@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::CStr;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -14,8 +15,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::{
     AddressPrefix, BondConfig, BondPolicy, Error, EthernetFrame, Host, IpPort, Moon, NetworkConfig,
     NetworkStatus, Node, NodeEvent, NodeId, NodeOptions, NodeStatus, OutgoingPacket, PathFamily,
-    PeerInfo, PhysicalPathConfig, PortOperation, SocketInfo, StateStore, TopologyStatus,
-    UserMessage, WirePacket, WireTransport,
+    PeerInfo, PhysicalPathConfig, PortOperation, RemoteTrace, SocketInfo, StateStore,
+    TopologyStatus, UserMessage, WirePacket, WireTransport,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -69,6 +70,13 @@ impl From<io::Error> for RuntimeError {
 #[derive(Clone, Debug)]
 pub enum RuntimeEvent {
     Node(NodeEvent),
+    /// A local diagnostic from a trace-enabled native core.
+    Trace(String),
+    /// Trace data received from a peer. Treat the bytes as untrusted input.
+    RemoteTrace {
+        origin: NodeId,
+        payload: Vec<u8>,
+    },
     /// An application message from another ZeroTier node.
     UserMessage {
         origin: NodeId,
@@ -611,6 +619,19 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
         });
     }
 
+    fn on_trace(&mut self, message: &CStr) {
+        let _ = self
+            .events
+            .send(RuntimeEvent::Trace(message.to_string_lossy().into_owned()));
+    }
+
+    fn on_remote_trace(&mut self, trace: RemoteTrace<'_>) {
+        let _ = self.events.send(RuntimeEvent::RemoteTrace {
+            origin: trace.origin,
+            payload: trace.payload.to_vec(),
+        });
+    }
+
     fn allow_path(&mut self, peer: Option<NodeId>, socket: i64, remote: SocketAddr) -> bool {
         self.transport.allow_path(peer, socket, remote)
     }
@@ -940,7 +961,7 @@ fn unix_ms() -> io::Result<i64> {
 }
 
 #[cfg(test)]
-mod user_message_tests;
+mod wire_tests;
 
 #[cfg(test)]
 mod tests {

@@ -91,6 +91,9 @@ fn main() {
     let mut make = Command::new("make");
     make.current_dir(&build)
         .args(["-j", &jobs, "ZT_NONFREE=0", "ZT_CONTROLLER=0"]);
+    if cfg!(feature = "trace") {
+        make.arg("ZT_TRACE=1");
+    }
     configure_tools(&mut make, &target, cross);
     run(make.arg("core"));
 

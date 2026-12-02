@@ -19,7 +19,7 @@ pub use bond::{
 pub use host::{
     AddressPrefix, EthernetFrame, Host, ManagedDns, ManagedRoute, NetworkConfig, NetworkSso,
     NetworkStatus, NodeEvent, OidcChallenge, PathFamily, PeerInfo, PeerPath, PeerRole,
-    PortOperation, UserMessage, WirePacket,
+    PortOperation, RemoteTrace, UserMessage, WirePacket,
 };
 pub use identity::Identity;
 pub use ip::{IpPort, IpSender};

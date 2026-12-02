@@ -550,7 +550,7 @@ typedef struct {
 	char* data;
 
 	/**
-	 * Length of dict[] in bytes, including terminating null
+	 * Length of data[] in bytes, excluding the terminating null
 	 */
 	unsigned int len;
 } ZT_RemoteTrace;

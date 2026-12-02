@@ -8,5 +8,8 @@ repository.workspace = true
 links = "zerotiercore"
 publish = false
 
+[features]
+trace = []
+
 [build-dependencies]
 bindgen = "0.72.1"

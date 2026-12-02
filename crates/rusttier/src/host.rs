@@ -311,6 +311,14 @@ pub struct UserMessage<'a> {
     pub payload: &'a [u8],
 }
 
+/// A remote trace and its authenticated sender. The payload is untrusted
+/// dictionary data without its wire terminator. The host decides whether to parse it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RemoteTrace<'a> {
+    pub origin: NodeId,
+    pub payload: &'a [u8],
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct WirePacket<'a> {
     /// Native socket identifier, with -1 selecting an available socket.
@@ -360,6 +368,11 @@ pub trait Host {
     fn on_event(&mut self, _event: NodeEvent) {}
 
     fn on_user_message(&mut self, _message: UserMessage<'_>) {}
+
+    /// Receive a diagnostic from the local native core in a trace-enabled build.
+    fn on_trace(&mut self, _message: &CStr) {}
+
+    fn on_remote_trace(&mut self, _trace: RemoteTrace<'_>) {}
 
     /// Decide whether the core may learn or probe a physical path.
     fn allow_path(&mut self, _peer: Option<NodeId>, _socket: i64, _remote: SocketAddr) -> bool {

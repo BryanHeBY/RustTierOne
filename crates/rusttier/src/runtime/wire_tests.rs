@@ -8,8 +8,8 @@ use tokio::sync::Mutex;
 
 use super::*;
 use crate::{
-    DirectoryStateStore, IncomingPacket, MoonRoot, StateKey, WorldSigningKey, WorldType, net,
-    sign_world,
+    DirectoryStateStore, Identity, IncomingPacket, MoonRoot, StateKey, WorldSigningKey, WorldType,
+    net, sign_world,
 };
 
 struct TestWire {
@@ -20,13 +20,11 @@ struct TestWire {
 
 impl WireTransport for TestWire {
     async fn receive(&self, buffer: &mut [u8]) -> io::Result<IncomingPacket> {
-        let bytes = self
-            .inbound
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(io::ErrorKind::BrokenPipe)?;
+        let datagram = self.inbound.lock().await.recv().await;
+        let Some(bytes) = datagram else {
+            // UDP has no EOF when a peer's socket closes.
+            return std::future::pending().await;
+        };
         buffer[..bytes.len()].copy_from_slice(&bytes);
         Ok(IncomingPacket {
             socket: 0,
@@ -326,4 +324,152 @@ async fn exchanges_user_messages_with_the_native_client_without_joining_a_networ
     .await
     .expect("the two clients failed to exchange application messages");
     runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn delivers_native_rule_diagnostics_and_remote_traces() {
+    let network = 0xabcde12345000006;
+    let sender_address = "10.21.0.1:9993".parse().unwrap();
+    let collector_address = "10.21.0.2:9993".parse().unwrap();
+    let sender = Identity::generate(None).unwrap();
+    let collector = Identity::generate(None).unwrap();
+    let sender_home = tempfile::tempdir().unwrap();
+    let collector_home = tempfile::tempdir().unwrap();
+    let mut sender_state = DirectoryStateStore::open(sender_home.path()).unwrap();
+    let mut collector_state = DirectoryStateStore::open(collector_home.path()).unwrap();
+    for (state, identity) in [
+        (&mut sender_state, &sender),
+        (&mut collector_state, &collector),
+    ] {
+        state
+            .save(
+                StateKey::IdentitySecret,
+                Some(identity.secret_string().unwrap().as_bytes()),
+            )
+            .unwrap();
+    }
+    let signer = WorldSigningKey::generate().unwrap();
+    let world = collector.address().as_u64();
+    let moon = sign_world(
+        WorldType::Moon,
+        world,
+        unix_ms().unwrap() as u64,
+        &signer,
+        signer.public_key(),
+        &[MoonRoot {
+            public_identity: collector.public_string().unwrap(),
+            stable_endpoints: vec![collector_address],
+        }],
+    )
+    .unwrap();
+    sender_state
+        .save(StateKey::Moon(world), Some(&moon))
+        .unwrap();
+
+    // Load a public test network with a single DROP rule and a trace collector
+    // at the native Rules level (hexadecimal f).
+    let cached = format!(
+        "v=7\nnwid={network:x}\nid={}\nr=1\nts={:x}\nt=1\nf=2\nml=40\nR=\\0\\0\ntt={}\ntl=f\n",
+        sender.address(),
+        unix_ms().unwrap(),
+        collector.address()
+    );
+    sender_state
+        .save(StateKey::Network(network), Some(cached.as_bytes()))
+        .unwrap();
+    let (outbound_sender, inbound_collector) = mpsc::channel(64);
+    let (outbound_collector, inbound_sender) = mpsc::channel(64);
+    let receiver_runtime = NodeRuntime::start(
+        collector_state,
+        TestWire {
+            peer: sender_address,
+            outbound: outbound_collector,
+            inbound: Mutex::new(inbound_collector),
+        },
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let sender_runtime = NodeRuntime::start(
+        sender_state,
+        TestWire {
+            peer: collector_address,
+            outbound: outbound_sender,
+            inbound: Mutex::new(inbound_sender),
+        },
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let node = sender_runtime.handle();
+    let mut received = receiver_runtime.handle().events();
+    #[cfg(feature = "trace")]
+    let mut local = node.events();
+    let port = node.frame_port(network).await.unwrap();
+    let config = node.network(network).await.unwrap().unwrap();
+    assert_eq!(config.status, NetworkStatus::Ok);
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            port.send(OwnedFrame {
+                source: config.mac,
+                destination: [0xff; 6],
+                ether_type: 0x88b5,
+                vlan_id: 0,
+                payload: b"trace test frame".to_vec(),
+            })
+            .await
+            .unwrap();
+            if let Ok(Ok(RuntimeEvent::RemoteTrace { origin, payload })) =
+                tokio::time::timeout(Duration::from_millis(150), received.recv()).await
+                && payload
+                    .split(|byte| *byte == b'\n')
+                    .any(|field| field == b"event=2006")
+            {
+                assert_eq!(origin, sender.address());
+                assert!(!payload.contains(&0));
+                let fields = String::from_utf8(payload).unwrap();
+                assert!(
+                    fields
+                        .lines()
+                        .any(|field| field == format!("networkId={network:x}"))
+                );
+                assert!(
+                    fields
+                        .lines()
+                        .any(|field| field == "etherType=00000000000088b5")
+                );
+                assert!(
+                    fields
+                        .lines()
+                        .any(|field| field == "filterResult=0000000000000000")
+                );
+                assert!(
+                    fields
+                        .lines()
+                        .any(|field| field == "frameData=trace test frame")
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the native filtering trace did not reach the collector");
+
+    #[cfg(feature = "trace")]
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let RuntimeEvent::Trace(message) = local.recv().await.unwrap()
+                && message.contains("DROP frame")
+            {
+                assert!(message.contains(&format!("{network:x}")));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the native filtering diagnostic did not reach the local listener");
+
+    sender_runtime.shutdown().await.unwrap();
+    receiver_runtime.shutdown().await.unwrap();
 }

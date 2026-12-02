@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+trace = ["rusttier-sys/trace"]
+
 [dependencies]
 libc = "0.2"
 nix = { version = "0.31", features = ["net", "uio"] }
