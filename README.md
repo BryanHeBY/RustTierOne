@@ -34,6 +34,27 @@ Use `settings.bind` in `local.conf` to select local underlay addresses and `sett
 
 Set `settings.defaultBondingPolicy` in `local.conf` to `active-backup`, `broadcast`, `balance-rr`, `balance-xor`, or `balance-aware` to enable the native multipath engine for direct peers. The default is `none`. Enabling bonding disables TCP fallback. Use `rusttierctl peer <node-id>` to inspect the policy and link state. Embedded hosts can implement `WireTransport::socket_info` and call `NodeHandle::set_bonding_policy` before exchanging traffic. [ZeroTier multipath](https://docs.zerotier.com/multipath/)
 
+Define named profiles under `settings.policies`. Select one with `defaultBondingPolicy` or override it for a ten-digit node ID under `peerSpecificBonds`. A profile can set `failoverInterval`, `upDelay`, `downDelay`, `linkSelectMethod`, `packetsPerLink`, and `linkQuality`. Use `links` to specify the participating interfaces and their primary or spare mode, failover order, capacity, IP family preference, and MTU. Embedded hosts use `NodeHandle::configure_bonding` for the same settings.
+
+```json
+{
+  "settings": {
+    "defaultBondingPolicy": "active-backup",
+    "policies": {
+      "fast-failover": {
+        "basePolicy": "active-backup",
+        "failoverInterval": 1500,
+        "links": {
+          "eth0": { "mode": "primary", "failoverTo": "wlan0" },
+          "wlan0": { "mode": "spare" }
+        }
+      }
+    },
+    "peerSpecificBonds": { "123456789a": "fast-failover" }
+  }
+}
+```
+
 Use `rusttierctl bond list` and `rusttierctl bond show <node-id>` to inspect established bonds and their link metrics. Use `rusttierctl bond rotate <node-id>` to advance an active-backup bond to the next available link. Use `rusttierctl bond setmtu <mtu> <interface> <remote-ip>` to update the underlay MTU of current bonded paths matching that local interface and remote IP. The daemon also serves the pinned upstream CLI's bond API.
 
 `rusttierctl set <network-id> allowDNS=true` enables split DNS for the network's configured domain and servers. The daemon uses `systemd-resolved` on the local system bus and registers the domain for routing only. The resolver must be in the same network namespace, and the daemon needs permission to inspect its `/proc/<pid>/ns/net` and configure the link. The setting defaults to off. [systemd-resolved D-Bus API](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)
@@ -76,6 +97,8 @@ Build the embedded host with `cargo build -p rusttier --example tun-client` and 
 Run the interop test with `--path-policy` to verify the configured listen addresses, peer path exclusions, and actual native probes to the hinted endpoint. Run it with both underlay families.
 
 Run it with `--bonding` to test an active-backup bond against the original client. It inspects and rotates the two links with both CLIs, checks emitted UDP datagram sizes after each MTU change, then disconnects the preferred interface and sends IPv4 and IPv6 traffic over the surviving link.
+
+Run it with `--bonding-custom` to test a named default profile and a peer-specific override against two original clients. It checks the configured striping, failover timing, link capacity and MTU, and traffic over the configured spare link.
 
 ## License
 

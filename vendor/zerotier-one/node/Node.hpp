@@ -173,6 +173,7 @@ class Node : public NetworkController::Sender {
 	bool hostAllowsPath(void* tPtr, const Address& ztaddr, const int64_t localSocket, const InetAddress& remoteAddress);
 
 	ZT_ResultCode setBondingPolicy(uint8_t policy, ZT_RustTier_SocketInfoFunction socketInfo);
+	ZT_ResultCode configureBonding(const ZT_RustTier_BondConfig& config, ZT_RustTier_SocketInfoFunction socketInfo);
 	inline bool externalPathLookup(void* tPtr, const Address& ztaddr, int family, InetAddress& addr)
 	{
 		return ((_cb.pathLookupFunction) ? (_cb.pathLookupFunction(reinterpret_cast<ZT_Node*>(this), _uPtr, tPtr, ztaddr.toInt(), family, reinterpret_cast<struct sockaddr_storage*>(&addr)) != 0) : false);

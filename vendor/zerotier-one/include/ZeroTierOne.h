@@ -1992,6 +1992,46 @@ typedef int (*ZT_RustTier_SocketInfoFunction)(void*, uint64_t, char[ZT_MAX_PHYSI
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_setBondingPolicy(ZT_Node* node, uint8_t policy, ZT_RustTier_SocketInfoFunction socketInfo);
 
 typedef struct {
+	const char* name;
+	const char* failoverTo;
+	uint32_t capacity;
+	uint16_t mtu;
+	uint8_t ipvPreference;
+	bool enabled;
+	bool spare;
+} ZT_RustTier_BondLink;
+
+typedef struct {
+	const char* name;
+	const ZT_RustTier_BondLink* links;
+	unsigned int linkCount;
+	const float* quality;  /**< Eight ZeroTier link quality parameters, or NULL for defaults. */
+	uint32_t failoverInterval;
+	uint16_t upDelay;
+	uint16_t downDelay;
+	int packetsPerLink;  /**< -1 for the native default. */
+	uint8_t basePolicy;
+	uint8_t linkSelectMethod;
+	bool hasFailoverInterval;
+} ZT_RustTier_BondProfile;
+
+typedef struct {
+	uint64_t peer;
+	const char* policy;
+} ZT_RustTier_BondAssignment;
+
+typedef struct {
+	const char* defaultPolicy;
+	const ZT_RustTier_BondProfile* profiles;
+	const ZT_RustTier_BondAssignment* assignments;
+	unsigned int profileCount;
+	unsigned int assignmentCount;
+} ZT_RustTier_BondConfig;
+
+/** Copy a complete bonding configuration before this node establishes bonds. */
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_configureBonding(ZT_Node* node, const ZT_RustTier_BondConfig* config, ZT_RustTier_SocketInfoFunction socketInfo);
+
+typedef struct {
 	uint32_t failoverInterval;
 	uint16_t upDelay;
 	uint16_t downDelay;

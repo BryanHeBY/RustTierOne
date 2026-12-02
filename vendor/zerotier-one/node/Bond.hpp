@@ -221,6 +221,12 @@ class Link {
 		return _ipvPref;
 	}
 
+	static bool permitsIpFamily(uint8_t preference, const InetAddress& address)
+	{
+		return ! preference || preference == 46 || preference == 64
+			|| (preference == 4 && address.isV4()) || (preference == 6 && address.isV6());
+	}
+
 	/**
 	 * @return The MTU for this link (as specified by the user.)
 	 */
@@ -320,6 +326,7 @@ class Bond {
 	void startBond();
 
 	bool configure(uint8_t policy, void* user, ZT_RustTier_SocketInfoFunction socketInfo);
+	bool configure(const ZT_RustTier_BondConfig& config, void* user, ZT_RustTier_SocketInfoFunction socketInfo);
 	void clearBonds();
 	bool resolveSocket(uint64_t socket, char name[ZT_MAX_PHYSIFNAME], uint16_t& port);
 
@@ -341,7 +348,7 @@ class Bond {
 	 */
 	bool inUse()
 	{
-		return ! _bondPolicyTemplates.empty() || _defaultPolicy;
+		return ! _bondPolicyTemplates.empty() || _defaultPolicy || ! _policyTemplateAssignments.empty();
 	}
 
 	/**
@@ -620,8 +627,14 @@ class Bond {
 	 */
 	bool isReady()
 	{
+		if (_policy == ZT_BOND_POLICY_ACTIVE_BACKUP) {
+			return _abPathIdx < ZT_MAX_PEER_NETWORK_PATHS && _paths[_abPathIdx].p;
+		}
 		return _numBondedPaths;
 	}
+
+	/** Whether this path's local interface is enabled and admitted by the bond. */
+	bool allowsPath(const SharedPtr<Path>& path);
 
 	/**
 	 * Inform the bond about the path that its peer (owning object) just learned about.
@@ -849,7 +862,7 @@ class Bond {
 	 * @param weights Set of user-specified parameters
 	 * @param len Length of parameter vector
 	 */
-	void setUserLinkQualitySpec(float weights[], int len);
+	void setUserLinkQualitySpec(const float weights[], int len);
 
 	/**
 	 * @return Whether the user has defined links for use on this bond
@@ -1216,6 +1229,7 @@ class Bond {
 			, ipvPref(0)
 			, mode(0)
 			, onlyPathOnLink(false)
+			, enabled(true)
 			, bonded(false)
 			, negotiated(false)
 			, shouldAvoid(false)
@@ -1271,7 +1285,7 @@ class Bond {
 		 */
 		inline bool allowed()
 		{
-			return (! ipvPref || ((p->_addr.isV4() && (ipvPref == 4 || ipvPref == 46 || ipvPref == 64)) || ((p->_addr.isV6() && (ipvPref == 6 || ipvPref == 46 || ipvPref == 64)))));
+			return enabled && Link::permitsIpFamily(ipvPref, p->_addr);
 		}
 
 		/**

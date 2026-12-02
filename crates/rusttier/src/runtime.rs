@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
-    BondPolicy, Error, EthernetFrame, Host, IpPort, Moon, NetworkConfig, Node, NodeEvent, NodeId,
-    NodeOptions, NodeStatus, OutgoingPacket, PathFamily, PeerInfo, PortOperation, SocketInfo,
-    StateStore, WirePacket, WireTransport,
+    BondConfig, BondPolicy, Error, EthernetFrame, Host, IpPort, Moon, NetworkConfig, Node,
+    NodeEvent, NodeId, NodeOptions, NodeStatus, OutgoingPacket, PathFamily, PeerInfo,
+    PortOperation, SocketInfo, StateStore, WirePacket, WireTransport,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -212,6 +212,12 @@ impl NodeHandle {
             .await
     }
 
+    /// Install the node's profiles and per-peer selections before establishing bonds.
+    pub async fn configure_bonding(&self, config: BondConfig) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::ConfigureBonding(config, reply))
+            .await
+    }
+
     pub async fn rotate_bond(&self, peer: u64) -> Result<bool, RuntimeError> {
         self.request(|reply| Command::RotateBond(peer, reply)).await
     }
@@ -346,6 +352,7 @@ enum Command {
     Status(Reply<NodeStatus>),
     LocalEndpoints(Vec<SocketAddr>, Reply<()>),
     BondingPolicy(BondPolicy, Reply<()>),
+    ConfigureBonding(BondConfig, Reply<()>),
     RotateBond(u64, Reply<bool>),
     BondMtu(u16, String, IpAddr, Reply<bool>),
     Peers(Reply<Vec<PeerInfo>>),
@@ -564,6 +571,9 @@ fn handle_command(
         }
         Command::BondingPolicy(policy, reply) => {
             let _ = reply.send(node.set_bonding_policy(policy).map_err(Into::into));
+        }
+        Command::ConfigureBonding(config, reply) => {
+            let _ = reply.send(node.configure_bonding(&config).map_err(Into::into));
         }
         Command::RotateBond(peer, reply) => {
             let _ = reply.send(node.rotate_bond(peer).map_err(Into::into));

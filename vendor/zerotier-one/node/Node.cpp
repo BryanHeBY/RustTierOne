@@ -768,6 +768,11 @@ ZT_ResultCode Node::setBondingPolicy(uint8_t policy, ZT_RustTier_SocketInfoFunct
 	return RR->bc->configure(policy, _uPtr, socketInfo) ? ZT_RESULT_OK : ZT_RESULT_ERROR_BAD_PARAMETER;
 }
 
+ZT_ResultCode Node::configureBonding(const ZT_RustTier_BondConfig& config, ZT_RustTier_SocketInfoFunction socketInfo)
+{
+	return RR->bc->configure(config, _uPtr, socketInfo) ? ZT_RESULT_OK : ZT_RESULT_ERROR_BAD_PARAMETER;
+}
+
 uint64_t Node::prng()
 {
 	// https://en.wikipedia.org/wiki/Xorshift#xorshift.2B
@@ -1102,7 +1107,25 @@ enum ZT_ResultCode ZT_RustTier_setBondingPolicy(ZT_Node* node, uint8_t policy, Z
 	if (! node) {
 		return ZT_RESULT_ERROR_BAD_PARAMETER;
 	}
-	return reinterpret_cast<ZeroTier::Node*>(node)->setBondingPolicy(policy, socketInfo);
+	try {
+		return reinterpret_cast<ZeroTier::Node*>(node)->setBondingPolicy(policy, socketInfo);
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
+enum ZT_ResultCode ZT_RustTier_configureBonding(ZT_Node* node, const ZT_RustTier_BondConfig* config, ZT_RustTier_SocketInfoFunction socketInfo)
+{
+	if (! node || ! config) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		return reinterpret_cast<ZeroTier::Node*>(node)->configureBonding(*config, socketInfo);
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
 }
 
 enum ZT_ResultCode ZT_RustTier_bondDetails(ZT_Node* node, uint64_t peer, ZT_RustTier_BondDetails* details)

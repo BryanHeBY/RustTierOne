@@ -11,8 +11,8 @@ use rusttier_sys as ffi;
 
 use crate::host::{Detached, decode_mac, encode_mac};
 use crate::{
-    BondDetails, BondPolicy, EthernetFrame, Host, Moon, NetworkConfig, NodeEvent, PathFamily,
-    PeerInfo, PortOperation, StateKey, StateStore, WirePacket, moon::collect_moon, net,
+    BondConfig, BondDetails, BondPolicy, EthernetFrame, Host, Moon, NetworkConfig, NodeEvent,
+    PathFamily, PeerInfo, PortOperation, StateKey, StateStore, WirePacket, moon::collect_moon, net,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -259,6 +259,17 @@ impl<S: StateStore> Node<S> {
         self.call(|node| {
             // SAFETY: The core stores the callback alongside the node's live host context.
             unsafe { ffi::ZT_RustTier_setBondingPolicy(node, policy as u8, Some(socket_info::<S>)) }
+        })
+    }
+
+    /// Install named profiles and peer selections before establishing bonds.
+    pub fn configure_bonding(&mut self, config: &BondConfig) -> Result<(), Error> {
+        config.with_native(|config| {
+            self.call(|node| {
+                // SAFETY: The native call copies the configuration. The callback
+                // stays associated with this node's live host context.
+                unsafe { ffi::ZT_RustTier_configureBonding(node, config, Some(socket_info::<S>)) }
+            })
         })
     }
 

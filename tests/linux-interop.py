@@ -698,6 +698,85 @@ def verify_bond_mtu(rust, stock, interface, remote, overlay, mtu):
         stop(capture)
 
 
+def install_bond_profiles(rust, stock_id):
+    settings = {
+        "allowSecondaryPort": False,
+        "portMappingEnabled": False,
+        "defaultBondingPolicy": "striped",
+        "policies": {
+            "striped": {
+                "basePolicy": "balance-rr",
+                "packetsPerLink": 7,
+                "failoverInterval": 2600,
+                "linkQuality": {"lat_max": 400, "lat_weight": 0.5, "pdv_weight": 0.5},
+            },
+            "preferred": {
+                "basePolicy": "active-backup",
+                "failoverInterval": 1600,
+                "upDelay": 100,
+                "downDelay": 200,
+                "activeReselect": "failure",
+                "links": {
+                    "node-rust": {
+                        "mode": "primary", "failoverTo": "backup-rust",
+                        "capacity": 1000, "mtu": 880, "ipvPref": 4,
+                    },
+                    "backup-rust": {"mode": "spare", "capacity": 100},
+                    "unused-rust": {"mode": "spare", "enabled": 0},
+                },
+            },
+        },
+        "peerSpecificBonds": {stock_id: "preferred"},
+    }
+    (rust.home / "local.conf").write_text(json.dumps({"settings": settings}), encoding="utf-8")
+
+
+def test_custom_bonding(rust, stock, other, info, rust_addresses, stock_addresses, network):
+    other_addresses = overlay_addresses(other.join(network))
+    until("traffic to the default bonding profile's peer", lambda: ping(rust, other_addresses[4]))
+    stock_id = info[stock]["address"]
+    other_id = info[other]["address"]
+
+    def show(peer, policy):
+        details = rust.request("bond", "show", peer)
+        return details if details and details["bondingPolicyStr"] == policy else None
+
+    striped = until("the named default bond", lambda: show(other_id, "balance-rr"), seconds=40)
+    if striped["packetsPerLink"] != 7 or striped["failoverInterval"] != 2600:
+        raise RuntimeError(f"default profile settings were ignored: {striped!r}")
+
+    def manual_links():
+        details = show(stock_id, "active-backup")
+        if not details or details["numAliveLinks"] != 2:
+            return None
+        paths = {path["ifname"]: path for path in details["paths"]}
+        if not {"node-rust", "backup-rust", "unused-rust"}.issubset(paths):
+            return None
+        primary, spare, disabled = (paths[name] for name in ("node-rust", "backup-rust", "unused-rust"))
+        if not primary["preferred"] or not spare["eligible"] or disabled["eligible"]:
+            return None
+        if primary["givenLinkSpeed"] != 1000 or spare["givenLinkSpeed"] != 100:
+            return None
+        return details
+
+    try:
+        preferred = until("the peer-specific primary, spare, and disabled links", manual_links, seconds=45)
+    except RuntimeError as error:
+        raise RuntimeError(f"{error}: {rust.request('peer', stock_id)}") from error
+    if (preferred["failoverInterval"], preferred["upDelay"], preferred["downDelay"],
+        preferred["linkSelectMethod"]) != (1600, 100, 200, 2):
+        raise RuntimeError(f"peer-specific profile settings were ignored: {preferred!r}")
+    verify_bond_mtu(rust, stock, "node-rust", "192.168.194.3", stock_addresses[4], "880")
+    run(*rust.prefix, "ip", "link", "set", "node-rust", "down")
+    until("failover to the configured spare",
+          lambda: (preferred_path(rust, stock_id) or "").startswith("192.168.195.3/"), seconds=40)
+    until("IPv4 connectivity over the configured spare", lambda: ping(rust, stock_addresses[4]))
+    until("IPv6 connectivity over the configured spare", lambda: ping(stock, rust_addresses[6]))
+    tcp_round_trip(rust, stock, stock_addresses[4])
+    print("Named policies selected per peer, honored striping and link settings, and used the configured spare",
+          flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -728,31 +807,47 @@ def test(directory, args, cleanup, nodes):
     stock = Node(directory / "stock", stock_cli, stock_namespace.prefix)
     nodes.extend([root, rust, stock])
 
-    if args.bonding:
+    other = None
+    if args.bonding or args.bonding_custom:
         ip("link", "add", "backup", "type", "bridge")
         ip("link", "set", "backup", "up")
         rust_namespace.attach("backup", "192.168.195.2", "backup")
         stock_namespace.attach("backup", "192.168.195.3", "backup")
+    if args.bonding:
         (rust.home / "local.conf").write_text(json.dumps({"settings": {
             "allowSecondaryPort": False,
             "portMappingEnabled": False,
             "defaultBondingPolicy": "active-backup",
         }}), encoding="utf-8")
+    if args.bonding_custom:
+        other_namespace = NetworkNamespace(cleanup, "other", "192.168.194.4")
+        other_namespace.attach("backup", "192.168.195.4", "backup")
+        other = Node(directory / "other", stock_cli, other_namespace.prefix)
+        nodes.append(other)
+        ip("link", "add", "unused", "type", "bridge")
+        ip("link", "set", "unused", "up")
+        rust_namespace.attach("unused", "192.168.196.2", "unused")
+        stock_namespace.attach("unused", "192.168.196.3", "unused")
 
     additional_addresses = ("10.249.20.1",) if args.port_mapping else ()
-    moon_id = install_moon(directory, idtool, root, (rust, stock), root_address, additional_addresses)
-    if args.path_policy:
+    moon_id = install_moon(directory, idtool, root, (node for node in nodes if node is not root),
+                           root_address, additional_addresses)
+    if args.path_policy or args.bonding_custom:
         public = stock.home / "identity.public"
         secret = stock.home / "identity.secret"
         run(idtool, "generate", secret, public)
         secret.chmod(0o600)
         stock_id = public.read_text(encoding="ascii").split(":", 1)[0]
+        if args.bonding_custom:
+            install_bond_profiles(rust, stock_id)
     cached_network = (
         install_cached_network(idtool, root, rust, stock, exit_routes=args.exit_node and not args.ip_port)
         if args.exit_node or args.ip_port else None
     )
     root.start(cleanup, args.upstream)
     stock.start(cleanup, args.upstream)
+    if other:
+        other.start(cleanup, args.upstream)
     if args.tcp_relay:
         test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust_namespace)
         return
@@ -786,6 +881,9 @@ def test(directory, args, cleanup, nodes):
         until(f"IPv{version} upstream to Rust", lambda: ping(stock, addresses[rust][version]))
     if args.bonding:
         test_bonding(rust, stock, stock_cli, info[stock]["address"], addresses[rust], addresses[stock])
+        return
+    if other:
+        test_custom_bonding(rust, stock, other, info, addresses[rust], addresses[stock], network)
         return
     until("Rust direct path", lambda: (preferred_path(rust, info[stock]["address"]) or "").startswith(f"{stock_address}/"))
     until("upstream direct path", lambda: (preferred_path(stock, info[rust]["address"]) or "").startswith(f"{rust_address}/"))
@@ -825,10 +923,14 @@ def main():
     scenario.add_argument("--ip-port", type=Path, help="test the caller-owned L3 TUN example")
     scenario.add_argument("--path-policy", action="store_true", help="test physical path filtering and peer hints")
     scenario.add_argument("--bonding", action="store_true", help="test active-backup failover over two physical links")
+    scenario.add_argument("--bonding-custom", action="store_true",
+                          help="test named default and per-peer policies with configured interfaces")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if (args.tcp_relay or args.port_mapping or args.bonding) and (args.underlay_family != 4 or args.exit_node):
-        parser.error("--tcp-relay, --port-mapping, and --bonding run separate tests over an IPv4 underlay")
+    if (args.tcp_relay or args.port_mapping or args.bonding or args.bonding_custom) and (
+        args.underlay_family != 4 or args.exit_node
+    ):
+        parser.error("--tcp-relay, --port-mapping, --bonding and --bonding-custom require an IPv4 underlay and run separately")
     if args.path_policy and args.exit_node:
         parser.error("--path-policy runs a separate test")
     if not args.isolated:

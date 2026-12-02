@@ -10,7 +10,10 @@ mod runtime;
 mod state;
 mod transport;
 
-pub use bond::{BondDetails, BondPathMetrics, BondPolicy, SocketInfo};
+pub use bond::{
+    BondConfig, BondDetails, BondLink, BondLinkQuality, BondLinkSelection, BondPathMetrics,
+    BondPolicy, BondProfile, SocketInfo,
+};
 pub use host::{
     AddressPrefix, EthernetFrame, Host, ManagedDns, ManagedRoute, NetworkConfig, NetworkStatus,
     NodeEvent, PathFamily, PeerInfo, PeerPath, PeerRole, PortOperation, WirePacket,

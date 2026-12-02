@@ -1067,33 +1067,34 @@ bool Switch::_trySend(void* tPtr, Packet& packet, bool encrypt, const uint64_t n
 	const SharedPtr<Peer> peer(RR->topology->getPeer(tPtr, destination));
 	if (peer) {
 		if ((peer->bondingPolicy() == ZT_BOND_POLICY_BROADCAST) && (packet.verb() == Packet::VERB_FRAME || packet.verb() == Packet::VERB_EXT_FRAME)) {
-			const SharedPtr<Peer> relay(RR->topology->getUpstreamPeer(nwid));
 			Mutex::Lock _l(peer->_paths_m);
+			Mutex::Lock _lb(peer->_bond_m);
+			bool usedPath = false;
 			for (int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
-				if (peer->_paths[i].p && peer->_paths[i].p->alive(now)) {
+				if (peer->_paths[i].p && peer->_paths[i].p->alive(now) && peer->_bond && peer->_bond->allowsPath(peer->_paths[i].p)) {
 					uint16_t userSpecifiedMtu = peer->_paths[i].p->mtu();
-					_sendViaSpecificPath(tPtr, peer, peer->_paths[i].p, userSpecifiedMtu, now, packet, encrypt, flowId);
+					Packet outbound(packet);
+					_sendViaSpecificPath(tPtr, peer, peer->_paths[i].p, userSpecifiedMtu, now, outbound, encrypt, flowId);
+					usedPath = true;
 				}
 			}
-			return true;
-		}
-		else {
-			viaPath = peer->getAppropriatePath(now, false, flowId);
-			if (! viaPath) {
-				peer->tryMemorizedPath(tPtr, now);	 // periodically attempt memorized or statically defined paths, if any are known
-				const SharedPtr<Peer> relay(RR->topology->getUpstreamPeer(nwid));
-				if ((! relay) || (! (viaPath = relay->getAppropriatePath(now, false, flowId)))) {
-					if (! (viaPath = peer->getAppropriatePath(now, true, flowId))) {
-						return false;
-					}
-				}
-			}
-			if (viaPath) {
-				uint16_t userSpecifiedMtu = viaPath->mtu();
-				_sendViaSpecificPath(tPtr, peer, viaPath, userSpecifiedMtu, now, packet, encrypt, flowId);
+			if (usedPath) {
 				return true;
 			}
 		}
+		viaPath = peer->getAppropriatePath(now, false, flowId);
+		if (! viaPath) {
+			peer->tryMemorizedPath(tPtr, now);	 // periodically attempt memorized or statically defined paths, if any are known
+			const SharedPtr<Peer> relay(RR->topology->getUpstreamPeer(nwid));
+			if ((! relay) || (! (viaPath = relay->getAppropriatePath(now, false, flowId)))) {
+				if (! (viaPath = peer->getAppropriatePath(now, true, flowId))) {
+					return false;
+				}
+			}
+		}
+		uint16_t userSpecifiedMtu = viaPath->mtu();
+		_sendViaSpecificPath(tPtr, peer, viaPath, userSpecifiedMtu, now, packet, encrypt, flowId);
+		return true;
 	}
 	return false;
 }

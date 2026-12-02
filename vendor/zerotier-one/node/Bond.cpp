@@ -28,12 +28,92 @@ static std::atomic<unsigned char> s_freeRandomByteCounter(0);
 
 bool Bond::configure(uint8_t policy, void* user, ZT_RustTier_SocketInfoFunction socketInfo)
 {
-	Mutex::Lock _l(_bonds_m);
-	if (policy > ZT_BOND_POLICY_BALANCE_AWARE || (policy != ZT_BOND_POLICY_NONE && ! socketInfo) || ! _bonds.empty()) {
+	if (policy > ZT_BOND_POLICY_BALANCE_AWARE) {
 		return false;
 	}
-	_defaultPolicy = policy;
-	_defaultPolicyStr.clear();
+	const std::string name = getPolicyStrByCode(policy);
+	const ZT_RustTier_BondConfig config = { name.c_str(), nullptr, nullptr, 0, 0 };
+	return configure(config, user, socketInfo);
+}
+
+bool Bond::configure(const ZT_RustTier_BondConfig& config, void* user, ZT_RustTier_SocketInfoFunction socketInfo)
+{
+	Mutex::Lock _l(_bonds_m);
+	if (! _bonds.empty() || ! config.defaultPolicy || (config.profileCount && ! config.profiles) || (config.assignmentCount && ! config.assignments)) {
+		return false;
+	}
+	std::string defaultName(config.defaultPolicy);
+	const int defaultCode = getPolicyCodeByStr(defaultName);
+	if ((defaultCode || config.profileCount || config.assignmentCount) && ! socketInfo) {
+		return false;
+	}
+
+	decltype(_bondPolicyTemplates) templates;
+	decltype(_policyTemplateAssignments) assignments;
+	decltype(_linkDefinitions) definitions;
+	decltype(_interfaceToLinkMap) interfaces;
+	for (unsigned int i = 0; i < config.profileCount; ++i) {
+		const auto& profile = config.profiles[i];
+		if (! profile.name || ! *profile.name || ! strcmp(profile.name, "none") || getPolicyCodeByStr(profile.name)
+			|| profile.basePolicy == ZT_BOND_POLICY_NONE || profile.basePolicy > ZT_BOND_POLICY_BALANCE_AWARE
+			|| profile.linkSelectMethod > ZT_BOND_RESELECTION_POLICY_OPTIMIZE || profile.packetsPerLink < -1
+			|| (profile.linkCount && ! profile.links)) {
+			return false;
+		}
+		std::string name(profile.name), base = getPolicyStrByCode(profile.basePolicy);
+		SharedPtr<Bond> bond = new Bond(nullptr, base, name, SharedPtr<Peer>());
+		bond->setPolicy(profile.basePolicy);
+		bond->setUpDelay(profile.upDelay);
+		bond->setDownDelay(profile.downDelay);
+		bond->setLinkSelectMethod(profile.linkSelectMethod);
+		if (profile.hasFailoverInterval) {
+			bond->setFailoverInterval(profile.failoverInterval);
+		}
+		if (profile.packetsPerLink >= 0) {
+			bond->setPacketsPerLink(profile.packetsPerLink);
+		}
+		if (profile.quality) {
+			bond->setUserLinkQualitySpec(profile.quality, ZT_QOS_PARAMETER_SIZE);
+		}
+		if (! templates.emplace(name, bond).second) {
+			return false;
+		}
+		for (unsigned int j = 0; j < profile.linkCount; ++j) {
+			const auto& link = profile.links[j];
+			if (! link.name || ! *link.name || strlen(link.name) >= ZT_MAX_PHYSIFNAME || ! link.failoverTo
+				|| (link.mtu && link.mtu < 68)
+				|| (link.ipvPreference != 0 && link.ipvPreference != 4 && link.ipvPreference != 6
+					&& link.ipvPreference != 46 && link.ipvPreference != 64)) {
+				return false;
+			}
+			SharedPtr<Link> nativeLink = new Link(link.name, link.ipvPreference, link.mtu, link.capacity, link.enabled,
+				link.spare ? ZT_BOND_SLAVE_MODE_SPARE : ZT_BOND_SLAVE_MODE_PRIMARY, link.failoverTo);
+			nativeLink->setAsUserSpecified(true);
+			if (! interfaces[name].emplace(link.name, nativeLink).second) {
+				return false;
+			}
+			definitions[name].push_back(nativeLink);
+		}
+	}
+	if (! defaultCode && ! defaultName.empty() && defaultName != "none" && ! templates.count(defaultName)) {
+		return false;
+	}
+	for (unsigned int i = 0; i < config.assignmentCount; ++i) {
+		const auto& assignment = config.assignments[i];
+		if (! assignment.peer || assignment.peer > 0xffffffffffULL || ! assignment.policy
+			|| (strcmp(assignment.policy, "none") && ! getPolicyCodeByStr(assignment.policy) && ! templates.count(assignment.policy))
+			|| ! assignments.emplace(assignment.peer, assignment.policy).second) {
+			return false;
+		}
+	}
+
+	Mutex::Lock _linksLock(_links_m);
+	_defaultPolicy = defaultCode;
+	_defaultPolicyStr.swap(defaultName);
+	_bondPolicyTemplates.swap(templates);
+	_policyTemplateAssignments.swap(assignments);
+	_linkDefinitions.swap(definitions);
+	_interfaceToLinkMap.swap(interfaces);
 	_socketInfoUser = user;
 	_socketInfo = socketInfo;
 	return true;
@@ -74,18 +154,11 @@ bool Bond::linkAllowed(std::string& policyAlias, SharedPtr<Link> link)
 	if (! link) {
 		return false;
 	}
-	bool foundInDefinitions = false;
-	if (_linkDefinitions.count(policyAlias)) {
-		auto it = _linkDefinitions[policyAlias].begin();
-		while (it != _linkDefinitions[policyAlias].end()) {
-			if (link->ifname() == (*it)->ifname()) {
-				foundInDefinitions = true;
-				break;
-			}
-			++it;
-		}
-	}
-	return _linkDefinitions[policyAlias].empty() || foundInDefinitions;
+	Mutex::Lock _l(_links_m);
+	auto definition = _linkDefinitions.find(policyAlias);
+	return definition == _linkDefinitions.end() || std::any_of(definition->second.begin(), definition->second.end(), [&](const SharedPtr<Link>& defined) {
+		return link->ifname() == defined->ifname();
+	});
 }
 
 void Bond::addCustomLink(std::string& policyAlias, SharedPtr<Link> link)
@@ -164,24 +237,27 @@ SharedPtr<Bond> Bond::createBond(const RuntimeEnvironment* renv, const SharedPtr
 	int64_t identity = peer->identity().address().toInt();
 	Bond* bond = nullptr;
 	if (! _bonds.count(identity)) {
-		if (! _policyTemplateAssignments.count(identity)) {
-			if (_defaultPolicy) {
-				bond = new Bond(renv, _defaultPolicy, peer);
-				bond->debug("new default bond");
+		const auto assignment = _policyTemplateAssignments.find(identity);
+		if (assignment != _policyTemplateAssignments.end()) {
+			const auto profile = _bondPolicyTemplates.find(assignment->second);
+			const int code = getPolicyCodeByStr(assignment->second);
+			if (profile != _bondPolicyTemplates.end()) {
+				bond = new Bond(renv, profile->second, peer);
 			}
-			if (! _defaultPolicy && _defaultPolicyStr.length()) {
-				bond = new Bond(renv, _bondPolicyTemplates[_defaultPolicyStr].ptr(), peer);
-				bond->debug("new default custom bond (based on %s)", bond->getPolicyStrByCode(bond->policy()).c_str());
+			else if (code) {
+				bond = new Bond(renv, code, peer);
+			}
+			else if (assignment->second == "none") {
+				return SharedPtr<Bond>();
 			}
 		}
-		else {
-			if (! _bondPolicyTemplates[_policyTemplateAssignments[identity]]) {
+		if (! bond) {
+			const auto profile = _bondPolicyTemplates.find(_defaultPolicyStr);
+			if (_defaultPolicy) {
 				bond = new Bond(renv, _defaultPolicy, peer);
-				bond->debug("peer-specific bond, was specified as %s but the bond definition was not found, using default %s", _policyTemplateAssignments[identity].c_str(), getPolicyStrByCode(_defaultPolicy).c_str());
 			}
-			else {
-				bond = new Bond(renv, _bondPolicyTemplates[_policyTemplateAssignments[identity]].ptr(), peer);
-				bond->debug("new default bond");
+			else if (profile != _bondPolicyTemplates.end()) {
+				bond = new Bond(renv, profile->second, peer);
 			}
 		}
 	}
@@ -1617,7 +1693,7 @@ void Bond::processActiveBackupTasks(void* tPtr, int64_t now)
 				}
 			}
 
-			else if (! userHasSpecifiedPrimaryLink()) {
+			if (_abPathIdx == ZT_MAX_PEER_NETWORK_PATHS) {
 				for (int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 					if (_paths[i].p && _paths[i].eligible) {
 						_abPathIdx = i;
@@ -1643,7 +1719,7 @@ void Bond::processActiveBackupTasks(void* tPtr, int64_t now)
 
 	// Remove ineligible paths from the failover link queue
 	for (std::deque<int>::iterator it(_abFailoverQueue.begin()); it != _abFailoverQueue.end();) {
-		if (! _paths[(*it)].p) {
+		if (*it == _abPathIdx || ! _paths[(*it)].p) {
 			log("link is no longer valid, removing from failover queue (%zu links remain in queue)", _abFailoverQueue.size());
 			it = _abFailoverQueue.erase(it);
 			continue;
@@ -1906,6 +1982,7 @@ void Bond::setBondParameters(int policy, SharedPtr<Bond> templateBond, bool useT
 
 	// User preferences which may override the default bonding algorithm's behavior
 
+	_userHasSpecifiedLinks = false;
 	_userHasSpecifiedPrimaryLink = false;
 	_userHasSpecifiedFailoverInstructions = false;
 	_userHasSpecifiedLinkCapacities = 0;
@@ -1957,6 +2034,7 @@ void Bond::setBondParameters(int policy, SharedPtr<Bond> templateBond, bool useT
 		_downDelay = templateBond->_downDelay;
 		_upDelay = templateBond->_upDelay;
 		_abLinkSelectMethod = templateBond->_abLinkSelectMethod;
+		_packetsPerLink = templateBond->_packetsPerLink;
 		memcpy(_qw, templateBond->_qw, ZT_QOS_PARAMETER_SIZE * sizeof(float));
 		debug("user link quality spec = {%6.3f, %6.3f, %6.3f, %6.3f, %6.3f, %6.3f, %6.3f, %6.3f}", _qw[0], _qw[1], _qw[2], _qw[3], _qw[4], _qw[5], _qw[6], _qw[7]);
 	}
@@ -1976,7 +2054,7 @@ void Bond::setBondParameters(int policy, SharedPtr<Bond> templateBond, bool useT
 	_defaultPathRefractoryPeriod = 8000;
 }
 
-void Bond::setUserLinkQualitySpec(float weights[], int len)
+void Bond::setUserLinkQualitySpec(const float weights[], int len)
 {
 	if (len != ZT_QOS_PARAMETER_SIZE) {
 		debug("link quality spec has an invalid number of parameters (%d out of %d), ignoring", len, ZT_QOS_PARAMETER_SIZE);
@@ -1994,6 +2072,12 @@ void Bond::setUserLinkQualitySpec(float weights[], int len)
 SharedPtr<Link> Bond::getLink(const SharedPtr<Path>& path)
 {
 	return ! path ? SharedPtr<Link>() : RR->bc->getLinkBySocket(_policyAlias, path->localSocket());
+}
+
+bool Bond::allowsPath(const SharedPtr<Path>& path)
+{
+	const auto link = getLink(path);
+	return link && link->enabled() && Link::permitsIpFamily(link->ipvPref(), path->address()) && RR->bc->linkAllowed(_policyAlias, link);
 }
 
 std::string Bond::pathToStr(const SharedPtr<Path>& path)
