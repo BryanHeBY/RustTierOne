@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::runtime::{AuthorizedPacket, PortToken, receive_authorized};
+use crate::runtime::{AuthorizedPacket, PortToken, ip_mtu_allows};
 use crate::{AddressPrefix, FramePort, NetworkConfig, NetworkStatus, OwnedFrame, RuntimeError};
 use neighbor::{
     ALL_NODES, ARP, ArpMessage, BROADCAST, Discovery, IPV6, IpHeader, Mac, advertise, discovery,
@@ -91,10 +91,16 @@ impl IpPort {
     }
 
     /// Read the next bare IPv4 or IPv6 packet. This can be canceled safely.
+    /// Packets still queued after an MTU reduction must fit the current MTU.
     pub async fn receive(&mut self) -> Option<Vec<u8>> {
-        receive_authorized(&mut self.incoming, &self.sender.token)
-            .await
-            .map(|packet| packet.payload)
+        while let Some(packet) = self.incoming.recv().await {
+            if ip_mtu_allows(self.configuration.borrow().as_ref(), packet.payload.len())
+                && self.sender.token.authorization() == Some(packet.authorization)
+            {
+                return Some(packet.payload);
+            }
+        }
+        None
     }
 
     /// Release the multicast subscriptions and its frame port.
@@ -522,7 +528,7 @@ impl Adapter {
             return;
         };
         if let Err(error) = port
-            .send_authorized(probe.clone(), request.authorization)
+            .send_ip_frame(probe.clone(), request.authorization)
             .await
         {
             fail(request.reply, runtime_io(error));
@@ -697,7 +703,7 @@ impl Adapter {
 async fn send_data(port: &FramePort, source: Mac, destination: Mac, protocol: u16, packet: Packet) {
     if !packet.canceled() {
         let result = port
-            .send_authorized(
+            .send_ip_frame(
                 frame(source, destination, protocol, packet.packet),
                 packet.authorization,
             )
@@ -713,7 +719,7 @@ async fn send_control(
     frame: OwnedFrame,
     authorization: Option<u64>,
 ) -> Result<(), RuntimeError> {
-    match port.send_authorized(frame, authorization).await {
+    match port.send_ip_frame(frame, authorization).await {
         Err(RuntimeError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
         result => result,
     }
