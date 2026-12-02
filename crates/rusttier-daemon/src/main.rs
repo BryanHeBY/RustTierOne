@@ -73,6 +73,7 @@ struct Options {
 }
 
 fn main() -> Result<ExitCode, Box<dyn Error>> {
+    lifecycle::close_inherited_descriptors();
     let mut args = std::env::args_os();
     let program = args.next();
     let mut args = args.peekable();

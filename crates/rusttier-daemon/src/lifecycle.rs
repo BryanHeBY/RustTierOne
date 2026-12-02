@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -22,6 +22,54 @@ const STARTUP_ERROR: &str = "rusttierd startup failed: ";
 const PEER_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const PEER_CACHE_SCAN_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn close_inherited_descriptors() {
+    const FIRST_INHERITED: RawFd = libc::STDERR_FILENO + 1;
+    // SAFETY: The executable calls this before starting threads or opening
+    // application files. The descriptors above stderr belong to the launcher.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            FIRST_INHERITED as u32,
+            u32::MAX,
+            0u32,
+        )
+    } == 0
+    {
+        return;
+    }
+
+    // Older Linux kernels and syscall filters may require closing each descriptor.
+    let open = fs::read_dir("/proc/self/fd").and_then(|entries| {
+        let mut open = Vec::new();
+        for entry in entries {
+            if let Ok(fd) = entry?.file_name().to_string_lossy().parse::<RawFd>()
+                && fd >= FIRST_INHERITED
+            {
+                open.push(fd);
+            }
+        }
+        Ok(open)
+    });
+    let close = |fd| {
+        // SAFETY: The application has yet to open any of these descriptors and
+        // the directory iterator has already closed its own descriptor. close
+        // returns EBADF for descriptors that are already closed.
+        unsafe { libc::close(fd) };
+    };
+    if let Ok(open) = open {
+        open.into_iter().for_each(close);
+        return;
+    }
+
+    // SAFETY: sysconf reads the process limit and takes no pointer arguments.
+    let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let limit = RawFd::try_from(limit)
+        .ok()
+        .filter(|&limit| limit > 0)
+        .unwrap_or(1024);
+    (FIRST_INHERITED..limit).for_each(close);
+}
 
 pub async fn prune_old_peers(cache: &DirectoryStateStore) {
     let Some(cutoff) = SystemTime::now().checked_sub(PEER_CACHE_MAX_AGE) else {

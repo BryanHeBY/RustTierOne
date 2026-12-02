@@ -2974,9 +2974,14 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
     }}))
 
     def start():
-        run(*rust.prefix, *launch_args)
-        # The launcher must not succeed before discovery and the management API are available.
-        pid, finish = track_background_daemon(cleanup, rust)
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb", buffering=0) as inherited:
+            with os.fdopen(write_fd, "wb") as writer:
+                run(*rust.prefix, *launch_args, pass_fds=(writer.fileno(),))
+            # The launcher must not succeed before discovery and the management API are available.
+            pid, finish = track_background_daemon(cleanup, rust)
+            if not select.select([inherited], [], [], 1)[0] or inherited.read(1):
+                raise RuntimeError("the background daemon kept an unrelated inherited pipe open")
         port = metadata(rust, "port")
         status = info(rust)
         if os.getsid(pid) != pid or not port or not status["address"]:
@@ -3118,7 +3123,7 @@ with socket.create_connection(("127.0.0.1", int(port)), timeout=8) as client:
         raise RuntimeError("foreground SIGINT did not clean up discovery files")
     if run(*rust.prefix, "ip", "link", "show", "dev", tap, check=False).returncode == 0:
         raise RuntimeError("foreground SIGINT left a live TAP interface")
-    print("Background startup reported readiness and errors, protected live state, and recovered from stale discovery files",
+    print("Background startup closed inherited pipes, reported readiness and errors, and recovered from stale discovery files",
           flush=True)
     print("Both daemon binaries dispatched management and identity commands through -q and -i", flush=True)
     print("The daemons handled Unix lifecycle signals and RustTier canceled a stalled HTTP request on shutdown",
