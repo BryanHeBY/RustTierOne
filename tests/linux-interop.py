@@ -4141,7 +4141,7 @@ def test(directory, args, cleanup, nodes):
     until("managed addresses removed", lambda: assigned.isdisjoint(interface_addresses(rust, rust_device)))
     run(*rust.prefix, stock_cli, f"-D{rust.home}", "set", network, "allowManaged=true")
     until("managed addresses restored", lambda: assigned.issubset(interface_addresses(rust, rust_device)))
-    if rust.command("get", network, "allowManaged").stdout.strip() != "true":
+    if rust.command("get", network, "allowManaged").stdout != "1\n":
         raise RuntimeError("the Rust and upstream CLIs disagree on network settings")
     until("IPv4 connectivity restored", lambda: ping(rust, addresses[stock][4]))
     for node, port in ports.items():
