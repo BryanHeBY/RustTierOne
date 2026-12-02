@@ -170,19 +170,14 @@ async fn ip_port_reloads_host_addresses_without_changing_controller_assignments(
     let port = node.ip_port(network).await.unwrap();
     port.set_local_addresses(Some(Vec::new())).await.unwrap();
     node.join(network).await.unwrap();
-    let mut configuration = port.configuration();
-    let controller_addresses = configuration
-        .wait_for(|config| {
-            config
-                .as_ref()
-                .is_some_and(|config| config.status == NetworkStatus::Ok)
-        })
-        .await
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .assigned_addresses
-        .clone();
+    node.request_network_configuration(network).await.unwrap();
+    let configuration = port.configuration();
+    let controller_addresses = {
+        let snapshot = configuration.borrow();
+        let config = snapshot.as_ref().unwrap();
+        assert_eq!(config.status, NetworkStatus::Ok);
+        config.assigned_addresses.clone()
+    };
     assert!(
         controller_addresses
             .iter()
@@ -255,19 +250,15 @@ async fn ip_port_replaces_multicast_groups_and_retains_shared_mac_membership() {
     let network = 0xff0a000000000a01;
     node.join(network).await.unwrap();
     let port = node.ip_port(network).await.unwrap();
-    timeout(
-        Duration::from_secs(5),
-        port.configuration().wait_for(|config| {
-            config
-                .as_ref()
-                .is_some_and(|config| config.status == NetworkStatus::Ok)
-        }),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    // The adapter observes authorization independently of the public watch.
-    // Apply its default address groups before measuring the subscription count.
+    // Generate the native ad-hoc configuration directly. The periodic core
+    // configuration request can take the full five-second ping interval.
+    node.request_network_configuration(network).await.unwrap();
+    assert_eq!(
+        port.configuration().borrow().as_ref().unwrap().status,
+        NetworkStatus::Ok
+    );
+    // The adapter observes authorization independently. Apply its default
+    // address groups before measuring the subscription count.
     port.set_local_addresses(None).await.unwrap();
     let sender = port.sender();
     let count = || {
