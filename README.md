@@ -104,6 +104,8 @@ Run it with `--bonding-policy broadcast`, `--bonding-policy balance-rr`, `--bond
 
 Run it with `--bonding-quality` to test latency-based migration with both links up. This case needs `tc` and the Linux `netem` queue discipline. It adds delay to one link, checks established and new UDP flows on the other, then removes the delay and verifies that the recovered link carries new flows again.
 
+Run it with `--bonding-loss` for the equivalent check with injected packet loss. The `packetLossRatio` field for a `balance-aware` path represents the fraction of recent round-trip probes that timed out. The policy uses it for the configured `linkQuality.plr_max` threshold.
+
 ## License
 
 Original RustTier code is [Apache-2.0](LICENSE). The [vendored ZeroTier One snapshot](vendor/zerotier-one/UPSTREAM.md) retains the upstream MPL-2.0 terms and the original notices for its third-party code.

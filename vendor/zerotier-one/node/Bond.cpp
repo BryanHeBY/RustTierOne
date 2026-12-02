@@ -581,8 +581,12 @@ void Bond::recordIncomingPacket(const SharedPtr<Path>& path, uint64_t packetId, 
 	auto& nominated = _paths[pathIdx];
 	if (echoReplyId && nominated.echoSentAt && nominated.echoId == echoReplyId) {
 		const int64_t elapsed = now - nominated.echoSentAt;
-		if (elapsed >= 0 && elapsed / 2 <= UINT16_MAX) {
-			nominated.latencySamples.push(elapsed / 2);
+		if (elapsed >= 0) {
+			const bool lost = elapsed >= (int64_t)_failoverInterval;
+			nominated.echoLossSamples.push(lost);
+			if (! lost && elapsed / 2 <= UINT16_MAX) {
+				nominated.latencySamples.push(elapsed / 2);
+			}
 		}
 		nominated.echoSentAt = 0;
 	}
@@ -992,38 +996,43 @@ void Bond::processBackgroundBondTasks(void* tPtr, int64_t now)
 	}
 	dumpInfo(now, false);
 
-	// Send ambient monitoring traffic
+	// Send ambient monitoring traffic.
+	const bool sampleQuality = _policy == ZT_BOND_POLICY_BALANCE_AWARE;
+	const int64_t echoTimeout = _failoverInterval;
+	const bool supportsEcho = (_peer->remoteVersionProtocol() >= 5)
+		&& ! (_peer->remoteVersionMajor() == 1 && _peer->remoteVersionMinor() == 1 && _peer->remoteVersionRevision() == 0);
 	for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
-		if (_paths[i].p && _paths[i].allowed()) {
-			if (_isLeaf) {
-				if ((_monitorInterval > 0) && (((now - _paths[i].p->_lastIn) >= (_paths[i].alive ? _monitorInterval : _failoverInterval)))) {
-					if ((_peer->remoteVersionProtocol() >= 5) && (! ((_peer->remoteVersionMajor() == 1) && (_peer->remoteVersionMinor() == 1) && (_peer->remoteVersionRevision() == 0)))) {
-						Packet outp(_peer->address(), RR->identity.address(), Packet::VERB_ECHO);	// ECHO (this is our bond's heartbeat)
-						outp.armor(_peer->key(), true, false, _peer->aesKeysIfSupported(), _peer->identity());
-						if (_policy == ZT_BOND_POLICY_BALANCE_AWARE
-							&& (! _paths[i].echoSentAt || (now - _paths[i].echoSentAt) >= _failoverInterval)) {
-							_paths[i].echoId = outp.packetId();
-							_paths[i].echoSentAt = now;
-						}
-						RR->node->expectReplyTo(outp.packetId());
-						RR->node->putPacket(tPtr, _paths[i].p->localSocket(), _paths[i].p->address(), outp.data(), outp.size());
-						_paths[i].p->_lastOut = now;
-						_overheadBytes += outp.size();
-						Metrics::pkt_echo_out++;
-						// debug("tx: verb 0x%-2x of len %4d via %s (ECHO)", Packet::VERB_ECHO, outp.size(), pathToStr(_paths[i].p).c_str());
-					}
-				}
-				// QOS
-				if (_paths[i].needsToSendQoS(now, _qosSendInterval)) {
-					sendQOS_MEASUREMENT(tPtr, i, _paths[i].p->localSocket(), _paths[i].p->address(), now);
-				}
-				// ACK
-				/*
-				if (_paths[i].needsToSendAck(now, _ackSendInterval)) {
-					sendACK(tPtr, i, _paths[i].p->localSocket(), _paths[i].p->address(), now);
-				}
-				*/
+		auto& path = _paths[i];
+		if (! path.p || ! path.allowed() || ! _isLeaf) {
+			continue;
+		}
+		if (path.echoSentAt && (now - path.echoSentAt) >= echoTimeout) {
+			path.echoLossSamples.push(true);
+			path.echoSentAt = 0;
+		}
+		// Adaptive bonds need unbiased samples even during steady RX traffic.
+		const bool echoDue = sampleQuality
+			? (! path.echoSentAt && (now - path.lastEchoProbe) >= _monitorInterval)
+			: ((now - path.p->_lastIn) >= (path.alive ? _monitorInterval : _failoverInterval));
+		if (_monitorInterval && supportsEcho && echoDue) {
+			Packet outp(_peer->address(), RR->identity.address(), Packet::VERB_ECHO);
+			outp.armor(_peer->key(), true, false, _peer->aesKeysIfSupported(), _peer->identity());
+			RR->node->expectReplyTo(outp.packetId());
+			if (sampleQuality) {
+				path.lastEchoProbe = now;
 			}
+			if (RR->node->putPacket(tPtr, path.p->localSocket(), path.p->address(), outp.data(), outp.size())) {
+				if (sampleQuality) {
+					path.echoId = outp.packetId();
+					path.echoSentAt = now;
+				}
+				path.p->_lastOut = now;
+				_overheadBytes += outp.size();
+				Metrics::pkt_echo_out++;
+			}
+		}
+		if (path.needsToSendQoS(now, _qosSendInterval)) {
+			sendQOS_MEASUREMENT(tPtr, i, path.p->localSocket(), path.p->address(), now);
 		}
 	}
 	// Perform periodic background tasks unique to each bonding policy
@@ -1368,6 +1377,9 @@ void Bond::estimatePathQuality(int64_t now)
 		if (_paths[i].latencySamples.count() >= ZT_QOS_SHORTTERM_SAMPLE_WIN_MIN_REQ_SIZE) {
 			_paths[i].latency = _paths[i].latencySamples.mean();
 			_paths[i].latencyVariance = _paths[i].latencySamples.stddev();
+		}
+		if (_paths[i].echoLossSamples.count() >= ZT_QOS_SHORTTERM_SAMPLE_WIN_MIN_REQ_SIZE) {
+			_paths[i].packetLossRatio = _paths[i].echoLossSamples.mean();
 		}
 		// Normalize current observations according to default or user-defined limits.
 		lat[i] = 1.0 / expf(4 * Utils::normalize(_paths[i].latency, 0, _qw[ZT_QOS_LAT_MAX_IDX], 0, 1));

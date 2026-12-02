@@ -1216,6 +1216,7 @@ class Bond {
 			, lastQoSReceived(0)
 			, echoId(0)
 			, echoSentAt(0)
+			, lastEchoProbe(0)
 			, unackedBytes(0)
 			, packetsReceivedSinceLastAck(0)
 			, lastQoSMeasurement(0)
@@ -1342,12 +1343,14 @@ class Bond {
 		RingBuffer<bool, ZT_QOS_SHORTTERM_SAMPLE_WIN_SIZE> packetValiditySamples;
 		RingBuffer<float, ZT_QOS_SHORTTERM_SAMPLE_WIN_SIZE> throughputVarianceSamples;
 		RingBuffer<uint16_t, ZT_QOS_SHORTTERM_SAMPLE_WIN_SIZE> latencySamples;
+		RingBuffer<bool, ZT_QOS_SHORTTERM_SAMPLE_WIN_SIZE> echoLossSamples;
 
 		uint64_t lastAckSent;
 		uint64_t lastAckReceived;
 		uint64_t lastQoSReceived;
 		uint64_t echoId;
 		int64_t echoSentAt;
+		int64_t lastEchoProbe;
 		uint64_t unackedBytes;
 		uint64_t packetsReceivedSinceLastAck;
 
@@ -1370,7 +1373,7 @@ class Bond {
 		uint16_t assignedFlowCount;	  // The number of flows currently assigned to this path.
 		float latency;				  // The mean latency (computed from a sliding window.)
 		float latencyVariance;		  // Packet delay variance (computed from a sliding window.)
-		float packetLossRatio;		  // The ratio of lost packets to received packets.
+		float packetLossRatio;		  // Fraction of completed path probes that timed out.
 		float packetErrorRatio;		  // The ratio of packets that failed their MAC/CRC checks to those that did not.
 		float relativeQuality;		  // The relative quality of the link.
 		float relativeLinkCapacity;	  // The relative capacity of the link.

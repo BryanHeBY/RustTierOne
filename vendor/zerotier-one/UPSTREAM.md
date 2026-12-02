@@ -24,4 +24,6 @@ Round-robin counts the first packet after a link rotation and excludes peer stat
 
 Adaptive balancing keeps a degraded path out of flow selection while it exceeds its quality limits. It uses direct authenticated ECHO replies to refresh latency on idle paths, so a path can return to service once it recovers.
 
+Adaptive paths sample ECHO round trips on both active and idle links. Successful replies and timeouts populate a bounded loss window for `packetLossRatio` and `plr_max`. The sample buffer uses its recorded entries for the mean and sample variance, including partial and wrapped windows.
+
 See [LICENSE.txt](LICENSE.txt) for the upstream license boundary and [LICENSE-MPL.txt](LICENSE-MPL.txt) for the core. Files under `ext/` retain their original terms and notices.

@@ -211,14 +211,7 @@ template <class T, size_t S> class RingBuffer {
 	 */
 	inline float mean()
 	{
-		size_t iterator = begin;
-		float subtotal = 0;
-		size_t curr_cnt = count();
-		for (size_t i = 0; i < curr_cnt; i++) {
-			iterator = (iterator + S - 1) % curr_cnt;
-			subtotal += (float)*(buf + iterator);
-		}
-		return curr_cnt ? subtotal / (float)curr_cnt : 0;
+		return mean(count());
 	}
 
 	/**
@@ -226,15 +219,13 @@ template <class T, size_t S> class RingBuffer {
 	 */
 	inline float mean(size_t n)
 	{
-		n = n < S ? n : S;
-		size_t iterator = begin;
+		n = std::min(n, count());
+		const size_t first = (end + S - n) % S;
 		float subtotal = 0;
-		size_t curr_cnt = count();
 		for (size_t i = 0; i < n; i++) {
-			iterator = (iterator + S - 1) % curr_cnt;
-			subtotal += (float)*(buf + iterator);
+			subtotal += (float)buf[(first + i) % S];
 		}
-		return curr_cnt ? subtotal / (float)curr_cnt : 0;
+		return n ? subtotal / (float)n : 0;
 	}
 
 	/**
@@ -242,12 +233,10 @@ template <class T, size_t S> class RingBuffer {
 	 */
 	inline float sum()
 	{
-		size_t iterator = begin;
 		float total = 0;
-		size_t curr_cnt = count();
+		const size_t curr_cnt = count();
 		for (size_t i = 0; i < curr_cnt; i++) {
-			iterator = (iterator + S - 1) % curr_cnt;
-			total += (float)*(buf + iterator);
+			total += (float)buf[(begin + i) % S];
 		}
 		return total;
 	}
@@ -265,17 +254,17 @@ template <class T, size_t S> class RingBuffer {
 	 */
 	inline float variance()
 	{
-		size_t iterator = begin;
-		float cached_mean = mean();
-		size_t curr_cnt = count();
-		T sum_of_squared_deviations = 0;
-		for (size_t i = 0; i < curr_cnt; i++) {
-			iterator = (iterator + S - 1) % curr_cnt;
-			float deviation = (buf[i] - cached_mean);
-			sum_of_squared_deviations += (T)(deviation * deviation);
+		const size_t curr_cnt = count();
+		if (curr_cnt < 2) {
+			return 0;
 		}
-		float variance = (float)sum_of_squared_deviations / (float)(S - 1);
-		return variance;
+		const float cached_mean = mean(curr_cnt);
+		float sum_of_squared_deviations = 0;
+		for (size_t i = 0; i < curr_cnt; i++) {
+			const float deviation = (float)buf[(begin + i) % S] - cached_mean;
+			sum_of_squared_deviations += deviation * deviation;
+		}
+		return sum_of_squared_deviations / (float)(curr_cnt - 1);
 	}
 
 	/**
