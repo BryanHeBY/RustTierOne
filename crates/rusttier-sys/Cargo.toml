@@ -1,0 +1,12 @@
+[package]
+name = "rusttier-sys"
+description = "Raw C bindings for the ZeroTier One core used by RustTier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+links = "zerotiercore"
+publish = false
+
+[build-dependencies]
+bindgen = "0.72.1"
