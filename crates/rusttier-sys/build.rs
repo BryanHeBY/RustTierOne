@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -16,13 +17,62 @@ fn run(command: &mut Command) {
     );
 }
 
+fn target_env(name: &str, target: &str, cross: bool) -> Option<OsString> {
+    let kind = if cross { "TARGET" } else { "HOST" };
+    let names = [
+        format!("{name}_{target}"),
+        format!("{name}_{}", target.replace(['-', '.'], "_")),
+        format!("{kind}_{name}"),
+        name.to_owned(),
+    ];
+    for name in &names {
+        println!("cargo::rerun-if-env-changed={name}");
+    }
+    names.iter().find_map(env::var_os)
+}
+
+fn configure_tools(make: &mut Command, target: &str, cross: bool) {
+    println!("cargo::rerun-if-env-changed=CROSS_COMPILE");
+    let prefix = cross.then(|| {
+        env::var_os("CROSS_COMPILE")
+            .unwrap_or_else(|| format!("{}-", target.replace("-unknown-", "-")).into())
+    });
+    for (name, tool) in [
+        ("CC", "gcc"),
+        ("CXX", "g++"),
+        ("AR", "ar"),
+        ("RANLIB", "ranlib"),
+    ] {
+        let selected = target_env(name, target, cross).or_else(|| {
+            let mut executable = prefix.clone()?;
+            executable.push(tool);
+            Some(executable)
+        });
+        if let Some(selected) = selected {
+            make.env(name, selected);
+        }
+    }
+    for name in ["CFLAGS", "CXXFLAGS", "CPPFLAGS"] {
+        if let Some(flags) = target_env(name, target, cross) {
+            make.env(name, flags);
+        }
+    }
+    // These names match the Makefile's architecture table. This also works
+    // when a Clang wrapper selects the target through CFLAGS.
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("target architecture");
+    if cross && matches!(arch.as_str(), "aarch64" | "x86_64") {
+        make.arg(format!("CC_MACH={arch}"));
+    }
+}
+
 fn main() {
     let host = env::var("HOST").expect("HOST");
     let target = env::var("TARGET").expect("TARGET");
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS");
+    let cross = host != target;
     assert!(
-        host == target && target_os == "linux",
-        "the ZeroTier core build currently supports native Linux toolchains"
+        target_os == "linux" && host.split('-').any(|part| part == "linux"),
+        "the ZeroTier core build requires a Linux build host and target"
     );
 
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
@@ -30,9 +80,6 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let build = out.join("zerotier-one");
     println!("cargo::rerun-if-changed={}", source.display());
-    for variable in ["CC", "CXX", "CFLAGS", "CXXFLAGS"] {
-        println!("cargo::rerun-if-env-changed={variable}");
-    }
 
     // Upstream make writes objects beside the source. Isolate each Cargo
     // target/profile and rebuild after header changes as well as source edits.
@@ -41,13 +88,11 @@ fn main() {
     }
     run(Command::new("cp").arg("-R").arg(&source).arg(&build));
     let jobs = env::var("NUM_JOBS").expect("NUM_JOBS");
-    run(Command::new("make").current_dir(&build).args([
-        "-j",
-        &jobs,
-        "ZT_NONFREE=0",
-        "ZT_CONTROLLER=0",
-        "core",
-    ]));
+    let mut make = Command::new("make");
+    make.current_dir(&build)
+        .args(["-j", &jobs, "ZT_NONFREE=0", "ZT_CONTROLLER=0"]);
+    configure_tools(&mut make, &target, cross);
+    run(make.arg("core"));
 
     bindgen::Builder::default()
         .header_contents(
@@ -58,6 +103,7 @@ fn main() {
         .allowlist_function("ZT_.*")
         .allowlist_type("ZT_.*")
         .allowlist_var("ZT_.*")
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .prepend_enum_name(false)
         .generate()
         .expect("generate ZeroTier One C bindings")
@@ -66,6 +112,12 @@ fn main() {
 
     println!("cargo::rustc-link-search=native={}", build.display());
     println!("cargo::rustc-link-lib=static=zerotiercore");
-    println!("cargo::rustc-link-lib=dylib=stdc++");
+    let cpp = target_env("CXXSTDLIB", &target, cross).unwrap_or_else(|| "stdc++".into());
+    if !cpp.is_empty() {
+        println!(
+            "cargo::rustc-link-lib=dylib={}",
+            cpp.to_str().expect("UTF-8 C++ library name")
+        );
+    }
     println!("cargo::rustc-link-lib=dylib=pthread");
 }

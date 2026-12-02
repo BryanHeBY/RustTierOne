@@ -14,6 +14,7 @@ DEFS?=
 LDLIBS?=
 DESTDIR?=
 EXTRA_DEPS?=
+RANLIB?=ranlib
 
 include objects.mk
 
@@ -417,10 +418,11 @@ zerotier-cli: zerotier-one
 
 $(ONE_OBJS): zeroidc smeeclient
 
-libzerotiercore.a:	FORCE
-	make CFLAGS="-O3 -fstack-protector -fPIC" CXXFLAGS="-O3 -std=c++17 -fstack-protector -fPIC" $(CORE_OBJS)
-	ar rcs libzerotiercore.a $(CORE_OBJS)
-	ranlib libzerotiercore.a
+libzerotiercore.a: override CFLAGS+=-fPIC
+libzerotiercore.a: override CXXFLAGS+=-fPIC
+libzerotiercore.a: $(CORE_OBJS)
+	$(AR) rcs $@ $(CORE_OBJS)
+	$(RANLIB) $@
 
 core: libzerotiercore.a
 

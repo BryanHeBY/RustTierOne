@@ -4,7 +4,18 @@ RustTier is a ZeroTier-compatible client with a Rust host and the upstream ZeroT
 
 ## Build and test
 
-The initial native build supports Linux with a Rust toolchain, a C++17 compiler, GNU make, and libclang. Run `cargo test --workspace` to build the core, generate its C bindings, and check the linked version.
+Building on Linux requires a Rust toolchain, a C++17 compiler, GNU make, and libclang. Run `cargo test --workspace` to build the core, generate its C bindings, and check the linked version.
+
+To cross-compile for ARM64 GNU Linux from an x86-64 Linux host, install the `aarch64-linux-gnu-` toolchain and its target C library headers. Adjust the sysroot path for your toolchain.
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu='--sysroot=/usr/aarch64-linux-gnu -isystem /usr/aarch64-linux-gnu/include'
+cargo build --workspace --locked --target aarch64-unknown-linux-gnu
+```
+
+Set `CROSS_COMPILE` to a different GNU toolchain prefix, including its trailing dash, or set per-target tools such as `CC_aarch64_unknown_linux_gnu` and `CXX_aarch64_unknown_linux_gnu`. To run the Rust tests through QEMU, set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='qemu-aarch64 -cpu cortex-a53 -L /usr/aarch64-linux-gnu'` and substitute `cargo test` for `cargo build`.
 
 The `rusttier` crate provides a single-owner native node and an async `NodeRuntime`. The caller supplies a `WireTransport` and a state store. A `FramePort` delivers Ethernet frames and network configuration updates for a joined network.
 

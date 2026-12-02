@@ -6,6 +6,8 @@ The [GitHub source archive for that commit](https://codeload.github.com/zerotier
 
 [`tests/upstream-selftest.sh`](../../tests/upstream-selftest.sh) takes that archive, verifies its hash, and builds the upstream self-test against this snapshot by extracting the test source and two support headers. The test links the protocol objects directly.
 
+The Linux `core` target uses the selected compiler flags, archiver, and `ranlib` to build a position-independent archive for Cargo's target.
+
 The core initializes complete C ABI network and peer snapshots so Rust can safely convert fixed-size strings and arrays. Network snapshots respect the multicast array's capacity and return null on allocation failure.
 
 The core initializes the network SSO version and updates the authentication URL before notifying host callbacks. A fresh authentication challenge clears the previous expiration time and, for version 1, clears any earlier legacy URL.
