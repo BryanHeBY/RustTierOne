@@ -20,6 +20,8 @@ The core initializes the network SSO version and updates the authentication URL 
 
 The `ZT_RustTier_*Identity` functions expose owned identity handles, native formatting, validation, and signatures to the Rust tooling.
 
+`ZT_RustTier_generateWorldKeyPair` and `ZT_RustTier_signWorld` expose the core's world signing and serialization to the Rust tooling for Moon and Planet definitions.
+
 `ZT_RustTier_exportMetrics` serializes the existing process-wide client metric registry in the Prometheus text format and uses byte counts supplied by the host that owns the underlay sockets.
 
 Direct HELLO and ECHO probes consult the existing host path-check callback. Endpoint hints also pass the core's normal path checks before probing.

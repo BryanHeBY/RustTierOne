@@ -1,6 +1,6 @@
 [package]
 name = "rusttier-idtool"
-description = "Work with ZeroTier identities"
+description = "Work with ZeroTier identities and signed world definitions"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,4 +11,6 @@ publish = false
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 rusttier = { path = "../rusttier" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tempfile = "3.27"

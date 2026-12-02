@@ -2482,6 +2482,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tun-rs",
+ "zeroize",
 ]
 
 [[package]]
@@ -2533,6 +2534,8 @@ dependencies = [
  "clap",
  "hex",
  "rusttier",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

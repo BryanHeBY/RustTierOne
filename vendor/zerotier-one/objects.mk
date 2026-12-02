@@ -29,6 +29,7 @@ CORE_OBJS=\
 	node/Topology.o \
 	node/Trace.o \
 	node/Utils.o \
+	node/World.o \
 	node/Bond.o \
 	node/PacketMultiplexer.o \
 	osdep/OSUtils.o

@@ -140,7 +140,7 @@ fn bad_parameter() -> Error {
     Error::Core(ffi::ZT_RESULT_ERROR_BAD_PARAMETER)
 }
 
-fn collect_output(
+pub(crate) fn collect_output(
     call: impl FnOnce(*mut c_void, ffi::ZT_RustTier_BytesFunction) -> u32,
 ) -> Result<Vec<u8>, Error> {
     let mut output = Vec::new();

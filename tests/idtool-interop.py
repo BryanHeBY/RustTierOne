@@ -1,14 +1,74 @@
 #!/usr/bin/env python3
-"""Round-trip identities and signatures between RustTier and ZeroTier One 1.16.2."""
+"""Round-trip identities, signatures, and world files with ZeroTier One 1.16.2."""
 
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import tempfile
 
 
-def run(*command, check=True, timeout=20):
-    return subprocess.run(command, capture_output=True, check=check, timeout=timeout)
+def run(*command, check=True, timeout=20, cwd=None):
+    return subprocess.run(command, capture_output=True, check=check, timeout=timeout, cwd=cwd)
+
+
+def test_worlds(directory, rust, stock):
+    rust_dir = directory / "rust-worlds"
+    rust_dir.mkdir()
+    stock_dir = directory / "stock-worlds"
+    stock_dir.mkdir()
+    config = directory / "world.json"
+    signed_payload = directory / "world-payload"
+    templates = []
+    for tool in (rust, stock):
+        public = (directory / f"{tool.name}.public").read_text(encoding="ascii")
+        data = json.loads(run(tool, "initmoon", directory / f"{tool.name}.secret").stdout)
+        if (data["objtype"] != "world" or data["worldType"] != "moon"
+                or data["id"] != public[:10] or data["signingKey"] != data["updatesMustBeSignedBy"]
+                or data["roots"] != [{"identity": public, "stableEndpoints": []}]):
+            raise RuntimeError(f"{tool.name} produced an invalid Moon template")
+        templates.append(data)
+
+    for base, other in (templates, templates[::-1]):
+        template = dict(base)
+        template["roots"] = sorted((dict(base["roots"][0]), dict(other["roots"][0])),
+                                   key=lambda root: root["identity"], reverse=True)
+        template["roots"][0]["stableEndpoints"] = [
+            "2001:db8::2/9993", "198.51.100.3/10001", "198.51.100.2/9993", "2001:db8::1/9993",
+        ]
+        template["updatesMustBeSignedBy"] = other["signingKey"]
+        world_id = int(template["id"], 16)
+        filename = f"{world_id:016x}.moon"
+        # The signature verifier reads the public key from the identity string.
+        public_signer = f"{template['id']}:0:{template['signingKey']}"
+        for kind, discriminator in (("moon", 127), ("planet", 1)):
+            template["worldType"] = kind
+            config.write_text(json.dumps(template), encoding="utf-8")
+            worlds = []
+            for tool, destination in ((rust, rust_dir), (stock, stock_dir)):
+                reported = run(tool, "genmoon", config, cwd=destination).stdout
+                world = (destination / filename).read_bytes()
+                timestamp = int.from_bytes(world[9:17], "big")
+                if (world[0] != discriminator or int.from_bytes(world[1:9], "big") != world_id
+                        or world[17:81].hex() != template["updatesMustBeSignedBy"]
+                        or str(timestamp).encode("ascii") not in reported):
+                    raise RuntimeError(f"{tool.name} produced an invalid {kind} header")
+                signed_payload.write_bytes(b"\x7f" * 8 + world[:81] + world[177:] + b"\xf7" * 8)
+                verifier = stock if tool == rust else rust
+                run(verifier, "verify", public_signer, signed_payload, world[81:177].hex())
+                # Times are sampled separately. Only the timestamp and its signature may differ.
+                worlds.append(world[:9] + world[17:81] + world[177:])
+            if worlds[0] != worlds[1]:
+                raise RuntimeError(f"{kind} serialization differs between tools")
+
+    published = rust_dir / filename
+    before = published.read_bytes()
+    template["signingKey_SECRET"] = other["signingKey_SECRET"]
+    config.write_text(json.dumps(template), encoding="utf-8")
+    if run(rust, "genmoon", config, cwd=rust_dir, check=False).returncode == 0:
+        raise RuntimeError("Rust idtool signed a world with mismatched keys")
+    if published.read_bytes() != before:
+        raise RuntimeError("Rust idtool replaced a world after rejecting its new definition")
 
 
 def main():
@@ -74,8 +134,9 @@ def main():
         if not vanity_public.read_bytes().startswith(b"a"):
             raise RuntimeError("Rust idtool generated an address outside the requested prefix")
         run(stock, "validate", vanity_public)
+        test_worlds(directory, rust, stock)
 
-    print("Both tools validated identities and verified signatures produced by the other tool")
+    print("Both tools cross-validated identities, signatures, and Moon and Planet templates")
 
 
 if __name__ == "__main__":

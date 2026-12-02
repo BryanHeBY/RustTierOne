@@ -1,11 +1,107 @@
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{CStr, CString, c_int, c_void};
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
 use rusttier_sys as ffi;
+use zeroize::Zeroize;
 
-use crate::net;
+use crate::{Error, identity::collect_output, net};
+
+pub const WORLD_KEY_SIZE: usize = ffi::ZT_RUSTTIER_WORLD_KEY_SIZE as usize;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorldType {
+    Planet,
+    Moon,
+}
+
+/// The key pair that signs a world definition. It is separate from the node identity.
+pub struct WorldSigningKey(ffi::ZT_RustTier_WorldKeyPair);
+
+impl WorldSigningKey {
+    pub fn generate() -> Result<Self, Error> {
+        let mut key = Self::from_bytes([0; WORLD_KEY_SIZE], [0; WORLD_KEY_SIZE]);
+        // SAFETY: The output points to a writable key pair.
+        let result = unsafe { ffi::ZT_RustTier_generateWorldKeyPair(&mut key.0) };
+        if result != ffi::ZT_RESULT_OK {
+            return Err(Error::Core(result));
+        }
+        Ok(key)
+    }
+
+    pub fn from_bytes(public: [u8; WORLD_KEY_SIZE], private: [u8; WORLD_KEY_SIZE]) -> Self {
+        Self(ffi::ZT_RustTier_WorldKeyPair {
+            publicKey: public,
+            privateKey: private,
+        })
+    }
+
+    pub fn public_key(&self) -> &[u8; WORLD_KEY_SIZE] {
+        &self.0.publicKey
+    }
+
+    pub fn private_key(&self) -> &[u8; WORLD_KEY_SIZE] {
+        &self.0.privateKey
+    }
+}
+
+impl Drop for WorldSigningKey {
+    fn drop(&mut self) {
+        self.0.privateKey.zeroize();
+    }
+}
+
+/// Serialize and sign a Moon or Planet definition using the linked protocol core.
+/// `timestamp` is milliseconds since the Unix epoch. `next_signing_key` authorizes future updates.
+pub fn sign_world(
+    kind: WorldType,
+    id: u64,
+    timestamp: u64,
+    signing_key: &WorldSigningKey,
+    next_signing_key: &[u8; WORLD_KEY_SIZE],
+    roots: &[MoonRoot],
+) -> Result<Vec<u8>, Error> {
+    let identities = roots
+        .iter()
+        .map(|root| CString::new(root.public_identity.as_str()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| Error::Core(ffi::ZT_RESULT_ERROR_BAD_PARAMETER))?;
+    let endpoints: Vec<Vec<_>> = roots
+        .iter()
+        .map(|root| {
+            root.stable_endpoints
+                .iter()
+                .copied()
+                .map(net::to_native)
+                .collect()
+        })
+        .collect();
+    let native_roots: Vec<_> = identities
+        .iter()
+        .zip(&endpoints)
+        .map(|(identity, endpoints)| ffi::ZT_RustTier_WorldRoot {
+            identity: identity.as_ptr(),
+            endpoints: endpoints.as_ptr(),
+            endpointCount: endpoints.len(),
+        })
+        .collect();
+    let definition = ffi::ZT_RustTier_WorldDefinition {
+        type_: match kind {
+            WorldType::Planet => ffi::ZT_RUSTTIER_WORLD_PLANET as u8,
+            WorldType::Moon => ffi::ZT_RUSTTIER_WORLD_MOON as u8,
+        },
+        id,
+        timestamp,
+        nextSigningKey: *next_signing_key,
+        roots: native_roots.as_ptr(),
+        rootCount: native_roots.len(),
+    };
+    collect_output(|user, visitor| {
+        // SAFETY: The definition and its arrays remain valid until the synchronous call returns.
+        unsafe { ffi::ZT_RustTier_signWorld(&definition, &signing_key.0, user, visitor) }
+    })
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Moon {

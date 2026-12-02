@@ -9,6 +9,8 @@ use clap::{Parser, Subcommand};
 use rusttier::Identity;
 use tempfile::NamedTempFile;
 
+mod world;
+
 #[derive(Parser)]
 #[command(version, about)]
 struct Options {
@@ -39,6 +41,12 @@ enum Command {
         file: PathBuf,
         signature: OsString,
     },
+    /// Print a Moon template and its new signing key.
+    #[command(name = "initmoon")]
+    InitMoon { identity: OsString },
+    /// Sign a Moon or Planet template and write its world file.
+    #[command(name = "genmoon")]
+    GenMoon { json: PathBuf },
 }
 
 fn main() -> ExitCode {
@@ -120,6 +128,8 @@ fn run(command: Command, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
             }
             writeln!(out, "{} signature valid", file.display())?;
         }
+        Command::InitMoon { identity } => world::init_moon(&load_identity(&identity)?, out)?,
+        Command::GenMoon { json } => world::generate(&json, out)?,
     }
     Ok(())
 }

@@ -2014,6 +2014,34 @@ ZT_SDK_API enum ZT_ResultCode ZT_RustTier_serializeIdentity(const ZT_RustTier_Id
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_signWithIdentity(const ZT_RustTier_Identity* identity, const void* data, size_t length, void* user, ZT_RustTier_BytesFunction visitor);
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_verifyIdentitySignature(const ZT_RustTier_Identity* identity, const void* data, size_t length, const void* signature, size_t signatureLength);
 
+#define ZT_RUSTTIER_WORLD_KEY_SIZE 64
+#define ZT_RUSTTIER_WORLD_PLANET 1
+#define ZT_RUSTTIER_WORLD_MOON 127
+
+typedef struct {
+	uint8_t publicKey[ZT_RUSTTIER_WORLD_KEY_SIZE];
+	uint8_t privateKey[ZT_RUSTTIER_WORLD_KEY_SIZE];
+} ZT_RustTier_WorldKeyPair;
+
+typedef struct {
+	const char* identity;
+	const struct sockaddr_storage* endpoints;
+	size_t endpointCount;
+} ZT_RustTier_WorldRoot;
+
+typedef struct {
+	uint8_t type;
+	uint64_t id;
+	uint64_t timestamp;
+	uint8_t nextSigningKey[ZT_RUSTTIER_WORLD_KEY_SIZE];
+	const ZT_RustTier_WorldRoot* roots;
+	size_t rootCount;
+} ZT_RustTier_WorldDefinition;
+
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_generateWorldKeyPair(ZT_RustTier_WorldKeyPair* output);
+/** Signs the definition using the supplied key pair and visits the serialized result. */
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_signWorld(const ZT_RustTier_WorldDefinition* definition, const ZT_RustTier_WorldKeyPair* keys, void* user, ZT_RustTier_BytesFunction visitor);
+
 /** Underlay bytes counted by the caller that owns the UDP and TCP sockets. */
 typedef struct {
 	uint64_t udpReceived;
