@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import select
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,8 @@ with socket.create_server((address, 0), family=family) as server:
     connection, _ = server.accept()
     with connection:
         connection.settimeout(8)
+        if len(sys.argv) > 2 and connection.getpeername()[0] != sys.argv[2]:
+            raise SystemExit('unexpected TCP source address')
         with connection.makefile('rb') as stream:
             connection.sendall(stream.read())
 """
@@ -83,7 +86,7 @@ def assign_underlay(prefix, name, address):
 
 
 class NetworkNamespace:
-    def __init__(self, cleanup, label, address):
+    def __init__(self, cleanup, label, address=None):
         # Keep the namespace alive with a test-owned process. The PID also serves
         # as the handle accepted by ip link and nsenter.
         process = subprocess.Popen(
@@ -95,14 +98,18 @@ class NetworkNamespace:
         with process.stdout as output:
             if not select.select([output], [], [], 5)[0] or output.readline() != "ready\n":
                 raise RuntimeError(f"could not create the {label} network namespace")
+        self.label = label
+        self.pid = process.pid
+        self.prefix = ("nsenter", "--net", f"--target={self.pid}", "--")
+        run(*self.prefix, "ip", "link", "set", "lo", "up")
+        if address is None:
+            return
         host_end = f"host-{label}"
         child_end = f"node-{label}"
         ip("link", "add", host_end, "type", "veth", "peer", "name", child_end)
         ip("link", "set", host_end, "master", "underlay")
         ip("link", "set", host_end, "up")
-        ip("link", "set", child_end, "netns", str(process.pid))
-        self.prefix = ("nsenter", "--net", f"--target={process.pid}", "--")
-        run(*self.prefix, "ip", "link", "set", "lo", "up")
+        ip("link", "set", child_end, "netns", str(self.pid))
         assign_underlay(self.prefix, child_end, address)
         run(*self.prefix, "ip", "link", "set", child_end, "up")
 
@@ -110,6 +117,7 @@ class NetworkNamespace:
 class Node:
     def __init__(self, home, cli, prefix=(), rust=False):
         self.home = home
+        self.label = home.name
         self.home.mkdir()
         self.cli = cli
         self.prefix = prefix
@@ -189,18 +197,103 @@ def interface_addresses(node, device):
     return {entry["local"] for link in entries for entry in link.get("addr_info", [])}
 
 
-def tcp_round_trip(source, destination, address):
-    server = subprocess.Popen([*destination.prefix, sys.executable, "-c", TCP_SERVER, address],
+def tcp_round_trip(source, destination, address, expected_peer=None):
+    peer = [expected_peer] if expected_peer else []
+    server = subprocess.Popen([*destination.prefix, sys.executable, "-c", TCP_SERVER, address, *peer],
                               stdout=subprocess.PIPE, text=True)
     try:
         with server.stdout as output:
             if not select.select([output], [], [], 5)[0] or not (port := output.readline().strip()):
-                raise RuntimeError(f"{destination.home.name} TCP listener did not start")
+                raise RuntimeError(f"{destination.label} TCP listener did not start")
         run(*source.prefix, sys.executable, "-c", TCP_CLIENT, address, port)
         if server.wait(timeout=5) != 0:
-            raise RuntimeError(f"{destination.home.name} TCP listener failed")
+            raise RuntimeError(f"{destination.label} TCP listener failed")
     finally:
         stop(server)
+
+
+def cached_network_config(network, node_id, addresses, default_gateways):
+    # Minimal 1.16.2 local NetworkConfig dictionary. Only the client state in
+    # the test namespace uses this fixture; no controller is needed to serve it.
+    def encoded_address(address, prefix):
+        address = ipaddress.ip_address(address)
+        return bytes([address.version]) + address.packed + struct.pack("!H", prefix)
+
+    def escaped(value):
+        for raw, replacement in [(b"\\", b"\\\\"), (b"\0", b"\\0"), (b"\r", b"\\r"),
+                                 (b"\n", b"\\n"), (b"=", b"\\e")]:
+            value = value.replace(raw, replacement)
+        return value
+
+    static_ips = b"".join(encoded_address(ip, prefix) for ip, prefix in addresses)
+    routes = b"".join(encoded_address(target, 0) + encoded_address(gateway, 0) + struct.pack("!HH", 0, 45)
+                      for target, gateway in default_gateways)
+    values = {
+        "v": b"7", "nwid": network.encode(), "id": node_id.encode(), "r": b"1",
+        "ts": f"{time.time_ns() // 1_000_000:x}".encode(), "n": b"Exit-node fixture",
+        "t": b"1", "f": b"2", "ml": b"40", "mtu": b"5dc", "I": static_ips,
+        "R": b"\x01\x00",  # Accept rule with no arguments.
+    }
+    if routes:
+        values["RT"] = routes
+    return b"\n".join(key.encode() + b"=" + escaped(value) for key, value in values.items())
+
+
+def install_exit_network(idtool, root, rust, stock):
+    network = "abcde12345000001"
+    for node, host in ((root, 3), (stock, 1), (rust, 2)):
+        public = node.home / "identity.public"
+        if not public.exists():
+            run(idtool, "generate", node.home / "identity.secret", public)
+            (node.home / "identity.secret").chmod(0o600)
+        node_id = public.read_text(encoding="ascii").split(":", 1)[0]
+        addresses = [(f"172.25.59.{host}", 24), (f"fd29:34::{host}", 64)]
+        routes = [("0.0.0.0", "172.25.59.1"), ("::", "fd29:34::1")] if node is rust else []
+        networks = node.home / "networks.d"
+        networks.mkdir()
+        (networks / f"{network}.conf").write_bytes(cached_network_config(network, node_id, addresses, routes))
+    return network
+
+
+def test_exit_node(cleanup, rust, stock, stock_namespace, network):
+    destination = NetworkNamespace(cleanup, "destination")
+    ip("link", "add", "wan-exit", "type", "veth", "peer", "name", "wan-server")
+    ip("link", "set", "wan-exit", "netns", str(stock_namespace.pid))
+    ip("link", "set", "wan-server", "netns", str(destination.pid))
+    for prefix, device, host in ((stock.prefix, "wan-exit", 1), (destination.prefix, "wan-server", 5)):
+        assign_underlay(prefix, device, f"198.51.100.{host}")
+        assign_underlay(prefix, device, f"2001:db8:717::{host}")
+        run(*prefix, "ip", "link", "set", device, "up")
+    run(*stock.prefix, "sysctl", "-qw", "net.ipv4.ip_forward=1", "net.ipv6.conf.all.forwarding=1")
+    run(*destination.prefix, "ip", "route", "add", "172.25.59.0/24", "via", "198.51.100.1")
+    run(*destination.prefix, "ip", "-6", "route", "add", "fd29:34::/64", "via", "2001:db8:717::1")
+
+    stock.join(network)
+    client_port = rust.join(network)
+    client_tap = client_port["portDeviceName"]
+    endpoints = [("198.51.100.5", "172.25.59.2"), ("2001:db8:717::5", "fd29:34::2")]
+
+    def uses_tap(target):
+        result = run(*rust.prefix, "ip", "-j", "route", "get", target, check=False)
+        return result.returncode == 0 and json.loads(result.stdout)[0]["dev"] == client_tap
+
+    if client_port["allowDefault"] or any(uses_tap(target) for target, _ in endpoints):
+        raise RuntimeError("the client selected the exit before enabling allowDefault")
+    rust.command("set", network, "allowDefault=true")
+    for target, client in endpoints:
+        until(f"exit route for {target}", lambda: uses_tap(target))
+        until(f"exit connectivity to {target}", lambda: ping(rust, target))
+        tcp_round_trip(rust, destination, target, expected_peer=client)
+    rust.command("set", network, "allowDefault=false")
+    until("exit route cleanup", lambda: not any(uses_tap(target) for target, _ in endpoints))
+    rust.command("set", network, "allowDefault=true")
+    until("exit routes restored", lambda: all(uses_tap(target) for target, _ in endpoints))
+    rust.command("leave", network)
+    until("exit TAP cleanup", lambda: run(*rust.prefix, "ip", "link", "show", "dev", client_tap,
+                                         check=False).returncode != 0)
+    if any(uses_tap(target) for target, _ in endpoints):
+        raise RuntimeError("exit routes remained after leaving")
+    print("Stock ZeroTier forwarded IPv4 and IPv6 TCP through the exit routes; disabling allowDefault and leaving both cleaned them up", flush=True)
 
 
 def test(directory, args, cleanup, nodes):
@@ -230,6 +323,7 @@ def test(directory, args, cleanup, nodes):
     nodes.extend([root, rust, stock])
 
     moon_id = install_moon(directory, idtool, root, (rust, stock), root_address)
+    exit_network = install_exit_network(idtool, root, rust, stock) if args.exit_node else None
     root.start(cleanup, args.upstream)
     rust.start(cleanup, args.rusttierd)
     stock.start(cleanup, args.upstream)
@@ -270,6 +364,8 @@ def test(directory, args, cleanup, nodes):
             *node.prefix, "ip", "link", "show", "dev", port["portDeviceName"], check=False,
         ).returncode != 0)
     print(f"RustTierOne and ZeroTier One {UPSTREAM_VERSION} passed IPv4/IPv6 overlay traffic over an IPv{args.underlay_family} underlay, policy changes, and TAP cleanup")
+    if exit_network is not None:
+        test_exit_node(cleanup, rust, stock, stock_namespace, exit_network)
 
 
 def main():
@@ -278,6 +374,7 @@ def main():
     parser.add_argument("--rusttierd", default=Path("target/debug/rusttierd"), type=Path)
     parser.add_argument("--rusttierctl", default=Path("target/debug/rusttierctl"), type=Path)
     parser.add_argument("--underlay-family", type=int, choices=(4, 6), default=4)
+    parser.add_argument("--exit-node", action="store_true", help="also test IPv4 and IPv6 forwarding through the upstream client")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.isolated:

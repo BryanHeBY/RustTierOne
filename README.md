@@ -50,7 +50,9 @@ python3 tests/linux-interop.py --upstream /path/to/zerotier-one
 python3 tests/linux-interop.py --upstream /path/to/zerotier-one --underlay-family 6
 ```
 
-The test creates a signed Moon and two clients in private Linux network namespaces. It checks both peers' preferred underlay paths, sends IPv4 and IPv6 ICMP packets and TCP data through their TAP interfaces, toggles a network policy with both CLIs, and checks that leaving the network removes both interfaces. The namespaces have no default route to external networks.
+The test creates a signed Moon and two clients in private Linux network namespaces. It checks both peers' preferred underlay paths, sends IPv4 and IPv6 ICMP packets and TCP data through their TAP interfaces, toggles a network policy with both CLIs, and checks that leaving the network removes both interfaces. The namespaces have no route to the host's external networks.
+
+Pass `--exit-node` to also test IPv4 and IPv6 TCP forwarding through the upstream client. This case needs `sysctl`, restores a cached test network with managed default routes, and reaches a TCP server in a third private namespace. It verifies route cleanup after disabling `allowDefault` and after leaving the network.
 
 ## License
 
