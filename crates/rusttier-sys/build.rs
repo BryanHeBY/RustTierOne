@@ -94,7 +94,7 @@ fn main() {
     configure_tools(&mut make, &target, cross);
     run(make.arg("core"));
 
-    bindgen::Builder::default()
+    let mut bindings = bindgen::Builder::default()
         .header_contents(
             "rusttier.h",
             "#include <stdbool.h>\n#include \"ZeroTierOne.h\"\n",
@@ -104,7 +104,19 @@ fn main() {
         .allowlist_type("ZT_.*")
         .allowlist_var("ZT_.*")
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
-        .prepend_enum_name(false)
+        .prepend_enum_name(false);
+    let cpp = target_env("CXXSTDLIB", &target, cross).unwrap_or_else(|| "stdc++".into());
+    if !cpp.is_empty() {
+        let cpp = cpp.to_str().expect("UTF-8 C++ library name");
+        // Cargo omits crt-static from the build script's feature list. Let the
+        // target crate select linkage and the final linker locate its C++ library.
+        bindings = bindings.raw_line(format!(
+            r#"#[cfg_attr(target_feature = "crt-static", link(name = {cpp:?}, kind = "static", modifiers = "-bundle"))]
+#[cfg_attr(not(target_feature = "crt-static"), link(name = {cpp:?}, kind = "dylib"))]
+unsafe extern "C" {{}}"#
+        ));
+    }
+    bindings
         .generate()
         .expect("generate ZeroTier One C bindings")
         .write_to_file(out.join("bindings.rs"))
@@ -112,12 +124,7 @@ fn main() {
 
     println!("cargo::rustc-link-search=native={}", build.display());
     println!("cargo::rustc-link-lib=static=zerotiercore");
-    let cpp = target_env("CXXSTDLIB", &target, cross).unwrap_or_else(|| "stdc++".into());
-    if !cpp.is_empty() {
-        println!(
-            "cargo::rustc-link-lib=dylib={}",
-            cpp.to_str().expect("UTF-8 C++ library name")
-        );
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
+        println!("cargo::rustc-link-lib=dylib=pthread");
     }
-    println!("cargo::rustc-link-lib=dylib=pthread");
 }

@@ -161,7 +161,17 @@ fn interface_mtu(socket: &UdpSocket, name: &str) -> Option<u32> {
         *output = input as libc::c_char;
     }
     // SAFETY: SIOCGIFMTU writes the MTU into this request for the live ioctl socket.
-    let result = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFMTU, &mut request) };
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "musl takes ioctl requests as c_int"
+    )]
+    let result = unsafe {
+        libc::ioctl(
+            socket.as_raw_fd(),
+            libc::SIOCGIFMTU as libc::Ioctl,
+            &mut request,
+        )
+    };
     if result != 0 {
         return None;
     }

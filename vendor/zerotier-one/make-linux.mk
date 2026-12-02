@@ -419,7 +419,8 @@ zerotier-cli: zerotier-one
 $(ONE_OBJS): zeroidc smeeclient
 
 libzerotiercore.a: override CFLAGS+=-fPIC
-libzerotiercore.a: override CXXFLAGS+=-fPIC
+# The core uses exceptions to reject invalid protocol input.
+libzerotiercore.a: override CXXFLAGS+=-fPIC -fexceptions -funwind-tables
 libzerotiercore.a: $(CORE_OBJS)
 	$(AR) rcs $@ $(CORE_OBJS)
 	$(RANLIB) $@

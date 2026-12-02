@@ -17,6 +17,19 @@ cargo build --workspace --locked --target aarch64-unknown-linux-gnu
 
 Set `CROSS_COMPILE` to a different GNU toolchain prefix, including its trailing dash, or set per-target tools such as `CC_aarch64_unknown_linux_gnu` and `CXX_aarch64_unknown_linux_gnu`. To run the Rust tests through QEMU, set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='qemu-aarch64 -cpu cortex-a53 -L /usr/aarch64-linux-gnu'` and substitute `cargo test` for `cargo build`.
 
+For MeowZ's static ARM64 musl target, use Zig 0.13.0, cargo-zigbuild 0.23.2, and `llvm-ar`. Build the embedding example with the same toolchain as MeowZ.
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+export AR_aarch64_unknown_linux_musl=llvm-ar
+export CXXSTDLIB_aarch64_unknown_linux_musl=c++
+cargo zigbuild --release --locked --target aarch64-unknown-linux-musl -p rusttier --example tun-client
+```
+
+Replace `-p rusttier --example tun-client` with `--workspace` to build the daemon and command-line tools. To test with QEMU, run `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER='qemu-aarch64 -cpu cortex-a53' cargo-zigbuild test --locked --workspace --target aarch64-unknown-linux-musl` after setting the same variables.
+
+With a musl GCC toolchain, configure its toolchain prefix, linker, and headers as in the GNU Linux example, using the musl target and sysroot. Set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-Clink-arg=-lgcc'` to provide GCC's ARM64 atomic helpers at the final link.
+
 The `rusttier` crate provides a single-owner native node and an async `NodeRuntime`. The caller supplies a `WireTransport` and a state store. A `FramePort` delivers Ethernet frames and network configuration updates for a joined network.
 
 Hosts with an existing L3 TUN can open an `IpPort` with `NodeHandle::ip_port`. It resolves IPv4 neighbors with ARP and IPv6 neighbors with NDP. Clone its `IpSender` for the TUN read loop and call `enqueue` with each packet and its optional next hop. This keeps the read loop moving while the port resolves a neighbor. Use `IpPort::receive` to write packets back to the TUN. The caller still owns the device, routes, DNS, and physical UDP sockets. The [TUN host example](crates/rusttier/examples/tun-client.rs) uses a caller-supplied Tokio UDP socket and a Linux TUN.

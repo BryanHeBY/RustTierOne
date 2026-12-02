@@ -6,7 +6,7 @@ The [GitHub source archive for that commit](https://codeload.github.com/zerotier
 
 [`tests/upstream-selftest.sh`](../../tests/upstream-selftest.sh) takes that archive, verifies its hash, and builds the upstream self-test against this snapshot by extracting the test source and two support headers. The test links the protocol objects directly.
 
-The Linux `core` target uses the selected compiler flags, archiver, and `ranlib` to build a position-independent archive for Cargo's target.
+The Linux `core` target uses the selected compiler flags, archiver, and `ranlib` to build a position-independent archive for Cargo's target. It enables C++ exceptions and unwind tables for the core even when the Rust host's workspace disables them for its other C++ dependencies.
 
 The core initializes complete C ABI network and peer snapshots so Rust can safely convert fixed-size strings and arrays. Network snapshots respect the multicast array's capacity and return null on allocation failure.
 
