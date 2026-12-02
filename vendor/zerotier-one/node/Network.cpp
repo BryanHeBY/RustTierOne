@@ -1653,6 +1653,8 @@ ZT_VirtualNetworkStatus Network::_status() const
 void Network::_externalConfig(ZT_VirtualNetworkConfig* ec) const
 {
 	// assumes _lock is locked
+	// C ABI callers may read arrays and strings beyond their active entries.
+	memset(ec, 0, sizeof(*ec));
 	ec->nwid = _id;
 	ec->mac = _mac.toInt();
 	if (_config) {
@@ -1693,8 +1695,8 @@ void Network::_externalConfig(ZT_VirtualNetworkConfig* ec) const
 		}
 	}
 
-	ec->multicastSubscriptionCount = (unsigned int)_myMulticastGroups.size();
-	for (unsigned long i = 0; i < (unsigned long)_myMulticastGroups.size(); ++i) {
+	ec->multicastSubscriptionCount = (unsigned int)std::min<std::size_t>(_myMulticastGroups.size(), ZT_MAX_MULTICAST_SUBSCRIPTIONS);
+	for (unsigned int i = 0; i < ec->multicastSubscriptionCount; ++i) {
 		ec->multicastSubscriptions[i].mac = _myMulticastGroups[i].mac().toInt();
 		ec->multicastSubscriptions[i].adi = _myMulticastGroups[i].adi();
 	}

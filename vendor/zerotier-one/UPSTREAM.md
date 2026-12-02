@@ -6,4 +6,6 @@ The [GitHub source archive for that commit](https://codeload.github.com/zerotier
 
 After the import, the agent's `service/OneService.cpp` was patched to guard the built-in controller dependency behind its existing build flag. This allows compiling the upstream self-test with the client-only snapshot.
 
+The core initializes complete C ABI network and peer snapshots so Rust can safely convert fixed-size strings and arrays. Network snapshots respect the multicast array's capacity and return null on allocation failure.
+
 See [LICENSE.txt](LICENSE.txt) for the upstream license boundary and [LICENSE-MPL.txt](LICENSE-MPL.txt) for the agent and core. Files under `ext/` retain their original terms and notices. The [OpenTelemetry license](ext/opentelemetry-cpp-1.21.0/LICENSE) accompanies the API-only header snapshot.

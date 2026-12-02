@@ -565,7 +565,8 @@ ZT_PeerList* Node::peers() const
 	std::vector<std::pair<Address, SharedPtr<Peer> > > peers(RR->topology->allPeers());
 	std::sort(peers.begin(), peers.end());
 
-	char* buf = (char*)::malloc(sizeof(ZT_PeerList) + (sizeof(ZT_Peer) * peers.size()));
+	// Fields for inactive paths and bonds must also be initialized for C ABI readers.
+	char* buf = (char*)::calloc(1, sizeof(ZT_PeerList) + (sizeof(ZT_Peer) * peers.size()));
 	if (! buf) {
 		return (ZT_PeerList*)0;
 	}
@@ -641,7 +642,9 @@ ZT_VirtualNetworkConfig* Node::networkConfig(uint64_t nwid) const
 	const SharedPtr<Network>* nw = _networks.get(nwid);
 	if (nw) {
 		ZT_VirtualNetworkConfig* nc = (ZT_VirtualNetworkConfig*)::malloc(sizeof(ZT_VirtualNetworkConfig));
-		(*nw)->externalConfig(nc);
+		if (nc) {
+			(*nw)->externalConfig(nc);
+		}
 		return nc;
 	}
 	return (ZT_VirtualNetworkConfig*)0;
