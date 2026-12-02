@@ -4,6 +4,7 @@ mod dns;
 mod management;
 mod metrics;
 mod policy;
+mod reload;
 mod routes;
 mod sso;
 mod tap;
@@ -15,10 +16,12 @@ use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::Parser;
 use rusttier::{DirectoryStateStore, NodeRuntime};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{Mutex, oneshot, watch};
 
 const TOKEN_FILE: &str = "authtoken.secret";
 const METRICS_TOKEN_FILE: &str = "metricstoken.secret";
@@ -55,8 +58,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let policies = policy::NetworkPolicies::open(&options.state_dir)?;
     let (local_config, source_config) = config::LocalConfig::load(&options.state_dir)
         .map_err(|error| format!("could not read local.conf: {error}"))?;
-    let underlay = local_config.underlay(options.bind)?;
-    let physical_paths = local_config.physical_paths(&options.state_dir)?;
+    let live = reload::LiveSettings::parse(&local_config, &options.state_dir, options.bind)?;
+    let source = Arc::new(Mutex::new(source_config));
     let settings = &local_config.settings;
     let tap_workers = (!options.headless)
         .then(|| tap::TapWorkers::start(settings.tap()))
@@ -81,7 +84,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         tap::TapStates::open(&options.state_dir)?
     };
     let (interfaces, transport, transport_status) = wire::Interfaces::bind(
-        underlay,
+        live.underlay,
         options.port.or(settings.primary_port).unwrap_or(9993),
         taps.clone(),
         relay,
@@ -95,23 +98,32 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
 
-    let runtime = NodeRuntime::start(store, transport, settings.node()).await?;
-    for (prefix, config) in physical_paths {
-        runtime
-            .handle()
-            .set_physical_path(prefix, Some(config))
-            .await?;
-    }
+    let runtime = NodeRuntime::start(store, transport, live.options).await?;
+    runtime
+        .handle()
+        .configure_local(live.options, live.paths.clone())
+        .await?;
     if bonding.is_enabled() {
         runtime.handle().configure_bonding(bonding).await?;
     }
     let identity = runtime.handle().status().await?.id;
     let metrics_path = options.state_dir.join("metrics.prom");
-    let metrics_task = metrics::start(
+    let (metrics_enabled, metrics_options) = watch::channel(live.metrics);
+    let (stop_metrics, metrics_task) = metrics::start(
         metrics_path.clone(),
-        settings.enable_metrics,
+        metrics_options,
         transport_status.traffic.clone(),
     );
+    let reload = reload::Reload {
+        home: options.state_dir.clone(),
+        bind: options.bind,
+        source: source.clone(),
+        node: runtime.handle(),
+        transport: transport_status.clone(),
+        options: live.options,
+        paths: live.paths,
+        metrics: metrics_enabled,
+    };
     let sso = sso::Sso::new(runtime.handle(), port)
         .inspect_err(|error| eprintln!("rusttierd could not initialize OIDC: {error}"))
         .ok();
@@ -123,13 +135,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         transport_status,
         control::LocalManagement {
             home_dir: options.state_dir.clone(),
-            config: source_config,
+            config: source,
+            bind_override: options.bind,
             sso,
         },
     )
     .merge(metrics::router(metrics_path, &token, &metrics_token));
     write_private(&port_path, port.to_string().as_bytes())?;
-    let (stop_wire, wire_shutdown) = tokio::sync::oneshot::channel();
+    let (stop_wire, wire_shutdown) = oneshot::channel();
+    let (stop_reload, reload_shutdown) = oneshot::channel();
+    let reload_task = tokio::spawn(reload.run(reload_shutdown));
     let wire_task = tokio::spawn(interfaces.run(runtime.handle(), identity, wire_shutdown));
     let tap_task = tap_workers.as_ref().map(|workers| {
         workers
@@ -149,10 +164,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
     let server_result = server.await;
-    if let Some((stop, task)) = metrics_task {
-        let _ = stop.send(());
-        let _ = task.await;
-    }
+    let _ = stop_reload.send(());
+    let _ = reload_task.await;
+    let _ = stop_metrics.send(());
+    let _ = metrics_task.await;
     if let Some(task) = tap_task {
         task.abort();
         let _ = task.await;

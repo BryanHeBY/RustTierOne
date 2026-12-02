@@ -31,10 +31,19 @@ impl fmt::Display for NodeId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NodeOptions {
     pub encrypted_hello: bool,
     pub low_bandwidth_mode: bool,
+}
+
+impl NodeOptions {
+    fn native(self) -> ffi::ZT_Node_Config {
+        ffi::ZT_Node_Config {
+            enableEncryptedHello: c_int::from(self.encrypted_hello),
+            lowBandwidthMode: c_int::from(self.low_bandwidth_mode),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -122,10 +131,7 @@ impl<S: StateStore> Node<S> {
             pathCheckFunction: Some(check_path::<S>),
             pathLookupFunction: Some(lookup_path::<S>),
         };
-        let config = ffi::ZT_Node_Config {
-            enableEncryptedHello: c_int::from(options.encrypted_hello),
-            lowBandwidthMode: c_int::from(options.low_bandwidth_mode),
-        };
+        let config = options.native();
         let mut raw = ptr::null_mut();
         // SAFETY: The native constructor copies config and callbacks. The
         // boxed user data stays at the same address until the node is deleted.
@@ -242,6 +248,36 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    /// Apply node options and replace all configured physical paths together.
+    pub fn configure_local(
+        &mut self,
+        options: NodeOptions,
+        paths: &[(AddressPrefix, PhysicalPathConfig)],
+    ) -> Result<(), Error> {
+        let paths = paths
+            .iter()
+            .map(|&(prefix, config)| {
+                let network = net::prefix_to_native(prefix)
+                    .ok_or(Error::Core(ffi::ZT_RESULT_ERROR_BAD_PARAMETER))?;
+                Ok(ffi::ZT_RustTier_PhysicalPath {
+                    network,
+                    configuration: config.native(),
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        self.call(|node| {
+            // SAFETY: The owner supplies initialized options and a live array for this call.
+            unsafe {
+                ffi::ZT_RustTier_configureLocal(
+                    node,
+                    &options.native(),
+                    paths.as_ptr(),
+                    paths.len(),
+                )
+            }
+        })
+    }
+
     /// Set the native MTU and trust policy for a physical prefix. Pass `None` to remove it.
     pub fn set_physical_path(
         &mut self,
@@ -250,10 +286,7 @@ impl<S: StateStore> Node<S> {
     ) -> Result<(), Error> {
         let prefix =
             net::prefix_to_native(prefix).ok_or(Error::Core(ffi::ZT_RESULT_ERROR_BAD_PARAMETER))?;
-        let config = config.map(|config| ffi::ZT_PhysicalPathConfiguration {
-            mtu: config.mtu,
-            trustedPathId: config.trusted_path_id,
-        });
+        let config = config.map(PhysicalPathConfig::native);
         let config = config.as_ref().map_or(ptr::null(), ptr::from_ref);
         self.call(|node| {
             // SAFETY: The node is exclusively owned and the core copies the prefix and configuration.

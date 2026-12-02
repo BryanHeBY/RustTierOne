@@ -801,6 +801,16 @@ ZT_ResultCode Node::setPhysicalPathConfiguration(const struct sockaddr_storage* 
 	return ZT_RESULT_OK;
 }
 
+ZT_ResultCode Node::configureLocal(const ZT_Node_Config& options, const ZT_RustTier_PhysicalPath* paths, size_t count)
+{
+	if (! RR->topology->replacePhysicalPaths(paths, count)) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	setEncryptedHelloEnabled(options.enableEncryptedHello != 0);
+	setLowBandwidthMode(options.lowBandwidthMode != 0);
+	return ZT_RESULT_OK;
+}
+
 World Node::planet() const
 {
 	return RR->topology->planet();
@@ -1216,6 +1226,22 @@ enum ZT_ResultCode ZT_RustTier_requestNetworkConfiguration(ZT_Node* node, uint64
 		}
 		network->requestConfiguration(nullptr);
 		return ZT_RESULT_OK;
+	}
+	catch (const std::bad_alloc&) {
+		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
+enum ZT_ResultCode ZT_RustTier_configureLocal(ZT_Node* node, const ZT_Node_Config* options, const ZT_RustTier_PhysicalPath* paths, size_t count)
+{
+	if ((! node) || (! options) || (count > ZT_MAX_CONFIGURABLE_PATHS) || ((count != 0) && (! paths))) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		return reinterpret_cast<ZeroTier::Node*>(node)->configureLocal(*options, paths, count);
 	}
 	catch (const std::bad_alloc&) {
 		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;

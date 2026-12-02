@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use getifaddrs::InterfaceFlags;
 use ipnet::IpNet;
 use rusttier::{NodeId, PathFamily};
+use tokio::sync::watch;
 
 use super::Binding;
 use crate::tap::TapStates;
@@ -16,6 +17,14 @@ pub struct PeerPaths {
     hints: Vec<SocketAddr>,
     next: AtomicUsize,
 }
+
+impl PartialEq for PeerPaths {
+    fn eq(&self, other: &Self) -> bool {
+        self.blocked == other.blocked && self.hints == other.hints
+    }
+}
+
+impl Eq for PeerPaths {}
 
 impl PeerPaths {
     pub fn new(blocked: Vec<IpNet>, hints: Vec<SocketAddr>) -> Self {
@@ -27,7 +36,7 @@ impl PeerPaths {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct UnderlayPolicy {
     bind: Vec<IpAddr>,
     interfaces: Vec<String>,
@@ -110,23 +119,38 @@ impl UnderlayPolicy {
 
 #[derive(Clone)]
 pub(super) struct Underlay {
-    policy: Arc<UnderlayPolicy>,
+    policy: Arc<watch::Sender<UnderlayPolicy>>,
     taps: TapStates,
 }
 
 impl Underlay {
     pub fn new(policy: UnderlayPolicy, taps: TapStates) -> Self {
         Self {
-            policy: Arc::new(policy),
+            policy: Arc::new(watch::Sender::new(policy)),
             taps,
         }
     }
 
-    pub fn policy(&self) -> &UnderlayPolicy {
-        &self.policy
+    pub fn policy(&self) -> watch::Ref<'_, UnderlayPolicy> {
+        self.policy.borrow()
+    }
+
+    pub fn update(&self, policy: UnderlayPolicy) {
+        self.policy.send_if_modified(|previous| {
+            if *previous == policy {
+                return false;
+            }
+            *previous = policy;
+            true
+        });
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<UnderlayPolicy> {
+        self.policy.subscribe()
     }
 
     pub fn bindings(&self) -> io::Result<BTreeSet<Binding>> {
+        let policy = self.policy();
         Ok(getifaddrs::getifaddrs()?
             .filter_map(|interface| {
                 let ip = interface.address.ip_addr()?;
@@ -136,7 +160,7 @@ impl Underlay {
                     .or_else(|| getifaddrs::if_nametoindex(name).ok())?;
                 if !interface.flags.contains(InterfaceFlags::UP)
                     || self.taps.contains_interface(index)
-                    || !self.policy.allows_binding(name, ip)
+                    || !policy.allows_binding(name, ip)
                 {
                     return None;
                 }

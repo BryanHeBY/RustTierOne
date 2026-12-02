@@ -1412,6 +1412,79 @@ def test_config_api(args, cleanup, rust, stock, info):
     print("Both daemons exposed loopback health and applied persisted settings after restart", flush=True)
 
 
+def test_local_reload(rust, stock, peer_id, local, alias, remote, overlay):
+    file = rust.home / "local.conf"
+    config = json.loads(file.read_text(encoding="utf-8"))
+
+    def replace_file(source):
+        staged = file.with_suffix(".next")
+        staged.write_text(json.dumps(source), encoding="utf-8")
+        staged.replace(file)
+
+    def listening():
+        return set(rust.request("info")["config"]["settings"]["listeningOn"])
+
+    def read_config():
+        code, _, data = local_http(rust, "GET", "/config")
+        return json.loads(data) if code == 200 else None
+
+    def metrics():
+        code, _, data = local_http(rust, "GET", "/metrics", token="metricstoken.secret", carrier="bearer")
+        if code != 200:
+            raise RuntimeError("could not read authenticated metrics")
+        return data
+
+    def patch(settings):
+        if local_http(rust, "PUT", "/config/settings", settings)[0] != 200:
+            raise RuntimeError("the daemon rejected a valid local settings update")
+
+    original = f"{local}/{PORT}"
+    extra = f"{alias}/{PORT}"
+    until("direct path before live reload", lambda: preferred_path(rust, peer_id) == f"{remote}/{PORT}")
+    until("initial configured UDP binding", lambda: listening() == {original})
+    prefix = str(ipaddress.ip_network(remote))
+    config["physical"] = {prefix: {"mtu": 880}}
+    config["ownerData"] = {"keep": True}
+    replace_file(config)
+    patch({"bind": [local, alias], "enableMetrics": True})
+    config["settings"].update({"bind": [local, alias], "enableMetrics": True})
+    until("both UDP sockets after live reload", lambda: listening() == {original, extra})
+    until("Prometheus metrics after live reload", lambda: "# TYPE zt_data counter" in metrics())
+    if read_config() != config:
+        raise RuntimeError("the API update did not preserve the external edit")
+    verify_wire_mtu(rust, stock, "node-rust", remote, overlay, "880")
+
+    replace_file({"physical": {"not-a-prefix": {"mtu": 900}}, "settings": {"bind": [alias]}})
+    until("invalid local config rejected", lambda: "kept the active local.conf settings" in (
+        rust.home / "daemon.log"
+    ).read_text(encoding="utf-8"))
+    if read_config() != config or listening() != {original, extra}:
+        raise RuntimeError("an invalid reload changed the active settings")
+    verify_wire_mtu(rust, stock, "node-rust", remote, overlay, "880")
+
+    config["physical"] = {str(ipaddress.ip_network(alias)): {"blacklist": True}}
+    config["settings"].update({"enableMetrics": False, "encryptedHelloEnabled": True, "lowBandwidthMode": True})
+    replace_file(config)
+    until("blacklisted UDP binding removed", lambda: listening() == {original})
+    until("live metrics disabled", lambda: not metrics())
+    if read_config() != config:
+        raise RuntimeError("the daemon did not load the corrected config")
+    verify_wire_mtu(rust, stock, "node-rust", remote, overlay, "1432")
+
+    def trust_id():
+        peer = rust.request("peer", peer_id) or {}
+        return next((path["trustedPathId"] for path in peer.get("paths", [])
+                     if path["address"] == f"{remote}/{PORT}"), None)
+
+    trust = rust.home / "trustedpaths"
+    trust.write_text(f"{TRUSTED_PATH_ID:x}={prefix}\n", encoding="ascii")
+    until("legacy trusted path activated", lambda: trust_id() == TRUSTED_PATH_ID)
+    trust.unlink()
+    until("removed legacy trusted path cleared", lambda: trust_id() == 0)
+    tcp_round_trip(rust, stock, overlay)
+    print("Running daemon reloaded UDP bindings, MTUs, trusted paths and metrics while retaining valid settings", flush=True)
+
+
 def test_management_api(args, cleanup, rust, stock, root_address, rust_address, stock_address):
     allowed = str(ipaddress.ip_network(root_address))
     management = "authtoken.secret"
@@ -1753,6 +1826,14 @@ def test(directory, args, cleanup, nodes):
     if args.physical_paths:
         configure_physical_paths(rust, stock, rust_address, stock_address)
 
+    if args.local_reload:
+        reload_alias = f"{base}19"
+        assign_underlay(rust.prefix, "node-rust", reload_alias)
+        (rust.home / "local.conf").write_text(json.dumps({"settings": {
+            "bind": [rust_address], "allowSecondaryPort": False,
+            "portMappingEnabled": False, "allowTcpFallbackRelay": False,
+        }}), encoding="utf-8")
+
     if args.metrics:
         for node in (rust, stock):
             (node.home / "local.conf").write_text(json.dumps({"settings": {
@@ -1879,6 +1960,10 @@ def test(directory, args, cleanup, nodes):
         for version in (4, 6):
             until(f"IPv{version} traffic after restart", lambda: ping(rust, addresses[stock][version]))
         return
+    if args.local_reload:
+        test_local_reload(rust, stock, info[stock]["address"], rust_address,
+                          reload_alias, stock_address, addresses[stock][args.underlay_family])
+        return
     if args.metrics:
         test_metrics(args, cleanup, root, rust, stock, info, network, addresses)
         return
@@ -1959,6 +2044,8 @@ def main():
                           help="test address queries and network setting syntax against both daemons")
     scenario.add_argument("--config-api", action="store_true",
                           help="test loopback health and persistent configuration against both daemons")
+    scenario.add_argument("--local-reload", action="store_true",
+                          help="reload underlay policies, path MTUs, and metrics without restarting")
     scenario.add_argument("--management-api", action="store_true",
                           help="test loopback listeners and management source CIDRs against both daemons")
     scenario.add_argument("--metrics", action="store_true",
@@ -1993,6 +2080,8 @@ def main():
         parser.error("--cli-compat runs a separate test")
     if args.config_api and args.exit_node:
         parser.error("--config-api runs a separate test")
+    if args.local_reload and args.exit_node:
+        parser.error("--local-reload runs a separate test")
     if args.management_api and args.exit_node:
         parser.error("--management-api runs a separate test")
     if args.metrics and args.exit_node:

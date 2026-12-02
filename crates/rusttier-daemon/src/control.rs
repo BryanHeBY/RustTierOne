@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 
 use crate::config::LocalConfig;
 use crate::policy::{NetworkPolicies, PolicyUpdate};
+use crate::reload::LiveSettings;
 use crate::sso::Sso;
 use crate::tap::{TapState, TapStates};
 use crate::wire::TransportStatus;
@@ -35,12 +36,14 @@ struct Control {
     transport: TransportStatus,
     home_dir: Arc<PathBuf>,
     local_config: Arc<Mutex<Map<String, Value>>>,
+    bind_override: Option<IpAddr>,
     sso: Option<Sso>,
 }
 
 pub struct LocalManagement {
     pub home_dir: PathBuf,
-    pub config: Map<String, Value>,
+    pub config: Arc<Mutex<Map<String, Value>>>,
+    pub bind_override: Option<IpAddr>,
     pub sso: Option<Sso>,
 }
 
@@ -92,7 +95,8 @@ pub fn router(
             policies,
             transport,
             home_dir: Arc::new(local.home_dir),
-            local_config: Arc::new(Mutex::new(local.config)),
+            local_config: local.config,
+            bind_override: local.bind_override,
             sso: local.sso,
         })
         .merge(browser)
@@ -199,7 +203,14 @@ async fn update_settings(State(control): State<Control>, body: Bytes) -> Result 
     // Keep the file and memory update together if the HTTP client disconnects.
     let mut current = control.local_config.lock_owned().await;
     tokio::task::spawn_blocking(move || {
-        let mut config = current.clone();
+        // Merge into the latest on-disk state, including edits made between poll ticks.
+        let (_, mut config) = LocalConfig::load(&control.home_dir).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                StatusCode::BAD_REQUEST
+            } else {
+                config_error(error)
+            }
+        })?;
         if !changes.is_empty() {
             let settings = config
                 .entry("settings")
@@ -208,19 +219,10 @@ async fn update_settings(State(control): State<Control>, body: Bytes) -> Result 
                 .ok_or(StatusCode::BAD_REQUEST)?;
             settings.extend(changes);
         }
-        let parsed: LocalConfig = serde_json::from_value(Value::Object(config.clone()))
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
-        parsed
-            .settings
-            .bonding()
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
-        parsed
-            .settings
-            .relay()
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
-        parsed
-            .settings
-            .management_sources()
+        let parsed =
+            LocalConfig::from_source(config.clone()).map_err(|_| StatusCode::BAD_REQUEST)?;
+        parsed.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
+        LiveSettings::parse(&parsed, &control.home_dir, control.bind_override)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         let bytes = serde_json::to_vec_pretty(&config).map_err(config_error)?;
         let path = control.home_dir.join("local.conf");
@@ -662,7 +664,8 @@ mod tests {
             TransportStatus::test_fixture(9993),
             LocalManagement {
                 home_dir: dir.path().to_owned(),
-                config: Map::new(),
+                config: Arc::default(),
+                bind_override: None,
                 sso: None,
             },
         );
@@ -737,7 +740,8 @@ mod tests {
             TransportStatus::test_fixture(9993),
             LocalManagement {
                 home_dir: dir.path().to_owned(),
-                config: Map::new(),
+                config: Arc::default(),
+                bind_override: None,
                 sso: None,
             },
         );
@@ -800,7 +804,8 @@ mod tests {
             TransportStatus::test_fixture(9993),
             LocalManagement {
                 home_dir: dir.path().to_owned(),
-                config: Map::new(),
+                config: Arc::default(),
+                bind_override: None,
                 sso: None,
             },
         );

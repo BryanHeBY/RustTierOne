@@ -17,6 +17,15 @@ pub struct PhysicalPathConfig {
     pub mtu: i32,
 }
 
+impl PhysicalPathConfig {
+    pub(crate) fn native(self) -> ffi::ZT_PhysicalPathConfiguration {
+        ffi::ZT_PhysicalPathConfiguration {
+            mtu: self.mtu,
+            trustedPathId: self.trusted_path_id,
+        }
+    }
+}
+
 const _: () = {
     assert!(mem::size_of::<ffi::sockaddr_storage>() == mem::size_of::<libc::sockaddr_storage>());
     assert!(mem::align_of::<ffi::sockaddr_storage>() == mem::align_of::<libc::sockaddr_storage>());

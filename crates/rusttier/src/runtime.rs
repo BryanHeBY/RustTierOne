@@ -254,6 +254,16 @@ impl NodeHandle {
             .await
     }
 
+    /// Apply node options and replace all configured physical paths on the owner thread.
+    pub async fn configure_local(
+        &self,
+        options: NodeOptions,
+        paths: Vec<(AddressPrefix, PhysicalPathConfig)>,
+    ) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::ConfigureLocal(options, paths, reply))
+            .await
+    }
+
     /// Set or remove the native MTU and trust policy for a physical prefix.
     pub async fn set_physical_path(
         &self,
@@ -408,6 +418,11 @@ enum Command {
     Join(u64, Reply<()>),
     Leave(u64, Reply<()>),
     RequestConfiguration(u64, Reply<()>),
+    ConfigureLocal(
+        NodeOptions,
+        Vec<(AddressPrefix, PhysicalPathConfig)>,
+        Reply<()>,
+    ),
     PhysicalPath(AddressPrefix, Option<PhysicalPathConfig>, Reply<()>),
     Network(u64, Reply<Option<NetworkConfig>>),
     Networks(Reply<Vec<NetworkConfig>>),
@@ -663,6 +678,9 @@ fn handle_command(
                 node.request_network_configuration(network)
                     .map_err(Into::into),
             );
+        }
+        Command::ConfigureLocal(options, paths, reply) => {
+            let _ = reply.send(node.configure_local(options, &paths).map_err(Into::into));
         }
         Command::PhysicalPath(prefix, config, reply) => {
             let _ = reply.send(node.set_physical_path(prefix, config).map_err(Into::into));

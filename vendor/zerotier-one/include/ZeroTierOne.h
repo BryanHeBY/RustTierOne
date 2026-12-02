@@ -1998,6 +1998,14 @@ ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryTopology(ZT_Node* node, void* use
 /** Ask the controller of a joined network for updated configuration. */
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_requestNetworkConfiguration(ZT_Node* node, uint64_t networkId);
 
+typedef struct {
+	struct sockaddr_storage network;
+	ZT_PhysicalPathConfiguration configuration;
+} ZT_RustTier_PhysicalPath;
+
+/** Replace the host's physical path table and update the node options on its owner thread. */
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_configureLocal(ZT_Node* node, const struct ZT_Node_Config* options, const ZT_RustTier_PhysicalPath* paths, size_t pathCount);
+
 /** Owned node identity. Release an identity with ZT_RustTier_deleteIdentity. */
 typedef struct ZT_RustTier_Identity ZT_RustTier_Identity;
 

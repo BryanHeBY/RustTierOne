@@ -127,9 +127,14 @@ pub struct TransportStatus {
     pub relay: relay::RelayStatus,
     pub traffic: Arc<Traffic>,
     endpoints: watch::Receiver<LocalEndpoints>,
+    underlay: Underlay,
 }
 
 impl TransportStatus {
+    pub fn set_policy(&self, policy: UnderlayPolicy) {
+        self.underlay.update(policy);
+    }
+
     pub fn config(&self) -> serde_json::Value {
         let endpoints = self.endpoints.borrow();
         let listening: Vec<_> = endpoints
@@ -166,6 +171,7 @@ impl TransportStatus {
             relay: relay::RelayStatus::default(),
             traffic: Arc::default(),
             endpoints: watch::channel(LocalEndpoints::default()).1,
+            underlay: Underlay::new(UnderlayPolicy::default(), TapStates::default()),
         }
     }
 }
@@ -251,7 +257,7 @@ impl Interfaces {
                 incoming: Mutex::new(datagrams),
                 bindings,
                 relay,
-                underlay,
+                underlay: underlay.clone(),
                 traffic: traffic.clone(),
             },
             TransportStatus {
@@ -259,6 +265,7 @@ impl Interfaces {
                 relay: relay_status,
                 traffic,
                 endpoints,
+                underlay,
             },
         ))
     }
@@ -275,6 +282,7 @@ impl Interfaces {
     ) {
         let mut poll = tokio::time::interval(Duration::from_secs(5));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut policy = self.underlay.subscribe();
         let mut published = None;
         let mut last_error = None;
         let mut routes = self
@@ -287,7 +295,7 @@ impl Interfaces {
             tokio::select! {
                 _ = &mut stop => break,
                 result = mapping.changed(), if mapping_updates => mapping_updates = result.is_ok(),
-                _ = poll.tick() => {
+                _ = async { tokio::select! { _ = poll.tick() => {}, _ = policy.changed() => {} } } => {
                     let error = self.refresh().err().map(|error| error.to_string());
                     if error != last_error {
                         if let Some(error) = &error {

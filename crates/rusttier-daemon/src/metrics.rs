@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use rusttier::{TransportMetrics, export_metrics};
 use serde_json::json;
 use subtle::ConstantTimeEq;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::control::request_token;
@@ -90,30 +90,55 @@ fn read_snapshot(path: &Path) -> io::Result<Vec<u8>> {
 
 pub fn start(
     path: PathBuf,
-    enabled: bool,
+    enabled: watch::Receiver<bool>,
     traffic: Arc<Traffic>,
-) -> Option<(oneshot::Sender<()>, JoinHandle<()>)> {
+) -> (oneshot::Sender<()>, JoinHandle<()>) {
     if let Err(error) = write_private(&path, b"") {
         eprintln!("rusttierd could not initialize metrics.prom: {error}");
     }
-    enabled.then(|| {
-        let (stop, stopped) = oneshot::channel();
-        (stop, tokio::spawn(run(path, traffic, stopped)))
-    })
+    let (stop, stopped) = oneshot::channel();
+    (stop, tokio::spawn(run(path, enabled, traffic, stopped)))
 }
 
-async fn run(path: PathBuf, traffic: Arc<Traffic>, mut stop: oneshot::Receiver<()>) {
+async fn run(
+    path: PathBuf,
+    mut options: watch::Receiver<bool>,
+    traffic: Arc<Traffic>,
+    mut stop: oneshot::Receiver<()>,
+) {
     let mut timer = tokio::time::interval(Duration::from_secs(5));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let path = Arc::new(path);
+    let mut enabled = *options.borrow_and_update();
+    let mut config_open = true;
     loop {
         let stopping = tokio::select! {
-            _ = &mut stop => true,
-            _ = timer.tick() => false,
+            _ = &mut stop => {
+                if !enabled { return; }
+                true
+            },
+            changed = options.changed(), if config_open => {
+                config_open = changed.is_ok();
+                if !config_open { continue; }
+                enabled = *options.borrow_and_update();
+                false
+            },
+            _ = timer.tick() => {
+                if !enabled { continue; }
+                false
+            },
         };
         let target = path.clone();
         let counters = traffic.snapshot();
-        match tokio::task::spawn_blocking(move || publish(&target, counters)).await {
+        match tokio::task::spawn_blocking(move || {
+            if enabled {
+                publish(&target, counters)
+            } else {
+                write_private(&target, b"").map_err(Into::into)
+            }
+        })
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(error)) => eprintln!("rusttierd could not publish metrics: {error}"),
             Err(error) => eprintln!("rusttierd could not publish metrics: {error}"),

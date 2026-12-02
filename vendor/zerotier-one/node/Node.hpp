@@ -295,6 +295,8 @@ class Node : public NetworkController::Sender {
 		_config.enableEncryptedHello = (int)isEnabled;
 	}
 
+	ZT_ResultCode configureLocal(const ZT_Node_Config& options, const ZT_RustTier_PhysicalPath* paths, size_t count);
+
 	inline bool lowBandwidthModeEnabled()
 	{
 		return _config.lowBandwidthMode != 0;

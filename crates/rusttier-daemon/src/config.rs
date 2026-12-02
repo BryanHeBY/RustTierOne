@@ -111,6 +111,11 @@ struct LinkQuality {
 }
 
 impl LocalConfig {
+    pub fn from_source(source: Map<String, Value>) -> io::Result<Self> {
+        serde_json::from_value(Value::Object(source))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
     pub fn load(home: &Path) -> io::Result<(Self, Map<String, Value>)> {
         let data = match fs::read(home.join("local.conf")) {
             Ok(data) => data,
@@ -121,9 +126,15 @@ impl LocalConfig {
         };
         let source: Map<String, Value> = serde_json::from_slice(&data)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let parsed = serde_json::from_slice(&data)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let parsed = Self::from_source(source.clone())?;
         Ok((parsed, source))
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        self.settings.bonding()?;
+        self.settings.relay()?;
+        self.settings.management_sources()?;
+        Ok(())
     }
 
     pub fn underlay(&self, cli_bind: Option<IpAddr>) -> io::Result<UnderlayPolicy> {

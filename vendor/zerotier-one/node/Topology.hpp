@@ -20,6 +20,7 @@
 #include "World.hpp"
 
 #include <algorithm>
+#include <map>
 #include <stdio.h>
 #include <utility>
 #include <vector>
@@ -379,35 +380,57 @@ class Topology {
 			}
 
 			if (pathConfig) {
-				ZT_PhysicalPathConfiguration pc(*pathConfig);
-
-				if (pc.mtu <= 0) {
-					pc.mtu = ZT_DEFAULT_PHYSMTU;
-				}
-				else if (pc.mtu < ZT_MIN_PHYSMTU) {
-					pc.mtu = ZT_MIN_PHYSMTU;
-				}
-				else if (pc.mtu > ZT_MAX_PHYSMTU) {
-					pc.mtu = ZT_MAX_PHYSMTU;
-				}
-
-				cpaths[*(reinterpret_cast<const InetAddress*>(pathNetwork))] = pc;
+				cpaths[InetAddress(*pathNetwork)] = normalizedPhysicalPath(*pathConfig);
 			}
 			else {
 				cpaths.erase(*(reinterpret_cast<const InetAddress*>(pathNetwork)));
 			}
 
-			unsigned int cnt = 0;
-			for (std::map<InetAddress, ZT_PhysicalPathConfiguration>::const_iterator i(cpaths.begin()); ((i != cpaths.end()) && (cnt < ZT_MAX_CONFIGURABLE_PATHS)); ++i) {
-				_physicalPathConfig[cnt].first = i->first;
-				_physicalPathConfig[cnt].second = i->second;
-				++cnt;
-			}
-			_numConfiguredPhysicalPaths = cnt;
+			storePhysicalPaths(cpaths);
 		}
 	}
 
+	inline bool replacePhysicalPaths(const ZT_RustTier_PhysicalPath* paths, size_t count)
+	{
+		std::map<InetAddress, ZT_PhysicalPathConfiguration> configured;
+		for (size_t i = 0; i < count; ++i) {
+			const InetAddress network(paths[i].network);
+			if ((! network.isV4() && ! network.isV6()) || (network.netmaskBits() > (network.isV4() ? 32U : 128U))) {
+				return false;
+			}
+			configured[network] = normalizedPhysicalPath(paths[i].configuration);
+		}
+		storePhysicalPaths(configured);
+		return true;
+	}
+
   private:
+	static inline ZT_PhysicalPathConfiguration normalizedPhysicalPath(ZT_PhysicalPathConfiguration config)
+	{
+		if (config.mtu <= 0) {
+			config.mtu = ZT_DEFAULT_PHYSMTU;
+		}
+		else if (config.mtu < ZT_MIN_PHYSMTU) {
+			config.mtu = ZT_MIN_PHYSMTU;
+		}
+		else if (config.mtu > ZT_MAX_PHYSMTU) {
+			config.mtu = ZT_MAX_PHYSMTU;
+		}
+		return config;
+	}
+
+	inline void storePhysicalPaths(const std::map<InetAddress, ZT_PhysicalPathConfiguration>& configured)
+	{
+		unsigned int count = 0;
+		for (const auto& entry : configured) {
+			if (count == ZT_MAX_CONFIGURABLE_PATHS) {
+				break;
+			}
+			_physicalPathConfig[count++] = entry;
+		}
+		_numConfiguredPhysicalPaths = count;
+	}
+
 	Identity _getIdentity(void* tPtr, const Address& zta);
 	void _memoizeUpstreams(void* tPtr);
 	void _savePeer(void* tPtr, const SharedPtr<Peer>& peer);
