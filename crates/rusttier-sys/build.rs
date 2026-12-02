@@ -35,8 +35,10 @@ fn configure_tools(make: &mut Command, target: &str, cross: bool) {
     println!("cargo::rerun-if-env-changed=CROSS_COMPILE");
     let prefix = cross.then(|| {
         env::var_os("CROSS_COMPILE").unwrap_or_else(|| {
-            // GNU tools use riscv64 in their prefix. Rust names the ISA baseline in riscv64gc.
-            let tool_target = target.replacen("riscv64gc-", "riscv64-", 1);
+            // GNU tool prefixes omit the ISA baselines in these Rust target names.
+            let tool_target = target
+                .replacen("riscv64gc-", "riscv64-", 1)
+                .replacen("armv7-", "arm-", 1);
             format!("{}-", tool_target.replace("-unknown-", "-")).into()
         })
     });
@@ -63,7 +65,9 @@ fn configure_tools(make: &mut Command, target: &str, cross: bool) {
     // These names match the Makefile's architecture table. This also works
     // when a Clang wrapper selects the target through CFLAGS.
     let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("target architecture");
-    if cross && matches!(arch.as_str(), "aarch64" | "riscv64" | "x86_64") {
+    if target.starts_with("armv7-") {
+        make.args(["CC_MACH=armv7", "ZT_CORE_ARMV7=1"]);
+    } else if cross && matches!(arch.as_str(), "aarch64" | "riscv64" | "x86_64") {
         make.arg(format!("CC_MACH={arch}"));
     }
 }
@@ -129,7 +133,6 @@ unsafe extern "C" {{}}"#
         .expect("write generated bindings");
 
     println!("cargo::rustc-link-search=native={}", build.display());
-    println!("cargo::rustc-link-lib=static=zerotiercore");
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
         println!("cargo::rustc-link-lib=dylib=pthread");
     }

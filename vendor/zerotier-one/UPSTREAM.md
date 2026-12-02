@@ -8,6 +8,8 @@ The [GitHub source archive for that commit](https://codeload.github.com/zerotier
 
 The Linux `core` target uses the selected compiler flags, archiver, and `ranlib` to build a position-independent archive for Cargo's target. It enables C++ exceptions and unwind tables for the core even when the Rust host's workspace disables them for its other C++ dependencies.
 
+For Cargo's ARMv7 target, the cross-toolchain selects the ABI and instruction baseline. The core uses its portable crypto implementation and retains peer metrics.
+
 The core initializes complete C ABI network and peer snapshots so Rust can safely convert fixed-size strings and arrays. Network snapshots respect the multicast array's capacity and return null on allocation failure.
 
 User message submission validates the node address and packet capacity before appending the payload. An empty message requires no payload pointer.

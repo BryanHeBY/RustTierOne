@@ -3,6 +3,10 @@
 
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
+// Keep the core before its C++ runtime when linking with --as-needed.
+#[link(name = "zerotiercore", kind = "static")]
+unsafe extern "C" {}
+
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
 #[cfg(test)]

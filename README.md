@@ -30,6 +30,21 @@ Replace `-p rusttier --example tun-client` with `--workspace` to build the daemo
 
 With a musl GCC toolchain, configure its toolchain prefix, linker, and headers as in the GNU Linux example, using the musl target and sysroot. Set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-Clink-arg=-lgcc'` to provide GCC's ARM64 atomic helpers at the final link.
 
+For 32-bit ARMv7 hard-float GNU Linux, the Rust target is `armv7-unknown-linux-gnueabihf` and the default native tool prefix is `arm-linux-gnueabihf-`. Set `CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER` to the target GCC and `BINDGEN_EXTRA_CLANG_ARGS_armv7_unknown_linux_gnueabihf` to its sysroot and C include directory as in the ARM64 example. Use `qemu-arm -cpu cortex-a7 -L <sysroot>` as `CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER` to run the tests.
+
+For MeowZ's static ARMv7 musl target, the following commands use a musl GCC toolchain. `CROSS_COMPILE` points to the installed toolchain's prefix. [Bootlin ARMv7 toolchains](https://toolchains.bootlin.com/releases_armv7-eabihf.html)
+
+```sh
+rustup target add armv7-unknown-linux-musleabihf
+export CROSS_COMPILE=/path/to/toolchain/bin/arm-buildroot-linux-musleabihf-
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER="${CROSS_COMPILE}gcc"
+sysroot=$("${CROSS_COMPILE}gcc" -print-sysroot)
+export BINDGEN_EXTRA_CLANG_ARGS_armv7_unknown_linux_musleabihf="--sysroot=$sysroot -isystem $sysroot/usr/include"
+cargo build --release --locked --target armv7-unknown-linux-musleabihf -p rusttier --example tun-client
+```
+
+To test with QEMU, set `CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER='qemu-arm -cpu cortex-a7'` and run `cargo test --locked --workspace --target armv7-unknown-linux-musleabihf`.
+
 For MeowZ's RISC-V board target, use the same Zig and cargo-zigbuild versions with the RISC-V Rust target and native tools.
 
 ```sh
