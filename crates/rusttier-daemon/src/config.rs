@@ -3,6 +3,7 @@ use std::fs;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::str::FromStr;
 
 use ipnet::IpNet;
 use rusttier::{
@@ -30,6 +31,7 @@ struct PhysicalPath {
     blacklist: bool,
     #[serde(deserialize_with = "deserialize_trusted_path_id")]
     trusted_path_id: u64,
+    #[serde(deserialize_with = "deserialize_optional_number")]
     mtu: Option<i32>,
 }
 
@@ -44,6 +46,7 @@ struct VirtualPeer {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
+    #[serde(deserialize_with = "deserialize_optional_number")]
     pub primary_port: Option<u16>,
     #[serde(deserialize_with = "deserialize_config_bool")]
     pub enable_metrics: bool,
@@ -53,9 +56,11 @@ pub struct Settings {
     allow_management_from: Option<Vec<String>>,
     #[serde(deserialize_with = "deserialize_optional_config_bool")]
     allow_secondary_port: Option<bool>,
+    #[serde(deserialize_with = "deserialize_number")]
     secondary_port: u16,
     #[serde(deserialize_with = "deserialize_optional_config_bool")]
     port_mapping_enabled: Option<bool>,
+    #[serde(deserialize_with = "deserialize_number")]
     tertiary_port: u16,
     tcp_fallback_relay: Option<String>,
     #[serde(deserialize_with = "deserialize_optional_config_bool")]
@@ -68,6 +73,7 @@ pub struct Settings {
     low_bandwidth_mode: bool,
     #[serde(deserialize_with = "deserialize_config_bool")]
     multicore_enabled: bool,
+    #[serde(deserialize_with = "deserialize_number")]
     concurrency: usize,
     #[serde(deserialize_with = "deserialize_config_bool")]
     cpu_pinning_enabled: bool,
@@ -82,9 +88,13 @@ pub struct Settings {
 #[serde(default, rename_all = "camelCase")]
 struct BondProfileConfig {
     base_policy: String,
+    #[serde(deserialize_with = "deserialize_optional_number")]
     failover_interval: Option<u32>,
+    #[serde(deserialize_with = "deserialize_number")]
     up_delay: u16,
+    #[serde(deserialize_with = "deserialize_number")]
     down_delay: u16,
+    #[serde(deserialize_with = "deserialize_optional_number")]
     packets_per_link: Option<u16>,
     link_select_method: Option<String>,
     active_reselect: Option<String>,
@@ -96,31 +106,69 @@ struct BondProfileConfig {
 #[serde(default, rename_all = "camelCase")]
 struct LinkConfig {
     failover_to: String,
+    #[serde(deserialize_with = "deserialize_number")]
     capacity: u32,
+    #[serde(deserialize_with = "deserialize_number")]
     mtu: u16,
+    #[serde(deserialize_with = "deserialize_number")]
     ipv_pref: u8,
-    enabled: Option<ConfigBoolean>,
+    #[serde(deserialize_with = "deserialize_optional_number")]
+    enabled: Option<u64>,
     mode: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum ConfigBoolean {
-    Bool(bool),
-    Integer(u64),
+enum ConfigNumber<T> {
+    Number(T),
+    Text(String),
+    Boolean(bool),
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct LinkQuality {
+    #[serde(deserialize_with = "deserialize_optional_number")]
     lat_max: Option<f32>,
+    #[serde(deserialize_with = "deserialize_optional_number")]
     pdv_max: Option<f32>,
+    #[serde(deserialize_with = "deserialize_optional_number")]
     plr_max: Option<f32>,
+    #[serde(deserialize_with = "deserialize_optional_number")]
     per_max: Option<f32>,
+    #[serde(deserialize_with = "deserialize_optional_number")]
     lat_weight: Option<f32>,
+    #[serde(deserialize_with = "deserialize_optional_number")]
     pdv_weight: Option<f32>,
+    #[serde(deserialize_with = "deserialize_optional_number")]
     plr_weight: Option<f32>,
+    #[serde(deserialize_with = "deserialize_optional_number")]
     per_weight: Option<f32>,
+}
+
+fn deserialize_number<'de, D, T>(input: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + FromStr + From<u8> + Default,
+{
+    Ok(deserialize_optional_number(input)?.unwrap_or_default())
+}
+
+fn deserialize_optional_number<'de, D, T>(input: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + FromStr + From<u8>,
+{
+    Option::<ConfigNumber<T>>::deserialize(input)?
+        .map(|value| match value {
+            ConfigNumber::Number(number) => Ok(number),
+            ConfigNumber::Text(text) => text
+                .trim()
+                .parse()
+                .map_err(|_| de::Error::custom("expected a decimal value in the supported range")),
+            ConfigNumber::Boolean(flag) => Ok(T::from(u8::from(flag))),
+        })
+        .transpose()
 }
 
 fn deserialize_config_bool<'de, D: Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
@@ -425,17 +473,12 @@ impl LinkConfig {
             Some("primary") => false,
             Some(value) => return Err(invalid(format!("unknown link mode {value:?}"))),
         };
-        let enabled = match self.enabled {
-            None => true,
-            Some(ConfigBoolean::Bool(flag)) => flag,
-            Some(ConfigBoolean::Integer(value)) => value != 0,
-        };
         Ok(BondLink {
             failover_to: self.failover_to.clone(),
             capacity: self.capacity,
             mtu: self.mtu,
             ip_preference: self.ipv_pref,
-            enabled,
+            enabled: self.enabled.unwrap_or(1) != 0,
             spare,
         })
     }

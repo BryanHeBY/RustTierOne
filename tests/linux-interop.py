@@ -1797,7 +1797,8 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     }}
     """)
     requests = mapping_gateway.start(cleanup, args.port_mapping, "10.249.20.1", external, public_port)
-    config = {"settings": {"secondaryPort": secondary, "tertiaryPort": tertiary, "allowTcpFallbackRelay": False}}
+    config = {"settings": {"secondaryPort": str(secondary), "tertiaryPort": str(tertiary),
+                           "allowTcpFallbackRelay": False}}
     (rust.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
     rust.start(cleanup, args.rusttierd)
 
@@ -2235,23 +2236,23 @@ def install_bond_profiles(rust, stock_id, *, reload=False):
         "policies": {
             "striped": {
                 "basePolicy": "balance-rr",
-                "packetsPerLink": 7,
-                "failoverInterval": 2600,
-                "linkQuality": {"lat_max": 400, "lat_weight": 0.5, "pdv_weight": 0.5},
+                "packetsPerLink": "7",
+                "failoverInterval": "2600",
+                "linkQuality": {"lat_max": "400", "lat_weight": "0.5", "pdv_weight": 0.5},
             },
             "preferred": {
                 "basePolicy": "active-backup",
-                "failoverInterval": 1600,
-                "upDelay": 100,
-                "downDelay": 200,
+                "failoverInterval": "1600",
+                "upDelay": "100",
+                "downDelay": "200",
                 "activeReselect": "failure",
                 "links": {
                     "node-rust": {
                         "mode": "primary", "failoverTo": "backup-rust",
-                        "capacity": 1000, "mtu": 880, "ipvPref": 4,
+                        "capacity": "1000", "mtu": "880", "ipvPref": "4",
                     },
                     "backup-rust": {"mode": "spare", "capacity": 100},
-                    "unused-rust": {"mode": "spare", "enabled": 0},
+                    "unused-rust": {"mode": "spare", "enabled": "0"},
                 },
             },
         },
@@ -2399,12 +2400,12 @@ def test_bond_reload(rust, stock, other, info, stock_addresses, network):
     with persistent_tcp(rust, stock, stock_addresses[4]) as exchange:
         policies = json.loads((rust.home / "local.conf").read_text())["settings"]["policies"]
         preferred = policies["preferred"]
-        preferred["failoverInterval"] = 2000
-        preferred["links"]["node-rust"]["mtu"] = 10
+        preferred["failoverInterval"] = "2000"
+        preferred["links"]["node-rust"]["mtu"] = "10"
         update({"policies": policies}, expected=400)
         if not active_link(stock_id, 1600):
             raise RuntimeError("invalid edit changed the active profile")
-        preferred["links"]["node-rust"]["mtu"] = 920
+        preferred["links"]["node-rust"]["mtu"] = "920"
         update({"policies": policies})
         until("the live profile on the same primary",
               lambda: (active_link(stock_id, 2000) or {}).get("ifname") == "node-rust")
@@ -2525,8 +2526,8 @@ def install_bond_quality_profile(rust, stock, loss):
             "basePolicy": "balance-aware",
             "failoverInterval": 2400 if loss else 1600,
             "linkQuality": (
-                {"lat_max": 1000, "pdv_max": 1000, "plr_max": 0.20, "plr_weight": 1}
-                if loss else {"lat_max": 40, "lat_weight": 1, "plr_max": 0.50}
+                {"lat_max": 1000, "pdv_max": 1000, "plr_max": "0.20", "plr_weight": 1}
+                if loss else {"lat_max": "40", "lat_weight": 1, "plr_max": 0.50}
             ),
         }},
     }
@@ -2564,7 +2565,8 @@ def test_bond_quality(rust, stock, stock_id, overlay, loss):
               lambda: (links := link_state()) and all(path["assignedFlowCount"] for path in links.values()),
               seconds=20)
         if loss:
-            run(*rust.prefix, "tc", "qdisc", "add", "dev", primary, "root", "netem", "loss", "40%")
+            # Probe timeouts accumulate more slowly than replies in the rolling window.
+            run(*rust.prefix, "tc", "qdisc", "add", "dev", primary, "root", "netem", "loss", "60%")
         else:
             run(*rust.prefix, "tc", "qdisc", "add", "dev", primary, "root", "netem", "delay", "120ms")
             run(*stock.prefix, "tc", "qdisc", "add", "dev", "node-stock", "root", "netem", "delay", "120ms")
@@ -3433,7 +3435,7 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
                 with hold.stdout as output:
                     if not select.select([output], [], [], 5)[0] or output.readline() != "ready\n":
                         raise RuntimeError("could not reserve the conflicting UDP port")
-                if request(node, "PUT", path, {"secondaryPort": 12993}) != [200, {}]:
+                if request(node, "PUT", path, {"secondaryPort": "12993"}) != [200, {}]:
                     raise RuntimeError("could not persist the port change")
                 until("conflicting UDP port detected", lambda: "12993" in (node.home / "daemon.log").read_text())
                 if listen_ports(node) != {PORT, "10993"}:
@@ -3441,7 +3443,7 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
             finally:
                 stop(hold)
             until("saved port update applied after the conflict cleared", lambda: listen_ports(node) == {PORT, "12993"})
-            if request(node, "PUT", path, {"secondaryPort": 10993}) != [200, {}]:
+            if request(node, "PUT", path, {"secondaryPort": "10993"}) != [200, {}]:
                 raise RuntimeError("could not restore the previous secondary port")
             until("restored secondary UDP port", lambda: listen_ports(node) == {PORT, "10993"})
         code, health = request(node, "GET", "/health", authenticated=False)
@@ -3514,7 +3516,7 @@ def test_local_reload(rust, stock, peer_id, local, alias, remote, overlay):
     until("direct path before live reload", lambda: preferred_path(rust, peer_id) == f"{remote}/{PORT}")
     until("initial configured UDP binding", lambda: listening() == {original})
     prefix = str(ipaddress.ip_network(remote))
-    config["physical"] = {prefix: {"mtu": 880}}
+    config["physical"] = {prefix: {"mtu": "880"}}
     config["ownerData"] = {"keep": True}
     replace_file(config)
     patch({"bind": [local, alias], "enableMetrics": True})
@@ -4329,8 +4331,8 @@ def configure_physical_paths(rust, stock, rust_address, stock_address):
     stock_prefix = str(ipaddress.ip_network(stock_address))
     (rust.home / "trustedpaths").write_text(f"{TRUSTED_PATH_ID:x}={stock_prefix}\n", encoding="ascii")
     for node, prefix, options in (
-        (rust, stock_prefix, {"mtu": 880}),
-        (stock, rust_prefix, {"mtu": 920, "trustedPathId": TRUSTED_PATH_ID}),
+        (rust, stock_prefix, {"mtu": "880"}),
+        (stock, rust_prefix, {"mtu": "920", "trustedPathId": str(TRUSTED_PATH_ID)}),
     ):
         config = {"physical": {prefix: options}, "settings": {
             "allowSecondaryPort": False, "portMappingEnabled": False, "allowTcpFallbackRelay": False,
@@ -4438,7 +4440,7 @@ def test(directory, args, cleanup, nodes):
     if args.config_api:
         for node in (rust, stock):
             (node.home / "local.conf").write_text(json.dumps({
-                "settings": {"allowSecondaryPort": "True", "secondaryPort": 10993, "portMappingEnabled": 0},
+                "settings": {"allowSecondaryPort": "True", "secondaryPort": "10993", "portMappingEnabled": 0},
                 "fixture": {"case": "configuration"},
             }), encoding="utf-8")
 
@@ -4543,7 +4545,7 @@ def test(directory, args, cleanup, nodes):
             raise RuntimeError("--multicore requires at least three available CPUs")
         cpus = available[-3:]
         (rust.home / "local.conf").write_text(json.dumps({"settings": {
-            "multicoreEnabled": True, "concurrency": 2, "cpuPinningEnabled": True,
+            "multicoreEnabled": True, "concurrency": "2", "cpuPinningEnabled": True,
         }}), encoding="utf-8")
     rust.start(cleanup, args.rusttierd, cpus=cpus)
     info = {node: until(f"{node.home.name} management API", lambda: node.request("info"))

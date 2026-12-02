@@ -874,6 +874,7 @@ mod tests {
             "[",
             "[]",
             r#"{"allowSecondaryPort":[]}"#,
+            r#"{"secondaryPort":"65536"}"#,
             r#"{"tcpFallbackRelay":"invalid"}"#,
         ] {
             assert_eq!(
