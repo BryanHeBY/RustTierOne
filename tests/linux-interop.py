@@ -230,13 +230,15 @@ class NetworkNamespace:
         if address is not None:
             self.attach("underlay", address)
 
-    def attach(self, bridge, address, prefix="node"):
+    def attach(self, bridge, address, prefix="node", *, index=None):
         host_end = f"{prefix}-{self.label}-br"
         child_end = f"{prefix}-{self.label}"
-        ip("link", "add", host_end, "type", "veth", "peer", "name", child_end)
+        peer_options = [] if index is None else ["netns", str(self.pid), "index", str(index)]
+        ip("link", "add", host_end, "type", "veth", "peer", "name", child_end, *peer_options)
         ip("link", "set", host_end, "master", bridge)
         ip("link", "set", host_end, "up")
-        ip("link", "set", child_end, "netns", str(self.pid))
+        if index is None:
+            ip("link", "set", child_end, "netns", str(self.pid))
         assign_underlay(self.prefix, child_end, address)
         run(*self.prefix, "ip", "link", "set", child_end, "up")
 
@@ -1193,7 +1195,7 @@ def bond_server_line(process, label):
 
 
 @contextmanager
-def persistent_bond_tcp(source, destination, address):
+def persistent_tcp(source, destination, address):
     server_code = """
 import socket, sys
 with socket.create_server((sys.argv[1], 0)) as server:
@@ -1270,7 +1272,7 @@ def test_bond_reload(rust, stock, other, info, stock_addresses, network):
     if relay_allowed():
         raise RuntimeError("TCP relay was offered while bonding was active")
 
-    with persistent_bond_tcp(rust, stock, stock_addresses[4]) as exchange:
+    with persistent_tcp(rust, stock, stock_addresses[4]) as exchange:
         policies = json.loads((rust.home / "local.conf").read_text())["settings"]["policies"]
         preferred = policies["preferred"]
         preferred["failoverInterval"] = 2000
@@ -2025,6 +2027,61 @@ def test_local_reload(rust, stock, peer_id, local, alias, remote, overlay):
     print("Running daemon reloaded UDP bindings, MTUs, trusted paths and metrics while retaining valid settings", flush=True)
 
 
+def test_underlay_reconnect(rust, stock, namespace, peer_id, local, remote, overlays):
+    interface = "node-rust"
+    endpoint = f"{remote}/{PORT}"
+
+    def interface_index():
+        [link] = json.loads(run(*rust.prefix, "ip", "-j", "link", "show", "dev", interface).stdout)
+        return link["ifindex"]
+
+    def preferred_socket(previous=None):
+        paths = (rust.request("peer", peer_id) or {}).get("paths", [])
+        if previous is not None and any(path["localSocket"] == previous for path in paths):
+            return None
+        return next(((path["localSocket"],) for path in paths
+                     if path["active"] and path["preferred"] and path["address"] == endpoint), None)
+
+    def check_reconnected(previous):
+        try:
+            return until("new UDP socket and direct path to the original peer",
+                         lambda: preferred_socket(previous), seconds=12)[0]
+        except RuntimeError as error:
+            listening = rust.request("info")["config"]["settings"]["listeningOn"]
+            raise RuntimeError(f"{error}: listening={listening!r}, peer={rust.request('peer', peer_id)!r}") from error
+
+    def drop_interface():
+        run(*rust.prefix, "ip", "link", "del", interface)
+
+    index = interface_index()
+    first = until("initial direct path", preferred_socket)[0]
+    with persistent_tcp(rust, stock, overlays[4]) as exchange:
+        drop_interface()
+        namespace.attach("underlay", local, index=index)
+        if interface_index() != index:
+            raise RuntimeError("the recreated interface did not reuse the original index")
+        current = check_reconnected(first)
+        exchange()
+
+        prefix = 24 if ipaddress.ip_address(local).version == 4 else 64
+        run(*rust.prefix, "ip", "address", "del", f"{local}/{prefix}", "dev", interface)
+        assign_underlay(rust.prefix, interface, local)
+        current = check_reconnected(current)
+        exchange()
+
+        drop_interface()
+        until("retired UDP endpoint unadvertised after losing the interface", lambda: (
+            not rust.request("info")["config"]["settings"]["listeningOn"]
+        ), seconds=3)
+        namespace.attach("underlay", local)
+        if interface_index() == index:
+            raise RuntimeError("the final interface did not get a different Linux index")
+        check_reconnected(current)
+        exchange()
+    tcp_round_trip(rust, stock, overlays[6])
+    print("Replacing the physical link and reusing its IP restored direct paths for open TCP traffic", flush=True)
+
+
 def check_management_jsonp(node, rust_cli, stock_cli, address):
     callback = "dashboard.$ready_2"
     query = f"?jsonp={callback}"
@@ -2583,6 +2640,11 @@ def test(directory, args, cleanup, nodes):
             "bind": [rust_address], "allowSecondaryPort": False,
             "portMappingEnabled": False, "allowTcpFallbackRelay": False,
         }}), encoding="utf-8")
+    if args.underlay_reconnect:
+        (rust.home / "local.conf").write_text(json.dumps({"settings": {
+            "bind": [rust_address], "allowSecondaryPort": False,
+            "portMappingEnabled": False, "allowTcpFallbackRelay": False,
+        }}), encoding="utf-8")
 
     if args.metrics:
         for node in (rust, stock):
@@ -2715,6 +2777,10 @@ def test(directory, args, cleanup, nodes):
         test_local_reload(rust, stock, info[stock]["address"], rust_address,
                           reload_alias, stock_address, addresses[stock][args.underlay_family])
         return
+    if args.underlay_reconnect:
+        test_underlay_reconnect(rust, stock, rust_namespace, info[stock]["address"],
+                                rust_address, stock_address, addresses[stock])
+        return
     if args.metrics:
         test_metrics(args, cleanup, root, rust, stock, info, network, addresses)
         return
@@ -2804,6 +2870,8 @@ def main():
                           help="test loopback health and persistent configuration against both daemons")
     scenario.add_argument("--local-reload", action="store_true",
                           help="reload underlay policies, path MTUs, and metrics without restarting")
+    scenario.add_argument("--underlay-reconnect", action="store_true",
+                          help="recreate a physical interface and restore direct paths for an open TCP connection")
     scenario.add_argument("--management-api", action="store_true",
                           help="test loopback listeners and management source CIDRs against both daemons")
     scenario.add_argument("--web-app", action="store_true",
@@ -2848,6 +2916,8 @@ def main():
         parser.error("--config-api runs a separate test")
     if args.local_reload and args.exit_node:
         parser.error("--local-reload runs a separate test")
+    if args.underlay_reconnect and args.exit_node:
+        parser.error("--underlay-reconnect runs a separate test")
     if args.management_api and args.exit_node:
         parser.error("--management-api runs a separate test")
     if args.web_app and args.exit_node:

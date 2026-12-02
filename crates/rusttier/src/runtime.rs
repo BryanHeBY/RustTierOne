@@ -648,7 +648,7 @@ fn handle_command(
             let now = unix_ms()?;
             let result = node
                 .set_local_endpoints(&endpoints)
-                .and_then(|()| node.retire_local_sockets(&retired, now));
+                .and_then(|()| node.refresh_wire_paths(&retired, &endpoints, now));
             let _ = reply.send(result.map_err(Into::into));
         }
         Command::BondingPolicy(policy, reply) => {

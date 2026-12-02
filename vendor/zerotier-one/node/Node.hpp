@@ -85,7 +85,7 @@ class Node : public NetworkController::Sender {
 	void freeQueryResult(void* qr);
 	int addLocalInterfaceAddress(const struct sockaddr_storage* addr);
 	void clearLocalInterfaceAddresses();
-	void retireLocalSockets(const int64_t* sockets, size_t count, int64_t now);
+	void refreshWirePaths(const int64_t* sockets, size_t count, bool hasIpv4, bool hasIpv6, int64_t now);
 	int sendUserMessage(void* tptr, uint64_t dest, uint64_t typeId, const void* data, unsigned int len);
 	void setNetconfMaster(void* networkControllerInstance);
 

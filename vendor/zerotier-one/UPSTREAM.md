@@ -20,7 +20,7 @@ The core initializes the network SSO version and updates the authentication URL 
 
 `ZT_RustTier_configureLocal` updates the encrypted HELLO and low-bandwidth flags and replaces the host physical path table in one call on the node owner thread.
 
-`ZT_RustTier_retireLocalSockets` removes paths whose underlay sockets the host has closed and probes those peers through the sockets currently available.
+`ZT_RustTier_retireLocalSockets` removes paths whose underlay sockets the host has closed and probes those peers through the sockets currently available. `ZT_RustTier_refreshWirePaths` also accepts the host's available address families and holds retired endpoints until their family is available again.
 
 The `ZT_RustTier_*Identity` functions expose owned identity handles, native formatting, validation, and signatures to the Rust tooling.
 

@@ -709,15 +709,15 @@ void Peer::resetWithinScope(void* tPtr, InetAddress::IpScope scope, int inetAddr
 	}
 }
 
-void Peer::retireLocalSockets(const int64_t* sockets, size_t count, int64_t now)
+void Peer::refreshWirePaths(const int64_t* sockets, size_t count, bool hasIpv4, bool hasIpv6, int64_t now)
 {
-	InetAddress retired[ZT_MAX_PEER_NETWORK_PATHS];
-	unsigned int retiredCount = 0;
+	InetAddress probe[ZT_MAX_PEER_NETWORK_PATHS];
+	unsigned int probeCount = 0;
 	{
 		Mutex::Lock lock(_paths_m);
 		unsigned int kept = 0;
 		unsigned int i = 0;
-		for (; i < ZT_MAX_PEER_NETWORK_PATHS && _paths[i].p; ++i) {
+		for (; count && i < ZT_MAX_PEER_NETWORK_PATHS && _paths[i].p; ++i) {
 			const auto& path = _paths[i].p;
 			if (std::find(sockets, sockets + count, path->localSocket()) == sockets + count) {
 				if (kept != i) {
@@ -725,16 +725,29 @@ void Peer::retireLocalSockets(const int64_t* sockets, size_t count, int64_t now)
 				}
 				++kept;
 			}
-			else if (std::find(retired, retired + retiredCount, path->address()) == retired + retiredCount) {
-				retired[retiredCount++] = path->address();
+			else if (std::find(_retiredSocketEndpoints.begin(), _retiredSocketEndpoints.end(), path->address()) == _retiredSocketEndpoints.end()) {
+				if (_retiredSocketEndpoints.size() == ZT_MAX_PEER_NETWORK_PATHS) {
+					_retiredSocketEndpoints.erase(_retiredSocketEndpoints.begin());
+				}
+				_retiredSocketEndpoints.push_back(path->address());
 			}
 		}
 		while (kept < i) {
 			_paths[kept++] = _PeerPath();
 		}
+		auto retained = _retiredSocketEndpoints.begin();
+		for (const auto& endpoint : _retiredSocketEndpoints) {
+			if ((endpoint.isV4() && hasIpv4) || (endpoint.isV6() && hasIpv6)) {
+				probe[probeCount++] = endpoint;
+			}
+			else {
+				*retained++ = endpoint;
+			}
+		}
+		_retiredSocketEndpoints.erase(retained, _retiredSocketEndpoints.end());
 	}
-	for (unsigned int i = 0; i < retiredCount; ++i) {
-		attemptToContactAt(nullptr, -1, retired[i], now, true);
+	for (unsigned int i = 0; i < probeCount; ++i) {
+		attemptToContactAt(nullptr, -1, probe[i], now, true);
 	}
 }
 

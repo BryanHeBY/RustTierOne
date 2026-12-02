@@ -811,11 +811,11 @@ ZT_ResultCode Node::configureLocal(const ZT_Node_Config& options, const ZT_RustT
 	return ZT_RESULT_OK;
 }
 
-void Node::retireLocalSockets(const int64_t* sockets, size_t count, int64_t now)
+void Node::refreshWirePaths(const int64_t* sockets, size_t count, bool hasIpv4, bool hasIpv6, int64_t now)
 {
 	_now = now;
 	for (const auto& entry : RR->topology->allPeers()) {
-		entry.second->retireLocalSockets(sockets, count, now);
+		entry.second->refreshWirePaths(sockets, count, hasIpv4, hasIpv6, now);
 	}
 }
 
@@ -1276,14 +1276,19 @@ enum ZT_ResultCode ZT_RustTier_configureLocal(ZT_Node* node, const ZT_Node_Confi
 
 enum ZT_ResultCode ZT_RustTier_retireLocalSockets(ZT_Node* node, const int64_t* sockets, size_t count, int64_t now)
 {
+	if (node && count == 0) {
+		return ZT_RESULT_OK;
+	}
+	return ZT_RustTier_refreshWirePaths(node, sockets, count, 1, 1, now);
+}
+
+enum ZT_ResultCode ZT_RustTier_refreshWirePaths(ZT_Node* node, const int64_t* sockets, size_t count, int hasIpv4, int hasIpv6, int64_t now)
+{
 	if (! node || (! sockets && count != 0)) {
 		return ZT_RESULT_ERROR_BAD_PARAMETER;
 	}
-	if (count == 0) {
-		return ZT_RESULT_OK;
-	}
 	try {
-		reinterpret_cast<ZeroTier::Node*>(node)->retireLocalSockets(sockets, count, now);
+		reinterpret_cast<ZeroTier::Node*>(node)->refreshWirePaths(sockets, count, hasIpv4 != 0, hasIpv6 != 0, now);
 		return ZT_RESULT_OK;
 	}
 	catch (const std::bad_alloc&) {

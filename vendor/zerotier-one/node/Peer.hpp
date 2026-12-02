@@ -272,7 +272,7 @@ class Peer {
 	 * @param now Current time
 	 */
 	void resetWithinScope(void* tPtr, InetAddress::IpScope scope, int inetAddressFamily, int64_t now);
-	void retireLocalSockets(const int64_t* sockets, size_t count, int64_t now);
+	void refreshWirePaths(const int64_t* sockets, size_t count, bool hasIpv4, bool hasIpv6, int64_t now);
 
 	/**
 	 * @param now Current time
@@ -706,6 +706,7 @@ class Peer {
 	Mutex _lastTriedPath_m;
 
 	_PeerPath _paths[ZT_MAX_PEER_NETWORK_PATHS];
+	std::vector<InetAddress> _retiredSocketEndpoints;
 	Mutex _paths_m;
 	Mutex _bond_m;
 

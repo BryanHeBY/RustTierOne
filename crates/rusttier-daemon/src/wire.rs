@@ -1,10 +1,13 @@
+mod interfaces;
 mod nat;
 mod relay;
 mod underlay;
 
 use std::collections::{BTreeSet, HashMap};
+use std::future::pending;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -285,6 +288,7 @@ pub struct Interfaces {
     bindings: Bindings,
     underlay: Underlay,
     relay: SharedRelay,
+    monitor: Option<interfaces::Monitor>,
     options: TransportOptions,
     requested: watch::Receiver<TransportOptions>,
     published: watch::Sender<PublishedTransport>,
@@ -325,6 +329,11 @@ impl Interfaces {
             bindings: bindings.clone(),
             underlay: underlay.clone(),
             relay: relay.clone(),
+            monitor: interfaces::Monitor::new()
+                .inspect_err(|error| {
+                    eprintln!("rusttierd could not monitor underlay changes: {error}")
+                })
+                .ok(),
             options,
             requested,
             published,
@@ -386,25 +395,45 @@ impl Interfaces {
         let mut routes = None;
         let (mapper, mut mapping) = nat::Mapper::new(identity);
         loop {
-            tokio::select! {
+            let change = tokio::select! {
                 _ = &mut stop => break,
-                result = mapping.changed() => { if result.is_err() { break; } },
-                _ = wait_for_transport_change(&mut poll, &mut policy, &mut self.requested) => {
-                    let error = self.apply_requested().err().map(|error| error.to_string());
-                    if error != last_error {
-                        if let Some(error) = &error {
-                            eprintln!("rusttierd could not refresh underlay interfaces: {error}");
-                        }
-                        last_error = error;
+                result = mapping.changed() => { if result.is_err() { break; } None },
+                _ = wait_for_transport_change(&mut poll, &mut policy, &mut self.requested) =>
+                    Some(interfaces::Changes::default()),
+                event = async {
+                    match self.monitor.as_mut() {
+                        Some(monitor) => monitor.changed().await,
+                        None => pending().await,
                     }
-                    if self.ports.mapped.is_some() && !self.options.relay.forced {
-                        if routes.is_none() { routes = AsyncRouteManager::new().ok(); }
-                        if let Some(routes) = &mut routes {
-                            mapper.set_target(self.mapping_target(routes).await);
+                } => {
+                    match event {
+                        Ok(changes) => Some(changes),
+                        Err(error) => {
+                            eprintln!("rusttierd underlay monitor stopped: {error}");
+                            self.monitor = None;
+                            Some(interfaces::Changes::default())
                         }
-                    } else {
-                        mapper.set_target(None);
                     }
+                }
+            };
+            if let Some(change) = change {
+                self.invalidate(&change).await;
+                let error = self.apply_requested().err().map(|error| error.to_string());
+                if error != last_error {
+                    if let Some(error) = &error {
+                        eprintln!("rusttierd could not refresh underlay interfaces: {error}");
+                    }
+                    last_error = error;
+                }
+                if self.ports.mapped.is_some() && !self.options.relay.forced {
+                    if routes.is_none() {
+                        routes = AsyncRouteManager::new().ok();
+                    }
+                    if let Some(routes) = &mut routes {
+                        mapper.set_target(self.mapping_target(routes).await);
+                    }
+                } else {
+                    mapper.set_target(None);
                 }
             }
             let listening = self.endpoints();
@@ -494,17 +523,17 @@ impl Interfaces {
                 }
                 let index = route.if_index()?;
                 let preferred = route.pref_source();
-                let site = bindings
-                    .keys()
-                    .filter_map(|binding| {
+                let (site, socket_id) = bindings
+                    .iter()
+                    .filter_map(|(binding, socket)| {
                         let site = &binding.site;
                         if binding.port == port && site.index == index && site.address.is_ipv4() {
-                            Some(site)
+                            Some((site, socket.id))
                         } else {
                             None
                         }
                     })
-                    .max_by_key(|site| {
+                    .max_by_key(|(site, _)| {
                         let IpAddr::V4(address) = site.address else {
                             unreachable!()
                         };
@@ -521,6 +550,7 @@ impl Interfaces {
                         gateway,
                         local: SocketAddrV4::new(local, port),
                         device: site.name.clone(),
+                        socket_id,
                     },
                 ))
             })
@@ -546,6 +576,20 @@ impl Interfaces {
             .values()
             .map(|binding| binding.id)
             .collect()
+    }
+
+    async fn invalidate(&self, changes: &interfaces::Changes) {
+        let retired: Vec<_> = self
+            .bindings
+            .write()
+            .unwrap()
+            .extract_if(|binding, _| changes.invalidates(&binding.site))
+            .map(|(_, socket)| socket)
+            .collect();
+        for mut socket in retired {
+            socket.reader.abort();
+            let _ = (&mut socket.reader).await;
+        }
     }
 
     fn refresh(&mut self, ports: Ports, forced: bool, strict: bool) -> io::Result<()> {
@@ -644,7 +688,21 @@ fn bind_socket(binding: &Binding, port: u16) -> io::Result<UdpSocket> {
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
-    socket.bind_device(Some(binding.name.as_bytes()))?;
+    let index = NonZeroU32::new(binding.index).ok_or(io::ErrorKind::AddrNotAvailable)?;
+    let bound = if addr.is_ipv4() {
+        socket.bind_device_by_index_v4(Some(index))
+    } else {
+        socket.bind_device_by_index_v6(Some(index))
+    };
+    match bound {
+        Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => {
+            socket.bind_device(Some(binding.name.as_bytes()))?;
+            if getifaddrs::if_nametoindex(&binding.name)? != binding.index {
+                return Err(io::ErrorKind::AddrNotAvailable.into());
+            }
+        }
+        result => result?,
+    }
     socket.bind(&addr.into())?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket.into())

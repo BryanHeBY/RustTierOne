@@ -351,6 +351,29 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    pub(crate) fn refresh_wire_paths(
+        &mut self,
+        retired: &[i64],
+        endpoints: &[SocketAddr],
+        now_ms: i64,
+    ) -> Result<(), Error> {
+        let ipv4 = endpoints.iter().any(SocketAddr::is_ipv4);
+        let ipv6 = endpoints.iter().any(SocketAddr::is_ipv6);
+        self.call(|node| {
+            // SAFETY: The owner keeps the retired socket slice live for the call.
+            unsafe {
+                ffi::ZT_RustTier_refreshWirePaths(
+                    node,
+                    retired.as_ptr(),
+                    retired.len(),
+                    i32::from(ipv4),
+                    i32::from(ipv6),
+                    now_ms,
+                )
+            }
+        })
+    }
+
     /// Replace the bonding configuration with a single default policy.
     pub fn set_bonding_policy(&mut self, policy: BondPolicy) -> Result<(), Error> {
         self.call(|node| {

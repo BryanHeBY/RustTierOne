@@ -23,6 +23,7 @@ pub(super) struct Target {
     pub gateway: Ipv4Addr,
     pub local: SocketAddrV4,
     pub device: String,
+    pub socket_id: i64,
 }
 
 #[derive(Clone)]
