@@ -19,6 +19,7 @@ mod device;
 mod queues;
 mod workers;
 
+pub(crate) use device::open_tun;
 use queues::{TapQueues, write_frame};
 pub use workers::{TapWorkers, WorkerOptions};
 

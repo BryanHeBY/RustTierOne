@@ -133,11 +133,7 @@ async fn run(
     startup: &mut lifecycle::Startup,
 ) -> Result<(), Box<dyn Error>> {
     if !options.headless {
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/net/tun")
-            .map_err(|error| format!("could not open /dev/net/tun: {error}"))?;
+        tap::open_tun()?;
     }
     let mut store = DirectoryStateStore::open(home).map_err(|error| {
         format!(

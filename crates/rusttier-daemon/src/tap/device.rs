@@ -1,10 +1,28 @@
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::path::Path;
 
 use tun_rs::AsyncDevice;
+
+pub(crate) fn open_tun() -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    options.open("/dev/net/tun").or_else(|primary| {
+        options.open("/dev/tun").map_err(|legacy| {
+            let kind = if primary.kind() == io::ErrorKind::NotFound {
+                legacy.kind()
+            } else {
+                primary.kind()
+            };
+            io::Error::new(
+                kind,
+                format!("could not open /dev/net/tun ({primary}) or /dev/tun ({legacy})"),
+            )
+        })
+    })
+}
 
 pub(super) fn legacy_names(home: &Path) -> io::Result<HashMap<u64, String>> {
     let contents = match fs::read(home.join("devicemap")) {
@@ -87,10 +105,7 @@ pub(super) fn attach_queue(name: &str, interface: u32) -> io::Result<AsyncDevice
 }
 
 fn open_queue(name: &str, multi_queue: bool, exclusive: bool) -> io::Result<AsyncDevice> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/net/tun")?;
+    let file = open_tun()?;
     // SAFETY: All-zero bytes form a valid ifreq. The name comes from the
     // validated legacy map or the fixed-length canonical name generator.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };

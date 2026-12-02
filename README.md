@@ -114,7 +114,7 @@ For Vault-backed identity storage, set `settings.vault.vaultURL` and `settings.v
 
 The daemon reads the identity before starting the native node. It writes the public and private fields together and verifies the record before retiring matching local identity files. When Vault is temporarily unavailable, a valid existing local key can keep the node running. A Vault-only node requires its remote key to start. Conflicting identities stop startup and keep both keys. Management responses and `rusttierctl dump` omit the configured Vault token.
 
-The daemon uses `/dev/net/tun` and `CAP_NET_ADMIN` to create a Linux TAP interface for each authorized network. It reconciles assigned addresses, routes, and multicast subscriptions. `allowManaged` controls address and route installation, and `allowGlobal` opts into globally scoped prefixes. With `allowDefault` enabled, a controller-provided default route is installed as two `/1` routes while the node is online. Device-bound UDP can still use the physical default route, and more-specific LAN routes retain priority. Settings are stored in `networks.d/<network-id>.local.conf`. Use `--headless` for control-only operation without host interfaces.
+The daemon creates a Linux TAP interface for each authorized network using `CAP_NET_ADMIN`. It opens `/dev/net/tun` first and tries `/dev/tun` if the first open fails. It reconciles assigned addresses, routes, and multicast subscriptions. `allowManaged` controls address and route installation, and `allowGlobal` opts into globally scoped prefixes. With `allowDefault` enabled, a controller-provided default route is installed as two `/1` routes while the node is online. Device-bound UDP can still use the physical default route, and more-specific LAN routes retain priority. Settings are stored in `networks.d/<network-id>.local.conf`. Use `--headless` for control-only operation without host interfaces. [Upstream Linux TAP device discovery](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/osdep/LinuxEthernetTap.cpp#L140)
 
 For Ethernet bridging, the controller designates the RustTier member as an active bridge. The `bridge` field in `rusttierctl listnetworks --json` reports this permission. Attach the TAP and the LAN interface to a Linux bridge. For manually managed addresses, set `allowManaged=false` on the network and assign the addresses to the bridge device. [ZeroTier Layer 2 bridge setup](https://docs.zerotier.com/bridging/)
 
@@ -262,7 +262,7 @@ python3 tests/client-suite.py \
 
 The suite builds the Rust binaries, TUN example, and signed controller fixture. It runs the Rust and upstream tests, Vault and split DNS fixtures, and the interoperability scenarios below. It runs the signed membership, route update, bridging, SSO, and live TUN scenarios on both IPv4 and IPv6 underlays. Each invocation writes command output and a tab-separated result summary under `target/client-suite`. Use `--jobs` to set test concurrency, `--offline` to use a populated Cargo cache, and `--logs` to select a log directory.
 
-The full suite needs the Rust and C++ build tools, Linux user and network namespaces, `/dev/net/tun`, Python 3, `ip`, `tc` with `netem`, `ping`, `nft`, `ss`, `sysctl`, `taskset`, OpenSSL, and the split DNS tools above. Select an existing non-root account for `--daemon-user`. An unprivileged launcher needs subordinate UID and GID mappings for that account.
+The full suite needs the Rust and C++ build tools, Linux user, network, and mount namespaces, `/dev/net/tun`, Python 3, `ip`, `tc` with `netem`, `ping`, `nft`, `ss`, `sysctl`, `taskset`, `mount`, `umount`, `mountpoint`, OpenSSL, and the split DNS tools above. Select an existing non-root account for `--daemon-user`. An unprivileged launcher needs subordinate UID and GID mappings for that account.
 
 To run only the baseline scenario, build the Rust binaries and supply a ZeroTier One 1.16.2 executable. The baseline requires Python 3, `ip`, `ping`, `unshare`, `nsenter`, and `/dev/net/tun`.
 
@@ -273,6 +273,8 @@ python3 tests/linux-interop.py --upstream /path/to/zerotier-one --underlay-famil
 ```
 
 The test creates a signed Moon and two clients in private Linux network namespaces. It checks both peers' preferred underlay paths, sends IPv4 and IPv6 ICMP, TCP, and UDP multicast through their TAP interfaces, toggles a network policy with both CLIs, and checks that leaving the network removes both interfaces. It also compares Moon definitions through the Rust and upstream CLIs, removes and reloads the cached definition, and fetches the original signed bytes from the seed. The namespaces have no route to the host's external networks.
+
+Run `sh tests/linux-legacy-tun.sh --upstream /path/to/zerotier-one` to repeat the baseline with only `/dev/tun` exposed in a private mount namespace.
 
 Run `python3 tests/idtool-interop.py --upstream /path/to/zerotier-one` to cross-validate identities, signatures, and Moon and Planet templates. Pass `--rusttier-idtool target/debug/rusttier-idtool` to the Linux interop test to generate its Moon identity and signed definition with RustTier.
 

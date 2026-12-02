@@ -31,6 +31,7 @@ def interop_cases(upstream, relay, user, controller):
                    "secondary-recovery", "daemon-lifecycle", "bonding", "bonding-custom", "bonding-reload"):
         yield option, [*base, f"--{option}"]
     yield "daemon-user", [*base, "--daemon-user", user]
+    yield "legacy-tun", ["sh", "tests/linux-legacy-tun.sh", "--upstream", upstream]
     yield "underlay-addresses", [*base, "--underlay-addresses", "--underlay-family", "6"]
     for policy in ("broadcast", "balance-rr", "balance-xor", "balance-aware"):
         yield f"bonding-{policy}", [*base, "--bonding-policy", policy]
