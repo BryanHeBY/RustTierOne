@@ -33,6 +33,8 @@ async fn restores_membership_and_exposes_owned_client_status() {
         .await
         .unwrap();
     let node = runtime.handle();
+    let mut memberships = node.memberships();
+    assert!(memberships.borrow_and_update().contains(&network));
 
     let status = node.status().await.unwrap();
     assert_eq!(status.id, node.id());
@@ -58,6 +60,8 @@ async fn restores_membership_and_exposes_owned_client_status() {
     let port = node.frame_port(network).await.unwrap();
     assert_eq!(port.configuration().borrow().as_ref().unwrap().id, network);
     node.leave(network).await.unwrap();
+    memberships.changed().await.unwrap();
+    assert!(memberships.borrow().is_empty());
     runtime.shutdown().await.unwrap();
 
     let store = DirectoryStateStore::open(directory.path()).unwrap();
@@ -120,6 +124,10 @@ async fn membership_and_shutdown_continue_while_wire_send_is_pending() {
         node.join(network).await.unwrap();
         assert!(matches!(
             port.send(frame()).await,
+            Err(RuntimeError::PortClosed(id)) if id == network
+        ));
+        assert!(matches!(
+            port.multicast([0xff; 6], 0, false).await,
             Err(RuntimeError::PortClosed(id)) if id == network
         ));
 

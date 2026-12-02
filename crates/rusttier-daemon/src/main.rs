@@ -1,4 +1,5 @@
 mod control;
+mod tap;
 
 use std::error::Error;
 use std::fs;
@@ -27,11 +28,21 @@ struct Options {
     /// IPv4 address for the UDP socket.
     #[arg(long, default_value_t = Ipv4Addr::UNSPECIFIED)]
     bind: Ipv4Addr,
+    /// Run the node without creating Linux TAP interfaces.
+    #[arg(long)]
+    headless: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::parse();
+    if !options.headless {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/net/tun")
+            .map_err(|error| format!("could not open /dev/net/tun: {error}"))?;
+    }
     let store = DirectoryStateStore::open(&options.state_dir)?;
     let port_path = options.state_dir.join(PORT_FILE);
     match fs::remove_file(&port_path) {
@@ -48,8 +59,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut terminate = signal(SignalKind::terminate())?;
 
     let runtime = NodeRuntime::start(store, UdpTransport(udp), NodeOptions::default()).await?;
-    let app = control::router(runtime.handle(), &token, port);
+    let taps = tap::TapStates::default();
+    let app = control::router(runtime.handle(), &token, port, taps.clone());
     write_private(&port_path, port.to_string().as_bytes())?;
+    let tap_task = (!options.headless).then(|| tokio::spawn(tap::run(runtime.handle(), taps)));
 
     let server = axum::serve(http, app).with_graceful_shutdown(async move {
         tokio::select! {
@@ -58,6 +71,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
     let server_result = server.await;
+    if let Some(task) = tap_task {
+        task.abort();
+        let _ = task.await;
+    }
     let port_cleanup = fs::remove_file(&port_path);
     let node_shutdown = runtime.shutdown().await;
     server_result?;

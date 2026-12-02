@@ -1,0 +1,478 @@
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io::{self, IoSlice};
+use std::net::IpAddr;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use rusttier::{AddressPrefix, FramePort, NetworkConfig, NetworkStatus, NodeHandle, OwnedFrame};
+use tokio::task::{AbortHandle, JoinSet};
+use tun_rs::{AsyncDevice, DeviceBuilder, Layer};
+
+const HEADER_LEN: usize = 14;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TapState {
+    Ready(String),
+    Failed(i32),
+}
+
+#[derive(Clone, Default)]
+pub struct TapStates(Arc<RwLock<HashMap<u64, TapState>>>);
+
+impl TapStates {
+    pub fn get(&self, network: u64) -> Option<TapState> {
+        self.0.read().unwrap().get(&network).cloned()
+    }
+
+    fn set(&self, network: u64, state: TapState) {
+        self.0.write().unwrap().insert(network, state);
+    }
+
+    fn remove(&self, network: u64) {
+        self.0.write().unwrap().remove(&network);
+    }
+}
+
+pub async fn run(node: NodeHandle, states: TapStates) {
+    let mut membership = node.memberships();
+    let mut tasks = JoinSet::new();
+    let mut handles: HashMap<u64, AbortHandle> = HashMap::new();
+    loop {
+        let networks = membership.borrow_and_update().clone();
+        handles.retain(|network, task| {
+            if networks.contains(network) && !task.is_finished() {
+                return true;
+            }
+            task.abort();
+            states.remove(*network);
+            false
+        });
+        for network in networks {
+            handles.entry(network).or_insert_with(|| {
+                tasks.spawn(serve_network(node.clone(), network, states.clone()))
+            });
+        }
+        tokio::select! {
+            update = membership.changed() => {
+                if update.is_err() {
+                    return;
+                }
+            }
+            task = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = task && !error.is_cancelled() {
+                    eprintln!("rusttierd TAP worker failed: {error}");
+                }
+            }
+        }
+    }
+}
+
+async fn serve_network(node: NodeHandle, network: u64, states: TapStates) {
+    loop {
+        let result = match node.frame_port(network).await {
+            Ok(mut port) => run_port(&mut port, network, &states).await,
+            Err(error) => Err(io::Error::other(error)),
+        };
+        if let Err(error) = result {
+            let state = TapState::Failed(error.raw_os_error().unwrap_or(libc::EIO));
+            if states.get(network).as_ref() != Some(&state) {
+                eprintln!("rusttierd TAP for {network:016x}: {error}");
+            }
+            states.set(network, state);
+        } else {
+            states.remove(network);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+type MulticastGroup = ([u8; 6], u32);
+
+async fn run_port(port: &mut FramePort, network: u64, states: &TapStates) -> io::Result<()> {
+    let mut subscriptions = BTreeSet::new();
+    let result = bridge(port, network, states, &mut subscriptions).await;
+    for (mac, adi) in subscriptions {
+        let _ = port.multicast(mac, adi, false).await;
+    }
+    result
+}
+
+async fn bridge(
+    port: &mut FramePort,
+    network: u64,
+    states: &TapStates,
+    subscriptions: &mut BTreeSet<MulticastGroup>,
+) -> io::Result<()> {
+    let mut configuration = port.configuration();
+    let mut tap = None;
+    let mut buffer = vec![0; 65_536];
+    let mut scan = tokio::time::interval(Duration::from_secs(1));
+
+    loop {
+        let config = configuration.borrow_and_update().clone();
+        let Some(config) = config else { return Ok(()) };
+        if config.status != NetworkStatus::Ok {
+            tap = None;
+            states.remove(network);
+            sync_groups(port, subscriptions, BTreeSet::new()).await?;
+            if configuration.changed().await.is_err() {
+                return Ok(());
+            }
+            continue;
+        }
+        if tap.is_none() {
+            tap = Some(Tap::open(&config)?);
+        }
+        let tap = tap.as_mut().unwrap();
+        tap.apply(&config)?;
+        sync_groups(port, subscriptions, tap.groups()?).await?;
+        states.set(network, TapState::Ready(tap.name.clone()));
+
+        loop {
+            tokio::select! {
+                update = configuration.changed() => {
+                    if update.is_err() {
+                        return Ok(());
+                    }
+                    break;
+                }
+                size = tap.device.recv(&mut buffer) => {
+                    let size = size?;
+                    if size == 0 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    if size <= HEADER_LEN + usize::from(tap.mtu)
+                        && let Some(frame) = decode_frame(&buffer[..size])
+                    {
+                        port.send(frame).await.map_err(io::Error::other)?;
+                    }
+                }
+                frame = port.receive() => {
+                    let Some(frame) = frame else { return Ok(()) };
+                    if frame.payload.len() <= usize::from(tap.mtu) {
+                        tap.write(frame).await?;
+                    }
+                }
+                _ = scan.tick() => sync_groups(port, subscriptions, tap.groups()?).await?,
+            }
+        }
+    }
+}
+
+struct Tap {
+    device: AsyncDevice,
+    name: String,
+    mac: [u8; 6],
+    mtu: u16,
+    addresses: BTreeSet<(IpAddr, u8)>,
+}
+
+impl Tap {
+    fn open(config: &NetworkConfig) -> io::Result<Self> {
+        let mtu = validate_mtu(config.mtu)?;
+        let device = DeviceBuilder::new()
+            .layer(Layer::L2)
+            .name("rt%d")
+            .packet_information(false)
+            .mac_addr(config.mac)
+            .mtu(mtu)
+            .build_async()?;
+        let name = device.name()?;
+        Ok(Self {
+            device,
+            name,
+            mac: config.mac,
+            mtu,
+            addresses: BTreeSet::new(),
+        })
+    }
+
+    fn apply(&mut self, config: &NetworkConfig) -> io::Result<()> {
+        let mtu = validate_mtu(config.mtu)?;
+        if mtu != self.mtu {
+            self.device.set_mtu(mtu)?;
+            self.mtu = mtu;
+        }
+        if self.mac != config.mac {
+            self.device.enabled(false)?;
+            self.device.set_mac_address(config.mac)?;
+            self.device.enabled(true)?;
+            self.mac = config.mac;
+        }
+        let addresses = config
+            .assigned_addresses
+            .iter()
+            .filter(|prefix| allows_address(prefix))
+            .map(|prefix| (prefix.address, prefix.prefix_len))
+            .collect::<BTreeSet<_>>();
+        let removed_ips: BTreeSet<_> = self
+            .addresses
+            .difference(&addresses)
+            .map(|&(ip, _)| ip)
+            .collect();
+        for &ip in &removed_ips {
+            self.device.remove_address(ip)?;
+        }
+        for &(ip, prefix) in &addresses {
+            if self.addresses.contains(&(ip, prefix)) && !removed_ips.contains(&ip) {
+                continue;
+            }
+            match ip {
+                IpAddr::V4(ip) => self.device.add_address_v4(ip, prefix)?,
+                IpAddr::V6(ip) => self.device.add_address_v6(ip, prefix)?,
+            }
+        }
+        self.addresses = addresses;
+        Ok(())
+    }
+
+    async fn write(&self, frame: OwnedFrame) -> io::Result<()> {
+        let header = ethernet_header(&frame);
+        let buffers = [IoSlice::new(&header), IoSlice::new(&frame.payload)];
+        let size = self.device.send_vectored(&buffers).await?;
+        if size != header.len() + frame.payload.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    }
+
+    fn groups(&self) -> io::Result<BTreeSet<MulticastGroup>> {
+        let mut groups: BTreeSet<_> = self
+            .device
+            .addresses()?
+            .into_iter()
+            .map(resolution_group)
+            .collect();
+        if let Ok(entries) = fs::read_to_string("/proc/net/dev_mcast") {
+            groups.extend(device_groups(&entries, &self.name));
+        }
+        Ok(groups)
+    }
+}
+
+fn validate_mtu(mtu: u32) -> io::Result<u16> {
+    if !(1280..=10_000).contains(&mtu) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid ZeroTier MTU",
+        ));
+    }
+    Ok(mtu as u16)
+}
+
+fn allows_address(prefix: &AddressPrefix) -> bool {
+    match prefix.address {
+        IpAddr::V4(ip) => {
+            let network = u32::from(ip);
+            // Include private, shared, documentation, and benchmark ranges used by managed networks.
+            const RANGES: [([u8; 4], u8); 8] = [
+                ([10, 0, 0, 0], 8),
+                ([100, 64, 0, 0], 10),
+                ([172, 16, 0, 0], 12),
+                ([192, 0, 2, 0], 24),
+                ([192, 168, 0, 0], 16),
+                ([198, 18, 0, 0], 15),
+                ([198, 51, 100, 0], 24),
+                ([203, 0, 113, 0], 24),
+            ];
+            RANGES.into_iter().any(|(range, len)| {
+                let mask = u32::MAX << (32 - len);
+                prefix.prefix_len >= len && network & mask == u32::from_be_bytes(range)
+            })
+        }
+        IpAddr::V6(ip) => ip.is_unique_local() && prefix.prefix_len >= 7,
+    }
+}
+
+fn resolution_group(address: IpAddr) -> MulticastGroup {
+    match address {
+        IpAddr::V4(ip) => ([0xff; 6], u32::from(ip)),
+        IpAddr::V6(ip) => {
+            let octets = ip.octets();
+            ([0x33, 0x33, 0xff, octets[13], octets[14], octets[15]], 0)
+        }
+    }
+}
+
+fn device_groups(entries: &str, name: &str) -> impl Iterator<Item = MulticastGroup> {
+    entries.lines().filter_map(move |line| {
+        let mut fields = line.split_whitespace();
+        if fields.nth(1)? != name {
+            return None;
+        }
+        let mac = fields.nth(2)?;
+        if mac.len() != 12 || !mac.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let raw = u64::from_str_radix(mac, 16).ok()?.to_be_bytes();
+        Some((raw[2..].try_into().unwrap(), 0))
+    })
+}
+
+async fn sync_groups(
+    port: &FramePort,
+    subscribed: &mut BTreeSet<MulticastGroup>,
+    current: BTreeSet<MulticastGroup>,
+) -> io::Result<()> {
+    let removed: Vec<_> = subscribed.difference(&current).copied().collect();
+    for (mac, adi) in removed {
+        port.multicast(mac, adi, false)
+            .await
+            .map_err(io::Error::other)?;
+        subscribed.remove(&(mac, adi));
+    }
+    for (mac, adi) in current {
+        if !subscribed.contains(&(mac, adi)) {
+            port.multicast(mac, adi, true)
+                .await
+                .map_err(io::Error::other)?;
+            subscribed.insert((mac, adi));
+        }
+    }
+    Ok(())
+}
+
+fn decode_frame(bytes: &[u8]) -> Option<OwnedFrame> {
+    let (header, payload) = bytes.split_first_chunk::<HEADER_LEN>()?;
+    Some(OwnedFrame {
+        destination: header[..6].try_into().unwrap(),
+        source: header[6..12].try_into().unwrap(),
+        ether_type: u16::from_be_bytes([header[12], header[13]]),
+        vlan_id: 0,
+        payload: payload.to_vec(),
+    })
+}
+
+fn ethernet_header(frame: &OwnedFrame) -> [u8; HEADER_LEN] {
+    let mut header = [0; HEADER_LEN];
+    header[..6].copy_from_slice(&frame.destination);
+    header[6..12].copy_from_slice(&frame.source);
+    header[12..].copy_from_slice(&frame.ether_type.to_be_bytes());
+    header
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+    use std::future::pending;
+
+    use rusttier::{
+        DirectoryStateStore, IncomingPacket, NodeOptions, NodeRuntime, OutgoingPacket,
+        WireTransport,
+    };
+
+    use super::*;
+
+    #[test]
+    fn ethernet_framing_preserves_tagged_wire_bytes() {
+        let packet = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x81, 0, 0, 9, 0x86, 0xdd, 0x60,
+        ];
+        let frame = decode_frame(&packet).unwrap();
+        assert_eq!(frame.destination, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(frame.source, [6, 7, 8, 9, 10, 11]);
+        assert_eq!(frame.ether_type, 0x8100);
+        assert_eq!(frame.vlan_id, 0);
+        assert_eq!(ethernet_header(&frame), packet[..HEADER_LEN]);
+        assert_eq!(frame.payload, packet[HEADER_LEN..]);
+        assert!(decode_frame(&packet[..HEADER_LEN - 1]).is_none());
+    }
+
+    #[test]
+    fn address_and_multicast_inputs_match_linux_port_semantics() {
+        let address = |address: &str, prefix_len| AddressPrefix {
+            address: address.parse().unwrap(),
+            prefix_len,
+        };
+        assert!(allows_address(&address("10.12.34.56", 8)));
+        assert!(!allows_address(&address("10.12.34.56", 7)));
+        assert!(allows_address(&address("100.64.1.1", 24)));
+        assert!(allows_address(&address("fd12::12:3456", 64)));
+        assert!(!allows_address(&address("2001:4860::1", 64)));
+        assert!(!allows_address(&address("127.0.0.1", 32)));
+        assert_eq!(
+            resolution_group(address("10.12.34.56", 8).address),
+            ([0xff; 6], 0x0a0c2238)
+        );
+        assert_eq!(
+            resolution_group(address("fd12::12:3456", 64).address),
+            ([0x33, 0x33, 0xff, 0x12, 0x34, 0x56], 0)
+        );
+        let devices = "2 rt0 1 0 333300000001\n3 rt1 2 0 01005e000001\n2 rt0 1 0 +33300000001";
+        assert_eq!(
+            device_groups(devices, "rt0").collect::<Vec<_>>(),
+            [([0x33, 0x33, 0, 0, 0, 1], 0)]
+        );
+    }
+
+    struct Detached;
+
+    impl WireTransport for Detached {
+        async fn receive(&self, _: &mut [u8]) -> io::Result<IncomingPacket> {
+            pending().await
+        }
+
+        async fn send(&self, _: OutgoingPacket) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires /dev/net/tun and CAP_NET_ADMIN in an isolated Linux network namespace"]
+    async fn kernel_tap_follows_authorized_membership() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DirectoryStateStore::open(directory.path()).unwrap();
+        let runtime = NodeRuntime::start(store, Detached, NodeOptions::default())
+            .await
+            .unwrap();
+        let node = runtime.handle();
+        let states = TapStates::default();
+        let task = tokio::spawn(run(node.clone(), states.clone()));
+        let network = 0xff0a000000000001;
+
+        // The native core gives this ad-hoc network an IPv4 /8 and a 6plane address locally.
+        node.join(network).await.unwrap();
+        let name = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                match states.get(network) {
+                    Some(TapState::Ready(name)) => break name,
+                    Some(TapState::Failed(error)) => panic!("Linux TAP creation failed: {error}"),
+                    None => tokio::time::sleep(Duration::from_millis(25)).await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let interface = CString::new(name.as_str()).unwrap();
+        let interface_exists = || {
+            // SAFETY: The name is a valid NUL-terminated string for the duration of the call.
+            unsafe { libc::if_nametoindex(interface.as_ptr()) != 0 }
+        };
+        assert!(interface_exists());
+        let config = node.network(network).await.unwrap().unwrap();
+        let ipv4 = config
+            .assigned_addresses
+            .iter()
+            .find(|address| address.address.is_ipv4())
+            .unwrap();
+        let routes = fs::read_to_string("/proc/net/route").unwrap();
+        assert!(
+            routes
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(&name))
+        );
+        assert_eq!(ipv4.prefix_len, 8);
+
+        node.leave(network).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while interface_exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        runtime.shutdown().await.unwrap();
+        task.await.unwrap();
+    }
+}

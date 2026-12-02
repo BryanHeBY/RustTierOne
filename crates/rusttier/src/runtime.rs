@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -135,8 +135,8 @@ impl NodeRuntime {
                 })();
                 let _ = finished.send(result);
             })?;
-        let id = match started.await {
-            Ok(id) => id,
+        let ready = match started.await {
+            Ok(ready) => ready,
             Err(_) => {
                 return Err(done
                     .await
@@ -147,7 +147,8 @@ impl NodeRuntime {
         };
         Ok(Self {
             handle: NodeHandle {
-                id,
+                id: ready.id,
+                memberships: ready.memberships,
                 commands,
                 events: Arc::new(event_receiver),
             },
@@ -169,6 +170,7 @@ impl NodeRuntime {
 #[derive(Clone)]
 pub struct NodeHandle {
     id: NodeId,
+    memberships: watch::Receiver<BTreeSet<u64>>,
     commands: mpsc::Sender<Command>,
     events: Arc<broadcast::Receiver<RuntimeEvent>>,
 }
@@ -180,6 +182,11 @@ impl NodeHandle {
 
     pub fn events(&self) -> broadcast::Receiver<RuntimeEvent> {
         self.events.resubscribe()
+    }
+
+    /// Observe the current set of joined networks, including restored memberships.
+    pub fn memberships(&self) -> watch::Receiver<BTreeSet<u64>> {
+        self.memberships.clone()
     }
 
     pub async fn is_online(&self) -> Result<bool, RuntimeError> {
@@ -237,7 +244,7 @@ impl NodeHandle {
         adi: u32,
         subscribe: bool,
     ) -> Result<(), RuntimeError> {
-        self.request(|reply| Command::Multicast(network, mac, adi, subscribe, reply))
+        self.request(|reply| Command::Multicast(network, None, mac, adi, subscribe, reply))
             .await
     }
 
@@ -271,6 +278,27 @@ impl FramePort {
             .request(|reply| Command::Frame(self.network, self.port.token.clone(), frame, reply))
             .await
     }
+
+    /// Update a subscription only while this port still owns the network binding.
+    pub async fn multicast(
+        &self,
+        mac: [u8; 6],
+        adi: u32,
+        subscribe: bool,
+    ) -> Result<(), RuntimeError> {
+        self.node
+            .request(|reply| {
+                Command::Multicast(
+                    self.network,
+                    Some(self.port.token.clone()),
+                    mac,
+                    adi,
+                    subscribe,
+                    reply,
+                )
+            })
+            .await
+    }
 }
 
 type Reply<T> = oneshot::Sender<Result<T, RuntimeError>>;
@@ -286,7 +314,7 @@ enum Command {
     Orbit(u64, Option<u64>, Reply<()>),
     Deorbit(u64, Reply<()>),
     OpenPort(u64, Reply<PortChannels>),
-    Multicast(u64, [u8; 6], u32, bool, Reply<()>),
+    Multicast(u64, Option<Arc<()>>, [u8; 6], u32, bool, Reply<()>),
     Frame(u64, Arc<()>, OwnedFrame, Reply<()>),
 }
 
@@ -303,6 +331,11 @@ struct PortBinding {
 }
 
 type Ports = Rc<RefCell<HashMap<u64, PortBinding>>>;
+
+struct RuntimeReady {
+    id: NodeId,
+    memberships: watch::Receiver<BTreeSet<u64>>,
+}
 
 struct RuntimeHost {
     ports: Ports,
@@ -365,7 +398,7 @@ async fn run(
     options: NodeOptions,
     requests: mpsc::Receiver<Command>,
     stopped: oneshot::Receiver<()>,
-    ready: oneshot::Sender<NodeId>,
+    ready: oneshot::Sender<RuntimeReady>,
     events: broadcast::Sender<RuntimeEvent>,
 ) -> Result<(), RuntimeError> {
     let ports = Ports::default();
@@ -378,17 +411,24 @@ async fn run(
     let networks = store.remembered_networks()?;
     let moons = store.remembered_moons()?;
     let mut node = Node::with_host(store, host, options, unix_ms()?)?;
-    for network in networks {
+    for &network in &networks {
         node.join(network)?;
     }
     for moon in moons {
         node.orbit(moon, None)?;
     }
-    if ready.send(node.id()).is_err() {
+    let (memberships, current) = watch::channel(networks.into_iter().collect());
+    if ready
+        .send(RuntimeReady {
+            id: node.id(),
+            memberships: current,
+        })
+        .is_err()
+    {
         return Ok(());
     }
     tokio::select! {
-        result = drive(node, &transport, requests, ports) => result,
+        result = drive(node, &transport, requests, ports, memberships) => result,
         () = send_packets(&transport, packets, events) => Ok(()),
         _ = stopped => Ok(()),
     }
@@ -415,6 +455,7 @@ async fn drive(
     transport: &impl WireTransport,
     mut requests: mpsc::Receiver<Command>,
     ports: Ports,
+    memberships: watch::Sender<BTreeSet<u64>>,
 ) -> Result<(), RuntimeError> {
     let mut deadline = unix_ms()?;
     let mut buffer = vec![0; DATAGRAM_BUFFER];
@@ -432,7 +473,7 @@ async fn drive(
         tokio::select! {
             request = requests.recv() => {
                 let Some(request) = request else { return Ok(()) };
-                handle_command(request, &mut node, &ports, &mut deadline)?;
+                handle_command(request, &mut node, &ports, &memberships, &mut deadline)?;
             }
             packet = transport.receive(&mut buffer) => {
                 let packet = packet?;
@@ -450,6 +491,7 @@ fn handle_command(
     request: Command,
     node: &mut Node<impl StateStore>,
     ports: &Ports,
+    memberships: &watch::Sender<BTreeSet<u64>>,
     deadline: &mut i64,
 ) -> Result<(), RuntimeError> {
     match request {
@@ -463,10 +505,18 @@ fn handle_command(
             let _ = reply.send(node.peers().map_err(Into::into));
         }
         Command::Join(network, reply) => {
-            let _ = reply.send(node.join(network).map_err(Into::into));
+            let result = node.join(network);
+            if result.is_ok() {
+                memberships.send_if_modified(|members| members.insert(network));
+            }
+            let _ = reply.send(result.map_err(Into::into));
         }
         Command::Leave(network, reply) => {
-            let _ = reply.send(node.leave(network).map_err(Into::into));
+            let result = node.leave(network);
+            if result.is_ok() {
+                memberships.send_if_modified(|members| members.remove(&network));
+            }
+            let _ = reply.send(result.map_err(Into::into));
         }
         Command::Network(network, reply) => {
             let _ = reply.send(Ok(node.network(network)));
@@ -487,20 +537,20 @@ fn handle_command(
                 node.network(network),
             ));
         }
-        Command::Multicast(network, mac, adi, subscribe, reply) => {
-            let result = if subscribe {
+        Command::Multicast(network, token, mac, adi, subscribe, reply) => {
+            let result = if token.is_some_and(|token| !port_owns_network(ports, network, &token)) {
+                Err(RuntimeError::PortClosed(network))
+            } else if subscribe {
                 node.subscribe_multicast(network, mac, adi)
+                    .map_err(Into::into)
             } else {
                 node.unsubscribe_multicast(network, mac, adi)
+                    .map_err(Into::into)
             };
-            let _ = reply.send(result.map_err(Into::into));
+            let _ = reply.send(result);
         }
         Command::Frame(network, token, frame, reply) => {
-            let active = ports
-                .borrow()
-                .get(&network)
-                .is_some_and(|port| Arc::ptr_eq(&token, &port.token));
-            let result = if active {
+            let result = if port_owns_network(ports, network, &token) {
                 node.send_frame(unix_ms()?, network, frame.as_borrowed(), deadline)
                     .map_err(Into::into)
             } else {
@@ -513,6 +563,13 @@ fn handle_command(
         return Err(Error::Halted.into());
     }
     Ok(())
+}
+
+fn port_owns_network(ports: &Ports, network: u64, token: &Arc<()>) -> bool {
+    ports
+        .borrow()
+        .get(&network)
+        .is_some_and(|port| Arc::ptr_eq(token, &port.token))
 }
 
 fn open_port(

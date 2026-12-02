@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
+use crate::tap::{TapState, TapStates};
+
 type Result = std::result::Result<Json<Value>, StatusCode>;
 
 #[derive(Clone)]
@@ -21,9 +23,10 @@ struct Control {
     port: u16,
     version: (i32, i32, i32),
     membership: Arc<Mutex<()>>,
+    taps: TapStates,
 }
 
-pub fn router(node: NodeHandle, token: &str, port: u16) -> Router {
+pub fn router(node: NodeHandle, token: &str, port: u16, taps: TapStates) -> Router {
     Router::new()
         .route("/status", get(status))
         .route("/peer", get(peers))
@@ -43,6 +46,7 @@ pub fn router(node: NodeHandle, token: &str, port: u16) -> Router {
             port,
             version: rusttier::core_version(),
             membership: Arc::new(Mutex::new(())),
+            taps,
         })
 }
 
@@ -97,12 +101,15 @@ async fn peer(State(control): State<Control>, Path(id): Path<String>) -> Result 
 async fn networks(State(control): State<Control>) -> Result {
     let networks = control.node.networks().await.map_err(node_error)?;
     Ok(Json(Value::Array(
-        networks.into_iter().map(network_json).collect(),
+        networks
+            .into_iter()
+            .map(|network| network_json(network, &control.taps))
+            .collect(),
     )))
 }
 
 async fn network(State(control): State<Control>, Path(id): Path<String>) -> Result {
-    network_snapshot(&control.node, hex_id(&id, 16)?).await
+    network_snapshot(&control, hex_id(&id, 16)?).await
 }
 
 async fn join(State(control): State<Control>, Path(id): Path<String>, body: Bytes) -> Result {
@@ -118,7 +125,7 @@ async fn join(State(control): State<Control>, Path(id): Path<String>, body: Byte
     }
     let _membership = control.membership.lock().await;
     control.node.join(id).await.map_err(node_error)?;
-    network_snapshot(&control.node, id).await
+    network_snapshot(&control, id).await
 }
 
 async fn leave(State(control): State<Control>, Path(id): Path<String>) -> Result {
@@ -138,11 +145,13 @@ async fn leave(State(control): State<Control>, Path(id): Path<String>) -> Result
     }))
 }
 
-async fn network_snapshot(node: &NodeHandle, id: u64) -> Result {
-    node.network(id)
+async fn network_snapshot(control: &Control, id: u64) -> Result {
+    control
+        .node
+        .network(id)
         .await
         .map_err(node_error)?
-        .map(|config| Json(network_json(config)))
+        .map(|config| Json(network_json(config, &control.taps)))
         .ok_or(StatusCode::NOT_FOUND)
 }
 
@@ -158,8 +167,8 @@ fn node_error(error: rusttier::RuntimeError) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
 
-fn network_json(config: NetworkConfig) -> Value {
-    let status = match config.status {
+fn network_json(config: NetworkConfig, taps: &TapStates) -> Value {
+    let mut status = match config.status {
         NetworkStatus::RequestingConfiguration => "REQUESTING_CONFIGURATION",
         NetworkStatus::Ok => "OK",
         NetworkStatus::AccessDenied => "ACCESS_DENIED",
@@ -169,6 +178,18 @@ fn network_json(config: NetworkConfig) -> Value {
         NetworkStatus::AuthenticationRequired => "AUTHENTICATION_REQUIRED",
         NetworkStatus::Unknown(_) => "",
     };
+    let mut device = "-".to_owned();
+    let mut port_error = config.port_error;
+    if config.status == NetworkStatus::Ok {
+        match taps.get(config.id) {
+            Some(TapState::Ready(name)) => device = name,
+            Some(TapState::Failed(error)) => {
+                status = "PORT_ERROR";
+                port_error = error;
+            }
+            None => {}
+        }
+    }
     let [a, b, c, d, e, f] = config.mac;
     let mut value = json!({
         "id": format!("{:016x}", config.id),
@@ -181,9 +202,9 @@ fn network_json(config: NetworkConfig) -> Value {
         "dhcp": config.dhcp,
         "bridge": config.bridge,
         "broadcastEnabled": config.broadcast_enabled,
-        "portError": config.port_error,
+        "portError": port_error,
         "netconfRevision": config.revision,
-        "portDeviceName": "-",
+        "portDeviceName": device,
         "assignedAddresses": config.assigned_addresses.into_iter().map(prefix).collect::<Vec<_>>(),
         "routes": config.routes.into_iter().map(|route| json!({
             "target": prefix(route.target), "via": route.via, "flags": route.flags, "metric": route.metric,
@@ -296,7 +317,7 @@ mod tests {
             .await
             .unwrap();
         let node = runtime.handle();
-        let app = router(node.clone(), TOKEN, 9993);
+        let app = router(node.clone(), TOKEN, 9993, TapStates::default());
 
         for candidate in [None, Some("baaaaaaaaaaaaaaaaaaaaaaa")] {
             let mut request = Request::builder().method("POST").uri(NETWORK);

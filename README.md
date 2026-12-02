@@ -19,9 +19,11 @@ make -C "$build_dir" ZT_NONFREE=0 ZT_SSO_SUPPORTED=0 selftest
 "$build_dir/zerotier-selftest"
 ```
 
-## Headless node
+## Linux daemon
 
 `cargo run --bin rusttierd -- --state-dir ./node-state` starts a node with IPv4 UDP transport on port 9993 and a local HTTP API on `127.0.0.1:9993`. Use `--port 0` to pick the port automatically. The daemon stores the port in `zerotier-one.port` and the private authentication token in `authtoken.secret` in the state directory.
+
+The daemon uses `/dev/net/tun` and `CAP_NET_ADMIN` to create a Linux TAP interface for each authorized network. It installs private addresses and addresses in the shared, documentation, and benchmark IPv4 ranges. It also keeps the interface's multicast subscriptions in sync. The kernel creates connected routes for these addresses. Managed route and DNS configuration are still in development. Use `--headless` for control-only operation without host interfaces.
 
 In another terminal, use the Rust CLI with the same state directory.
 
@@ -30,7 +32,9 @@ cargo run --bin rusttierctl -- -D ./node-state info
 cargo run --bin rusttierctl -- -D ./node-state listnetworks --json
 ```
 
-Use `rusttierctl --help` for peer queries and membership commands. The ZeroTier One 1.16.2 CLI also supports `info`, `listpeers`, `listnetworks`, `join`, and `leave` against this daemon with `-D./node-state`. This mode runs without a host network interface. The HTTP API uses the `X-ZT1-Auth` header. OS network settings and the remaining management endpoints are still in development.
+Use `rusttierctl --help` for peer queries and membership commands. The ZeroTier One 1.16.2 CLI also supports `info`, `listpeers`, `listnetworks`, `join`, and `leave` against this daemon with `-D./node-state`. The HTTP API uses the `X-ZT1-Auth` header.
+
+Run `cargo test -p rusttier-daemon kernel_tap_follows_authorized_membership -- --ignored` in an isolated Linux network namespace with access to `/dev/net/tun` and `CAP_NET_ADMIN` to verify TAP creation, address configuration, and cleanup.
 
 ## License
 
