@@ -83,6 +83,7 @@ pub fn router(
     local: LocalManagement,
 ) -> Router {
     let browser = local.sso.clone().map(Sso::router).unwrap_or_default();
+    let membership_limit = DefaultBodyLimit::max(4096);
     Router::new()
         .route("/status", get(status))
         .route("/config", get(configuration))
@@ -101,14 +102,21 @@ pub fn router(
         .route("/moon", get(moons))
         .route(
             "/moon/{id}",
-            get(moon).post(orbit).put(orbit).delete(deorbit),
+            get(moon)
+                .post(orbit)
+                .put(orbit)
+                .delete(deorbit)
+                .layer(membership_limit),
         )
         .route("/network", get(networks))
         .route(
             "/network/{id}",
-            get(network).post(join).put(join).delete(leave),
+            get(network)
+                .post(join)
+                .put(join)
+                .delete(leave)
+                .layer(membership_limit),
         )
-        .layer(DefaultBodyLimit::max(4096))
         .layer(from_fn_with_state(
             Arc::<[u8]>::from(token.as_bytes()),
             authenticate,

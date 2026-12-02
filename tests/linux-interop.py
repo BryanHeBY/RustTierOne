@@ -3381,7 +3381,7 @@ def test_config_api(args, cleanup, rust, stock, info):
         return set()
 
     path = "/config/settings"
-    for node, binary in ((rust, args.rusttierd), (stock, args.upstream)):
+    for node, binary in ((stock, args.upstream), (rust, args.rusttierd)):
         until(f"{node.label} second UDP port", lambda: listen_ports(node) == {PORT, "10993"})
         if node.rust:
             [address, _] = node.request("info")["config"]["settings"]["listeningOn"][0].split("/")
@@ -3422,10 +3422,12 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
         if status != 200 or config["settings"]["allowSecondaryPort"] is not True:
             raise RuntimeError(f"{node.label} lost its initial config")
         posted = {"allowSecondaryPort": False, "extension": {"alpha": 1, "beta": 2}}
-        put = {"extension": {"beta": 3}}
+        assignments = {f"{0x1234567800 + index:010x}": "none" for index in range(512)}
+        put = {"extension": {"beta": 3}, "peerSpecificBonds": assignments}
         for method, body in (("POST", posted), ("PUT", put)):
-            if request(node, method, path, body) != [200, {}]:
-                raise RuntimeError(f"{node.label} failed the settings {method}")
+            status, _, response = local_http(node, method, path, body)
+            if status != 200 or json.loads(response) != {}:
+                raise RuntimeError(f"{node.label} failed the settings {method}: HTTP {status}")
         config["settings"].update(posted)
         config["settings"].update(put)
         file = node.home / "local.conf"
