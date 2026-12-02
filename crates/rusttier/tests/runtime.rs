@@ -159,6 +159,70 @@ async fn ip_port_releases_its_network_binding_with_a_sender_still_alive() {
 }
 
 #[tokio::test]
+async fn leaving_network_closes_ip_port_cleanly_and_allows_rebinding() {
+    let directory = tempfile::tempdir().unwrap();
+    let (tx, _outgoing) = mpsc::unbounded_channel();
+    let runtime = NodeRuntime::start(
+        DirectoryStateStore::open(directory.path()).unwrap(),
+        HeldEgress(tx),
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let node = runtime.handle();
+    let network = 0xff0a000000000c01;
+    let group = "239.66.33.44".parse().unwrap();
+    let subscription = MulticastSubscription {
+        mac: [1, 0, 0x5e, 0x42, 0x21, 0x2c],
+        adi: 0,
+    };
+    let joined = async || {
+        node.join(network).await.unwrap();
+        node.request_network_configuration(network).await.unwrap();
+        let port = node.ip_port(network).await.unwrap();
+        port.sender()
+            .set_multicast_groups(BTreeSet::from([group]))
+            .await
+            .unwrap();
+        port
+    };
+    let mut waiting_port = node.ip_port(network).await.unwrap();
+    node.leave(network).await.unwrap();
+    assert!(
+        timeout(Duration::from_secs(2), waiting_port.receive())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    waiting_port.shutdown().await.unwrap();
+    let mut port = joined().await;
+
+    for _ in 0..8 {
+        let sender = port.sender();
+        node.leave(network).await.unwrap();
+        assert!(port.configuration().borrow().is_none());
+        assert!(
+            timeout(Duration::from_secs(2), port.receive())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let replacement = joined().await;
+        assert_eq!(
+            sender.multicast(group, false).await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        port.shutdown().await.unwrap();
+        let config = node.network(network).await.unwrap().unwrap();
+        assert_eq!(config.status, NetworkStatus::Ok);
+        assert!(config.multicast_subscriptions.contains(&subscription));
+        port = replacement;
+    }
+    port.shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn ip_port_reloads_host_addresses_without_changing_controller_assignments() {
     let directory = tempfile::tempdir().unwrap();
     let (tx, _outgoing) = mpsc::unbounded_channel();

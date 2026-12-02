@@ -275,6 +275,8 @@ impl NodeHandle {
         self.request(|reply| Command::Join(network, reply)).await
     }
 
+    /// Leave the network and close its frame or IP port, including a port
+    /// opened in advance of joining.
     pub async fn leave(&self, network: u64) -> Result<(), RuntimeError> {
         self.request(|reply| Command::Leave(network, reply)).await
     }
@@ -645,17 +647,14 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
         operation: PortOperation,
         config: NetworkConfig,
     ) -> io::Result<()> {
-        let mut ports = self.ports.borrow_mut();
         match operation {
             PortOperation::Up | PortOperation::Update => {
-                if let Some(port) = ports.get(&config.id) {
+                if let Some(port) = self.ports.borrow().get(&config.id) {
                     update_configuration(port, Some(config));
                 }
             }
             PortOperation::Down | PortOperation::Destroy => {
-                if let Some(port) = ports.remove(&config.id) {
-                    update_configuration(&port, None);
-                }
+                close_port(&self.ports, config.id);
             }
         }
         Ok(())
@@ -854,6 +853,9 @@ fn handle_command(
         Command::Leave(network, reply) => {
             let result = node.leave(network);
             if result.is_ok() {
+                // There may be a host port even when the native node had no
+                // membership and left without issuing a destroy callback.
+                close_port(ports, network);
                 memberships.send_if_modified(|members| members.remove(&network));
                 multicast.remove(&network);
             }
@@ -1109,6 +1111,12 @@ fn update_configuration(port: &PortBinding, next: Option<NetworkConfig>) {
         *current = next;
         true
     });
+}
+
+fn close_port(ports: &Ports, network: u64) {
+    if let Some(port) = ports.borrow_mut().remove(&network) {
+        update_configuration(&port, None);
+    }
 }
 
 fn unix_ms() -> io::Result<i64> {

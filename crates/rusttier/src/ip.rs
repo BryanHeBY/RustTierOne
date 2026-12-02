@@ -92,6 +92,8 @@ impl IpPort {
 
     /// Read the next bare IPv4 or IPv6 packet. This can be canceled safely.
     /// Packets still queued after an MTU reduction must fit the current MTU.
+    /// Leaving the network closes this port. Open a new port to reuse the TUN
+    /// after joining again.
     pub async fn receive(&mut self) -> Option<Vec<u8>> {
         while let Some(packet) = self.incoming.recv().await {
             if ip_mtu_allows(self.configuration.borrow().as_ref(), packet.payload.len())
@@ -103,7 +105,8 @@ impl IpPort {
         None
     }
 
-    /// Release the multicast subscriptions and its frame port.
+    /// Release the multicast subscriptions and its frame port. This also
+    /// succeeds when leaving the network has already closed the port.
     pub async fn shutdown(self) -> Result<(), RuntimeError> {
         let _ = self.stop.send(());
         self.task.await.map_err(io::Error::other)?
@@ -369,17 +372,19 @@ async fn run(
                     Some(Command::Send(packet)) => adapter.send(packet, &port).await,
                     Some(Command::Multicast(address, subscribe, reply)) => {
                         if subscribe { adapter.groups.insert(address); } else { adapter.groups.remove(&address); }
-                        let _ = reply.send(adapter.sync_groups(&port).await.map_err(io::Error::other));
+                        let _ = reply.send(adapter.sync_groups(&port).await.map_err(runtime_io));
                     }
                     Some(Command::MulticastGroups(groups, reply)) => {
                         adapter.groups = groups;
-                        let _ = reply.send(adapter.sync_groups(&port).await.map_err(io::Error::other));
+                        let _ = reply.send(adapter.sync_groups(&port).await.map_err(runtime_io));
                     }
                     Some(Command::LocalAddresses(addresses, reply)) => {
                         local = addresses;
                         let link = Link::current(&mut configuration, local.as_deref());
                         if let Err(error) = adapter.configure(link, &port).await {
-                            let _ = reply.send(Err(io::Error::other(error.to_string())));
+                            if !matches!(error, RuntimeError::PortClosed(_)) {
+                                let _ = reply.send(Err(io::Error::other(error.to_string())));
+                            }
                             return Err(error);
                         }
                         let _ = reply.send(Ok(()));
@@ -394,8 +399,19 @@ async fn run(
             }
         }
     }.await;
+    // Leaving the network retires the frame port and its subscriptions in
+    // the node runtime. The adapter can first notice through an in-flight
+    // operation or through the closed frame channel.
+    if matches!(result, Err(RuntimeError::PortClosed(_))) {
+        return Ok(());
+    }
     for (mac, adi) in adapter.subscribed {
-        let _ = port.multicast(mac, adi, false).await;
+        if matches!(
+            port.multicast(mac, adi, false).await,
+            Err(RuntimeError::PortClosed(_))
+        ) {
+            break;
+        }
     }
     result
 }
@@ -728,6 +744,7 @@ async fn send_control(
 fn runtime_io(error: RuntimeError) -> io::Error {
     match error {
         RuntimeError::Io(error) => error,
+        RuntimeError::PortClosed(_) => io::Error::new(io::ErrorKind::BrokenPipe, error),
         other => io::Error::other(other),
     }
 }
