@@ -100,6 +100,8 @@ sh tests/upstream-selftest.sh /path/to/zerotier-one-1.16.2.tar.gz
 
 `cargo run --bin rusttierd -- --state-dir ./node-state` starts a node with IPv4 and IPv6 UDP transport on port 9993 and a local HTTP API on `127.0.0.1:9993` and `[::1]:9993` when IPv6 is available. It discovers underlay addresses and binds each UDP socket to its interface. Use `--bind <address>` to select a single local address or `--port 0` to pick the port automatically. The daemon stores the port in `zerotier-one.port` and the private authentication token in `authtoken.secret` in the state directory.
 
+The daemon trims surrounding spaces, tabs, line endings and NUL padding from existing management and metrics token files. It reads the original tokens in place, so clients can keep using the same credentials when switching from ZeroTier One.
+
 For scripts that invoke the daemon binary directly, `rusttierd -q <args>` runs the management CLI and `rusttierd -i <args>` runs the identity tool. Both accept the same arguments and return the same status as `rusttierctl` and `rusttier-idtool`.
 
 Automatic port selection retries when a candidate conflicts with a UDP socket, a management TCP listener, or a configured auxiliary port. The daemon keeps the selected sockets open before publishing the port.

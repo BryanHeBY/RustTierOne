@@ -556,6 +556,11 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
         raise RuntimeError("the original daemon did not leave a peer cache to migrate")
     if not all(entry.is_symlink() for entry in (moon_cache, network_cache, settings)):
         raise RuntimeError("the original daemon did not retain the state links for migration")
+    credentials = {}
+    for name in ("authtoken.secret", "metricstoken.secret"):
+        path = migrating.home / name
+        credentials[path] = b" \t" + path.read_bytes() + b" \t\r\n"
+        path.write_bytes(credentials[path])
     settings.rename(settings_alias)
     cased_cache.rename(cased_alias)
     cased_settings.rename(cased_settings_alias)
@@ -568,6 +573,13 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
         os.utime(entry, (old, old))
     migrating.rust, migrating.cli = True, rust_cli
     migrating.start(cleanup, args.rusttierd)
+    until("migrated daemon with padded token files", lambda: migrating.request("info"))
+    if local_http(migrating, "GET", "/status", token="metricstoken.secret", carrier="bearer")[0] != 401:
+        raise RuntimeError("the migrated metrics token gained management access")
+    if local_http(migrating, "GET", "/metrics", token="metricstoken.secret", carrier="bearer")[0] != 200:
+        raise RuntimeError("the migrated daemon did not accept the padded metrics token")
+    if any(path.read_bytes() != value for path, value in credentials.items()):
+        raise RuntimeError("migration rewrote the original token files")
     until("restored linked Moon definition", lambda: loaded_moon() == original_moon)
     restored_cased = until("restored membership from an uppercase filename", cased_membership)
     if any(entry.exists() for entry in expired_files):

@@ -468,7 +468,8 @@ fn read_auth_token(path: &Path) -> Result<Option<HeaderValue>, Box<dyn Error>> {
         }
         Err(error) => return Err(format!("could not read {}: {error}", path.display()).into()),
     };
-    let contents = contents.trim();
+    let contents =
+        contents.trim_matches(|character: char| character.is_whitespace() || character == '\0');
     if contents.is_empty() {
         return Ok(None);
     }
@@ -895,6 +896,17 @@ mod tests {
         ] {
             assert!(Options::try_parse_from(["rusttierctl", path]).is_err());
         }
+    }
+
+    #[test]
+    fn discovers_a_token_with_legacy_boundary_padding() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("authtoken.secret");
+        fs::write(&path, b" \0\ttest-token\r\n\0").unwrap();
+        assert_eq!(read_auth_token(&path).unwrap().unwrap(), "test-token");
+
+        fs::write(&path, b"test\0-token").unwrap();
+        assert!(read_auth_token(&path).is_err());
     }
 
     #[test]
