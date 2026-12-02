@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use rusttier::{
     DirectoryStateStore, IncomingPacket, NetworkStatus, NodeOptions, NodeRuntime, OutgoingPacket,
-    OwnedFrame, RuntimeError, WireTransport,
+    OwnedFrame, PeerRole, RuntimeError, StateKey, StateStore, WireTransport,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -17,9 +17,56 @@ impl WireTransport for HeldEgress {
     }
 
     async fn send(&self, packet: OutgoingPacket) -> io::Result<()> {
-        self.0.send(packet).unwrap();
+        let _ = self.0.send(packet);
         pending().await
     }
+}
+
+#[tokio::test]
+async fn restores_membership_and_exposes_owned_client_status() {
+    let directory = tempfile::tempdir().unwrap();
+    let (tx, _outgoing) = mpsc::unbounded_channel();
+    let network = 0x123456789a000001;
+    let mut store = DirectoryStateStore::open(directory.path()).unwrap();
+    store.save(StateKey::Network(network), Some(&[])).unwrap();
+    let runtime = NodeRuntime::start(store, HeldEgress(tx.clone()), NodeOptions::default())
+        .await
+        .unwrap();
+    let node = runtime.handle();
+
+    let status = node.status().await.unwrap();
+    assert_eq!(status.id, node.id());
+    assert!(
+        status
+            .public_identity
+            .starts_with(&format!("{}:0:", status.id))
+    );
+    assert!(!status.online);
+    assert!(
+        node.peers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|peer| peer.role == PeerRole::Planet)
+    );
+    let networks = node.networks().await.unwrap();
+    assert_eq!(networks.len(), 1);
+    assert_eq!(networks[0].id, network);
+    assert_eq!(networks[0].status, NetworkStatus::RequestingConfiguration);
+    assert!(networks[0].name.is_empty());
+    assert!(networks[0].assigned_addresses.is_empty());
+    let port = node.frame_port(network).await.unwrap();
+    assert_eq!(port.configuration().borrow().as_ref().unwrap().id, network);
+    node.leave(network).await.unwrap();
+    runtime.shutdown().await.unwrap();
+
+    let store = DirectoryStateStore::open(directory.path()).unwrap();
+    let runtime = NodeRuntime::start(store, HeldEgress(tx), NodeOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(runtime.handle().id(), status.id);
+    assert!(runtime.handle().networks().await.unwrap().is_empty());
+    runtime.shutdown().await.unwrap();
 }
 
 fn frame() -> OwnedFrame {

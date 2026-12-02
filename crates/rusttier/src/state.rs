@@ -38,6 +38,14 @@ pub trait StateStore {
 
     /// Persist a value, or delete the object if `value` is `None`.
     fn save(&mut self, key: StateKey, value: Option<&[u8]>) -> io::Result<()>;
+
+    fn remembered_networks(&mut self) -> io::Result<Vec<u64>> {
+        Ok(Vec::new())
+    }
+
+    fn remembered_moons(&mut self) -> io::Result<Vec<u64>> {
+        Ok(Vec::new())
+    }
 }
 
 /// On-disk storage using the ZeroTier One client's state file names.
@@ -101,6 +109,38 @@ impl StateStore for DirectoryStateStore {
         }
         File::open(parent)?.sync_all()
     }
+
+    fn remembered_networks(&mut self) -> io::Result<Vec<u64>> {
+        saved_ids(&self.root.join("networks.d"), ".conf")
+    }
+
+    fn remembered_moons(&mut self) -> io::Result<Vec<u64>> {
+        saved_ids(&self.root.join("moons.d"), ".moon")
+    }
+}
+
+fn saved_ids(directory: &Path, suffix: &str) -> io::Result<Vec<u64>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(suffix))
+            && stem.len() == 16
+            && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && entry.file_type()?.is_file()
+            && let Ok(id) = u64::from_str_radix(stem, 16)
+        {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
 fn create_private_directory(path: &Path) -> io::Result<()> {

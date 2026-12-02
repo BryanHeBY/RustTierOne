@@ -4,7 +4,74 @@ use std::net::{IpAddr, SocketAddr};
 
 use rusttier_sys as ffi;
 
-use crate::net;
+use crate::{NodeId, net};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerRole {
+    Leaf,
+    Moon,
+    Planet,
+    Unknown(u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerInfo {
+    pub id: NodeId,
+    pub version: Option<(u32, u32, u32)>,
+    pub latency_ms: Option<u32>,
+    pub role: PeerRole,
+    pub bonded: bool,
+    pub paths: Vec<PeerPath>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerPath {
+    pub remote: SocketAddr,
+    pub last_send: u64,
+    pub last_receive: u64,
+    pub local_socket: u64,
+    pub local_port: u16,
+    pub preferred: bool,
+    pub expired: bool,
+}
+
+impl PeerInfo {
+    pub(crate) fn from_native(peer: &ffi::ZT_Peer) -> Self {
+        let paths = &peer.paths;
+        Self {
+            id: NodeId(peer.address),
+            version: u32::try_from(peer.versionMajor).ok().and_then(|major| {
+                Some((
+                    major,
+                    peer.versionMinor.try_into().ok()?,
+                    peer.versionRev.try_into().ok()?,
+                ))
+            }),
+            latency_ms: peer.latency.try_into().ok(),
+            role: match peer.role {
+                ffi::ZT_PEER_ROLE_LEAF => PeerRole::Leaf,
+                ffi::ZT_PEER_ROLE_MOON => PeerRole::Moon,
+                ffi::ZT_PEER_ROLE_PLANET => PeerRole::Planet,
+                role => PeerRole::Unknown(role),
+            },
+            bonded: peer.isBonded,
+            paths: paths[..paths.len().min(peer.pathCount as usize)]
+                .iter()
+                .filter_map(|path| {
+                    Some(PeerPath {
+                        remote: net::from_native(&path.address)?,
+                        last_send: path.lastSend,
+                        last_receive: path.lastReceive,
+                        local_socket: path.localSocket,
+                        local_port: path.localPort,
+                        preferred: path.preferred != 0,
+                        expired: path.expired != 0,
+                    })
+                })
+                .collect(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NetworkStatus {

@@ -1,4 +1,4 @@
-use std::ffi::{c_int, c_uint, c_void};
+use std::ffi::{CStr, c_int, c_uint, c_void};
 use std::fmt;
 use std::io;
 use std::mem::MaybeUninit;
@@ -11,12 +11,12 @@ use rusttier_sys as ffi;
 
 use crate::host::{Detached, decode_mac, encode_mac};
 use crate::{
-    EthernetFrame, Host, NetworkConfig, NodeEvent, PortOperation, StateKey, StateStore, WirePacket,
-    net,
+    EthernetFrame, Host, NetworkConfig, NodeEvent, PeerInfo, PortOperation, StateKey, StateStore,
+    WirePacket, net,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct NodeId(u64);
+pub struct NodeId(pub(crate) u64);
 
 impl NodeId {
     pub fn as_u64(self) -> u64 {
@@ -36,6 +36,13 @@ pub struct NodeOptions {
     pub low_bandwidth_mode: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NodeStatus {
+    pub id: NodeId,
+    pub online: bool,
+    pub public_identity: String,
+}
+
 #[derive(Debug)]
 pub enum Error {
     Core(ffi::ZT_ResultCode),
@@ -44,6 +51,7 @@ pub enum Error {
     HostPanicked,
     Halted,
     PacketTooLarge,
+    QueryFailed,
 }
 
 impl fmt::Display for Error {
@@ -55,6 +63,7 @@ impl fmt::Display for Error {
             Self::HostPanicked => formatter.write_str("ZeroTier host callback panicked"),
             Self::Halted => formatter.write_str("ZeroTier node halted after a fatal error"),
             Self::PacketTooLarge => formatter.write_str("packet exceeds the native length field"),
+            Self::QueryFailed => formatter.write_str("ZeroTier core could not allocate a snapshot"),
         }
     }
 }
@@ -151,12 +160,34 @@ impl<S: StateStore> Node<S> {
     }
 
     pub fn is_online(&self) -> bool {
+        self.raw_status().online != 0
+    }
+
+    pub fn status(&self) -> NodeStatus {
+        let status = self.raw_status();
+        let public_identity = if status.publicIdentity.is_null() {
+            String::new()
+        } else {
+            // SAFETY: The public identity is NUL-terminated and remains valid
+            // for the lifetime of the node. Copy it into owned Rust storage.
+            unsafe { CStr::from_ptr(status.publicIdentity) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        NodeStatus {
+            id: NodeId(status.address),
+            online: status.online != 0,
+            public_identity,
+        }
+    }
+
+    fn raw_status(&self) -> ffi::ZT_NodeStatus {
         let mut status = MaybeUninit::<ffi::ZT_NodeStatus>::zeroed();
         // SAFETY: The node is live and status points at compatible storage.
         // The zeroed fallback represents false if native code leaves it alone.
         unsafe {
             ffi::ZT_Node_status(self.raw.as_ptr(), status.as_mut_ptr());
-            status.assume_init().online != 0
+            status.assume_init()
         }
     }
 
@@ -176,6 +207,20 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    pub fn orbit(&mut self, world: u64, seed: Option<u64>) -> Result<(), Error> {
+        self.call(|node| {
+            // SAFETY: The node is exclusively owned for this call.
+            unsafe { ffi::ZT_Node_orbit(node, ptr::null_mut(), world, seed.unwrap_or(0)) }
+        })
+    }
+
+    pub fn deorbit(&mut self, world: u64) -> Result<(), Error> {
+        self.call(|node| {
+            // SAFETY: The node is exclusively owned for this call.
+            unsafe { ffi::ZT_Node_deorbit(node, ptr::null_mut(), world) }
+        })
+    }
+
     pub fn network(&self, network: u64) -> Option<NetworkConfig> {
         // SAFETY: The query returns either null or an owned native allocation
         // valid until freeQueryResult. Conversion copies everything retained.
@@ -184,6 +229,34 @@ impl<S: StateStore> Node<S> {
             let config = NetworkConfig::from_native(raw.as_ref());
             ffi::ZT_Node_freeQueryResult(self.raw.as_ptr(), raw.as_ptr().cast());
             Some(config)
+        }
+    }
+
+    pub fn networks(&self) -> Result<Vec<NetworkConfig>, Error> {
+        // SAFETY: A successful C query owns a list and its initialized
+        // contiguous entries until freeQueryResult.
+        unsafe {
+            let raw =
+                NonNull::new(ffi::ZT_Node_networks(self.raw.as_ptr())).ok_or(Error::QueryFailed)?;
+            let list = raw.as_ref();
+            let entries = slice::from_raw_parts(list.networks, list.networkCount as usize);
+            let networks = entries.iter().map(NetworkConfig::from_native).collect();
+            ffi::ZT_Node_freeQueryResult(self.raw.as_ptr(), raw.as_ptr().cast());
+            Ok(networks)
+        }
+    }
+
+    pub fn peers(&self) -> Result<Vec<PeerInfo>, Error> {
+        // SAFETY: A successful C query owns a list and its initialized
+        // contiguous entries until freeQueryResult.
+        unsafe {
+            let raw =
+                NonNull::new(ffi::ZT_Node_peers(self.raw.as_ptr())).ok_or(Error::QueryFailed)?;
+            let list = raw.as_ref();
+            let entries = slice::from_raw_parts(list.peers, list.peerCount as usize);
+            let peers = entries.iter().map(PeerInfo::from_native).collect();
+            ffi::ZT_Node_freeQueryResult(self.raw.as_ptr(), raw.as_ptr().cast());
+            Ok(peers)
         }
     }
 

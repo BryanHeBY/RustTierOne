@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
-    Error, EthernetFrame, Host, NetworkConfig, Node, NodeEvent, NodeId, NodeOptions,
-    OutgoingPacket, PortOperation, StateStore, WirePacket, WireTransport,
+    Error, EthernetFrame, Host, NetworkConfig, Node, NodeEvent, NodeId, NodeOptions, NodeStatus,
+    OutgoingPacket, PeerInfo, PortOperation, StateStore, WirePacket, WireTransport,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -186,6 +186,14 @@ impl NodeHandle {
         self.request(Command::Online).await
     }
 
+    pub async fn status(&self) -> Result<NodeStatus, RuntimeError> {
+        self.request(Command::Status).await
+    }
+
+    pub async fn peers(&self) -> Result<Vec<PeerInfo>, RuntimeError> {
+        self.request(Command::Peers).await
+    }
+
     pub async fn join(&self, network: u64) -> Result<(), RuntimeError> {
         self.request(|reply| Command::Join(network, reply)).await
     }
@@ -196,6 +204,19 @@ impl NodeHandle {
 
     pub async fn network(&self, network: u64) -> Result<Option<NetworkConfig>, RuntimeError> {
         self.request(|reply| Command::Network(network, reply)).await
+    }
+
+    pub async fn networks(&self) -> Result<Vec<NetworkConfig>, RuntimeError> {
+        self.request(Command::Networks).await
+    }
+
+    pub async fn orbit(&self, world: u64, seed: Option<u64>) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::Orbit(world, seed, reply))
+            .await
+    }
+
+    pub async fn deorbit(&self, world: u64) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::Deorbit(world, reply)).await
     }
 
     pub async fn frame_port(&self, network: u64) -> Result<FramePort, RuntimeError> {
@@ -256,9 +277,14 @@ type Reply<T> = oneshot::Sender<Result<T, RuntimeError>>;
 
 enum Command {
     Online(Reply<bool>),
+    Status(Reply<NodeStatus>),
+    Peers(Reply<Vec<PeerInfo>>),
     Join(u64, Reply<()>),
     Leave(u64, Reply<()>),
     Network(u64, Reply<Option<NetworkConfig>>),
+    Networks(Reply<Vec<NetworkConfig>>),
+    Orbit(u64, Option<u64>, Reply<()>),
+    Deorbit(u64, Reply<()>),
     OpenPort(u64, Reply<PortChannels>),
     Multicast(u64, [u8; 6], u32, bool, Reply<()>),
     Frame(u64, Arc<()>, OwnedFrame, Reply<()>),
@@ -334,7 +360,7 @@ impl Host for RuntimeHost {
 }
 
 async fn run(
-    store: impl StateStore,
+    mut store: impl StateStore,
     transport: impl WireTransport,
     options: NodeOptions,
     requests: mpsc::Receiver<Command>,
@@ -349,7 +375,15 @@ async fn run(
         outgoing,
         events: events.clone(),
     };
-    let node = Node::with_host(store, host, options, unix_ms()?)?;
+    let networks = store.remembered_networks()?;
+    let moons = store.remembered_moons()?;
+    let mut node = Node::with_host(store, host, options, unix_ms()?)?;
+    for network in networks {
+        node.join(network)?;
+    }
+    for moon in moons {
+        node.orbit(moon, None)?;
+    }
     if ready.send(node.id()).is_err() {
         return Ok(());
     }
@@ -422,6 +456,12 @@ fn handle_command(
         Command::Online(reply) => {
             let _ = reply.send(Ok(node.is_online()));
         }
+        Command::Status(reply) => {
+            let _ = reply.send(Ok(node.status()));
+        }
+        Command::Peers(reply) => {
+            let _ = reply.send(node.peers().map_err(Into::into));
+        }
         Command::Join(network, reply) => {
             let _ = reply.send(node.join(network).map_err(Into::into));
         }
@@ -430,6 +470,15 @@ fn handle_command(
         }
         Command::Network(network, reply) => {
             let _ = reply.send(Ok(node.network(network)));
+        }
+        Command::Networks(reply) => {
+            let _ = reply.send(node.networks().map_err(Into::into));
+        }
+        Command::Orbit(world, seed, reply) => {
+            let _ = reply.send(node.orbit(world, seed).map_err(Into::into));
+        }
+        Command::Deorbit(world, reply) => {
+            let _ = reply.send(node.deorbit(world).map_err(Into::into));
         }
         Command::OpenPort(network, reply) => {
             let _ = reply.send(open_port(
