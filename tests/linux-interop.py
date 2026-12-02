@@ -2412,7 +2412,7 @@ def check_cli_versions(directory, args, stock_cli):
         raise RuntimeError("a version query created a state directory")
 
 
-def test_cli_compat(rust, stock, stock_cli, network, ports, info):
+def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
     for node, remote in ((rust, stock), (stock, rust)):
         native = [*node.prefix, stock_cli, f"-D{node.home}"]
         rust_cli = [*node.prefix, rust.cli, f"-D{node.home}"]
@@ -2520,6 +2520,17 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info):
         for command in ("join", "leave"):
             if run(*rust_cli, command, network).stdout != run(*native, command, network).stdout:
                 raise RuntimeError(f"{node.label} {command} text differs between clients")
+        world_id = f"{int(moon_id, 16):016x}"
+        moon = json.loads(run(*native, f"/moon/{moon_id}").stdout)
+        if moon.get("id") != world_id or json.loads(run(*rust_cli, "moon", world_id).stdout) != moon:
+            raise RuntimeError(f"{node.label} did not resolve the padded Moon ID")
+        if run(*rust_cli, "orbit", world_id, moon_id).stdout != run(*native, "orbit", moon_id, moon_id).stdout:
+            raise RuntimeError(f"{node.label} orbit text differs between clients")
+        if json.loads(run(*rust_cli, "-j", "orbit", world_id, moon_id).stdout) != moon:
+            raise RuntimeError(f"{node.label} did not return the Moon definition in JSON mode")
+        unused_moon = "0123456789" if moon_id != "0123456789" else "0123456788"
+        if run(*rust_cli, "deorbit", f"000000{unused_moon}").stdout != run(*native, "deorbit", unused_moon).stdout:
+            raise RuntimeError(f"{node.label} deorbit text differs between clients")
     print("Both CLIs matched peer, status, network, and membership text against Rust and stock daemons", flush=True)
     print("Both CLIs used the copied home token only when the state token was missing or empty", flush=True)
     print("Address selectors and both setting forms worked against Rust and stock daemons", flush=True)
@@ -4081,7 +4092,7 @@ def test(directory, args, cleanup, nodes):
         test_diagnostics(directory, rust, stock, stock_cli, info, network, ports[rust], rust_address)
         return
     if args.cli_compat:
-        test_cli_compat(rust, stock, stock_cli, network, ports, info)
+        test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id)
         return
     if args.config_api:
         test_config_api(args, cleanup, rust, stock, info)

@@ -224,6 +224,17 @@ fn moon_id(id: &str) -> Result<String, String> {
     }
 }
 
+fn moon_path(id: &str) -> String {
+    // The original management API takes a ten-digit ID, even though its
+    // JSON snapshots and Moon filenames represent it with sixteen digits.
+    let id = if id.len() == 16 && id.starts_with("000000") {
+        &id[6..]
+    } else {
+        id
+    };
+    format!("/moon/{id}")
+}
+
 fn interface_name(name: &str) -> Result<String, &'static str> {
     if name.is_empty()
         || matches!(name, "." | "..")
@@ -324,9 +335,9 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         Command::Join { id } | Command::Set { id, .. } => (Method::POST, format!("/network/{id}")),
         Command::Leave { id } => (Method::DELETE, format!("/network/{id}")),
         Command::ListMoons => (Method::GET, "/moon".into()),
-        Command::Moon { id } => (Method::GET, format!("/moon/{id}")),
-        Command::Orbit { id, .. } => (Method::POST, format!("/moon/{id}")),
-        Command::Deorbit { id } => (Method::DELETE, format!("/moon/{id}")),
+        Command::Moon { id } => (Method::GET, moon_path(id)),
+        Command::Orbit { id, .. } => (Method::POST, moon_path(id)),
+        Command::Deorbit { id } => (Method::DELETE, moon_path(id)),
     };
     let mut builder = Request::builder()
         .uri(format!("http://{address}{endpoint}"))
@@ -623,14 +634,9 @@ fn print_response(
             }
         }
         Command::Join { .. } => writeln!(out, "200 join OK")?,
-        Command::Orbit { id, .. } => {
-            if response["waiting"].as_bool() == Some(true) {
-                writeln!(out, "Waiting for Moon {id}")?;
-            } else {
-                writeln!(out, "Orbiting Moon {id}")?;
-            }
-        }
-        Command::Deorbit { id } => writeln!(out, "Deorbited Moon {id}")?,
+        Command::Orbit { seed: Some(_), .. } => writeln!(out, "200 orbit OK")?,
+        Command::Orbit { id, seed: None } => writeln!(out, "Orbiting Moon {id}")?,
+        Command::Deorbit { .. } => writeln!(out, "200 deorbit OK")?,
         Command::Leave { .. } => writeln!(out, "200 leave OK")?,
         Command::ApiPath(_)
         | Command::Dump { .. }
