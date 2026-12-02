@@ -25,7 +25,9 @@ pub use identity::Identity;
 pub use ip::{IpPort, IpSender};
 pub use metrics::{TransportMetrics, export_metrics};
 pub use moon::{Moon, MoonRoot, WORLD_KEY_SIZE, WorldSigningKey, WorldType, sign_world};
-pub use net::{MAX_PHYSICAL_PATHS, PhysicalPathConfig, is_global_underlay_address};
+pub use net::{
+    AddressScope, MAX_PHYSICAL_PATHS, PhysicalPathConfig, address_scope, is_global_underlay_address,
+};
 pub use node::{Error, Node, NodeId, NodeOptions, NodeStatus, TopologyStatus};
 pub use runtime::{
     FramePort, FrameSender, NodeHandle, NodeRuntime, OwnedFrame, RuntimeError, RuntimeEvent,

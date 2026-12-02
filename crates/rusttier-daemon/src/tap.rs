@@ -580,17 +580,18 @@ mod tests {
         tap.apply(&config, &policy).unwrap();
         tap.apply_routes(&config, &policy, false).await.unwrap();
         let routes = manager.list().await.unwrap();
-        let installed = |metric, routes: &[route_manager::Route]| {
+        let installed = |target: &str, routes: &[route_manager::Route]| {
+            let target: IpAddr = target.parse().unwrap();
             routes
                 .iter()
-                .any(|route| route.if_index() == Some(index) && route.metric() == Some(metric))
+                .any(|route| route.if_index() == Some(index) && route.destination() == target)
         };
         assert!(routes.iter().any(|route| route.if_index() == Some(index)
             && route.destination() == "192.168.229.0".parse::<IpAddr>().unwrap()
             && route.gateway() == Some("10.219.2.254".parse().unwrap())
-            && route.metric() == Some(71)));
-        assert!(installed(72, &routes));
-        assert!(!installed(73, &routes));
+            && route.metric() == Some(5000)));
+        assert!(installed("fd18:4321::", &routes));
+        assert!(!installed("8.8.8.0", &routes));
 
         let external = route_manager::Route::new("192.168.230.0".parse().unwrap(), 24)
             .with_table(libc::RT_TABLE_MAIN)
@@ -603,15 +604,15 @@ mod tests {
         let routes = manager.list().await.unwrap();
         assert!(routes.iter().any(|route| route.if_index() == Some(index)
             && route.gateway() == Some("10.219.2.253".parse().unwrap())
-            && route.metric() == Some(71)));
-        assert!(!installed(72, &routes));
-        assert!(installed(174, &routes));
+            && route.metric() == Some(5000)));
+        assert!(!installed("fd18:4321::", &routes));
+        assert!(installed("192.168.230.0", &routes));
 
         config.routes.clear();
         tap.apply_routes(&config, &policy, false).await.unwrap();
         let routes = manager.list().await.unwrap();
-        assert!(!installed(71, &routes));
-        assert!(installed(174, &routes));
+        assert!(!installed("192.168.229.0", &routes));
+        assert!(installed("192.168.230.0", &routes));
     }
 
     #[tokio::test]

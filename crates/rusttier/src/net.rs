@@ -37,6 +37,35 @@ pub fn is_global_underlay_address(address: SocketAddr) -> bool {
     unsafe { ffi::ZT_RustTier_isGlobalAddress(&to_native(address)) != 0 }
 }
 
+/// The address scopes used by the pinned ZeroTier protocol core.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AddressScope {
+    None,
+    Multicast,
+    Loopback,
+    PseudoPrivate,
+    Global,
+    LinkLocal,
+    Shared,
+    Private,
+}
+
+/// Classify an address as the original client does for managed IPs and routes.
+pub fn address_scope(address: IpAddr) -> AddressScope {
+    let address = to_native(SocketAddr::new(address, 0));
+    // SAFETY: The core reads an initialized socket address during the call.
+    match unsafe { ffi::ZT_RustTier_addressScope(&address) } {
+        ffi::ZT_RUSTTIER_ADDRESS_SCOPE_MULTICAST => AddressScope::Multicast,
+        ffi::ZT_RUSTTIER_ADDRESS_SCOPE_LOOPBACK => AddressScope::Loopback,
+        ffi::ZT_RUSTTIER_ADDRESS_SCOPE_PSEUDOPRIVATE => AddressScope::PseudoPrivate,
+        ffi::ZT_RUSTTIER_ADDRESS_SCOPE_GLOBAL => AddressScope::Global,
+        ffi::ZT_RUSTTIER_ADDRESS_SCOPE_LINK_LOCAL => AddressScope::LinkLocal,
+        ffi::ZT_RUSTTIER_ADDRESS_SCOPE_SHARED => AddressScope::Shared,
+        ffi::ZT_RUSTTIER_ADDRESS_SCOPE_PRIVATE => AddressScope::Private,
+        _ => AddressScope::None,
+    }
+}
+
 pub(crate) fn prefix_to_native(prefix: AddressPrefix) -> Option<ffi::sockaddr_storage> {
     let length = u32::from(prefix.prefix_len);
     let network = match prefix.address {
@@ -130,6 +159,30 @@ mod tests {
             SocketAddrV6::new("fe80::1".parse().unwrap(), 40123, 7, 3).into(),
         ] {
             assert_eq!(from_native(&to_native(address)), Some(address));
+        }
+    }
+
+    #[test]
+    fn classifies_addresses_with_zerotier_scopes() {
+        for (address, scope) in [
+            ("0.0.0.1", AddressScope::None),
+            ("239.1.1.1", AddressScope::Multicast),
+            ("127.0.0.42", AddressScope::Loopback),
+            ("25.1.2.3", AddressScope::PseudoPrivate),
+            ("240.0.0.1", AddressScope::PseudoPrivate),
+            ("192.0.0.1", AddressScope::Global),
+            ("192.0.2.1", AddressScope::Private),
+            ("100.64.0.1", AddressScope::Private),
+            ("169.254.1.1", AddressScope::LinkLocal),
+            ("::", AddressScope::None),
+            ("::ffff:127.0.0.42", AddressScope::Loopback),
+            ("fe80::1", AddressScope::Loopback),
+            ("fe80::2", AddressScope::LinkLocal),
+            ("ff02::1", AddressScope::Multicast),
+            ("fd82::1", AddressScope::Private),
+            ("2001:db8::1", AddressScope::Global),
+        ] {
+            assert_eq!(address_scope(address.parse().unwrap()), scope, "{address}");
         }
     }
 }

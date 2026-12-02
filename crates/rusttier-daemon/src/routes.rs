@@ -8,6 +8,9 @@ use rusttier::NetworkConfig;
 
 use crate::policy::NetworkPolicy;
 
+const GATEWAY_METRIC: u32 = 5000;
+const IPV6_DEFAULT_METRIC: u32 = 1024;
+
 pub struct ManagedRoutes {
     index: u32,
     manager: AsyncRouteManager,
@@ -149,23 +152,22 @@ fn desired_routes(
         if !targets.insert(target) {
             continue;
         }
-        let metric = if route.metric == 0 {
-            1024
-        } else {
-            u32::from(route.metric)
-        };
         let build = |target: IpNet| {
             let mut result = Route::new(target.addr(), target.prefix_len())
                 .with_if_index(index)
-                .with_table(libc::RT_TABLE_MAIN)
-                .with_metric(metric);
+                .with_table(libc::RT_TABLE_MAIN);
             // IPv6 addresses are initially tentative on a TAP. Let the kernel
             // select a usable source after duplicate address detection.
             if source.is_ipv4() {
                 result = result.with_pref_source(source);
             }
             if let Some(via) = via {
-                result = result.with_gateway(via);
+                // Follow the original Linux client's priority for routes
+                // through a peer so a matching physical LAN route wins.
+                result = result.with_gateway(via).with_metric(GATEWAY_METRIC);
+            } else if target.addr().is_ipv6() {
+                // Linux reports this priority when an IPv6 route omits it.
+                result = result.with_metric(IPV6_DEFAULT_METRIC);
             }
             result
         };

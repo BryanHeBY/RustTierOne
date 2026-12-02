@@ -1127,7 +1127,22 @@ enum ZT_ResultCode ZT_Node_deorbit(ZT_Node* node, void* tptr, uint64_t moonWorld
 
 int ZT_RustTier_isGlobalAddress(const struct sockaddr_storage* address)
 {
-	return address && ZeroTier::InetAddress(address).ipScope() == ZeroTier::InetAddress::IP_SCOPE_GLOBAL;
+	return ZT_RustTier_addressScope(address) == ZT_RUSTTIER_ADDRESS_SCOPE_GLOBAL;
+}
+
+enum ZT_RustTier_AddressScope ZT_RustTier_addressScope(const struct sockaddr_storage* address)
+{
+	using ZeroTier::InetAddress;
+	static_assert((int)InetAddress::IP_SCOPE_NONE == (int)ZT_RUSTTIER_ADDRESS_SCOPE_NONE);
+	static_assert((int)InetAddress::IP_SCOPE_MULTICAST == (int)ZT_RUSTTIER_ADDRESS_SCOPE_MULTICAST);
+	static_assert((int)InetAddress::IP_SCOPE_LOOPBACK == (int)ZT_RUSTTIER_ADDRESS_SCOPE_LOOPBACK);
+	static_assert((int)InetAddress::IP_SCOPE_PSEUDOPRIVATE == (int)ZT_RUSTTIER_ADDRESS_SCOPE_PSEUDOPRIVATE);
+	static_assert((int)InetAddress::IP_SCOPE_GLOBAL == (int)ZT_RUSTTIER_ADDRESS_SCOPE_GLOBAL);
+	static_assert((int)InetAddress::IP_SCOPE_LINK_LOCAL == (int)ZT_RUSTTIER_ADDRESS_SCOPE_LINK_LOCAL);
+	static_assert((int)InetAddress::IP_SCOPE_SHARED == (int)ZT_RUSTTIER_ADDRESS_SCOPE_SHARED);
+	static_assert((int)InetAddress::IP_SCOPE_PRIVATE == (int)ZT_RUSTTIER_ADDRESS_SCOPE_PRIVATE);
+
+	return address ? static_cast<ZT_RustTier_AddressScope>(InetAddress(address).ipScope()) : ZT_RUSTTIER_ADDRESS_SCOPE_NONE;
 }
 
 enum ZT_ResultCode ZT_RustTier_setBondingPolicy(ZT_Node* node, uint8_t policy, ZT_RustTier_SocketInfoFunction socketInfo)

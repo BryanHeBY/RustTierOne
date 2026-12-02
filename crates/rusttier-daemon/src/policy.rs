@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ipnet::IpNet;
+use rusttier::{AddressScope, address_scope};
 use serde::Deserialize;
 use tokio::sync::watch;
 
@@ -43,7 +43,6 @@ pub struct PolicyUpdate {
 
 impl NetworkPolicy {
     pub fn allows(&self, network: IpNet) -> bool {
-        let network = network.trunc();
         if !self.managed
             || (!self.whitelist.is_empty()
                 && !self
@@ -53,51 +52,16 @@ impl NetworkPolicy {
         {
             return false;
         }
-        if network.prefix_len() == 0 {
+        if network.prefix_len() == 0 && network.addr().is_unspecified() {
             return self.default_route;
         }
-        match network.addr() {
-            IpAddr::V4(addr) => {
-                let range_contains = |base, bits| {
-                    network.prefix_len() >= bits
-                        && (u32::from(addr) >> (32 - bits))
-                            == (u32::from(Ipv4Addr::from(base)) >> (32 - bits))
-                };
-                if addr.octets()[0] == 0
-                    || addr.is_loopback()
-                    || addr.is_link_local()
-                    || addr.is_multicast()
-                    || addr.octets()[0] == 255
-                {
-                    return false;
-                }
-                self.global
-                    || [
-                        ([10, 0, 0, 0], 8),
-                        ([100, 64, 0, 0], 10),
-                        ([172, 16, 0, 0], 12),
-                        ([192, 0, 2, 0], 24),
-                        ([192, 168, 0, 0], 16),
-                        ([198, 18, 0, 0], 15),
-                        ([198, 51, 100, 0], 24),
-                        ([203, 0, 113, 0], 24),
-                    ]
-                    .into_iter()
-                    .any(|(base, bits)| range_contains(base, bits))
-                    || (network.prefix_len() >= 8
-                        && matches!(addr.octets()[0], 6 | 11 | 21 | 22 | 25 | 26 | 28..=30 | 51 | 55 | 56 | 240..=254))
-            }
-            IpAddr::V6(addr) => {
-                if addr.is_unspecified()
-                    || addr.is_loopback()
-                    || addr.is_unicast_link_local()
-                    || addr.is_multicast()
-                    || addr.to_ipv4_mapped().is_some_and(|addr| addr.is_loopback())
-                {
-                    return false;
-                }
-                self.global || (addr.is_unique_local() && network.prefix_len() >= 7)
-            }
+        match address_scope(network.addr()) {
+            AddressScope::None
+            | AddressScope::Loopback
+            | AddressScope::LinkLocal
+            | AddressScope::Multicast => false,
+            AddressScope::Global => self.global,
+            AddressScope::Private | AddressScope::PseudoPrivate | AddressScope::Shared => true,
         }
     }
 
@@ -252,7 +216,8 @@ mod tests {
         let unrestricted = NetworkPolicy::default();
         let allows = |policy: &NetworkPolicy, cidr: &str| policy.allows(cidr.parse().unwrap());
         assert!(allows(&unrestricted, "10.12.34.56/8"));
-        assert!(!allows(&unrestricted, "10.12.34.56/7"));
+        assert!(allows(&unrestricted, "10.12.34.56/7"));
+        assert!(allows(&unrestricted, "240.0.0.0/4"));
         assert!(allows(&unrestricted, "100.64.1.1/24"));
         assert!(allows(&unrestricted, "fd12::12:3456/64"));
         assert!(!allows(&unrestricted, "2001:4860::1/64"));
@@ -271,6 +236,7 @@ mod tests {
         let policy = policies.get(id);
         assert!(allows(&policy, "10.0.0.0/9"));
         assert!(!allows(&policy, "192.168.50.0/24"));
+        assert!(!allows(&policy, "10.12.34.56/7"));
         assert!(allows(&policy, "fd12::/24"));
 
         policies

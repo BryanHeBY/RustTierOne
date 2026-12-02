@@ -450,7 +450,7 @@ def tcp_round_trip(source, destination, address, expected_peer=None):
         stop(server)
 
 
-def cached_network_config(network, node_id, addresses, default_gateways):
+def cached_network_config(network, node_id, addresses, default_gateways, *, managed_routes=()):
     # Minimal 1.16.2 local NetworkConfig dictionary. Only the client state in
     # the test namespace uses this fixture; no controller is needed to serve it.
     def encoded_address(address, prefix):
@@ -464,8 +464,13 @@ def cached_network_config(network, node_id, addresses, default_gateways):
         return value
 
     static_ips = b"".join(encoded_address(ip, prefix) for ip, prefix in addresses)
-    routes = b"".join(encoded_address(target, 0) + encoded_address(gateway, 0) + struct.pack("!HH", 0, 45)
-                      for target, gateway in default_gateways)
+    route_specs = [(target, 0, gateway) for target, gateway in default_gateways]
+    route_specs.extend(managed_routes)
+    routes = b"".join(
+        encoded_address(target, length) + (encoded_address(gateway, 0) if gateway else b"\0")
+        + struct.pack("!HH", 0, 45)
+        for target, length, gateway in route_specs
+    )
     values = {
         "v": b"7", "nwid": network.encode(), "id": node_id.encode(), "r": b"1",
         "ts": f"{time.time_ns() // 1_000_000:x}".encode(), "n": b"Exit-node fixture",
@@ -475,6 +480,128 @@ def cached_network_config(network, node_id, addresses, default_gateways):
     if routes:
         values["RT"] = routes
     return b"\n".join(key.encode() + b"=" + escaped(value) for key, value in values.items())
+
+
+def test_managed_scope(args, cleanup, idtool, rust, stock):
+    network = "abcde12345000001"
+    local_addresses = {"10.25.42.2": 7, "192.0.2.42": 24, "fd71:32::42": 64}
+    public_addresses = {"192.0.0.42": 24, "2001:db8:711::42": 64}
+    assigned = {
+        **local_addresses, **public_addresses,
+        "127.29.0.2": 24, "169.254.77.42": 24, "fe80::42": 64,
+    }
+    private_routes = {"240.0.0.0/4": "192.0.2.254", "198.18.0.0/15": "192.0.2.254",
+                      "198.51.100.0/24": None, "fd71:88::/64": "fd71:32::fe"}
+    global_routes = {"192.0.1.0/24": "192.0.2.254", "2001:db8:712::/48": "fd71:32::fe"}
+    route_specs = {
+        **private_routes, **global_routes,
+        "203.0.113.0/24": "192.0.2.42",  # Skip a gateway on the local node.
+        "192.0.2.0/24": "192.0.2.254",  # Keep the existing connected route.
+        "224.2.0.0/24": "192.0.2.254",
+    }
+    advertised_routes = []
+    for prefix, gateway in route_specs.items():
+        target = ipaddress.ip_network(prefix)
+        advertised_routes.append((str(target.network_address), target.prefixlen, gateway))
+
+    for node, binary in ((rust, args.rusttierd), (stock, args.upstream)):
+        public = node.home / "identity.public"
+        secret = node.home / "identity.secret"
+        run(idtool, "generate", secret, public)
+        secret.chmod(0o600)
+        node_id = public.read_text(encoding="ascii").split(":", 1)[0]
+        networks = node.home / "networks.d"
+        networks.mkdir()
+        (networks / f"{network}.conf").write_bytes(
+            cached_network_config(network, node_id, assigned.items(), [], managed_routes=advertised_routes))
+        file = networks / f"{network}.local.conf"
+        (node.home / "local.conf").write_text(json.dumps({"settings": {
+            "allowSecondaryPort": False, "allowTcpFallbackRelay": False, "portMappingEnabled": False,
+        }}), encoding="utf-8")
+        physical = f"node-{node.label}"
+        run(*node.prefix, "ip", "route", "add", "198.18.0.0/15", "dev", physical, "metric", "202")
+
+        def start():
+            node.start(cleanup, binary)
+            return until(f"{node.label} cached network TAP", lambda: next((
+                port["portDeviceName"] for port in node.request("listnetworks") or []
+                if port["nwid"] == network and port["status"] == "OK" and port["portDeviceName"] != "-"
+            ), None))
+
+        def kernel_state(device):
+            links = json.loads(run(*node.prefix, "ip", "-j", "address", "show", "dev", device).stdout)
+            addresses = {addr["local"]: addr["prefixlen"] for link in links for addr in link["addr_info"]
+                         if addr["local"] in assigned}
+            routes = {}
+            for family in ("-4", "-6"):
+                entries = json.loads(run(*node.prefix, "ip", family, "-j", "route", "show", "dev", device).stdout)
+                for route in entries:
+                    dst, gateway = route.get("dst"), route.get("gateway")
+                    if dst in route_specs and (dst != "192.0.2.0/24" or gateway):
+                        routes[dst] = gateway
+            return addresses, routes
+
+        def expect(description, device, addresses, routes):
+            expected = [(addresses, routes)]
+            if not node.rust and "198.51.100.0/24" in routes:
+                # A direct IPv4 route in the original client's Linux netlink
+                # path can be rejected even when the gateway routes install.
+                expected.append((addresses, {dst: gateway for dst, gateway in routes.items()
+                                             if dst != "198.51.100.0/24"}))
+            try:
+                until(f"{node.label} {description}", lambda: kernel_state(device) in expected, seconds=12)
+            except RuntimeError as error:
+                reported = (node.request("listnetworks") or [{}])[0].get("routes")
+                all_routes = [run(*node.prefix, "ip", family, "route", "show", "table", "all").stdout
+                              for family in ("-4", "-6")]
+                raise RuntimeError(f"{error}: expected {(addresses, routes)!r}, got {kernel_state(device)!r}; "
+                                   f"reported routes {reported!r}; kernel {all_routes!r}") from error
+
+        def refresh_after_tap_ready(device):
+            if node.rust:
+                return
+            # The original client's first route pass can run before Linux
+            # announces the new TAP and finishes IPv6 address setup.
+            def lookup_ready():
+                for gateway in ("192.0.2.254", "fd71:32::fe"):
+                    result = run(*node.prefix, "ip", "-j", "route", "get", gateway, check=False)
+                    if result.returncode != 0 or json.loads(result.stdout)[0]["dev"] != device:
+                        return False
+                return True
+
+            until(f"stock TAP {device} to reach configured gateways", lookup_ready)
+            if local_http(node, "PUT", f"/network/{network}", {})[0] != 200:
+                raise RuntimeError("the original client did not refresh managed routes")
+
+        device = start()
+        refresh_after_tap_ready(device)
+        expect("private routes and addresses", device, local_addresses, private_routes)
+        lookup = json.loads(run(*node.prefix, "ip", "-j", "route", "get", "198.18.22.1").stdout)[0]
+        if lookup.get("dev") != physical:
+            raise RuntimeError(f"{node.label} preferred the overlay over a matching physical LAN route")
+        node.command("set", network, "allowGlobal=true")
+        expect("opt-in global routes and addresses", device,
+               {**local_addresses, **public_addresses}, {**private_routes, **global_routes})
+        if not node.rust:
+            # The original TAP consults a one-second address cache on delete.
+            time.sleep(1.1)
+        node.command("set", network, "allowManaged=false")
+        expect("all managed routes and addresses removed", device, {}, {})
+        stop(node.process)
+
+        file.write_text("allowManaged=10.0.0.0/8,192.0.2.0/24,fd71:32::/64,fd71:88::/64,198.18.0.0/16,240.0.0.0/4\n"
+                        "allowGlobal=1\nallowDefault=0\nallowDNS=0\n", encoding="ascii")
+        device = start()
+        refresh_after_tap_ready(device)
+        addresses = {ip: length for ip, length in local_addresses.items() if length != 7}
+        routes = {prefix: private_routes[prefix] for prefix in ("240.0.0.0/4", "fd71:88::/64")}
+        expect("CIDR allowlist with whole-prefix containment", device, addresses, routes)
+        if node.rust:
+            node.command("set", network, "allowGlobal=false")
+            if not file.read_text(encoding="ascii").startswith("allowManaged=10.0.0.0/8,"):
+                raise RuntimeError("updating an unrelated setting discarded the allowlist")
+            expect("CIDR allowlist after an unrelated settings update", device, addresses, routes)
+    print("Both clients matched IPv4 and IPv6 managed scopes, CIDR containment and self-gateway filtering", flush=True)
 
 
 def install_cached_network(idtool, root, rust, stock, exit_routes=False):
@@ -2436,6 +2563,9 @@ def test(directory, args, cleanup, nodes):
     if args.web_app:
         test_web_app(args, cleanup, rust, stock, rust_address, stock_address, root_address)
         return
+    if args.managed_scope:
+        test_managed_scope(args, cleanup, idtool, rust, stock)
+        return
     if args.daemon_lifecycle:
         test_daemon_lifecycle(args, cleanup, rust, stock)
         return
@@ -2658,6 +2788,8 @@ def main():
     scenario.add_argument("--path-policy", action="store_true", help="test physical path filtering and peer hints")
     scenario.add_argument("--physical-paths", action="store_true",
                           help="test trustedpaths, per-prefix MTUs and bidirectional compatibility")
+    scenario.add_argument("--managed-scope", action="store_true",
+                          help="compare managed IP and route scopes against the original client")
     scenario.add_argument("--diagnostics", action="store_true",
                           help="test both CLIs' diagnostic exports against the daemons")
     scenario.add_argument("--multicore", action="store_true",
@@ -2724,6 +2856,8 @@ def main():
         parser.error("--metrics runs a separate test")
     if args.physical_paths and args.exit_node:
         parser.error("--physical-paths runs a separate test")
+    if args.managed_scope and args.exit_node:
+        parser.error("--managed-scope runs a separate test")
     if args.sso_controller and (args.underlay_family != 4 or args.exit_node):
         parser.error("--sso-controller requires an IPv4 underlay and runs separately")
     if args.sso_template and args.exit_node:

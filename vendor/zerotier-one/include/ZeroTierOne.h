@@ -2068,6 +2068,20 @@ ZT_SDK_API enum ZT_ResultCode ZT_RustTier_exportMetrics(const ZT_RustTier_Transp
 /** Returns whether an underlay address has global scope according to the core. */
 ZT_SDK_API int ZT_RustTier_isGlobalAddress(const struct sockaddr_storage* address);
 
+/** Address scopes used by the core for path selection and managed networks. */
+enum ZT_RustTier_AddressScope {
+	ZT_RUSTTIER_ADDRESS_SCOPE_NONE = 0,
+	ZT_RUSTTIER_ADDRESS_SCOPE_MULTICAST = 1,
+	ZT_RUSTTIER_ADDRESS_SCOPE_LOOPBACK = 2,
+	ZT_RUSTTIER_ADDRESS_SCOPE_PSEUDOPRIVATE = 3,
+	ZT_RUSTTIER_ADDRESS_SCOPE_GLOBAL = 4,
+	ZT_RUSTTIER_ADDRESS_SCOPE_LINK_LOCAL = 5,
+	ZT_RUSTTIER_ADDRESS_SCOPE_SHARED = 6,
+	ZT_RUSTTIER_ADDRESS_SCOPE_PRIVATE = 7
+};
+
+ZT_SDK_API enum ZT_RustTier_AddressScope ZT_RustTier_addressScope(const struct sockaddr_storage* address);
+
 /** Resolve a host-owned socket to a NUL-terminated interface name and local port. */
 typedef int (*ZT_RustTier_SocketInfoFunction)(void*, uint64_t, char[ZT_MAX_PHYSIFNAME], uint16_t*);
 
