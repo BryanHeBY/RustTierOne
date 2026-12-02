@@ -616,10 +616,17 @@ def install_cached_network(idtool, root, rust, stock, exit_routes=False):
             (node.home / "identity.secret").chmod(0o600)
         node_id = public.read_text(encoding="ascii").split(":", 1)[0]
         addresses = [(f"172.25.59.{host}", 24), (f"fd29:34::{host}", 64)]
-        routes = [("0.0.0.0", "172.25.59.1"), ("::", "fd29:34::1")] if exit_routes and node is rust else []
+        defaults = []
+        routes = []
+        if exit_routes and node is rust:
+            # The IPv4 gateway depends on a separate managed on-link route.
+            addresses[0] = (addresses[0][0], 32)
+            defaults = [("0.0.0.0", "172.25.59.1"), ("::", "fd29:34::1")]
+            routes = [("172.25.59.1", 32, None)]
         networks = node.home / "networks.d"
         networks.mkdir()
-        (networks / f"{network}.conf").write_bytes(cached_network_config(network, node_id, addresses, routes))
+        (networks / f"{network}.conf").write_bytes(
+            cached_network_config(network, node_id, addresses, defaults, managed_routes=routes))
     return network
 
 
@@ -651,6 +658,7 @@ def test_exit_node(cleanup, rust, stock, stock_namespace, network):
 
     if client_port["allowDefault"] or any(uses_tap(target) for target, _ in endpoints):
         raise RuntimeError("the client selected the exit before enabling allowDefault")
+    until("on-link IPv4 exit gateway", lambda: uses_tap("172.25.59.1"))
     rust.command("set", network, "allowDefault=true")
     for target, client in endpoints:
         until(f"exit route for {target}", lambda: uses_tap(target))
@@ -658,6 +666,8 @@ def test_exit_node(cleanup, rust, stock, stock_namespace, network):
         tcp_round_trip(rust, destination, target, expected_peer=client)
     rust.command("set", network, "allowDefault=false")
     until("exit route cleanup", lambda: not any(uses_tap(target) for target, _ in endpoints))
+    if not uses_tap("172.25.59.1"):
+        raise RuntimeError("disabling allowDefault removed the on-link gateway route")
     rust.command("set", network, "allowDefault=true")
     until("exit routes restored", lambda: all(uses_tap(target) for target, _ in endpoints))
     rust.command("leave", network)

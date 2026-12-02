@@ -622,24 +622,49 @@ mod tests {
         use route_manager::AsyncRouteManager;
 
         let mut config = route_fixture();
+        config.routes[0].via = Some("192.168.231.254".parse().unwrap());
+        config.routes.push(ManagedRoute {
+            target: prefix("192.168.231.0", 24),
+            via: None,
+            metric: 0,
+            flags: 0,
+        });
         let policy = NetworkPolicy::default();
         let mut tap = Tap::open(&config, &TapStates::default(), false).unwrap();
         let index = tap.device.if_index().unwrap();
         let mut manager = AsyncRouteManager::new().unwrap();
         tap.apply(&config, &policy).await.unwrap();
+        let source_route = route_manager::Route::new("fd18:4321::".parse().unwrap(), 64)
+            .with_source("fd18:1234::".parse().unwrap(), 64)
+            .with_if_index(index)
+            .with_metric(1024)
+            .with_table(libc::RT_TABLE_MAIN);
+        manager.add(&source_route).await.unwrap();
         tap.apply_routes(&config, &policy, false).await;
         let routes = manager.list().await.unwrap();
         let installed = |target: &str, routes: &[route_manager::Route]| {
             let target: IpAddr = target.parse().unwrap();
-            routes
-                .iter()
-                .any(|route| route.if_index() == Some(index) && route.destination() == target)
+            routes.iter().any(|route| {
+                route.if_index() == Some(index)
+                    && route.destination() == target
+                    && route.source_prefix() == 0
+            })
+        };
+        let source_route_present = |routes: &[route_manager::Route]| {
+            routes.iter().any(|route| {
+                route.if_index() == Some(index)
+                    && route.destination() == source_route.destination()
+                    && route.source() == source_route.source()
+                    && route.source_prefix() == source_route.source_prefix()
+            })
         };
         assert!(routes.iter().any(|route| route.if_index() == Some(index)
             && route.destination() == "192.168.229.0".parse::<IpAddr>().unwrap()
-            && route.gateway() == Some("10.219.2.254".parse().unwrap())
+            && route.gateway() == Some("192.168.231.254".parse().unwrap())
             && route.metric() == Some(5000)));
+        assert!(installed("192.168.231.0", &routes));
         assert!(installed("fd18:4321::", &routes));
+        assert!(source_route_present(&routes));
         assert!(!installed("8.8.8.0", &routes));
 
         let external = route_manager::Route::new("192.168.230.0".parse().unwrap(), 24)
@@ -647,21 +672,24 @@ mod tests {
             .with_if_index(index)
             .with_metric(174);
         manager.add(&external).await.unwrap();
-        config.routes[0].via = Some("10.219.2.253".parse().unwrap());
+        config.routes[0].via = Some("192.168.231.253".parse().unwrap());
         config.routes.remove(1);
         tap.apply_routes(&config, &policy, false).await;
         let routes = manager.list().await.unwrap();
         assert!(routes.iter().any(|route| route.if_index() == Some(index)
-            && route.gateway() == Some("10.219.2.253".parse().unwrap())
+            && route.gateway() == Some("192.168.231.253".parse().unwrap())
             && route.metric() == Some(5000)));
         assert!(!installed("fd18:4321::", &routes));
+        assert!(source_route_present(&routes));
         assert!(installed("192.168.230.0", &routes));
 
         config.routes.clear();
         tap.apply_routes(&config, &policy, false).await;
         let routes = manager.list().await.unwrap();
         assert!(!installed("192.168.229.0", &routes));
+        assert!(!installed("192.168.231.0", &routes));
         assert!(installed("192.168.230.0", &routes));
+        assert!(source_route_present(&routes));
     }
 
     fn ip(args: &[&str]) -> String {

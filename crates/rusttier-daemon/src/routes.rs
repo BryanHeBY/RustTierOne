@@ -3,9 +3,14 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
+use netlink_packet_route::route::{
+    RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
+};
+use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use route_manager::{AsyncRouteManager, Route};
 use rusttier::NetworkConfig;
 
+use crate::netlink;
 use crate::policy::NetworkPolicy;
 
 const GATEWAY_METRIC: u32 = 5000;
@@ -63,7 +68,7 @@ impl ManagedRoutes {
         while index < self.installed.len() {
             let route = &self.installed[index];
             if !wanted.contains(route) {
-                match self.manager.delete(route).await {
+                match change(self.index, route, false).await {
                     Ok(()) => {
                         self.installed.swap_remove(index);
                         continue;
@@ -81,13 +86,55 @@ impl ManagedRoutes {
             {
                 continue;
             }
-            match self.manager.add(route).await {
+            match change(self.index, route, true).await {
                 Ok(()) => self.installed.push(route.clone()),
                 Err(error) => failure = Some(format!("could not add {}: {error}", prefix(route))),
             }
         }
         failure
     }
+}
+
+async fn change(index: u32, route: &Route, add: bool) -> io::Result<()> {
+    let destination = route.destination();
+    let mut message = RouteMessage::default();
+    message.header.address_family = match destination {
+        IpAddr::V4(_) => AddressFamily::Inet,
+        IpAddr::V6(_) => AddressFamily::Inet6,
+    };
+    message.header.table = route.table();
+    message.header.kind = RouteType::Unicast;
+    message.header.protocol = RouteProtocol::Static;
+    // Linux needs link scope to validate a gateway reached through a direct IPv4 route.
+    message.header.scope = if destination.is_ipv4() && route.gateway().is_none() {
+        RouteScope::Link
+    } else {
+        RouteScope::Universe
+    };
+    message.header.destination_prefix_length = route.prefix();
+    message.attributes.extend([
+        RouteAttribute::Destination(destination.into()),
+        RouteAttribute::Oif(index),
+    ]);
+    if let Some(gateway) = route.gateway() {
+        message
+            .attributes
+            .push(RouteAttribute::Gateway(gateway.into()));
+    }
+    if let Some(source) = route.pref_source() {
+        message
+            .attributes
+            .push(RouteAttribute::PrefSource(source.into()));
+    }
+    if let Some(metric) = route.metric() {
+        message.attributes.push(RouteAttribute::Priority(metric));
+    }
+    let message = if add {
+        RouteNetlinkMessage::NewRoute(message)
+    } else {
+        RouteNetlinkMessage::DelRoute(message)
+    };
+    netlink::change(message, add).await
 }
 
 fn prefix(route: &Route) -> String {
@@ -102,6 +149,8 @@ fn same_route(actual: &Route, expected: &Route) -> bool {
         && actual.gateway() == expected.gateway()
         && actual.metric() == expected.metric()
         && actual.pref_source() == expected.pref_source()
+        && actual.source() == expected.source()
+        && actual.source_prefix() == expected.source_prefix()
         && actual.kind() == expected.kind()
 }
 

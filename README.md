@@ -62,6 +62,8 @@ A root launcher can pass `--user <account>` to run `rusttierd` under an existing
 
 The daemon uses ZeroTier's address scopes for `allowGlobal`. A comma-separated list of CIDRs in the per-network `allowManaged` file setting limits managed addresses and routes to prefixes contained in that list. Managed gateway routes use Linux metric 5000 so lower-metric physical routes with the same destination prefix retain priority. [ZeroTier One 1.16.2 managed network policy](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/service/OneService.cpp#L2997)
 
+The daemon installs directly reachable IPv4 prefixes with link scope before adding gateway routes. This lets a managed route reach a gateway through a separate on-link prefix, even when the TAP only has an IPv4 `/32`. Managed IPv6 routes can coexist with routes for the same destination that match a specific source prefix.
+
 RustTier periodically restores missing assigned addresses on its TAP. It removes managed addresses by address and prefix, and enables IPv4 secondary address promotion on the TAP when the kernel allows it. [Linux `promote_secondaries`](https://docs.kernel.org/networking/ip-sysctl.html)
 
 To migrate a local ZeroTier One state directory, stop the original daemon and start `rusttierd --state-dir <directory>`. RustTier checks whether the directory's PID identifies a running ZeroTier One process using that directory. The daemon uses the existing node identity, peer cache, network memberships, and local network settings. On Linux, it uses the original client's stable `zt…` names and honors available interface names recorded in `devicemap`. An occupied name is skipped. [ZeroTier network state files](https://docs.zerotier.com/config/#configuration-files)
@@ -164,7 +166,7 @@ The test creates a signed Moon and two clients in private Linux network namespac
 
 Run `python3 tests/idtool-interop.py --upstream /path/to/zerotier-one` to cross-validate identities, signatures, and Moon and Planet templates. Pass `--rusttier-idtool target/debug/rusttier-idtool` to the Linux interop test to generate its Moon identity and signed definition with RustTier.
 
-Pass `--exit-node` to also test IPv4 and IPv6 TCP forwarding through the upstream client. This case needs `sysctl`, restores a cached test network with managed default routes, and reaches a TCP server in a third private namespace. It verifies route cleanup after disabling `allowDefault` and after leaving the network.
+Pass `--exit-node` to also test IPv4 and IPv6 TCP forwarding through the upstream client. This case needs `sysctl`, restores a cached test network with managed default routes, and reaches a TCP server in a third private namespace. The IPv4 exit uses a separate managed on-link route to reach its gateway. The test verifies route cleanup after disabling `allowDefault` and after leaving the network.
 
 Run with `--managed-scope` to compare managed TAP addresses, gateway routes, and CIDR allowlists against the original daemon. This case also checks the priority of a matching physical LAN route.
 
