@@ -13,7 +13,7 @@ use crate::host::{Detached, decode_mac, encode_mac};
 use crate::{
     AddressPrefix, BondConfig, BondDetails, BondPolicy, EthernetFrame, Host, Moon, NetworkConfig,
     NodeEvent, PathFamily, PeerInfo, PhysicalPathConfig, PortOperation, StateKey, StateStore,
-    WirePacket, moon::collect_moon, net,
+    UserMessage, WirePacket, moon::collect_moon, net,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -239,6 +239,37 @@ impl<S: StateStore> Node<S> {
         self.call(|node| {
             // SAFETY: The node is exclusively owned for this call.
             unsafe { ffi::ZT_Node_leave(node, network, ptr::null_mut(), ptr::null_mut()) }
+        })
+    }
+
+    /// Submit a message to the ZeroTier node identified by `destination`.
+    /// This uses node-to-node transport without requiring a joined network.
+    /// Success means the core accepted the message for sending. Delivery is best effort.
+    /// An invalid destination or a message exceeding the native packet capacity is rejected.
+    pub fn send_user_message(
+        &mut self,
+        destination: u64,
+        type_id: u64,
+        message: &[u8],
+    ) -> Result<(), Error> {
+        let length = c_uint::try_from(message.len()).map_err(|_| Error::PacketTooLarge)?;
+        self.call(|node| {
+            // SAFETY: The node is exclusively owned and the payload lives for this call.
+            let accepted = unsafe {
+                ffi::ZT_Node_sendUserMessage(
+                    node,
+                    ptr::null_mut(),
+                    destination,
+                    type_id,
+                    message.as_ptr().cast(),
+                    length,
+                )
+            };
+            if accepted != 0 {
+                ffi::ZT_RESULT_OK
+            } else {
+                ffi::ZT_RESULT_ERROR_BAD_PARAMETER
+            }
         })
     }
 
@@ -933,8 +964,25 @@ unsafe extern "C" fn report_event<S: StateStore>(
     user: *mut c_void,
     _: *mut c_void,
     event: ffi::ZT_Event,
-    _: *const c_void,
+    metadata: *const c_void,
 ) {
+    // SAFETY: The user pointer owns the callback context until node deletion.
+    let callbacks = unsafe { &mut *user.cast::<Callbacks<S>>() };
+    if event == ffi::ZT_EVENT_USER_MESSAGE {
+        if !metadata.is_null() {
+            // SAFETY: This event carries a ZT_UserMessage and readable bytes for this callback.
+            let message = unsafe { &*metadata.cast::<ffi::ZT_UserMessage>() };
+            let bytes = unsafe { payload(message.data, message.length) };
+            callbacks.guard(|callbacks| {
+                callbacks.host.on_user_message(UserMessage {
+                    origin: NodeId(message.origin),
+                    type_id: message.typeId,
+                    payload: bytes,
+                });
+            });
+        }
+        return;
+    }
     let event = match event {
         ffi::ZT_EVENT_UP => NodeEvent::Up,
         ffi::ZT_EVENT_ONLINE => NodeEvent::Online,
@@ -943,8 +991,6 @@ unsafe extern "C" fn report_event<S: StateStore>(
         ffi::ZT_EVENT_FATAL_ERROR_IDENTITY_COLLISION => NodeEvent::IdentityCollision,
         _ => return,
     };
-    // SAFETY: The user pointer owns the callback context until node deletion.
-    let callbacks = unsafe { &mut *user.cast::<Callbacks<S>>() };
     callbacks.guard(|callbacks| {
         callbacks.host.on_event(event);
         if matches!(event, NodeEvent::IdentityCollision) {

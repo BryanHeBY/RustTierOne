@@ -302,6 +302,15 @@ pub enum NodeEvent {
     IdentityCollision,
 }
 
+/// An authenticated node-to-node application message. The sender may be any
+/// ZeroTier node that can reach this node. Applications enforce their own policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UserMessage<'a> {
+    pub origin: NodeId,
+    pub type_id: u64,
+    pub payload: &'a [u8],
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct WirePacket<'a> {
     /// Native socket identifier, with -1 selecting an available socket.
@@ -349,6 +358,8 @@ pub trait Host {
     -> io::Result<()>;
 
     fn on_event(&mut self, _event: NodeEvent) {}
+
+    fn on_user_message(&mut self, _message: UserMessage<'_>) {}
 
     /// Decide whether the core may learn or probe a physical path.
     fn allow_path(&mut self, _peer: Option<NodeId>, _socket: i64, _remote: SocketAddr) -> bool {

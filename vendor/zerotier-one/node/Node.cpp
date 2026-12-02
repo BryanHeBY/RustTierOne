@@ -712,15 +712,20 @@ void Node::clearLocalInterfaceAddresses()
 
 int Node::sendUserMessage(void* tptr, uint64_t dest, uint64_t typeId, const void* data, unsigned int len)
 {
+	const Address recipient(dest);
+	constexpr unsigned int maxPayload = ZT_PROTO_MAX_PACKET_LENGTH - ZT_PACKET_IDX_PAYLOAD - sizeof(typeId);
+	if (recipient.toInt() != dest || recipient.isReserved() || recipient == RR->identity.address() || len > maxPayload || (len && ! data)) {
+		return 0;
+	}
 	try {
-		if (RR->identity.address().toInt() != dest) {
-			Packet outp(Address(dest), RR->identity.address(), Packet::VERB_USER_MESSAGE);
-			outp.append(typeId);
+		Packet outp(recipient, RR->identity.address(), Packet::VERB_USER_MESSAGE);
+		outp.append(typeId);
+		if (len) {
 			outp.append(data, len);
-			outp.compress();
-			RR->sw->send(tptr, outp, true, 0, ZT_QOS_NO_FLOW);
-			return 1;
 		}
+		outp.compress();
+		RR->sw->send(tptr, outp, true, 0, ZT_QOS_NO_FLOW);
+		return 1;
 	}
 	catch (...) {
 	}

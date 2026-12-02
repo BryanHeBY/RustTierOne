@@ -10,6 +10,8 @@ The Linux `core` target uses the selected compiler flags, archiver, and `ranlib`
 
 The core initializes complete C ABI network and peer snapshots so Rust can safely convert fixed-size strings and arrays. Network snapshots respect the multicast array's capacity and return null on allocation failure.
 
+User message submission validates the node address and packet capacity before appending the payload. An empty message requires no payload pointer.
+
 The core initializes the network SSO version and updates the authentication URL before notifying host callbacks. A fresh authentication challenge clears the previous expiration time and, for version 1, clears any earlier legacy URL.
 
 `ZT_RustTier_queryMoons` visits borrowed snapshots of the core's loaded Moon definitions. The existing world parser, signature verification, orbit, and deorbit logic supply the data.

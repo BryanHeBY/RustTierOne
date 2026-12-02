@@ -32,6 +32,8 @@ With a musl GCC toolchain, configure its toolchain prefix, linker, and headers a
 
 The `rusttier` crate provides a single-owner native node and an async `NodeRuntime`. The caller supplies a `WireTransport` and a state store. A `FramePort` delivers Ethernet frames and network configuration updates for a joined network.
 
+For direct application messages, call `NodeHandle::send_user_message` with a destination node ID, a 64-bit application type, and a byte payload. Subscribe through `NodeHandle::events` for `RuntimeEvent::UserMessage`. Synchronous hosts receive the same data through `Host::on_user_message`. The core authenticates the origin, and applications decide which nodes and message types to accept. Messages are best effort and use ZeroTier node addresses independently of virtual network membership.
+
 Hosts with an existing L3 TUN can open an `IpPort` with `NodeHandle::ip_port`. It resolves IPv4 neighbors with ARP and IPv6 neighbors with NDP. Clone its `IpSender` for the TUN read loop and call `enqueue` with each packet and its optional next hop. This keeps the read loop moving while the port resolves a neighbor. Use `IpPort::receive` to write packets back to the TUN. The caller still owns the device, routes, DNS, and physical UDP sockets. The [TUN host example](crates/rusttier/examples/tun-client.rs) uses a caller-supplied Tokio UDP socket and a Linux TUN.
 
 `FramePort` and `IpPort` deliver traffic only while the network configuration reports `OK`. Losing authorization invalidates packets queued by either port, including those waiting for neighbor resolution. The same port can resume traffic when the controller authorizes the network again.

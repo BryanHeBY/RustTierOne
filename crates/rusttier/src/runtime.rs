@@ -15,7 +15,7 @@ use crate::{
     AddressPrefix, BondConfig, BondPolicy, Error, EthernetFrame, Host, IpPort, Moon, NetworkConfig,
     NetworkStatus, Node, NodeEvent, NodeId, NodeOptions, NodeStatus, OutgoingPacket, PathFamily,
     PeerInfo, PhysicalPathConfig, PortOperation, SocketInfo, StateStore, TopologyStatus,
-    WirePacket, WireTransport,
+    UserMessage, WirePacket, WireTransport,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -69,6 +69,12 @@ impl From<io::Error> for RuntimeError {
 #[derive(Clone, Debug)]
 pub enum RuntimeEvent {
     Node(NodeEvent),
+    /// An application message from another ZeroTier node.
+    UserMessage {
+        origin: NodeId,
+        type_id: u64,
+        payload: Vec<u8>,
+    },
     TransmitFailed {
         remote: SocketAddr,
         kind: io::ErrorKind,
@@ -263,6 +269,18 @@ impl NodeHandle {
 
     pub async fn leave(&self, network: u64) -> Result<(), RuntimeError> {
         self.request(|reply| Command::Leave(network, reply)).await
+    }
+
+    /// Submit a best-effort application message. Subscribe with [`Self::events`] to receive
+    /// [`RuntimeEvent::UserMessage`] events. See [`Node::send_user_message`] for send semantics.
+    pub async fn send_user_message(
+        &self,
+        destination: u64,
+        type_id: u64,
+        payload: Vec<u8>,
+    ) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::SendUserMessage(destination, type_id, payload, reply))
+            .await
     }
 
     pub async fn request_network_configuration(&self, network: u64) -> Result<(), RuntimeError> {
@@ -473,6 +491,7 @@ enum Command {
     Peers(Reply<Vec<PeerInfo>>),
     Join(u64, Reply<()>),
     Leave(u64, Reply<()>),
+    SendUserMessage(u64, u64, Vec<u8>, Reply<()>),
     RequestConfiguration(u64, Reply<()>),
     ConfigureLocal(
         NodeOptions,
@@ -582,6 +601,14 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
 
     fn on_event(&mut self, event: NodeEvent) {
         let _ = self.events.send(RuntimeEvent::Node(event));
+    }
+
+    fn on_user_message(&mut self, message: UserMessage<'_>) {
+        let _ = self.events.send(RuntimeEvent::UserMessage {
+            origin: message.origin,
+            type_id: message.type_id,
+            payload: message.payload.to_vec(),
+        });
     }
 
     fn allow_path(&mut self, peer: Option<NodeId>, socket: i64, remote: SocketAddr) -> bool {
@@ -750,6 +777,12 @@ fn handle_command(
             }
             let _ = reply.send(result.map_err(Into::into));
         }
+        Command::SendUserMessage(destination, type_id, payload, reply) => {
+            let _ = reply.send(
+                node.send_user_message(destination, type_id, &payload)
+                    .map_err(Into::into),
+            );
+        }
         Command::Network(network, reply) => {
             let _ = reply.send(Ok(node.network(network)));
         }
@@ -905,6 +938,9 @@ fn unix_ms() -> io::Result<i64> {
         .try_into()
         .map_err(io::Error::other)
 }
+
+#[cfg(test)]
+mod user_message_tests;
 
 #[cfg(test)]
 mod tests {
