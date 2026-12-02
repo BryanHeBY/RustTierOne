@@ -1,5 +1,5 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,6 +37,16 @@ impl StateKey {
 /// [`StateKey::IdentitySecret`] must restrict access to it.
 pub trait StateStore {
     fn load(&mut self, key: StateKey) -> io::Result<Option<Vec<u8>>>;
+
+    /// Load up to `limit` bytes of an object. Storage backends can override
+    /// this to limit reads before allocating memory.
+    fn load_prefix(&mut self, key: StateKey, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        let mut value = self.load(key)?;
+        if let Some(bytes) = &mut value {
+            bytes.truncate(limit);
+        }
+        Ok(value)
+    }
 
     /// Persist a value, or delete the object if `value` is `None`.
     fn save(&mut self, key: StateKey, value: Option<&[u8]>) -> io::Result<()>;
@@ -201,18 +211,22 @@ impl DirectoryStateStore {
 
 impl StateStore for DirectoryStateStore {
     fn load(&mut self, key: StateKey) -> io::Result<Option<Vec<u8>>> {
+        self.load_prefix(key, usize::MAX)
+    }
+
+    fn load_prefix(&mut self, key: StateKey, limit: usize) -> io::Result<Option<Vec<u8>>> {
         let _peers = matches!(key, StateKey::Peer(_))
             .then(|| self.lock_peer_cache())
             .transpose()?;
         let canonical = self.path(key);
-        if let Some(value) = read_if_exists(&canonical)? {
+        if let Some(value) = read_prefix(&canonical, limit)? {
             return Ok(Some(value));
         }
         for path in self.alternate_paths(key, &canonical)? {
             if matches!(key, StateKey::Network(_) | StateKey::Moon(_)) && !path.is_file() {
                 continue;
             }
-            if let Some(value) = read_if_exists(&path)? {
+            if let Some(value) = read_prefix(&path, limit)? {
                 return Ok(Some(value));
             }
         }
@@ -257,9 +271,13 @@ impl StateStore for DirectoryStateStore {
     }
 }
 
-fn read_if_exists(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(value) => Ok(Some(value)),
+fn read_prefix(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    match File::open(path) {
+        Ok(file) => {
+            let mut value = Vec::new();
+            file.take(limit as u64).read_to_end(&mut value)?;
+            Ok(Some(value))
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }

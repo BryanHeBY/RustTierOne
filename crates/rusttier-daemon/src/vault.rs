@@ -352,13 +352,17 @@ pub struct SessionStore {
 
 impl StateStore for SessionStore {
     fn load(&mut self, key: StateKey) -> io::Result<Option<Vec<u8>>> {
+        self.load_prefix(key, usize::MAX)
+    }
+
+    fn load_prefix(&mut self, key: StateKey, limit: usize) -> io::Result<Option<Vec<u8>>> {
         match self
             .identity
             .as_ref()
             .and_then(|identity| identity.bytes(key))
         {
-            Some(bytes) => Ok(Some(bytes.to_vec())),
-            None => self.disk.load(key),
+            Some(bytes) => Ok(Some(bytes[..bytes.len().min(limit)].to_vec())),
+            None => self.disk.load_prefix(key, limit),
         }
     }
 

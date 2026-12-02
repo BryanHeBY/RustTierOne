@@ -564,6 +564,10 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     settings.rename(settings_alias)
     cased_cache.rename(cased_alias)
     cased_settings.rename(cased_settings_alias)
+    for cache in (cased_alias, moon_cache, migrating.home / "planet"):
+        # Keep the original payload and pad beyond the native read capacity.
+        with cache.open("r+b") as file:
+            file.truncate(1024 * 1024)
 
     expired_files = [peer_cache.parent / name for name in ("123456789a.peer", "123456789b")]
     unrelated = peer_cache.parent / "migration-notes"
@@ -580,13 +584,16 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
         raise RuntimeError("the migrated daemon did not accept the padded metrics token")
     if any(path.read_bytes() != value for path, value in credentials.items()):
         raise RuntimeError("migration rewrote the original token files")
+    if any(migrating.request("info")[field] != original[field]
+           for field in ("planetWorldId", "planetWorldTimestamp")):
+        raise RuntimeError("migration changed the saved Planet")
     until("restored linked Moon definition", lambda: loaded_moon() == original_moon)
     restored_cased = until("restored membership from an uppercase filename", cased_membership)
     if any(entry.exists() for entry in expired_files):
         raise RuntimeError("the migrating daemon kept expired peer cache files")
     if not peer_cache.is_file() or unrelated.read_bytes() != b"test fixture":
         raise RuntimeError("peer cache pruning removed fresh cached state or unrelated files")
-    print("Migration preserved the current peer cache and retired expired caches in both formats", flush=True)
+    print("Migration recovered the padded network, Moon, and Planet files and pruned expired peer caches", flush=True)
     check_interface(restored_port(), legacy)
     if migrating.request("info")["address"] != original["address"]:
         raise RuntimeError("migration changed the ZeroTier node identity")

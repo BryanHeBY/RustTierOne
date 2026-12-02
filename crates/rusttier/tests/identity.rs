@@ -228,6 +228,56 @@ fn failed_identity_read_never_writes_replacement_state() {
     assert_eq!(store.saved, 0);
 }
 
+#[test]
+fn oversized_caches_do_not_prevent_recovering_node_and_network_state() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = DirectoryStateStore::open(home.path()).unwrap();
+    let network = 0x123456789a000001;
+    let moon = 0x123456789a;
+    let oversized = vec![0; 1024 * 1024];
+    for key in [
+        StateKey::Planet,
+        StateKey::Moon(moon),
+        StateKey::Network(network),
+    ] {
+        store.save(key, Some(&oversized)).unwrap();
+    }
+
+    let mut node = Node::with_host(
+        store,
+        RecordingHost(Rc::default()),
+        NodeOptions::default(),
+        now_ms(),
+    )
+    .unwrap();
+    assert_ne!(node.topology_status().unwrap().planet_world_id, 0);
+    node.orbit(moon, None).unwrap();
+    assert!(node.moons().unwrap().is_empty());
+    node.join(network).unwrap();
+    assert_eq!(
+        node.network(network).unwrap().status,
+        NetworkStatus::RequestingConfiguration
+    );
+}
+
+#[test]
+fn oversized_private_identity_is_rejected_without_replacement() {
+    let home = tempfile::tempdir().unwrap();
+    let store = DirectoryStateStore::open(home.path()).unwrap();
+    drop(Node::new(store, NodeOptions::default(), now_ms()).unwrap());
+    let secret = home.path().join("identity.secret");
+    let mut oversized = std::fs::read(&secret).unwrap();
+    oversized.resize(1024 * 1024, 0);
+    std::fs::write(&secret, &oversized).unwrap();
+
+    let store = DirectoryStateStore::open(home.path()).unwrap();
+    assert!(matches!(
+        Node::new(store, NodeOptions::default(), now_ms()),
+        Err(Error::State(error)) if error.kind() == io::ErrorKind::InvalidData
+    ));
+    assert_eq!(std::fs::read(&secret).unwrap(), oversized);
+}
+
 #[derive(Default)]
 struct HostObserved {
     wire: Vec<SocketAddr>,

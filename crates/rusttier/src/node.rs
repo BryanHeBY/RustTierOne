@@ -745,18 +745,22 @@ unsafe extern "C" fn state_get<S: StateStore>(
     let Some(key) = StateKey::from_native(kind, id) else {
         return -1;
     };
+    let capacity = capacity as usize;
+    // The original host reads cache objects up to the native buffer size.
+    // Read one extra byte for the private identity so a truncated key fails.
+    let limit = capacity.saturating_add(usize::from(key == StateKey::IdentitySecret));
     state
         .state(|store| {
-            let Some(bytes) = store.load(key)? else {
+            let Some(bytes) = store.load_prefix(key, limit)? else {
                 return Ok(-1);
             };
-            let size = c_int::try_from(bytes.len()).map_err(io::Error::other)?;
-            if bytes.len() > capacity as usize {
+            if bytes.len() > capacity {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("saved {key:?} exceeds the native buffer"),
                 ));
             }
+            let size = c_int::try_from(bytes.len()).map_err(io::Error::other)?;
             if !bytes.is_empty() {
                 // SAFETY: The callback's output has capacity bytes. The
                 // Vec is separately owned by the host for this invocation.
