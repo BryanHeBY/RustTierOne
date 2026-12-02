@@ -1536,6 +1536,104 @@ sys.exit(result.returncode)
                *arguments, check=False)
 
 
+def test_web_app(args, cleanup, rust, stock, rust_address, stock_address, root_address):
+    for node, binary, address in ((rust, args.rusttierd, rust_address), (stock, args.upstream, stock_address)):
+        file = node.home / "local.conf"
+        settings = {
+            "allowSecondaryPort": False, "portMappingEnabled": False,
+            "allowManagementFrom": [f"{root_address}/{32 if args.underlay_family == 4 else 128}"],
+        }
+        file.write_text(json.dumps({"settings": settings}), encoding="utf-8")
+
+        def start():
+            node.start(cleanup, binary)
+            until(f"{node.label} management ready", lambda: node.request("info"))
+
+        def request(path, method="GET", *, header="Content-Type", headers=None, host="127.0.0.1", source=None):
+            return local_http(node, method, path, token=None, response_header=header,
+                              extra_headers=headers, host=host, source_prefix=source)
+
+        def check(path, expected, **options):
+            actual = request(path, **options)
+            if actual != expected:
+                raise RuntimeError(f"{node.label} {path}: expected {expected!r}, got {actual!r}")
+
+        start()
+        app = node.home / "app"
+        check("/app/", [404, None, ""])
+        if app.exists():
+            raise RuntimeError(f"{node.label} created the app directory with the feature disabled")
+        if local_http(node, "PUT", "/config/settings", {"enableWebServer": True})[0] != 200:
+            raise RuntimeError(f"{node.label} did not persist enableWebServer")
+        check("/app/", [404, None, ""])
+        stop(node.process)
+        start()
+        if not app.is_dir():
+            raise RuntimeError(f"{node.label} did not create the enabled app directory")
+
+        (app / "demo").mkdir()
+        for name, content in {
+            "index.html": "root",
+            "demo/index.html": "dashboard",
+            "demo/chunk.js": "0123456789",
+            "demo/site.css": "body {}",
+            "flat.html": "flat",
+            "a name.txt": "spaces",
+        }.items():
+            (app / name).write_text(content, encoding="ascii")
+        for host in ("127.0.0.1", "::1"):
+            check("/app", [200, "text/html", "root"], host=host)
+            check("/app/", [200, "text/html", "root"], host=host)
+            check("/app/demo", [301, "/app/demo/", ""], host=host, header="Location")
+            check("/app/demo/settings?tab=2", [301, "/app/demo/settings/", ""], host=host, header="Location")
+            check("/app/demo/settings/", [200, "text/html", "dashboard"], host=host)
+            check("/app/demo/chunk.js", [200, "text/javascript", "0123456789"], host=host)
+            check("/app/demo/site.css", [200, "text/css", "body {}"], host=host)
+            check("/app/flat", [200, "text/html", "flat"], host=host)
+            check("/app/a%20name.txt", [200, "text/plain", "spaces"], host=host)
+            check("/app/unavailable/", [500, None, ""], host=host)
+            check("/app/demo/not-found.js", [404, None, ""], host=host)
+        large = "0123456789abcdef" * 12000
+        (app / "large.txt").write_text(large, encoding="ascii")
+        if request("/app/large.txt") != [200, "text/plain", large]:
+            raise RuntimeError(f"{node.label} did not send the entire multi-chunk file")
+        check("/app/demo/chunk.js", [200, "10", ""], method="HEAD", header="Content-Length")
+        check("/app/demo/chunk.js", [404, None, ""], method="POST")
+        check("/app/demo/chunk.js", [206, "bytes 3-5/10", "345"],
+              header="Content-Range", headers={"Range": "bytes=3-5"})
+        check("/app/demo/chunk.js", [206, "bytes 8-9/10", "89"],
+              header="Content-Range", headers={"Range": "bytes=-2"})
+        for invalid in ("bytes=30-50", "bytes=8-10", "bytes=5-7,0-1", "bytes=0-5,1-6,2-7,3-8"):
+            if request("/app/demo/chunk.js", headers={"Range": invalid})[0] != 416:
+                raise RuntimeError(f"{node.label} accepted an invalid range {invalid}")
+        for ranges, first, second in (
+            ("bytes=0-1,4-5", "bytes 0-1/10\r\n\r\n01", "bytes 4-5/10\r\n\r\n45"),
+            ("bytes=0-3,2-5", "bytes 0-3/10\r\n\r\n0123", "bytes 2-5/10\r\n\r\n2345"),
+        ):
+            code, content_type, content = request("/app/demo/chunk.js", headers={"Range": ranges})
+            media, _, boundary = (content_type or "").partition("; boundary=")
+            if (code, media) != (206, "multipart/byteranges") or not boundary:
+                raise RuntimeError(f"{node.label} returned an invalid multipart range")
+            parts = content.split(f"--{boundary}")
+            if len(parts) != 4 or first not in parts[1] or second not in parts[2] or parts[3].rstrip("\r\n") != "--":
+                raise RuntimeError(f"{node.label} returned incorrect multipart file data: {parts!r}")
+        if request("/status")[0] != 401 or local_http(node, "GET", "/status")[0] != 200:
+            raise RuntimeError(f"{node.label} exposed management status without a token")
+        check("/app/demo/", [200, "text/html", "dashboard"], host=address, source=())
+        if node.rust:
+            (node.home / "outside.txt").write_text("outside the app", encoding="ascii")
+            (app / "outside.txt").symlink_to(node.home / "outside.txt")
+            (app / "link").symlink_to(node.home, target_is_directory=True)
+            os.mkfifo(app / "pipe.txt")
+            for path in ("/app/%2e%2e/outside.txt", "/app/outside.txt", "/app/link/outside.txt", "/app/pipe.txt"):
+                check(path, [404, None, ""])
+            if local_http(node, "PUT", "/config/settings", {"allowManagementFrom": []})[0] != 200:
+                raise RuntimeError("could not revoke remote management access on rusttierd")
+            until("remote app access revoked", lambda: request("/app/demo/", host=address, source=())[0] in (401, None))
+            check("/app/demo/", [200, "text/html", "dashboard"])
+    print("Both daemons served opted-in apps over IPv4 and IPv6 with SPA routing and byte ranges", flush=True)
+
+
 def test_config_api(args, cleanup, rust, stock, info):
     def request(node, method, path, body=None, authenticated=True):
         status, _, data = local_http(node, method, path, body, "authtoken.secret" if authenticated else None)
@@ -2101,6 +2199,9 @@ def test(directory, args, cleanup, nodes):
     if args.management_api:
         test_management_api(args, cleanup, rust, stock, root_address, rust_address, stock_address)
         return
+    if args.web_app:
+        test_web_app(args, cleanup, rust, stock, rust_address, stock_address, root_address)
+        return
 
     if args.physical_paths:
         configure_physical_paths(rust, stock, rust_address, stock_address)
@@ -2331,6 +2432,8 @@ def main():
                           help="reload underlay policies, path MTUs, and metrics without restarting")
     scenario.add_argument("--management-api", action="store_true",
                           help="test loopback listeners and management source CIDRs against both daemons")
+    scenario.add_argument("--web-app", action="store_true",
+                          help="test opt-in app hosting against both daemons")
     scenario.add_argument("--metrics", action="store_true",
                           help="test Prometheus metric families, live counters and authentication")
     scenario.add_argument("--sso-controller", type=Path,
@@ -2369,6 +2472,8 @@ def main():
         parser.error("--local-reload runs a separate test")
     if args.management_api and args.exit_node:
         parser.error("--management-api runs a separate test")
+    if args.web_app and args.exit_node:
+        parser.error("--web-app runs a separate test")
     if args.metrics and args.exit_node:
         parser.error("--metrics runs a separate test")
     if args.physical_paths and args.exit_node:

@@ -8,6 +8,7 @@ mod reload;
 mod routes;
 mod sso;
 mod tap;
+mod web;
 mod wire;
 
 use std::error::Error;
@@ -61,6 +62,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let live = reload::LiveSettings::parse(&local_config, &options.state_dir, options.bind)?;
     let source = Arc::new(Mutex::new(source_config));
     let settings = &local_config.settings;
+    let web_app = if settings.enable_web_server {
+        web::router(&options.state_dir)
+            .inspect_err(|error| eprintln!("rusttierd could not open the app directory: {error}"))
+            .unwrap_or_default()
+    } else {
+        axum::Router::new()
+    };
     let tap_workers = (!options.headless)
         .then(|| tap::TapWorkers::start(settings.tap()))
         .transpose()?;
@@ -139,7 +147,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             sso,
         },
     )
-    .merge(metrics::router(metrics_path, &token, &metrics_token));
+    .merge(metrics::router(metrics_path, &token, &metrics_token))
+    .merge(web_app);
     write_private(&port_path, port.to_string().as_bytes())?;
     let (stop_wire, wire_shutdown) = oneshot::channel();
     let (stop_reload, reload_shutdown) = oneshot::channel();
