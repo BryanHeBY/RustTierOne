@@ -64,7 +64,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let tap_workers = (!options.headless)
         .then(|| tap::TapWorkers::start(settings.tap()))
         .transpose()?;
-    let management_sources = settings.management_sources()?;
+    let management = management::Access::new(live.management_sources);
     let bonding = settings.bonding()?;
     let bonding_enabled = bonding.is_enabled();
     let port_path = options.state_dir.join(PORT_FILE);
@@ -86,7 +86,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         live.transport.with_bonding(bonding_enabled),
     )?;
     let port = interfaces.port();
-    let http = management::Listeners::bind(port, &management_sources)
+    let http = management::Listeners::bind(port, &management)
         .map_err(|error| format!("could not bind management TCP port {port}: {error}"))?;
     let token = load_or_create_token(&options.state_dir.join(TOKEN_FILE))?;
     let metrics_token = load_or_create_token(&options.state_dir.join(METRICS_TOKEN_FILE))?;
@@ -119,6 +119,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         paths: live.paths,
         metrics: metrics_enabled,
         bonding_enabled,
+        management: management.clone(),
     };
     let sso = sso::Sso::new(runtime.handle(), port)
         .inspect_err(|error| eprintln!("rusttierd could not initialize OIDC: {error}"))
@@ -148,7 +149,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .spawn(tap::run(runtime.handle(), taps, policies, workers.queues))
     });
 
-    let app = management::restrict(app, management_sources);
+    let app = management::restrict(app, management);
     let server = axum::serve(
         http,
         app.into_make_service_with_connect_info::<management::Peer>(),

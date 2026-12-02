@@ -2,7 +2,8 @@
 """Exercise RustTierOne and ZeroTier One 1.16.2 in private Linux network namespaces."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+import http.client
 import ipaddress
 from itertools import groupby
 import json
@@ -1567,6 +1568,90 @@ def test_management_api(args, cleanup, rust, stock, root_address, rust_address, 
     allowed = str(ipaddress.ip_network(root_address))
     management = "authtoken.secret"
     metrics = "metricstoken.secret"
+    alternate = "fd18:195::" if args.underlay_family == 4 else "192.168.195."
+    alternate_source, alternate_target = f"{alternate}1", f"{alternate}2"
+    assign_underlay((), "underlay", alternate_source)
+    assign_underlay(rust.prefix, "node-rust", alternate_target)
+
+    def update_sources(node, sources):
+        return local_http(node, "PUT", "/config/settings", {"allowManagementFrom": sources})[0]
+
+    def enable_while_running(node, address):
+        hold_listener = """
+import signal, socket, sys
+address, port = sys.argv[1:]
+with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket.SOCK_STREAM) as held:
+    held.bind((address, int(port)))
+    held.listen()
+    print('ready', flush=True)
+    signal.pause()
+"""
+        hold = subprocess.Popen([*node.prefix, sys.executable, "-c", hold_listener, address, PORT],
+                                stdout=subprocess.PIPE, text=True)
+        try:
+            with hold.stdout as output:
+                if not select.select([output], [], [], 5)[0] or output.readline() != "ready\n":
+                    raise RuntimeError("could not reserve the external management address")
+            if update_sources(node, [allowed]) != 200:
+                raise RuntimeError("rusttierd rejected a valid management CIDR")
+            until("management listener conflict reported", lambda: "could not update a management listener" in (
+                node.home / "daemon.log"
+            ).read_text())
+            if local_http(node, "GET", "/status")[0] != 200:
+                raise RuntimeError("a conflicting remote listener prevented loopback management")
+        finally:
+            stop(hold)
+        until("remote management listener bound after the conflict cleared", lambda: local_http(
+            node, "GET", "/status", host=address, source_prefix=(),
+        )[0] == 200)
+
+    def revoke_while_running(node, address):
+        auth = (node.home / management).read_text(encoding="ascii").strip()
+        with closing(http.client.HTTPConnection(address, int(PORT), timeout=3)) as connection:
+            def status():
+                connection.request("GET", "/status", headers={"X-ZT1-Auth": auth})
+                response = connection.getresponse()
+                response.read()
+                return response.status
+
+            if status() != 200:
+                raise RuntimeError("could not open an authorized persistent connection")
+            original = connection.sock
+            if original is None:
+                raise RuntimeError("the authorized connection did not remain open")
+
+            file = node.home / "local.conf"
+            source = json.loads(file.read_text(encoding="utf-8"))
+            source["settings"]["allowManagementFrom"] = [stock_address, alternate_source]
+            candidate = file.with_suffix(".next")
+            candidate.write_text(json.dumps(source), encoding="utf-8")
+            candidate.replace(file)
+            until("edited CIDR revoked an already-open HTTP connection", lambda: status() == 401)
+            if connection.sock is not original:
+                raise RuntimeError("the revoked request did not reuse the original TCP connection")
+            until("bare IP authorized the replacement source", lambda: local_http(
+                node, "GET", "/status", host=address, source_prefix=stock.prefix,
+            )[0] == 200)
+            until("both address families enabled remotely", lambda: local_http(
+                node, "GET", "/status", host=alternate_target, source_prefix=(),
+            )[0] == 200)
+            if update_sources(node, [alternate_source]) != 200:
+                raise RuntimeError("rusttierd rejected removing just one remote address family")
+            until("removed address family's remote listener closed", lambda: local_http(
+                node, "GET", "/status", host=address, source_prefix=(),
+            )[0] is None)
+            if status() != 401 or connection.sock is not original:
+                raise RuntimeError("closing the listener failed to deny a request on its original connection")
+            if local_http(node, "GET", "/status", host=alternate_target, source_prefix=())[0] != 200:
+                raise RuntimeError("the other remote address family was affected by the listener change")
+            if update_sources(node, None) != 200:
+                raise RuntimeError("rusttierd did not accept null to restore loopback-only access")
+            until("remaining remote management listener closed", lambda: local_http(
+                node, "GET", "/status", host=alternate_target, source_prefix=(),
+            )[0] is None)
+        for loopback in ("127.0.0.1", "::1"):
+            if local_http(node, "GET", "/status", host=loopback)[0] != 200:
+                raise RuntimeError(f"restoring loopback management lost {loopback}")
     for node, binary, address, other in (
         (rust, args.rusttierd, rust_address, stock),
         (stock, args.upstream, stock_address, rust),
@@ -1584,12 +1669,14 @@ def test_management_api(args, cleanup, rust, stock, root_address, rust_address, 
         request("/status", default)
         if node.rust and local_http(node, "PUT", "/config/settings", {"allowManagementFrom": ["invalid"]})[0] != 400:
             raise RuntimeError("rusttierd accepted an invalid management CIDR")
-        if local_http(node, "PUT", "/config/settings", {"allowManagementFrom": [allowed]})[0] != 200:
-            raise RuntimeError(f"{node.label} rejected a valid management CIDR")
-        request("/status", default)
-        stop(node.process)
-        node.start(cleanup, binary)
-        until(f"{node.label} management API after restart", lambda: node.request("info"))
+        if node.rust:
+            enable_while_running(node, address)
+        else:
+            if update_sources(node, [allowed]) != 200:
+                raise RuntimeError(f"{node.label} rejected a valid management CIDR")
+            stop(node.process)
+            node.start(cleanup, binary)
+            until(f"{node.label} management API after restart", lambda: node.request("info"))
 
         for address_family in ("127.0.0.1", "::1"):
             if local_http(node, "GET", "/status", host=address_family)[0] != 200:
@@ -1629,13 +1716,8 @@ def test_management_api(args, cleanup, rust, stock, root_address, rust_address, 
         request("/health", 401, source=other.prefix, token=None)
         if node.rust:
             request("/metrics", 401, source=other.prefix, token=metrics)
-            if local_http(node, "PUT", "/config/settings", {"allowManagementFrom": None})[0] != 200:
-                raise RuntimeError("rusttierd did not accept null to restore loopback-only access")
-            stop(node.process)
-            node.start(cleanup, binary)
-            until("Rust management API after restoring defaults", lambda: node.request("info"))
-            request("/status", None)
-    print(f"Both daemons enforced source CIDRs and token scopes over IPv{args.underlay_family}", flush=True)
+            revoke_while_running(node, address)
+    print(f"Both daemons enforced IPv{args.underlay_family} source CIDRs and token scopes; Rust applied them live", flush=True)
 
 
 def data_counters(data, protocol):

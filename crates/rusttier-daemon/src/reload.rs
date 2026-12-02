@@ -4,11 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ipnet::IpNet;
 use rusttier::{AddressPrefix, NodeHandle, NodeOptions, PhysicalPathConfig};
 use serde_json::{Map, Value};
 use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::config::LocalConfig;
+use crate::management::Access;
 use crate::wire::{TransportOptions, TransportStatus, UnderlayPolicy};
 
 pub struct LiveSettings {
@@ -17,6 +19,7 @@ pub struct LiveSettings {
     pub paths: Vec<(AddressPrefix, PhysicalPathConfig)>,
     pub metrics: bool,
     pub transport: TransportOptions,
+    pub management_sources: Vec<IpNet>,
 }
 
 impl LiveSettings {
@@ -27,6 +30,7 @@ impl LiveSettings {
             paths: config.physical_paths(home)?,
             metrics: config.settings.enable_metrics,
             transport: config.settings.transport()?,
+            management_sources: config.settings.management_sources()?,
         })
     }
 }
@@ -41,6 +45,7 @@ pub struct Reload {
     pub paths: Vec<(AddressPrefix, PhysicalPathConfig)>,
     pub metrics: watch::Sender<bool>,
     pub bonding_enabled: bool,
+    pub management: Access,
 }
 
 impl Reload {
@@ -94,6 +99,7 @@ impl Reload {
         self.transport.set_policy(next.underlay);
         self.transport
             .set_transport(next.transport.with_bonding(self.bonding_enabled));
+        self.management.set_sources(next.management_sources);
         self.metrics.send_if_modified(|enabled| {
             if *enabled == next.metrics {
                 return false;
