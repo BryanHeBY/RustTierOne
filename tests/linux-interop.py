@@ -3022,6 +3022,7 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
             if info(node)["address"] != before or metadata(node, "pid") != pid:
                 raise RuntimeError(f"{node.label} stopped or changed identity after {sig.name}")
 
+    (stock.home / "local.conf").write_bytes(b"")
     with (stock.home / "daemon.log").open("w") as logfile:
         launch = subprocess.Popen(
             [*stock.prefix, args.upstream, "-U", "-d", f"-p{PORT}", stock.home],
@@ -3124,8 +3125,11 @@ finally:
             raise RuntimeError(f"the port conflict fixture failed: {error}")
     print("Automatic startup found the shared TCP and UDP port and fixed ports reported conflicts", flush=True)
 
+    config.write_bytes(b"")
     pid, port, status, finish = start()
     node_id = status["address"]
+    if json.loads(rust.command("/config").stdout) != {}:
+        raise RuntimeError("an empty local.conf at startup did not use defaults")
     credentials = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
     if tuple(map(int, credentials["Uid"].split()[:3])) != os.getresuid() or (
         tuple(map(int, credentials["Gid"].split()[:3])) != os.getresgid()
@@ -3447,9 +3451,11 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
         if request(node, "POST", path, {"allowSecondaryPort": False}, authenticated=False)[0] != 401:
             raise RuntimeError(f"{node.label} accepted an unauthenticated configuration update")
         status, config = request(node, "GET", "/config")
-        if status != 200 or config["settings"]["allowSecondaryPort"] is not True:
+        if status != 200 or config["settings"]["allowSecondaryPort"] != "True":
             raise RuntimeError(f"{node.label} lost its initial config")
-        posted = {"allowSecondaryPort": False, "extension": {"alpha": 1, "beta": 2}}
+        file = node.home / "local.conf"
+        file.write_bytes(b"")
+        posted = {"allowSecondaryPort": 0, "extension": {"alpha": 1, "beta": 2}}
         assignments = {f"{0x1234567800 + index:010x}": "none" for index in range(512)}
         put = {"extension": {"beta": 3}, "peerSpecificBonds": assignments}
         for method, body in (("POST", posted), ("PUT", put)):
@@ -3458,7 +3464,6 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
                 raise RuntimeError(f"{node.label} failed the settings {method}: HTTP {status}")
         config["settings"].update(posted)
         config["settings"].update(put)
-        file = node.home / "local.conf"
         if request(node, "GET", "/config") != [200, config] or json.loads(file.read_text()) != config:
             raise RuntimeError(f"{node.label} returned a different settings merge from its file")
         if node.rust and file.stat().st_mode & 0o777 != 0o600:
@@ -3526,8 +3531,8 @@ def test_local_reload(rust, stock, peer_id, local, alias, remote, overlay):
         raise RuntimeError("an invalid reload changed the active settings")
     verify_wire_mtu(rust, stock, "node-rust", remote, overlay, "880")
 
-    config["physical"] = {str(ipaddress.ip_network(alias)): {"blacklist": True}}
-    config["settings"].update({"enableMetrics": False, "encryptedHelloEnabled": True, "lowBandwidthMode": True})
+    config["physical"] = {str(ipaddress.ip_network(alias)): {"blacklist": "True"}}
+    config["settings"].update({"enableMetrics": 0, "encryptedHelloEnabled": True, "lowBandwidthMode": True})
     replace_file(config)
     until("blacklisted UDP binding removed", lambda: listening() == {original})
     until("live metrics disabled", lambda: not metrics())
@@ -3541,12 +3546,18 @@ def test_local_reload(rust, stock, peer_id, local, alias, remote, overlay):
                      if path["address"] == f"{remote}/{PORT}"), None)
 
     trust = rust.home / "trustedpaths"
+    file.write_bytes(b"")
     trust.write_text(f"{TRUSTED_PATH_ID:x}={prefix}\n", encoding="ascii")
     until("legacy trusted path activated", lambda: trust_id() == TRUSTED_PATH_ID)
+    if read_config() != config or listening() != {original}:
+        raise RuntimeError("truncating local.conf discarded the active settings")
+    file.unlink()
     trust.unlink()
     until("removed legacy trusted path cleared", lambda: trust_id() == 0)
+    if read_config() != config or listening() != {original}:
+        raise RuntimeError("removing local.conf discarded the active settings")
     tcp_round_trip(rust, stock, overlay)
-    print("Running daemon reloaded UDP bindings, MTUs, trusted paths and metrics while retaining valid settings", flush=True)
+    print("Running daemon reloaded UDP bindings, MTUs, trusted paths and metrics and kept its config when the file was empty or absent", flush=True)
 
 
 def test_underlay_reconnect(rust, stock, namespace, peer_id, local, remote, overlays):
@@ -4425,7 +4436,7 @@ def test(directory, args, cleanup, nodes):
     if args.config_api:
         for node in (rust, stock):
             (node.home / "local.conf").write_text(json.dumps({
-                "settings": {"allowSecondaryPort": True, "secondaryPort": 10993, "portMappingEnabled": False},
+                "settings": {"allowSecondaryPort": "True", "secondaryPort": 10993, "portMappingEnabled": 0},
                 "fixture": {"case": "configuration"},
             }), encoding="utf-8")
 

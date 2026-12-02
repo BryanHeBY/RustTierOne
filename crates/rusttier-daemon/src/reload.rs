@@ -7,7 +7,7 @@ use std::time::Duration;
 use ipnet::IpNet;
 use rusttier::{AddressPrefix, BondConfig, NodeHandle, NodeOptions, PhysicalPathConfig};
 use serde_json::{Map, Value};
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot, watch};
 
 use crate::config::LocalConfig;
 use crate::management::Access;
@@ -60,17 +60,12 @@ impl Reload {
                 _ = &mut stop => return,
                 _ = timer.tick() => {}
             }
-            let source = self.source.clone();
-            let mut current = source.lock().await;
-            let error = match self.refresh().await {
-                Ok(source) => {
-                    if *current != source {
-                        *current = source;
-                    }
-                    None
-                }
-                Err(error) => Some(error.to_string()),
-            };
+            let current = self.source.clone().lock_owned().await;
+            let error = self
+                .refresh(current)
+                .await
+                .err()
+                .map(|error| error.to_string());
             if error != last_error {
                 if let Some(error) = &error {
                     eprintln!("rusttierd kept the active local.conf settings: {error}");
@@ -80,12 +75,12 @@ impl Reload {
         }
     }
 
-    async fn refresh(&mut self) -> io::Result<Map<String, Value>> {
+    async fn refresh(&mut self, current: OwnedMutexGuard<Map<String, Value>>) -> io::Result<()> {
         let home = self.home.clone();
         let bind = self.bind;
-        let (source, next) = tokio::task::spawn_blocking(move || {
-            let (config, source) = LocalConfig::load(&home)?;
-            Ok::<_, io::Error>((source, LiveSettings::parse(&config, &home, bind)?))
+        let (mut current, source, next) = tokio::task::spawn_blocking(move || {
+            let (config, source) = LocalConfig::load(&home, Some(&current))?;
+            Ok::<_, io::Error>((current, source, LiveSettings::parse(&config, &home, bind)?))
         })
         .await
         .map_err(io::Error::other)??;
@@ -115,6 +110,9 @@ impl Reload {
             *enabled = next.metrics;
             true
         });
-        Ok(source)
+        if *current != source {
+            *current = source;
+        }
+        Ok(())
     }
 }

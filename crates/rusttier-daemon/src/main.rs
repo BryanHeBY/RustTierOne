@@ -153,7 +153,7 @@ async fn run(
         while !*shutdown.borrow() {
             let discovery = lifecycle::RuntimeFiles::claim(home)?;
             startup.attach_log(home)?;
-            let config = config::LocalConfig::load(home)
+            let config = config::LocalConfig::load(home, None)
                 .map_err(|error| format!("could not read local.conf: {error}"))?;
             let vault = vault::Vault::configure(config.0.settings.vault.as_ref())?;
             let identity = match &vault {

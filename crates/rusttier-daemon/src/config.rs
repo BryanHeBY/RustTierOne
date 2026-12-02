@@ -9,7 +9,7 @@ use rusttier::{
     AddressPrefix, BondConfig, BondLink, BondLinkQuality, BondLinkSelection, BondPolicy,
     BondProfile, MAX_PHYSICAL_PATHS, NodeOptions, PhysicalPathConfig,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value};
 
 use crate::wire::{PeerPaths, PortOptions, RelaySettings, TransportOptions, UnderlayPolicy};
@@ -26,6 +26,7 @@ pub struct LocalConfig {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct PhysicalPath {
+    #[serde(deserialize_with = "deserialize_config_bool")]
     blacklist: bool,
     #[serde(deserialize_with = "deserialize_trusted_path_id")]
     trusted_path_id: u64,
@@ -44,21 +45,31 @@ struct VirtualPeer {
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub primary_port: Option<u16>,
+    #[serde(deserialize_with = "deserialize_config_bool")]
     pub enable_metrics: bool,
+    #[serde(deserialize_with = "deserialize_config_bool")]
     pub enable_web_server: bool,
     pub vault: Option<crate::vault::Settings>,
     allow_management_from: Option<Vec<String>>,
+    #[serde(deserialize_with = "deserialize_optional_config_bool")]
     allow_secondary_port: Option<bool>,
     secondary_port: u16,
+    #[serde(deserialize_with = "deserialize_optional_config_bool")]
     port_mapping_enabled: Option<bool>,
     tertiary_port: u16,
     tcp_fallback_relay: Option<String>,
+    #[serde(deserialize_with = "deserialize_optional_config_bool")]
     allow_tcp_fallback_relay: Option<bool>,
+    #[serde(deserialize_with = "deserialize_optional_config_bool")]
     force_tcp_relay: Option<bool>,
+    #[serde(deserialize_with = "deserialize_config_bool")]
     encrypted_hello_enabled: bool,
+    #[serde(deserialize_with = "deserialize_config_bool")]
     low_bandwidth_mode: bool,
+    #[serde(deserialize_with = "deserialize_config_bool")]
     multicore_enabled: bool,
     concurrency: usize,
+    #[serde(deserialize_with = "deserialize_config_bool")]
     cpu_pinning_enabled: bool,
     bind: Option<Vec<IpAddr>>,
     interface_prefix_blacklist: Vec<String>,
@@ -112,22 +123,46 @@ struct LinkQuality {
     per_weight: Option<f32>,
 }
 
+fn deserialize_config_bool<'de, D: Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    Ok(deserialize_optional_config_bool(input)?.unwrap_or_default())
+}
+
+fn deserialize_optional_config_bool<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<bool>, D::Error> {
+    Option::<Value>::deserialize(input)?
+        .map(|value| match value {
+            Value::Bool(flag) => Ok(flag),
+            Value::Number(number) => Ok(number.as_f64().is_some_and(|value| value.trunc() != 0.0)),
+            Value::String(text) => Ok(text.starts_with(['t', 'T', '1'])),
+            _ => Err(de::Error::custom(
+                "expected a boolean, number, string, or null",
+            )),
+        })
+        .transpose()
+}
+
 impl LocalConfig {
     pub fn from_source(source: Map<String, Value>) -> io::Result<Self> {
         serde_json::from_value(Value::Object(source))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
-    pub fn load(home: &Path) -> io::Result<(Self, Map<String, Value>)> {
+    pub fn load(
+        home: &Path,
+        previous: Option<&Map<String, Value>>,
+    ) -> io::Result<(Self, Map<String, Value>)> {
         let data = match fs::read(home.join("local.conf")) {
             Ok(data) => data,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok((Self::default(), Map::new()));
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
-        let source: Map<String, Value> = serde_json::from_slice(&data)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let source = if data.is_empty() {
+            previous.cloned().unwrap_or_default()
+        } else {
+            serde_json::from_slice(&data)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        };
         let parsed = Self::from_source(source.clone())?;
         Ok((parsed, source))
     }

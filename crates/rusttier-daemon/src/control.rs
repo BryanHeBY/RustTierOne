@@ -239,13 +239,14 @@ async fn update_settings(State(control): State<Control>, body: Bytes) -> Result 
     let mut current = control.local_config.lock_owned().await;
     tokio::task::spawn_blocking(move || {
         // Merge into the latest on-disk state, including edits made between poll ticks.
-        let (_, mut config) = LocalConfig::load(&control.home_dir).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::InvalidData {
-                StatusCode::BAD_REQUEST
-            } else {
-                config_error(error)
-            }
-        })?;
+        let (_, mut config) =
+            LocalConfig::load(&control.home_dir, Some(&current)).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::InvalidData {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    config_error(error)
+                }
+            })?;
         if !changes.is_empty() {
             let settings = config
                 .entry("settings")
@@ -872,7 +873,7 @@ mod tests {
         for body in [
             "[",
             "[]",
-            r#"{"allowSecondaryPort":"off"}"#,
+            r#"{"allowSecondaryPort":[]}"#,
             r#"{"tcpFallbackRelay":"invalid"}"#,
         ] {
             assert_eq!(
@@ -883,7 +884,7 @@ mod tests {
         assert!(!file.exists());
 
         fs::create_dir(&file).unwrap();
-        let secondary = r#"{"allowSecondaryPort":false}"#;
+        let secondary = r#"{"allowSecondaryPort":"off"}"#;
         assert_eq!(
             call(&app, "POST", path, secondary).await.0,
             StatusCode::INTERNAL_SERVER_ERROR
@@ -898,7 +899,7 @@ mod tests {
         assert_eq!(first, (StatusCode::OK, Some(json!({}))));
         assert_eq!(second, first);
         let expected =
-            json!({"settings": {"allowSecondaryPort": false, "extension": {"value": 1}}});
+            json!({"settings": {"allowSecondaryPort": "off", "extension": {"value": 1}}});
         assert_eq!(
             call(&app, "GET", "/config", "").await.1,
             Some(expected.clone())
