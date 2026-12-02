@@ -56,6 +56,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (local_config, source_config) = config::LocalConfig::load(&options.state_dir)
         .map_err(|error| format!("could not read local.conf: {error}"))?;
     let underlay = local_config.underlay(options.bind)?;
+    let physical_paths = local_config.physical_paths(&options.state_dir)?;
     let settings = &local_config.settings;
     let bonding = settings.bonding()?;
     let mut relay = settings.relay()?;
@@ -86,6 +87,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut terminate = signal(SignalKind::terminate())?;
 
     let runtime = NodeRuntime::start(store, transport, settings.node()).await?;
+    for (prefix, config) in physical_paths {
+        runtime
+            .handle()
+            .set_physical_path(prefix, Some(config))
+            .await?;
+    }
     if bonding.is_enabled() {
         runtime.handle().configure_bonding(bonding).await?;
     }

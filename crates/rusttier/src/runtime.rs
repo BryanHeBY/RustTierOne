@@ -11,9 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
-    BondConfig, BondPolicy, Error, EthernetFrame, Host, IpPort, Moon, NetworkConfig, Node,
-    NodeEvent, NodeId, NodeOptions, NodeStatus, OutgoingPacket, PathFamily, PeerInfo,
-    PortOperation, SocketInfo, StateStore, TopologyStatus, WirePacket, WireTransport,
+    AddressPrefix, BondConfig, BondPolicy, Error, EthernetFrame, Host, IpPort, Moon, NetworkConfig,
+    Node, NodeEvent, NodeId, NodeOptions, NodeStatus, OutgoingPacket, PathFamily, PeerInfo,
+    PhysicalPathConfig, PortOperation, SocketInfo, StateStore, TopologyStatus, WirePacket,
+    WireTransport,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -253,6 +254,16 @@ impl NodeHandle {
             .await
     }
 
+    /// Set or remove the native MTU and trust policy for a physical prefix.
+    pub async fn set_physical_path(
+        &self,
+        prefix: AddressPrefix,
+        config: Option<PhysicalPathConfig>,
+    ) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::PhysicalPath(prefix, config, reply))
+            .await
+    }
+
     pub async fn network(&self, network: u64) -> Result<Option<NetworkConfig>, RuntimeError> {
         self.request(|reply| Command::Network(network, reply)).await
     }
@@ -369,6 +380,7 @@ enum Command {
     Join(u64, Reply<()>),
     Leave(u64, Reply<()>),
     RequestConfiguration(u64, Reply<()>),
+    PhysicalPath(AddressPrefix, Option<PhysicalPathConfig>, Reply<()>),
     Network(u64, Reply<Option<NetworkConfig>>),
     Networks(Reply<Vec<NetworkConfig>>),
     Moons(Reply<Vec<Moon>>),
@@ -623,6 +635,9 @@ fn handle_command(
                 node.request_network_configuration(network)
                     .map_err(Into::into),
             );
+        }
+        Command::PhysicalPath(prefix, config, reply) => {
+            let _ = reply.send(node.set_physical_path(prefix, config).map_err(Into::into));
         }
         Command::Networks(reply) => {
             let _ = reply.send(node.networks().map_err(Into::into));

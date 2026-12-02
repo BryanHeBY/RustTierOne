@@ -20,6 +20,7 @@ import time
 PORT = "9993"
 UPSTREAM_VERSION = "1.16.2"
 BOND_POLICY_CASES = ("broadcast", "balance-rr", "balance-xor", "balance-aware")
+TRUSTED_PATH_ID = 0xFEDCBA9876543210
 BOND_TEST_PAYLOAD = """
 import random
 
@@ -143,23 +144,28 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=8) as con
             raise SystemExit('TCP payload differed after the round trip')
 """
 
-BOND_MTU_CAPTURE = """
+WIRE_MTU_CAPTURE = """
+import ipaddress
 import socket
 import struct
 import sys
 
 interface, remote, port, mtu = sys.argv[1:]
+remote = ipaddress.ip_address(remote).packed
 with socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3)) as capture:
     capture.bind((interface, 3))
     capture.settimeout(8)
     print('ready', flush=True)
     while True:
         packet, address = capture.recvfrom(65535)
-        if address[2] != socket.PACKET_OUTGOING or address[1] != 0x800 or packet[9] != socket.IPPROTO_UDP:
+        if address[2] != socket.PACKET_OUTGOING:
             continue
-        if packet[16:20] != socket.inet_aton(remote):
+        if address[1] == 0x800 and packet[9] == socket.IPPROTO_UDP and packet[16:20] == remote:
+            udp = (packet[0] & 15) * 4
+        elif address[1] == 0x86dd and packet[6] == socket.IPPROTO_UDP and packet[24:40] == remote:
+            udp = 40
+        else:
             continue
-        udp = (packet[0] & 15) * 4
         destination, length = struct.unpack_from('!HH', packet, udp + 2)
         if destination == int(port) and length == int(mtu) + 8:
             break
@@ -765,9 +771,9 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
 
     remote = "192.168.194.3" if first == "node-rust" else "192.168.195.3"
     stock_command("-j", "bond", "setmtu", "850", first, remote)
-    verify_bond_mtu(rust, stock, first, remote, stock_addresses[4], "850")
+    verify_wire_mtu(rust, stock, first, remote, stock_addresses[4], "850")
     rust.command("bond", "setmtu", "900", first, remote)
-    verify_bond_mtu(rust, stock, first, remote, stock_addresses[4], "900")
+    verify_wire_mtu(rust, stock, first, remote, stock_addresses[4], "900")
     if rust.command("bond", "setmtu", "900", first, "192.0.2.99", check=False).returncode == 0:
         raise RuntimeError("bond setmtu accepted an unknown path")
     print("Both CLIs inspected and rotated the bond and changed emitted UDP packet sizes", flush=True)
@@ -787,16 +793,16 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
     print(f"Active-backup switched from {first} to {second} and preserved stock peer connectivity", flush=True)
 
 
-def verify_bond_mtu(rust, stock, interface, remote, overlay, mtu):
+def verify_wire_mtu(source, destination, interface, remote, overlay, mtu):
     capture = subprocess.Popen(
-        [*rust.prefix, sys.executable, "-c", BOND_MTU_CAPTURE, interface, remote, PORT, mtu],
+        [*source.prefix, sys.executable, "-c", WIRE_MTU_CAPTURE, interface, remote, PORT, mtu],
         stdout=subprocess.PIPE, text=True,
     )
     try:
         with capture.stdout as output:
             if not select.select([output], [], [], 5)[0] or output.readline() != "ready\n":
                 raise RuntimeError("could not capture outgoing UDP on the selected interface")
-        tcp_round_trip(rust, stock, overlay)
+        tcp_round_trip(source, destination, overlay)
         if capture.wait(timeout=9) != 0:
             raise RuntimeError(f"no outgoing UDP datagram with the configured wire MTU {mtu}")
     finally:
@@ -871,7 +877,7 @@ def test_custom_bonding(rust, stock, other, info, rust_addresses, stock_addresse
     if (preferred["failoverInterval"], preferred["upDelay"], preferred["downDelay"],
         preferred["linkSelectMethod"]) != (1600, 100, 200, 2):
         raise RuntimeError(f"peer-specific profile settings were ignored: {preferred!r}")
-    verify_bond_mtu(rust, stock, "node-rust", "192.168.194.3", stock_addresses[4], "880")
+    verify_wire_mtu(rust, stock, "node-rust", "192.168.194.3", stock_addresses[4], "880")
     run(*rust.prefix, "ip", "link", "set", "node-rust", "down")
     until("failover to the configured spare",
           lambda: (preferred_path(rust, stock_id) or "").startswith("192.168.195.3/"), seconds=40)
@@ -1463,6 +1469,38 @@ def test_oidc_login(directory, args, cleanup, root, rust, moon, root_address):
     print("RustTier completed PKCE login, rejected invalid callbacks, and renewed authorization with the isolated provider", flush=True)
 
 
+def configure_physical_paths(rust, stock, rust_address, stock_address):
+    rust_prefix = str(ipaddress.ip_network(rust_address))
+    stock_prefix = str(ipaddress.ip_network(stock_address))
+    (rust.home / "trustedpaths").write_text(f"{TRUSTED_PATH_ID:x}={stock_prefix}\n", encoding="ascii")
+    for node, prefix, options in (
+        (rust, stock_prefix, {"mtu": 880}),
+        (stock, rust_prefix, {"mtu": 920, "trustedPathId": TRUSTED_PATH_ID}),
+    ):
+        config = {"physical": {prefix: options}, "settings": {
+            "allowSecondaryPort": False, "portMappingEnabled": False, "allowTcpFallbackRelay": False,
+        }}
+        (node.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
+
+
+def test_physical_paths(rust, stock, info, addresses, rust_address, stock_address, family):
+    for source, destination, interface, remote, mtu in (
+        (rust, stock, "node-rust", stock_address, 880),
+        (stock, rust, "node-stock", rust_address, 920),
+    ):
+        peer = info[destination]["address"]
+
+        def trusted_direct_path():
+            paths = [path for entry in source.request("listpeers") or [] if entry["address"] == peer
+                     for path in entry["paths"] if path.get("preferred")]
+            return any(path["address"] == f"{remote}/{PORT}" and path["trustedPathId"] == TRUSTED_PATH_ID
+                       for path in paths)
+
+        until(f"{source.label} to select the configured trusted path", trusted_direct_path)
+        verify_wire_mtu(source, destination, interface, remote, addresses[destination][family], str(mtu))
+    print(f"Both daemons used the configured trust ID and per-prefix MTUs on the IPv{family} underlay", flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -1492,6 +1530,9 @@ def test(directory, args, cleanup, nodes):
     rust = Node(directory / "rust", args.rusttierctl, rust_namespace.prefix, rust=True)
     stock = Node(directory / "stock", stock_cli, stock_namespace.prefix)
     nodes.extend([root, rust, stock])
+
+    if args.physical_paths:
+        configure_physical_paths(rust, stock, rust_address, stock_address)
 
     if args.metrics:
         for node in (rust, stock):
@@ -1608,6 +1649,9 @@ def test(directory, args, cleanup, nodes):
     if args.metrics:
         test_metrics(args, cleanup, root, rust, stock, info, network, addresses)
         return
+    if args.physical_paths:
+        test_physical_paths(rust, stock, info, addresses, rust_address, stock_address, args.underlay_family)
+        return
     if args.bonding:
         test_bonding(rust, stock, stock_cli, info[stock]["address"], addresses[rust], addresses[stock])
         return
@@ -1657,6 +1701,8 @@ def main():
                           help="test a port mapping protocol and direct packet delivery")
     scenario.add_argument("--ip-port", type=Path, help="test the caller-owned L3 TUN example")
     scenario.add_argument("--path-policy", action="store_true", help="test physical path filtering and peer hints")
+    scenario.add_argument("--physical-paths", action="store_true",
+                          help="test trustedpaths, per-prefix MTUs and bidirectional compatibility")
     scenario.add_argument("--diagnostics", action="store_true",
                           help="test both CLIs' diagnostic exports against the daemons")
     scenario.add_argument("--cli-compat", action="store_true",
@@ -1695,6 +1741,8 @@ def main():
         parser.error("--config-api runs a separate test")
     if args.metrics and args.exit_node:
         parser.error("--metrics runs a separate test")
+    if args.physical_paths and args.exit_node:
+        parser.error("--physical-paths runs a separate test")
     if args.sso_controller and (args.underlay_family != 4 or args.exit_node):
         parser.error("--sso-controller requires an IPv4 underlay and runs separately")
     if args.oidc_controller and (args.underlay_family != 4 or args.exit_node):

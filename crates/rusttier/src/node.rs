@@ -11,8 +11,9 @@ use rusttier_sys as ffi;
 
 use crate::host::{Detached, decode_mac, encode_mac};
 use crate::{
-    BondConfig, BondDetails, BondPolicy, EthernetFrame, Host, Moon, NetworkConfig, NodeEvent,
-    PathFamily, PeerInfo, PortOperation, StateKey, StateStore, WirePacket, moon::collect_moon, net,
+    AddressPrefix, BondConfig, BondDetails, BondPolicy, EthernetFrame, Host, Moon, NetworkConfig,
+    NodeEvent, PathFamily, PeerInfo, PhysicalPathConfig, PortOperation, StateKey, StateStore,
+    WirePacket, moon::collect_moon, net,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -238,6 +239,25 @@ impl<S: StateStore> Node<S> {
         self.call(|node| {
             // SAFETY: The native node is exclusively owned for this call.
             unsafe { ffi::ZT_RustTier_requestNetworkConfiguration(node, network) }
+        })
+    }
+
+    /// Set the native MTU and trust policy for a physical prefix. Pass `None` to remove it.
+    pub fn set_physical_path(
+        &mut self,
+        prefix: AddressPrefix,
+        config: Option<PhysicalPathConfig>,
+    ) -> Result<(), Error> {
+        let prefix =
+            net::prefix_to_native(prefix).ok_or(Error::Core(ffi::ZT_RESULT_ERROR_BAD_PARAMETER))?;
+        let config = config.map(|config| ffi::ZT_PhysicalPathConfiguration {
+            mtu: config.mtu,
+            trustedPathId: config.trusted_path_id,
+        });
+        let config = config.as_ref().map_or(ptr::null(), ptr::from_ref);
+        self.call(|node| {
+            // SAFETY: The node is exclusively owned and the core copies the prefix and configuration.
+            unsafe { ffi::ZT_Node_setPhysicalPathConfiguration(node, &prefix, config) }
         })
     }
 

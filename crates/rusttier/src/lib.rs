@@ -23,7 +23,7 @@ pub use host::{
 pub use ip::{IpPort, IpSender};
 pub use metrics::{TransportMetrics, export_metrics};
 pub use moon::{Moon, MoonRoot};
-pub use net::is_global_underlay_address;
+pub use net::{MAX_PHYSICAL_PATHS, PhysicalPathConfig, is_global_underlay_address};
 pub use node::{Error, Node, NodeId, NodeOptions, NodeStatus, TopologyStatus};
 pub use runtime::{FramePort, NodeHandle, NodeRuntime, OwnedFrame, RuntimeError, RuntimeEvent};
 pub use state::{DirectoryStateStore, StateKey, StateStore};

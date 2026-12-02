@@ -6,7 +6,8 @@ use std::path::Path;
 
 use ipnet::IpNet;
 use rusttier::{
-    BondConfig, BondLink, BondLinkQuality, BondLinkSelection, BondPolicy, BondProfile, NodeOptions,
+    AddressPrefix, BondConfig, BondLink, BondLinkQuality, BondLinkSelection, BondPolicy,
+    BondProfile, MAX_PHYSICAL_PATHS, NodeOptions, PhysicalPathConfig,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -23,9 +24,12 @@ pub struct LocalConfig {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 struct PhysicalPath {
     blacklist: bool,
+    #[serde(deserialize_with = "deserialize_trusted_path_id")]
+    trusted_path_id: u64,
+    mtu: Option<i32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -156,6 +160,82 @@ impl LocalConfig {
             peers,
         ))
     }
+
+    pub fn physical_paths(
+        &self,
+        home: &Path,
+    ) -> io::Result<Vec<(AddressPrefix, PhysicalPathConfig)>> {
+        let mut paths = legacy_trusted_paths(home)?;
+        for (network, path) in &self.physical {
+            if path.trusted_path_id == 0 && path.mtu.is_none() {
+                continue;
+            }
+            let prefix = parse_prefix(network)?.trunc();
+            let config = paths.entry(prefix).or_default();
+            if path.trusted_path_id != 0 {
+                config.trusted_path_id = path.trusted_path_id;
+            }
+            config.mtu = path.mtu.unwrap_or_default();
+        }
+        if paths.len() > MAX_PHYSICAL_PATHS {
+            return Err(invalid(format!(
+                "at most {MAX_PHYSICAL_PATHS} physical path entries are supported"
+            )));
+        }
+        Ok(paths
+            .into_iter()
+            .map(|(prefix, config)| {
+                (
+                    AddressPrefix {
+                        address: prefix.network(),
+                        prefix_len: prefix.prefix_len(),
+                    },
+                    config,
+                )
+            })
+            .collect())
+    }
+}
+
+fn legacy_trusted_paths(home: &Path) -> io::Result<BTreeMap<IpNet, PhysicalPathConfig>> {
+    let file = match fs::read_to_string(home.join("trustedpaths")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(file
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line
+                .split(|character: char| character == '=' || character.is_ascii_whitespace())
+                .filter(|field| !field.is_empty());
+            let id = fields.next()?;
+            let hexadecimal = id
+                .strip_prefix("0x")
+                .or_else(|| id.strip_prefix("0X"))
+                .unwrap_or(id);
+            let trusted_path_id = u64::from_str_radix(hexadecimal, 16).ok()?;
+            let prefix: IpNet = fields.next()?.parse().ok()?;
+            (trusted_path_id != 0 && prefix.prefix_len() > 0).then_some((
+                prefix.trunc(),
+                PhysicalPathConfig {
+                    trusted_path_id,
+                    mtu: 0,
+                },
+            ))
+        })
+        .collect())
+}
+
+fn deserialize_trusted_path_id<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<u64, D::Error> {
+    match Value::deserialize(input)? {
+        Value::Number(number) => number.as_u64(),
+        Value::String(decimal) => decimal.parse().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| serde::de::Error::custom("trustedPathId must be an unsigned 64-bit integer"))
 }
 
 impl Settings {
@@ -336,4 +416,55 @@ fn parse_prefix(value: &str) -> io::Result<IpNet> {
         .parse::<IpNet>()
         .or_else(|_| value.parse::<IpAddr>().map(IpNet::from))
         .map_err(|_| invalid(format!("invalid physical prefix {value}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn merges_legacy_trust_with_prefix_mtu_and_json_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("trustedpaths"),
+            "b1=192.0.2.91/24\n0x100 fd61::22/64\n0=198.51.100.0/24\n",
+        )
+        .unwrap();
+        let config: LocalConfig = serde_json::from_value(json!({"physical": {
+            "192.0.2.0/24": {"mtu": 880},
+            "fd61::/64": {"trustedPathId": "18446744073709551615", "mtu": 920},
+            "203.0.113.0/24": {"blacklist": true}
+        }}))
+        .unwrap();
+        let paths = config.physical_paths(dir.path()).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(
+            paths[0],
+            (
+                AddressPrefix {
+                    address: "192.0.2.0".parse().unwrap(),
+                    prefix_len: 24
+                },
+                PhysicalPathConfig {
+                    mtu: 880,
+                    trusted_path_id: 0xb1
+                }
+            )
+        );
+        assert_eq!(
+            paths[1],
+            (
+                AddressPrefix {
+                    address: "fd61::".parse().unwrap(),
+                    prefix_len: 64
+                },
+                PhysicalPathConfig {
+                    mtu: 920,
+                    trusted_path_id: u64::MAX
+                }
+            )
+        );
+    }
 }

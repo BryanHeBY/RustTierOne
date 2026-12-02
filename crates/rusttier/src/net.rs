@@ -1,8 +1,21 @@
 use std::mem::{self, MaybeUninit};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::ptr;
 
 use rusttier_sys as ffi;
+
+use crate::AddressPrefix;
+
+/// Number of physical path entries the ZeroTier core can store per node.
+pub const MAX_PHYSICAL_PATHS: usize = ffi::ZT_MAX_CONFIGURABLE_PATHS as usize;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhysicalPathConfig {
+    /// A nonzero ID disables ZeroTier encryption and authentication on this physical path.
+    pub trusted_path_id: u64,
+    /// Physical datagram payload MTU. Zero or a negative value uses the core default.
+    pub mtu: i32,
+}
 
 const _: () = {
     assert!(mem::size_of::<ffi::sockaddr_storage>() == mem::size_of::<libc::sockaddr_storage>());
@@ -13,6 +26,23 @@ const _: () = {
 pub fn is_global_underlay_address(address: SocketAddr) -> bool {
     // SAFETY: The core reads an initialized socket address during the call.
     unsafe { ffi::ZT_RustTier_isGlobalAddress(&to_native(address)) != 0 }
+}
+
+pub(crate) fn prefix_to_native(prefix: AddressPrefix) -> Option<ffi::sockaddr_storage> {
+    let length = u32::from(prefix.prefix_len);
+    let network = match prefix.address {
+        IpAddr::V4(ip) => {
+            let host_bits = 32u32.checked_sub(length)?;
+            let mask = u32::MAX.checked_shl(host_bits).unwrap_or_default();
+            IpAddr::V4(Ipv4Addr::from_bits(ip.to_bits() & mask))
+        }
+        IpAddr::V6(ip) => {
+            let host_bits = 128u32.checked_sub(length)?;
+            let mask = u128::MAX.checked_shl(host_bits).unwrap_or_default();
+            IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() & mask))
+        }
+    };
+    Some(to_native(SocketAddr::new(network, length as u16)))
 }
 
 pub(crate) fn to_native(address: SocketAddr) -> ffi::sockaddr_storage {
