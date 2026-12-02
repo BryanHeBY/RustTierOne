@@ -1330,7 +1330,25 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
     starting = until("auto fallback daemon", lambda: rust.request("info"))
     if starting["tcpFallbackActive"]:
         raise RuntimeError("TCP fallback activated before giving UDP a chance")
-    until("automatic TCP fallback after UDP was blocked", tunneled, seconds=95)
+    if args.relay_resume:
+        rust.process.send_signal(signal.SIGSTOP)
+        try:
+            # Let the original startup grace elapse while the service cannot poll.
+            time.sleep(62)
+        finally:
+            resumed = time.monotonic()
+            rust.process.send_signal(signal.SIGCONT)
+
+        def tunneled_after_resume():
+            status = rust.request("info") or {}
+            if status.get("tcpFallbackActive") and time.monotonic() - resumed < 58:
+                raise RuntimeError("automatic TCP fallback reused its grace period from before resume")
+            return status.get("tcpFallbackActive") and status.get("online")
+
+        until("automatic TCP fallback after the post-resume UDP grace", tunneled_after_resume, seconds=95)
+        print("Automatic fallback gave UDP a new grace period after resume", flush=True)
+    else:
+        until("automatic TCP fallback after UDP was blocked", tunneled, seconds=95)
     assert_network_connectivity()
     print("With UDP blocked, automatic fallback carried traffic through the upstream proxy", flush=True)
 
@@ -4089,6 +4107,8 @@ def main():
     parser.add_argument("--rusttier-idtool", type=Path, help="generate both the Moon identity and signed world with this utility")
     parser.add_argument("--underlay-family", type=int, choices=(4, 6), default=4)
     parser.add_argument("--exit-node", action="store_true", help="also test IPv4 and IPv6 forwarding through the upstream client")
+    parser.add_argument("--relay-resume", action="store_true",
+                        help="pause the daemon to test the post-resume UDP grace with --tcp-relay")
     parser.add_argument("--host-addresses", action="store_true",
                         help="use addresses chosen by the external TUN host with --ip-port")
     parser.add_argument("--ip-port-offload", action="store_true",
@@ -4164,6 +4184,8 @@ def main():
                           help="check balance-aware flow migration when one link develops packet loss")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.relay_resume and not args.tcp_relay:
+        parser.error("--relay-resume requires --tcp-relay")
     if args.host_addresses and not args.ip_port:
         parser.error("--host-addresses requires --ip-port")
     if args.ip_port_offload and not args.ip_port:

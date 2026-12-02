@@ -75,24 +75,16 @@ impl TransportOptions {
 
 struct SecondaryRecovery {
     next_attempt: Instant,
-    last_poll: SystemTime,
 }
 
 impl SecondaryRecovery {
-    fn new(now: Instant, wall_time: SystemTime) -> Self {
+    fn new(now: Instant) -> Self {
         Self {
             next_attempt: now + SECONDARY_OFFLINE_TIMEOUT,
-            last_poll: wall_time,
         }
     }
 
-    fn poll(&mut self, now: Instant, wall_time: SystemTime, online: bool) -> bool {
-        // Linux's monotonic clock excludes time suspended. A wall clock
-        // overrun is the same resume heuristic used by the original client.
-        let resumed = wall_time
-            .duration_since(self.last_poll)
-            .is_ok_and(|delay| delay > INTERFACE_POLL_INTERVAL + RESUME_DELAY);
-        self.last_poll = wall_time;
+    fn poll(&mut self, now: Instant, online: bool, resumed: bool) -> bool {
         if online {
             self.defer(now);
         } else if resumed {
@@ -293,7 +285,7 @@ impl TransportStatus {
                 mpsc::channel(1).0,
                 underlay.clone(),
                 Arc::clone(&traffic),
-                Instant::now(),
+                None,
             ))),
             traffic,
             published: watch::channel(PublishedTransport {
@@ -360,7 +352,7 @@ impl Interfaces {
             incoming.clone(),
             underlay.clone(),
             traffic.clone(),
-            Instant::now(),
+            None,
         )));
         let mut interfaces = Self {
             ports,
@@ -419,7 +411,7 @@ impl Interfaces {
     ) {
         let mut poll = tokio::time::interval(INTERFACE_POLL_INTERVAL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut recovery = SecondaryRecovery::new(Instant::now(), SystemTime::now());
+        let mut recovery = SecondaryRecovery::new(Instant::now());
         let mut policy = self.underlay.subscribe();
         let mut published = None;
         let mut advertised_sockets = self.socket_ids();
@@ -454,11 +446,11 @@ impl Interfaces {
                 let mut result = self.apply_requested();
                 let automatic = self.options.automatic_secondary();
                 let now = Instant::now();
-                let wall_time = SystemTime::now();
                 if automatic != was_automatic {
-                    recovery = SecondaryRecovery::new(now, wall_time);
+                    recovery = SecondaryRecovery::new(now);
                 }
                 if periodic {
+                    let resumed = self.relay.read().unwrap().poll(now, SystemTime::now());
                     let online = if automatic && result.is_ok() {
                         match node.is_online().await {
                             Ok(online) => online,
@@ -467,7 +459,7 @@ impl Interfaces {
                     } else {
                         true
                     };
-                    if recovery.poll(now, wall_time, online)
+                    if recovery.poll(now, online, resumed)
                         && !self.bindings.read().unwrap().is_empty()
                     {
                         recovery.defer(now);
@@ -550,7 +542,7 @@ impl Interfaces {
                 self.incoming.clone(),
                 self.underlay.clone(),
                 self.traffic.clone(),
-                relay.next_direct_time(),
+                Some(&relay),
             );
         }
         self.ports = ports;
@@ -916,19 +908,18 @@ mod tests {
     #[test]
     fn secondary_retry_waits_two_minutes_after_online_or_a_replacement_attempt() {
         let start = Instant::now();
-        let wall = SystemTime::UNIX_EPOCH;
-        let mut recovery = SecondaryRecovery::new(start, wall);
+        let mut recovery = SecondaryRecovery::new(start);
         let mut elapsed = Duration::ZERO;
         while elapsed < SECONDARY_OFFLINE_TIMEOUT {
-            assert!(!recovery.poll(start + elapsed, wall + elapsed, false));
+            assert!(!recovery.poll(start + elapsed, false, false));
             elapsed += INTERFACE_POLL_INTERVAL;
         }
-        assert!(recovery.poll(start + elapsed, wall + elapsed, false));
+        assert!(recovery.poll(start + elapsed, false, false));
         recovery.defer(start + elapsed);
         elapsed += INTERFACE_POLL_INTERVAL;
-        assert!(!recovery.poll(start + elapsed, wall + elapsed, false));
+        assert!(!recovery.poll(start + elapsed, false, false));
         elapsed += INTERFACE_POLL_INTERVAL;
-        assert!(!recovery.poll(start + elapsed, wall + elapsed, true));
+        assert!(!recovery.poll(start + elapsed, true, false));
         assert_eq!(
             recovery.next_attempt,
             start + elapsed + SECONDARY_OFFLINE_TIMEOUT
@@ -938,13 +929,11 @@ mod tests {
     #[test]
     fn offline_resume_stays_due_until_a_socket_can_be_replaced() {
         let start = Instant::now();
-        let wall = SystemTime::UNIX_EPOCH;
-        let mut recovery = SecondaryRecovery::new(start, wall);
-        let resumed = wall + INTERFACE_POLL_INTERVAL + RESUME_DELAY + Duration::from_secs(1);
-        assert!(recovery.poll(start + INTERFACE_POLL_INTERVAL, resumed, false));
+        let mut recovery = SecondaryRecovery::new(start);
+        assert!(recovery.poll(start + INTERFACE_POLL_INTERVAL, false, true));
         let next_poll = start + INTERFACE_POLL_INTERVAL * 2;
-        assert!(recovery.poll(next_poll, resumed + INTERFACE_POLL_INTERVAL, false));
-        assert!(!recovery.poll(next_poll, resumed + INTERFACE_POLL_INTERVAL, true));
+        assert!(recovery.poll(next_poll, false, false));
+        assert!(!recovery.poll(next_poll, true, false));
     }
 
     #[test]

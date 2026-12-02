@@ -126,6 +126,8 @@ By default the daemon opens an auxiliary UDP port for additional direct paths an
 
 The daemon tries a new automatically assigned secondary UDP port after two minutes offline. It also retries after a pause that overruns its interface poll while the node is offline. It opens the replacement before retiring the old sockets and keeps the mapping port and manually configured ports. [ZeroTier One 1.16.2 auxiliary port recovery](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/service/OneService.cpp#L1346)
 
+After a detected pause or suspend, automatic TCP fallback gives UDP another 60 seconds to recover. Forced relay can carry traffic as soon as the daemon resumes. [ZeroTier One 1.16.2 fallback timing](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/service/OneService.cpp#L3989)
+
 Use `settings.bind` in `local.conf` to select local underlay addresses and `settings.interfacePrefixBlacklist` to exclude interface names by prefix. A concrete `--bind` overrides the address list. A `physical` entry with `"blacklist": true` excludes a CIDR from binding and underlay traffic. Under `virtual`, use a peer's ten-digit node ID and set `blacklist` to exclude direct paths for that peer or `try` to supply numeric `IP/port` hints for a known peer that has no active direct path. When embedding the node, implement the nonblocking `WireTransport::allow_path` and `path_hint` hooks to supply your own policy. [ZeroTier local configuration](https://docs.zerotier.com/config/#local-configuration-options)
 
 Linux link and address notifications trigger UDP rebinding when a physical interface or address is removed. The daemon retires the affected socket IDs even when Linux reuses the same interface name, address, and index. Once sockets of the affected address family are available again, the core probes the previously known direct endpoints. Periodic discovery also runs as a fallback. [ZeroTier One 1.16.2 interface recreation report](https://github.com/zerotier/ZeroTierOne/issues/2622)
@@ -229,6 +231,8 @@ Run with `--managed-route-updates /tmp/rusttier-test-controller` to exercise liv
 Run with `--managed-scope` to compare managed TAP addresses, gateway routes, and CIDR allowlists against the original daemon. This case also checks the priority of a matching physical LAN route.
 
 Run a separate relay test with `--tcp-relay /path/to/tcp-proxy`, using the relay executable built from the pinned upstream source. This case uses `nft` and `ss` in the isolated client namespace. It verifies changing the relay endpoint, switching between forced relay and UDP while running, automatic fallback when the firewall blocks UDP, and the return to direct UDP when the firewall rule is removed.
+
+Add `--relay-resume` to pause the daemon during the automatic fallback case. The test verifies that the daemon waits for a new UDP grace period after resuming and can then fall back to the original TCP relay.
 
 Run the interop test with `--port-mapping nat-pmp`, `--port-mapping upnp`, or `--port-mapping upnp-permanent` to exercise isolated gateways. These cases use `nft` and `sysctl` in the private network namespace to forward the advertised port and verify direct traffic from the original client. They also release and rebuild the mapping through live configuration changes.
 

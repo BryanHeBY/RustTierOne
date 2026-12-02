@@ -3,7 +3,7 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rusttier::{OutgoingPacket, is_global_underlay_address};
 use socket2::SockRef;
@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
 
-use super::{Datagram, Underlay};
+use super::{Datagram, INTERFACE_POLL_INTERVAL, RESUME_DELAY, Underlay};
 use crate::metrics::Traffic;
 
 pub(super) const SOCKET_ID: i64 = -1;
@@ -53,9 +53,53 @@ pub(super) struct Relay {
     pub settings: RelaySettings,
     pub id: i64,
     outgoing: mpsc::Sender<RelayDatagram>,
-    direct: watch::Sender<Instant>,
+    activity: watch::Sender<Activity>,
     active: watch::Receiver<bool>,
     task: Option<JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy)]
+struct Activity {
+    last_direct: Instant,
+    last_resume: Instant,
+    wall_poll: SystemTime,
+}
+
+impl Activity {
+    fn new(now: Instant, wall: SystemTime) -> Self {
+        Self {
+            last_direct: now,
+            last_resume: now,
+            wall_poll: wall,
+        }
+    }
+
+    fn poll(&mut self, now: Instant, wall: SystemTime) -> bool {
+        let resumed = self.overrun(wall);
+        self.wall_poll = wall;
+        if resumed {
+            self.last_resume = now;
+        }
+        resumed
+    }
+
+    fn overrun(&self, wall: SystemTime) -> bool {
+        // Linux's monotonic clock excludes suspend. Inspect wall time as the
+        // original client does when its I/O poll takes much longer than planned.
+        wall.duration_since(self.wall_poll)
+            .is_ok_and(|delay| delay > INTERFACE_POLL_INTERVAL + RESUME_DELAY)
+    }
+
+    fn ready(&self, now: Instant, wall: SystemTime) -> bool {
+        now >= self.last_direct + FALLBACK_AFTER
+            && now >= self.last_resume + FALLBACK_AFTER
+            // The send path can run before the interface task observes resume.
+            && !self.overrun(wall)
+    }
+
+    fn ready_now(&self) -> bool {
+        self.ready(Instant::now(), SystemTime::now())
+    }
 }
 
 struct RelayInput {
@@ -76,10 +120,21 @@ impl Relay {
         incoming: mpsc::Sender<Datagram>,
         underlay: Underlay,
         traffic: Arc<Traffic>,
-        last_direct: Instant,
+        previous: Option<&Self>,
     ) -> Self {
         let (outgoing, queued) = mpsc::channel(64);
-        let (direct, last_direct) = watch::channel(last_direct);
+        let now = Instant::now();
+        let activity = previous.map_or_else(
+            || Activity::new(now, SystemTime::now()),
+            |relay| {
+                let mut activity = *relay.activity.borrow();
+                if !relay.settings.allowed || relay.forced() {
+                    activity.last_direct = now;
+                }
+                activity
+            },
+        );
+        let (activity, observed) = watch::channel(activity);
         let (connected, active) = watch::channel(false);
         let task = settings.allowed.then(|| {
             tokio::spawn(run(
@@ -90,7 +145,7 @@ impl Relay {
                     traffic,
                 },
                 queued,
-                last_direct,
+                observed,
                 connected,
                 underlay,
             ))
@@ -99,7 +154,7 @@ impl Relay {
             settings,
             id,
             outgoing,
-            direct,
+            activity,
             active,
             task,
         }
@@ -109,12 +164,11 @@ impl Relay {
         self.active.has_changed().is_ok() && *self.active.borrow()
     }
 
-    pub(super) fn next_direct_time(&self) -> Instant {
-        if self.settings.allowed && !self.settings.forced {
-            *self.direct.borrow()
-        } else {
-            Instant::now()
-        }
+    pub(super) fn poll(&self, now: Instant, wall: SystemTime) -> bool {
+        let mut resumed = false;
+        self.activity
+            .send_modify(|activity| resumed = activity.poll(now, wall));
+        resumed
     }
 
     pub(super) fn forced(&self) -> bool {
@@ -127,7 +181,8 @@ impl Relay {
             && length >= MIN_DATAGRAM
             && is_global_underlay_address(remote)
         {
-            self.direct.send_replace(Instant::now());
+            self.activity
+                .send_modify(|activity| activity.last_direct = Instant::now());
         }
     }
 
@@ -136,10 +191,10 @@ impl Relay {
             return false;
         };
         if !self.settings.allowed
-            || (!self.forced() && self.direct.borrow().elapsed() < FALLBACK_AFTER)
             || !(MIN_DATAGRAM..=usize::from(u16::MAX) - IPV4_ADDRESS_LENGTH)
                 .contains(&packet.payload.len())
             || !is_global_underlay_address(packet.remote)
+            || (!self.forced() && !self.activity.borrow().ready_now())
         {
             return false;
         }
@@ -166,17 +221,17 @@ async fn run(
     settings: RelaySettings,
     incoming: RelayInput,
     mut outgoing: mpsc::Receiver<RelayDatagram>,
-    mut last_direct: watch::Receiver<Instant>,
+    mut activity: watch::Receiver<Activity>,
     connected: watch::Sender<bool>,
     underlay: Underlay,
 ) {
     while let Some(first) = outgoing.recv().await {
-        if !settings.forced && last_direct.borrow().elapsed() < FALLBACK_AFTER {
+        if !settings.forced && !activity.borrow().ready_now() {
             continue;
         }
         let connection = tokio::select! {
             biased;
-            _ = direct_available(&mut last_direct, settings.forced) => continue,
+            _ = wait_for_activity(&mut activity, settings.forced, |activity| !activity.ready_now()) => continue,
             result = timeout(CONNECT_TIMEOUT, connect(settings.address, &underlay)) => result,
         };
         if let Ok(Ok(mut stream)) = connection {
@@ -191,14 +246,21 @@ async fn run(
             {
                 connected.send_replace(true);
                 let (read, mut write) = stream.split();
+                let transmit_activity = activity.clone();
                 let send = async {
                     let mut packet = first;
                     loop {
-                        timeout(
-                            WRITE_TIMEOUT,
-                            write_counted(&mut write, &encode(&packet), &incoming.traffic.tcp_sent),
-                        )
-                        .await??;
+                        if settings.forced || transmit_activity.borrow().ready_now() {
+                            timeout(
+                                WRITE_TIMEOUT,
+                                write_counted(
+                                    &mut write,
+                                    &encode(&packet),
+                                    &incoming.traffic.tcp_sent,
+                                ),
+                            )
+                            .await??;
+                        }
                         let Some(next) = outgoing.recv().await else {
                             return Ok::<_, io::Error>(());
                         };
@@ -207,7 +269,8 @@ async fn run(
                 };
                 tokio::select! {
                     biased;
-                    _ = direct_available(&mut last_direct, settings.forced) => {}
+                    _ = wait_for_activity(&mut activity, settings.forced,
+                            |activity| activity.last_direct.elapsed() < FALLBACK_AFTER) => {}
                     _ = receive(read, &incoming) => {}
                     _ = send => {}
                 }
@@ -218,13 +281,15 @@ async fn run(
     }
 }
 
-async fn direct_available(last_direct: &mut watch::Receiver<Instant>, forced: bool) {
+async fn wait_for_activity(
+    activity: &mut watch::Receiver<Activity>,
+    forced: bool,
+    condition: impl FnMut(&Activity) -> bool,
+) {
     if forced {
         pending::<()>().await;
     } else {
-        let _ = last_direct
-            .wait_for(|last| last.elapsed() < FALLBACK_AFTER)
-            .await;
+        let _ = activity.wait_for(condition).await;
     }
 }
 
@@ -366,6 +431,42 @@ fn decode(record: &[u8]) -> io::Result<Option<(SocketAddr, &[u8])>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_restarts_the_udp_grace_even_before_the_interface_poll_runs() {
+        let start = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH;
+        let mut activity = Activity::new(start, wall);
+        for step in 1..=12 {
+            let elapsed = INTERFACE_POLL_INTERVAL * step;
+            assert!(!activity.poll(start + elapsed, wall + elapsed));
+            assert_eq!(
+                activity.ready(start + elapsed, wall + elapsed),
+                elapsed >= FALLBACK_AFTER
+            );
+        }
+
+        // Only wall time advanced significantly while the system was suspended.
+        let now = start + FALLBACK_AFTER + Duration::from_secs(1);
+        let wall = wall + FALLBACK_AFTER * 2;
+        assert!(!activity.ready(now, wall));
+        assert!(activity.poll(now, wall));
+        assert_eq!(activity.last_direct, start);
+        assert!(!activity.ready(now, wall));
+        for step in 1..=12 {
+            let elapsed = INTERFACE_POLL_INTERVAL * step;
+            assert!(!activity.poll(now + elapsed, wall + elapsed));
+            assert_eq!(
+                activity.ready(now + elapsed, wall + elapsed),
+                elapsed >= FALLBACK_AFTER
+            );
+        }
+
+        let now = now + FALLBACK_AFTER;
+        let wall = wall + FALLBACK_AFTER;
+        activity.last_direct = now;
+        assert!(!activity.ready(now, wall));
+    }
 
     #[tokio::test]
     async fn reads_relay_records_that_span_multiple_socket_reads() {
