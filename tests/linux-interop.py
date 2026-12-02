@@ -951,6 +951,92 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     print("The gateway received mapping removal after a live settings change and after shutdown", flush=True)
 
 
+def test_secondary_recovery(args, cleanup, rust, stock, rust_address, stock_address):
+    mapped_port = 10994
+
+    def configure(node, secondary):
+        staged = node.home / "local.conf.new"
+        staged.write_text(json.dumps({"settings": {
+            "allowSecondaryPort": True, "secondaryPort": secondary,
+            "portMappingEnabled": True, "tertiaryPort": mapped_port,
+            "allowTcpFallbackRelay": False,
+        }}), encoding="utf-8")
+        staged.replace(node.home / "local.conf")
+
+    def settings(node):
+        status = node.request("info")
+        if status is None:
+            return None
+        if status["online"]:
+            raise RuntimeError(f"{node.label} unexpectedly reached a root in the isolated LAN")
+        return status["config"]["settings"]
+
+    def bound_secondary(node, address):
+        current = settings(node)
+        if current is None:
+            return None
+        endpoints = set(current["listeningOn"])
+        fixed = {f"{address}/{p}" for p in (PORT, mapped_port)}
+        if len(endpoints) == 3 and fixed.issubset(endpoints):
+            endpoint, = endpoints - fixed
+            host, port = endpoint.rsplit("/", 1)
+            if host == address:
+                return int(port)
+
+    def pause(*nodes):
+        paused = []
+        try:
+            for node in nodes:
+                node.process.send_signal(signal.SIGSTOP)
+                paused.append(node)
+            # Advance wall time beyond both clients' resume-detection tolerance.
+            time.sleep(17)
+        finally:
+            for node in paused:
+                node.process.send_signal(signal.SIGCONT)
+
+    fixtures = [(stock, args.upstream, stock_address), (rust, args.rusttierd, rust_address)]
+    before = {}
+    for node, binary, address in fixtures:
+        configure(node, 0)
+        node.start(cleanup, binary)
+        before[node] = until(f"{node.label} three distinct UDP sockets", lambda: bound_secondary(node, address))
+
+    pause(stock, rust)
+
+    check_released = """
+import socket
+import sys
+
+address, port = sys.argv[1:]
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+    probe.bind((address, int(port)))
+"""
+    for node, _, address in fixtures:
+        def rotated():
+            current = bound_secondary(node, address)
+            return current is not None and current != before[node]
+
+        until(f"{node.label} to replace its secondary UDP port after resume", rotated)
+        until(f"{node.label} to release its old secondary UDP socket",
+              lambda: run(*node.prefix, sys.executable, "-c", check_released, address,
+                          str(before[node]), check=False).returncode == 0)
+
+    fixed = 10993
+    configure(rust, fixed)
+    until("live change to a fixed secondary port", lambda: bound_secondary(rust, rust_address) == fixed)
+    pause(rust)
+    end = time.monotonic() + 6
+    while time.monotonic() < end:
+        current = bound_secondary(rust, rust_address)
+        if current is not None and current != fixed:
+            raise RuntimeError("RustTier replaced a fixed secondary port after resume")
+        time.sleep(0.1)
+    if bound_secondary(rust, rust_address) != fixed:
+        raise RuntimeError("RustTier did not keep listening on the fixed secondary port")
+    print("Both clients replaced only their automatic secondary UDP socket after a pause, and RustTier retained a fixed port", flush=True)
+
+
 def test_underlay_addresses(args, cleanup, rust, stock, rust_address, stock_address):
     def listening(node):
         info = node.request("info")
@@ -2745,6 +2831,9 @@ def test(directory, args, cleanup, nodes):
     if args.underlay_addresses:
         test_underlay_addresses(args, cleanup, rust, stock, rust_address, stock_address)
         return
+    if args.secondary_recovery:
+        test_secondary_recovery(args, cleanup, rust, stock, rust_address, stock_address)
+        return
     if args.daemon_lifecycle:
         test_daemon_lifecycle(args, cleanup, rust, stock)
         return
@@ -2996,6 +3085,8 @@ def main():
                           help="recreate a physical interface and restore direct paths for an open TCP connection")
     scenario.add_argument("--underlay-addresses", action="store_true",
                           help="test IPv6 privacy address exclusion and late configured bindings")
+    scenario.add_argument("--secondary-recovery", action="store_true",
+                          help="compare automatic secondary UDP port changes after resuming offline clients")
     scenario.add_argument("--management-api", action="store_true",
                           help="test loopback listeners and management source CIDRs against both daemons")
     scenario.add_argument("--web-app", action="store_true",
@@ -3044,6 +3135,8 @@ def main():
         parser.error("--underlay-reconnect runs a separate test")
     if args.underlay_addresses and (args.underlay_family != 6 or args.exit_node):
         parser.error("--underlay-addresses requires an IPv6 underlay and runs separately")
+    if args.secondary_recovery and (args.underlay_family != 4 or args.exit_node):
+        parser.error("--secondary-recovery requires an IPv4 underlay and runs separately")
     if args.management_api and args.exit_node:
         parser.error("--management-api runs a separate test")
     if args.web_app and args.exit_node:

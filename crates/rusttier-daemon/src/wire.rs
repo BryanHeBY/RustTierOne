@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use route_manager::{AsyncRouteManager, RouteKind};
 use rusttier::{
@@ -28,6 +28,9 @@ use underlay::Underlay;
 pub use underlay::{PeerPaths, UnderlayPolicy};
 
 const INCOMING_CAPACITY: usize = 256;
+const INTERFACE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const SECONDARY_OFFLINE_TIMEOUT: Duration = Duration::from_secs(120);
+const RESUME_DELAY: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Binding {
@@ -63,6 +66,43 @@ impl TransportOptions {
             self.relay.forced = false;
         }
         self
+    }
+
+    fn automatic_secondary(self) -> bool {
+        !self.relay.forced && self.ports.secondary == Some(0)
+    }
+}
+
+struct SecondaryRecovery {
+    next_attempt: Instant,
+    last_poll: SystemTime,
+}
+
+impl SecondaryRecovery {
+    fn new(now: Instant, wall_time: SystemTime) -> Self {
+        Self {
+            next_attempt: now + SECONDARY_OFFLINE_TIMEOUT,
+            last_poll: wall_time,
+        }
+    }
+
+    fn poll(&mut self, now: Instant, wall_time: SystemTime, online: bool) -> bool {
+        // Linux's monotonic clock excludes time suspended. A wall clock
+        // overrun is the same resume heuristic used by the original client.
+        let resumed = wall_time
+            .duration_since(self.last_poll)
+            .is_ok_and(|delay| delay > INTERFACE_POLL_INTERVAL + RESUME_DELAY);
+        self.last_poll = wall_time;
+        if online {
+            self.defer(now);
+        } else if resumed {
+            self.next_attempt = now;
+        }
+        now >= self.next_attempt
+    }
+
+    fn defer(&mut self, now: Instant) {
+        self.next_attempt = now + SECONDARY_OFFLINE_TIMEOUT;
     }
 }
 
@@ -377,8 +417,9 @@ impl Interfaces {
         identity: NodeId,
         mut stop: oneshot::Receiver<()>,
     ) {
-        let mut poll = tokio::time::interval(Duration::from_secs(5));
+        let mut poll = tokio::time::interval(INTERFACE_POLL_INTERVAL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut recovery = SecondaryRecovery::new(Instant::now(), SystemTime::now());
         let mut policy = self.underlay.subscribe();
         let mut published = None;
         let mut advertised_sockets = self.socket_ids();
@@ -389,8 +430,8 @@ impl Interfaces {
             let change = tokio::select! {
                 _ = &mut stop => break,
                 result = mapping.changed() => { if result.is_err() { break; } None },
-                _ = wait_for_transport_change(&mut poll, &mut policy, &mut self.requested) =>
-                    Some(interfaces::Changes::default()),
+                periodic = wait_for_transport_change(&mut poll, &mut policy, &mut self.requested) =>
+                    Some((interfaces::Changes::default(), periodic)),
                 event = async {
                     match self.monitor.as_mut() {
                         Some(monitor) => monitor.changed().await,
@@ -398,18 +439,42 @@ impl Interfaces {
                     }
                 } => {
                     match event {
-                        Ok(changes) => Some(changes),
+                        Ok(changes) => Some((changes, false)),
                         Err(error) => {
                             eprintln!("rusttierd underlay monitor stopped: {error}");
                             self.monitor = None;
-                            Some(interfaces::Changes::default())
+                            Some((interfaces::Changes::default(), false))
                         }
                     }
                 }
             };
-            if let Some(change) = change {
+            if let Some((change, periodic)) = change {
                 self.invalidate(&change).await;
-                let error = self.apply_requested().err().map(|error| error.to_string());
+                let was_automatic = self.options.automatic_secondary();
+                let mut result = self.apply_requested();
+                let automatic = self.options.automatic_secondary();
+                let now = Instant::now();
+                let wall_time = SystemTime::now();
+                if automatic != was_automatic {
+                    recovery = SecondaryRecovery::new(now, wall_time);
+                }
+                if periodic {
+                    let online = if automatic && result.is_ok() {
+                        match node.is_online().await {
+                            Ok(online) => online,
+                            Err(_) => break,
+                        }
+                    } else {
+                        true
+                    };
+                    if recovery.poll(now, wall_time, online)
+                        && !self.bindings.read().unwrap().is_empty()
+                    {
+                        recovery.defer(now);
+                        result = self.rotate_secondary();
+                    }
+                }
+                let error = result.err().map(|error| error.to_string());
                 if error != last_error {
                     if let Some(error) = &error {
                         eprintln!("rusttierd could not refresh underlay interfaces: {error}");
@@ -490,6 +555,21 @@ impl Interfaces {
         }
         self.ports = ports;
         self.options = next;
+        Ok(())
+    }
+
+    fn rotate_secondary(&mut self) -> io::Result<()> {
+        let previous = self.ports;
+        let secondary = select_port(
+            0,
+            &[Some(previous.primary), previous.secondary, previous.mapped],
+        )?;
+        let next = Ports {
+            secondary: Some(secondary),
+            ..previous
+        };
+        self.refresh(next, false, true)?;
+        self.ports = next;
         Ok(())
     }
 
@@ -664,12 +744,12 @@ async fn wait_for_transport_change(
     poll: &mut tokio::time::Interval,
     policy: &mut watch::Receiver<UnderlayPolicy>,
     requested: &mut watch::Receiver<TransportOptions>,
-) {
+) -> bool {
     tokio::select! {
-        _ = poll.tick() => {},
-        _ = policy.changed() => {},
+        _ = poll.tick() => true,
+        _ = policy.changed() => false,
         // The management sender is normally alive until the wire task stops.
-        Ok(()) = requested.changed() => {},
+        Ok(()) = requested.changed() => false,
     }
 }
 
@@ -850,4 +930,55 @@ async fn send_packet(
         return Err(io::ErrorKind::WriteZero.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secondary_retry_waits_two_minutes_after_online_or_a_replacement_attempt() {
+        let start = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH;
+        let mut recovery = SecondaryRecovery::new(start, wall);
+        let mut elapsed = Duration::ZERO;
+        while elapsed < SECONDARY_OFFLINE_TIMEOUT {
+            assert!(!recovery.poll(start + elapsed, wall + elapsed, false));
+            elapsed += INTERFACE_POLL_INTERVAL;
+        }
+        assert!(recovery.poll(start + elapsed, wall + elapsed, false));
+        recovery.defer(start + elapsed);
+        elapsed += INTERFACE_POLL_INTERVAL;
+        assert!(!recovery.poll(start + elapsed, wall + elapsed, false));
+        elapsed += INTERFACE_POLL_INTERVAL;
+        assert!(!recovery.poll(start + elapsed, wall + elapsed, true));
+        assert_eq!(
+            recovery.next_attempt,
+            start + elapsed + SECONDARY_OFFLINE_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn offline_resume_stays_due_until_a_socket_can_be_replaced() {
+        let start = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH;
+        let mut recovery = SecondaryRecovery::new(start, wall);
+        let resumed = wall + INTERFACE_POLL_INTERVAL + RESUME_DELAY + Duration::from_secs(1);
+        assert!(recovery.poll(start + INTERFACE_POLL_INTERVAL, resumed, false));
+        let next_poll = start + INTERFACE_POLL_INTERVAL * 2;
+        assert!(recovery.poll(next_poll, resumed + INTERFACE_POLL_INTERVAL, false));
+        assert!(!recovery.poll(next_poll, resumed + INTERFACE_POLL_INTERVAL, true));
+    }
+
+    #[test]
+    fn fixed_disabled_and_relay_only_ports_do_not_rotate() {
+        let mut options = TransportOptions::default();
+        assert!(!options.automatic_secondary());
+        options.ports.secondary = Some(9994);
+        assert!(!options.automatic_secondary());
+        options.ports.secondary = Some(0);
+        assert!(options.automatic_secondary());
+        options.relay.forced = true;
+        assert!(!options.automatic_secondary());
+    }
 }
