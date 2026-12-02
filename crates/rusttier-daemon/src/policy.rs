@@ -138,7 +138,7 @@ impl NetworkPolicies {
                         .and_then(|name| name.strip_suffix(".local.conf"))
                         && stem.len() == 16
                         && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        && entry.file_type()?.is_file()
+                        && entry.path().is_file()
                         && let Ok(id) = u64::from_str_radix(stem, 16)
                     {
                         let contents = fs::read_to_string(entry.path())?;

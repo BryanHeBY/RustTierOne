@@ -366,8 +366,17 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     devicemap.write_text(f"{network}={legacy}\n", encoding="ascii")
     settings = migrating.home / "networks.d" / f"{network}.local.conf"
     settings.parent.mkdir(exist_ok=True)
-    (settings.parent / f"{network}.conf").touch()
-    settings.write_text("allowManaged=10.0.0.0/8\nallowGlobal=0\nallowDefault=0\nallowDNS=0\n", encoding="ascii")
+    network_cache = settings.parent / f"{network}.conf"
+    moon_cache = migrating.home / "moons.d" / f"{int(moon_id, 16):016x}.moon"
+    linked_state = migrating.home / "linked-state"
+    linked_state.mkdir()
+    moon_cache.rename(linked_state / moon_cache.name)
+    (linked_state / network_cache.name).touch()
+    (linked_state / settings.name).write_text(
+        "allowManaged=10.0.0.0/8\nallowGlobal=0\nallowDefault=0\nallowDNS=0\n", encoding="ascii",
+    )
+    for entry in (moon_cache, network_cache, settings):
+        entry.symlink_to(Path("..") / linked_state.name / entry.name)
     (migrating.home / "local.conf").write_text(json.dumps({"settings": {
         "allowSecondaryPort": False, "allowTcpFallbackRelay": False, "portMappingEnabled": False,
     }}), encoding="utf-8")
@@ -391,10 +400,16 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
             if port["nwid"] == network and port["status"] == "OK" and port["portDeviceName"] != "-"
         ), None))
 
+    def loaded_moon():
+        return next((moon for moon in migrating.request("listmoons") or [] if moon["id"] == moon_cache.stem), None)
+
     rust_cli = migrating.cli
     migrating.rust, migrating.cli = False, stock_cli
     migrating.start(cleanup, args.upstream)
     original = until("original daemon before migration", lambda: migrating.request("info"))
+    original_moon = loaded_moon()
+    if not original_moon:
+        raise RuntimeError("the original daemon did not restore the linked Moon definition")
     check_interface(restored_port(), legacy)
     until("IPv4 traffic before migration", lambda: ping(migrating, peer_ip))
     tcp_round_trip(migrating, stock, peer_ip)
@@ -405,9 +420,12 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     ).returncode != 0)
     if not peer_cache.is_file():
         raise RuntimeError("the original daemon did not leave a peer cache to migrate")
+    if not all(entry.is_symlink() for entry in (moon_cache, network_cache, settings)):
+        raise RuntimeError("the original daemon did not retain the state links for migration")
 
     migrating.rust, migrating.cli = True, rust_cli
     migrating.start(cleanup, args.rusttierd)
+    until("restored linked Moon definition", lambda: loaded_moon() == original_moon)
     check_interface(restored_port(), legacy)
     if migrating.request("info")["address"] != original["address"]:
         raise RuntimeError("migration changed the ZeroTier node identity")
@@ -435,7 +453,7 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     if legacy_link() != original_link:
         raise RuntimeError("the Rust daemon modified the existing TAP during a name collision")
     tcp_round_trip(migrating, stock, peer_ip)
-    print("RustTier migrated the stock identity, membership, peer cache and TAP policy, and skipped an occupied name", flush=True)
+    print("RustTier migrated the stock identity, linked Moon and membership, peer cache and TAP policy, and skipped an occupied name", flush=True)
 
 
 def tcp_round_trip(source, destination, address, expected_peer=None):

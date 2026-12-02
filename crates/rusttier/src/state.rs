@@ -187,7 +187,7 @@ fn saved_ids(directory: &Path, suffix: &str) -> io::Result<Vec<u64>> {
         if let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(suffix))
             && stem.len() == 16
             && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && entry.file_type()?.is_file()
+            && entry.path().is_file()
             && let Ok(id) = u64::from_str_radix(stem, 16)
         {
             ids.push(id);
