@@ -1226,10 +1226,57 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x86dd)) as t
         raise RuntimeError(f"the TUN did not handle IPv6 Destination Options in neighbor discovery: {result.stderr}")
 
 
+def test_tun_neighbor_move(rust, stock, stock_device, root, root_device):
+    addresses = {4: ("172.25.59.90", 24), 6: ("fd29:34::90", 64)}
+    for family, (address, prefix) in addresses.items():
+        assignment = f"{address}/{prefix}"
+        flags = ["nodad"] if family == 6 else []
+        run(*stock.prefix, "ip", f"-{family}", "address", "add", assignment, "dev", stock_device, *flags)
+        until(f"the TUN to resolve the movable IPv{family} address on the first peer", lambda: ping(rust, address))
+        tcp_round_trip(rust, stock, address)
+        run(*stock.prefix, "ip", f"-{family}", "address", "del", assignment, "dev", stock_device)
+        run(*root.prefix, "ip", f"-{family}", "address", "add", assignment, "dev", root_device, *flags)
+        until(f"the second peer to answer for the moved IPv{family} address", lambda: ping(stock, address))
+
+    # Both TAP addresses belong to the sender now. A broadcast ARP reply is
+    # used here because the stock core scopes broadcast ARP requests by target ADI.
+    announce = """
+import socket, struct, sys, time
+
+device, ipv4, ipv6 = sys.argv[1:]
+v4 = socket.inet_pton(socket.AF_INET, ipv4)
+v6 = socket.inet_pton(socket.AF_INET6, ipv6)
+all_nodes = socket.inet_pton(socket.AF_INET6, 'ff02::1')
+broadcast = bytes([255]) * 6
+multicast = bytes((0x33, 0x33, 0, 0, 0, 1))
+with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as tap:
+    tap.bind((device, 0))
+    mac = tap.getsockname()[4]
+    arp = struct.pack('!HHBBH6s4s6s4s', 1, 0x0800, 6, 4, 2, mac, v4, broadcast, v4)
+    na = struct.pack('!BBHI16sBB6s', 136, 0, 0, 0x20000000, v6, 2, 1, mac)
+    pseudo = struct.pack('!16s16sI3xB', v6, all_nodes, len(na), 58) + na
+    checksum = sum(struct.unpack(f'!{len(pseudo) // 2}H', pseudo))
+    while checksum >> 16:
+        checksum = (checksum & 65535) + (checksum >> 16)
+    na = na[:2] + struct.pack('!H', ~checksum & 65535) + na[4:]
+    header = struct.pack('!IHBB16s16s', 6 << 28, len(na), 58, 255, v6, all_nodes)
+    for _ in range(3):
+        tap.send(broadcast + mac + struct.pack('!H', 0x0806) + arp)
+        tap.send(multicast + mac + struct.pack('!H', 0x86dd) + header + na)
+        time.sleep(0.05)
+"""
+    run(*root.prefix, sys.executable, "-c", announce, root_device, addresses[4][0], addresses[6][0])
+    for family, (address, _) in addresses.items():
+        until(f"the TUN to resolve the moved IPv{family} address", lambda: ping(rust, address), seconds=10)
+        tcp_round_trip(rust, root, address)
+    print("The shared TUN resolved moved IPv4 and IPv6 addresses before its old entries expired", flush=True)
+
+
 def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, underlay):
     for node in (root, stock):
         until(f"{node.label} management API", lambda: node.request("info"))
-    root_addresses = overlay_addresses(root.join(network))
+    root_port = root.join(network)
+    root_addresses = overlay_addresses(root_port)
     stock_port = stock.join(network)
     stock_addresses = overlay_addresses(stock_port)
     stock_device = stock_port["portDeviceName"]
@@ -1290,6 +1337,7 @@ def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, und
         group_round_trip(rust, device, client_addresses[4], stock, stock_device, target)
         group_round_trip(stock, stock_device, stock_addresses[4], rust, device, target)
     print("The shared TUN and stock TAP exchanged directed and limited IPv4 broadcasts", flush=True)
+    test_tun_neighbor_move(rust, stock, stock_device, root, root_port["portDeviceName"])
 
     if args.exit_node:
         run(*stock.prefix, "sysctl", "-qw", "net.ipv4.ip_forward=0", "net.ipv6.conf.all.forwarding=0")

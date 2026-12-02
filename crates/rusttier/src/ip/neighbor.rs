@@ -176,6 +176,7 @@ pub(super) enum Discovery {
         target: Ipv6Addr,
         target_mac: Mac,
         solicited: bool,
+        override_mac: bool,
     },
 }
 
@@ -298,6 +299,7 @@ fn parse_discovery(packet: &[u8], data: &[u8]) -> Option<Discovery> {
             target,
             target_mac: mac?,
             solicited,
+            override_mac: data[4] & 0x20 != 0,
         })
     }
 }
@@ -396,7 +398,7 @@ mod tests {
         let na = with_headers(na.payload, 60, &[58, 0, 1, 4, 0, 0, 0, 0]);
         assert!(
             matches!(discovery(&na), Some(Some(Discovery::Advertisement {
-            target, target_mac, solicited: true,
+            target, target_mac, solicited: true, override_mac: true,
         })) if target == source && target_mac == mac)
         );
     }

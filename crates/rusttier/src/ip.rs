@@ -614,7 +614,13 @@ impl Adapter {
             let Some(arp) = ArpMessage::parse(&packet.payload) else {
                 return Ok(());
             };
-            if arp.source_mac != packet.source || !link.owns(arp.target_ip.into()) {
+            if arp.source_mac != packet.source {
+                return Ok(());
+            }
+            if !link.owns(arp.target_ip.into()) {
+                if packet.destination == BROADCAST && arp.source_ip == arp.target_ip {
+                    self.invalidate_changed_neighbor(arp.source_ip.into(), arp.source_mac);
+                }
                 return Ok(());
             }
             if arp.reply {
@@ -679,11 +685,23 @@ impl Adapter {
                     target,
                     target_mac,
                     solicited: true,
+                    ..
                 }) if target_mac == packet.source
                     && link.owns(header.destination)
                     && self.pending.contains_key(&target.into()) =>
                 {
                     self.resolved(target.into(), local, target_mac, port).await;
+                }
+                Some(Discovery::Advertisement {
+                    target,
+                    target_mac,
+                    solicited: false,
+                    override_mac: true,
+                }) if target_mac == packet.source
+                    && header.destination == IpAddr::V6(ALL_NODES)
+                    && multicast_mac(header.destination) == Some(packet.destination) =>
+                {
+                    self.invalidate_changed_neighbor(target.into(), target_mac);
                 }
                 _ => {}
             }
@@ -694,6 +712,18 @@ impl Adapter {
             payload: packet.payload,
         });
         Ok(())
+    }
+
+    fn invalidate_changed_neighbor(&mut self, address: IpAddr, announced: Mac) {
+        // An announcement can expire a mapping. The next packet still uses
+        // address resolution to confirm the new Ethernet destination.
+        if self
+            .neighbors
+            .get(&address)
+            .is_some_and(|(cached, _)| *cached != announced)
+        {
+            self.neighbors.remove(&address);
+        }
     }
 
     async fn resolved(&mut self, address: IpAddr, local: Mac, remote: Mac, port: &FramePort) {
