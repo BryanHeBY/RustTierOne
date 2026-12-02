@@ -34,7 +34,7 @@ struct Options {
     /// Override the port published by the daemon.
     #[arg(short, long, global = true)]
     port: Option<NonZeroU16>,
-    /// Print the daemon's JSON response.
+    /// Print JSON output.
     #[arg(short, long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -61,8 +61,14 @@ enum Command {
         id: String,
     },
     /// Inspect and manage multipath bonds.
-    #[command(subcommand)]
+    #[command(
+        subcommand,
+        after_help = "Also accepts bond <node-id> show and bond <node-id> rotate."
+    )]
     Bond(BondCommand),
+    /// List established bonds.
+    #[command(name = "listbonds")]
+    ListBonds,
     /// List joined virtual networks.
     #[command(name = "listnetworks", visible_alias = "networks")]
     ListNetworks,
@@ -71,7 +77,7 @@ enum Command {
         #[arg(value_parser = hex_id::<16>)]
         id: String,
     },
-    /// Read a property of a joined network.
+    /// Read a network property or an address selection (ip, ip4, ip6, ip6plane, ip6prefix).
     Get {
         #[arg(value_parser = hex_id::<16>)]
         id: String,
@@ -81,7 +87,10 @@ enum Command {
     Set {
         #[arg(value_parser = hex_id::<16>)]
         id: String,
+        #[arg(value_name = "PROPERTY[=VALUE]")]
         setting: NetworkSetting,
+        #[arg(value_parser = parse_setting_value)]
+        value: Option<bool>,
     },
     /// Request membership in a virtual network.
     Join {
@@ -143,24 +152,40 @@ enum BondCommand {
 #[derive(Clone)]
 struct NetworkSetting {
     property: &'static str,
-    value: bool,
+    value: Option<bool>,
 }
 
 impl FromStr for NetworkSetting {
     type Err = &'static str;
 
     fn from_str(setting: &str) -> Result<Self, Self::Err> {
-        let (property, value) = setting.split_once('=').ok_or("expected PROPERTY=VALUE")?;
+        let (property, value) = setting
+            .split_once('=')
+            .map_or((setting, None), |(property, value)| (property, Some(value)));
         let property = ["allowManaged", "allowGlobal", "allowDefault", "allowDNS"]
             .into_iter()
             .find(|&name| name == property)
             .ok_or("unknown network setting")?;
-        let value = match value.to_ascii_lowercase().as_str() {
-            "1" | "true" | "t" => true,
-            "0" | "false" | "f" => false,
-            _ => return Err("expected true, false, 1, or 0"),
-        };
+        let value = value.map(parse_setting_value).transpose()?;
         Ok(Self { property, value })
+    }
+}
+
+impl NetworkSetting {
+    fn resolve(&self, value: Option<bool>) -> Result<bool, &'static str> {
+        match (self.value, value) {
+            (Some(value), None) | (None, Some(value)) => Ok(value),
+            (None, None) => Err("expected PROPERTY=VALUE or PROPERTY VALUE"),
+            (Some(_), Some(_)) => Err("network setting value supplied twice"),
+        }
+    }
+}
+
+fn parse_setting_value(value: &str) -> Result<bool, &'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "t" => Ok(true),
+        "0" | "false" | "f" => Ok(false),
+        _ => Err("expected true, false, 1, or 0"),
     }
 }
 
@@ -196,7 +221,16 @@ fn interface_name(name: &str) -> Result<String, &'static str> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    match run(Options::parse()).await {
+    let mut args: Vec<_> = std::env::args_os().collect();
+    // Normalize the upstream peer-first syntax before parsing global options.
+    if let Some((bond, _)) = args.windows(3).enumerate().skip(1).find(|(_, words)| {
+        words[0] == "bond"
+            && words[1].to_str().is_some_and(|id| hex_id::<10>(id).is_ok())
+            && matches!(words[2].to_str(), Some("show" | "rotate"))
+    }) {
+        args.swap(bond + 1, bond + 2);
+    }
+    match run(Options::parse_from(args)).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("rusttierctl: {error}");
@@ -206,6 +240,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run(options: Options) -> Result<(), Box<dyn Error>> {
+    let network_update = match &options.command {
+        Command::Set { setting, value, .. } => Some((setting.property, setting.resolve(*value)?)),
+        _ => None,
+    };
     let port = match options.port {
         Some(port) => port,
         None => {
@@ -246,7 +284,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         Command::Dump { .. } => unreachable!(),
         Command::ListPeers => (Method::GET, "/peer".into()),
         Command::Peer { id } => (Method::GET, format!("/peer/{id}")),
-        Command::Bond(BondCommand::List) => (Method::GET, "/peer".into()),
+        Command::Bond(BondCommand::List) | Command::ListBonds => (Method::GET, "/peer".into()),
         Command::Bond(BondCommand::Show { id }) => (Method::GET, format!("/bond/show/{id}")),
         Command::Bond(BondCommand::Rotate { id }) => (Method::POST, format!("/bond/rotate/{id}")),
         Command::Bond(BondCommand::SetMtu {
@@ -273,13 +311,16 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         .header("x-zt1-auth", auth);
     let payload = if method == Method::POST {
         builder = builder.header(CONTENT_TYPE, "application/json");
-        match &options.command {
-            Command::Set { setting, .. } => Bytes::from(serde_json::to_vec(
-                &serde_json::json!({ (setting.property): setting.value }),
+        match (network_update, &options.command) {
+            (Some((property, value)), _) => Bytes::from(serde_json::to_vec(
+                &serde_json::json!({ (property): value }),
             )?),
-            Command::Orbit {
-                seed: Some(seed), ..
-            } => Bytes::from(serde_json::to_vec(&serde_json::json!({ "seed": seed }))?),
+            (
+                None,
+                Command::Orbit {
+                    seed: Some(seed), ..
+                },
+            ) => Bytes::from(serde_json::to_vec(&serde_json::json!({ "seed": seed }))?),
             _ => Bytes::from_static(b"{}"),
         }
     } else {
@@ -321,9 +362,17 @@ fn print_response(
     response: &Value,
 ) -> Result<(), Box<dyn Error>> {
     let response = match &command {
-        Command::Get { property, .. } => response
-            .get(property)
-            .ok_or_else(|| format!("unknown network property {property}"))?,
+        Command::Get { property, .. } => {
+            if matches!(
+                property.as_str(),
+                "ip" | "ip4" | "ip6" | "ip6plane" | "ip6prefix"
+            ) {
+                return print_addresses(out, response, property, json);
+            }
+            response
+                .get(property)
+                .ok_or_else(|| format!("unknown network property {property}"))?
+        }
         _ => response,
     };
     if matches!(command, Command::Orbit { .. }) && response.get("id").is_none() {
@@ -389,7 +438,7 @@ fn print_response(
                 )?;
             }
         }
-        Command::Bond(BondCommand::List) => {
+        Command::Bond(BondCommand::List) | Command::ListBonds => {
             writeln!(out, "PEER\tPOLICY\tLINKS")?;
             for peer in response.as_array().ok_or("expected a peer list")? {
                 if peer["isBonded"].as_bool() != Some(true) {
@@ -475,6 +524,46 @@ fn print_response(
     Ok(())
 }
 
+fn print_addresses(
+    out: &mut impl Write,
+    network: &Value,
+    property: &str,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    let assigned = network["assignedAddresses"]
+        .as_array()
+        .ok_or("expected a list of assigned addresses")?;
+    let mut addresses = Vec::new();
+    for entry in assigned.iter().filter_map(Value::as_str) {
+        let address = entry.split_once('/').map_or(entry, |(address, _)| address);
+        let Ok(ip) = address.parse::<IpAddr>() else {
+            continue;
+        };
+        match (property, ip) {
+            ("ip", _) | ("ip4", IpAddr::V4(_)) | ("ip6", IpAddr::V6(_)) => {
+                addresses.push(address);
+            }
+            ("ip6plane" | "ip6prefix", IpAddr::V6(ip)) if ip.octets()[0] == 0xfc => {
+                // ZeroTier One's ip6prefix keeps the first 24 characters of
+                // the assigned 6PLANE address as printed by the daemon.
+                addresses.push(if property == "ip6prefix" {
+                    &address[..address.len().min(24)]
+                } else {
+                    address
+                });
+            }
+            _ => {}
+        }
+    }
+    if json {
+        serde_json::to_writer_pretty(&mut *out, &addresses)?;
+        writeln!(out)?;
+    } else {
+        writeln!(out, "{}", addresses.join("\n"))?;
+    }
+    Ok(())
+}
+
 fn field(value: &Value) -> String {
     value
         .as_str()
@@ -520,5 +609,25 @@ mod tests {
         let mut out = Vec::new();
         print_response(&mut out, Command::ListNetworks, true, &response).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), response);
+    }
+
+    #[test]
+    fn selects_only_6plane_addresses_for_legacy_prefix_queries() {
+        let network = json!({"assignedAddresses": [
+            "10.0.0.1/24", "fd00::1/64", "fc12:3456:789a:bcde:f012::1/40", "invalid"
+        ]});
+        let mut out = Vec::new();
+        print_addresses(&mut out, &network, "ip6plane", false).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "fc12:3456:789a:bcde:f012::1\n"
+        );
+
+        let mut out = Vec::new();
+        print_addresses(&mut out, &network, "ip6prefix", true).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out).unwrap(),
+            json!(["fc12:3456:789a:bcde:f012"])
+        );
     }
 }

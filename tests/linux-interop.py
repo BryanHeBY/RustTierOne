@@ -729,11 +729,13 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
     def stock_command(*args, check=True):
         return run(*rust.prefix, stock_cli, f"-D{rust.home}", *args, check=check)
 
-    for bonds in (stock_command("bond", "list").stdout, rust.command("bond", "list").stdout):
+    for bonds in (stock_command("bond", "list").stdout, rust.command("bond", "list").stdout,
+                  rust.command("listbonds").stdout):
         if stock_id not in bonds or "active-backup" not in bonds:
             raise RuntimeError(f"CLI did not show the active bond: {bonds!r}")
     for details in (json.loads(stock_command("-j", "bond", stock_id, "show").stdout),
-                    rust.request("bond", "show", stock_id)):
+                    rust.request("bond", "show", stock_id),
+                    json.loads(rust.command("bond", stock_id, "show", "--json").stdout)):
         if details["failoverInterval"] != 5000 or details["bondingPolicyStr"] != "active-backup":
             raise RuntimeError(f"unexpected bond configuration: {details!r}")
         if len(details["paths"]) != 2 or any("relativeQuality" not in path for path in details["paths"]):
@@ -743,7 +745,7 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
 
     second = "backup-rust" if first == "node-rust" else "node-rust"
     for rotate, expected in ((lambda: stock_command("bond", stock_id, "rotate"), second),
-                             (lambda: rust.command("bond", "rotate", stock_id), first)):
+                             (lambda: rust.command("bond", stock_id, "rotate"), first)):
         rotate()
         try:
             until(f"manual rotation to {expected}", lambda: active_path() == expected)
@@ -1130,6 +1132,57 @@ def test_diagnostics(directory, rust, stock, stock_cli, info, network, port, und
           flush=True)
 
 
+def test_cli_compat(rust, stock, stock_cli, network, ports):
+    for node in (rust, stock):
+        native = [*node.prefix, stock_cli, f"-D{node.home}"]
+        rust_cli = [*node.prefix, rust.cli, f"-D{node.home}"]
+        port = ports[node]
+        assigned = [address.split("/", 1)[0] for address in port["assignedAddresses"]]
+        by_family = {4: [], 6: []}
+        for address in assigned:
+            by_family[ipaddress.ip_address(address).version].append(address)
+        sixplane = [address for address in assigned if address.startswith("fc")]
+        expectations = {
+            "ip": assigned,
+            "ip4": by_family[4],
+            "ip6": by_family[6],
+            "ip6plane": sixplane,
+            "ip6prefix": [address[:24] for address in sixplane],
+        }
+        for property, value in expectations.items():
+            native_result = run(*native, "get", network, property).stdout.strip().splitlines()
+            rust_result = run(*rust_cli, "get", network, property).stdout.strip().splitlines()
+            rust_json = json.loads(run(*rust_cli, "get", network, property, "--json").stdout)
+            if native_result != value or rust_result != value or rust_json != value:
+                raise RuntimeError(f"{node.label} {property} CLI values differ from its assigned addresses")
+        expected_mtu = str(port["mtu"])
+        for cli in (native, rust_cli):
+            if run(*cli, "get", network, "mtu").stdout.strip() != expected_mtu:
+                raise RuntimeError(f"{node.label} CLI did not return its MTU as a network property")
+
+        for invalid in (("allowManaged",), ("allowManaged=true", "false"), ("allowManaged", "maybe")):
+            if run(*rust_cli, "set", network, *invalid, check=False).returncode == 0:
+                raise RuntimeError(f"accepted invalid set syntax: {invalid!r}")
+        run(*rust_cli, "set", network, "allowManaged", "false")
+        device = port["portDeviceName"]
+        until(f"{node.label} to remove managed addresses",
+              lambda: set(assigned).isdisjoint(interface_addresses(node, device)))
+        if run(*native, "get", network, "allowManaged").stdout.strip() != "0":
+            raise RuntimeError(f"{node.label} rejected the split set syntax")
+        if not node.rust:
+            # The pinned Linux TAP caches the old address list for one second.
+            time.sleep(1.1)
+        run(*rust_cli, "set", network, "allowManaged=true")
+        if run(*native, "get", network, "allowManaged").stdout.strip() != "1":
+            raise RuntimeError(f"{node.label} rejected the original joined set syntax")
+        try:
+            until(f"{node.label} to restore managed addresses",
+                  lambda: set(assigned).issubset(interface_addresses(node, device)))
+        except RuntimeError as error:
+            raise RuntimeError(f"{error}: expected {assigned}, assigned {interface_addresses(node, device)}") from error
+    print("Address selectors and both setting forms worked against Rust and stock daemons", flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -1243,6 +1296,9 @@ def test(directory, args, cleanup, nodes):
     if args.diagnostics:
         test_diagnostics(directory, rust, stock, stock_cli, info, network, ports[rust], rust_address)
         return
+    if args.cli_compat:
+        test_cli_compat(rust, stock, stock_cli, network, ports)
+        return
     if args.bonding:
         test_bonding(rust, stock, stock_cli, info[stock]["address"], addresses[rust], addresses[stock])
         return
@@ -1294,6 +1350,8 @@ def main():
     scenario.add_argument("--path-policy", action="store_true", help="test physical path filtering and peer hints")
     scenario.add_argument("--diagnostics", action="store_true",
                           help="test both CLIs' diagnostic exports against the daemons")
+    scenario.add_argument("--cli-compat", action="store_true",
+                          help="test address queries and network setting syntax against both daemons")
     scenario.add_argument("--bonding", action="store_true", help="test active-backup failover over two physical links")
     scenario.add_argument("--bonding-custom", action="store_true",
                           help="test named default and per-peer policies with configured interfaces")
@@ -1314,6 +1372,8 @@ def main():
         parser.error("--path-policy runs a separate test")
     if args.diagnostics and args.exit_node:
         parser.error("--diagnostics runs a separate test")
+    if args.cli_compat and args.exit_node:
+        parser.error("--cli-compat runs a separate test")
     if not args.isolated:
         return subprocess.call(["unshare", "-Urn", sys.executable, __file__, "--isolated", *sys.argv[1:]])
 
