@@ -21,6 +21,7 @@ use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
@@ -34,7 +35,11 @@ const DEFAULT_STATE_DIR: &str = "/var/lib/rusttier-one";
 const AUTOMATIC_PORT_ATTEMPTS: usize = 256;
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about,
+    after_help = "Run rusttierd -q <args> for rusttierctl or rusttierd -i <args> for rusttier-idtool."
+)]
 struct Options {
     /// Print the linked ZeroTier One version.
     #[arg(short = 'v')]
@@ -67,8 +72,26 @@ struct Options {
     background_child: bool,
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let options = Options::parse();
+fn main() -> Result<ExitCode, Box<dyn Error>> {
+    let mut args = std::env::args_os();
+    let program = args.next();
+    let mut args = args.peekable();
+    match args.peek().and_then(|arg| arg.to_str()) {
+        Some("-q") => {
+            let forwarded = std::iter::once("rusttierctl".into()).chain(args.skip(1));
+            return Ok(rusttier_cli::run_from(forwarded));
+        }
+        Some("-i") => {
+            let forwarded = std::iter::once("rusttier-idtool".into()).chain(args.skip(1));
+            return Ok(rusttier_idtool::run_from(forwarded));
+        }
+        _ => {}
+    }
+    start(Options::parse_from(program.into_iter().chain(args)))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn start(options: Options) -> Result<(), Box<dyn Error>> {
     if options.upstream_version {
         let (major, minor, revision) = rusttier::core_version();
         println!("{major}.{minor}.{revision}");

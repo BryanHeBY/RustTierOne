@@ -2913,6 +2913,21 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
     def info(node):
         return json.loads(node.command("-j", "info").stdout)
 
+    def daemon_tools(node, binary):
+        version = run(*node.prefix, binary, "-q", "-v").stdout.strip()
+        if version != UPSTREAM_VERSION:
+            raise RuntimeError(f"{node.label} daemon CLI reported version {version!r}")
+        status = json.loads(run(*node.prefix, binary, "-q", f"-D{node.home}", "-j", "info").stdout)
+        if status["address"] != info(node)["address"]:
+            raise RuntimeError(f"{node.label} daemon CLI reported a different identity")
+        secret = node.home / "identity.secret"
+        public = run(*node.prefix, binary, "-i", "getpublic", secret).stdout.strip()
+        if public != (node.home / "identity.public").read_text(encoding="ascii").strip():
+            raise RuntimeError(f"{node.label} daemon identity tool returned a different public key")
+        missing = run(*node.prefix, binary, "-i", "validate", node.home / "missing.public", check=False)
+        if missing.returncode == 0:
+            raise RuntimeError(f"{node.label} daemon identity tool accepted a missing identity")
+
     def diagnostic_signals(node, pid):
         for sig in (signal.SIGHUP, signal.SIGUSR1, signal.SIGUSR2, signal.SIGIO):
             before = info(node)["address"]
@@ -2936,6 +2951,7 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
         raise RuntimeError(f"RustTier did not detect the running original client: {refused.stderr}")
     if metadata(stock, "pid") != stock_pid or metadata(stock, "port") != int(PORT) or info(stock)["address"] != stock_id:
         raise RuntimeError("the refused migration touched the running original client's state")
+    daemon_tools(stock, args.upstream)
     diagnostic_signals(stock, stock_pid)
     launch_args = (args.rusttierd, "-U", "-d", "--headless", "--bind", "127.0.0.1", "-p0", rust.home)
     result = run(*rust.prefix, *launch_args, "--user", "root", check=False)
@@ -3093,6 +3109,7 @@ with socket.create_connection(("127.0.0.1", int(port)), timeout=8) as client:
     until("foreground discovery file", lambda: metadata(rust, "port"))
     if metadata(rust, "pid") != foreground.pid or info(rust)["address"] != node_id:
         raise RuntimeError("foreground startup did not publish its identity and PID")
+    daemon_tools(rust, args.rusttierd)
     diagnostic_signals(rust, foreground.pid)
     tap = rust.join("ff0a010203000001")["portDeviceName"]
     run(*rust.prefix, "ip", "link", "show", "dev", tap)
@@ -3103,6 +3120,7 @@ with socket.create_connection(("127.0.0.1", int(port)), timeout=8) as client:
         raise RuntimeError("foreground SIGINT left a live TAP interface")
     print("Background startup reported readiness and errors, protected live state, and recovered from stale discovery files",
           flush=True)
+    print("Both daemon binaries dispatched management and identity commands through -q and -i", flush=True)
     print("The daemons handled Unix lifecycle signals and RustTier canceled a stalled HTTP request on shutdown",
           flush=True)
 

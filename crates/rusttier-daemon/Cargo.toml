@@ -39,6 +39,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 route_manager = { version = "0.2", features = ["async"] }
 rustix = { version = "1", features = ["fs", "thread"] }
 rusttier = { path = "../rusttier" }
+rusttier-cli = { path = "../rusttier-cli" }
+rusttier-idtool = { path = "../rusttier-idtool" }
 rusttier-linux = { path = "../rusttier-linux" }
 rusttier-oidc = { path = "../rusttier-oidc" }
 serde = { version = "1", features = ["derive"] }

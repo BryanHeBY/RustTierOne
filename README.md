@@ -96,6 +96,8 @@ sh tests/upstream-selftest.sh /path/to/zerotier-one-1.16.2.tar.gz
 
 `cargo run --bin rusttierd -- --state-dir ./node-state` starts a node with IPv4 and IPv6 UDP transport on port 9993 and a local HTTP API on `127.0.0.1:9993` and `[::1]:9993` when IPv6 is available. It discovers underlay addresses and binds each UDP socket to its interface. Use `--bind <address>` to select a single local address or `--port 0` to pick the port automatically. The daemon stores the port in `zerotier-one.port` and the private authentication token in `authtoken.secret` in the state directory.
 
+For scripts that invoke the daemon binary directly, `rusttierd -q <args>` runs the management CLI and `rusttierd -i <args>` runs the identity tool. Both accept the same arguments and return the same status as `rusttierctl` and `rusttier-idtool`.
+
 Automatic port selection retries when a candidate conflicts with a UDP socket, a management TCP listener, or a configured auxiliary port. The daemon keeps the selected sockets open before publishing the port.
 
 Run `rusttierd -d <state-directory>` to start a detached process. The launcher returns success after the management listener is ready and the daemon has published `zerotier-one.pid` and `zerotier-one.port`. Background output goes to `rusttierd.log` in the state directory. The foreground mode also publishes the PID. Each RustTier process holds the state directory lock through shutdown and removes its PID and port files on a graceful exit. A restart replaces stale discovery files from a crashed process. [ZeroTier One 1.16.2 startup](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/one.cpp#L2330)
@@ -290,7 +292,7 @@ Pass `--multicore` to check two real TAP queues, worker affinity on the CPUs gra
 
 Pass `--state-migration` to hand the original daemon's state to RustTier and then switch back. The test checks the identity, saved memberships, Moon definition, managed address policy, legacy TAP name, and fallback when that name is occupied. RustTier loads linked state and saves a new IPv6 membership and the updated policy. It also leaves a network restored from uppercase filenames, checks that its membership stays removed after restart, and verifies that an explicit rejoin uses the default policy. The original daemon restores the new membership and updated policy and exchanges TCP traffic on the existing IPv4 network and the new IPv6 network.
 
-Pass `--daemon-lifecycle` to check background launch against the original daemon. The test verifies readiness, automatic selection of a shared UDP and TCP port, fixed-port conflicts, PID and port discovery, exclusive state ownership, recovery after a forced exit, Unix signals, and cleanup of a stalled management request and a real TAP.
+Pass `--daemon-lifecycle` to check both daemons' `-q` and `-i` entry points and background launch. The test verifies readiness, automatic selection of a shared UDP and TCP port, fixed-port conflicts, PID and port discovery, exclusive state ownership, recovery after a forced exit, Unix signals, and cleanup of a stalled management request and a real TAP.
 
 After building the workspace, run `python3 tests/vault-identity.py` to exercise identity migration and restart against a KV v1 fixture on private loopback. It also checks failed writes, conflicting identities, local fallback, and credential redaction.
 

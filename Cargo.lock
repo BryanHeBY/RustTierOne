@@ -2557,6 +2557,8 @@ dependencies = [
  "route_manager",
  "rustix",
  "rusttier",
+ "rusttier-cli",
+ "rusttier-idtool",
  "rusttier-linux",
  "rusttier-oidc",
  "serde",
