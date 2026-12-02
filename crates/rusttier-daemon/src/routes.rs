@@ -32,7 +32,7 @@ impl ManagedRoutes {
         &mut self,
         config: &NetworkConfig,
         policy: &NetworkPolicy,
-        managed: &BTreeSet<(IpAddr, u8)>,
+        managed: &BTreeSet<IpNet>,
         addresses: &[IpAddr],
         online: bool,
     ) {
@@ -108,16 +108,12 @@ fn same_route(actual: &Route, expected: &Route) -> bool {
 fn desired_routes(
     config: &NetworkConfig,
     policy: &NetworkPolicy,
-    managed: &BTreeSet<(IpAddr, u8)>,
+    managed: &BTreeSet<IpNet>,
     addresses: &[IpAddr],
     index: u32,
     online: bool,
 ) -> Vec<Route> {
-    let connected: HashSet<_> = managed
-        .iter()
-        .filter_map(|&(addr, len)| IpNet::new(addr, len).ok())
-        .map(|net| net.trunc())
-        .collect();
+    let connected: HashSet<_> = managed.iter().map(IpNet::trunc).collect();
     let mut targets = HashSet::new();
     let mut routes = Vec::new();
     let mut defaults = Vec::new();

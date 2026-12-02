@@ -6,7 +6,6 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use ipnet::IpNet;
 use rusttier::{FramePort, NetworkConfig, NetworkStatus, NodeHandle, OwnedFrame};
 use tokio::task::{AbortHandle, JoinSet};
 use tun_rs::AsyncDevice;
@@ -15,10 +14,12 @@ use crate::dns::LinkDns;
 use crate::policy::{NetworkPolicies, NetworkPolicy};
 use crate::routes::ManagedRoutes;
 
+mod addresses;
 mod device;
 mod queues;
 mod workers;
 
+use addresses::ManagedAddresses;
 use queues::{TapQueues, write_frame};
 pub use workers::{TapWorkers, WorkerOptions};
 
@@ -179,6 +180,7 @@ async fn bridge(
     let mut tap = None;
     let mut buffer = vec![0; 65_536];
     let mut scan = tokio::time::interval(Duration::from_secs(1));
+    scan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut route_retry = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(5),
         Duration::from_secs(5),
@@ -218,7 +220,7 @@ async fn bridge(
             tap = Some((queues, device));
         }
         let (queues, tap) = tap.as_mut().unwrap();
-        tap.apply(&config, &policy)?;
+        tap.apply(&config, &policy).await?;
         if let Some(queues) = queues.as_ref() {
             queues.set_mtu(tap.mtu);
         }
@@ -227,9 +229,9 @@ async fn bridge(
             &policy,
             default_route_available(node, &config, &policy).await?,
         )
-        .await?;
+        .await;
         tap.dns.configure(&config.dns, policy.dns);
-        sync_groups(port, subscriptions, tap.groups()?).await?;
+        sync_groups(port, subscriptions, tap.groups()).await?;
         states.set(network, TapState::Ready(tap.name.clone()));
 
         loop {
@@ -261,8 +263,13 @@ async fn bridge(
                         write_frame(&tap.device, &frame).await?;
                     }
                 }
-                _ = scan.tick() => sync_groups(port, subscriptions, tap.groups()?).await?,
-                _ = route_retry.tick() => tap.apply_routes(&config, &policy, default_route_available(node, &config, &policy).await?).await?,
+                _ = scan.tick() => {
+                    if tap.reconcile_addresses().await? {
+                        tap.apply_routes(&config, &policy, default_route_available(node, &config, &policy).await?).await;
+                    }
+                    sync_groups(port, subscriptions, tap.groups()).await?;
+                }
+                _ = route_retry.tick() => tap.apply_routes(&config, &policy, default_route_available(node, &config, &policy).await?).await,
             }
         }
     }
@@ -291,9 +298,9 @@ struct Tap {
     name: String,
     mac: [u8; 6],
     mtu: u16,
-    addresses: BTreeSet<(IpAddr, u8)>,
+    addresses: ManagedAddresses,
     routes: ManagedRoutes,
-    _interface: TapInterface,
+    interface: TapInterface,
 }
 
 impl Tap {
@@ -305,6 +312,12 @@ impl Tap {
         device.set_mac_address(config.mac)?;
         device.enabled(true)?;
         let index = device.if_index()?;
+        // Preserve secondary addresses during a primary address change. Containers
+        // may mount this read-only, so reconciliation also handles a kernel cascade.
+        let _ = fs::write(
+            format!("/proc/sys/net/ipv4/conf/{name}/promote_secondaries"),
+            "1\n",
+        );
         let routes = ManagedRoutes::new(index)?;
         states.interfaces.write().unwrap().insert(index);
         Ok(Self {
@@ -312,17 +325,17 @@ impl Tap {
             name,
             mac: config.mac,
             mtu,
-            addresses: BTreeSet::new(),
+            addresses: ManagedAddresses::default(),
             routes,
             dns: LinkDns::start(index, config.id),
-            _interface: TapInterface {
+            interface: TapInterface {
                 index,
                 states: states.clone(),
             },
         })
     }
 
-    fn apply(&mut self, config: &NetworkConfig, policy: &NetworkPolicy) -> io::Result<()> {
+    async fn apply(&mut self, config: &NetworkConfig, policy: &NetworkPolicy) -> io::Result<()> {
         let mtu = validate_mtu(config.mtu)?;
         if mtu != self.mtu {
             self.device.set_mtu(mtu)?;
@@ -334,65 +347,47 @@ impl Tap {
             self.device.enabled(true)?;
             self.mac = config.mac;
         }
-        let addresses = config
-            .assigned_addresses
-            .iter()
-            .filter(|prefix| {
-                prefix.prefix_len != 0
-                    && IpNet::new(prefix.address, prefix.prefix_len)
-                        .is_ok_and(|network| policy.allows(network))
-            })
-            .map(|prefix| (prefix.address, prefix.prefix_len))
-            .collect::<BTreeSet<_>>();
-        let removed_ips: BTreeSet<_> = self
+        self.addresses.configure(config, policy);
+        self.reconcile_addresses().await?;
+        Ok(())
+    }
+
+    async fn reconcile_addresses(&mut self) -> io::Result<bool> {
+        self.addresses
+            .reconcile(self.interface.index, &self.name)
+            .await
+    }
+
+    async fn apply_routes(&mut self, config: &NetworkConfig, policy: &NetworkPolicy, online: bool) {
+        let addresses = self
             .addresses
-            .difference(&addresses)
-            .map(|&(ip, _)| ip)
+            .actual
+            .iter()
+            .map(|net| net.addr())
+            .collect::<Vec<_>>();
+        let connected = self
+            .addresses
+            .actual
+            .iter()
+            .filter(|net| self.addresses.desired.contains(net))
+            .copied()
             .collect();
-        for &ip in &removed_ips {
-            self.device.remove_address(ip)?;
-        }
-        for &(ip, prefix) in &addresses {
-            if self.addresses.contains(&(ip, prefix)) && !removed_ips.contains(&ip) {
-                continue;
-            }
-            match ip {
-                IpAddr::V4(ip) => self.device.add_address_v4(ip, prefix)?,
-                IpAddr::V6(ip) => self.device.add_address_v6(ip, prefix)?,
-            }
-        }
-        self.addresses = addresses;
-        Ok(())
-    }
-
-    async fn apply_routes(
-        &mut self,
-        config: &NetworkConfig,
-        policy: &NetworkPolicy,
-        online: bool,
-    ) -> io::Result<()> {
-        let addresses = if config.routes.is_empty() {
-            Vec::new()
-        } else {
-            self.device.addresses()?
-        };
         self.routes
-            .apply(config, policy, &self.addresses, &addresses, online)
+            .apply(config, policy, &connected, &addresses, online)
             .await;
-        Ok(())
     }
 
-    fn groups(&self) -> io::Result<BTreeSet<MulticastGroup>> {
+    fn groups(&self) -> BTreeSet<MulticastGroup> {
         let mut groups: BTreeSet<_> = self
-            .device
-            .addresses()?
-            .into_iter()
-            .map(resolution_group)
+            .addresses
+            .actual
+            .iter()
+            .map(|net| resolution_group(net.addr()))
             .collect();
         if let Ok(entries) = fs::read_to_string("/proc/net/dev_mcast") {
             groups.extend(device_groups(&entries, &self.name));
         }
-        Ok(groups)
+        groups
     }
 }
 
@@ -568,6 +563,60 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires ip, /dev/net/tun, and CAP_NET_ADMIN in an isolated Linux network namespace"]
+    async fn kernel_managed_addresses_survive_primary_removal() {
+        use ipnet::IpNet;
+
+        let mut config = route_fixture();
+        config.assigned_addresses.push(prefix("10.219.2.2", 24));
+        let policy = NetworkPolicy::default();
+        let mut tap = Tap::open(&config, &TapStates::default(), false).unwrap();
+        let promotion = format!("/proc/sys/net/ipv4/conf/{}/promote_secondaries", tap.name);
+        assert_eq!(fs::read_to_string(&promotion).unwrap().trim(), "1");
+        fs::write(&promotion, "0\n").unwrap();
+        tap.apply(&config, &policy).await.unwrap();
+
+        config.assigned_addresses.remove(0);
+        tap.apply(&config, &policy).await.unwrap();
+        let assigned = tap.device.addresses().unwrap();
+        assert!(!assigned.contains(&"10.219.2.1".parse().unwrap()));
+        assert!(assigned.contains(&"10.219.2.2".parse().unwrap()));
+
+        ip(&["address", "del", "fd18:1234::12/64", "dev", &tap.name]);
+        assert!(
+            !tap.device
+                .addresses()
+                .unwrap()
+                .contains(&"fd18:1234::12".parse().unwrap())
+        );
+        tap.reconcile_addresses().await.unwrap();
+        assert!(
+            tap.device
+                .addresses()
+                .unwrap()
+                .contains(&"fd18:1234::12".parse().unwrap())
+        );
+
+        fs::write(&promotion, "1\n").unwrap();
+        ip(&["address", "add", "10.219.2.3/24", "dev", &tap.name]);
+        ip(&["address", "add", "10.219.2.2/25", "dev", &tap.name]);
+        config.assigned_addresses.push(prefix("10.219.2.2", 25));
+        tap.apply(&config, &policy).await.unwrap();
+
+        config.assigned_addresses.clear();
+        tap.apply(&config, &policy).await.unwrap();
+        let assigned = |net: &str| {
+            tap.addresses
+                .actual
+                .contains(&net.parse::<IpNet>().unwrap())
+        };
+        assert!(!assigned("10.219.2.2/24"));
+        assert!(!assigned("fd18:1234::12/64"));
+        assert!(assigned("10.219.2.2/25"));
+        assert!(assigned("10.219.2.3/24"));
+    }
+
+    #[tokio::test]
     #[ignore = "requires /dev/net/tun and CAP_NET_ADMIN in an isolated Linux network namespace"]
     async fn kernel_managed_routes_are_reconciled() {
         use route_manager::AsyncRouteManager;
@@ -577,8 +626,8 @@ mod tests {
         let mut tap = Tap::open(&config, &TapStates::default(), false).unwrap();
         let index = tap.device.if_index().unwrap();
         let mut manager = AsyncRouteManager::new().unwrap();
-        tap.apply(&config, &policy).unwrap();
-        tap.apply_routes(&config, &policy, false).await.unwrap();
+        tap.apply(&config, &policy).await.unwrap();
+        tap.apply_routes(&config, &policy, false).await;
         let routes = manager.list().await.unwrap();
         let installed = |target: &str, routes: &[route_manager::Route]| {
             let target: IpAddr = target.parse().unwrap();
@@ -600,7 +649,7 @@ mod tests {
         manager.add(&external).await.unwrap();
         config.routes[0].via = Some("10.219.2.253".parse().unwrap());
         config.routes.remove(1);
-        tap.apply_routes(&config, &policy, false).await.unwrap();
+        tap.apply_routes(&config, &policy, false).await;
         let routes = manager.list().await.unwrap();
         assert!(routes.iter().any(|route| route.if_index() == Some(index)
             && route.gateway() == Some("10.219.2.253".parse().unwrap())
@@ -609,28 +658,28 @@ mod tests {
         assert!(installed("192.168.230.0", &routes));
 
         config.routes.clear();
-        tap.apply_routes(&config, &policy, false).await.unwrap();
+        tap.apply_routes(&config, &policy, false).await;
         let routes = manager.list().await.unwrap();
         assert!(!installed("192.168.229.0", &routes));
         assert!(installed("192.168.230.0", &routes));
     }
 
+    fn ip(args: &[&str]) -> String {
+        let result = std::process::Command::new("ip")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "ip {args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    }
+
     #[tokio::test]
     #[ignore = "requires ip, /dev/net/tun, and CAP_NET_ADMIN in an isolated Linux network namespace"]
     async fn kernel_default_routes_keep_device_bound_udp_on_underlay() {
-        fn ip(args: &[&str]) -> String {
-            let result = std::process::Command::new("ip")
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "ip {args:?}: {}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            String::from_utf8(result.stdout).unwrap()
-        }
-
         struct Underlay(String);
         impl Drop for Underlay {
             fn drop(&mut self) {
@@ -692,14 +741,14 @@ mod tests {
         ];
         let mut policy = NetworkPolicy::default();
         let mut tap = Tap::open(&config, &states, false).unwrap();
-        tap.apply(&config, &policy).unwrap();
-        tap.apply_routes(&config, &policy, true).await.unwrap();
+        tap.apply(&config, &policy).await.unwrap();
+        tap.apply_routes(&config, &policy, true).await;
         assert_eq!(lookup(addresses[0]), physical.0);
         assert_eq!(lookup(addresses[1]), physical.0);
         policy.default_route = true;
-        tap.apply_routes(&config, &policy, false).await.unwrap();
+        tap.apply_routes(&config, &policy, false).await;
         assert_eq!(lookup(addresses[0]), physical.0);
-        tap.apply_routes(&config, &policy, true).await.unwrap();
+        tap.apply_routes(&config, &policy, true).await;
 
         for destination in addresses {
             assert_eq!(lookup(destination), tap.name);
@@ -716,7 +765,7 @@ mod tests {
             assert!(packets() > before);
         }
         policy.default_route = false;
-        tap.apply_routes(&config, &policy, true).await.unwrap();
+        tap.apply_routes(&config, &policy, true).await;
         assert_eq!(lookup(addresses[0]), physical.0);
         assert_eq!(lookup(addresses[1]), physical.0);
         drop(interfaces);
@@ -735,7 +784,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires /dev/net/tun and CAP_NET_ADMIN in an isolated Linux network namespace"]
+    #[ignore = "requires ip, /dev/net/tun, and CAP_NET_ADMIN in an isolated Linux network namespace"]
     async fn kernel_tap_follows_authorized_membership() {
         let directory = tempfile::tempdir().unwrap();
         let store = DirectoryStateStore::open(directory.path()).unwrap();
@@ -780,6 +829,20 @@ mod tests {
                 .any(|line| line.split_whitespace().next() == Some(&name))
         );
         assert_eq!(ipv4.prefix_len, 8);
+
+        let index = getifaddrs::if_nametoindex(&name).unwrap();
+        let assigned = format!("{}/{}", ipv4.address, ipv4.prefix_len);
+        ip(&["address", "del", &assigned, "dev", &name]);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !getifaddrs::getifaddrs().unwrap().any(|entry| {
+                entry.index == Some(index) && entry.address.ip_addr() == Some(ipv4.address)
+            }) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(states.get(network), Some(TapState::Ready(name)));
 
         node.leave(network).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
