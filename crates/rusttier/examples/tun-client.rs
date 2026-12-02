@@ -7,8 +7,8 @@ use std::time::Duration;
 use std::{fs, io};
 
 use rusttier::{
-    AddressPrefix, DirectoryStateStore, IpSender, NetworkConfig, NetworkStatus, NodeOptions,
-    NodeRuntime, UdpTransport,
+    AddressPrefix, DirectoryStateStore, IpPort, IpSender, NetworkConfig, NetworkStatus,
+    NodeOptions, NodeRuntime, UdpTransport,
 };
 use rusttier_linux::{IpNet, ManagedAddresses, interface_addresses};
 use tokio::net::UdpSocket;
@@ -93,11 +93,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("the TUN device did not enable TCP segmentation offload".into());
     }
     let mut addresses = ManagedAddresses::default();
-    addresses.set_desired(desired_addresses(
-        local_addresses
-            .as_deref()
-            .unwrap_or(&config.assigned_addresses),
-    )?);
+    addresses.set_desired(match local_addresses.as_deref() {
+        Some(addresses) => desired_addresses(addresses)?,
+        None => desired_addresses(&IpPort::default_local_addresses(&config))?,
+    });
     let sender = ip.sender();
     let index = device.if_index()?;
     addresses
@@ -238,8 +237,8 @@ async fn monitor_configuration(
                     }
                 }
                 if let AddressManagement::Controller(addresses) = &mut address_management {
-                    let assigned = config.as_ref().map_or(&[][..], |config| config.assigned_addresses.as_slice());
-                    addresses.set_desired(desired_addresses(assigned)?);
+                    let assigned = config.as_ref().map(IpPort::default_local_addresses).unwrap_or_default();
+                    addresses.set_desired(desired_addresses(&assigned)?);
                 }
             }
             _ = scan.tick() => {}

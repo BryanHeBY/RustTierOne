@@ -39,6 +39,24 @@ pub struct IpPort {
 }
 
 impl IpPort {
+    /// Return the addresses used for neighbor discovery without a host override.
+    /// A caller that manages a TUN can assign these addresses to the device.
+    /// The port derives a link-local IPv6 address from the virtual MAC if the
+    /// controller supplies none.
+    pub fn default_local_addresses(config: &NetworkConfig) -> Vec<AddressPrefix> {
+        let mut addresses = config.assigned_addresses.clone();
+        if !addresses
+            .iter()
+            .any(|addr| matches!(addr.address, IpAddr::V6(ip) if ip.is_unicast_link_local()))
+        {
+            addresses.push(AddressPrefix {
+                address: link_local(config.mac).into(),
+                prefix_len: 64,
+            });
+        }
+        addresses
+    }
+
     /// Take ownership of a network's frame port and start it on the current Tokio runtime.
     pub fn from_frame_port(port: FramePort) -> Self {
         let configuration = port.configuration();
@@ -241,17 +259,8 @@ impl Link {
         if config.status != NetworkStatus::Ok {
             return None;
         }
-        let mut addresses = local.unwrap_or(&config.assigned_addresses).to_vec();
-        if local.is_none()
-            && !addresses
-                .iter()
-                .any(|addr| matches!(addr.address, IpAddr::V6(ip) if ip.is_unicast_link_local()))
-        {
-            addresses.push(AddressPrefix {
-                address: link_local(config.mac).into(),
-                prefix_len: 64,
-            });
-        }
+        let addresses =
+            local.map_or_else(|| IpPort::default_local_addresses(config), <[_]>::to_vec);
         Some(Self {
             mac: config.mac,
             addresses,

@@ -1097,16 +1097,32 @@ def test_multicast_subscriptions(rust, stock, network, ports, addresses):
     print("The Rust network API reported live IPv4 and IPv6 multicast changes and the ARP ADI", flush=True)
 
 
+def peer_link_local(node, device, peer_address):
+    def peer_mac():
+        neighbors = json.loads(run(*node.prefix, "ip", "-6", "-j", "neigh", "show",
+                                   "to", peer_address, "dev", device).stdout)
+        return next((entry["lladdr"] for entry in neighbors if "lladdr" in entry), None)
+
+    mac = bytearray.fromhex(until("the original TAP to learn the TUN's MAC", peer_mac).replace(":", ""))
+    mac[0] ^= 2
+    return str(ipaddress.IPv6Address(b"\xfe\x80" + bytes(6) + mac[:3] + b"\xff\xfe" + mac[3:]))
+
+
 def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, underlay):
     for node in (root, stock):
         until(f"{node.label} management API", lambda: node.request("info"))
     root_addresses = overlay_addresses(root.join(network))
     stock_port = stock.join(network)
     stock_addresses = overlay_addresses(stock_port)
+    stock_device = stock_port["portDeviceName"]
+    stock_link_local = until("the original TAP's link-local address", lambda: next((
+        address for address in interface_addresses(stock, stock_device)
+        if ":" in address and ipaddress.IPv6Address(address).is_link_local
+    ), None))
     device = "rusttier-ip"
     controller_addresses = {4: "172.25.59.2", 6: "fd29:34::2"}
     client_addresses = {4: "172.25.59.22", 6: "fd29:34::22"} if args.host_addresses else controller_addresses
-    gateways = [stock_addresses[4], stock_addresses[6]] if args.exit_node else []
+    gateways = [stock_addresses[4], stock_link_local] if args.exit_node else []
     link_local = "fe80::8722"
     local = [f"--local-addresses={client_addresses[4]}/24,{client_addresses[6]}/64,{link_local}/64"] if args.host_addresses else []
     offload = ["--offload"] if args.ip_port_offload else []
@@ -1141,17 +1157,19 @@ def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, und
         if "TUN offload split an outgoing packet" not in log.read_text():
             raise RuntimeError("the offload TUN did not segment an outgoing TCP packet")
         print("The offload TUN segmented outgoing TCP and delivered valid checksums to stock ZeroTier", flush=True)
-    stock_device = stock_port["portDeviceName"]
+    if not args.host_addresses:
+        link_local = peer_link_local(stock, stock_device, client_addresses[6])
+        if link_local not in interface_addresses(rust, device):
+            raise RuntimeError(f"the TUN lacks its advertised IPv6 link-local address {link_local}")
+    until("stock to the shared TUN's IPv6 link-local address", lambda: ping(stock, f"{link_local}%{stock_device}"))
+    until("the shared TUN to the stock IPv6 link-local address", lambda: ping(rust, f"{stock_link_local}%{device}"))
+    print("The shared TUN and stock TAP used their IPv6 link-local addresses in both directions", flush=True)
     exchange_multicast(rust, stock, device, stock_device, client_addresses, stock_addresses)
     print("The shared TUN and stock TAP exchanged IPv4 and IPv6 UDP multicast using kernel socket joins", flush=True)
     for target in ("172.25.59.255", "255.255.255.255"):
         group_round_trip(rust, device, client_addresses[4], stock, stock_device, target)
         group_round_trip(stock, stock_device, stock_addresses[4], rust, device, target)
     print("The shared TUN and stock TAP exchanged directed and limited IPv4 broadcasts", flush=True)
-    if args.host_addresses:
-        scoped = f"{link_local}%{stock_port['portDeviceName']}"
-        until("stock to the host-selected IPv6 link-local address", lambda: ping(stock, scoped))
-        print("The host used its own IPv4, IPv6 and link-local addresses on the shared TUN", flush=True)
 
     if args.exit_node:
         run(*stock.prefix, "sysctl", "-qw", "net.ipv4.ip_forward=0", "net.ipv6.conf.all.forwarding=0")
@@ -1221,12 +1239,16 @@ def test_ip_port_configuration(args, cleanup, root, rust, stock, moon_id, root_a
         stock_addresses = {4: "172.26.1.1", 6: "fd26:1::1"}
     for address in stock_addresses.values():
         until(f"initial traffic to {address}", lambda: ping(rust, address))
+    managed_link_local = set()
+    if not args.host_addresses:
+        until("stock to resolve the initial TUN IPv6 address", lambda: ping(stock, initial[6]))
+        managed_link_local.add(peer_link_local(stock, stock_device, initial[6]))
 
     revision = root.home / "tun-revision"
     revision.write_text("2\n", encoding="ascii")
     current = host if args.host_addresses else updated
     absent = {*initial.values(), *updated.values()} if args.host_addresses else set(initial.values())
-    expected = {*current.values(), *external.values()}
+    expected = {*current.values(), *external.values(), *managed_link_local}
     if until("live TUN address and MTU update", lambda: link_at(2300, expected, absent)) != index:
         raise RuntimeError("the TUN was recreated during a configuration update")
     until("stock daemon accepted signed revision 2", lambda: any(
@@ -1284,7 +1306,7 @@ def test_ip_port_configuration(args, cleanup, root, rust, stock, moon_id, root_a
     revision.write_text("4\n", encoding="ascii")
     until("the shared TUN to observe controller denial", lambda: observed_status("AccessDenied"), seconds=90)
     retained = expected if args.host_addresses else set(external.values())
-    removed = absent if args.host_addresses else absent | set(current.values())
+    removed = absent if args.host_addresses else absent | set(current.values()) | managed_link_local
     if until("address policy on the denied TUN", lambda: link_at(1280, retained, removed)) != index:
         raise RuntimeError("controller denial recreated the caller's TUN")
     for family in (4, 6):
@@ -1299,6 +1321,8 @@ def test_ip_port_configuration(args, cleanup, root, rust, stock, moon_id, root_a
         until(f"stock to resolve reauthorized IPv{family}", lambda: ping(stock, current[family]))
         tcp_round_trip(rust, stock, stock_addresses[family], expected_peer=current[family])
         tcp_round_trip(stock, rust, current[family], expected_peer=stock_addresses[family])
+    for address in managed_link_local:
+        until("stock to reach the reauthorized link-local address", lambda: ping(stock, f"{address}%{stock_device}"))
     exchange_multicast(rust, stock, device, stock_device, current, stock_addresses)
     print("Controller denial stopped IPv4 and IPv6 traffic, and the same TUN recovered unicast and multicast", flush=True)
 
