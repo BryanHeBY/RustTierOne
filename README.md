@@ -256,7 +256,7 @@ python3 tests/client-suite.py \
   --daemon-user nobody
 ```
 
-The suite builds the Rust binaries, TUN example, and signed controller fixture. It runs the Rust and upstream tests, Vault and split DNS fixtures, and the interoperability scenarios below. Each invocation writes command output and a tab-separated result summary under `target/client-suite`. Use `--jobs` to set test concurrency, `--offline` to use a populated Cargo cache, and `--logs` to select a log directory.
+The suite builds the Rust binaries, TUN example, and signed controller fixture. It runs the Rust and upstream tests, Vault and split DNS fixtures, and the interoperability scenarios below. It runs the signed membership, route update, bridging, SSO, and live TUN scenarios on both IPv4 and IPv6 underlays. Each invocation writes command output and a tab-separated result summary under `target/client-suite`. Use `--jobs` to set test concurrency, `--offline` to use a populated Cargo cache, and `--logs` to select a log directory.
 
 The full suite needs the Rust and C++ build tools, Linux user and network namespaces, `/dev/net/tun`, Python 3, `ip`, `tc` with `netem`, `ping`, `nft`, `ss`, `sysctl`, `taskset`, OpenSSL, and the split DNS tools above. Select an existing non-root account for `--daemon-user`. An unprivileged launcher needs subordinate UID and GID mappings for that account.
 
@@ -274,7 +274,7 @@ Run `python3 tests/idtool-interop.py --upstream /path/to/zerotier-one` to cross-
 
 Pass `--exit-node` to also test IPv4 and IPv6 TCP forwarding through the upstream client. This case needs `sysctl`, restores a cached test network with managed default routes, and reaches a TCP server in a third private namespace. The IPv4 exit uses a separate managed on-link route to reach its gateway. The test verifies route cleanup after disabling `allowDefault` and after leaving the network.
 
-Run with `--managed-route-updates /tmp/rusttier-test-controller` to exercise live updates from the signed controller fixture. The test changes the next hop, checks recovery after removing the managed routes from Linux, and then withdraws both routes through the controller. It verifies gateway selection, preservation of manually installed fallback routes, and IPv4 and IPv6 TCP through the original client. The fixture uses an IPv4 underlay. [Fixture build script](tests/build-sso-controller.sh)
+Run with `--managed-route-updates /tmp/rusttier-test-controller` to exercise live updates from the signed controller fixture. The test changes the next hop, checks recovery after removing the managed routes from Linux, and then withdraws both routes through the controller. It verifies gateway selection, preservation of manually installed fallback routes, and IPv4 and IPv6 TCP through the original client. Add `--underlay-family 6` to repeat it over IPv6 UDP. [Fixture build script](tests/build-sso-controller.sh)
 
 Run with `--managed-scope` to compare managed TAP addresses, gateway routes, and CIDR allowlists against the original daemon. This case checks the priority of a matching physical LAN route, accepts a legacy `allowManaged=off` file on both clients, and restarts RustTier with management disabled before re-enabling its saved restrictions. It also starts RustTier with a malformed policy alongside a valid one and verifies that the affected network can recover after repair.
 

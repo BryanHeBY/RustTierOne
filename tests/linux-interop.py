@@ -1373,10 +1373,11 @@ def test_ip_port_configuration(args, cleanup, root, rust, stock, moon_id, root_a
     host = {4: "172.26.9.22", 6: "fd26:9::22"}
     selected = [f"--local-addresses={host[4]}/24,{host[6]}/64", "--follow-device-addresses"] if args.host_addresses else []
     offload = ["--offload"] if args.ip_port_offload else []
+    listen = f"[{underlay}]:{PORT}" if ":" in underlay else f"{underlay}:{PORT}"
     log = rust.home / "daemon.log"
     with log.open("w") as output:
         rust.process = subprocess.Popen(
-            [*rust.prefix, args.ip_port, rust.home, f"{underlay}:{PORT}", network, *selected, *offload],
+            [*rust.prefix, args.ip_port, rust.home, listen, network, *selected, *offload],
             stdout=output, stderr=subprocess.STDOUT,
         )
     cleanup.callback(stop, rust.process)
@@ -4726,8 +4727,8 @@ def main():
         parser.error("--host-addresses requires --ip-port")
     if args.ip_port_offload and not args.ip_port:
         parser.error("--ip-port-offload requires --ip-port")
-    if args.ip_port_controller and (not args.ip_port or args.underlay_family != 4 or args.exit_node):
-        parser.error("--ip-port-controller requires --ip-port and an IPv4 underlay")
+    if args.ip_port_controller and (not args.ip_port or args.exit_node):
+        parser.error("--ip-port-controller requires --ip-port without --exit-node")
     if (args.tcp_relay or args.port_mapping or args.nat_rendezvous or args.bonding or args.bonding_custom or args.bonding_reload
         or args.bonding_policy or args.bonding_quality or args.bonding_loss) and (
         args.underlay_family != 4 or args.exit_node
@@ -4769,18 +4770,18 @@ def main():
         parser.error("--physical-paths runs a separate test")
     if args.managed_scope and args.exit_node:
         parser.error("--managed-scope runs a separate test")
-    if args.sso_controller and (args.underlay_family != 4 or args.exit_node):
-        parser.error("--sso-controller requires an IPv4 underlay and runs separately")
-    if args.private_controller and (args.underlay_family != 4 or args.exit_node):
-        parser.error("--private-controller requires an IPv4 underlay and runs separately")
-    if args.managed_route_updates and (args.underlay_family != 4 or args.exit_node):
-        parser.error("--managed-route-updates requires an IPv4 underlay and runs separately")
-    if args.bridge_controller and (args.underlay_family != 4 or args.exit_node):
-        parser.error("--bridge-controller requires an IPv4 underlay and runs separately")
+    if args.sso_controller and args.exit_node:
+        parser.error("--sso-controller runs a separate test")
+    if args.private_controller and args.exit_node:
+        parser.error("--private-controller runs a separate test")
+    if args.managed_route_updates and args.exit_node:
+        parser.error("--managed-route-updates runs a separate test")
+    if args.bridge_controller and args.exit_node:
+        parser.error("--bridge-controller runs a separate test")
     if args.sso_template and args.exit_node:
         parser.error("--sso-template runs a separate test")
-    if args.oidc_controller and (args.underlay_family != 4 or args.exit_node):
-        parser.error("--oidc-controller requires an IPv4 underlay and runs separately")
+    if args.oidc_controller and args.exit_node:
+        parser.error("--oidc-controller runs a separate test")
     if not args.isolated:
         isolation = ["-Urn"]
         if args.daemon_user:

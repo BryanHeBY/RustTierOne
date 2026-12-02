@@ -5,6 +5,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import ssl
 import subprocess
 from threading import Thread
@@ -24,8 +25,10 @@ class Provider(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, directory, authorization, callback):
+        self.address_family = socket.AF_INET6 if ":" in address else socket.AF_INET
         super().__init__((address, 0), Handler)
-        self.issuer = f"https://{address}:{self.server_port}"
+        host = f"[{address}]" if self.address_family == socket.AF_INET6 else address
+        self.issuer = f"https://{host}:{self.server_port}"
         self.authorization = authorization
         self.callback = callback
         self.codes = {}

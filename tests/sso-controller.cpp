@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <netdb.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -324,10 +325,18 @@ int load_state(ZT_Node*, void* user, void*, ZT_StateObjectType type, const uint6
 
 int send_packet(ZT_Node*, void* user, void*, int64_t, const sockaddr_storage* remote, const void* bytes, unsigned int length, unsigned int)
 {
-	if (remote->ss_family != AF_INET) {
-		return -1;
+	socklen_t address_size;
+	switch (remote->ss_family) {
+		case AF_INET:
+			address_size = sizeof(sockaddr_in);
+			break;
+		case AF_INET6:
+			address_size = sizeof(sockaddr_in6);
+			break;
+		default:
+			return -1;
 	}
-	return sendto(static_cast<Host*>(user)->socket, bytes, length, 0, reinterpret_cast<const sockaddr*>(remote), sizeof(sockaddr_in)) == length ? 0 : -1;
+	return sendto(static_cast<Host*>(user)->socket, bytes, length, 0, reinterpret_cast<const sockaddr*>(remote), address_size) == length ? 0 : -1;
 }
 
 } // namespace
@@ -335,16 +344,26 @@ int send_packet(ZT_Node*, void* user, void*, int64_t, const sockaddr_storage* re
 int main(int argc, char** argv)
 {
 	if (argc != 4 && argc != 5) {
-		std::fprintf(stderr, "usage: %s <state directory> <IPv4 address> <moon ID> [test issuer URL]\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <state directory> <IP address> <moon ID> [test issuer URL]\n", argv[0]);
 		return 2;
 	}
-	Host host { socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), argv[1] };
-	sockaddr_in local {};
-	local.sin_family = AF_INET;
-	local.sin_port = htons(9993);
-	if (host.socket < 0 || inet_pton(AF_INET, argv[2], &local.sin_addr) != 1 || bind(host.socket, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0) {
+	addrinfo hints {};
+	hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+	hints.ai_socktype = SOCK_DGRAM;
+	addrinfo* local = nullptr;
+	const int error = getaddrinfo(argv[2], "9993", &hints, &local);
+	if (error != 0) {
+		std::fprintf(stderr, "controller listen address %s: %s\n", argv[2], gai_strerror(error));
 		return 1;
 	}
+	Host host { socket(local->ai_family, SOCK_DGRAM | SOCK_CLOEXEC, 0), argv[1] };
+	const bool bound = host.socket >= 0 && bind(host.socket, local->ai_addr, local->ai_addrlen) == 0;
+	if (! bound) {
+		std::perror("could not bind the controller UDP socket");
+		freeaddrinfo(local);
+		return 1;
+	}
+	freeaddrinfo(local);
 	ZT_Node_Callbacks callbacks {};
 	callbacks.stateGetFunction = load_state;
 	callbacks.statePutFunction = [](ZT_Node*, void*, void*, ZT_StateObjectType, const uint64_t*, const void*, int) {};

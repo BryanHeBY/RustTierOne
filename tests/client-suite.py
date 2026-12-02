@@ -36,14 +36,17 @@ def interop_cases(upstream, relay, user, controller):
         yield f"bonding-{policy}", [*base, "--bonding-policy", policy]
     for protocol in ("nat-pmp", "upnp", "upnp-permanent"):
         yield f"port-mapping-{protocol}", [*base, "--port-mapping", protocol]
-    for option in ("sso-controller", "private-controller", "managed-route-updates",
-                   "bridge-controller", "oidc-controller"):
-        yield option, [*base, f"--{option}", controller]
+    for family in ("4", "6"):
+        underlay = [*base, "--underlay-family", family]
+        suffix = "" if family == "4" else "-6"
+        for option in ("sso-controller", "private-controller", "managed-route-updates",
+                       "bridge-controller", "oidc-controller"):
+            yield f"{option}{suffix}", [*underlay, f"--{option}", controller]
 
-    live = [*base, *tun, "--ip-port-controller", controller]
-    yield "tun-live", live
-    yield "tun-live-host", [*live, "--host-addresses"]
-    yield "tun-live-host-offload", [*live, "--host-addresses", "--ip-port-offload"]
+        live = [*underlay, *tun, "--ip-port-controller", controller]
+        yield f"tun-live{suffix}", live
+        yield f"tun-live-host{suffix}", [*live, "--host-addresses"]
+        yield f"tun-live-host-offload{suffix}", [*live, "--host-addresses", "--ip-port-offload"]
 
     for family in ("4", "6"):
         underlay = [*base, "--underlay-family", family]
