@@ -55,6 +55,9 @@ pub struct Settings {
     force_tcp_relay: Option<bool>,
     encrypted_hello_enabled: bool,
     low_bandwidth_mode: bool,
+    multicore_enabled: bool,
+    concurrency: usize,
+    cpu_pinning_enabled: bool,
     bind: Option<Vec<IpAddr>>,
     interface_prefix_blacklist: Vec<String>,
     default_bonding_policy: Option<String>,
@@ -307,6 +310,14 @@ impl Settings {
         NodeOptions {
             encrypted_hello: self.encrypted_hello_enabled,
             low_bandwidth_mode: self.low_bandwidth_mode,
+        }
+    }
+
+    pub fn tap(&self) -> crate::tap::WorkerOptions {
+        crate::tap::WorkerOptions {
+            enabled: self.multicore_enabled,
+            concurrency: self.concurrency,
+            pin_cpus: self.cpu_pinning_enabled,
         }
     }
 

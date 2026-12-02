@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{self, IoSlice};
+use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -13,6 +13,12 @@ use tun_rs::{AsyncDevice, DeviceBuilder, Layer};
 use crate::dns::LinkDns;
 use crate::policy::{NetworkPolicies, NetworkPolicy};
 use crate::routes::ManagedRoutes;
+
+mod queues;
+mod workers;
+
+use queues::{TapQueues, write_frame};
+pub use workers::{TapWorkers, WorkerOptions};
 
 const HEADER_LEN: usize = 14;
 
@@ -57,7 +63,7 @@ impl Drop for TapInterface {
     }
 }
 
-pub async fn run(node: NodeHandle, states: TapStates, policies: NetworkPolicies) {
+pub async fn run(node: NodeHandle, states: TapStates, policies: NetworkPolicies, queues: usize) {
     let mut membership = node.memberships();
     let mut tasks = JoinSet::new();
     let mut handles: HashMap<u64, AbortHandle> = HashMap::new();
@@ -78,6 +84,7 @@ pub async fn run(node: NodeHandle, states: TapStates, policies: NetworkPolicies)
                     network,
                     states.clone(),
                     policies.clone(),
+                    queues,
                 ))
             });
         }
@@ -101,10 +108,11 @@ async fn serve_network(
     network: u64,
     states: TapStates,
     policies: NetworkPolicies,
+    queues: usize,
 ) {
     loop {
         let result = match node.frame_port(network).await {
-            Ok(mut port) => run_port(&node, &mut port, network, &states, &policies).await,
+            Ok(mut port) => run_port(&node, &mut port, &states, &policies, network, queues).await,
             Err(error) => Err(io::Error::other(error)),
         };
         if let Err(error) = result {
@@ -125,12 +133,22 @@ type MulticastGroup = ([u8; 6], u32);
 async fn run_port(
     node: &NodeHandle,
     port: &mut FramePort,
-    network: u64,
     states: &TapStates,
     policies: &NetworkPolicies,
+    network: u64,
+    queue_count: usize,
 ) -> io::Result<()> {
     let mut subscriptions = BTreeSet::new();
-    let result = bridge(node, port, network, states, policies, &mut subscriptions).await;
+    let result = bridge(
+        node,
+        port,
+        states,
+        policies,
+        network,
+        queue_count,
+        &mut subscriptions,
+    )
+    .await;
     for (mac, adi) in subscriptions {
         let _ = port.multicast(mac, adi, false).await;
     }
@@ -140,9 +158,10 @@ async fn run_port(
 async fn bridge(
     node: &NodeHandle,
     port: &mut FramePort,
-    network: u64,
     states: &TapStates,
     policies: &NetworkPolicies,
+    network: u64,
+    queue_count: usize,
     subscriptions: &mut BTreeSet<MulticastGroup>,
 ) -> io::Result<()> {
     let mut configuration = port.configuration();
@@ -174,10 +193,17 @@ async fn bridge(
             continue;
         }
         if tap.is_none() {
-            tap = Some(Tap::open(&config, states)?);
+            let device = Tap::open(&config, states, queue_count > 1)?;
+            let queues = (queue_count > 1)
+                .then(|| TapQueues::attach(&device.device, port.sender(), device.mtu, queue_count))
+                .transpose()?;
+            tap = Some((queues, device));
         }
-        let tap = tap.as_mut().unwrap();
+        let (queues, tap) = tap.as_mut().unwrap();
         tap.apply(&config, &policy)?;
+        if let Some(queues) = queues.as_ref() {
+            queues.set_mtu(tap.mtu);
+        }
         tap.apply_routes(
             &config,
             &policy,
@@ -197,7 +223,8 @@ async fn bridge(
                     break;
                 }
                 _ = policy_updates.changed() => break,
-                size = tap.device.recv(&mut buffer) => {
+                error = async { queues.as_mut().unwrap().stopped().await }, if queues.is_some() => return Err(error),
+                size = tap.device.recv(&mut buffer), if queues.is_none() => {
                     let size = size?;
                     if size == 0 {
                         return Err(io::ErrorKind::UnexpectedEof.into());
@@ -210,8 +237,10 @@ async fn bridge(
                 }
                 frame = port.receive() => {
                     let Some(frame) = frame else { return Ok(()) };
-                    if frame.payload.len() <= usize::from(tap.mtu) {
-                        tap.write(frame).await?;
+                    if let Some(queues) = queues.as_ref() {
+                        queues.deliver(frame);
+                    } else if frame.payload.len() <= usize::from(tap.mtu) {
+                        write_frame(&tap.device, &frame).await?;
                     }
                 }
                 _ = scan.tick() => sync_groups(port, subscriptions, tap.groups()?).await?,
@@ -240,7 +269,7 @@ async fn default_route_available(
 
 struct Tap {
     dns: LinkDns,
-    device: AsyncDevice,
+    device: Arc<AsyncDevice>,
     name: String,
     mac: [u8; 6],
     mtu: u16,
@@ -250,12 +279,13 @@ struct Tap {
 }
 
 impl Tap {
-    fn open(config: &NetworkConfig, states: &TapStates) -> io::Result<Self> {
+    fn open(config: &NetworkConfig, states: &TapStates, multi_queue: bool) -> io::Result<Self> {
         let mtu = validate_mtu(config.mtu)?;
         let device = DeviceBuilder::new()
             .layer(Layer::L2)
             .name("rt%d")
             .packet_information(false)
+            .multi_queue(multi_queue)
             .mac_addr(config.mac)
             .mtu(mtu)
             .build_async()?;
@@ -264,7 +294,7 @@ impl Tap {
         let routes = ManagedRoutes::new(index)?;
         states.interfaces.write().unwrap().insert(index);
         Ok(Self {
-            device,
+            device: Arc::new(device),
             name,
             mac: config.mac,
             mtu,
@@ -335,16 +365,6 @@ impl Tap {
         self.routes
             .apply(config, policy, &self.addresses, &addresses, online)
             .await;
-        Ok(())
-    }
-
-    async fn write(&self, frame: OwnedFrame) -> io::Result<()> {
-        let header = ethernet_header(&frame);
-        let buffers = [IoSlice::new(&header), IoSlice::new(&frame.payload)];
-        let size = self.device.send_vectored(&buffers).await?;
-        if size != header.len() + frame.payload.len() {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
         Ok(())
     }
 
@@ -540,7 +560,7 @@ mod tests {
 
         let mut config = route_fixture();
         let policy = NetworkPolicy::default();
-        let mut tap = Tap::open(&config, &TapStates::default()).unwrap();
+        let mut tap = Tap::open(&config, &TapStates::default(), false).unwrap();
         let index = tap.device.if_index().unwrap();
         let mut manager = AsyncRouteManager::new().unwrap();
         tap.apply(&config, &policy).unwrap();
@@ -657,7 +677,7 @@ mod tests {
             },
         ];
         let mut policy = NetworkPolicy::default();
-        let mut tap = Tap::open(&config, &states).unwrap();
+        let mut tap = Tap::open(&config, &states, false).unwrap();
         tap.apply(&config, &policy).unwrap();
         tap.apply_routes(&config, &policy, true).await.unwrap();
         assert_eq!(lookup(addresses[0]), physical.0);
@@ -711,7 +731,7 @@ mod tests {
         let node = runtime.handle();
         let states = TapStates::default();
         let policies = NetworkPolicies::open(directory.path()).unwrap();
-        let task = tokio::spawn(run(node.clone(), states.clone(), policies));
+        let task = tokio::spawn(run(node.clone(), states.clone(), policies, 1));
         let network = 0xff0a000000000001;
 
         // The native core gives this ad-hoc network an IPv4 /8 and a 6plane address locally.

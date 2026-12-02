@@ -152,7 +152,7 @@ async fn membership_and_shutdown_continue_while_wire_send_is_pending() {
         assert!(configuration.borrow().is_none());
         assert!(port.receive().await.is_none());
 
-        let _new_port = node.frame_port(network).await.unwrap();
+        let new_port = node.frame_port(network).await.unwrap();
         node.join(network).await.unwrap();
         assert!(matches!(
             port.send(frame()).await,
@@ -160,6 +160,13 @@ async fn membership_and_shutdown_continue_while_wire_send_is_pending() {
         ));
         assert!(matches!(
             port.multicast([0xff; 6], 0, false).await,
+            Err(RuntimeError::PortClosed(id)) if id == network
+        ));
+
+        let sender = new_port.sender();
+        drop(new_port);
+        assert!(matches!(
+            sender.send(frame()).await,
             Err(RuntimeError::PortClosed(id)) if id == network
         ));
 

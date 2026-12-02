@@ -58,6 +58,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let underlay = local_config.underlay(options.bind)?;
     let physical_paths = local_config.physical_paths(&options.state_dir)?;
     let settings = &local_config.settings;
+    let tap_workers = (!options.headless)
+        .then(|| tap::TapWorkers::start(settings.tap()))
+        .transpose()?;
     let management_sources = settings.management_sources()?;
     let bonding = settings.bonding()?;
     let mut relay = settings.relay()?;
@@ -124,8 +127,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     write_private(&port_path, port.to_string().as_bytes())?;
     let (stop_wire, wire_shutdown) = tokio::sync::oneshot::channel();
     let wire_task = tokio::spawn(interfaces.run(runtime.handle(), identity, wire_shutdown));
-    let tap_task =
-        (!options.headless).then(|| tokio::spawn(tap::run(runtime.handle(), taps, policies)));
+    let tap_task = tap_workers.as_ref().map(|workers| {
+        workers
+            .handle()
+            .spawn(tap::run(runtime.handle(), taps, policies, workers.queues))
+    });
 
     let app = management::restrict(app, management_sources);
     let server = axum::serve(
@@ -147,11 +153,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         task.abort();
         let _ = task.await;
     }
+    let tap_shutdown = match tap_workers {
+        Some(workers) => workers.shutdown().await,
+        None => Ok(()),
+    };
     let _ = stop_wire.send(());
     let _ = wire_task.await;
     let port_cleanup = fs::remove_file(&port_path);
     let node_shutdown = runtime.shutdown().await;
     server_result?;
+    tap_shutdown?;
     port_cleanup?;
     node_shutdown?;
     Ok(())

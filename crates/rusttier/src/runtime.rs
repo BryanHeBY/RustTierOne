@@ -286,13 +286,21 @@ impl NodeHandle {
     }
 
     pub async fn frame_port(&self, network: u64) -> Result<FramePort, RuntimeError> {
-        let port = self
+        let PortChannels {
+            token,
+            frames,
+            configuration,
+        } = self
             .request(|reply| Command::OpenPort(network, reply))
             .await?;
         Ok(FramePort {
-            node: self.clone(),
-            network,
-            port,
+            sender: FrameSender {
+                node: self.clone(),
+                network,
+                token,
+            },
+            frames,
+            configuration,
         })
     }
 
@@ -323,24 +331,27 @@ impl NodeHandle {
 }
 
 pub struct FramePort {
-    node: NodeHandle,
-    network: u64,
-    port: PortChannels,
+    sender: FrameSender,
+    frames: mpsc::Receiver<OwnedFrame>,
+    configuration: watch::Receiver<Option<NetworkConfig>>,
 }
 
 impl FramePort {
     pub fn configuration(&self) -> watch::Receiver<Option<NetworkConfig>> {
-        self.port.configuration.clone()
+        self.configuration.clone()
     }
 
     pub async fn receive(&mut self) -> Option<OwnedFrame> {
-        self.port.frames.recv().await
+        self.frames.recv().await
     }
 
     pub async fn send(&self, frame: OwnedFrame) -> Result<(), RuntimeError> {
-        self.node
-            .request(|reply| Command::Frame(self.network, self.port.token.clone(), frame, reply))
-            .await
+        self.sender.send(frame).await
+    }
+
+    /// Create an independent send handle for this port's existing binding.
+    pub fn sender(&self) -> FrameSender {
+        self.sender.clone()
     }
 
     /// Update a subscription only while this port still owns the network binding.
@@ -350,17 +361,34 @@ impl FramePort {
         adi: u32,
         subscribe: bool,
     ) -> Result<(), RuntimeError> {
-        self.node
+        self.sender
+            .node
             .request(|reply| {
                 Command::Multicast(
-                    self.network,
-                    Some(self.port.token.clone()),
+                    self.sender.network,
+                    Some(self.sender.token.clone()),
                     mac,
                     adi,
                     subscribe,
                     reply,
                 )
             })
+            .await
+    }
+}
+
+/// A cloneable Ethernet frame sender tied to the lifetime of its frame port.
+#[derive(Clone)]
+pub struct FrameSender {
+    node: NodeHandle,
+    network: u64,
+    token: Arc<()>,
+}
+
+impl FrameSender {
+    pub async fn send(&self, frame: OwnedFrame) -> Result<(), RuntimeError> {
+        self.node
+            .request(|reply| Command::Frame(self.network, self.token.clone(), frame, reply))
             .await
     }
 }
@@ -690,7 +718,7 @@ fn port_owns_network(ports: &Ports, network: u64, token: &Arc<()>) -> bool {
     ports
         .borrow()
         .get(&network)
-        .is_some_and(|port| Arc::ptr_eq(token, &port.token))
+        .is_some_and(|port| !port.frames.is_closed() && Arc::ptr_eq(token, &port.token))
 }
 
 fn open_port(

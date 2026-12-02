@@ -6,6 +6,7 @@ from contextlib import ExitStack
 import ipaddress
 from itertools import groupby
 import json
+import os
 from pathlib import Path
 import select
 import shutil
@@ -254,12 +255,13 @@ class Node:
             }}
             (home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
 
-    def start(self, cleanup, binary, *, env=None):
+    def start(self, cleanup, binary, *, env=None, cpus=()):
         args = ["-D", self.home, "--port", PORT] if self.rust else ["-U", f"-p{PORT}", self.home]
+        affinity = ["taskset", "-c", ",".join(map(str, cpus))] if cpus else []
         log = self.home / "daemon.log"
         with log.open("w") as output:
             self.process = subprocess.Popen(
-                [*self.prefix, binary, *args], stdout=output, stderr=subprocess.STDOUT, env=env,
+                [*self.prefix, *affinity, binary, *args], stdout=output, stderr=subprocess.STDOUT, env=env,
             )
         cleanup.callback(stop, self.process)
 
@@ -319,6 +321,29 @@ def ping(source, destination):
 def interface_addresses(node, device):
     entries = json.loads(run(*node.prefix, "ip", "-j", "address", "show", "dev", device).stdout)
     return {entry["local"] for link in entries for entry in link.get("addr_info", [])}
+
+
+def tap_queue_count(node, device):
+    count = 0
+    for info in Path(f"/proc/{node.process.pid}/fdinfo").iterdir():
+        try:
+            count += f"iff:\t{device}" in info.read_text().splitlines()
+        except FileNotFoundError:
+            pass  # The daemon can close unrelated sockets during the scan.
+    return count
+
+
+def test_multicore(node, port, cpus):
+    device = port["portDeviceName"]
+    if tap_queue_count(node, device) != 2:
+        raise RuntimeError("multicore TAP did not create two queues on its device")
+    workers = []
+    for task in Path(f"/proc/{node.process.pid}/task").iterdir():
+        if (task / "comm").read_text().strip() in ("rusttier-tap000", "rusttier-tap001"):
+            workers.append(os.sched_getaffinity(int(task.name)))
+    if sorted(map(sorted, workers)) != [[cpu] for cpu in cpus[:2]]:
+        raise RuntimeError(f"TAP worker affinity was {workers!r}, expected CPUs {cpus[:2]}")
+    print(f"The TAP opened two kernel queues and pinned its workers to CPUs {cpus[:2]}", flush=True)
 
 
 def tcp_round_trip(source, destination, address, expected_peer=None):
@@ -1723,7 +1748,16 @@ def test(directory, args, cleanup, nodes):
     if args.path_policy:
         test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id)
         return
-    rust.start(cleanup, args.rusttierd)
+    cpus = ()
+    if args.multicore:
+        available = sorted(os.sched_getaffinity(0))
+        if len(available) < 3:
+            raise RuntimeError("--multicore requires at least three available CPUs")
+        cpus = available[-3:]
+        (rust.home / "local.conf").write_text(json.dumps({"settings": {
+            "multicoreEnabled": True, "concurrency": 2, "cpuPinningEnabled": True,
+        }}), encoding="utf-8")
+    rust.start(cleanup, args.rusttierd, cpus=cpus)
     info = {node: until(f"{node.home.name} management API", lambda: node.request("info"))
             for node in nodes}
     if any(status["version"] != UPSTREAM_VERSION for status in info.values()):
@@ -1738,6 +1772,8 @@ def test(directory, args, cleanup, nodes):
     network = f"ff0a{moon_id}01"
     root.join(network)
     ports = {node: node.join(network) for node in (rust, stock)}
+    if args.multicore:
+        test_multicore(rust, ports[rust], cpus)
     addresses = {node: overlay_addresses(port) for node, port in ports.items()}
     for version in (4, 6):
         until(f"IPv{version} Rust to upstream", lambda: ping(rust, addresses[stock][version]))
@@ -1789,10 +1825,22 @@ def test(directory, args, cleanup, nodes):
         until(f"{node.home.name} TAP cleanup", lambda: run(
             *node.prefix, "ip", "link", "show", "dev", port["portDeviceName"], check=False,
         ).returncode != 0)
+    if args.multicore and tap_queue_count(rust, rust_device) != 0:
+        raise RuntimeError("leaving the network kept a TAP queue open")
     print(f"RustTierOne and ZeroTier One {UPSTREAM_VERSION} passed IPv4/IPv6 overlay traffic over an IPv{args.underlay_family} underlay, policy changes, and TAP cleanup")
     if cached_network is not None:
         test_exit_node(cleanup, rust, stock, stock_namespace, cached_network)
     test_moon_management(directory, rust, stock, stock_cli, moon_id)
+    if args.multicore:
+        device = rust.join(network)["portDeviceName"]
+        if tap_queue_count(rust, device) != 2:
+            raise RuntimeError("rejoining the network did not restore both TAP queues")
+        rust.process.terminate()
+        if rust.process.wait(timeout=5) != 0:
+            raise RuntimeError("the multicore daemon did not shut down cleanly")
+        if run(*rust.prefix, "ip", "link", "show", "dev", device, check=False).returncode == 0:
+            raise RuntimeError("daemon shutdown left its TAP device behind")
+        print("Leaving and daemon shutdown released all TAP queues", flush=True)
 
 
 def main():
@@ -1813,6 +1861,8 @@ def main():
                           help="test trustedpaths, per-prefix MTUs and bidirectional compatibility")
     scenario.add_argument("--diagnostics", action="store_true",
                           help="test both CLIs' diagnostic exports against the daemons")
+    scenario.add_argument("--multicore", action="store_true",
+                          help="test parallel Linux TAP queues and CPU pinning")
     scenario.add_argument("--cli-compat", action="store_true",
                           help="test address queries and network setting syntax against both daemons")
     scenario.add_argument("--config-api", action="store_true",
