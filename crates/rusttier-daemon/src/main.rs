@@ -57,6 +57,9 @@ struct Options {
     /// Start as a non-root Linux account, keeping network capabilities held by the launcher.
     #[arg(long, value_name = "ACCOUNT")]
     user: Option<String>,
+    /// Keep the launcher's user and group, as with ZeroTier One's -U.
+    #[arg(short = 'U', long, conflicts_with = "user")]
+    keep_user: bool,
     /// Start a background daemon and return when it is ready.
     #[arg(short = 'd', long)]
     daemonize: bool,

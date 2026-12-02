@@ -106,6 +106,9 @@ pub fn detach(options: &Options, home: &Path) -> io::Result<()> {
     if let Some(user) = &options.user {
         command.arg("--user").arg(user);
     }
+    if options.keep_user {
+        command.arg("--keep-user");
+    }
     if options.headless {
         command.arg("--headless");
     }

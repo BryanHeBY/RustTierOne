@@ -110,6 +110,8 @@ For Ethernet bridging, the controller designates the RustTier member as an activ
 
 A root launcher can pass `--user <account>` to run `rusttierd` under an existing non-root Linux account. Use a state directory and files owned by that account. The daemon switches to its UID and primary GID before starting worker threads and retains only `CAP_NET_ADMIN`, `CAP_NET_RAW`, and `CAP_NET_BIND_SERVICE` available to the launcher. This also works with `-d`. [Linux capabilities](https://man7.org/linux/man-pages/man7/capabilities.7.html)
 
+Existing ZeroTier launch scripts can pass `-U` (`--keep-user`) to keep the launcher's user and group in both foreground and background mode. RustTier uses the launcher's credentials by default. `-U` and `--user` are mutually exclusive.
+
 The daemon uses ZeroTier's address scopes for `allowGlobal`. A comma-separated list of CIDRs in the per-network `allowManaged` file setting limits managed addresses and routes to prefixes contained in that list. Managed gateway routes use Linux metric 5000 so lower-metric physical routes with the same destination prefix retain priority. [ZeroTier One 1.16.2 managed network policy](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/service/OneService.cpp#L2997)
 
 The daemon installs directly reachable IPv4 prefixes with link scope before adding gateway routes. This lets a managed route reach a gateway through a separate on-link prefix, even when the TAP only has an IPv4 `/32`. Managed IPv6 routes can coexist with routes for the same destination that match a specific source prefix.

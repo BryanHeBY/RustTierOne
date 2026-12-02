@@ -2656,7 +2656,10 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
     if metadata(stock, "pid") != stock_pid or metadata(stock, "port") != int(PORT) or info(stock)["address"] != stock_id:
         raise RuntimeError("the refused migration touched the running original client's state")
     diagnostic_signals(stock, stock_pid)
-    launch_args = (args.rusttierd, "-d", "--headless", "--bind", "127.0.0.1", "-p0", rust.home)
+    launch_args = (args.rusttierd, "-U", "-d", "--headless", "--bind", "127.0.0.1", "-p0", rust.home)
+    result = run(*rust.prefix, *launch_args, "--user", "root", check=False)
+    if result.returncode != 2 or "cannot be used with" not in result.stderr:
+        raise RuntimeError(f"the daemon did not reject conflicting launch credentials: {result.stderr}")
     config = rust.home / "local.conf"
     config.write_text("{")
     # A reused live PID from a different state directory is stale here.
@@ -2734,6 +2737,11 @@ finally:
 
     pid, port, status, finish = start()
     node_id = status["address"]
+    credentials = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
+    if tuple(map(int, credentials["Uid"].split()[:3])) != os.getresuid() or (
+        tuple(map(int, credentials["Gid"].split()[:3])) != os.getresgid()
+    ):
+        raise RuntimeError("-U did not preserve the daemon launcher's credentials")
     for name in ("zerotier-one.pid", "zerotier-one.port", "rusttierd.log"):
         if (rust.home / name).stat().st_mode & 0o777 != 0o600:
             raise RuntimeError(f"the daemon did not create private {name}")
@@ -2796,7 +2804,7 @@ with socket.create_connection(("127.0.0.1", int(port)), timeout=8) as client:
 
     with (rust.home / "daemon.log").open("w") as logfile:
         foreground = subprocess.Popen(
-            [*rust.prefix, args.rusttierd, "--port", "0", "-D", rust.home],
+            [*rust.prefix, args.rusttierd, "-U", "--port", "0", "-D", rust.home],
             stdout=logfile, stderr=subprocess.STDOUT,
         )
         rust.process = foreground
