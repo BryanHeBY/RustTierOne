@@ -19,6 +19,12 @@ make -C "$build_dir" ZT_NONFREE=0 ZT_SSO_SUPPORTED=0 selftest
 "$build_dir/zerotier-selftest"
 ```
 
+## Headless node
+
+`cargo run --bin rusttierd -- --state-dir ./node-state` starts a node with IPv4 UDP transport on port 9993 and a local HTTP API on `127.0.0.1:9993`. Use `--port 0` to pick the port automatically. The daemon stores the port in `zerotier-one.port` and the private authentication token in `authtoken.secret` in the state directory.
+
+Use the ZeroTier One 1.16.2 CLI with `zerotier-cli -D./node-state info`, `listpeers`, `listnetworks`, `join <network-id>`, or `leave <network-id>`. This mode runs without a host network interface. The HTTP API uses the `X-ZT1-Auth` header. OS network settings and the remaining management endpoints are still in development.
+
 ## License
 
 Original RustTier code is [Apache-2.0](LICENSE). The [vendored ZeroTier One snapshot](vendor/zerotier-one/UPSTREAM.md) retains the upstream MPL-2.0 terms and the original notices for its third-party code.

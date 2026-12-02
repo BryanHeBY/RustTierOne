@@ -1,0 +1,111 @@
+mod control;
+
+use std::error::Error;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::Ipv4Addr;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use clap::Parser;
+use rusttier::{DirectoryStateStore, NodeOptions, NodeRuntime, UdpTransport};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::signal::unix::{SignalKind, signal};
+
+const TOKEN_FILE: &str = "authtoken.secret";
+const PORT_FILE: &str = "zerotier-one.port";
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Options {
+    /// State directory for this RustTier node.
+    #[arg(short = 'D', long, default_value = "/var/lib/rusttier-one")]
+    state_dir: PathBuf,
+    /// UDP transport and loopback HTTP port. Use 0 to select a port automatically.
+    #[arg(short, long, default_value_t = 9993)]
+    port: u16,
+    /// IPv4 address for the UDP socket.
+    #[arg(long, default_value_t = Ipv4Addr::UNSPECIFIED)]
+    bind: Ipv4Addr,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let options = Options::parse();
+    let store = DirectoryStateStore::open(&options.state_dir)?;
+    let port_path = options.state_dir.join(PORT_FILE);
+    match fs::remove_file(&port_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let udp = UdpSocket::bind((options.bind, options.port)).await?;
+    let port = udp.local_addr()?.port();
+    let http = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let token = load_or_create_token(&options.state_dir.join(TOKEN_FILE))?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+
+    let runtime = NodeRuntime::start(store, UdpTransport(udp), NodeOptions::default()).await?;
+    let app = control::router(runtime.handle(), &token, port);
+    write_private(&port_path, port.to_string().as_bytes())?;
+
+    let server = axum::serve(http, app).with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+    });
+    let server_result = server.await;
+    let port_cleanup = fs::remove_file(&port_path);
+    let node_shutdown = runtime.shutdown().await;
+    server_result?;
+    port_cleanup?;
+    node_shutdown?;
+    Ok(())
+}
+
+fn load_or_create_token(path: &Path) -> io::Result<String> {
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => {
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "authtoken.secret must be a private regular file",
+                ));
+            }
+            let mut token = String::new();
+            file.take(129).read_to_string(&mut token)?;
+            if token.len() < 24 || token.len() > 128 || !token.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid token in authtoken.secret",
+                ));
+            }
+            Ok(token)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut random = [0u8; 32];
+            getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+            let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            write_private(path, token.as_bytes())?;
+            Ok(token)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_private(path: &Path, value: &[u8]) -> io::Result<()> {
+    let mut staging = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    staging.write_all(value)?;
+    staging.as_file().sync_all()?;
+    staging.persist(path)?;
+    Ok(())
+}

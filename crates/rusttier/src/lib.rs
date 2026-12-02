@@ -15,3 +15,11 @@ pub use node::{Error, Node, NodeId, NodeOptions, NodeStatus};
 pub use runtime::{FramePort, NodeHandle, NodeRuntime, OwnedFrame, RuntimeError, RuntimeEvent};
 pub use state::{DirectoryStateStore, StateKey, StateStore};
 pub use transport::{IncomingPacket, OutgoingPacket, UdpTransport, WireTransport};
+
+/// Version of the linked ZeroTier One protocol core.
+pub fn core_version() -> (i32, i32, i32) {
+    let (mut major, mut minor, mut revision) = (0, 0, 0);
+    // SAFETY: Each argument points to a separate writable C integer.
+    unsafe { rusttier_sys::ZT_version(&mut major, &mut minor, &mut revision) };
+    (major, minor, revision)
+}

@@ -1,0 +1,355 @@
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::Response;
+use axum::routing::get;
+use axum::{Json, Router};
+use rusttier::{AddressPrefix, NetworkConfig, NetworkStatus, NodeHandle, PeerInfo, PeerRole};
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use tokio::sync::Mutex;
+
+type Result = std::result::Result<Json<Value>, StatusCode>;
+
+#[derive(Clone)]
+struct Control {
+    node: NodeHandle,
+    port: u16,
+    version: (i32, i32, i32),
+    membership: Arc<Mutex<()>>,
+}
+
+pub fn router(node: NodeHandle, token: &str, port: u16) -> Router {
+    Router::new()
+        .route("/status", get(status))
+        .route("/peer", get(peers))
+        .route("/peer/{id}", get(peer))
+        .route("/network", get(networks))
+        .route(
+            "/network/{id}",
+            get(network).post(join).put(join).delete(leave),
+        )
+        .layer(DefaultBodyLimit::max(4096))
+        .layer(from_fn_with_state(
+            Arc::<[u8]>::from(token.as_bytes()),
+            authenticate,
+        ))
+        .with_state(Control {
+            node,
+            port,
+            version: rusttier::core_version(),
+            membership: Arc::new(Mutex::new(())),
+        })
+}
+
+async fn authenticate(
+    State(token): State<Arc<[u8]>>,
+    request: Request,
+    next: Next,
+) -> std::result::Result<Response, StatusCode> {
+    let mut presented = request.headers().get_all("x-zt1-auth").iter();
+    let candidate = presented.next().ok_or(StatusCode::UNAUTHORIZED)?;
+    if presented.next().is_some() || !bool::from(candidate.as_bytes().ct_eq(&token)) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(request).await)
+}
+
+async fn status(State(control): State<Control>) -> Result {
+    let status = control.node.status().await.map_err(node_error)?;
+    let (major, minor, revision) = control.version;
+    let clock = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "address": status.id.to_string(),
+        "publicIdentity": status.public_identity,
+        "online": status.online,
+        "tcpFallbackActive": false,
+        "versionMajor": major,
+        "versionMinor": minor,
+        "versionRev": revision,
+        "versionBuild": 0,
+        "version": format!("{major}.{minor}.{revision}"),
+        "clock": clock.as_millis() as u64,
+        "config": {"settings": {"primaryPort": control.port}}
+    })))
+}
+
+async fn peers(State(control): State<Control>) -> Result {
+    let peers = control.node.peers().await.map_err(node_error)?;
+    Ok(Json(Value::Array(
+        peers.into_iter().map(peer_json).collect(),
+    )))
+}
+
+async fn peer(State(control): State<Control>, Path(id): Path<String>) -> Result {
+    let id = hex_id(&id, 10)?;
+    let peers = control.node.peers().await.map_err(node_error)?;
+    let peer = peers.into_iter().find(|peer| peer.id.as_u64() == id);
+    Ok(Json(peer.map(peer_json).unwrap_or_else(|| json!({}))))
+}
+
+async fn networks(State(control): State<Control>) -> Result {
+    let networks = control.node.networks().await.map_err(node_error)?;
+    Ok(Json(Value::Array(
+        networks.into_iter().map(network_json).collect(),
+    )))
+}
+
+async fn network(State(control): State<Control>, Path(id): Path<String>) -> Result {
+    network_snapshot(&control.node, hex_id(&id, 16)?).await
+}
+
+async fn join(State(control): State<Control>, Path(id): Path<String>, body: Bytes) -> Result {
+    let id = hex_id(&id, 16)?;
+    if !body.is_empty() {
+        let settings: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if !settings
+            .as_object()
+            .is_some_and(|settings| settings.is_empty())
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let _membership = control.membership.lock().await;
+    control.node.join(id).await.map_err(node_error)?;
+    network_snapshot(&control.node, id).await
+}
+
+async fn leave(State(control): State<Control>, Path(id): Path<String>) -> Result {
+    let id = hex_id(&id, 16)?;
+    let _membership = control.membership.lock().await;
+    let joined = control
+        .node
+        .network(id)
+        .await
+        .map_err(node_error)?
+        .is_some();
+    control.node.leave(id).await.map_err(node_error)?;
+    Ok(Json(if joined {
+        json!({"result": true})
+    } else {
+        json!({})
+    }))
+}
+
+async fn network_snapshot(node: &NodeHandle, id: u64) -> Result {
+    node.network(id)
+        .await
+        .map_err(node_error)?
+        .map(|config| Json(network_json(config)))
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+fn hex_id(id: &str, width: usize) -> std::result::Result<u64, StatusCode> {
+    if id.len() != width || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    u64::from_str_radix(id, 16).map_err(|_| StatusCode::NOT_FOUND)
+}
+
+fn node_error(error: rusttier::RuntimeError) -> StatusCode {
+    eprintln!("rusttierd control request failed: {error}");
+    StatusCode::SERVICE_UNAVAILABLE
+}
+
+fn network_json(config: NetworkConfig) -> Value {
+    let status = match config.status {
+        NetworkStatus::RequestingConfiguration => "REQUESTING_CONFIGURATION",
+        NetworkStatus::Ok => "OK",
+        NetworkStatus::AccessDenied => "ACCESS_DENIED",
+        NetworkStatus::NotFound => "NOT_FOUND",
+        NetworkStatus::PortError => "PORT_ERROR",
+        NetworkStatus::ClientTooOld => "CLIENT_TOO_OLD",
+        NetworkStatus::AuthenticationRequired => "AUTHENTICATION_REQUIRED",
+        NetworkStatus::Unknown(_) => "",
+    };
+    let [a, b, c, d, e, f] = config.mac;
+    let mut value = json!({
+        "id": format!("{:016x}", config.id),
+        "nwid": format!("{:016x}", config.id),
+        "mac": format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"),
+        "name": config.name,
+        "status": status,
+        "type": if config.public { "PUBLIC" } else { "PRIVATE" },
+        "mtu": config.mtu,
+        "dhcp": config.dhcp,
+        "bridge": config.bridge,
+        "broadcastEnabled": config.broadcast_enabled,
+        "portError": config.port_error,
+        "netconfRevision": config.revision,
+        "portDeviceName": "-",
+        "assignedAddresses": config.assigned_addresses.into_iter().map(prefix).collect::<Vec<_>>(),
+        "routes": config.routes.into_iter().map(|route| json!({
+            "target": prefix(route.target), "via": route.via, "flags": route.flags, "metric": route.metric,
+        })).collect::<Vec<_>>(),
+        "dns": {"domain": config.dns.domain, "servers": config.dns.servers},
+    });
+    if !config.authentication_url.is_empty() {
+        value["authenticationURL"] = config.authentication_url.into();
+    }
+    value
+}
+
+fn prefix(value: AddressPrefix) -> String {
+    format!("{}/{}", value.address, value.prefix_len)
+}
+
+fn peer_json(peer: PeerInfo) -> Value {
+    let (major, minor, revision) = peer
+        .version
+        .map_or((-1, -1, -1), |(major, minor, revision)| {
+            (i64::from(major), i64::from(minor), i64::from(revision))
+        });
+    let role = match peer.role {
+        PeerRole::Leaf => "LEAF",
+        PeerRole::Moon => "MOON",
+        PeerRole::Planet => "PLANET",
+        PeerRole::Unknown(_) => "",
+    };
+    let paths: Vec<_> = peer
+        .paths
+        .into_iter()
+        .map(|path| {
+            json!({
+                "address": format!("{}/{}", path.remote.ip(), path.remote.port()),
+                "lastSend": path.last_send,
+                "lastReceive": path.last_receive,
+                "active": !path.expired,
+                "expired": path.expired,
+                "preferred": path.preferred,
+                "localSocket": path.local_socket,
+                "localPort": path.local_port,
+            })
+        })
+        .collect();
+    json!({
+        "address": peer.id.to_string(),
+        "versionMajor": major,
+        "versionMinor": minor,
+        "versionRev": revision,
+        "version": format!("{major}.{minor}.{revision}"),
+        "latency": peer.latency_ms.map_or(-1, i64::from),
+        "role": role,
+        "isBonded": peer.bonded,
+        "tunneled": false,
+        "paths": paths,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future, io};
+
+    use axum::body::{Body, to_bytes};
+    use rusttier::{
+        DirectoryStateStore, IncomingPacket, NodeOptions, NodeRuntime, OutgoingPacket,
+        WireTransport,
+    };
+    use tower::ServiceExt;
+
+    use super::*;
+
+    const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaa";
+    const NETWORK: &str = "/network/123456789a000001";
+
+    struct Detached;
+
+    impl WireTransport for Detached {
+        async fn receive(&self, _: &mut [u8]) -> io::Result<IncomingPacket> {
+            future::pending().await
+        }
+
+        async fn send(&self, _: OutgoingPacket) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (StatusCode, Option<Value>) {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("x-zt1-auth", TOKEN)
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 8192).await.unwrap();
+        (status, serde_json::from_slice(&body).ok())
+    }
+
+    #[tokio::test]
+    async fn control_authenticates_and_manages_native_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DirectoryStateStore::open(dir.path()).unwrap();
+        let runtime = NodeRuntime::start(store, Detached, NodeOptions::default())
+            .await
+            .unwrap();
+        let node = runtime.handle();
+        let app = router(node.clone(), TOKEN, 9993);
+
+        for candidate in [None, Some("baaaaaaaaaaaaaaaaaaaaaaa")] {
+            let mut request = Request::builder().method("POST").uri(NETWORK);
+            if let Some(candidate) = candidate {
+                request = request.header("x-zt1-auth", candidate);
+            }
+            let denied = app
+                .clone()
+                .oneshot(request.body(Body::from("{}")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(
+            call(&app, "GET", "/network", "").await,
+            (StatusCode::OK, Some(json!([])))
+        );
+        assert_eq!(
+            call(&app, "POST", "/network/+23456789a000001", "{}")
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "POST", NETWORK, "{\"allowDefault\":true}")
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, body) = call(&app, "GET", "/status", "").await;
+        assert_eq!(status, StatusCode::OK);
+        let body = body.unwrap();
+        assert_eq!(body["address"], node.id().to_string());
+        assert_eq!(body["version"], "1.16.2");
+        assert_eq!(call(&app, "GET", "/peer", "").await.0, StatusCode::OK);
+
+        let (status, body) = call(&app, "POST", NETWORK, "{}").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.unwrap()["nwid"], "123456789a000001");
+        assert_eq!(call(&app, "GET", NETWORK, "").await.0, StatusCode::OK);
+        assert_eq!(
+            call(&app, "DELETE", NETWORK, "").await,
+            (StatusCode::OK, Some(json!({"result": true})))
+        );
+        assert_eq!(
+            call(&app, "GET", NETWORK, "").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "DELETE", NETWORK, "").await,
+            (StatusCode::OK, Some(json!({})))
+        );
+
+        runtime.shutdown().await.unwrap();
+    }
+}
