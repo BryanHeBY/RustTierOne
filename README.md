@@ -10,13 +10,10 @@ The `rusttier` crate provides a single-owner native node and an async `NodeRunti
 
 Run `cargo test -p rusttier -- --ignored` to exercise the caller-owned UDP transport over real loopback sockets.
 
-The upstream self-test can be built in a temporary copy of the vendored tree. Its TCP and UDP cases use loopback port 60002.
+Run the upstream self-test against the vendored core with the pinned source archive linked in [UPSTREAM.md](vendor/zerotier-one/UPSTREAM.md). The test script verifies the archive and extracts the test and its support headers into a temporary build directory. Its TCP and UDP cases use loopback port 60002.
 
 ```sh
-build_dir=$(mktemp -d)
-cp -R vendor/zerotier-one/. "$build_dir"
-make -C "$build_dir" ZT_NONFREE=0 ZT_SSO_SUPPORTED=0 selftest
-"$build_dir/zerotier-selftest"
+sh tests/upstream-selftest.sh /path/to/zerotier-one-1.16.2.tar.gz
 ```
 
 ## Linux daemon
