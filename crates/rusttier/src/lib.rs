@@ -11,7 +11,7 @@ mod transport;
 
 pub use host::{
     AddressPrefix, EthernetFrame, Host, ManagedDns, ManagedRoute, NetworkConfig, NetworkStatus,
-    NodeEvent, PeerInfo, PeerPath, PeerRole, PortOperation, WirePacket,
+    NodeEvent, PathFamily, PeerInfo, PeerPath, PeerRole, PortOperation, WirePacket,
 };
 pub use ip::{IpPort, IpSender};
 pub use moon::{Moon, MoonRoot};

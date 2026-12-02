@@ -752,7 +752,12 @@ bool Node::shouldUsePathForZeroTierTraffic(void* tPtr, const Address& ztaddr, co
 		}
 	}
 
-	return ((_cb.pathCheckFunction) ? (_cb.pathCheckFunction(reinterpret_cast<ZT_Node*>(this), _uPtr, tPtr, ztaddr.toInt(), localSocket, reinterpret_cast<const struct sockaddr_storage*>(&remoteAddress)) != 0) : true);
+	return hostAllowsPath(tPtr, ztaddr, localSocket, remoteAddress);
+}
+
+bool Node::hostAllowsPath(void* tPtr, const Address& ztaddr, const int64_t localSocket, const InetAddress& remoteAddress)
+{
+	return ((! _cb.pathCheckFunction) || (_cb.pathCheckFunction(reinterpret_cast<ZT_Node*>(this), _uPtr, tPtr, ztaddr.toInt(), localSocket, reinterpret_cast<const struct sockaddr_storage*>(&remoteAddress)) != 0));
 }
 
 uint64_t Node::prng()

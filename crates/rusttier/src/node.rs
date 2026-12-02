@@ -11,8 +11,8 @@ use rusttier_sys as ffi;
 
 use crate::host::{Detached, decode_mac, encode_mac};
 use crate::{
-    EthernetFrame, Host, Moon, NetworkConfig, NodeEvent, PeerInfo, PortOperation, StateKey,
-    StateStore, WirePacket, moon::collect_moon, net,
+    EthernetFrame, Host, Moon, NetworkConfig, NodeEvent, PathFamily, PeerInfo, PortOperation,
+    StateKey, StateStore, WirePacket, moon::collect_moon, net,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -111,8 +111,8 @@ impl<S: StateStore> Node<S> {
             virtualNetworkFrameFunction: Some(deliver_frame::<S>),
             virtualNetworkConfigFunction: Some(configure_port::<S>),
             eventCallback: Some(report_event::<S>),
-            pathCheckFunction: None,
-            pathLookupFunction: None,
+            pathCheckFunction: Some(check_path::<S>),
+            pathLookupFunction: Some(lookup_path::<S>),
         };
         let config = ffi::ZT_Node_Config {
             enableEncryptedHello: c_int::from(options.encrypted_hello),
@@ -563,6 +563,51 @@ unsafe extern "C" fn send_wire<S: StateStore>(
             })
         })
         .map_or(-libc::EIO, native_result)
+}
+
+unsafe extern "C" fn check_path<S: StateStore>(
+    _: *mut ffi::ZT_Node,
+    user: *mut c_void,
+    _: *mut c_void,
+    peer: u64,
+    socket: i64,
+    remote: *const ffi::sockaddr_storage,
+) -> c_int {
+    // SAFETY: The core passes the node's live context and a readable address.
+    let (callbacks, remote) = unsafe { (&mut *user.cast::<Callbacks<S>>(), &*remote) };
+    let Some(remote) = net::from_native(remote) else {
+        return 0;
+    };
+    let peer = (peer != 0).then_some(NodeId(peer));
+    callbacks
+        .guard(|callbacks| callbacks.host.allow_path(peer, socket, remote))
+        .map_or(0, c_int::from)
+}
+
+unsafe extern "C" fn lookup_path<S: StateStore>(
+    _: *mut ffi::ZT_Node,
+    user: *mut c_void,
+    _: *mut c_void,
+    peer: u64,
+    family: c_int,
+    output: *mut ffi::sockaddr_storage,
+) -> c_int {
+    let family = match family {
+        -1 => PathFamily::Any,
+        libc::AF_INET => PathFamily::Ipv4,
+        libc::AF_INET6 => PathFamily::Ipv6,
+        _ => return 0,
+    };
+    // SAFETY: The core passes the node's live context and writable storage.
+    let callbacks = unsafe { &mut *user.cast::<Callbacks<S>>() };
+    let address = callbacks
+        .guard(|callbacks| callbacks.host.path_hint(NodeId(peer), family))
+        .flatten();
+    let Some(address) = address.filter(|&address| family.accepts(address)) else {
+        return 0;
+    };
+    unsafe { output.write(net::to_native(address)) };
+    1
 }
 
 unsafe extern "C" fn configure_port<S: StateStore>(

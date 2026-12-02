@@ -169,6 +169,8 @@ class Node : public NetworkController::Sender {
 	}
 
 	bool shouldUsePathForZeroTierTraffic(void* tPtr, const Address& ztaddr, const int64_t localSocket, const InetAddress& remoteAddress);
+
+	bool hostAllowsPath(void* tPtr, const Address& ztaddr, const int64_t localSocket, const InetAddress& remoteAddress);
 	inline bool externalPathLookup(void* tPtr, const Address& ztaddr, int family, InetAddress& addr)
 	{
 		return ((_cb.pathLookupFunction) ? (_cb.pathLookupFunction(reinterpret_cast<ZT_Node*>(this), _uPtr, tPtr, ztaddr.toInt(), family, reinterpret_cast<struct sockaddr_storage*>(&addr)) != 0) : false);

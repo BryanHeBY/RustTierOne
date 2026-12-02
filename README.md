@@ -30,6 +30,8 @@ If public UDP traffic is unavailable for 60 seconds, the daemon can send IPv4 un
 
 By default the daemon opens an auxiliary UDP port for additional direct paths and a separate UDP port for router mappings. It tries NAT-PMP on the physical IPv4 gateway, then UPnP IGD. It advertises the assigned endpoint to peers, renews it, and requests removal at shutdown. In `local.conf`, set `settings.allowSecondaryPort` or `settings.portMappingEnabled` to `false` to disable the corresponding port. Set `settings.secondaryPort` or `settings.tertiaryPort` to choose its number. `--port` overrides `settings.primaryPort`. Restart the daemon after editing these settings. In `rusttierctl info --json`, `config.settings.listeningOn` lists bound endpoints and `portMappedAddress` shows the current mapping. [ZeroTier local configuration](https://docs.zerotier.com/config/)
 
+Use `settings.bind` in `local.conf` to select local underlay addresses and `settings.interfacePrefixBlacklist` to exclude interface names by prefix. A concrete `--bind` overrides the address list. A `physical` entry with `"blacklist": true` excludes a CIDR from binding and underlay traffic. Under `virtual`, use a peer's ten-digit node ID and set `blacklist` to exclude direct paths for that peer or `try` to supply numeric `IP/port` hints for a known peer that has no active direct path. When embedding the node, implement the nonblocking `WireTransport::allow_path` and `path_hint` hooks to supply your own policy. [ZeroTier local configuration](https://docs.zerotier.com/config/#local-configuration-options)
+
 `rusttierctl set <network-id> allowDNS=true` enables split DNS for the network's configured domain and servers. The daemon uses `systemd-resolved` on the local system bus and registers the domain for routing only. The resolver must be in the same network namespace, and the daemon needs permission to inspect its `/proc/<pid>/ns/net` and configure the link. The setting defaults to off. [systemd-resolved D-Bus API](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)
 
 In another terminal, use the Rust CLI with the same state directory.
@@ -66,6 +68,8 @@ Run a separate relay test with `--tcp-relay /path/to/tcp-proxy`, using the relay
 Run the interop test with `--port-mapping nat-pmp`, `--port-mapping upnp`, or `--port-mapping upnp-permanent` to exercise isolated gateways. These cases use `nft` and `sysctl` in the private network namespace to forward the advertised port and verify direct traffic from the original client.
 
 Build the embedded host with `cargo build -p rusttier --example tun-client` and run the interop test with `--ip-port target/debug/examples/tun-client`. This exercises ARP and NDP with a stock ZeroTier TAP and sends IPv4 and IPv6 ICMP and TCP through the caller-owned TUN. Add `--exit-node` to test explicit next hops through the stock gateway.
+
+Run the interop test with `--path-policy` to verify the configured listen addresses, peer path exclusions, and actual native probes to the hinted endpoint. Run it with both underlay families.
 
 ## License
 

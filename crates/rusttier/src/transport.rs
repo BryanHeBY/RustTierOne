@@ -4,6 +4,8 @@ use std::net::SocketAddr;
 
 use tokio::net::UdpSocket;
 
+use crate::{NodeId, PathFamily};
+
 #[derive(Clone, Copy, Debug)]
 pub struct IncomingPacket {
     pub socket: i64,
@@ -27,6 +29,16 @@ pub trait WireTransport: Send + Sync + 'static {
     -> impl Future<Output = io::Result<IncomingPacket>> + Send;
 
     fn send(&self, packet: OutgoingPacket) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Synchronously filter a physical path. Called on the native owner thread.
+    fn allow_path(&self, _peer: Option<NodeId>, _socket: i64, _remote: SocketAddr) -> bool {
+        true
+    }
+
+    /// Synchronously supply a candidate endpoint for a known peer.
+    fn path_hint(&self, _peer: NodeId, _family: PathFamily) -> Option<SocketAddr> {
+        None
+    }
 }
 
 /// A caller-supplied Tokio socket. It uses socket ID 0 and the socket's

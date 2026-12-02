@@ -1,5 +1,6 @@
 mod nat;
 mod relay;
+mod underlay;
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
@@ -7,9 +8,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use getifaddrs::InterfaceFlags;
 use route_manager::{AsyncRouteManager, RouteKind};
-use rusttier::{IncomingPacket, NodeHandle, NodeId, OutgoingPacket, WireTransport};
+use rusttier::{IncomingPacket, NodeHandle, NodeId, OutgoingPacket, PathFamily, WireTransport};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
@@ -17,6 +17,8 @@ use tokio::task::JoinHandle;
 
 use crate::tap::TapStates;
 pub use relay::RelaySettings;
+use underlay::Underlay;
+pub use underlay::{PeerPaths, UnderlayPolicy};
 
 const INCOMING_CAPACITY: usize = 256;
 
@@ -166,22 +168,22 @@ pub struct LinuxTransport {
     incoming: Mutex<mpsc::Receiver<Datagram>>,
     bindings: Bindings,
     relay: relay::Relay,
+    underlay: Underlay,
 }
 
 pub struct Interfaces {
     ports: Ports,
-    address: IpAddr,
     next_socket: i64,
     incoming: mpsc::Sender<Datagram>,
     bindings: Bindings,
-    taps: TapStates,
+    underlay: Underlay,
     force_tcp_relay: bool,
     published: watch::Sender<LocalEndpoints>,
 }
 
 impl Interfaces {
     pub fn bind(
-        address: IpAddr,
+        policy: UnderlayPolicy,
         port: u16,
         taps: TapStates,
         relay: RelaySettings,
@@ -198,29 +200,33 @@ impl Interfaces {
         let bindings = Bindings::default();
         let (incoming, datagrams) = mpsc::channel(INCOMING_CAPACITY);
         let (published, endpoints) = watch::channel(LocalEndpoints::default());
+        let underlay = Underlay::new(policy, taps);
         let mut interfaces = Self {
             ports,
-            address,
             next_socket: 0,
             incoming,
             bindings: bindings.clone(),
-            taps: taps.clone(),
+            underlay: underlay.clone(),
             force_tcp_relay: relay.forced,
             published,
         };
         match interfaces.refresh() {
             Err(error)
-                if address.is_unspecified() && error.kind() == io::ErrorKind::AddrNotAvailable => {}
+                if !underlay.policy().requires_binding()
+                    && error.kind() == io::ErrorKind::AddrNotAvailable => {}
             result => result?,
         }
-        if !relay.forced && !address.is_unspecified() && bindings.read().unwrap().is_empty() {
+        if !relay.forced
+            && underlay.policy().requires_binding()
+            && bindings.read().unwrap().is_empty()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
-                format!("no usable underlay interface for {address}"),
+                "no usable underlay interface for the configured bind addresses",
             ));
         }
         let (relay, relay_status) =
-            relay::Relay::start(relay, interfaces.incoming.clone(), address, taps);
+            relay::Relay::start(relay, interfaces.incoming.clone(), underlay.clone());
         interfaces.published.send_replace(LocalEndpoints {
             listening: interfaces.endpoints(),
             mapped: None,
@@ -231,6 +237,7 @@ impl Interfaces {
                 incoming: Mutex::new(datagrams),
                 bindings,
                 relay,
+                underlay,
             },
             TransportStatus {
                 ports,
@@ -318,6 +325,9 @@ impl Interfaces {
                 let IpAddr::V4(gateway) = route.gateway()? else {
                     return None;
                 };
+                if !self.underlay.policy().allows_address(gateway.into()) {
+                    return None;
+                }
                 let index = route.if_index()?;
                 let preferred = route.pref_source();
                 let site = bindings
@@ -369,7 +379,7 @@ impl Interfaces {
         if self.force_tcp_relay {
             return Ok(());
         }
-        let candidates = candidates(self.address, &self.taps)?;
+        let candidates = self.underlay.bindings()?;
         let mut bindings = self.bindings.write().unwrap();
         bindings.retain(|binding, socket| {
             candidates.contains(&binding.site) && !socket.reader.is_finished()
@@ -416,41 +426,6 @@ impl Interfaces {
     }
 }
 
-fn candidates(address: IpAddr, taps: &TapStates) -> io::Result<BTreeSet<Binding>> {
-    Ok(getifaddrs::getifaddrs()?
-        .filter_map(|interface| {
-            let ip = interface.address.ip_addr()?;
-            let name = interface.name.split(':').next()?;
-            let index = interface
-                .index
-                .or_else(|| getifaddrs::if_nametoindex(name).ok())?;
-            if !interface.flags.contains(InterfaceFlags::UP)
-                || taps.contains_interface(index)
-                || name.starts_with("zt")
-            {
-                return None;
-            }
-            if address.is_unspecified() {
-                if ip.is_loopback()
-                    || ip.is_multicast()
-                    || ip.is_unspecified()
-                    || matches!(ip, IpAddr::V4(ip) if ip.is_link_local())
-                    || matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
-                {
-                    return None;
-                }
-            } else if ip != address {
-                return None;
-            }
-            Some(Binding {
-                index,
-                name: name.to_owned(),
-                address: ip,
-            })
-        })
-        .collect())
-}
-
 fn bind_socket(binding: &Binding, port: u16) -> io::Result<UdpSocket> {
     let addr = SocketAddr::new(binding.address, port);
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
@@ -490,6 +465,9 @@ impl WireTransport for LinuxTransport {
     async fn receive(&self, buffer: &mut [u8]) -> io::Result<IncomingPacket> {
         let mut incoming = self.incoming.lock().await;
         while let Some(Datagram { id, remote, data }) = incoming.recv().await {
+            if !self.underlay.policy().allows_address(remote.ip()) {
+                continue;
+            }
             if id != relay::SOCKET_ID {
                 if !self
                     .bindings
@@ -516,6 +494,9 @@ impl WireTransport for LinuxTransport {
     }
 
     async fn send(&self, packet: OutgoingPacket) -> io::Result<()> {
+        if !self.underlay.policy().allows_address(packet.remote.ip()) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let relayed = self.relay.enqueue(&packet);
         if self.relay.forced() {
             return Ok(());
@@ -539,6 +520,14 @@ impl WireTransport for LinuxTransport {
             }
         }
         if relayed { Ok(()) } else { result }
+    }
+
+    fn allow_path(&self, peer: Option<NodeId>, _socket: i64, remote: SocketAddr) -> bool {
+        self.underlay.policy().allows_peer(peer, remote.ip())
+    }
+
+    fn path_hint(&self, peer: NodeId, family: PathFamily) -> Option<SocketAddr> {
+        self.underlay.policy().path_hint(peer, family)
     }
 }
 

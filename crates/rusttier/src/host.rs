@@ -240,6 +240,24 @@ pub struct WirePacket<'a> {
     pub payload: &'a [u8],
 }
 
+/// Address family requested by the native engine for a physical path hint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathFamily {
+    Any,
+    Ipv4,
+    Ipv6,
+}
+
+impl PathFamily {
+    pub fn accepts(self, address: SocketAddr) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Ipv4 => address.is_ipv4(),
+            Self::Ipv6 => address.is_ipv6(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct EthernetFrame<'a> {
     pub source: [u8; 6],
@@ -260,6 +278,16 @@ pub trait Host {
     -> io::Result<()>;
 
     fn on_event(&mut self, _event: NodeEvent) {}
+
+    /// Decide whether the core may learn or probe a physical path.
+    fn allow_path(&mut self, _peer: Option<NodeId>, _socket: i64, _remote: SocketAddr) -> bool {
+        true
+    }
+
+    /// Return a known physical endpoint without blocking the node thread.
+    fn path_hint(&mut self, _peer: NodeId, _family: PathFamily) -> Option<SocketAddr> {
+        None
+    }
 }
 
 pub(crate) struct Detached;

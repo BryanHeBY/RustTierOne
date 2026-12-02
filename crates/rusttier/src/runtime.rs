@@ -12,7 +12,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
     Error, EthernetFrame, Host, IpPort, Moon, NetworkConfig, Node, NodeEvent, NodeId, NodeOptions,
-    NodeStatus, OutgoingPacket, PeerInfo, PortOperation, StateStore, WirePacket, WireTransport,
+    NodeStatus, OutgoingPacket, PathFamily, PeerInfo, PortOperation, StateStore, WirePacket,
+    WireTransport,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -356,13 +357,14 @@ struct RuntimeReady {
     memberships: watch::Receiver<BTreeSet<u64>>,
 }
 
-struct RuntimeHost {
+struct RuntimeHost<T> {
     ports: Ports,
     outgoing: mpsc::Sender<OutgoingPacket>,
     events: broadcast::Sender<RuntimeEvent>,
+    transport: Arc<T>,
 }
 
-impl Host for RuntimeHost {
+impl<T: WireTransport> Host for RuntimeHost<T> {
     fn send_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()> {
         let slot = self.outgoing.try_reserve().map_err(|error| match error {
             mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
@@ -409,6 +411,14 @@ impl Host for RuntimeHost {
     fn on_event(&mut self, event: NodeEvent) {
         let _ = self.events.send(RuntimeEvent::Node(event));
     }
+
+    fn allow_path(&mut self, peer: Option<NodeId>, socket: i64, remote: SocketAddr) -> bool {
+        self.transport.allow_path(peer, socket, remote)
+    }
+
+    fn path_hint(&mut self, peer: NodeId, family: PathFamily) -> Option<SocketAddr> {
+        self.transport.path_hint(peer, family)
+    }
 }
 
 async fn run(
@@ -421,11 +431,13 @@ async fn run(
     events: broadcast::Sender<RuntimeEvent>,
 ) -> Result<(), RuntimeError> {
     let ports = Ports::default();
+    let transport = Arc::new(transport);
     let (outgoing, packets) = mpsc::channel(PACKET_CAPACITY);
     let host = RuntimeHost {
         ports: ports.clone(),
         outgoing,
         events: events.clone(),
+        transport: transport.clone(),
     };
     let networks = store.remembered_networks()?;
     let moons = store.remembered_moons()?;
@@ -447,8 +459,8 @@ async fn run(
         return Ok(());
     }
     tokio::select! {
-        result = drive(node, &transport, requests, ports, memberships) => result,
-        () = send_packets(&transport, packets, events) => Ok(()),
+        result = drive(node, transport.as_ref(), requests, ports, memberships) => result,
+        () = send_packets(transport.as_ref(), packets, events) => Ok(()),
         _ = stopped => Ok(()),
     }
 }

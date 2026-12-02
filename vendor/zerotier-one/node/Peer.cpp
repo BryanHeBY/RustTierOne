@@ -425,6 +425,9 @@ void Peer::introduce(void* const tPtr, const int64_t now, const SharedPtr<Peer>&
 
 void Peer::sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& atAddress, int64_t now)
 {
+	if (atAddress && ! RR->node->hostAllowsPath(tPtr, _id.address(), localSocket, atAddress)) {
+		return;
+	}
 	Packet outp(_id.address(), RR->identity.address(), Packet::VERB_HELLO);
 
 	outp.append((unsigned char)ZT_PROTO_VERSION);
@@ -472,6 +475,9 @@ void Peer::sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& a
 void Peer::attemptToContactAt(void* tPtr, const int64_t localSocket, const InetAddress& atAddress, int64_t now, bool sendFullHello)
 {
 	if ((! sendFullHello) && (_vProto >= 5) && (! ((_vMajor == 1) && (_vMinor == 1) && (_vRevision == 0)))) {
+		if (! RR->node->hostAllowsPath(tPtr, _id.address(), localSocket, atAddress)) {
+			return;
+		}
 		Packet outp(_id.address(), RR->identity.address(), Packet::VERB_ECHO);
 		outp.armor(_key, true, false, aesKeysIfSupported(), _id);
 		Metrics::pkt_echo_out++;
@@ -488,7 +494,7 @@ void Peer::tryMemorizedPath(void* tPtr, int64_t now)
 	if ((now - _lastTriedMemorizedPath) >= ZT_TRY_MEMORIZED_PATH_INTERVAL) {
 		_lastTriedMemorizedPath = now;
 		InetAddress mp;
-		if (RR->node->externalPathLookup(tPtr, _id.address(), -1, mp)) {
+		if (RR->node->externalPathLookup(tPtr, _id.address(), -1, mp) && RR->node->shouldUsePathForZeroTierTraffic(tPtr, _id.address(), -1, mp)) {
 			attemptToContactAt(tPtr, -1, mp, now, true);
 		}
 	}

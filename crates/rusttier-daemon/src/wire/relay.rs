@@ -1,6 +1,6 @@
 use std::future::pending;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use rusttier::{OutgoingPacket, is_global_underlay_address};
@@ -11,8 +11,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
 
-use super::{Datagram, candidates};
-use crate::tap::TapStates;
+use super::{Datagram, Underlay};
 
 pub(super) const SOCKET_ID: i64 = -1;
 const FALLBACK_AFTER: Duration = Duration::from_secs(60);
@@ -85,8 +84,7 @@ impl Relay {
     pub(super) fn start(
         settings: RelaySettings,
         incoming: mpsc::Sender<Datagram>,
-        local: IpAddr,
-        taps: TapStates,
+        underlay: Underlay,
     ) -> (Self, RelayStatus) {
         let (outgoing, queued) = mpsc::channel(64);
         let (direct, last_direct) = watch::channel(Instant::now());
@@ -98,8 +96,7 @@ impl Relay {
                 queued,
                 last_direct,
                 connected,
-                local,
-                taps,
+                underlay,
             ))
         });
         (
@@ -164,8 +161,7 @@ async fn run(
     mut outgoing: mpsc::Receiver<RelayDatagram>,
     mut last_direct: watch::Receiver<Instant>,
     connected: watch::Sender<bool>,
-    local: IpAddr,
-    taps: TapStates,
+    underlay: Underlay,
 ) {
     while let Some(first) = outgoing.recv().await {
         if !settings.forced && last_direct.borrow().elapsed() < FALLBACK_AFTER {
@@ -174,7 +170,7 @@ async fn run(
         let connection = tokio::select! {
             biased;
             _ = direct_available(&mut last_direct, settings.forced) => continue,
-            result = timeout(CONNECT_TIMEOUT, connect(settings.address, local, &taps)) => result,
+            result = timeout(CONNECT_TIMEOUT, connect(settings.address, &underlay)) => result,
         };
         if let Ok(Ok(mut stream)) = connection {
             let (major, minor, revision) = rusttier::core_version();
@@ -216,12 +212,15 @@ async fn direct_available(last_direct: &mut watch::Receiver<Instant>, forced: bo
     }
 }
 
-async fn connect(remote: SocketAddr, local: IpAddr, taps: &TapStates) -> io::Result<TcpStream> {
+async fn connect(remote: SocketAddr, underlay: &Underlay) -> io::Result<TcpStream> {
+    if !underlay.policy().allows_address(remote.ip()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     if remote.ip().is_loopback() {
         return TcpStream::connect(remote).await;
     }
     let mut attempts = JoinSet::new();
-    for binding in candidates(local, taps)? {
+    for binding in underlay.bindings()? {
         if binding.address.is_ipv4() == remote.is_ipv4() {
             attempts.spawn(async move {
                 let socket = if remote.is_ipv4() {

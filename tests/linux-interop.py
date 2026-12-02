@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import select
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -522,6 +523,74 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     print("The gateway received mapping removal when the daemon stopped", flush=True)
 
 
+def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
+    root_address, local, remote, blocked, unlisted, refused = [f"{base}{host}" for host in (1, 2, 3, 22, 23, 24)]
+    is_v6 = args.underlay_family == 6
+    bits = 128 if is_v6 else 32
+    assign_underlay(rust.prefix, "node-rust", blocked)
+    assign_underlay(rust.prefix, "node-rust", unlisted)
+    run(*rust.prefix, "ip", "link", "add", "denied0", "type", "veth", "peer", "name", "other0")
+    assign_underlay(rust.prefix, "denied0", refused)
+    run(*rust.prefix, "ip", "link", "set", "denied0", "up")
+
+    hint = socket.socket(socket.AF_INET6 if is_v6 else socket.AF_INET, socket.SOCK_DGRAM)
+    hint.bind((root_address, 0))
+    hint.setblocking(False)
+    cleanup.callback(hint.close)
+    hint_endpoint = f"{root_address}/{hint.getsockname()[1]}"
+    config = {
+        "physical": {f"{blocked}/{bits}": {"blacklist": True}},
+        "virtual": {stock_id: {"blacklist": [f"{remote}/{bits}"], "try": [f"{remote}/{PORT}", hint_endpoint]}},
+        "settings": {
+            "bind": [local, blocked, refused],
+            "interfacePrefixBlacklist": ["denied"],
+            "allowSecondaryPort": False,
+            "portMappingEnabled": False,
+            "allowTcpFallbackRelay": False,
+        },
+    }
+    config_file = rust.home / "local.conf"
+    config_file.write_text(json.dumps(config), encoding="utf-8")
+    rust.start(cleanup, args.rusttierd)
+    info = {node: until(f"{node.label} management API", lambda: node.request("info")) for node in (rust, stock, root)}
+    settings = info[rust]["config"]["settings"]
+    if settings["listeningOn"] != [f"{local}/{PORT}"]:
+        raise RuntimeError(f"unexpected underlay bindings after applying exclusions: {settings['listeningOn']}")
+    for node in (rust, stock):
+        until(f"{node.label} path to the Moon", lambda: preferred_path(node, moon_id))
+
+    network = f"ff0a{moon_id}01"
+    root.join(network)
+    rust_addresses = overlay_addresses(rust.join(network))
+    stock_addresses = overlay_addresses(stock.join(network))
+    until("Rust through the Moon", lambda: ping(rust, stock_addresses[4]))
+    until("stock through the Moon", lambda: ping(stock, rust_addresses[4]))
+
+    def received_hint():
+        ping(rust, stock_addresses[4])
+        try:
+            packet, sender = hint.recvfrom(65536)
+        except BlockingIOError:
+            return False
+        return sender[0] == local and packet[8:13] == bytes.fromhex(stock_id)
+
+    until("native probe to the configured peer hint", received_hint)
+    if (preferred_path(rust, stock_id) or "").startswith(f"{remote}/"):
+        raise RuntimeError("the node retained a blacklisted direct path")
+    tcp_round_trip(rust, stock, stock_addresses[4])
+    print(f"IPv{args.underlay_family} interface and prefix filters, peer blacklist, and the native hint probe passed", flush=True)
+
+    stop(rust.process)
+    config["virtual"].clear()
+    config_file.write_text(json.dumps(config), encoding="utf-8")
+    rust.start(cleanup, args.rusttierd)
+    until("restarted daemon", lambda: rust.request("info"))
+    until("restored overlay after clearing peer policy", lambda: ping(rust, stock_addresses[4]))
+    until("direct path after clearing peer policy",
+          lambda: (preferred_path(rust, stock_id) or "").startswith(f"{remote}/"))
+    print("Removing the per-peer blacklist restored the direct path", flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -554,6 +623,12 @@ def test(directory, args, cleanup, nodes):
 
     additional_addresses = ("10.249.20.1",) if args.port_mapping else ()
     moon_id = install_moon(directory, idtool, root, (rust, stock), root_address, additional_addresses)
+    if args.path_policy:
+        public = stock.home / "identity.public"
+        secret = stock.home / "identity.secret"
+        run(idtool, "generate", secret, public)
+        secret.chmod(0o600)
+        stock_id = public.read_text(encoding="ascii").split(":", 1)[0]
     cached_network = (
         install_cached_network(idtool, root, rust, stock, exit_routes=args.exit_node and not args.ip_port)
         if args.exit_node or args.ip_port else None
@@ -568,6 +643,9 @@ def test(directory, args, cleanup, nodes):
         return
     if args.ip_port:
         test_ip_port(args, cleanup, rust, stock, root, cached_network, stock_namespace, rust_address)
+        return
+    if args.path_policy:
+        test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id)
         return
     rust.start(cleanup, args.rusttierd)
     info = {node: until(f"{node.home.name} management API", lambda: node.request("info"))
@@ -624,10 +702,13 @@ def main():
     scenario.add_argument("--port-mapping", choices=("nat-pmp", "upnp", "upnp-permanent"),
                           help="test a port mapping protocol and direct packet delivery")
     scenario.add_argument("--ip-port", type=Path, help="test the caller-owned L3 TUN example")
+    scenario.add_argument("--path-policy", action="store_true", help="test physical path filtering and peer hints")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if (args.tcp_relay or args.port_mapping) and (args.underlay_family != 4 or args.exit_node):
         parser.error("--tcp-relay and --port-mapping run separate tests over an IPv4 underlay")
+    if args.path_policy and args.exit_node:
+        parser.error("--path-policy runs a separate test")
     if not args.isolated:
         return subprocess.call(["unshare", "-Urn", sys.executable, __file__, "--isolated", *sys.argv[1:]])
 

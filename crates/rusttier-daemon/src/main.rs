@@ -31,8 +31,8 @@ struct Options {
     #[arg(short, long)]
     port: Option<u16>,
     /// Local IPv4 or IPv6 address. An unspecified address enables discovery of underlay interfaces.
-    #[arg(long, default_value = "0.0.0.0")]
-    bind: IpAddr,
+    #[arg(long)]
+    bind: Option<IpAddr>,
     /// Run the node without creating Linux TAP interfaces.
     #[arg(long)]
     headless: bool,
@@ -50,8 +50,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let store = DirectoryStateStore::open(&options.state_dir)?;
     let policies = policy::NetworkPolicies::open(&options.state_dir)?;
-    let settings = config::Settings::load(&options.state_dir)
+    let local_config = config::LocalConfig::load(&options.state_dir)
         .map_err(|error| format!("could not read local.conf: {error}"))?;
+    let underlay = local_config.underlay(options.bind)?;
+    let settings = &local_config.settings;
     let relay = settings.relay()?;
     let port_path = options.state_dir.join(PORT_FILE);
     match fs::remove_file(&port_path) {
@@ -62,7 +64,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let taps = tap::TapStates::default();
     let (interfaces, transport, transport_status) = wire::Interfaces::bind(
-        options.bind,
+        underlay,
         options.port.or(settings.primary_port).unwrap_or(9993),
         taps.clone(),
         relay,
