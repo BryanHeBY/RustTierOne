@@ -1066,6 +1066,120 @@ def mapping_lan(namespace):
     run(*namespace.prefix, "ip", "route", "add", "default", "via", "10.249.20.1")
 
 
+def rendezvous_gateway(cleanup, client, label, inside, public, public_port, moon, remote, remote_port):
+    gateway = NetworkNamespace(cleanup, label, public)
+    wan = f"node-{label}"
+    router = str(ipaddress.IPv4Address(inside) - 1)
+    run(*gateway.prefix, "ip", "link", "add", "inside", "type", "veth", "peer", "name", "node-link",
+        "netns", str(client.pid))
+    assign_underlay(gateway.prefix, "inside", router)
+    assign_underlay(client.prefix, "node-link", inside)
+    run(*gateway.prefix, "ip", "link", "set", "inside", "up")
+    run(*client.prefix, "ip", "link", "set", "node-link", "up")
+    run(*client.prefix, "ip", "route", "add", "default", "via", router)
+    run(*gateway.prefix, "sysctl", "-qw", "net.ipv4.ip_forward=1")
+    run(*gateway.prefix, "nft", "-f", "-", input=f"""
+    table ip rendezvous {{
+        counter probe_in {{ }}
+        counter probe_out {{ }}
+        chain observe {{
+            type filter hook prerouting priority raw;
+            iifname "inside" ip daddr {remote} ip ttl 2 udp dport {remote_port} udp length 12 counter name probe_in
+        }}
+        chain translate {{
+            type nat hook postrouting priority srcnat;
+            oifname "{wan}" ip saddr {inside} meta l4proto udp snat to {public}:{public_port}
+        }}
+        chain direct {{
+            ip ttl 1 udp dport {remote_port} udp length 12 accept
+        }}
+        chain forward {{
+            type filter hook forward priority filter; policy drop;
+            iifname "inside" oifname "{wan}" ip daddr {remote} jump direct
+            iifname "inside" oifname "{wan}" ip daddr {remote} drop
+            ct state established,related accept
+            iifname "inside" oifname "{wan}" ip daddr {moon} meta l4proto udp accept
+        }}
+        chain translated_probes {{
+            type filter hook postrouting priority srcnat + 1;
+            oifname "{wan}" ip saddr {public} ip daddr {remote} ip ttl 1 udp sport {public_port} udp dport {remote_port} udp length 12 counter name probe_out
+        }}
+        chain inbound {{
+            type filter hook input priority filter; policy drop;
+        }}
+    }}
+    """)
+    return gateway
+
+
+def test_nat_rendezvous(args, cleanup, root, rust, stock, moon, moon_address, externals, clients):
+    ports = [41040, 41041]
+    gateways = [
+        rendezvous_gateway(cleanup, client, f"nat{idx}", f"10.249.{20 + idx}.2", externals[idx],
+                           ports[idx], moon_address, externals[1 - idx], ports[1 - idx])
+        for idx, client in enumerate(clients)
+    ]
+    for node, binary in ((root, args.upstream), (rust, args.rusttierd), (stock, args.upstream)):
+        config = {"settings": {"allowSecondaryPort": False, "allowTcpFallbackRelay": False,
+                               "portMappingEnabled": False}}
+        (node.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
+        node.start(cleanup, binary)
+        until(f"{node.label} NAT test management API", lambda: node.request("info"))
+
+    network = f"ff0a{moon}01"
+    root.join(network)
+    members = [rust, stock]
+    endpoints = [f"{address}/{port}" for address, port in zip(externals, ports)]
+    nodes = [node.request("info")["address"] for node in members]
+    for node_id, endpoint in zip(nodes, endpoints):
+        until(f"Moon sees {endpoint} for {node_id}", lambda: preferred_path(root, node_id) == endpoint)
+    networks = [node.join(network) for node in members]
+    ips = [overlay_addresses(config) for config in networks]
+    # Prepare unicast traffic while the gateways still force ordinary packets through the Moon.
+    for idx, node in enumerate(members):
+        run(*node.prefix, "ip", "neigh", "replace", ips[1 - idx][4], "lladdr", networks[1 - idx]["mac"],
+            "nud", "permanent", "dev", networks[idx]["portDeviceName"])
+
+    def received_probe(gateway, name):
+        result = run(*gateway.prefix, "nft", "-j", "list", "counter", "ip", "rendezvous", name)
+        return next(entry["counter"]["packets"] for entry in json.loads(result.stdout)["nftables"]
+                    if "counter" in entry)
+
+    def paths():
+        return [preferred_path(node, nodes[1 - idx]) for idx, node in enumerate(members)]
+
+    def probes():
+        return [(received_probe(gateway, "probe_in"), received_probe(gateway, "probe_out"))
+                for gateway in gateways]
+
+    def introduced():
+        for idx, node in enumerate(members):
+            ping(node, ips[1 - idx][4])
+        return all(inside and outside for inside, outside in probes())
+
+    try:
+        until("Moon introductions and low-TTL probes", introduced, seconds=65)
+    except RuntimeError as error:
+        raise RuntimeError(f"{error}. Direct paths {paths()!r}, probe counters {probes()!r}") from error
+    print("Both NAT gateways recorded the rendezvous probes at TTL 2 inbound and TTL 1 outbound", flush=True)
+    for gateway in gateways:
+        run(*gateway.prefix, "nft", "add", "rule", "ip", "rendezvous", "direct", "meta", "l4proto", "udp", "accept")
+
+    def discovered():
+        for idx, node in enumerate(members):
+            ping(node, ips[1 - idx][4])
+        return paths() == endpoints[::-1]
+
+    until("direct paths between the two translated WAN endpoints", discovered, seconds=45)
+    stop(root.process)
+    for idx, node in enumerate(members):
+        for family in (4, 6):
+            target = ips[1 - idx][family]
+            until(f"direct IPv{family} traffic from {node.label}", lambda: ping(node, target))
+            tcp_round_trip(node, members[1 - idx], target, expected_peer=ips[idx][family])
+    print("Both clients exchanged IPv4 and IPv6 TCP directly between translated ports after the Moon stopped", flush=True)
+
+
 def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     import mapping_gateway
 
@@ -3367,8 +3481,8 @@ def test(directory, args, cleanup, nodes):
     ip("link", "add", "underlay", "type", "bridge")
     assign_underlay((), "underlay", root_address)
     ip("link", "set", "underlay", "up")
-    rust_namespace = NetworkNamespace(cleanup, "rust", None if args.port_mapping else rust_address)
-    stock_namespace = NetworkNamespace(cleanup, "stock", stock_address)
+    rust_namespace = NetworkNamespace(cleanup, "rust", None if args.port_mapping or args.nat_rendezvous else rust_address)
+    stock_namespace = NetworkNamespace(cleanup, "stock", None if args.nat_rendezvous else stock_address)
     if args.port_mapping:
         mapping_lan(rust_namespace)
     root = Node(directory / "moon", stock_cli)
@@ -3463,6 +3577,10 @@ def test(directory, args, cleanup, nodes):
     additional_addresses = ("10.249.20.1",) if args.port_mapping else ()
     moon_id = install_moon(directory, args.rusttier_idtool or idtool, root,
                            (node for node in nodes if node is not root), root_address, additional_addresses)
+    if args.nat_rendezvous:
+        test_nat_rendezvous(args, cleanup, root, rust, stock, moon_id, root_address,
+                            (rust_address, stock_address), (rust_namespace, stock_namespace))
+        return
     if args.sso_controller:
         test_sso_challenges(args, cleanup, root, rust, stock, moon_id, root_address)
         return
@@ -3636,6 +3754,8 @@ def main():
     scenario.add_argument("--tcp-relay", type=Path, help="test forced and automatic fallback using an upstream tcp-proxy executable")
     scenario.add_argument("--port-mapping", choices=("nat-pmp", "upnp", "upnp-permanent"),
                           help="test a port mapping protocol and direct packet delivery")
+    scenario.add_argument("--nat-rendezvous", action="store_true",
+                          help="test Moon introductions and direct paths across two independent NAT gateways")
     scenario.add_argument("--ip-port", type=Path, help="test the caller-owned L3 TUN example")
     scenario.add_argument("--path-policy", action="store_true", help="test physical path filtering and peer hints")
     scenario.add_argument("--physical-paths", action="store_true",
@@ -3697,11 +3817,11 @@ def main():
         parser.error("--host-addresses requires --ip-port")
     if args.ip_port_controller and (not args.ip_port or args.underlay_family != 4 or args.exit_node):
         parser.error("--ip-port-controller requires --ip-port and an IPv4 underlay")
-    if (args.tcp_relay or args.port_mapping or args.bonding or args.bonding_custom or args.bonding_reload
+    if (args.tcp_relay or args.port_mapping or args.nat_rendezvous or args.bonding or args.bonding_custom or args.bonding_reload
         or args.bonding_policy or args.bonding_quality or args.bonding_loss) and (
         args.underlay_family != 4 or args.exit_node
     ):
-        parser.error("relay, port mapping, and bonding scenarios require an IPv4 underlay and run separately")
+        parser.error("relay, NAT, port mapping, and bonding scenarios require an IPv4 underlay and run separately")
     if args.path_policy and args.exit_node:
         parser.error("--path-policy runs a separate test")
     if args.diagnostics and args.exit_node:
