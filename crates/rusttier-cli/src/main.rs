@@ -319,10 +319,8 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             Method::POST,
             format!("/bond/setmtu/{mtu}/{interface}/{address}"),
         ),
-        Command::ListNetworks => (Method::GET, "/network".into()),
-        Command::Network { id } | Command::Get { id, .. } => {
-            (Method::GET, format!("/network/{id}"))
-        }
+        Command::ListNetworks | Command::Get { .. } => (Method::GET, "/network".into()),
+        Command::Network { id } => (Method::GET, format!("/network/{id}")),
         Command::Join { id } | Command::Set { id, .. } => (Method::POST, format!("/network/{id}")),
         Command::Leave { id } => (Method::DELETE, format!("/network/{id}")),
         Command::ListMoons => (Method::GET, "/moon".into()),
@@ -357,7 +355,12 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     let response =
         tokio::time::timeout(Duration::from_secs(10), response_bytes(&client, request)).await??;
     let response = serde_json::from_slice(&response)?;
-    print_response(&mut io::stdout().lock(), command, options.json, &response)?;
+    let mut out = io::stdout().lock();
+    if let Command::Get { id, property } = command {
+        print_network_property(&mut out, &response, &id, &property, options.json)?;
+    } else {
+        print_response(&mut out, command, options.json, &response)?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -504,20 +507,6 @@ fn print_response(
     json: bool,
     response: &Value,
 ) -> Result<(), Box<dyn Error>> {
-    let response = match &command {
-        Command::Get { property, .. } => {
-            if matches!(
-                property.as_str(),
-                "ip" | "ip4" | "ip6" | "ip6plane" | "ip6prefix"
-            ) {
-                return print_addresses(out, response, property, json);
-            }
-            response
-                .get(property)
-                .ok_or_else(|| format!("unknown network property {property}"))?
-        }
-        _ => response,
-    };
     if matches!(command, Command::Orbit { .. }) && response.get("id").is_none() {
         return Err("Moon definition unavailable; provide a seed or install a .moon file".into());
     }
@@ -642,19 +631,13 @@ fn print_response(
             }
         }
         Command::Deorbit { id } => writeln!(out, "Deorbited Moon {id}")?,
-        Command::Get { .. } => {
-            if response.is_string() {
-                writeln!(out, "{}", field(response))?;
-            } else {
-                writeln!(out, "{response}")?;
-            }
-        }
         Command::Leave { .. } => writeln!(out, "200 leave OK")?,
         Command::ApiPath(_)
         | Command::Dump { .. }
         | Command::Peer { .. }
         | Command::Bond(BondCommand::Show { .. })
         | Command::Network { .. }
+        | Command::Get { .. }
         | Command::Set { .. }
         | Command::ListMoons
         | Command::Moon { .. } => unreachable!(),
@@ -738,6 +721,48 @@ fn print_peers(out: &mut impl Write, response: &Value, pretty: bool) -> io::Resu
             out,
             "TCP relay active. Check whether outbound UDP is blocked."
         )?;
+    }
+    Ok(())
+}
+
+fn print_network_property(
+    out: &mut impl Write,
+    networks: &Value,
+    id: &str,
+    property: &str,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    let network = networks
+        .as_array()
+        .ok_or("expected a network list")?
+        .iter()
+        .find(|network| network["id"].as_str() == Some(id));
+    let Some(network) = network else {
+        let message = "unknown network ID, check that you are a member of the network";
+        if json {
+            return Err(message.into());
+        }
+        // The original text command reports this diagnostic after a successful /network request.
+        eprintln!("{message}");
+        return Ok(());
+    };
+    if matches!(property, "ip" | "ip4" | "ip6" | "ip6plane" | "ip6prefix") {
+        return print_addresses(out, network, property, json);
+    }
+
+    let value = network.get(property);
+    if json {
+        let value = value.ok_or_else(|| format!("unknown network property {property}"))?;
+        serde_json::to_writer_pretty(&mut *out, value)?;
+        writeln!(out)?;
+    } else {
+        match value {
+            Some(Value::Bool(value)) => writeln!(out, "{}", u8::from(*value))?,
+            Some(Value::Number(value)) => writeln!(out, "{value}")?,
+            Some(Value::String(text)) if text.is_empty() => writeln!(out)?,
+            Some(value @ Value::String(text)) if text != "-" => writeln!(out, "{}", field(value))?,
+            _ => writeln!(out, "error, unknown property name")?,
+        }
     }
     Ok(())
 }

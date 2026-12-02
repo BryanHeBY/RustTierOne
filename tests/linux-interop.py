@@ -2476,6 +2476,18 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info):
         for cli in (native, rust_cli):
             if run(*cli, "get", network, "mtu").stdout.strip() != expected_mtu:
                 raise RuntimeError(f"{node.label} CLI did not return its MTU as a network property")
+        for property in ("name", "assignedAddresses", "nonexistent-property"):
+            commands = [run(*cli, "get", network, property) for cli in (native, rust_cli)]
+            if (commands[0].stdout, commands[0].stderr) != (commands[1].stdout, commands[1].stderr):
+                raise RuntimeError(f"{node.label} CLI output differs for property {property}")
+        unjoined = "0000000000000001"
+        for cli in (native, rust_cli):
+            result = run(*cli, "get", unjoined, "mtu")
+            if result.stdout or result.stderr != "unknown network ID, check that you are a member of the network\n":
+                raise RuntimeError(f"{node.label} CLI did not report the missing network")
+        structured = json.loads(run(*rust_cli, "get", network, "assignedAddresses", "-j").stdout)
+        if structured != port["assignedAddresses"]:
+            raise RuntimeError(f"{node.label} CLI lost the structured property in JSON mode")
 
         for invalid in (("allowManaged",), ("allowManaged=true", "false"), ("allowManaged", "maybe")):
             if run(*rust_cli, "set", network, *invalid, check=False).returncode == 0:
@@ -2484,14 +2496,18 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info):
         device = port["portDeviceName"]
         until(f"{node.label} to remove managed addresses",
               lambda: set(assigned).isdisjoint(interface_addresses(node, device)))
-        if run(*native, "get", network, "allowManaged").stdout.strip() != "0":
-            raise RuntimeError(f"{node.label} rejected the split set syntax")
+        for cli in (native, rust_cli):
+            if run(*cli, "get", network, "allowManaged").stdout != "0\n":
+                raise RuntimeError(f"{node.label} CLI did not report the disabled setting as 0")
+        if json.loads(run(*rust_cli, "get", network, "allowManaged", "-j").stdout) is not False:
+            raise RuntimeError(f"{node.label} CLI lost the boolean property in JSON mode")
         if not node.rust:
             # The pinned Linux TAP caches the old address list for one second.
             time.sleep(1.1)
         run(*rust_cli, "set", network, "allowManaged=true")
-        if run(*native, "get", network, "allowManaged").stdout.strip() != "1":
-            raise RuntimeError(f"{node.label} rejected the original joined set syntax")
+        for cli in (native, rust_cli):
+            if run(*cli, "get", network, "allowManaged").stdout != "1\n":
+                raise RuntimeError(f"{node.label} CLI did not report the enabled setting as 1")
         try:
             until(f"{node.label} to restore managed addresses",
                   lambda: set(assigned).issubset(interface_addresses(node, device)))
