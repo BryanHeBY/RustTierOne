@@ -123,9 +123,11 @@ extern "C" {
 
 using json = nlohmann::json;
 
+#ifdef ZT_NONFREE_CONTROLLER
 #include "../nonfree/controller/EmbeddedNetworkController.hpp"
 #include "../nonfree/controller/PostgreSQL.hpp"
 #include "../nonfree/controller/Redis.hpp"
+#endif
 #include "../osdep/EthernetTap.hpp"
 #ifdef __WINDOWS__
 #include "../osdep/WindowsEthernetTap.hpp"
@@ -830,11 +832,15 @@ class OneServiceImpl : public OneService {
 	const std::string _homePath;
 	std::string _authToken;
 	std::string _metricsToken;
+#ifdef ZT_NONFREE_CONTROLLER
 	std::string _controllerDbPath;
+#endif
 	const std::string _networksPath;
 	const std::string _moonsPath;
 
+#ifdef ZT_NONFREE_CONTROLLER
 	EmbeddedNetworkController* _controller;
+#endif
 	Phy<OneServiceImpl*> _phy;
 	Node* _node;
 	bool _updateAutoApply;
@@ -936,8 +942,10 @@ class OneServiceImpl : public OneService {
 	volatile bool _run;
 	Mutex _run_m;
 
+#ifdef ZT_NONFREE_CONTROLLER
 	RedisConfig* _rc;
 	std::string _ssoRedirectURL;
+#endif
 
 #ifdef ZT_OPENTELEMETRY_ENABLED
 
@@ -950,10 +958,14 @@ class OneServiceImpl : public OneService {
 
 	OneServiceImpl(const char* hp, unsigned int port)
 		: _homePath((hp) ? hp : ".")
+#ifdef ZT_NONFREE_CONTROLLER
 		, _controllerDbPath(_homePath + ZT_PATH_SEPARATOR_S "controller.d")
+#endif
 		, _networksPath(_homePath + ZT_PATH_SEPARATOR_S "networks.d")
 		, _moonsPath(_homePath + ZT_PATH_SEPARATOR_S "moons.d")
+#ifdef ZT_NONFREE_CONTROLLER
 		, _controller((EmbeddedNetworkController*)0)
+#endif
 		, _phy(this, false, true)
 		, _node((Node*)0)
 		, _updateAutoApply(false)
@@ -986,8 +998,10 @@ class OneServiceImpl : public OneService {
 		, _vaultPath("cubbyhole/zerotier")
 #endif
 		, _run(true)
+#ifdef ZT_NONFREE_CONTROLLER
 		, _rc(NULL)
 		, _ssoRedirectURL()
+#endif
 #ifdef ZT_OPENTELEMETRY_ENABLED
 		, _traceProvider(nullptr)
 		, _exporterEndpoint()
@@ -1042,8 +1056,10 @@ class OneServiceImpl : public OneService {
 #ifdef ZT_USE_MINIUPNPC
 		delete _portMapper;
 #endif
+#ifdef ZT_NONFREE_CONTROLLER
 		delete _controller;
 		delete _rc;
+#endif
 	}
 
 	void setUpMultithreading()
@@ -1594,6 +1610,7 @@ class OneServiceImpl : public OneService {
 
 		json& settings = lc["settings"];
 		if (settings.is_object()) {
+#ifdef ZT_NONFREE_CONTROLLER
 			// Allow controller DB path to be put somewhere else
 			const std::string cdbp(OSUtils::jsonString(settings["controllerDbPath"], ""));
 			if (cdbp.length() > 0)
@@ -1611,6 +1628,7 @@ class OneServiceImpl : public OneService {
 				_rc->password = OSUtils::jsonString(redis["password"], "");
 				_rc->clusterMode = OSUtils::jsonBool(redis["clusterMode"], false);
 			}
+#endif
 #endif
 
 #ifdef ZT_OPENTELEMETRY_ENABLED
