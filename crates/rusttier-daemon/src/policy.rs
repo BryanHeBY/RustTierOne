@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -148,6 +148,68 @@ fn parse_whitelist(value: &str) -> io::Result<Vec<IpNet>> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid allowManaged CIDR list"))
 }
 
+fn policy_path(directory: &Path, id: u64) -> PathBuf {
+    directory.join(format!("{id:016x}.local.conf"))
+}
+
+fn saved_policy_paths(directory: &Path) -> io::Result<HashMap<u64, Vec<PathBuf>>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error),
+    };
+    let mut by_network = HashMap::<u64, Vec<PathBuf>>::new();
+    for entry in entries {
+        let entry = entry?;
+        let filename = entry.file_name();
+        if let Some(stem) = filename
+            .to_str()
+            .and_then(|name| name.strip_suffix(".local.conf"))
+            && stem.len() == 16
+            && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && let Ok(id) = u64::from_str_radix(stem, 16)
+        {
+            by_network.entry(id).or_default().push(entry.path());
+        }
+    }
+    for (&id, paths) in &mut by_network {
+        let canonical = policy_path(directory, id);
+        paths.sort_unstable_by(|a, b| (a != &canonical, a).cmp(&(b != &canonical, b)));
+    }
+    Ok(by_network)
+}
+
+fn remove_policy_files(
+    directory: &Path,
+    paths: impl IntoIterator<Item = PathBuf>,
+    keep: Option<&Path>,
+) -> io::Result<()> {
+    let keep = keep.map(fs::symlink_metadata).transpose()?;
+    let mut removed = false;
+    for path in paths {
+        if let Some(keep) = &keep {
+            match fs::symlink_metadata(&path) {
+                // Both names can address the replacement on a case-insensitive filesystem.
+                Ok(metadata) if metadata.dev() == keep.dev() && metadata.ino() == keep.ino() => {
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        match fs::remove_file(path) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if removed {
+        fs::File::open(directory)?.sync_all()?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct NetworkPolicies {
     directory: Arc<PathBuf>,
@@ -158,36 +220,20 @@ impl NetworkPolicies {
     pub fn open(state: &Path) -> io::Result<Self> {
         let directory = state.join("networks.d");
         let mut policies = HashMap::new();
-        match fs::read_dir(&directory) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry?;
-                    let filename = entry.file_name();
-                    if let Some(stem) = filename
-                        .to_str()
-                        .and_then(|name| name.strip_suffix(".local.conf"))
-                        && stem.len() == 16
-                        && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        && let Ok(id) = u64::from_str_radix(stem, 16)
-                    {
-                        let path = entry.path();
-                        let policy = read_policy(&path).unwrap_or_else(|error| {
-                            eprintln!(
-                                "rusttierd disabled managed settings for {id:016x}: {}: {error}",
-                                path.display()
-                            );
-                            NetworkPolicy {
-                                managed: false,
-                                load_failed: true,
-                                ..NetworkPolicy::default()
-                            }
-                        });
-                        policies.insert(id, policy);
-                    }
+        for (id, paths) in saved_policy_paths(&directory)? {
+            let path = &paths[0];
+            let policy = read_policy(path).unwrap_or_else(|error| {
+                eprintln!(
+                    "rusttierd disabled managed settings for {id:016x}: {}: {error}",
+                    path.display()
+                );
+                NetworkPolicy {
+                    managed: false,
+                    load_failed: true,
+                    ..NetworkPolicy::default()
                 }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            });
+            policies.insert(id, policy);
         }
         Ok(Self {
             directory: Arc::new(directory),
@@ -213,9 +259,13 @@ impl NetworkPolicies {
             return Ok(());
         }
         let previous = self.get(network);
-        let path = self.path(network);
+        let path = policy_path(&self.directory, network);
+        let files = saved_policy_paths(&self.directory)?
+            .remove(&network)
+            .unwrap_or_default();
+        let source = files.first().unwrap_or(&path);
         let current = if previous.load_failed {
-            read_policy(&path)?
+            read_policy(source)?
         } else {
             previous.clone()
         };
@@ -226,12 +276,16 @@ impl NetworkPolicies {
         next.global = update.allow_global.unwrap_or(current.global);
         next.default_route = update.allow_default.unwrap_or(current.default_route);
         next.dns = update.allow_dns.unwrap_or(current.dns);
-        if next != current {
+        if next != current || source != &path {
             fs::DirBuilder::new()
                 .mode(0o700)
                 .recursive(true)
                 .create(self.directory.as_ref())?;
             super::write_private(&path, next.serialize().as_bytes())?;
+        }
+        if files.iter().any(|file| file != &path) {
+            let alternates = files.into_iter().filter(|file| file != &path);
+            remove_policy_files(&self.directory, alternates, Some(&path))?;
         }
         if next != previous {
             self.policies.send_modify(|policies| {
@@ -242,24 +296,95 @@ impl NetworkPolicies {
     }
 
     pub fn remove(&self, network: u64) -> io::Result<()> {
-        match fs::remove_file(self.path(network)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        if let Some(files) = saved_policy_paths(&self.directory)?.remove(&network) {
+            // Remove fallback names before the preferred file.
+            remove_policy_files(&self.directory, files.into_iter().rev(), None)?;
         }
         self.policies
             .send_if_modified(|policies| policies.remove(&network).is_some());
         Ok(())
-    }
-
-    fn path(&self, network: u64) -> PathBuf {
-        self.directory.join(format!("{network:016x}.local.conf"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_updates_and_leave_retire_alternate_filenames() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join("networks.d");
+        fs::create_dir(&directory).unwrap();
+        let id = 0x0123456789abcdef;
+        let canonical = directory.join("0123456789abcdef.local.conf");
+        let uppercase = directory.join("0123456789ABCDEF.local.conf");
+        let mixed = directory.join("0123456789ABcdef.local.conf");
+        let backup = directory.join("0123456789ABCDEF.local.conf.bak");
+        fs::write(&uppercase, "allowManaged=10.0.0.0/8\n").unwrap();
+        fs::write(&backup, "original backup").unwrap();
+        let distinct_names = !canonical.exists();
+        let policies = NetworkPolicies::open(home.path()).unwrap();
+        assert!(!policies.get(id).allows("192.168.0.0/16".parse().unwrap()));
+
+        policies
+            .update(
+                id,
+                PolicyUpdate {
+                    allow_dns: Some(true),
+                    ..PolicyUpdate::default()
+                },
+            )
+            .unwrap();
+        assert!(canonical.is_file());
+        if distinct_names {
+            assert!(!uppercase.exists());
+            fs::write(&mixed, "allowManaged=0\n").unwrap();
+        }
+        let reopened = NetworkPolicies::open(home.path()).unwrap();
+        let loaded = reopened.get(id);
+        assert!(loaded.dns);
+        assert!(loaded.allows("10.12.34.56/32".parse().unwrap()));
+
+        reopened.remove(id).unwrap();
+        assert!(!canonical.exists() && !uppercase.exists() && !mixed.exists());
+        assert_eq!(
+            NetworkPolicies::open(home.path()).unwrap().get(id),
+            NetworkPolicy::default()
+        );
+        assert_eq!(fs::read_to_string(backup).unwrap(), "original backup");
+    }
+
+    #[test]
+    fn update_recovers_a_repaired_alternate_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join("networks.d");
+        fs::create_dir(&directory).unwrap();
+        let id = 0x0123456789abcdef;
+        let canonical = directory.join("0123456789abcdef.local.conf");
+        let alternate = directory.join("0123456789ABCDEF.local.conf");
+        fs::write(&alternate, "allowManaged=10.0.0.0/99\n").unwrap();
+        let distinct_names = !canonical.exists();
+        let policies = NetworkPolicies::open(home.path()).unwrap();
+        assert!(policies.get(id).load_failed);
+        fs::write(&alternate, "allowManaged=10.0.0.0/8\n").unwrap();
+        policies
+            .update(
+                id,
+                PolicyUpdate {
+                    allow_managed: Some(true),
+                    ..PolicyUpdate::default()
+                },
+            )
+            .unwrap();
+        let reopened = NetworkPolicies::open(home.path()).unwrap();
+        let loaded = reopened.get(id);
+        assert!(loaded.allows("10.12.34.56/32".parse().unwrap()));
+        assert!(!loaded.allows("192.168.0.0/16".parse().unwrap()));
+        assert!(canonical.is_file());
+        if distinct_names {
+            assert!(!alternate.exists());
+        }
+    }
 
     #[test]
     fn policy_gates_prefixes_and_persists_existing_allowlist() {
