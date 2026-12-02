@@ -20,4 +20,6 @@ Direct HELLO and ECHO probes consult the existing host path-check callback. Endp
 
 `ZT_RustTier_configureBonding` installs named profiles, interface definitions, and peer selections for one node before bonds form. The engine copies packet striping parameters into each bond, applies interface admission rules on broadcast and fallback paths, and can select a configured spare when a primary is unavailable.
 
+Round-robin counts the first packet after a link rotation and excludes peer status queries from the stripe counter. Adaptive balancing treats default link capacities equally and retains a usable candidate before quality observations arrive. Balancing policies rebuild their path tables when a local socket is removed, and existing flows move to a surviving link. A peer without bonding enabled can keep a link eligible through ordinary traffic and keepalives.
+
 See [LICENSE.txt](LICENSE.txt) for the upstream license boundary and [LICENSE-MPL.txt](LICENSE-MPL.txt) for the core. Files under `ext/` retain their original terms and notices.

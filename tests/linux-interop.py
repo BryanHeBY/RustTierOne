@@ -4,6 +4,7 @@
 import argparse
 from contextlib import ExitStack
 import ipaddress
+from itertools import groupby
 import json
 from pathlib import Path
 import select
@@ -18,6 +19,97 @@ import time
 
 PORT = "9993"
 UPSTREAM_VERSION = "1.16.2"
+BOND_POLICY_CASES = ("broadcast", "balance-rr", "balance-xor", "balance-aware")
+BOND_TEST_PAYLOAD = """
+import random
+
+PAYLOAD_BASE = 384
+
+def payload(phase, sequence):
+    marker = phase.to_bytes(1, 'big') + sequence.to_bytes(2, 'big')
+    return marker + random.Random(marker).randbytes(PAYLOAD_BASE + sequence - len(marker))
+"""
+
+BOND_UDP_SERVER = BOND_TEST_PAYLOAD + """
+import socket
+import sys
+
+address, count, phases = sys.argv[1:]
+count = int(count)
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+    server.bind((address, 0))
+    server.settimeout(75)
+    print(server.getsockname()[1], flush=True)
+    for phase in range(int(phases)):
+        received = set()
+        while len(received) < count:
+            data, _ = server.recvfrom(2048)
+            seq = int.from_bytes(data[1:3], 'big')
+            if len(data) < 3 or seq >= count or data[0] < phase:
+                continue
+            if data != payload(phase, seq):
+                raise SystemExit(f'corrupted test packet {seq} in phase {phase}')
+            received.add(seq)
+        print(phase, flush=True)
+"""
+
+BOND_UDP_CLIENT = BOND_TEST_PAYLOAD + """
+import socket
+import sys
+import time
+
+address, port, flows, per_flow, phase = sys.argv[1:]
+port, flows, per_flow, phase = map(int, (port, flows, per_flow, phase))
+for flow in range(flows):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.bind(('0.0.0.0', 44000 + flow))
+        for seq in range(flow * per_flow, (flow + 1) * per_flow):
+            sender.sendto(payload(phase, seq), (address, port))
+            time.sleep(0.001)
+"""
+
+BOND_WIRE_CAPTURE = BOND_TEST_PAYLOAD + """
+import json
+import socket
+import struct
+import sys
+import time
+
+peer, port, count, duplicate, paths_json = sys.argv[1:]
+peer = bytes.fromhex(peer)
+port, count, duplicate = int(port), int(count), bool(int(duplicate))
+paths = {interface: socket.inet_aton(ip) for interface, ip in json.loads(paths_json).items()}
+expected = count * (len(paths) if duplicate else 1)
+seen = set()
+observed = []
+with socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3)) as capture:
+    deadline = time.monotonic() + 8
+    print('ready', flush=True)
+    while len(seen) < expected:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        capture.settimeout(remaining)
+        try:
+            packet, address = capture.recvfrom(65535)
+        except TimeoutError:
+            break
+        interface, protocol, direction = address[:3]
+        if direction != socket.PACKET_OUTGOING or protocol != 0x800 or interface not in paths:
+            continue
+        if packet[9] != socket.IPPROTO_UDP or packet[16:20] != paths[interface]:
+            continue
+        udp = (packet[0] & 15) * 4
+        destination, length = struct.unpack_from('!HH', packet, udp + 2)
+        zt = udp + 8
+        # Unfragmented encrypted FRAME overhead is 28 (header) + 10 (network and EtherType)
+        # + 20 (inner IPv4) + 8 (inner UDP). The test payloads have unique sizes.
+        seq = length - 8 - 66 - PAYLOAD_BASE
+        if destination == port and packet[zt+8:zt+13] == peer and 0 <= seq < count:
+            seen.add((interface, seq))
+            observed.append((interface, seq, packet[zt:zt+8].hex()))
+    print(json.dumps(observed), flush=True)
+"""
 
 TCP_SERVER = """
 import socket
@@ -777,6 +869,95 @@ def test_custom_bonding(rust, stock, other, info, rust_addresses, stock_addresse
           flush=True)
 
 
+def bond_server_line(process, label):
+    if not select.select([process.stdout], [], [], 12)[0] or not (line := process.stdout.readline()):
+        raise RuntimeError(f"{label} produced no reply")
+    return line.strip()
+
+
+def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, flows, per_flow, phase):
+    count = flows * per_flow
+    capture = subprocess.Popen(
+        [*rust.prefix, sys.executable, "-c", BOND_WIRE_CAPTURE, stock_id, PORT, str(count),
+         str(int(policy == "broadcast")), json.dumps(paths)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        if bond_server_line(capture, "wire capture") != "ready":
+            raise RuntimeError("wire capture did not start")
+        run(*rust.prefix, sys.executable, "-c", BOND_UDP_CLIENT, overlay, server_port,
+            str(flows), str(per_flow), str(phase))
+        data, _ = capture.communicate(timeout=10)
+        if capture.returncode != 0:
+            raise RuntimeError("wire capture failed")
+    finally:
+        stop(capture)
+
+    frames = [{} for _ in range(count)]
+    for interface, seq, packet_id in json.loads(data):
+        if interface in frames[seq]:
+            raise RuntimeError(f"sequence {seq} appeared twice on {interface}")
+        frames[seq][interface] = packet_id
+    copies = len(paths) if policy == "broadcast" else 1
+    if any(len(frame) != copies for frame in frames):
+        totals = {interface: sum(interface in frame for frame in frames) for interface in paths}
+        raise RuntimeError(f"{policy} wire packet counts do not match {count} payloads: {totals}")
+    if len(paths) == 1:
+        return
+    if policy == "broadcast":
+        if any(len(set(frame.values())) != 1 for frame in frames):
+            raise RuntimeError("broadcast links emitted different ZeroTier packet IDs for the same payload")
+        return
+
+    selected = [next(iter(frame)) for frame in frames]
+    if set(selected) != set(paths):
+        raise RuntimeError(f"{policy} sent all test payloads on a single physical link")
+    if policy == "balance-rr":
+        runs = [sum(1 for _ in group) for _, group in groupby(selected)]
+        if 64 not in runs[1:-1] or max(runs) > 64:
+            raise RuntimeError(f"expected 64 packets on each round-robin link, got runs of {runs}")
+    elif any(len(set(selected[index:index + per_flow])) != 1 for index in range(0, count, per_flow)):
+        raise RuntimeError(f"{policy} split a flow between physical links during steady traffic")
+
+
+def test_bond_policy(rust, stock, stock_id, overlay, policy):
+    paths = {"node-rust": "192.168.194.3", "backup-rust": "192.168.195.3"}
+
+    def bond_ready(interfaces):
+        peer = rust.request("bond", "show", stock_id)
+        if not peer or peer["bondingPolicyStr"] != policy or peer["numAliveLinks"] != len(interfaces):
+            return None
+        admitted = {path["ifname"] for path in peer["paths"]
+                    if path["eligible"] and (policy == "broadcast" or path["bonded"])}
+        return admitted == set(interfaces)
+
+    until(f"{policy} to admit both links", lambda: bond_ready(paths), seconds=40)
+    flows, per_flow = (1, 160) if policy in ("broadcast", "balance-rr") else (32, 5)
+    server = subprocess.Popen(
+        [*stock.prefix, sys.executable, "-c", BOND_UDP_SERVER, overlay, str(flows * per_flow), "2"],
+        stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        port = bond_server_line(server, "stock UDP receiver")
+        capture_bond_traffic(rust, stock_id, overlay, port, policy, paths, flows, per_flow, 0)
+        if bond_server_line(server, "stock UDP receiver") != "0":
+            raise RuntimeError("stock peer did not receive all initial payloads")
+        # Let the native 15-second nomination trial expire with the stock
+        # peer's multipath policy disabled and no overlay traffic in flight.
+        time.sleep(16)
+        if not bond_ready(paths):
+            raise RuntimeError(f"{policy} dropped a healthy link after the nomination trial")
+        run(*rust.prefix, "ip", "link", "set", "node-rust", "down")
+        paths.pop("node-rust")
+        until(f"{policy} to retire the failed link", lambda: bond_ready(paths), seconds=40)
+        capture_bond_traffic(rust, stock_id, overlay, port, policy, paths, flows, per_flow, 1)
+        if bond_server_line(server, "stock UDP receiver") != "1" or server.wait(timeout=5) != 0:
+            raise RuntimeError("stock peer did not receive all payloads on the surviving link")
+    finally:
+        stop(server)
+    print(f"{policy} used both physical links and delivered UDP traffic after loss of an interface", flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -808,16 +989,16 @@ def test(directory, args, cleanup, nodes):
     nodes.extend([root, rust, stock])
 
     other = None
-    if args.bonding or args.bonding_custom:
+    if args.bonding or args.bonding_custom or args.bonding_policy:
         ip("link", "add", "backup", "type", "bridge")
         ip("link", "set", "backup", "up")
         rust_namespace.attach("backup", "192.168.195.2", "backup")
         stock_namespace.attach("backup", "192.168.195.3", "backup")
-    if args.bonding:
+    if args.bonding or args.bonding_policy:
         (rust.home / "local.conf").write_text(json.dumps({"settings": {
             "allowSecondaryPort": False,
             "portMappingEnabled": False,
-            "defaultBondingPolicy": "active-backup",
+            "defaultBondingPolicy": args.bonding_policy or "active-backup",
         }}), encoding="utf-8")
     if args.bonding_custom:
         other_namespace = NetworkNamespace(cleanup, "other", "192.168.194.4")
@@ -882,6 +1063,9 @@ def test(directory, args, cleanup, nodes):
     if args.bonding:
         test_bonding(rust, stock, stock_cli, info[stock]["address"], addresses[rust], addresses[stock])
         return
+    if args.bonding_policy:
+        test_bond_policy(rust, stock, info[stock]["address"], addresses[stock][4], args.bonding_policy)
+        return
     if other:
         test_custom_bonding(rust, stock, other, info, addresses[rust], addresses[stock], network)
         return
@@ -925,12 +1109,14 @@ def main():
     scenario.add_argument("--bonding", action="store_true", help="test active-backup failover over two physical links")
     scenario.add_argument("--bonding-custom", action="store_true",
                           help="test named default and per-peer policies with configured interfaces")
+    scenario.add_argument("--bonding-policy", choices=BOND_POLICY_CASES,
+                          help="check the selected policy's wire traffic on both physical links")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if (args.tcp_relay or args.port_mapping or args.bonding or args.bonding_custom) and (
+    if (args.tcp_relay or args.port_mapping or args.bonding or args.bonding_custom or args.bonding_policy) and (
         args.underlay_family != 4 or args.exit_node
     ):
-        parser.error("--tcp-relay, --port-mapping, --bonding and --bonding-custom require an IPv4 underlay and run separately")
+        parser.error("relay, port mapping, and bonding scenarios require an IPv4 underlay and run separately")
     if args.path_policy and args.exit_node:
         parser.error("--path-policy runs a separate test")
     if not args.isolated:

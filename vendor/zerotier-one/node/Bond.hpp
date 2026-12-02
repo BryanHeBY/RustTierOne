@@ -739,18 +739,17 @@ class Bond {
 	 * @param flowId Flow ID
 	 * @return Pointer to suggested Path
 	 */
-	SharedPtr<Path> getAppropriatePath(int64_t now, int32_t flowId);
+	SharedPtr<Path> getAppropriatePath(int64_t now, int32_t flowId, bool advance);
 
 	/**
 	 * Creates a new flow record
 	 *
 	 * @param np Path over which flow shall be handled
 	 * @param flowId Flow ID
-	 * @param entropy A byte of entropy to be used by the bonding algorithm
 	 * @param now Current time
 	 * @return Pointer to newly-created Flow
 	 */
-	SharedPtr<Flow> createFlow(int pathIdx, int32_t flowId, unsigned char entropy, int64_t now);
+	SharedPtr<Flow> createFlow(int pathIdx, int32_t flowId, int64_t now);
 
 	/**
 	 * Removes flow records that are past a certain age limit.
@@ -766,9 +765,8 @@ class Bond {
 	 *
 	 * @param flow Flow to be assigned
 	 * @param now Current time
-	 * @param reassign Whether this flow is being re-assigned to another path
 	 */
-	bool assignFlowToBondedPath(SharedPtr<Flow>& flow, int64_t now, bool reassign);
+	bool assignFlowToBondedPath(SharedPtr<Flow>& flow, int64_t now);
 
 	/**
 	 * Determine whether a path change should occur given the remote peer's reported utility and our
@@ -1239,7 +1237,7 @@ class Bond {
 			, packetLossRatio(0)
 			, packetErrorRatio(0)
 			, relativeQuality(0)
-			, relativeLinkCapacity(0)
+			, relativeLinkCapacity(1)
 			, failoverScore(0)
 			, packetsReceivedSinceLastQoS(0)
 			, packetsIn(0)

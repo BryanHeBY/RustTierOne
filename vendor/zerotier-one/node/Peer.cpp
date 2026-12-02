@@ -258,12 +258,12 @@ void Peer::received(
 	}
 }
 
-SharedPtr<Path> Peer::getAppropriatePath(int64_t now, bool includeExpired, int32_t flowId)
+SharedPtr<Path> Peer::getAppropriatePath(int64_t now, bool includeExpired, int32_t flowId, bool advance)
 {
 	Mutex::Lock _l(_paths_m);
 	Mutex::Lock _lb(_bond_m);
 	if (_bond && _bond->isReady()) {
-		return _bond->getAppropriatePath(now, flowId);
+		return _bond->getAppropriatePath(now, flowId, advance);
 	}
 	unsigned int bestPath = ZT_MAX_PEER_NETWORK_PATHS;
 	/**

@@ -598,7 +598,7 @@ ZT_PeerList* Node::peers() const
 		p->role = RR->topology->role(pi->second->identity().address());
 
 		std::vector<SharedPtr<Path> > paths(pi->second->paths(_now));
-		SharedPtr<Path> bestp(pi->second->getAppropriatePath(_now, false));
+		SharedPtr<Path> bestp(pi->second->getAppropriatePath(_now, false, ZT_QOS_NO_FLOW, false));
 		p->pathCount = 0;
 		for (std::vector<SharedPtr<Path> >::iterator path(paths.begin()); path != paths.end(); ++path) {
 			if ((*path)->valid()) {
