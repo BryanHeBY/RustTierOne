@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Exercise RustTierOne and ZeroTier One 1.16.2 in private Linux network namespaces."""
+
+import argparse
+from contextlib import ExitStack
+import ipaddress
+import json
+from pathlib import Path
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+ROOT_IP = "192.168.194.1"
+RUST_IP = "192.168.194.2"
+UPSTREAM_IP = "192.168.194.3"
+PORT = "9993"
+UPSTREAM_VERSION = "1.16.2"
+
+TCP_SERVER = """
+import socket
+import sys
+
+address = sys.argv[1]
+family = socket.AF_INET6 if ':' in address else socket.AF_INET
+with socket.create_server((address, 0), family=family) as server:
+    server.settimeout(8)
+    print(server.getsockname()[1], flush=True)
+    connection, _ = server.accept()
+    with connection:
+        connection.settimeout(8)
+        with connection.makefile('rb') as stream:
+            connection.sendall(stream.read())
+"""
+
+TCP_CLIENT = """
+import socket
+import sys
+
+payload = bytes(range(256)) * 512
+with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=8) as connection:
+    connection.sendall(payload)
+    connection.shutdown(socket.SHUT_WR)
+    with connection.makefile('rb') as stream:
+        if stream.read() != payload:
+            raise SystemExit('TCP payload differed after the round trip')
+"""
+
+
+def run(*command, check=True, **options):
+    return subprocess.run(command, check=check, text=True, capture_output=True, timeout=10, **options)
+
+
+def until(description, query, seconds=25):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if result := query():
+            return result
+        time.sleep(0.1)
+    raise RuntimeError(f"timed out waiting for {description}")
+
+
+def stop(process):
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def ip(*args):
+    run("ip", *args)
+
+
+class NetworkNamespace:
+    def __init__(self, cleanup, label, address):
+        # Keep the namespace alive with a test-owned process. The PID also serves
+        # as the handle accepted by ip link and nsenter.
+        process = subprocess.Popen(
+            ["unshare", "--net", "sh", "-c", 'echo ready; exec sleep infinity'],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        cleanup.callback(stop, process)
+        with process.stdout as output:
+            if not select.select([output], [], [], 5)[0] or output.readline() != "ready\n":
+                raise RuntimeError(f"could not create the {label} network namespace")
+        host_end = f"host-{label}"
+        child_end = f"node-{label}"
+        ip("link", "add", host_end, "type", "veth", "peer", "name", child_end)
+        ip("link", "set", host_end, "master", "underlay")
+        ip("link", "set", host_end, "up")
+        ip("link", "set", child_end, "netns", str(process.pid))
+        self.prefix = ("nsenter", "--net", f"--target={process.pid}", "--")
+        run(*self.prefix, "ip", "link", "set", "lo", "up")
+        run(*self.prefix, "ip", "address", "add", f"{address}/24", "dev", child_end)
+        run(*self.prefix, "ip", "link", "set", child_end, "up")
+
+
+class Node:
+    def __init__(self, home, cli, prefix=(), rust=False):
+        self.home = home
+        self.home.mkdir()
+        self.cli = cli
+        self.prefix = prefix
+        self.rust = rust
+        if not rust:
+            config = {"settings": {
+                "allowSecondaryPort": False,
+                "allowTcpFallbackRelay": False,
+                "portMappingEnabled": False,
+            }}
+            (home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
+
+    def start(self, cleanup, binary, address):
+        args = ["-D", self.home, "--bind", address, "--port", PORT] if self.rust else ["-U", f"-p{PORT}", self.home]
+        log = self.home / "daemon.log"
+        with log.open("w") as output:
+            self.process = subprocess.Popen(
+                [*self.prefix, binary, *args], stdout=output, stderr=subprocess.STDOUT,
+            )
+        cleanup.callback(stop, self.process)
+
+    def command(self, *args, check=True):
+        return run(*self.prefix, self.cli, f"-D{self.home}", *args, check=check)
+
+    def request(self, *args):
+        if self.process.poll() is not None:
+            raise RuntimeError(f"{self.home.name} daemon exited with {self.process.returncode}")
+        result = self.command("-j", *args, check=False)
+        return json.loads(result.stdout) if result.returncode == 0 else None
+
+    def join(self, network):
+        self.command("join", network)
+
+        def active_port():
+            networks = self.request("listnetworks") or []
+            return next((entry for entry in networks if entry["nwid"] == network
+                         and entry["status"] == "OK" and entry["portDeviceName"] != "-"), None)
+
+        return until(f"{self.home.name} TAP", active_port)
+
+
+def install_moon(directory, idtool, root, peers):
+    secret = root.home / "identity.secret"
+    public = root.home / "identity.public"
+    run(idtool, "generate", secret, public)
+    moon = json.loads(run(idtool, "initmoon", public).stdout)
+    moon["roots"][0]["stableEndpoints"] = [f"{ROOT_IP}/{PORT}"]
+    config = directory / "moon.json"
+    config.write_text(json.dumps(moon), encoding="utf-8")
+    run(idtool, "genmoon", config, cwd=directory)
+    name = f"{int(moon['id'], 16):016x}.moon"
+    for node in (root, *peers):
+        moons = node.home / "moons.d"
+        moons.mkdir()
+        shutil.copyfile(directory / name, moons / name)
+    return moon["id"]
+
+
+def preferred_path(node, peer):
+    return next((path["address"] for entry in node.request("listpeers") or []
+                 if entry["address"] == peer for path in entry["paths"]
+                 if path.get("preferred")), None)
+
+
+def overlay_addresses(network):
+    addresses = map(ipaddress.ip_interface, network["assignedAddresses"])
+    return {address.version: str(address.ip) for address in addresses}
+
+
+def ping(source, destination):
+    version = ipaddress.ip_address(destination).version
+    return run(*source.prefix, "ping", f"-{version}", "-c1", "-W1", destination, check=False).returncode == 0
+
+
+def tcp_round_trip(source, destination, address):
+    server = subprocess.Popen([*destination.prefix, sys.executable, "-c", TCP_SERVER, address],
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        with server.stdout as output:
+            if not select.select([output], [], [], 5)[0] or not (port := output.readline().strip()):
+                raise RuntimeError(f"{destination.home.name} TCP listener did not start")
+        run(*source.prefix, sys.executable, "-c", TCP_CLIENT, address, port)
+        if server.wait(timeout=5) != 0:
+            raise RuntimeError(f"{destination.home.name} TCP listener failed")
+    finally:
+        stop(server)
+
+
+def test(directory, args, cleanup, nodes):
+    # Require a fresh parent namespace even if the private command-line flag was supplied manually.
+    links = json.loads(run("ip", "-j", "link", "show").stdout)
+    if [link["ifname"] for link in links] != ["lo"]:
+        raise RuntimeError("interop requires a fresh Linux network namespace")
+    if run(args.upstream, "-v").stdout.strip() != UPSTREAM_VERSION:
+        raise RuntimeError(f"expected a ZeroTier One {UPSTREAM_VERSION} binary")
+    stock_cli = directory / "zerotier-cli"
+    idtool = directory / "zerotier-idtool"
+    stock_cli.symlink_to(args.upstream)
+    idtool.symlink_to(args.upstream)
+
+    ip("link", "set", "lo", "up")
+    ip("link", "add", "underlay", "type", "bridge")
+    ip("address", "add", f"{ROOT_IP}/24", "dev", "underlay")
+    ip("link", "set", "underlay", "up")
+    rust_namespace = NetworkNamespace(cleanup, "rust", RUST_IP)
+    stock_namespace = NetworkNamespace(cleanup, "stock", UPSTREAM_IP)
+    root = Node(directory / "moon", stock_cli)
+    rust = Node(directory / "rust", args.rusttierctl, rust_namespace.prefix, rust=True)
+    stock = Node(directory / "stock", stock_cli, stock_namespace.prefix)
+    nodes.extend([root, rust, stock])
+
+    moon_id = install_moon(directory, idtool, root, (rust, stock))
+    root.start(cleanup, args.upstream, ROOT_IP)
+    rust.start(cleanup, args.rusttierd, RUST_IP)
+    stock.start(cleanup, args.upstream, UPSTREAM_IP)
+    info = {node: until(f"{node.home.name} management API", lambda: node.request("info"))
+            for node in nodes}
+    if any(status["version"] != UPSTREAM_VERSION for status in info.values()):
+        raise RuntimeError(f"all protocol cores must report {UPSTREAM_VERSION}")
+    if info[root]["address"] != moon_id:
+        raise RuntimeError("the root is not using the identity in the signed Moon")
+    for node in (rust, stock):
+        until(f"{node.home.name} path to Moon", lambda: preferred_path(node, moon_id))
+    print("Both clients reached the isolated Moon", flush=True)
+
+    # The pinned core assigns IPv4 and 6plane addresses without a controller.
+    network = f"ff0a{moon_id}01"
+    root.join(network)
+    ports = {node: node.join(network) for node in (rust, stock)}
+    addresses = {node: overlay_addresses(port) for node, port in ports.items()}
+    for version in (4, 6):
+        until(f"IPv{version} Rust to upstream", lambda: ping(rust, addresses[stock][version]))
+        until(f"IPv{version} upstream to Rust", lambda: ping(stock, addresses[rust][version]))
+    until("Rust direct path", lambda: (preferred_path(rust, info[stock]["address"]) or "").startswith(f"{UPSTREAM_IP}/"))
+    until("upstream direct path", lambda: (preferred_path(stock, info[rust]["address"]) or "").startswith(f"{RUST_IP}/"))
+    tcp_round_trip(rust, stock, addresses[stock][4])
+    tcp_round_trip(stock, rust, addresses[rust][6])
+    for node, port in ports.items():
+        node.command("leave", network)
+        until(f"{node.home.name} TAP cleanup", lambda: run(
+            *node.prefix, "ip", "link", "show", "dev", port["portDeviceName"], check=False,
+        ).returncode != 0)
+    print(f"RustTierOne and ZeroTier One {UPSTREAM_VERSION} passed direct IPv4/IPv6 ICMP, TCP round trips, and TAP cleanup")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--upstream", required=True, type=Path, help="ZeroTier One 1.16.2 executable")
+    parser.add_argument("--rusttierd", default=Path("target/debug/rusttierd"), type=Path)
+    parser.add_argument("--rusttierctl", default=Path("target/debug/rusttierctl"), type=Path)
+    parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not args.isolated:
+        return subprocess.call(["unshare", "-Urn", sys.executable, __file__, "--isolated", *sys.argv[1:]])
+
+    args.upstream = args.upstream.resolve(strict=True)
+    args.rusttierd = args.rusttierd.resolve(strict=True)
+    args.rusttierctl = args.rusttierctl.resolve(strict=True)
+    nodes = []
+    with tempfile.TemporaryDirectory(prefix="rusttier-interop-") as directory:
+        try:
+            with ExitStack() as cleanup:
+                test(Path(directory), args, cleanup, nodes)
+        except Exception as error:
+            if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+                print(error.stderr, file=sys.stderr, end="")
+            for node in nodes:
+                log = node.home / "daemon.log"
+                if log.exists():
+                    print(f"{node.home.name} daemon log:\n{log.read_text()}", file=sys.stderr)
+            raise
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

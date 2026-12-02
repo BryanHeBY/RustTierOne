@@ -36,6 +36,17 @@ Use `rusttierctl --help` for peer queries and membership commands. The ZeroTier 
 
 Run `cargo test -p rusttier-daemon kernel_tap_follows_authorized_membership -- --ignored` in an isolated Linux network namespace with access to `/dev/net/tun` and `CAP_NET_ADMIN` to verify TAP creation, address configuration, and cleanup.
 
+### Interoperability test
+
+Build the Rust binaries and supply a ZeroTier One 1.16.2 executable. The test requires Python 3, `ip`, `ping`, `unshare`, `nsenter`, and `/dev/net/tun`.
+
+```sh
+cargo build --workspace
+python3 tests/linux-interop.py --upstream /path/to/zerotier-one
+```
+
+The test creates a signed Moon and two clients in private Linux network namespaces. It checks both peers' preferred underlay paths, sends IPv4 and IPv6 ICMP packets and TCP data through their TAP interfaces, and checks that leaving the network removes both interfaces. The namespaces have no default route to external networks.
+
 ## License
 
 Original RustTier code is [Apache-2.0](LICENSE). The [vendored ZeroTier One snapshot](vendor/zerotier-one/UPSTREAM.md) retains the upstream MPL-2.0 terms and the original notices for its third-party code.
