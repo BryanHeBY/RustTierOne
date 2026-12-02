@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use getifaddrs::InterfaceFlags;
 use ipnet::IpNet;
-use rusttier::{NodeId, PathFamily};
+use rusttier::{AddressScope, NodeId, PathFamily, address_scope};
 use tokio::sync::watch;
 
 use super::Binding;
@@ -59,10 +60,6 @@ impl UnderlayPolicy {
         }
     }
 
-    pub(super) fn requires_binding(&self) -> bool {
-        !self.bind.is_empty() && self.bind.iter().all(|ip| !ip.is_unspecified())
-    }
-
     pub(super) fn allows_address(&self, address: IpAddr) -> bool {
         !self.blocked.iter().any(|prefix| prefix.contains(&address))
     }
@@ -89,11 +86,12 @@ impl UnderlayPolicy {
             .find(|hint| family.accepts(*hint) && self.allows_peer(Some(node), hint.ip()))
     }
 
-    fn allows_binding(&self, name: &str, ip: IpAddr) -> bool {
-        if self
-            .interfaces
-            .iter()
-            .any(|prefix| !prefix.is_empty() && name.starts_with(prefix))
+    fn allows_binding(&self, name: &str, ip: IpAddr, flags: u32) -> bool {
+        if flags & (libc::IFA_F_TENTATIVE | libc::IFA_F_DADFAILED) != 0
+            || self
+                .interfaces
+                .iter()
+                .any(|prefix| !prefix.is_empty() && name.starts_with(prefix))
             || !self.allows_address(ip)
             || name.starts_with("zt")
         {
@@ -108,12 +106,17 @@ impl UnderlayPolicy {
                 .iter()
                 .any(|bind| bind.is_unspecified() && bind.is_ipv4() == ip.is_ipv4());
         eligible
-            && !["tun", "tap"].iter().any(|prefix| name.starts_with(prefix))
-            && !ip.is_loopback()
-            && !ip.is_multicast()
-            && !ip.is_unspecified()
-            && !matches!(ip, IpAddr::V4(ip) if ip.is_link_local())
-            && !matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
+            && flags & libc::IFA_F_TEMPORARY == 0
+            && !["lo", "tun", "tap"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            && matches!(
+                address_scope(ip),
+                AddressScope::Global
+                    | AddressScope::Private
+                    | AddressScope::PseudoPrivate
+                    | AddressScope::Shared
+            )
     }
 }
 
@@ -150,17 +153,27 @@ impl Underlay {
     }
 
     pub fn bindings(&self) -> io::Result<BTreeSet<Binding>> {
+        let interfaces = getifaddrs::getifaddrs()?;
+        // getifaddrs exposes link flags, not IPv6 address flags. Read these
+        // after taking the address snapshot so new entries have flags too.
+        let ipv6_flags = fs::read_to_string("/proc/net/if_inet6")
+            .ok()
+            .map(|table| ipv6_address_flags(&table));
         let policy = self.policy();
-        Ok(getifaddrs::getifaddrs()?
+        Ok(interfaces
             .filter_map(|interface| {
                 let ip = interface.address.ip_addr()?;
                 let name = interface.name.split(':').next()?;
                 let index = interface
                     .index
                     .or_else(|| getifaddrs::if_nametoindex(name).ok())?;
+                let flags = match (ip, &ipv6_flags) {
+                    (IpAddr::V6(ip), Some(flags)) => *flags.get(&(index, ip))?,
+                    _ => 0,
+                };
                 if !interface.flags.contains(InterfaceFlags::UP)
                     || self.taps.contains_interface(index)
-                    || !policy.allows_binding(name, ip)
+                    || !policy.allows_binding(name, ip, flags)
                 {
                     return None;
                 }
@@ -172,4 +185,17 @@ impl Underlay {
             })
             .collect())
     }
+}
+
+fn ipv6_address_flags(table: &str) -> BTreeMap<(u32, Ipv6Addr), u32> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let ip = Ipv6Addr::from_bits(u128::from_str_radix(fields.next()?, 16).ok()?);
+            let index = u32::from_str_radix(fields.next()?, 16).ok()?;
+            let flags = u32::from_str_radix(fields.nth(2)?, 16).ok()?;
+            Some(((index, ip), flags))
+        })
+        .collect()
 }

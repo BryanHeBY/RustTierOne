@@ -340,19 +340,10 @@ impl Interfaces {
             traffic: traffic.clone(),
         };
         match interfaces.refresh(ports, options.relay.forced, false) {
-            Err(error)
-                if !underlay.policy().requires_binding()
-                    && error.kind() == io::ErrorKind::AddrNotAvailable => {}
+            // A configured address can arrive after startup, for example when
+            // DHCP or IPv6 duplicate address detection is still in progress.
+            Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => {}
             result => result?,
-        }
-        if !options.relay.forced
-            && underlay.policy().requires_binding()
-            && bindings.read().unwrap().is_empty()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "no usable underlay interface for the configured bind addresses",
-            ));
         }
         interfaces
             .published

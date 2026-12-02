@@ -951,6 +951,67 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     print("The gateway received mapping removal after a live settings change and after shutdown", flush=True)
 
 
+def test_underlay_addresses(args, cleanup, rust, stock, rust_address, stock_address):
+    def listening(node):
+        info = node.request("info")
+        return info and info["config"]["settings"]["listeningOn"]
+
+    def settings(node, **overrides):
+        current = {
+            "allowSecondaryPort": False, "portMappingEnabled": False, "allowTcpFallbackRelay": False,
+            **overrides,
+        }
+        staged = node.home / "local.conf.new"
+        staged.write_text(json.dumps({"settings": current}), encoding="utf-8")
+        staged.replace(node.home / "local.conf")
+
+    temporary = {}
+    fixtures = [(stock, args.upstream, stock_address), (rust, args.rusttierd, rust_address)]
+    for node, _, stable in fixtures:
+        device = f"node-{node.home.name}"
+        run(*node.prefix, "sysctl", "-qw", f"net.ipv6.conf.{device}.use_tempaddr=2")
+        run(*node.prefix, "ip", "-6", "addr", "del", f"{stable}/64", "dev", device)
+        run(*node.prefix, "ip", "-6", "addr", "add", f"{stable}/64", "dev", device, "mngtmpaddr", "nodad")
+        assign_underlay(node.prefix, device, "0.30.40.50")
+
+        def active_temporary():
+            observed = json.loads(run(*node.prefix, "ip", "-j", "-6", "addr", "show", "dev", device).stdout)
+            return next((addr["local"] for addr in observed[0]["addr_info"]
+                         if addr.get("temporary") and not addr.get("tentative")), None)
+
+        temporary[node] = until(f"{node.label} temporary IPv6 address", active_temporary)
+        settings(node)
+
+    for node, binary, stable in fixtures:
+        node.start(cleanup, binary)
+        actual = until(f"{node.label} UDP listeners", lambda: listening(node))
+        if actual != [f"{stable}/{PORT}"]:
+            raise RuntimeError(f"{node.label} auto-discovered ineligible addresses: {actual}")
+    settings(rust, bind=[temporary[rust]])
+    until("explicit binding to a temporary address", lambda: listening(rust) == [f"{temporary[rust]}/{PORT}"])
+    print("Both clients excluded IPv6 privacy and reserved IPv4 addresses from discovery", flush=True)
+
+    pending = []
+    for node, binary, stable in fixtures:
+        identity = node.request("info")["address"]
+        stop(node.process)
+        missing = str(ipaddress.ip_address(stable) + 32)
+        settings(node, bind=[missing])
+        node.start(cleanup, binary)
+        before = until(f"{node.label} API before its configured address exists", lambda: node.request("info"))
+        if before["address"] != identity or listening(node) != []:
+            raise RuntimeError(f"{node.label} used other addresses while waiting for its configured bind address")
+        assign_underlay(node.prefix, f"node-{node.home.name}", missing)
+        pending.append((node, missing, identity))
+    # The original client polls every 30 seconds. RustTier also listens for the address event.
+    for node, missing, identity in reversed(pending):
+        until(f"{node.label} bind after the configured address arrives",
+              lambda: listening(node) == [f"{missing}/{PORT}"], seconds=8 if node.rust else 40)
+        if node.request("info")["address"] != identity:
+            raise RuntimeError(f"{node.label} changed identity while acquiring its configured address")
+    print("Both clients started with a missing bind address and acquired it without restart", flush=True)
+
+
 def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
     root_address, local, remote, blocked, unlisted, refused = [f"{base}{host}" for host in (1, 2, 3, 22, 23, 24)]
     is_v6 = args.underlay_family == 6
@@ -2681,6 +2742,9 @@ def test(directory, args, cleanup, nodes):
     if args.managed_scope:
         test_managed_scope(args, cleanup, idtool, rust, stock)
         return
+    if args.underlay_addresses:
+        test_underlay_addresses(args, cleanup, rust, stock, rust_address, stock_address)
+        return
     if args.daemon_lifecycle:
         test_daemon_lifecycle(args, cleanup, rust, stock)
         return
@@ -2930,6 +2994,8 @@ def main():
                           help="reload underlay policies, path MTUs, and metrics without restarting")
     scenario.add_argument("--underlay-reconnect", action="store_true",
                           help="recreate a physical interface and restore direct paths for an open TCP connection")
+    scenario.add_argument("--underlay-addresses", action="store_true",
+                          help="test IPv6 privacy address exclusion and late configured bindings")
     scenario.add_argument("--management-api", action="store_true",
                           help="test loopback listeners and management source CIDRs against both daemons")
     scenario.add_argument("--web-app", action="store_true",
@@ -2976,6 +3042,8 @@ def main():
         parser.error("--local-reload runs a separate test")
     if args.underlay_reconnect and args.exit_node:
         parser.error("--underlay-reconnect runs a separate test")
+    if args.underlay_addresses and (args.underlay_family != 6 or args.exit_node):
+        parser.error("--underlay-addresses requires an IPv6 underlay and runs separately")
     if args.management_api and args.exit_node:
         parser.error("--management-api runs a separate test")
     if args.web_app and args.exit_node:
