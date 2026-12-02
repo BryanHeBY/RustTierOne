@@ -14,7 +14,7 @@ use rusttier_linux::{IpNet, ManagedAddresses};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
-use tun_rs::{AsyncDevice, DeviceBuilder, Layer};
+use tun_rs::{AsyncDevice, DeviceBuilder, IDEAL_BATCH_SIZE, Layer, VIRTIO_NET_HDR_LEN};
 
 const DEVICE_NAME: &str = "rusttier-ip";
 
@@ -23,9 +23,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [home, underlay, network, options @ ..] = args.as_slice() else {
         return Err(
-            "usage: tun-client STATE_DIR UNDERLAY_ADDRESS NETWORK_ID [IPV4_GATEWAY IPV6_GATEWAY] [--local-addresses=ADDR/PREFIX,...]"
+            "usage: tun-client STATE_DIR UNDERLAY_ADDRESS NETWORK_ID [IPV4_GATEWAY IPV6_GATEWAY] [--local-addresses=ADDR/PREFIX,...] [--offload]"
                 .into(),
         );
+    };
+    let (options, offload) = match options.split_last() {
+        Some((last, remaining)) if last == "--offload" => (remaining, true),
+        _ => (options, false),
     };
     let (gateways, local_addresses) = match options.split_last() {
         Some((last, remaining)) if last.starts_with("--local-addresses=") => {
@@ -76,7 +80,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .name(DEVICE_NAME)
         .layer(Layer::L3)
         .mtu(mtu)
+        .offload(offload)
         .build_async()?;
+    if offload && !device.tcp_gso() {
+        return Err("the TUN device did not enable TCP segmentation offload".into());
+    }
     let mut addresses = ManagedAddresses::default();
     addresses.set_desired(desired_addresses(
         local_addresses
@@ -93,36 +101,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     let (prefixes, on_link_prefixes) = watch::channel(addresses.actual().to_vec());
     let sender = ip.sender();
-    let send = async {
-        // Allocate once so a live MTU increase cannot truncate a TUN read.
-        let mut packet = vec![0; usize::from(u16::MAX)];
-        loop {
-            let size = device.recv(&mut packet).await?;
-            if size == 0 {
-                return Ok::<_, io::Error>(());
-            }
-            let (destination, gateway) = match packet[0] >> 4 {
-                4 if size >= 20 => (
-                    Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).unwrap()).into(),
-                    gateway4.map(Into::into),
-                ),
-                6 if size >= 40 => (
-                    Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap()).into(),
-                    gateway6.map(Into::into),
-                ),
-                _ => continue,
-            };
-            let gateway = gateway.filter(|_| !on_link(destination, &on_link_prefixes.borrow()));
-            if let Err(error) = sender.enqueue(packet[..size].to_vec(), gateway)
-                && error.kind() != io::ErrorKind::WouldBlock
-            {
-                return Err(error);
-            }
-        }
-    };
+    let send = send_to_overlay(&device, &sender, on_link_prefixes, gateway4, gateway6);
     let receive = async {
+        let mut framed = Vec::new();
         while let Some(packet) = ip.receive().await {
-            if device.send(&packet).await? != packet.len() {
+            let bytes = if offload {
+                framed.clear();
+                // The overlay delivers complete packets. No GSO or checksum flags are needed.
+                framed.resize(VIRTIO_NET_HDR_LEN, 0);
+                framed.extend_from_slice(&packet);
+                &framed
+            } else {
+                &packet
+            };
+            if device.send(bytes).await? != bytes.len() {
                 return Err(io::ErrorKind::WriteZero.into());
             }
         }
@@ -137,6 +129,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ip.shutdown().await?;
     runtime.shutdown().await?;
     Ok(())
+}
+
+async fn send_to_overlay(
+    device: &AsyncDevice,
+    sender: &IpSender,
+    on_link_prefixes: watch::Receiver<Vec<IpNet>>,
+    gateway4: Option<Ipv4Addr>,
+    gateway6: Option<Ipv6Addr>,
+) -> io::Result<()> {
+    // Size independently of the current MTU so a live increase cannot truncate a read.
+    let mut raw = vec![0; VIRTIO_NET_HDR_LEN + usize::from(u16::MAX)];
+    let batch = if device.tcp_gso() {
+        IDEAL_BATCH_SIZE
+    } else {
+        1
+    };
+    let mut packets = vec![vec![0; rusttier_sys::ZT_MAX_MTU as usize]; batch];
+    let mut lengths = vec![0; batch];
+    let mut logged_segmentation = false;
+    loop {
+        let count = device
+            .recv_multiple(&mut raw, &mut packets, &mut lengths, 0)
+            .await?;
+        if count > 1 && !logged_segmentation {
+            eprintln!("TUN offload split an outgoing packet into {count} segments");
+            logged_segmentation = true;
+        }
+        for (packet, &length) in packets.iter().zip(&lengths).take(count) {
+            let (destination, gateway) = match (length, packet[0] >> 4) {
+                (0, _) => return Ok(()),
+                (20.., 4) => (
+                    Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).unwrap()).into(),
+                    gateway4.map(Into::into),
+                ),
+                (40.., 6) => (
+                    Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap()).into(),
+                    gateway6.map(Into::into),
+                ),
+                _ => continue,
+            };
+            let gateway = gateway.filter(|_| !on_link(destination, &on_link_prefixes.borrow()));
+            if let Err(error) = sender.enqueue(packet[..length].to_vec(), gateway)
+                && error.kind() != io::ErrorKind::WouldBlock
+            {
+                return Err(error);
+            }
+        }
+    }
 }
 
 async fn monitor_configuration(

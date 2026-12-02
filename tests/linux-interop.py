@@ -787,10 +787,12 @@ def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, und
     gateways = [stock_addresses[4], stock_addresses[6]] if args.exit_node else []
     link_local = "fe80::8722"
     local = [f"--local-addresses={client_addresses[4]}/24,{client_addresses[6]}/64,{link_local}/64"] if args.host_addresses else []
+    offload = ["--offload"] if args.ip_port_offload else []
     listen = f"[{underlay}]:{PORT}" if ":" in underlay else f"{underlay}:{PORT}"
-    with (rust.home / "daemon.log").open("w") as output:
+    log = rust.home / "daemon.log"
+    with log.open("w") as output:
         rust.process = subprocess.Popen(
-            [*rust.prefix, args.ip_port, rust.home, listen, network, *gateways, *local],
+            [*rust.prefix, args.ip_port, rust.home, listen, network, *gateways, *local, *offload],
             stdout=output, stderr=subprocess.STDOUT,
         )
     cleanup.callback(stop, rust.process)
@@ -813,6 +815,10 @@ def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, und
         tcp_round_trip(rust, stock, stock_addresses[family], expected_peer=client_addresses[family])
         tcp_round_trip(stock, rust, client_addresses[family], expected_peer=stock_addresses[family])
     print("A caller-owned TUN exchanged IPv4 and IPv6 with a stock ZeroTier TAP using ARP and NDP", flush=True)
+    if args.ip_port_offload:
+        if "TUN offload split an outgoing packet" not in log.read_text():
+            raise RuntimeError("the offload TUN did not segment an outgoing TCP packet")
+        print("The offload TUN segmented outgoing TCP and delivered valid checksums to stock ZeroTier", flush=True)
     stock_device = stock_port["portDeviceName"]
     exchange_multicast(rust, stock, device, stock_device, client_addresses, stock_addresses)
     print("The shared TUN and stock TAP exchanged IPv4 and IPv6 UDP multicast using kernel socket joins", flush=True)
@@ -858,9 +864,10 @@ def test_ip_port_configuration(args, cleanup, root, rust, stock, moon_id, root_a
     device = "rusttier-ip"
     host = {4: "172.26.9.22", 6: "fd26:9::22"}
     static = [f"--local-addresses={host[4]}/24,{host[6]}/64"] if args.host_addresses else []
+    offload = ["--offload"] if args.ip_port_offload else []
     with (rust.home / "daemon.log").open("w") as output:
         rust.process = subprocess.Popen(
-            [*rust.prefix, args.ip_port, rust.home, f"{underlay}:{PORT}", network, *static],
+            [*rust.prefix, args.ip_port, rust.home, f"{underlay}:{PORT}", network, *static, *offload],
             stdout=output, stderr=subprocess.STDOUT,
         )
     cleanup.callback(stop, rust.process)
@@ -3748,6 +3755,8 @@ def main():
     parser.add_argument("--exit-node", action="store_true", help="also test IPv4 and IPv6 forwarding through the upstream client")
     parser.add_argument("--host-addresses", action="store_true",
                         help="use addresses chosen by the external TUN host with --ip-port")
+    parser.add_argument("--ip-port-offload", action="store_true",
+                        help="exercise Linux virtio-net framing and segmentation with --ip-port")
     parser.add_argument("--ip-port-controller", type=Path,
                         help="test signed live address and MTU changes with the isolated controller fixture")
     scenario = parser.add_mutually_exclusive_group()
@@ -3815,6 +3824,8 @@ def main():
     args = parser.parse_args()
     if args.host_addresses and not args.ip_port:
         parser.error("--host-addresses requires --ip-port")
+    if args.ip_port_offload and not args.ip_port:
+        parser.error("--ip-port-offload requires --ip-port")
     if args.ip_port_controller and (not args.ip_port or args.underlay_family != 4 or args.exit_node):
         parser.error("--ip-port-controller requires --ip-port and an IPv4 underlay")
     if (args.tcp_relay or args.port_mapping or args.nat_rendezvous or args.bonding or args.bonding_custom or args.bonding_reload
