@@ -70,6 +70,8 @@ When the core reports a fatal identity collision, `rusttierd` saves the old key 
 
 The daemon uses `/dev/net/tun` and `CAP_NET_ADMIN` to create a Linux TAP interface for each authorized network. It reconciles assigned addresses, routes, and multicast subscriptions. `allowManaged` controls address and route installation, and `allowGlobal` opts into globally scoped prefixes. With `allowDefault` enabled, a controller-provided default route is installed as two `/1` routes while the node is online. Device-bound UDP can still use the physical default route, and more-specific LAN routes retain priority. Settings are stored in `networks.d/<network-id>.local.conf`. Use `--headless` for control-only operation without host interfaces.
 
+For Ethernet bridging, the controller designates the RustTier member as an active bridge. The `bridge` field in `rusttierctl listnetworks --json` reports this permission. Attach the TAP and the LAN interface to a Linux bridge. For manually managed addresses, set `allowManaged=false` on the network and assign the addresses to the bridge device. [ZeroTier Layer 2 bridge setup](https://docs.zerotier.com/bridging/)
+
 A root launcher can pass `--user <account>` to run `rusttierd` under an existing non-root Linux account. Use a state directory and files owned by that account. The daemon switches to its UID and primary GID before starting worker threads and retains only `CAP_NET_ADMIN`, `CAP_NET_RAW`, and `CAP_NET_BIND_SERVICE` available to the launcher. This also works with `-d`. [Linux capabilities](https://man7.org/linux/man-pages/man7/capabilities.7.html)
 
 The daemon uses ZeroTier's address scopes for `allowGlobal`. A comma-separated list of CIDRs in the per-network `allowManaged` file setting limits managed addresses and routes to prefixes contained in that list. Managed gateway routes use Linux metric 5000 so lower-metric physical routes with the same destination prefix retain priority. [ZeroTier One 1.16.2 managed network policy](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/service/OneService.cpp#L2997)
@@ -235,6 +237,8 @@ Run it with `--metrics` to verify Prometheus metric families, byte counters unde
 Build `sh tests/build-sso-controller.sh /tmp/rusttier-sso-controller` and pass the path via `--sso-controller` to test both clients against a fixture that sends legacy browser and version 1 OIDC challenges over the ZeroTier wire protocol.
 
 Pass the fixture via `--private-controller` to test signed private memberships against the original client. A live flow rule blocks IPv4 datagrams in both directions while IPv6 continues on the same TAP, and a later revision restores IPv4. The scenario also checks that denial removes the TAP and that reauthorization restores both address families, the local network policy, and the node identity.
+
+Pass the same fixture via `--bridge-controller` to test a Linux bridge to a LAN host in a separate namespace. The original client resolves the host's MAC with ARP and NDP and exchanges IPv4 and IPv6 TCP. The fixture toggles signed bridge permission while both members stay joined.
 
 Run with `--sso-template` and use the SSO-enabled original package as `--upstream` to compare custom callback error pages. The `--oidc-controller` case also checks both successful and failed callbacks with a template and the built-in fallback.
 

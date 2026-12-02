@@ -3060,6 +3060,90 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
     print("Denial removed the TAP and stopped traffic, and reauthorization restored traffic on the same identity", flush=True)
 
 
+def test_ethernet_bridge(args, cleanup, root, rust, stock, moon_id, root_address):
+    network = f"{moon_id}000005"
+    policy = rust.home / "networks.d" / f"{network}.local.conf"
+    policy.parent.mkdir(exist_ok=True)
+    policy.write_text("allowManaged=0\n", encoding="ascii")
+    with (root.home / "daemon.log").open("w") as output:
+        root.process = subprocess.Popen([args.bridge_controller, root.home, root_address, moon_id],
+                                        stdout=output, stderr=subprocess.STDOUT)
+    cleanup.callback(stop, root.process)
+
+    for node, binary in ((stock, args.upstream), (rust, args.rusttierd)):
+        node.start(cleanup, binary)
+        until(f"{node.label} bridge test management API", lambda: node.request("info"))
+    stock_port = stock.join(network)
+    rust_port = rust.join(network)
+    device = rust_port["portDeviceName"]
+    if rust_port["allowManaged"] or interface_addresses(rust, device) & set(overlay_addresses(rust_port).values()):
+        raise RuntimeError("the bridge TAP already has controller-assigned addresses")
+
+    lan = NetworkNamespace(cleanup, "bridge-lan")
+    lan_addresses = {4: "172.28.5.50", 6: "fd28:5::50"}
+    lan_octet = "06" if rust_port["mac"].startswith("02:") else "02"
+    lan_mac = f"{lan_octet}:42:00:00:05:50"
+    bridge = "overlay-lan"
+    run(*rust.prefix, "ip", "link", "add", bridge, "address", rust_port["mac"],
+        "type", "bridge", "stp_state", "0", "mcast_snooping", "0")
+    run(*rust.prefix, "ip", "link", "add", "bridge-port", "type", "veth",
+        "peer", "name", "lan-host", "netns", str(lan.pid))
+    for member in (device, "bridge-port"):
+        run(*rust.prefix, "ip", "link", "set", member, "master", bridge)
+        run(*rust.prefix, "ip", "link", "set", member, "up")
+    run(*rust.prefix, "ip", "link", "set", bridge, "up")
+    run(*lan.prefix, "ip", "link", "set", "lan-host", "address", lan_mac, "up")
+    for address in lan_addresses.values():
+        assign_underlay(lan.prefix, "lan-host", address)
+    rust_addresses = overlay_addresses(rust_port)
+    stock_addresses = overlay_addresses(stock_port)
+    # The local bridge owns the Rust member's addresses. Pin the two members'
+    # known MACs for control pings, leaving the LAN host to use ARP and NDP.
+    for family, address in rust_addresses.items():
+        assign_underlay(rust.prefix, bridge, address)
+        for node, target, mac, interface in (
+            (stock, address, rust_port["mac"], stock_port["portDeviceName"]),
+            (rust, stock_addresses[family], stock_port["mac"], bridge),
+        ):
+            run(*node.prefix, "ip", f"-{family}", "neigh", "replace", target,
+                "lladdr", mac, "nud", "permanent", "dev", interface)
+        until(f"ordinary ZeroTier traffic to the bridge member at {address}", lambda: ping(stock, address))
+
+    def check_bridge(revision, enabled):
+        if revision > 1:
+            (root.home / "private-revision").write_text(str(revision), encoding="ascii")
+        for node in (stock, rust):
+            port = until(f"{node.label} bridge configuration revision {revision}", lambda: next((
+                config for config in node.request("listnetworks") or []
+                if config["nwid"] == network and config["netconfRevision"] == revision
+                and config["status"] == "OK"
+            ), None))
+            expected_device = stock_port["portDeviceName"] if node is stock else device
+            if port["bridge"] != (enabled and node is rust) or port["portDeviceName"] != expected_device:
+                raise RuntimeError(f"{node.label} bridge authorization or TAP did not match revision {revision}")
+
+        for family, address in lan_addresses.items():
+            if enabled:
+                until(f"IPv{family} reachability of the LAN host", lambda: ping(stock, address))
+                tcp_round_trip(stock, lan, address, expected_peer=stock_addresses[family])
+                tcp_round_trip(lan, stock, stock_addresses[family], expected_peer=address)
+                neighbors = json.loads(run(*stock.prefix, "ip", "-j", "neigh", "show", "to", address,
+                                           "dev", stock_port["portDeviceName"]).stdout)
+                if not any(neighbor.get("lladdr") == lan_mac for neighbor in neighbors):
+                    raise RuntimeError(f"IPv{family} did not resolve the LAN host's own MAC through the bridge")
+            else:
+                if ping(lan, stock_addresses[family]) or ping(stock, address):
+                    raise RuntimeError(f"IPv{family} LAN traffic crossed the unauthorized Ethernet bridge")
+                until(f"IPv{family} still reaches the Rust member itself", lambda: ping(stock, rust_addresses[family]))
+
+    check_bridge(1, False)
+    check_bridge(4, True)
+    print("Stock ARP and NDP discovered the bridged LAN MAC and both sides exchanged IPv4 and IPv6 TCP", flush=True)
+    check_bridge(5, False)
+    check_bridge(6, True)
+    print("Signed bridge revocation and reauthorization changed LAN forwarding on the same TAP", flush=True)
+
+
 def test_sso_challenges(args, cleanup, root, rust, stock, moon, root_address):
     with (root.home / "daemon.log").open("w") as output:
         root.process = subprocess.Popen([args.sso_controller, root.home, root_address, moon],
@@ -3385,6 +3469,9 @@ def test(directory, args, cleanup, nodes):
     if args.private_controller:
         test_private_network(args, cleanup, root, rust, stock, moon_id, root_address)
         return
+    if args.bridge_controller:
+        test_ethernet_bridge(args, cleanup, root, rust, stock, moon_id, root_address)
+        return
     if args.oidc_controller:
         test_oidc_login(directory, args, cleanup, root, rust, moon_id, root_address)
         return
@@ -3587,6 +3674,8 @@ def main():
                           help="test wire-level SSO challenges with the isolated controller fixture")
     scenario.add_argument("--private-controller", type=Path,
                           help="test signed private membership, live flow rules, and reauthorization")
+    scenario.add_argument("--bridge-controller", type=Path,
+                          help="test authenticated Ethernet bridging to a separate Linux LAN")
     scenario.add_argument("--sso-template", action="store_true",
                           help="compare SSO callback templates with the SSO-enabled upstream package")
     scenario.add_argument("--oidc-controller", type=Path,
@@ -3649,6 +3738,8 @@ def main():
         parser.error("--sso-controller requires an IPv4 underlay and runs separately")
     if args.private_controller and (args.underlay_family != 4 or args.exit_node):
         parser.error("--private-controller requires an IPv4 underlay and runs separately")
+    if args.bridge_controller and (args.underlay_family != 4 or args.exit_node):
+        parser.error("--bridge-controller requires an IPv4 underlay and runs separately")
     if args.sso_template and args.exit_node:
         parser.error("--sso-template runs a separate test")
     if args.oidc_controller and (args.underlay_family != 4 or args.exit_node):
@@ -3680,6 +3771,8 @@ def main():
         args.sso_controller = args.sso_controller.resolve(strict=True)
     if args.private_controller:
         args.private_controller = args.private_controller.resolve(strict=True)
+    if args.bridge_controller:
+        args.bridge_controller = args.bridge_controller.resolve(strict=True)
     if args.oidc_controller:
         args.oidc_controller = args.oidc_controller.resolve(strict=True)
     nodes = []

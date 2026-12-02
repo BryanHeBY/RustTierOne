@@ -73,12 +73,12 @@ class FixtureController : public NetworkController {
 		}
 		uint64_t revision = 0;
 		std::ifstream(home / "private-revision") >> revision;
-		if (revision <= private_revision || revision > 3) {
+		if (revision <= private_revision || revision > 6) {
 			return;
 		}
 		private_revision = revision;
 		for (const auto& [peer, member] : private_members) {
-			if (member.host == 2) {
+			if (member.host == 2 || is_bridge_revision()) {
 				serve_private(0, member);
 			}
 		}
@@ -133,7 +133,7 @@ class FixtureController : public NetworkController {
 			case 5: {
 				private_network = network;
 				const auto peer = identity.address();
-			const auto member = private_members.try_emplace(peer, PrivateMember { identity, static_cast<unsigned int>(private_members.size() + 1) }).first;
+				const auto member = private_members.try_emplace(peer, PrivateMember { identity, static_cast<unsigned int>(private_members.size() + 1) }).first;
 				serve_private(request, member->second);
 				return;
 			}
@@ -144,6 +144,11 @@ class FixtureController : public NetworkController {
 	}
 
   private:
+	bool is_bridge_revision() const
+	{
+		return private_revision >= 4;
+	}
+
 	void serve_private(uint64_t request, const PrivateMember& member)
 	{
 		const auto peer = member.identity.address();
@@ -154,7 +159,7 @@ class FixtureController : public NetworkController {
 		NetworkConfig config;
 		config.networkId = private_network;
 		config.issuedTo = peer;
-		config.revision = member.host == 2 ? private_revision : 1;
+		config.revision = (member.host == 2 || is_bridge_revision()) ? private_revision : 1;
 		config.timestamp = now_ms();
 		config.type = ZT_NETWORK_TYPE_PRIVATE;
 		config.flags = ZT_NETWORKCONFIG_FLAG_ENABLE_BROADCAST;
@@ -169,6 +174,13 @@ class FixtureController : public NetworkController {
 		config.staticIpCount = 2;
 		config.staticIps[0] = InetAddress(("172.28.5." + number + "/24").c_str());
 		config.staticIps[1] = InetAddress(("fd28:5::" + number + "/64").c_str());
+		if (private_revision == 4 || private_revision == 6) {
+			for (const auto& [address, participant] : private_members) {
+				if (participant.host == 2) {
+					config.specialists[config.specialistCount++] = address.toInt() | ZT_NETWORKCONFIG_SPECIALIST_TYPE_ACTIVE_BRIDGE;
+				}
+			}
+		}
 		if (config.revision == 2) {
 			config.rules[config.ruleCount].t = ZT_NETWORK_RULE_MATCH_ETHERTYPE;
 			config.rules[config.ruleCount++].v.etherType = 0x0800;
