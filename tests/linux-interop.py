@@ -2069,6 +2069,8 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
             raise RuntimeError(f"unexpected bond configuration: {details!r}")
         if len(details["paths"]) != 2 or any("relativeQuality" not in path for path in details["paths"]):
             raise RuntimeError(f"missing link metrics: {details!r}")
+        if any(type(path[key]) is not int for path in details["paths"] for key in ("bonded", "eligible")):
+            raise RuntimeError("bond path flags must be JSON integers")
     reports = [command("bond", stock_id, "show").stdout.splitlines()
                for command in (stock_command, rust.command)]
     if reports[0][:8] != reports[1][:8]:
@@ -2403,7 +2405,7 @@ def test_bond_policy(rust, stock, stock_id, overlay, policy):
 
     def bond_ready(interfaces):
         peer = rust.request("bond", "show", stock_id)
-        if not peer or peer["bondingPolicyStr"] != policy or peer["numAliveLinks"] != len(interfaces):
+        if not peer or peer.get("bondingPolicyStr") != policy or peer["numAliveLinks"] != len(interfaces):
             return None
         admitted = {path["ifname"] for path in peer["paths"]
                     if path["eligible"] and (policy == "broadcast" or path["bonded"])}
@@ -2675,6 +2677,7 @@ def check_cli_versions(directory, args, stock_cli):
 
 
 def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
+    peer_shapes = {}
     for node, remote in ((rust, stock), (stock, rust)):
         native = [*node.prefix, stock_cli, f"-D{node.home}"]
         rust_cli = [*node.prefix, rust.cli, f"-D{node.home}"]
@@ -2704,6 +2707,12 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
 
         peer_id = info[remote]["address"]
         path = until(f"{node.label} direct peer path", lambda: preferred_path(node, peer_id))
+        peer = json.loads(run(*native, f"/peer/{peer_id}").stdout)
+        direct = next(link for link in peer["paths"] if link["address"] == path)
+        peer_shapes[node.label] = (
+            {key: type(value) for key, value in peer.items()},
+            {key: type(value) for key, value in direct.items()},
+        )
         for command, prefix in (("listpeers", "200 listpeers "), ("peers", "")):
             native_text = run(*native, command).stdout.splitlines()
             rust_text = run(*rust_cli, command).stdout.splitlines()
@@ -2795,6 +2804,8 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
         except RuntimeError as error:
             raise RuntimeError(f"{error}: expected {assigned}, assigned {interface_addresses(node, device)}") from error
 
+    if peer_shapes[rust.label] != peer_shapes[stock.label]:
+        raise RuntimeError(f"unbonded peer JSON differs: {peer_shapes!r}")
     for node in (rust, stock):
         native = [*node.prefix, stock_cli, f"-D{node.home}"]
         rust_cli = [*node.prefix, rust.cli, f"-D{node.home}"]

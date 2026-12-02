@@ -175,6 +175,8 @@ Define named profiles under `settings.policies`. Select one with `defaultBonding
 
 Use `rusttierctl bond list` and `rusttierctl bond show <node-id>` to inspect established bonds and their link metrics. Use `rusttierctl bond rotate <node-id>` to advance an active-backup bond to the next available link. Use `rusttierctl bond setmtu <mtu> <interface> <remote-ip>` to update the underlay MTU of current bonded paths matching that local interface and remote IP. The daemon also serves the pinned upstream CLI's bond API.
 
+In peer JSON, `isBonded` is a boolean. Established bonds include link counts and path metrics, with `bonded` and `eligible` represented as the integers 0 and 1.
+
 Bond commands use the ZeroTier text tables and acknowledgements. A rejected bond API request returns exit status `1`. An MTU diagnostic includes the server's reason, such as a missing path or a value outside the supported range. Pass `--json` for a structured successful response.
 
 `rusttierctl set <network-id> allowDNS=true` enables split DNS for the network's configured domain and servers. The daemon uses `systemd-resolved` on the local system bus and registers the domain for routing only. It periodically verifies the TAP's DNS servers, routing domain, and DNS default-route setting, then restores them if the resolver loses them. The resolver must be in the same network namespace, and the daemon needs permission to inspect its `/proc/<pid>/ns/net` and configure the link. The setting defaults to off. [systemd-resolved D-Bus API](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)
@@ -324,7 +326,7 @@ Run with `--sso-template` and use the SSO-enabled original package as `--upstrea
 
 Use the same fixture with `--oidc-controller` to run the Rust daemon through HTTPS provider discovery, browser login with PKCE, controller authorization and token refresh. This scenario requires OpenSSL to issue a temporary test certificate and sign test tokens.
 
-Run it with `--cli-compat` to compare status, peer, network, and membership text across both CLIs and daemons. It also compares address queries, checks copied home token discovery and precedence, and confirms that both setting forms update real TAP addresses.
+Run it with `--cli-compat` to compare status, peer, network, and membership text across both CLIs and daemons. It also compares unbonded peer JSON fields and types, checks address queries and copied home token discovery, and confirms that both setting forms update real TAP addresses.
 
 Run with `--adhoc` to exercise the controllerless IPv6 ad-hoc network on both clients. The test checks each client's 6plane address and ICMP traffic, opens TCP connections at both ends of the configured port range, and verifies that listeners on the adjacent ports are unreachable. Use `--underlay-family 6` to repeat the scenario over IPv6 UDP.
 

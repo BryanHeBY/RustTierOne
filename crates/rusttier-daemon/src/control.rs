@@ -604,11 +604,13 @@ fn peer_json(peer: PeerInfo, tunneled: bool) -> Value {
                 "preferred": path.preferred,
                 "localSocket": path.local_socket,
                 "localPort": path.local_port,
-                "ifname": path.interface,
-                "bonded": path.bonded,
-                "eligible": path.eligible,
             });
-            if let Some(metrics) = path.metrics {
+            if let Some(metrics) = path.metrics
+                && peer.bond_details.is_some()
+            {
+                json["ifname"] = path.interface.into();
+                json["bonded"] = u8::from(path.bonded).into();
+                json["eligible"] = u8::from(path.eligible).into();
                 json["latencyMean"] = metrics.latency_mean.into();
                 json["latencyVariance"] = metrics.latency_variance.into();
                 json["packetLossRatio"] = metrics.packet_loss_ratio.into();
@@ -631,14 +633,14 @@ fn peer_json(peer: PeerInfo, tunneled: bool) -> Value {
         "latency": peer.latency_ms.map_or(-1, i64::from),
         "role": role,
         "isBonded": peer.bonded,
-        "bondingPolicyCode": peer.bond_policy.map(|policy| policy as u8),
-        "bondingPolicyStr": peer.bond_policy.map(|policy| policy.name()),
-        "numAliveLinks": peer.alive_links,
-        "numTotalLinks": peer.total_links,
         "tunneled": tunneled,
         "paths": paths,
     });
     if let Some(details) = peer.bond_details {
+        json["bondingPolicyCode"] = peer.bond_policy.map(|policy| policy as u8).into();
+        json["bondingPolicyStr"] = peer.bond_policy.map(|policy| policy.name()).into();
+        json["numAliveLinks"] = peer.alive_links.into();
+        json["numTotalLinks"] = peer.total_links.into();
         json["linkSelectMethod"] = details.link_select_method.into();
         json["failoverInterval"] = details.failover_interval_ms.into();
         json["upDelay"] = details.up_delay_ms.into();
@@ -663,6 +665,71 @@ mod tests {
 
     const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaa";
     const NETWORK: &str = "/network/123456789a000001";
+
+    #[test]
+    fn peer_json_uses_stock_bond_field_presence_and_types() {
+        let mut peer = PeerInfo {
+            id: rusttier::Identity::generate(None).unwrap().address(),
+            version: Some((1, 16, 2)),
+            latency_ms: Some(1),
+            role: PeerRole::Leaf,
+            bonded: false,
+            bond_policy: None,
+            bond_details: None,
+            alive_links: 0,
+            total_links: 0,
+            paths: vec![rusttier::PeerPath {
+                remote: "192.0.2.5:9993".parse().unwrap(),
+                last_send: 1,
+                last_receive: 2,
+                local_socket: 1,
+                local_port: 9993,
+                trusted_path_id: 0,
+                preferred: true,
+                expired: false,
+                interface: "eth0".into(),
+                bonded: false,
+                eligible: false,
+                metrics: None,
+            }],
+        };
+        let direct = peer_json(peer.clone(), false);
+        assert_eq!(direct["isBonded"], false);
+        assert!(direct.get("bondingPolicyCode").is_none());
+        assert!(direct.get("numAliveLinks").is_none());
+        assert!(direct["paths"][0].get("eligible").is_none());
+        assert!(direct["paths"][0].get("ifname").is_none());
+        assert_eq!(direct["paths"][0]["preferred"], true);
+
+        peer.bonded = true;
+        peer.bond_policy = Some(rusttier::BondPolicy::ActiveBackup);
+        peer.bond_details = Some(rusttier::BondDetails {
+            failover_interval_ms: 5000,
+            up_delay_ms: 0,
+            down_delay_ms: 0,
+            packets_per_link: 1,
+            link_select_method: 0,
+        });
+        peer.alive_links = 1;
+        peer.total_links = 1;
+        peer.paths[0].eligible = true;
+        peer.paths[0].metrics = Some(rusttier::BondPathMetrics {
+            latency_mean: 1.0,
+            latency_variance: 0.0,
+            packet_loss_ratio: 0.0,
+            packet_error_ratio: 0.0,
+            assigned_flow_count: 0,
+            link_speed: 1,
+            relative_quality: 1.0,
+        });
+        let bonded = peer_json(peer, false);
+        assert_eq!(bonded["isBonded"], true);
+        assert_eq!(bonded["bondingPolicyCode"], 1);
+        assert_eq!(bonded["numAliveLinks"], 1);
+        assert_eq!(bonded["paths"][0]["eligible"], 1);
+        assert_eq!(bonded["paths"][0]["bonded"], 0);
+        assert_eq!(bonded["paths"][0]["ifname"], "eth0");
+    }
 
     struct Detached;
 
