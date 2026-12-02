@@ -21,9 +21,9 @@ make -C "$build_dir" ZT_NONFREE=0 ZT_SSO_SUPPORTED=0 selftest
 
 ## Linux daemon
 
-`cargo run --bin rusttierd -- --state-dir ./node-state` starts a node with IPv4 UDP transport on port 9993 and a local HTTP API on `127.0.0.1:9993`. Use `--port 0` to pick the port automatically. The daemon stores the port in `zerotier-one.port` and the private authentication token in `authtoken.secret` in the state directory.
+`cargo run --bin rusttierd -- --state-dir ./node-state` starts a node with IPv4 and IPv6 UDP transport on port 9993 and a local HTTP API on `127.0.0.1:9993`. It discovers underlay addresses and binds each UDP socket to its interface. Use `--bind <address>` to select a single local address or `--port 0` to pick the port automatically. The daemon stores the port in `zerotier-one.port` and the private authentication token in `authtoken.secret` in the state directory.
 
-The daemon uses `/dev/net/tun` and `CAP_NET_ADMIN` to create a Linux TAP interface for each authorized network. It reconciles assigned addresses, non-default routes, and multicast subscriptions. `allowManaged` controls address and route installation, and `allowGlobal` opts into globally scoped prefixes. Use `rusttierctl set <network-id> allowManaged=false` to disable managed addresses and routes on a network. Settings are stored in `networks.d/<network-id>.local.conf`. `allowDefault` and `allowDNS` are stored for compatibility. Applying default routes and DNS is still in development. Use `--headless` for control-only operation without host interfaces.
+The daemon uses `/dev/net/tun` and `CAP_NET_ADMIN` to create a Linux TAP interface for each authorized network. It reconciles assigned addresses, routes, and multicast subscriptions. `allowManaged` controls address and route installation, and `allowGlobal` opts into globally scoped prefixes. With `allowDefault` enabled, a controller-provided default route is installed as two `/1` routes while the node is online. Device-bound UDP can still use the physical default route, and more-specific LAN routes retain priority. Settings are stored in `networks.d/<network-id>.local.conf`. `allowDNS` is stored for compatibility while system DNS integration is in development. Use `--headless` for control-only operation without host interfaces.
 
 In another terminal, use the Rust CLI with the same state directory.
 
@@ -34,7 +34,7 @@ cargo run --bin rusttierctl -- -D ./node-state listnetworks --json
 
 Use `rusttierctl --help` for peer queries and membership commands. The ZeroTier One 1.16.2 CLI also supports `info`, `listpeers`, `listnetworks`, `join`, and `leave` against this daemon with `-D./node-state`. The HTTP API uses the `X-ZT1-Auth` header.
 
-Run `unshare -Urn cargo test -p rusttier-daemon kernel_ -- --ignored` on a Linux system with access to `/dev/net/tun` to verify TAP creation, address configuration, managed route reconciliation, and cleanup in a private network namespace.
+Run `unshare -Urn cargo test -p rusttier-daemon kernel_ -- --ignored --test-threads=1` on a Linux system with `ip` and access to `/dev/net/tun` to verify TAP creation, address configuration, managed routing, underlay egress with a default route, and cleanup in a private network namespace.
 
 ### Interoperability test
 
@@ -43,6 +43,7 @@ Build the Rust binaries and supply a ZeroTier One 1.16.2 executable. The test re
 ```sh
 cargo build --workspace
 python3 tests/linux-interop.py --upstream /path/to/zerotier-one
+python3 tests/linux-interop.py --upstream /path/to/zerotier-one --underlay-family 6
 ```
 
 The test creates a signed Moon and two clients in private Linux network namespaces. It checks both peers' preferred underlay paths, sends IPv4 and IPv6 ICMP packets and TCP data through their TAP interfaces, toggles a network policy with both CLIs, and checks that leaving the network removes both interfaces. The namespaces have no default route to external networks.

@@ -981,6 +981,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "getifaddrs",
  "getrandom",
  "ipnet",
  "libc",
@@ -988,6 +989,7 @@ dependencies = [
  "rusttier",
  "serde",
  "serde_json",
+ "socket2",
  "subtle",
  "tempfile",
  "tokio",

@@ -197,6 +197,14 @@ impl NodeHandle {
         self.request(Command::Status).await
     }
 
+    pub async fn set_local_endpoints(
+        &self,
+        endpoints: Vec<SocketAddr>,
+    ) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::LocalEndpoints(endpoints, reply))
+            .await
+    }
+
     pub async fn peers(&self) -> Result<Vec<PeerInfo>, RuntimeError> {
         self.request(Command::Peers).await
     }
@@ -306,6 +314,7 @@ type Reply<T> = oneshot::Sender<Result<T, RuntimeError>>;
 enum Command {
     Online(Reply<bool>),
     Status(Reply<NodeStatus>),
+    LocalEndpoints(Vec<SocketAddr>, Reply<()>),
     Peers(Reply<Vec<PeerInfo>>),
     Join(u64, Reply<()>),
     Leave(u64, Reply<()>),
@@ -500,6 +509,9 @@ fn handle_command(
         }
         Command::Status(reply) => {
             let _ = reply.send(Ok(node.status()));
+        }
+        Command::LocalEndpoints(endpoints, reply) => {
+            let _ = reply.send(node.set_local_endpoints(&endpoints).map_err(Into::into));
         }
         Command::Peers(reply) => {
             let _ = reply.send(node.peers().map_err(Into::into));

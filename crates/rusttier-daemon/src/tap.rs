@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, IoSlice};
 use std::net::IpAddr;
@@ -22,19 +22,37 @@ pub enum TapState {
 }
 
 #[derive(Clone, Default)]
-pub struct TapStates(Arc<RwLock<HashMap<u64, TapState>>>);
+pub struct TapStates {
+    states: Arc<RwLock<HashMap<u64, TapState>>>,
+    interfaces: Arc<RwLock<HashSet<u32>>>,
+}
 
 impl TapStates {
     pub fn get(&self, network: u64) -> Option<TapState> {
-        self.0.read().unwrap().get(&network).cloned()
+        self.states.read().unwrap().get(&network).cloned()
+    }
+
+    pub fn contains_interface(&self, index: u32) -> bool {
+        self.interfaces.read().unwrap().contains(&index)
     }
 
     fn set(&self, network: u64, state: TapState) {
-        self.0.write().unwrap().insert(network, state);
+        self.states.write().unwrap().insert(network, state);
     }
 
     fn remove(&self, network: u64) {
-        self.0.write().unwrap().remove(&network);
+        self.states.write().unwrap().remove(&network);
+    }
+}
+
+struct TapInterface {
+    index: u32,
+    states: TapStates,
+}
+
+impl Drop for TapInterface {
+    fn drop(&mut self) {
+        self.states.interfaces.write().unwrap().remove(&self.index);
     }
 }
 
@@ -85,7 +103,7 @@ async fn serve_network(
 ) {
     loop {
         let result = match node.frame_port(network).await {
-            Ok(mut port) => run_port(&mut port, network, &states, &policies).await,
+            Ok(mut port) => run_port(&node, &mut port, network, &states, &policies).await,
             Err(error) => Err(io::Error::other(error)),
         };
         if let Err(error) = result {
@@ -104,13 +122,14 @@ async fn serve_network(
 type MulticastGroup = ([u8; 6], u32);
 
 async fn run_port(
+    node: &NodeHandle,
     port: &mut FramePort,
     network: u64,
     states: &TapStates,
     policies: &NetworkPolicies,
 ) -> io::Result<()> {
     let mut subscriptions = BTreeSet::new();
-    let result = bridge(port, network, states, policies, &mut subscriptions).await;
+    let result = bridge(node, port, network, states, policies, &mut subscriptions).await;
     for (mac, adi) in subscriptions {
         let _ = port.multicast(mac, adi, false).await;
     }
@@ -118,6 +137,7 @@ async fn run_port(
 }
 
 async fn bridge(
+    node: &NodeHandle,
     port: &mut FramePort,
     network: u64,
     states: &TapStates,
@@ -153,11 +173,16 @@ async fn bridge(
             continue;
         }
         if tap.is_none() {
-            tap = Some(Tap::open(&config)?);
+            tap = Some(Tap::open(&config, states)?);
         }
         let tap = tap.as_mut().unwrap();
         tap.apply(&config, &policy)?;
-        tap.apply_routes(&config, &policy).await?;
+        tap.apply_routes(
+            &config,
+            &policy,
+            default_route_available(node, &config, &policy).await?,
+        )
+        .await?;
         sync_groups(port, subscriptions, tap.groups()?).await?;
         states.set(network, TapState::Ready(tap.name.clone()));
 
@@ -188,10 +213,27 @@ async fn bridge(
                     }
                 }
                 _ = scan.tick() => sync_groups(port, subscriptions, tap.groups()?).await?,
-                _ = route_retry.tick() => tap.apply_routes(&config, &policy).await?,
+                _ = route_retry.tick() => tap.apply_routes(&config, &policy, default_route_available(node, &config, &policy).await?).await?,
             }
         }
     }
+}
+
+async fn default_route_available(
+    node: &NodeHandle,
+    config: &NetworkConfig,
+    policy: &NetworkPolicy,
+) -> io::Result<bool> {
+    if policy.managed
+        && policy.default_route
+        && config
+            .routes
+            .iter()
+            .any(|route| route.target.prefix_len == 0)
+    {
+        return node.is_online().await.map_err(io::Error::other);
+    }
+    Ok(false)
 }
 
 struct Tap {
@@ -201,10 +243,11 @@ struct Tap {
     mtu: u16,
     addresses: BTreeSet<(IpAddr, u8)>,
     routes: ManagedRoutes,
+    _interface: TapInterface,
 }
 
 impl Tap {
-    fn open(config: &NetworkConfig) -> io::Result<Self> {
+    fn open(config: &NetworkConfig, states: &TapStates) -> io::Result<Self> {
         let mtu = validate_mtu(config.mtu)?;
         let device = DeviceBuilder::new()
             .layer(Layer::L2)
@@ -214,7 +257,9 @@ impl Tap {
             .mtu(mtu)
             .build_async()?;
         let name = device.name()?;
-        let routes = ManagedRoutes::new(device.if_index()?)?;
+        let index = device.if_index()?;
+        let routes = ManagedRoutes::new(index)?;
+        states.interfaces.write().unwrap().insert(index);
         Ok(Self {
             device,
             name,
@@ -222,6 +267,10 @@ impl Tap {
             mtu,
             addresses: BTreeSet::new(),
             routes,
+            _interface: TapInterface {
+                index,
+                states: states.clone(),
+            },
         })
     }
 
@@ -272,6 +321,7 @@ impl Tap {
         &mut self,
         config: &NetworkConfig,
         policy: &NetworkPolicy,
+        online: bool,
     ) -> io::Result<()> {
         let addresses = if config.routes.is_empty() {
             Vec::new()
@@ -279,7 +329,7 @@ impl Tap {
             self.device.addresses()?
         };
         self.routes
-            .apply(config, policy, &self.addresses, &addresses)
+            .apply(config, policy, &self.addresses, &addresses, online)
             .await;
         Ok(())
     }
@@ -429,16 +479,15 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[ignore = "requires /dev/net/tun and CAP_NET_ADMIN in an isolated Linux network namespace"]
-    async fn kernel_managed_routes_are_reconciled() {
-        use route_manager::AsyncRouteManager;
-
-        let prefix = |ip: &str, prefix_len| AddressPrefix {
+    fn prefix(ip: &str, prefix_len: u8) -> AddressPrefix {
+        AddressPrefix {
             address: ip.parse().unwrap(),
             prefix_len,
-        };
-        let mut config = NetworkConfig {
+        }
+    }
+
+    fn route_fixture() -> NetworkConfig {
+        NetworkConfig {
             id: 1,
             mac: [2, 0, 1, 2, 3, 4],
             name: "route test".into(),
@@ -476,13 +525,21 @@ mod tests {
                 servers: Vec::new(),
             },
             authentication_url: String::new(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires /dev/net/tun and CAP_NET_ADMIN in an isolated Linux network namespace"]
+    async fn kernel_managed_routes_are_reconciled() {
+        use route_manager::AsyncRouteManager;
+
+        let mut config = route_fixture();
         let policy = NetworkPolicy::default();
-        let mut tap = Tap::open(&config).unwrap();
+        let mut tap = Tap::open(&config, &TapStates::default()).unwrap();
         let index = tap.device.if_index().unwrap();
         let mut manager = AsyncRouteManager::new().unwrap();
         tap.apply(&config, &policy).unwrap();
-        tap.apply_routes(&config, &policy).await.unwrap();
+        tap.apply_routes(&config, &policy, false).await.unwrap();
         let routes = manager.list().await.unwrap();
         let installed = |metric, routes: &[route_manager::Route]| {
             routes
@@ -503,7 +560,7 @@ mod tests {
         manager.add(&external).await.unwrap();
         config.routes[0].via = Some("10.219.2.253".parse().unwrap());
         config.routes.remove(1);
-        tap.apply_routes(&config, &policy).await.unwrap();
+        tap.apply_routes(&config, &policy, false).await.unwrap();
         let routes = manager.list().await.unwrap();
         assert!(routes.iter().any(|route| route.if_index() == Some(index)
             && route.gateway() == Some("10.219.2.253".parse().unwrap())
@@ -512,10 +569,112 @@ mod tests {
         assert!(installed(174, &routes));
 
         config.routes.clear();
-        tap.apply_routes(&config, &policy).await.unwrap();
+        tap.apply_routes(&config, &policy, false).await.unwrap();
         let routes = manager.list().await.unwrap();
         assert!(!installed(71, &routes));
         assert!(installed(174, &routes));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ip, /dev/net/tun, and CAP_NET_ADMIN in an isolated Linux network namespace"]
+    async fn kernel_default_routes_keep_device_bound_udp_on_underlay() {
+        fn ip(args: &[&str]) -> String {
+            let result = std::process::Command::new("ip")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "ip {args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap()
+        }
+
+        struct Underlay(String);
+        impl Drop for Underlay {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("ip")
+                    .args(["link", "del", &self.0])
+                    .output();
+            }
+        }
+        let name = format!("phy{:x}", std::process::id());
+        ip(&["link", "add", &name, "type", "dummy"]);
+        let physical = Underlay(name);
+        ip(&["link", "set", &physical.0, "up"]);
+        ip(&["address", "add", "192.0.2.36/24", "dev", &physical.0]);
+        ip(&[
+            "-6",
+            "address",
+            "add",
+            "2001:db8:9::36/64",
+            "dev",
+            &physical.0,
+        ]);
+        ip(&["route", "add", "default", "dev", &physical.0]);
+        ip(&["-6", "route", "add", "default", "dev", &physical.0]);
+
+        let lookup = |destination: &str| {
+            let result = ip(&["-j", "route", "get", destination]);
+            serde_json::from_str::<serde_json::Value>(&result).unwrap()[0]["dev"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let packets = || {
+            let result = ip(&["-j", "-s", "link", "show", "dev", &physical.0]);
+            serde_json::from_str::<serde_json::Value>(&result).unwrap()[0]["stats64"]["tx"]["packets"].as_u64().unwrap()
+        };
+        let addresses = ["198.51.100.96", "2001:db8:19::96"];
+        let states = TapStates::default();
+        let (interfaces, transport) =
+            crate::wire::Interfaces::bind("0.0.0.0".parse().unwrap(), 0, states.clone()).unwrap();
+        let mut config = route_fixture();
+        config.routes = vec![
+            ManagedRoute {
+                target: prefix("0.0.0.0", 0),
+                via: Some("10.219.2.254".parse().unwrap()),
+                metric: 75,
+                flags: 0,
+            },
+            ManagedRoute {
+                target: prefix("::", 0),
+                via: None,
+                metric: 75,
+                flags: 0,
+            },
+        ];
+        let mut policy = NetworkPolicy::default();
+        let mut tap = Tap::open(&config, &states).unwrap();
+        tap.apply(&config, &policy).unwrap();
+        tap.apply_routes(&config, &policy, true).await.unwrap();
+        assert_eq!(lookup(addresses[0]), physical.0);
+        assert_eq!(lookup(addresses[1]), physical.0);
+        policy.default_route = true;
+        tap.apply_routes(&config, &policy, false).await.unwrap();
+        assert_eq!(lookup(addresses[0]), physical.0);
+        tap.apply_routes(&config, &policy, true).await.unwrap();
+
+        for destination in addresses {
+            assert_eq!(lookup(destination), tap.name);
+            let before = packets();
+            transport
+                .send(OutgoingPacket {
+                    socket: -1,
+                    remote: (destination.parse::<IpAddr>().unwrap(), 9993).into(),
+                    payload: b"underlay routing test".to_vec(),
+                    ttl: 0,
+                })
+                .await
+                .unwrap();
+            assert!(packets() > before);
+        }
+        policy.default_route = false;
+        tap.apply_routes(&config, &policy, true).await.unwrap();
+        assert_eq!(lookup(addresses[0]), physical.0);
+        assert_eq!(lookup(addresses[1]), physical.0);
+        drop(interfaces);
     }
 
     struct Detached;

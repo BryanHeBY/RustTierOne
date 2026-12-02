@@ -2,17 +2,18 @@ mod control;
 mod policy;
 mod routes;
 mod tap;
+mod wire;
 
 use std::error::Error;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use rusttier::{DirectoryStateStore, NodeOptions, NodeRuntime, UdpTransport};
-use tokio::net::{TcpListener, UdpSocket};
+use rusttier::{DirectoryStateStore, NodeOptions, NodeRuntime};
+use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
 const TOKEN_FILE: &str = "authtoken.secret";
@@ -27,9 +28,9 @@ struct Options {
     /// UDP transport and loopback HTTP port. Use 0 to select a port automatically.
     #[arg(short, long, default_value_t = 9993)]
     port: u16,
-    /// IPv4 address for the UDP socket.
-    #[arg(long, default_value_t = Ipv4Addr::UNSPECIFIED)]
-    bind: Ipv4Addr,
+    /// Local IPv4 or IPv6 address. An unspecified address enables discovery of underlay interfaces.
+    #[arg(long, default_value = "0.0.0.0")]
+    bind: IpAddr,
     /// Run the node without creating Linux TAP interfaces.
     #[arg(long)]
     headless: bool,
@@ -54,15 +55,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Err(error) => return Err(error.into()),
     }
 
-    let udp = UdpSocket::bind((options.bind, options.port)).await?;
-    let port = udp.local_addr()?.port();
+    let taps = tap::TapStates::default();
+    let (interfaces, transport) = wire::Interfaces::bind(options.bind, options.port, taps.clone())?;
+    let port = interfaces.port();
     let http = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let token = load_or_create_token(&options.state_dir.join(TOKEN_FILE))?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
 
-    let runtime = NodeRuntime::start(store, UdpTransport(udp), NodeOptions::default()).await?;
-    let taps = tap::TapStates::default();
+    let runtime = NodeRuntime::start(store, transport, NodeOptions::default()).await?;
     let app = control::router(
         runtime.handle(),
         &token,
@@ -71,6 +72,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         policies.clone(),
     );
     write_private(&port_path, port.to_string().as_bytes())?;
+    let wire_task = tokio::spawn(interfaces.run(runtime.handle()));
     let tap_task =
         (!options.headless).then(|| tokio::spawn(tap::run(runtime.handle(), taps, policies)));
 
@@ -85,6 +87,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         task.abort();
         let _ = task.await;
     }
+    wire_task.abort();
+    let _ = wire_task.await;
     let port_cleanup = fs::remove_file(&port_path);
     let node_shutdown = runtime.shutdown().await;
     server_result?;

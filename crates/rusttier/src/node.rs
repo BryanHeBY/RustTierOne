@@ -221,6 +221,21 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    /// Publish the host's current local transport endpoints for peer discovery.
+    pub fn set_local_endpoints(&mut self, endpoints: &[SocketAddr]) -> Result<(), Error> {
+        self.call(|node| {
+            // SAFETY: The owning thread serializes both operations. The native
+            // core copies each address before the temporary sockaddr is dropped.
+            unsafe {
+                ffi::ZT_Node_clearLocalInterfaceAddresses(node);
+                for &endpoint in endpoints {
+                    ffi::ZT_Node_addLocalInterfaceAddress(node, &net::to_native(endpoint));
+                }
+            }
+            ffi::ZT_RESULT_OK
+        })
+    }
+
     pub fn network(&self, network: u64) -> Option<NetworkConfig> {
         // SAFETY: The query returns either null or an owned native allocation
         // valid until freeQueryResult. Conversion copies everything retained.

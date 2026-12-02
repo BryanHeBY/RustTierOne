@@ -14,9 +14,6 @@ import tempfile
 import time
 
 
-ROOT_IP = "192.168.194.1"
-RUST_IP = "192.168.194.2"
-UPSTREAM_IP = "192.168.194.3"
 PORT = "9993"
 UPSTREAM_VERSION = "1.16.2"
 
@@ -78,6 +75,13 @@ def ip(*args):
     run("ip", *args)
 
 
+def assign_underlay(prefix, name, address):
+    ipv6 = ipaddress.ip_address(address).version == 6
+    bits = 64 if ipv6 else 24
+    options = ["nodad"] if ipv6 else []
+    run(*prefix, "ip", "address", "add", f"{address}/{bits}", "dev", name, *options)
+
+
 class NetworkNamespace:
     def __init__(self, cleanup, label, address):
         # Keep the namespace alive with a test-owned process. The PID also serves
@@ -99,7 +103,7 @@ class NetworkNamespace:
         ip("link", "set", child_end, "netns", str(process.pid))
         self.prefix = ("nsenter", "--net", f"--target={process.pid}", "--")
         run(*self.prefix, "ip", "link", "set", "lo", "up")
-        run(*self.prefix, "ip", "address", "add", f"{address}/24", "dev", child_end)
+        assign_underlay(self.prefix, child_end, address)
         run(*self.prefix, "ip", "link", "set", child_end, "up")
 
 
@@ -118,8 +122,8 @@ class Node:
             }}
             (home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
 
-    def start(self, cleanup, binary, address):
-        args = ["-D", self.home, "--bind", address, "--port", PORT] if self.rust else ["-U", f"-p{PORT}", self.home]
+    def start(self, cleanup, binary):
+        args = ["-D", self.home, "--port", PORT] if self.rust else ["-U", f"-p{PORT}", self.home]
         log = self.home / "daemon.log"
         with log.open("w") as output:
             self.process = subprocess.Popen(
@@ -147,12 +151,12 @@ class Node:
         return until(f"{self.home.name} TAP", active_port)
 
 
-def install_moon(directory, idtool, root, peers):
+def install_moon(directory, idtool, root, peers, address):
     secret = root.home / "identity.secret"
     public = root.home / "identity.public"
     run(idtool, "generate", secret, public)
     moon = json.loads(run(idtool, "initmoon", public).stdout)
-    moon["roots"][0]["stableEndpoints"] = [f"{ROOT_IP}/{PORT}"]
+    moon["roots"][0]["stableEndpoints"] = [f"{address}/{PORT}"]
     config = directory / "moon.json"
     config.write_text(json.dumps(moon), encoding="utf-8")
     run(idtool, "genmoon", config, cwd=directory)
@@ -211,21 +215,24 @@ def test(directory, args, cleanup, nodes):
     stock_cli.symlink_to(args.upstream)
     idtool.symlink_to(args.upstream)
 
+    base = "fd18:194::" if args.underlay_family == 6 else "192.168.194."
+    root_address, rust_address, stock_address = [f"{base}{host}" for host in (1, 2, 3)]
+
     ip("link", "set", "lo", "up")
     ip("link", "add", "underlay", "type", "bridge")
-    ip("address", "add", f"{ROOT_IP}/24", "dev", "underlay")
+    assign_underlay((), "underlay", root_address)
     ip("link", "set", "underlay", "up")
-    rust_namespace = NetworkNamespace(cleanup, "rust", RUST_IP)
-    stock_namespace = NetworkNamespace(cleanup, "stock", UPSTREAM_IP)
+    rust_namespace = NetworkNamespace(cleanup, "rust", rust_address)
+    stock_namespace = NetworkNamespace(cleanup, "stock", stock_address)
     root = Node(directory / "moon", stock_cli)
     rust = Node(directory / "rust", args.rusttierctl, rust_namespace.prefix, rust=True)
     stock = Node(directory / "stock", stock_cli, stock_namespace.prefix)
     nodes.extend([root, rust, stock])
 
-    moon_id = install_moon(directory, idtool, root, (rust, stock))
-    root.start(cleanup, args.upstream, ROOT_IP)
-    rust.start(cleanup, args.rusttierd, RUST_IP)
-    stock.start(cleanup, args.upstream, UPSTREAM_IP)
+    moon_id = install_moon(directory, idtool, root, (rust, stock), root_address)
+    root.start(cleanup, args.upstream)
+    rust.start(cleanup, args.rusttierd)
+    stock.start(cleanup, args.upstream)
     info = {node: until(f"{node.home.name} management API", lambda: node.request("info"))
             for node in nodes}
     if any(status["version"] != UPSTREAM_VERSION for status in info.values()):
@@ -244,8 +251,8 @@ def test(directory, args, cleanup, nodes):
     for version in (4, 6):
         until(f"IPv{version} Rust to upstream", lambda: ping(rust, addresses[stock][version]))
         until(f"IPv{version} upstream to Rust", lambda: ping(stock, addresses[rust][version]))
-    until("Rust direct path", lambda: (preferred_path(rust, info[stock]["address"]) or "").startswith(f"{UPSTREAM_IP}/"))
-    until("upstream direct path", lambda: (preferred_path(stock, info[rust]["address"]) or "").startswith(f"{RUST_IP}/"))
+    until("Rust direct path", lambda: (preferred_path(rust, info[stock]["address"]) or "").startswith(f"{stock_address}/"))
+    until("upstream direct path", lambda: (preferred_path(stock, info[rust]["address"]) or "").startswith(f"{rust_address}/"))
     tcp_round_trip(rust, stock, addresses[stock][4])
     tcp_round_trip(stock, rust, addresses[rust][6])
     rust_device = ports[rust]["portDeviceName"]
@@ -262,7 +269,7 @@ def test(directory, args, cleanup, nodes):
         until(f"{node.home.name} TAP cleanup", lambda: run(
             *node.prefix, "ip", "link", "show", "dev", port["portDeviceName"], check=False,
         ).returncode != 0)
-    print(f"RustTierOne and ZeroTier One {UPSTREAM_VERSION} passed direct IPv4/IPv6 ICMP, TCP round trips, policy changes, and TAP cleanup")
+    print(f"RustTierOne and ZeroTier One {UPSTREAM_VERSION} passed IPv4/IPv6 overlay traffic over an IPv{args.underlay_family} underlay, policy changes, and TAP cleanup")
 
 
 def main():
@@ -270,6 +277,7 @@ def main():
     parser.add_argument("--upstream", required=True, type=Path, help="ZeroTier One 1.16.2 executable")
     parser.add_argument("--rusttierd", default=Path("target/debug/rusttierd"), type=Path)
     parser.add_argument("--rusttierctl", default=Path("target/debug/rusttierctl"), type=Path)
+    parser.add_argument("--underlay-family", type=int, choices=(4, 6), default=4)
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.isolated:

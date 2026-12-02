@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
 use route_manager::{AsyncRouteManager, Route};
@@ -31,8 +31,9 @@ impl ManagedRoutes {
         policy: &NetworkPolicy,
         managed: &BTreeSet<(IpAddr, u8)>,
         addresses: &[IpAddr],
+        online: bool,
     ) {
-        let wanted = desired_routes(config, policy, managed, addresses, self.index);
+        let wanted = desired_routes(config, policy, managed, addresses, self.index, online);
         let error = self.reconcile(&wanted).await;
         if error != self.last_error {
             if let Some(error) = &error {
@@ -107,6 +108,7 @@ fn desired_routes(
     managed: &BTreeSet<(IpAddr, u8)>,
     addresses: &[IpAddr],
     index: u32,
+    online: bool,
 ) -> Vec<Route> {
     let connected: HashSet<_> = managed
         .iter()
@@ -115,14 +117,17 @@ fn desired_routes(
         .collect();
     let mut targets = HashSet::new();
     let mut routes = Vec::new();
+    let mut defaults = Vec::new();
     for route in &config.routes {
         let Ok(target) =
             IpNet::new(route.target.address, route.target.prefix_len).map(|net| net.trunc())
         else {
             continue;
         };
-        // Default routes need an underlay socket bound to a physical device.
-        if target.prefix_len() == 0 || !policy.allows(target) || connected.contains(&target) {
+        if !policy.allows(target)
+            || connected.contains(&target)
+            || (target.prefix_len() == 0 && !online)
+        {
             continue;
         }
         let via = route.via.filter(|ip| !ip.is_unspecified());
@@ -149,20 +154,42 @@ fn desired_routes(
         } else {
             u32::from(route.metric)
         };
-        let mut result = Route::new(target.addr(), target.prefix_len())
-            .with_if_index(index)
-            .with_table(libc::RT_TABLE_MAIN)
-            .with_metric(metric);
-        // IPv6 addresses are initially tentative on a TAP. Let the kernel
-        // select a usable source after duplicate address detection.
-        if source.is_ipv4() {
-            result = result.with_pref_source(source);
+        let build = |target: IpNet| {
+            let mut result = Route::new(target.addr(), target.prefix_len())
+                .with_if_index(index)
+                .with_table(libc::RT_TABLE_MAIN)
+                .with_metric(metric);
+            // IPv6 addresses are initially tentative on a TAP. Let the kernel
+            // select a usable source after duplicate address detection.
+            if source.is_ipv4() {
+                result = result.with_pref_source(source);
+            }
+            if let Some(via) = via {
+                result = result.with_gateway(via);
+            }
+            result
+        };
+        if target.prefix_len() == 0 {
+            // A pair of more-specific routes leaves the physical default in
+            // place for device-bound UDP and preserves existing LAN routes.
+            let upper = if target.addr().is_ipv4() {
+                Ipv4Addr::new(128, 0, 0, 0).into()
+            } else {
+                Ipv6Addr::from(1u128 << 127).into()
+            };
+            for addr in [target.addr(), upper] {
+                let half = IpNet::new(addr, 1).unwrap();
+                defaults.push((half, build(half)));
+            }
+        } else {
+            routes.push(build(target));
         }
-        if let Some(via) = via {
-            result = result.with_gateway(via);
-        }
-        routes.push(result);
     }
+    routes.extend(
+        defaults
+            .into_iter()
+            .filter_map(|(half, route)| targets.insert(half).then_some(route)),
+    );
     // Install on-link routes before routes that need a gateway.
     routes.sort_by_key(|route| route.gateway().is_some());
     routes
