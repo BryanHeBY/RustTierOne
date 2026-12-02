@@ -22,9 +22,10 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::{task::JoinHandle, time::Instant};
 
 use crate::metrics::Traffic;
+#[cfg(test)]
 use crate::tap::TapStates;
 pub use relay::RelaySettings;
-use underlay::Underlay;
+pub(crate) use underlay::Underlay;
 pub use underlay::{PeerPaths, UnderlayPolicy};
 
 const INCOMING_CAPACITY: usize = 256;
@@ -329,9 +330,8 @@ pub struct Interfaces {
 
 impl Interfaces {
     pub fn bind(
-        policy: UnderlayPolicy,
+        underlay: Underlay,
         port: u16,
-        taps: TapStates,
         options: TransportOptions,
     ) -> io::Result<(Self, LinuxTransport, TransportStatus)> {
         let ports = Ports::select(port, options.ports)?;
@@ -344,7 +344,6 @@ impl Interfaces {
             mapped: None,
         });
         let (desired, requested) = watch::channel(options);
-        let underlay = Underlay::new(policy, taps);
         let traffic = Arc::<Traffic>::default();
         let relay = Arc::new(RwLock::new(relay::Relay::start(
             options.relay,
@@ -397,10 +396,6 @@ impl Interfaces {
                 desired,
             },
         ))
-    }
-
-    pub fn port(&self) -> u16 {
-        self.ports.primary
     }
 
     pub async fn run(

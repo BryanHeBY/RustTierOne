@@ -2678,12 +2678,62 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
         # The launcher must not succeed before discovery and the management API are available.
         pid, finish = track_background_daemon(cleanup, rust)
         port = metadata(rust, "port")
-        node_id = info(rust)["address"]
-        if os.getsid(pid) != pid or not port or not node_id:
+        status = info(rust)
+        if os.getsid(pid) != pid or not port or not status["address"]:
             raise RuntimeError("the daemon did not detach and publish its address")
-        return pid, port, node_id, finish
+        return pid, port, status, finish
 
-    pid, port, node_id, finish = start()
+    # Leave two TCP candidates available. A UDP listener blocks one, and only
+    # the other can serve both protocols. Use the daemon's private namespace.
+    occupied_ports = """
+import socket, sys
+from contextlib import ExitStack
+from pathlib import Path
+
+port_range = Path('/proc/sys/net/ipv4/ip_local_port_range')
+previous = port_range.read_text()
+try:
+    port_range.write_text('42000 42031')
+    with ExitStack() as sockets:
+        for port in range(42000, 42030):
+            tcp = sockets.enter_context(socket.socket())
+            tcp.bind(('127.0.0.1', port))
+            tcp.listen()
+        udp = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        udp.bind(('127.0.0.1', 42030))
+        print('ready', flush=True)
+        sys.stdin.read(1)
+finally:
+    port_range.write_text(previous)
+"""
+    occupied = subprocess.Popen(
+        [*rust.prefix, sys.executable, "-c", occupied_ports],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    cleanup.callback(stop, occupied)
+    try:
+        if not select.select([occupied.stdout], [], [], 8)[0] or occupied.stdout.readline().strip() != "ready":
+            raise RuntimeError("could not reserve the conflicting TCP and UDP ports")
+        for port in (42000, 42030):
+            fixed = (*launch_args[:-2], f"-p{port}", rust.home)
+            result = run(*rust.prefix, *fixed, check=False)
+            if result.returncode == 0 or "Address already in use" not in result.stderr:
+                raise RuntimeError(f"the daemon did not report a fixed-port conflict: {result.stderr}")
+            if metadata(rust, "pid") is not None or metadata(rust, "port") is not None:
+                raise RuntimeError("a port conflict left discovery files")
+        _, port, status, finish = start()
+        if port != 42031 or f"127.0.0.1/{port}" not in status["config"]["settings"]["listeningOn"]:
+            raise RuntimeError("automatic startup did not reserve a shared UDP and management port")
+        if finish() != 0:
+            raise RuntimeError("the automatic-port daemon did not stop cleanly")
+    finally:
+        _, error = occupied.communicate(input="\n", timeout=5)
+        if occupied.returncode != 0:
+            raise RuntimeError(f"the port conflict fixture failed: {error}")
+    print("Automatic startup found the shared TCP and UDP port and fixed ports reported conflicts", flush=True)
+
+    pid, port, status, finish = start()
+    node_id = status["address"]
     for name in ("zerotier-one.pid", "zerotier-one.port", "rusttierd.log"):
         if (rust.home / name).stat().st_mode & 0o777 != 0o600:
             raise RuntimeError(f"the daemon did not create private {name}")
@@ -2696,8 +2746,8 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
         raise RuntimeError("could not reproduce a crash with discovery files on disk")
     if (metadata(rust, "pid"), metadata(rust, "port")) != (pid, port):
         raise RuntimeError("the crash did not leave stale discovery files for the restart test")
-    next_pid, _, resumed_id, finish = start()
-    if next_pid == pid or resumed_id != node_id:
+    next_pid, _, status, finish = start()
+    if next_pid == pid or status["address"] != node_id:
         raise RuntimeError("restart did not recover the original identity and a live PID")
     if finish(signal.SIGQUIT) != 0 or metadata(rust, "pid") is not None or metadata(rust, "port") is not None:
         raise RuntimeError("SIGQUIT did not clean up Rust discovery files")

@@ -121,7 +121,7 @@ impl UnderlayPolicy {
 }
 
 #[derive(Clone)]
-pub(super) struct Underlay {
+pub(crate) struct Underlay {
     policy: Arc<watch::Sender<UnderlayPolicy>>,
     taps: TapStates,
 }
@@ -152,7 +152,7 @@ impl Underlay {
         self.policy.subscribe()
     }
 
-    pub fn bindings(&self) -> io::Result<BTreeSet<Binding>> {
+    pub(super) fn bindings(&self) -> io::Result<BTreeSet<Binding>> {
         let interfaces = getifaddrs::getifaddrs()?;
         // getifaddrs exposes link flags, not IPv6 address flags. Read these
         // after taking the address snapshot so new entries have flags too.

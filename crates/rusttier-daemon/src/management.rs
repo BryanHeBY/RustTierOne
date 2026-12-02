@@ -54,13 +54,17 @@ pub struct Listeners {
 
 impl Listeners {
     pub fn bind(port: u16, access: &Access) -> io::Result<Self> {
+        let automatic_port = port == 0;
         let access = access.0.subscribe();
         let [listen_v4, listen_v6] = addresses(port, &access.borrow());
         let ipv4 = bind(listen_v4)?;
         let port = ipv4.local_addr()?.port();
         let ipv6 = match bind(SocketAddr::new(listen_v6.ip(), port)) {
             Ok(listener) => Some(listener),
-            Err(error) if listen_v6.ip().is_loopback() => {
+            Err(error)
+                if listen_v6.ip().is_loopback()
+                    && !(automatic_port && error.kind() == io::ErrorKind::AddrInUse) =>
+            {
                 if !ipv6_unavailable(&error) {
                     eprintln!("rusttierd could not listen for IPv6 loopback management: {error}");
                 }
@@ -76,6 +80,10 @@ impl Listeners {
             next_retry: None,
             last_error: None,
         })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     fn reconcile(&mut self) {

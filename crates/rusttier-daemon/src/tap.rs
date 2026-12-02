@@ -755,9 +755,8 @@ mod tests {
         let addresses = ["198.51.100.96", "2001:db8:19::96"];
         let states = TapStates::default();
         let (interfaces, transport, _) = crate::wire::Interfaces::bind(
-            crate::wire::UnderlayPolicy::default(),
+            crate::wire::Underlay::new(crate::wire::UnderlayPolicy::default(), states.clone()),
             0,
-            states.clone(),
             crate::wire::TransportOptions::default(),
         )
         .unwrap();

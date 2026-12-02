@@ -31,6 +31,7 @@ use tokio::sync::{Mutex, oneshot, watch};
 const TOKEN_FILE: &str = "authtoken.secret";
 const METRICS_TOKEN_FILE: &str = "metricstoken.secret";
 const DEFAULT_STATE_DIR: &str = "/var/lib/rusttier-one";
+const AUTOMATIC_PORT_ATTEMPTS: usize = 256;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -189,6 +190,64 @@ async fn run(
     }
 }
 
+struct BoundService {
+    interfaces: wire::Interfaces,
+    transport: wire::LinuxTransport,
+    transport_status: wire::TransportStatus,
+    http: management::Listeners,
+}
+
+fn bind_service(
+    underlay: wire::Underlay,
+    requested_port: u16,
+    transport_options: wire::TransportOptions,
+    management: &management::Access,
+) -> io::Result<BoundService> {
+    let mut attempts = if requested_port == 0 {
+        AUTOMATIC_PORT_ATTEMPTS
+    } else {
+        1
+    };
+    loop {
+        let result = (|| {
+            // Keep the TCP listeners open while reserving the same port for UDP.
+            let http =
+                management::Listeners::bind(requested_port, management).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("could not bind management TCP port {requested_port}: {error}"),
+                    )
+                })?;
+            let port = http.port();
+            let auxiliary = [
+                transport_options.ports.secondary,
+                transport_options.ports.mapped,
+            ];
+            if requested_port == 0 && auxiliary.contains(&Some(port)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "automatic primary port {port} conflicts with a configured auxiliary port"
+                    ),
+                ));
+            }
+            let (interfaces, transport, transport_status) =
+                wire::Interfaces::bind(underlay.clone(), port, transport_options)?;
+            Ok(BoundService {
+                interfaces,
+                transport,
+                transport_status,
+                http,
+            })
+        })();
+        attempts -= 1;
+        match result {
+            Err(error) if attempts > 0 && error.kind() == io::ErrorKind::AddrInUse => continue,
+            result => return result,
+        }
+    }
+}
+
 async fn run_session(
     options: &Options,
     home: &Path,
@@ -222,15 +281,18 @@ async fn run_session(
     } else {
         tap::TapStates::open(home)?
     };
-    let (interfaces, transport, transport_status) = wire::Interfaces::bind(
-        live.underlay,
+    let BoundService {
+        interfaces,
+        transport,
+        transport_status,
+        http,
+    } = bind_service(
+        wire::Underlay::new(live.underlay, taps.clone()),
         options.port.or(settings.primary_port).unwrap_or(9993),
-        taps.clone(),
         live.transport.with_bonding(bonding_enabled),
+        &management,
     )?;
-    let port = interfaces.port();
-    let http = management::Listeners::bind(port, &management)
-        .map_err(|error| format!("could not bind management TCP port {port}: {error}"))?;
+    let port = http.port();
     let token = load_or_create_token(&home.join(TOKEN_FILE))?;
     let metrics_token = load_or_create_token(&home.join(METRICS_TOKEN_FILE))?;
     let peer_cache = store.disk.try_clone()?;
