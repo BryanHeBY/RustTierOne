@@ -15,7 +15,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::http::uri::PathAndQuery;
-use hyper::{Method, Request};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -252,7 +252,7 @@ async fn main() -> ExitCode {
         args.swap(bond + 1, bond + 2);
     }
     match run(Options::parse_from(args)).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("rusttierctl: {error}");
             ExitCode::FAILURE
@@ -260,7 +260,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(options: Options) -> Result<(), Box<dyn Error>> {
+async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     let command = match (options.command, options.path) {
         (Some(command), None) => command,
         (None, Some(path)) => Command::ApiPath(path),
@@ -270,28 +270,14 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         Command::Set { setting, value, .. } => Some((setting.property, setting.resolve(*value)?)),
         _ => None,
     };
-    let port = match options.port {
-        Some(port) => port,
-        None => {
-            let path = options.state_dir.join("zerotier-one.port");
-            let contents = fs::read_to_string(&path)
-                .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-            contents
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid port in {}", path.display()))?
-        }
-    };
-    let mut auth = match options.token {
-        Some(token) => {
-            HeaderValue::from_str(token.trim()).map_err(|_| "invalid authentication token")?
-        }
-        None => discover_auth_token(&options.state_dir)?,
-    };
-    if auth.is_empty() {
-        return Err("missing authentication token".into());
-    }
-    auth.set_sensitive(true);
+    let (port, auth) =
+        match connection_credentials(&options.state_dir, options.port, options.token.as_deref()) {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                eprintln!("rusttierctl: {error}");
+                return Ok(ExitCode::from(2));
+            }
+        };
 
     let address = SocketAddr::new(options.host, port.get());
     let client = Client::builder(TokioExecutor::new()).build_http();
@@ -304,7 +290,8 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
             output.as_deref(),
             options.json,
         )
-        .await;
+        .await
+        .map(|()| ExitCode::SUCCESS);
     }
 
     let (method, endpoint) = match &command {
@@ -356,15 +343,44 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         Bytes::new()
     };
     let request = builder.method(method).body(Full::new(payload))?;
+    if let Command::ApiPath(path) = &command {
+        return raw_api(&client, request, path).await;
+    }
     let response =
         tokio::time::timeout(Duration::from_secs(10), response_bytes(&client, request)).await??;
-    if matches!(command, Command::ApiPath(_)) {
-        io::stdout().lock().write_all(&response)?;
-        return Ok(());
-    }
     let response = serde_json::from_slice(&response)?;
     print_response(&mut io::stdout().lock(), command, options.json, &response)?;
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+fn connection_credentials(
+    state_dir: &Path,
+    port: Option<NonZeroU16>,
+    token: Option<&str>,
+) -> Result<(NonZeroU16, HeaderValue), Box<dyn Error>> {
+    let port = match port {
+        Some(port) => port,
+        None => {
+            let path = state_dir.join("zerotier-one.port");
+            let contents = fs::read_to_string(&path)
+                .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+            contents
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid port in {}", path.display()))?
+        }
+    };
+    let mut auth = match token {
+        Some(token) => {
+            HeaderValue::from_str(token.trim()).map_err(|_| "invalid authentication token")?
+        }
+        None => discover_auth_token(state_dir)?,
+    };
+    if auth.is_empty() {
+        return Err("missing authentication token".into());
+    }
+    auth.set_sensitive(true);
+    Ok((port, auth))
 }
 
 fn discover_auth_token(state_dir: &Path) -> Result<HeaderValue, Box<dyn Error>> {
@@ -409,6 +425,42 @@ fn read_auth_token(path: &Path) -> Result<Option<HeaderValue>, Box<dyn Error>> {
 
 type HttpClient = Client<HttpConnector, Full<Bytes>>;
 
+async fn raw_api(
+    client: &HttpClient,
+    request: Request<Full<Bytes>>,
+    path: &PathAndQuery,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let response = tokio::time::timeout(Duration::from_secs(10), async {
+        let response = client.request(request).await.map_err(|error| {
+            if error.is_connect() {
+                "connection failed (2)".to_owned()
+            } else {
+                error.to_string()
+            }
+        })?;
+        let status = response.status().as_u16();
+        let body = read_body(response)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>((status, body))
+    })
+    .await;
+    let (status, body) = match response {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => (0, Bytes::from(error)),
+        Err(_) => (0, Bytes::from_static(b"timed out")),
+    };
+    let mut out = io::stdout().lock();
+    if status == StatusCode::OK.as_u16() {
+        out.write_all(&body)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    write!(out, "{status} {path} ")?;
+    out.write_all(&body)?;
+    writeln!(out)?;
+    Ok(ExitCode::FAILURE)
+}
+
 async fn query(
     client: &HttpClient,
     request: Request<Full<Bytes>>,
@@ -427,6 +479,10 @@ async fn response_bytes(
     if !status.is_success() {
         return Err(format!("daemon returned HTTP {status}").into());
     }
+    read_body(response).await
+}
+
+async fn read_body(response: Response<hyper::body::Incoming>) -> Result<Bytes, Box<dyn Error>> {
     let body = Limited::new(response.into_body(), 16 * 1024 * 1024)
         .collect()
         .await

@@ -2380,6 +2380,24 @@ def check_cli_auth_discovery(node, clis, expected):
                 raise RuntimeError(f"{Path(cli).name} retried {node.label} with the copied token after HTTP denial")
 
 
+def check_cli_connection_errors(directory, clis):
+    missing = directory / "no-state"
+    env = {**os.environ, "HOME": str(missing)}
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserved:
+        # A bound socket that does not listen makes refusal deterministic.
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+        for cli in clis:
+            for options in ((), (f"-p{port}",)):
+                result = run(cli, f"-D{missing}", *options, "/status", check=False, env=env)
+                if result.returncode != 2 or result.stdout or not result.stderr:
+                    raise RuntimeError(f"{Path(cli).name} misreported missing port or token discovery")
+            result = run(cli, f"-p{port}", "-Tfixture-token", "/status", check=False, env=env)
+            refused = ("0 /status connection failed\n", "0 /status connection failed (2)\n")
+            if result.returncode != 1 or result.stdout not in refused or result.stderr:
+                raise RuntimeError(f"{Path(cli).name} misreported the refused raw API connection: {result.stdout!r}")
+
+
 def test_cli_compat(rust, stock, stock_cli, network, ports, info):
     for node, remote in ((rust, stock), (stock, rust)):
         native = [*node.prefix, stock_cli, f"-D{node.home}"]
@@ -3305,9 +3323,15 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
         if explicit_cli(rust.cli, node, address, (), "leave", membership).returncode != 0:
             raise RuntimeError(f"the Rust CLI could not leave a network on remote node {node.label}")
         request(f"/network/{membership}", 404)
-        denied = explicit_cli(rust.cli, node, address, (), "/status", token=metrics)
-        if denied.returncode == 0 or "401" not in denied.stderr or denied.stdout:
-            raise RuntimeError(f"the Rust CLI did not report {node.label}'s remote HTTP failure")
+        failures = ((f"/network/{membership}?jsonp=dashboard.ready", management, 404), ("/status", metrics, 401))
+        for endpoint, token, expected_status in failures:
+            code, _, body = local_http(node, "GET", endpoint, token=token, host=address, source_prefix=())
+            if code != expected_status:
+                raise RuntimeError(f"unexpected HTTP status {code} for {node.label} {endpoint}")
+            for cli in (rust.cli, stock.cli):
+                result = explicit_cli(cli, node, address, (), endpoint, token=token)
+                if (result.returncode, result.stdout, result.stderr) != (1, f"{code} {endpoint} {body}\n", ""):
+                    raise RuntimeError(f"{Path(cli).name} changed {node.label}'s raw HTTP error for {endpoint}")
         forged_source = {"X-Forwarded-For": root_address, "Forwarded": f'for="{root_address}"'}
         request("/status", 401, source=other.prefix, headers=forged_source)
         request("/health", 401, source=other.prefix, token=None)
@@ -3827,6 +3851,8 @@ def test(directory, args, cleanup, nodes):
     root_address, rust_address, stock_address = [f"{base}{host}" for host in (1, 2, 3)]
 
     ip("link", "set", "lo", "up")
+    if args.cli_compat:
+        check_cli_connection_errors(directory, (stock_cli, args.rusttierctl))
     ip("link", "add", "underlay", "type", "bridge")
     assign_underlay((), "underlay", root_address)
     ip("link", "set", "underlay", "up")

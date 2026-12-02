@@ -176,6 +176,8 @@ Use `rusttierctl --help` for peer queries and membership commands. `listpeers` p
 
 Use `-H <ip>` to select an IPv4 or IPv6 management address, `-p <port>` to override the port, and `-T <token>` to override `authtoken.secret`. The switches also accept attached values such as `-H::1` and `-p9993`. A path such as `/config` or `/metrics` in place of a named command issues a GET and writes the response body directly to stdout. [ZeroTier CLI reference](https://docs.zerotier.com/cli/)
 
+For raw API paths, HTTP 200 writes the body and exits successfully. HTTP errors write `<status> <path> <body>` to stdout and return exit code 1. A transport failure uses status `0` and a diagnostic in place of the body. Missing or unreadable port and token settings return exit code 2 with a message on stderr.
+
 For delegated CLI access on Linux, store the copied management token in `~/.zeroTierOneAuthToken` with mode 0600. `rusttierctl` uses it when the state directory's `authtoken.secret` is empty, missing, or inaccessible. The selected daemon's port file must still be readable unless `-p` supplies its port. [ZeroTier One 1.16.2 CLI manual](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/doc/zerotier-cli.1.md)
 
 Use `rusttierctl get <network-id> ip`, `ip4`, `ip6`, `ip6plane`, or `ip6prefix` to select assigned addresses. Text output uses one result per line and JSON output returns an array. Use either `set <network-id> allowManaged=false` or `set <network-id> allowManaged false` to change a network setting. The Rust CLI also accepts `listbonds`, `bond <node-id> show`, and `bond <node-id> rotate`.
