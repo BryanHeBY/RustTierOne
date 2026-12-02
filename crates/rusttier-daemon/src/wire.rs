@@ -878,7 +878,7 @@ impl WireTransport for LinuxTransport {
     }
 
     fn allow_path(&self, peer: Option<NodeId>, _socket: i64, remote: SocketAddr) -> bool {
-        self.underlay.policy().allows_peer(peer, remote.ip())
+        self.underlay.allows_peer(peer, remote.ip())
     }
 
     fn path_hint(&self, peer: NodeId, family: PathFamily) -> Option<SocketAddr> {

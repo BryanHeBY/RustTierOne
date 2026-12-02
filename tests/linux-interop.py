@@ -2018,7 +2018,7 @@ def test_underlay_addresses(args, cleanup, rust, stock, rust_address, stock_addr
 
 
 def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
-    root_address, local, remote, blocked, unlisted, refused = [f"{base}{host}" for host in (1, 2, 3, 22, 23, 24)]
+    local, remote, blocked, unlisted, refused = [f"{base}{host}" for host in (2, 3, 22, 23, 24)]
     is_v6 = args.underlay_family == 6
     bits = 128 if is_v6 else 32
     assign_underlay(rust.prefix, "node-rust", blocked)
@@ -2027,11 +2027,13 @@ def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
     assign_underlay(rust.prefix, "denied0", refused)
     run(*rust.prefix, "ip", "link", "set", "denied0", "up")
 
+    hint_address = f"{base}48"
+    assign_underlay((), "underlay", hint_address)
     hint = socket.socket(socket.AF_INET6 if is_v6 else socket.AF_INET, socket.SOCK_DGRAM)
-    hint.bind((root_address, 0))
+    hint.bind((hint_address, 0))
     hint.setblocking(False)
     cleanup.callback(hint.close)
-    hint_endpoint = f"{root_address}/{hint.getsockname()[1]}"
+    hint_endpoint = f"{hint_address}/{hint.getsockname()[1]}"
     config = {
         "physical": {f"{blocked}/{bits}": {"blacklist": True}},
         "virtual": {stock_id: {"blacklist": [f"{remote}/{bits}"], "try": [f"{remote}/{PORT}", hint_endpoint]}},
@@ -2055,7 +2057,20 @@ def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
 
     network = f"ff0a{moon_id}01"
     root.join(network)
-    rust_addresses = overlay_addresses(rust.join(network))
+    rust_port = rust.join(network)
+    rust_addresses = overlay_addresses(rust_port)
+    device = rust_port["portDeviceName"]
+    manual_ip = ipaddress.ip_address(hint_address) + 1
+    manual_address = f"{manual_ip}/{bits - 1}"
+    group = ({"mac": f"33:33:ff:{manual_ip.packed[-3:].hex(':')}", "adi": 0} if is_v6
+             else {"mac": "ff:ff:ff:ff:ff:ff", "adi": int(manual_ip)})
+
+    def reports_manual_address():
+        return group in rust.request(f"/network/{network}")["multicastSubscriptions"]
+
+    run(*rust.prefix, "ip", "address", "add", manual_address, "dev", device, "noprefixroute",
+        *(["nodad"] if is_v6 else []))
+    until("scan of the manual TAP address", reports_manual_address)
     stock_addresses = overlay_addresses(stock.join(network))
     until("Rust through the Moon", lambda: ping(rust, stock_addresses[4]))
     until("stock through the Moon", lambda: ping(stock, rust_addresses[4]))
@@ -2068,7 +2083,15 @@ def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
             return False
         return sender[0] == local and packet[8:13] == bytes.fromhex(stock_id)
 
-    until("native probe to the configured peer hint", received_hint)
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if received_hint():
+            raise RuntimeError("the daemon probed an endpoint within a manually configured TAP prefix")
+        time.sleep(0.2)
+    run(*rust.prefix, "ip", "address", "del", manual_address, "dev", device)
+    until("removal of the manual TAP address", lambda: not reports_manual_address())
+    until("native probe to the peer hint after removing the TAP prefix", received_hint, seconds=40)
+    print(f"IPv{args.underlay_family} manual TAP prefixes blocked physical probes until removed", flush=True)
     if (preferred_path(rust, stock_id) or "").startswith(f"{remote}/"):
         raise RuntimeError("the node retained a blacklisted direct path")
     tcp_round_trip(rust, stock, stock_addresses[4])

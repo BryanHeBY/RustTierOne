@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::net::IpAddr;
@@ -33,7 +33,7 @@ pub enum TapState {
 #[derive(Clone, Default)]
 pub struct TapStates {
     states: Arc<RwLock<HashMap<u64, TapState>>>,
-    interfaces: Arc<RwLock<HashSet<u32>>>,
+    interfaces: Arc<RwLock<HashMap<u32, Vec<IpNet>>>>,
     legacy_names: Arc<HashMap<u64, String>>,
 }
 
@@ -50,7 +50,16 @@ impl TapStates {
     }
 
     pub fn contains_interface(&self, index: u32) -> bool {
-        self.interfaces.read().unwrap().contains(&index)
+        self.interfaces.read().unwrap().contains_key(&index)
+    }
+
+    pub fn contains_address(&self, address: IpAddr) -> bool {
+        self.interfaces
+            .read()
+            .unwrap()
+            .values()
+            .flatten()
+            .any(|prefix| prefix.contains(&address))
     }
 
     fn set(&self, network: u64, state: TapState) {
@@ -318,7 +327,7 @@ impl Tap {
             "1\n",
         );
         let routes = ManagedRoutes::new(index)?;
-        states.interfaces.write().unwrap().insert(index);
+        states.interfaces.write().unwrap().insert(index, Vec::new());
         Ok(Self {
             device: Arc::new(device),
             name,
@@ -359,11 +368,21 @@ impl Tap {
     }
 
     async fn reconcile_addresses(&mut self) -> io::Result<bool> {
-        self.addresses
+        let changed = self
+            .addresses
             .reconcile(self.interface.index, &self.name, |error| {
                 eprintln!("rusttierd addresses for {}: {error}", self.name);
             })
-            .await
+            .await?;
+        if changed {
+            self.interface
+                .states
+                .interfaces
+                .write()
+                .unwrap()
+                .insert(self.interface.index, self.addresses.actual().to_vec());
+        }
+        Ok(changed)
     }
 
     async fn apply_routes(&mut self, config: &NetworkConfig, policy: &NetworkPolicy, online: bool) {

@@ -152,6 +152,11 @@ impl Underlay {
         self.policy.subscribe()
     }
 
+    pub(super) fn allows_peer(&self, node: Option<NodeId>, address: IpAddr) -> bool {
+        // Physical paths must not recurse through any of this node's TAPs.
+        !self.taps.contains_address(address) && self.policy().allows_peer(node, address)
+    }
+
     pub(super) fn bindings(&self) -> io::Result<BTreeSet<Binding>> {
         let interfaces = getifaddrs::getifaddrs()?;
         // getifaddrs exposes link flags, not IPv6 address flags. Read these
