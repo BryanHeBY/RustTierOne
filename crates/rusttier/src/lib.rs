@@ -3,11 +3,15 @@
 mod host;
 mod net;
 mod node;
+mod runtime;
 mod state;
+mod transport;
 
 pub use host::{
     AddressPrefix, EthernetFrame, Host, ManagedDns, ManagedRoute, NetworkConfig, NetworkStatus,
     NodeEvent, PortOperation, WirePacket,
 };
 pub use node::{Error, Node, NodeId, NodeOptions};
+pub use runtime::{FramePort, NodeHandle, NodeRuntime, OwnedFrame, RuntimeError, RuntimeEvent};
 pub use state::{DirectoryStateStore, StateKey, StateStore};
+pub use transport::{IncomingPacket, OutgoingPacket, UdpTransport, WireTransport};

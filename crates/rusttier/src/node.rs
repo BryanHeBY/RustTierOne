@@ -146,6 +146,10 @@ impl<S: StateStore> Node<S> {
         NodeId(unsafe { ffi::ZT_Node_address(self.raw.as_ptr()) })
     }
 
+    pub(crate) fn halted(&self) -> bool {
+        self.callbacks.halted
+    }
+
     pub fn is_online(&self) -> bool {
         let mut status = MaybeUninit::<ffi::ZT_NodeStatus>::zeroed();
         // SAFETY: The node is live and status points at compatible storage.

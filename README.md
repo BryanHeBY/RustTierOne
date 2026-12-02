@@ -6,6 +6,10 @@ RustTier is a ZeroTier-compatible client with a Rust host and the upstream ZeroT
 
 The initial native build supports Linux with a Rust toolchain, a C++17 compiler, GNU make, and libclang. Run `cargo test --workspace` to build the core, generate its C bindings, and check the linked version.
 
+The `rusttier` crate provides a single-owner native node and an async `NodeRuntime`. The caller supplies a `WireTransport` and a state store. A `FramePort` delivers Ethernet frames and network configuration updates for a joined network.
+
+Run `cargo test -p rusttier -- --ignored` to exercise the caller-owned UDP transport over real loopback sockets.
+
 The upstream self-test can be built in a temporary copy of the vendored tree. Its TCP and UDP cases use loopback port 60002.
 
 ```sh
