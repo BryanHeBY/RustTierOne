@@ -2063,6 +2063,40 @@ def test_diagnostics(directory, rust, stock, stock_cli, info, network, port, und
           flush=True)
 
 
+def check_cli_auth_discovery(node, clis, expected):
+    with tempfile.TemporaryDirectory(prefix="cli-auth-", dir=node.home.parent) as temporary:
+        state = Path(temporary) / "state"
+        home = Path(temporary) / "home"
+        state.mkdir()
+        home.mkdir()
+        shutil.copyfile(node.home / "zerotier-one.port", state / "zerotier-one.port")
+        state_token = state / "authtoken.secret"
+        home_token = home / ".zeroTierOneAuthToken"
+        valid_token = (node.home / "authtoken.secret").read_text(encoding="ascii").strip()
+        denied_token = "not-the-daemon-token"
+        env = {**os.environ, "HOME": str(home)}
+        for cli in clis:
+            command = [*node.prefix, cli, f"-D{state}"]
+            home_token.write_text(valid_token, encoding="ascii")
+            for state_contents in (None, ""):
+                if state_contents is None:
+                    state_token.unlink(missing_ok=True)
+                else:
+                    state_token.write_text(state_contents, encoding="ascii")
+                if run(*command, "info", env=env).stdout != expected:
+                    raise RuntimeError(f"{Path(cli).name} did not use the copied token for {node.label}")
+            state_token.write_text(valid_token, encoding="ascii")
+            home_token.write_text(denied_token, encoding="ascii")
+            if run(*command, "info", env=env).stdout != expected:
+                raise RuntimeError(f"{Path(cli).name} preferred a copied token over {node.label}'s state token")
+            if run(*command, f"-T{denied_token}", "info", env=env, check=False).returncode == 0:
+                raise RuntimeError(f"{Path(cli).name} replaced an explicitly supplied token for {node.label}")
+            state_token.write_text(denied_token, encoding="ascii")
+            home_token.write_text(valid_token, encoding="ascii")
+            if run(*command, "info", env=env, check=False).returncode == 0:
+                raise RuntimeError(f"{Path(cli).name} retried {node.label} with the copied token after HTTP denial")
+
+
 def test_cli_compat(rust, stock, stock_cli, network, ports, info):
     for node, remote in ((rust, stock), (stock, rust)):
         native = [*node.prefix, stock_cli, f"-D{node.home}"]
@@ -2070,6 +2104,7 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info):
         for command in ("info", "status", "listnetworks"):
             if run(*rust_cli, command).stdout != run(*native, command).stdout:
                 raise RuntimeError(f"{node.label} {command} text differs between the clients")
+        check_cli_auth_discovery(node, (stock_cli, rust.cli), run(*native, "info").stdout)
 
         peer_id = info[remote]["address"]
         path = until(f"{node.label} direct peer path", lambda: preferred_path(node, peer_id))
@@ -2155,6 +2190,7 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info):
             if run(*rust_cli, command, network).stdout != run(*native, command, network).stdout:
                 raise RuntimeError(f"{node.label} {command} text differs between clients")
     print("Both CLIs matched peer, status, network, and membership text against Rust and stock daemons", flush=True)
+    print("Both CLIs used the copied home token only when the state token was missing or empty", flush=True)
     print("Address selectors and both setting forms worked against Rust and stock daemons", flush=True)
 
 

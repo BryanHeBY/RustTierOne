@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -286,13 +286,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         Some(token) => {
             HeaderValue::from_str(token.trim()).map_err(|_| "invalid authentication token")?
         }
-        None => {
-            let path = options.state_dir.join("authtoken.secret");
-            let token = fs::read_to_string(&path)
-                .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-            HeaderValue::from_str(token.trim())
-                .map_err(|_| format!("invalid authentication token in {}", path.display()))?
-        }
+        None => discover_auth_token(&options.state_dir)?,
     };
     if auth.is_empty() {
         return Err("missing authentication token".into());
@@ -371,6 +365,46 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let response = serde_json::from_slice(&response)?;
     print_response(&mut io::stdout().lock(), command, options.json, &response)?;
     Ok(())
+}
+
+fn discover_auth_token(state_dir: &Path) -> Result<HeaderValue, Box<dyn Error>> {
+    let state_token = state_dir.join("authtoken.secret");
+    if let Some(token) = read_auth_token(&state_token)? {
+        return Ok(token);
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        let copied_token = PathBuf::from(home).join(".zeroTierOneAuthToken");
+        if let Some(token) = read_auth_token(&copied_token)? {
+            return Ok(token);
+        }
+    }
+    Err(format!(
+        "no readable authentication token in {} or ~/.zeroTierOneAuthToken",
+        state_token.display()
+    )
+    .into())
+}
+
+fn read_auth_token(path: &Path) -> Result<Option<HeaderValue>, Box<dyn Error>> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(format!("could not read {}: {error}", path.display()).into()),
+    };
+    let contents = contents.trim();
+    if contents.is_empty() {
+        return Ok(None);
+    }
+    let token = HeaderValue::from_str(contents)
+        .map_err(|_| format!("invalid authentication token in {}", path.display()))?;
+    Ok(Some(token))
 }
 
 type HttpClient = Client<HttpConnector, Full<Bytes>>;

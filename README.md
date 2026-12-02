@@ -170,6 +170,8 @@ Use `rusttierctl --help` for peer queries and membership commands. `listpeers` p
 
 Use `-H <ip>` to select an IPv4 or IPv6 management address, `-p <port>` to override the port, and `-T <token>` to override `authtoken.secret`. The switches also accept attached values such as `-H::1` and `-p9993`. A path such as `/config` or `/metrics` in place of a named command issues a GET and writes the response body directly to stdout. [ZeroTier CLI reference](https://docs.zerotier.com/cli/)
 
+For delegated CLI access on Linux, store the copied management token in `~/.zeroTierOneAuthToken` with mode 0600. `rusttierctl` uses it when the state directory's `authtoken.secret` is empty, missing, or inaccessible. The selected daemon's port file must still be readable unless `-p` supplies its port. [ZeroTier One 1.16.2 CLI manual](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/doc/zerotier-cli.1.md)
+
 Use `rusttierctl get <network-id> ip`, `ip4`, `ip6`, `ip6plane`, or `ip6prefix` to select assigned addresses. Text output uses one result per line and JSON output returns an array. Use either `set <network-id> allowManaged=false` or `set <network-id> allowManaged false` to change a network setting. The Rust CLI also accepts `listbonds`, `bond <node-id> show`, and `bond <node-id> rotate`.
 
 Run `rusttierctl -D ./node-state dump` to write `rusttier_dump.txt` in the current directory. Add `--output <path>` to select a file, or `--json` to print JSON to stdout. JSON can also be saved with `--output`. The report includes status, networks and peers from the selected daemon, configuration from the selected state directory, and interface addresses, MACs and MTUs from the machine running the CLI. Report files created by the Rust CLI use mode 0600.
@@ -284,7 +286,7 @@ Run with `--sso-template` and use the SSO-enabled original package as `--upstrea
 
 Use the same fixture with `--oidc-controller` to run the Rust daemon through HTTPS provider discovery, browser login with PKCE, controller authorization and token refresh. This scenario requires OpenSSL to issue a temporary test certificate and sign test tokens.
 
-Run it with `--cli-compat` to compare status, peer, network, and membership text across both CLIs and daemons. It also compares address queries and confirms that both setting forms update real TAP addresses.
+Run it with `--cli-compat` to compare status, peer, network, and membership text across both CLIs and daemons. It also compares address queries, checks copied home token discovery and precedence, and confirms that both setting forms update real TAP addresses.
 
 ## License
 
