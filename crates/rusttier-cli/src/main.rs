@@ -1,0 +1,299 @@
+use std::error::Error;
+use std::fs;
+use std::io::{self, Write};
+use std::num::NonZeroU16;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Bytes;
+use hyper::header::{CONTENT_TYPE, HeaderValue};
+use hyper::{Method, Request};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use serde_json::Value;
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Options {
+    /// Directory containing the daemon's port and authentication files.
+    #[arg(
+        short = 'D',
+        long,
+        global = true,
+        default_value = "/var/lib/rusttier-one"
+    )]
+    state_dir: PathBuf,
+    /// Override the port published by the daemon.
+    #[arg(short, long, global = true)]
+    port: Option<NonZeroU16>,
+    /// Print the daemon's JSON response.
+    #[arg(short, long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show the node address, protocol version, and connectivity.
+    #[command(visible_alias = "status")]
+    Info,
+    /// List known peers and their preferred paths.
+    #[command(name = "listpeers", visible_alias = "peers")]
+    ListPeers,
+    /// Show the JSON snapshot for a peer.
+    Peer {
+        #[arg(value_parser = hex_id::<10>)]
+        id: String,
+    },
+    /// List joined virtual networks.
+    #[command(name = "listnetworks", visible_alias = "networks")]
+    ListNetworks,
+    /// Show the JSON snapshot for a joined network.
+    Network {
+        #[arg(value_parser = hex_id::<16>)]
+        id: String,
+    },
+    /// Request membership in a virtual network.
+    Join {
+        #[arg(value_parser = hex_id::<16>)]
+        id: String,
+    },
+    /// Release membership in a virtual network.
+    Leave {
+        #[arg(value_parser = hex_id::<16>)]
+        id: String,
+    },
+}
+
+fn hex_id<const DIGITS: usize>(id: &str) -> Result<String, String> {
+    if id.len() != DIGITS || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!("expected a {DIGITS}-digit hexadecimal ID"));
+    }
+    Ok(id.to_ascii_lowercase())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    match run(Options::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("rusttierctl: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(options: Options) -> Result<(), Box<dyn Error>> {
+    let port = match options.port {
+        Some(port) => port,
+        None => {
+            let path = options.state_dir.join("zerotier-one.port");
+            let contents = fs::read_to_string(&path)
+                .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+            contents
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid port in {}", path.display()))?
+        }
+    };
+    let path = options.state_dir.join("authtoken.secret");
+    let token = fs::read_to_string(&path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let mut auth = HeaderValue::from_str(token.trim())
+        .map_err(|_| format!("invalid authentication token in {}", path.display()))?;
+    if auth.is_empty() {
+        return Err(format!("missing authentication token in {}", path.display()).into());
+    }
+    auth.set_sensitive(true);
+
+    let (method, endpoint) = match &options.command {
+        Command::Info => (Method::GET, "/status".into()),
+        Command::ListPeers => (Method::GET, "/peer".into()),
+        Command::Peer { id } => (Method::GET, format!("/peer/{id}")),
+        Command::ListNetworks => (Method::GET, "/network".into()),
+        Command::Network { id } => (Method::GET, format!("/network/{id}")),
+        Command::Join { id } => (Method::POST, format!("/network/{id}")),
+        Command::Leave { id } => (Method::DELETE, format!("/network/{id}")),
+    };
+    let mut builder = Request::builder()
+        .uri(format!("http://127.0.0.1:{port}{endpoint}"))
+        .header("x-zt1-auth", auth);
+    let payload = if method == Method::POST {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+        Bytes::from_static(b"{}")
+    } else {
+        Bytes::new()
+    };
+    let request = builder.method(method).body(Full::new(payload))?;
+    let response = tokio::time::timeout(Duration::from_secs(10), query(request)).await??;
+    print_response(
+        &mut io::stdout().lock(),
+        options.command,
+        options.json,
+        &response,
+    )?;
+    Ok(())
+}
+
+async fn query(request: Request<Full<Bytes>>) -> Result<Value, Box<dyn Error>> {
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let response = client.request(request).await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("local daemon returned HTTP {status}").into());
+    }
+    let body = Limited::new(response.into_body(), 16 * 1024 * 1024)
+        .collect()
+        .await
+        .map_err(|error| format!("could not read daemon response: {error}"))?;
+    Ok(serde_json::from_slice(&body.to_bytes())?)
+}
+
+fn print_response(
+    out: &mut impl Write,
+    command: Command,
+    json: bool,
+    response: &Value,
+) -> Result<(), Box<dyn Error>> {
+    if json || matches!(command, Command::Peer { .. } | Command::Network { .. }) {
+        serde_json::to_writer_pretty(&mut *out, response)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+
+    match command {
+        Command::Info => {
+            let connectivity = if response["tcpFallbackActive"].as_bool() == Some(true) {
+                "TUNNELED"
+            } else if response["online"].as_bool() == Some(true) {
+                "ONLINE"
+            } else {
+                "OFFLINE"
+            };
+            writeln!(
+                out,
+                "{} {} {connectivity}",
+                field(&response["address"]),
+                field(&response["version"])
+            )?;
+        }
+        Command::ListPeers => {
+            writeln!(out, "ADDRESS\tROLE\tVERSION\tLATENCY (MS)\tPREFERRED PATH")?;
+            for peer in response.as_array().ok_or("expected a peer list")? {
+                let path = peer["paths"].as_array().and_then(|paths| {
+                    paths
+                        .iter()
+                        .find(|path| path["preferred"].as_bool() == Some(true))
+                });
+                let path = path.map_or_else(|| "-".into(), |path| field(&path["address"]));
+                let version = if peer["versionMajor"]
+                    .as_i64()
+                    .is_some_and(|major| major >= 0)
+                {
+                    field(&peer["version"])
+                } else {
+                    "-".into()
+                };
+                let latency = peer["latency"]
+                    .as_u64()
+                    .map_or_else(|| "-".into(), |value| value.to_string());
+                writeln!(
+                    out,
+                    "{}\t{}\t{version}\t{latency}\t{path}",
+                    field(&peer["address"]),
+                    field(&peer["role"])
+                )?;
+            }
+        }
+        Command::ListNetworks => {
+            writeln!(
+                out,
+                "NETWORK\tNAME\tSTATUS\tTYPE\tDEVICE\tASSIGNED ADDRESSES"
+            )?;
+            for network in response.as_array().ok_or("expected a network list")? {
+                let addresses: Vec<_> = network["assignedAddresses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(field)
+                    .collect();
+                writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    field(&network["nwid"]),
+                    field(&network["name"]),
+                    field(&network["status"]),
+                    field(&network["type"]),
+                    field(&network["portDeviceName"]),
+                    if addresses.is_empty() {
+                        "-".into()
+                    } else {
+                        addresses.join(", ")
+                    }
+                )?;
+            }
+        }
+        Command::Join { id } => writeln!(out, "Join requested for {id}")?,
+        Command::Leave { id } => {
+            if response["result"].as_bool() == Some(true) {
+                writeln!(out, "Left {id}")?;
+            } else {
+                writeln!(out, "No membership for {id}")?;
+            }
+        }
+        Command::Peer { .. } | Command::Network { .. } => unreachable!(),
+    }
+    Ok(())
+}
+
+fn field(value: &Value) -> String {
+    value
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .unwrap_or("-")
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn parses_ids_and_rejects_invalid_path_segments() {
+        let options =
+            Options::try_parse_from(["rusttierctl", "join", "123456789A000001", "-j"]).unwrap();
+        assert!(options.json);
+        assert!(matches!(options.command, Command::Join { id } if id == "123456789a000001"));
+        assert!(Options::try_parse_from(["rusttierctl", "join", "123456789/000001"]).is_err());
+        assert!(Options::try_parse_from(["rusttierctl", "-p", "0", "info"]).is_err());
+    }
+
+    #[test]
+    fn preserves_network_data_in_json_and_sanitizes_terminal_rows() {
+        let response = json!([{"nwid": "123456789a000001", "name": "test\u{1b}\nnetwork"}]);
+        let mut out = Vec::new();
+        print_response(&mut out, Command::ListNetworks, false, &response).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.contains("test  network"));
+        assert!(!text.contains('\u{1b}'));
+
+        let mut out = Vec::new();
+        print_response(&mut out, Command::ListNetworks, true, &response).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), response);
+    }
+}
