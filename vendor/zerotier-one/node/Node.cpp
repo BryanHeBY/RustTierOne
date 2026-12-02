@@ -1194,6 +1194,27 @@ enum ZT_ResultCode ZT_RustTier_queryTopology(ZT_Node* node, void* user, ZT_RustT
 	}
 }
 
+enum ZT_ResultCode ZT_RustTier_requestNetworkConfiguration(ZT_Node* node, uint64_t networkId)
+{
+	if (! node) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		const auto network = reinterpret_cast<ZeroTier::Node*>(node)->network(networkId);
+		if (! network) {
+			return ZT_RESULT_ERROR_NETWORK_NOT_FOUND;
+		}
+		network->requestConfiguration(nullptr);
+		return ZT_RESULT_OK;
+	}
+	catch (const std::bad_alloc&) {
+		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
 enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, ZT_MoonSnapshotFunction visitor)
 {
 	if (! node || ! visitor) {

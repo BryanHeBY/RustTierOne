@@ -233,6 +233,14 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    /// Ask the controller of a joined network for fresh configuration.
+    pub fn request_network_configuration(&mut self, network: u64) -> Result<(), Error> {
+        self.call(|node| {
+            // SAFETY: The native node is exclusively owned for this call.
+            unsafe { ffi::ZT_RustTier_requestNetworkConfiguration(node, network) }
+        })
+    }
+
     pub fn orbit(&mut self, world: u64, seed: Option<u64>) -> Result<(), Error> {
         self.call(|node| {
             // SAFETY: The node is exclusively owned for this call.

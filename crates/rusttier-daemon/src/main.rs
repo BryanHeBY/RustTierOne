@@ -4,6 +4,7 @@ mod dns;
 mod metrics;
 mod policy;
 mod routes;
+mod sso;
 mod tap;
 mod wire;
 
@@ -95,14 +96,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
         settings.enable_metrics,
         transport_status.traffic.clone(),
     );
+    let sso = sso::Sso::new(runtime.handle(), port)
+        .inspect_err(|error| eprintln!("rusttierd could not initialize OIDC: {error}"))
+        .ok();
     let app = control::router(
         runtime.handle(),
         &token,
         taps.clone(),
         policies.clone(),
         transport_status,
-        options.state_dir.clone(),
-        source_config,
+        control::LocalManagement {
+            home_dir: options.state_dir.clone(),
+            config: source_config,
+            sso,
+        },
     )
     .merge(metrics::router(metrics_path, &token, &metrics_token));
     write_private(&port_path, port.to_string().as_bytes())?;

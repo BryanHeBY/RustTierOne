@@ -1995,6 +1995,9 @@ typedef struct {
 typedef void (*ZT_RustTier_TopologySnapshotFunction)(void* user, const ZT_RustTier_TopologySnapshot* snapshot);
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryTopology(ZT_Node* node, void* user, ZT_RustTier_TopologySnapshotFunction visitor);
 
+/** Ask the controller of a joined network for updated configuration. */
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_requestNetworkConfiguration(ZT_Node* node, uint64_t networkId);
+
 /** Underlay bytes counted by the caller that owns the UDP and TCP sockets. */
 typedef struct {
 	uint64_t udpReceived;

@@ -1,0 +1,16 @@
+[package]
+name = "rusttier-oidc"
+description = "OIDC client for hosts embedding the RustTier node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+openidconnect = { version = "4.1", default-features = false, features = ["reqwest", "accept-rfc3339-timestamps"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+rusttier = { path = "../rusttier" }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"

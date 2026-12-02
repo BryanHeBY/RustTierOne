@@ -26,8 +26,12 @@ int64_t now_ms()
 // This controller serves fixed test challenges on an isolated link.
 class FixtureController : public NetworkController {
 	Sender* sender = nullptr;
+	std::filesystem::path home;
+	std::string issuer;
 
   public:
+	FixtureController(std::filesystem::path home, std::string issuer) : home(std::move(home)), issuer(std::move(issuer)) {}
+
 	void init(const Identity&, Sender* link) override { sender = link; }
 
 	void request(uint64_t network, const InetAddress&, uint64_t request, const Identity& identity, const Dictionary<ZT_NETWORKCONFIG_METADATA_DICT_CAPACITY>&) override
@@ -41,9 +45,14 @@ class FixtureController : public NetworkController {
 			case 2: {
 				char state[64];
 				std::snprintf(state, sizeof(state), "fixture-state_%016llx", static_cast<unsigned long long>(network));
+				if (!issuer.empty() && std::filesystem::is_regular_file(home / "oidc-authorized")) {
+					serve_authorized(network, request, identity, state);
+					return;
+				}
+				const auto endpoint = issuer.empty() ? "https://controller.example.invalid/sso" : issuer + "/central";
 				payload.add(ZT_AUTHINFO_DICT_KEY_VERSION, uint64_t(1));
-				payload.add(ZT_AUTHINFO_DICT_KEY_ISSUER_URL, "https://issuer.example.invalid/oidc");
-				payload.add(ZT_AUTHINFO_DICT_KEY_CENTRAL_ENDPOINT_URL, "https://controller.example.invalid/sso");
+				payload.add(ZT_AUTHINFO_DICT_KEY_ISSUER_URL, issuer.empty() ? "https://issuer.example.invalid/oidc" : issuer.c_str());
+				payload.add(ZT_AUTHINFO_DICT_KEY_CENTRAL_ENDPOINT_URL, endpoint.c_str());
 				payload.add(ZT_AUTHINFO_DICT_KEY_CLIENT_ID, "rusttier-test");
 				payload.add(ZT_AUTHINFO_DICT_KEY_SSO_PROVIDER, "default");
 				payload.add(ZT_AUTHINFO_DICT_KEY_NONCE, "fixture-nonce");
@@ -68,6 +77,26 @@ class FixtureController : public NetworkController {
 				return;
 		}
 		sender->ncSendError(network, request, identity.address(), NC_ERROR_AUTHENTICATION_REQUIRED, payload.data(), payload.sizeBytes());
+	}
+
+  private:
+	void serve_authorized(uint64_t network, uint64_t request, const Identity& identity, const char* state)
+	{
+		NetworkConfig config;
+		config.networkId = network;
+		config.issuedTo = identity.address();
+		config.revision = 1;
+		config.timestamp = now_ms();
+		config.type = ZT_NETWORK_TYPE_PUBLIC;
+		config.mtu = 1500;
+		config.ssoEnabled = true;
+		config.ssoVersion = 1;
+		std::snprintf(config.issuerURL, sizeof(config.issuerURL), "%s", issuer.c_str());
+		std::snprintf(config.centralAuthURL, sizeof(config.centralAuthURL), "%s/central", issuer.c_str());
+		std::snprintf(config.ssoClientID, sizeof(config.ssoClientID), "rusttier-test");
+		std::snprintf(config.ssoNonce, sizeof(config.ssoNonce), "fixture-nonce");
+		std::snprintf(config.ssoState, sizeof(config.ssoState), "%s", state);
+		sender->ncSendConfig(network, request, identity.address(), config, false);
 	}
 };
 
@@ -114,8 +143,8 @@ int send_packet(ZT_Node*, void* user, void*, int64_t, const sockaddr_storage* re
 
 int main(int argc, char** argv)
 {
-	if (argc != 4) {
-		std::fprintf(stderr, "usage: %s <state directory> <IPv4 address> <moon ID>\n", argv[0]);
+	if (argc != 4 && argc != 5) {
+		std::fprintf(stderr, "usage: %s <state directory> <IPv4 address> <moon ID> [test issuer URL]\n", argv[0]);
 		return 2;
 	}
 	Host host { socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), argv[1] };
@@ -139,7 +168,7 @@ int main(int argc, char** argv)
 	if (ZT_Node_address(node) != moon || ZT_Node_orbit(node, nullptr, moon, moon) != ZT_RESULT_OK) {
 		return 1;
 	}
-	FixtureController controller;
+	FixtureController controller(host.home, argc == 5 ? argv[4] : "");
 	ZT_Node_setNetconfMaster(node, &controller);
 	std::array<uint8_t, 65536> buffer;
 	pollfd listener { host.socket, POLLIN, 0 };

@@ -248,6 +248,11 @@ impl NodeHandle {
         self.request(|reply| Command::Leave(network, reply)).await
     }
 
+    pub async fn request_network_configuration(&self, network: u64) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::RequestConfiguration(network, reply))
+            .await
+    }
+
     pub async fn network(&self, network: u64) -> Result<Option<NetworkConfig>, RuntimeError> {
         self.request(|reply| Command::Network(network, reply)).await
     }
@@ -363,6 +368,7 @@ enum Command {
     Peers(Reply<Vec<PeerInfo>>),
     Join(u64, Reply<()>),
     Leave(u64, Reply<()>),
+    RequestConfiguration(u64, Reply<()>),
     Network(u64, Reply<Option<NetworkConfig>>),
     Networks(Reply<Vec<NetworkConfig>>),
     Moons(Reply<Vec<Moon>>),
@@ -611,6 +617,12 @@ fn handle_command(
         }
         Command::Network(network, reply) => {
             let _ = reply.send(Ok(node.network(network)));
+        }
+        Command::RequestConfiguration(network, reply) => {
+            let _ = reply.send(
+                node.request_network_configuration(network)
+                    .map_err(Into::into),
+            );
         }
         Command::Networks(reply) => {
             let _ = reply.send(node.networks().map_err(Into::into));

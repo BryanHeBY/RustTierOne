@@ -248,12 +248,12 @@ class Node:
             }}
             (home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
 
-    def start(self, cleanup, binary):
+    def start(self, cleanup, binary, *, env=None):
         args = ["-D", self.home, "--port", PORT] if self.rust else ["-U", f"-p{PORT}", self.home]
         log = self.home / "daemon.log"
         with log.open("w") as output:
             self.process = subprocess.Popen(
-                [*self.prefix, binary, *args], stdout=output, stderr=subprocess.STDOUT,
+                [*self.prefix, binary, *args], stdout=output, stderr=subprocess.STDOUT, env=env,
             )
         cleanup.callback(stop, self.process)
 
@@ -1194,7 +1194,7 @@ def test_cli_compat(rust, stock, stock_cli, network, ports):
     print("Address selectors and both setting forms worked against Rust and stock daemons", flush=True)
 
 
-def local_http(node, method, path, body=None, token="authtoken.secret", carrier="header"):
+def local_http(node, method, path, body=None, token="authtoken.secret", carrier="header", response_header="Content-Type"):
     script = """
 import http.client
 import json
@@ -1202,7 +1202,7 @@ from pathlib import Path
 import sys
 from urllib.parse import urlencode
 
-home, port, method, path, body, token_file, carrier = sys.argv[1:]
+home, port, method, path, body, token_file, carrier, response_header = sys.argv[1:]
 headers = {"Content-Type": "application/json"}
 if token_file:
     token = (Path(home) / token_file).read_text().strip()
@@ -1215,10 +1215,10 @@ if token_file:
 connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=5)
 connection.request(method, path, body or None, headers)
 response = connection.getresponse()
-print(json.dumps([response.status, response.getheader("Content-Type"), response.read().decode()]))
+print(json.dumps([response.status, response.getheader(response_header), response.read().decode()]))
 """
     result = run(*node.prefix, sys.executable, "-c", script, node.home, PORT, method, path,
-                 json.dumps(body) if body is not None else "", token or "", carrier)
+                 json.dumps(body) if body is not None else "", token or "", carrier, response_header)
     return json.loads(result.stdout)
 
 
@@ -1381,6 +1381,88 @@ def test_sso_challenges(args, cleanup, root, rust, stock, moon, root_address):
     print("Both daemons reported authenticated SSO challenges from the isolated controller", flush=True)
 
 
+def test_oidc_login(directory, args, cleanup, root, rust, moon, root_address):
+    import http.client
+    import os
+    import ssl
+    from urllib.parse import urlsplit
+
+    import oidc_provider
+
+    provider = oidc_provider.start(cleanup, root_address, directory, root.home / "oidc-authorized",
+                                   f"http://localhost:{PORT}/sso")
+    with (root.home / "daemon.log").open("w") as output:
+        root.process = subprocess.Popen([args.oidc_controller, root.home, root_address, moon, provider.issuer],
+                                        stdout=output, stderr=subprocess.STDOUT)
+    cleanup.callback(stop, root.process)
+    rust.start(cleanup, args.rusttierd, env={**os.environ, "SSL_CERT_FILE": str(provider.certificate),
+                                           "NO_PROXY": root_address, "no_proxy": root_address})
+    until("Rust management API", lambda: rust.request("info"))
+    until("Rust path to OIDC controller", lambda: preferred_path(rust, moon))
+    network = f"{moon}000002"
+    rust.command("join", network)
+
+    def snapshot():
+        code, _, data = local_http(rust, "GET", f"/network/{network}")
+        return json.loads(data) if code == 200 else {}
+
+    def login_url():
+        config = snapshot()
+        if config.get("status") == "AUTHENTICATION_REQUIRED":
+            return config.get("authenticationURL")
+
+    url = until("controller challenge to expose a browser link", login_url)
+    tls = ssl.create_default_context(cafile=provider.certificate)
+
+    def browser_redirect():
+        code, authorize, body = local_http(rust, "GET", urlsplit(url).path, token=None, response_header="Location")
+        if code != 303 or not authorize or not authorize.startswith(provider.issuer + "/authorize?"):
+            raise RuntimeError(f"unexpected RustTier browser redirect: {code}, {body}")
+        parsed = urlsplit(authorize)
+        connection = http.client.HTTPSConnection(parsed.hostname, parsed.port, context=tls, timeout=5)
+        connection.request("GET", parsed.path + "?" + parsed.query)
+        response = connection.getresponse()
+        if response.status != 303:
+            raise RuntimeError(f"the provider rejected its authorization request: {response.status}")
+        redirect = urlsplit(response.getheader("Location"))
+        response.read()
+        connection.close()
+        return redirect.path + "?" + redirect.query
+
+    invalid = browser_redirect()
+    if local_http(rust, "GET", "/sso?code=rejected&state=wrong", token=None)[0] != 400 or provider.token_requests:
+        raise RuntimeError("a mismatched browser state reached the token endpoint")
+    if local_http(rust, "GET", invalid, token=None)[0] != 502 or provider.central_requests:
+        raise RuntimeError("a mismatched ID token nonce reached the authorization service")
+    if local_http(rust, "GET", invalid, token=None)[0] != 400:
+        raise RuntimeError("the invalid callback remained usable after its first submission")
+    tampered = browser_redirect()
+    if local_http(rust, "GET", tampered, token=None)[0] != 502 or provider.central_requests:
+        raise RuntimeError("an ID token with an invalid signature reached the authorization service")
+
+    valid = browser_redirect()
+    code, _, body = local_http(rust, "GET", valid, token=None)
+    if code != 200 or "Sign-in complete" not in body or provider.central_requests[:1] != ["fixture-state"]:
+        raise RuntimeError(f"the verified token did not authorize network membership: {code}, {body}")
+    if local_http(rust, "GET", valid, token=None)[0] != 400:
+        raise RuntimeError("a successfully completed callback could be replayed")
+
+    def renewed():
+        config = snapshot()
+        return (config.get("status") == "OK" and config.get("portDeviceName") != "-"
+                and provider.refreshed_expiry and config.get("authenticationExpiryTime") == provider.refreshed_expiry * 1000)
+
+    until("refreshed SSO lease and TAP configuration", renewed)
+    if provider.central_requests != ["fixture-state", "refresh"] or provider.token_requests != [
+        "authorization_code", "authorization_code", "authorization_code", "refresh_token"
+    ]:
+        raise RuntimeError("the client did not perform the expected token exchange and refresh")
+    rust.command("leave", network)
+    if local_http(rust, "GET", urlsplit(url).path, token=None)[0] != 400:
+        raise RuntimeError("the old SSO browser login link still works after leaving")
+    print("RustTier completed PKCE login, rejected invalid callbacks, and renewed authorization with the isolated provider", flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -1461,6 +1543,9 @@ def test(directory, args, cleanup, nodes):
                            root_address, additional_addresses)
     if args.sso_controller:
         test_sso_challenges(args, cleanup, root, rust, stock, moon_id, root_address)
+        return
+    if args.oidc_controller:
+        test_oidc_login(directory, args, cleanup, root, rust, moon_id, root_address)
         return
     if args.path_policy or args.bonding_custom:
         public = stock.home / "identity.public"
@@ -1582,6 +1667,8 @@ def main():
                           help="test Prometheus metric families, live counters and authentication")
     scenario.add_argument("--sso-controller", type=Path,
                           help="test wire-level SSO challenges with the isolated controller fixture")
+    scenario.add_argument("--oidc-controller", type=Path,
+                          help="test complete PKCE login and token refresh with an isolated OIDC provider")
     scenario.add_argument("--bonding", action="store_true", help="test active-backup failover over two physical links")
     scenario.add_argument("--bonding-custom", action="store_true",
                           help="test named default and per-peer policies with configured interfaces")
@@ -1610,6 +1697,8 @@ def main():
         parser.error("--metrics runs a separate test")
     if args.sso_controller and (args.underlay_family != 4 or args.exit_node):
         parser.error("--sso-controller requires an IPv4 underlay and runs separately")
+    if args.oidc_controller and (args.underlay_family != 4 or args.exit_node):
+        parser.error("--oidc-controller requires an IPv4 underlay and runs separately")
     if not args.isolated:
         return subprocess.call(["unshare", "-Urn", sys.executable, __file__, "--isolated", *sys.argv[1:]])
 
@@ -1622,6 +1711,8 @@ def main():
         args.ip_port = args.ip_port.resolve(strict=True)
     if args.sso_controller:
         args.sso_controller = args.sso_controller.resolve(strict=True)
+    if args.oidc_controller:
+        args.oidc_controller = args.oidc_controller.resolve(strict=True)
     nodes = []
     with tempfile.TemporaryDirectory(prefix="rusttier-interop-") as directory:
         try:

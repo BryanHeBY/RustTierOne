@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 
 use crate::config::LocalConfig;
 use crate::policy::{NetworkPolicies, PolicyUpdate};
+use crate::sso::Sso;
 use crate::tap::{TapState, TapStates};
 use crate::wire::TransportStatus;
 
@@ -34,6 +35,13 @@ struct Control {
     transport: TransportStatus,
     home_dir: Arc<PathBuf>,
     local_config: Arc<Mutex<Map<String, Value>>>,
+    sso: Option<Sso>,
+}
+
+pub struct LocalManagement {
+    pub home_dir: PathBuf,
+    pub config: Map<String, Value>,
+    pub sso: Option<Sso>,
 }
 
 pub fn router(
@@ -42,9 +50,9 @@ pub fn router(
     taps: TapStates,
     policies: NetworkPolicies,
     transport: TransportStatus,
-    home_dir: PathBuf,
-    local_config: Map<String, Value>,
+    local: LocalManagement,
 ) -> Router {
+    let browser = local.sso.clone().map(Sso::router).unwrap_or_default();
     Router::new()
         .route("/status", get(status))
         .route("/config", get(configuration))
@@ -83,9 +91,11 @@ pub fn router(
             taps,
             policies,
             transport,
-            home_dir: Arc::new(home_dir),
-            local_config: Arc::new(Mutex::new(local_config)),
+            home_dir: Arc::new(local.home_dir),
+            local_config: Arc::new(Mutex::new(local.config)),
+            sso: local.sso,
         })
+        .merge(browser)
 }
 
 async fn authenticate(
@@ -407,6 +417,9 @@ async fn leave(State(control): State<Control>, Path(id): Path<String>) -> Result
         .map_err(node_error)?
         .is_some();
     control.node.leave(id).await.map_err(node_error)?;
+    if let Some(sso) = &control.sso {
+        sso.forget(id);
+    }
     control.policies.remove(id).map_err(policy_error)?;
     Ok(Json(if joined {
         json!({"result": true})
@@ -443,6 +456,11 @@ fn policy_error(error: std::io::Error) -> StatusCode {
 }
 
 fn network_json(config: NetworkConfig, control: &Control) -> Value {
+    let login = control
+        .sso
+        .as_ref()
+        .map(|sso| sso.view(&config))
+        .unwrap_or_default();
     let mut status = match config.status {
         NetworkStatus::RequestingConfiguration => "REQUESTING_CONFIGURATION",
         NetworkStatus::Ok => "OK",
@@ -493,8 +511,8 @@ fn network_json(config: NetworkConfig, control: &Control) -> Value {
     });
     if let Some(sso) = config.sso {
         value["ssoEnabled"] = true.into();
-        value["authenticationURL"] = config.authentication_url.into();
-        value["authenticationExpiryTime"] = sso.expires_at_ms.into();
+        value["authenticationURL"] = login.login_url.unwrap_or(config.authentication_url).into();
+        value["authenticationExpiryTime"] = login.expires_at_ms.unwrap_or(sso.expires_at_ms).into();
     }
     value
 }
@@ -638,8 +656,11 @@ mod tests {
             TapStates::default(),
             policies,
             TransportStatus::test_fixture(9993),
-            dir.path().to_owned(),
-            Map::new(),
+            LocalManagement {
+                home_dir: dir.path().to_owned(),
+                config: Map::new(),
+                sso: None,
+            },
         );
 
         for candidate in [None, Some("baaaaaaaaaaaaaaaaaaaaaaa")] {
@@ -710,8 +731,11 @@ mod tests {
             TapStates::default(),
             NetworkPolicies::open(dir.path()).unwrap(),
             TransportStatus::test_fixture(9993),
-            dir.path().to_owned(),
-            Map::new(),
+            LocalManagement {
+                home_dir: dir.path().to_owned(),
+                config: Map::new(),
+                sso: None,
+            },
         );
         let path = "/config/settings";
         let file = dir.path().join("local.conf");
@@ -770,8 +794,11 @@ mod tests {
             TapStates::default(),
             policies,
             TransportStatus::test_fixture(9993),
-            dir.path().to_owned(),
-            Map::new(),
+            LocalManagement {
+                home_dir: dir.path().to_owned(),
+                config: Map::new(),
+                sso: None,
+            },
         );
         let path = "/moon/0123456789";
 
