@@ -34,8 +34,11 @@ fn target_env(name: &str, target: &str, cross: bool) -> Option<OsString> {
 fn configure_tools(make: &mut Command, target: &str, cross: bool) {
     println!("cargo::rerun-if-env-changed=CROSS_COMPILE");
     let prefix = cross.then(|| {
-        env::var_os("CROSS_COMPILE")
-            .unwrap_or_else(|| format!("{}-", target.replace("-unknown-", "-")).into())
+        env::var_os("CROSS_COMPILE").unwrap_or_else(|| {
+            // GNU tools use riscv64 in their prefix. Rust names the ISA baseline in riscv64gc.
+            let tool_target = target.replacen("riscv64gc-", "riscv64-", 1);
+            format!("{}-", tool_target.replace("-unknown-", "-")).into()
+        })
     });
     for (name, tool) in [
         ("CC", "gcc"),
@@ -60,7 +63,7 @@ fn configure_tools(make: &mut Command, target: &str, cross: bool) {
     // These names match the Makefile's architecture table. This also works
     // when a Clang wrapper selects the target through CFLAGS.
     let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("target architecture");
-    if cross && matches!(arch.as_str(), "aarch64" | "x86_64") {
+    if cross && matches!(arch.as_str(), "aarch64" | "riscv64" | "x86_64") {
         make.arg(format!("CC_MACH={arch}"));
     }
 }

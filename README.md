@@ -30,6 +30,17 @@ Replace `-p rusttier --example tun-client` with `--workspace` to build the daemo
 
 With a musl GCC toolchain, configure its toolchain prefix, linker, and headers as in the GNU Linux example, using the musl target and sysroot. Set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-Clink-arg=-lgcc'` to provide GCC's ARM64 atomic helpers at the final link.
 
+For MeowZ's RISC-V board target, use the same Zig and cargo-zigbuild versions with the RISC-V Rust target and native tools.
+
+```sh
+rustup target add riscv64gc-unknown-linux-musl
+export AR_riscv64gc_unknown_linux_musl=llvm-ar
+export CXXSTDLIB_riscv64gc_unknown_linux_musl=c++
+cargo zigbuild --release --locked --target riscv64gc-unknown-linux-musl -p rusttier --example tun-client
+```
+
+Use `CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER=qemu-riscv64` with `cargo-zigbuild test --locked --workspace --target riscv64gc-unknown-linux-musl` to test without a RISC-V board. The GNU target `riscv64gc-unknown-linux-gnu` uses `riscv64-linux-gnu-` tools by default. Set `CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc` and point `BINDGEN_EXTRA_CLANG_ARGS_riscv64gc_unknown_linux_gnu` at that toolchain's C headers and sysroot.
+
 The `rusttier` crate provides a single-owner native node and an async `NodeRuntime`. The caller supplies a `WireTransport` and a state store. A `FramePort` delivers Ethernet frames and network configuration updates for a joined network.
 
 `UdpTransport` applies the core's IPv4 TTL and IPv6 hop limit to individual UDP datagrams. A host that selects among its own Tokio sockets can call `OutgoingPacket::send_udp` after selecting the socket.
