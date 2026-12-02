@@ -66,6 +66,8 @@ The `trace` Cargo feature enables local native diagnostics. Embedded hosts recei
 
 Hosts with an existing L3 TUN can open an `IpPort` with `NodeHandle::ip_port`. It resolves IPv4 neighbors with ARP and IPv6 neighbors with NDP. Clone its `IpSender` for the TUN read loop and call `enqueue` with each packet and its optional next hop. This keeps the read loop moving while the port resolves a neighbor. Use `IpPort::receive` to write packets back to the TUN. The caller still owns the device, routes, DNS, and physical UDP sockets. The [TUN host example](crates/rusttier/examples/tun-client.rs) uses a caller-supplied Tokio UDP socket and a Linux TUN.
 
+The port recognizes IPv6 neighbor solicitations and advertisements after skippable extension options, and rejects identifiable neighbor discovery messages carrying a Fragment header. [IPv6 extension headers](https://www.rfc-editor.org/rfc/rfc8200.html), [Neighbor Discovery fragmentation rules](https://www.rfc-editor.org/rfc/rfc6980.html)
+
 `FramePort` and `IpPort` deliver traffic only while the network configuration reports `OK`. Losing authorization invalidates packets queued by either port, including those waiting for neighbor resolution. The same port can resume traffic when the controller authorizes the network again.
 
 `IpPort` checks buffered IP packets against the current overlay MTU before handing them to the TUN host or the native core. If the MTU decreases, packets that still fit can continue through the queue.
@@ -258,7 +260,7 @@ Run the interop test with `--port-mapping nat-pmp`, `--port-mapping upnp`, or `-
 
 Run with `--nat-rendezvous` to place the clients behind separate IPv4 NAT gateways. The gateways count the Moon-triggered UDP probes at TTL 2 on the LAN and TTL 1 after source translation on the WAN. The test opens ordinary direct traffic after both probes and verifies IPv4 and IPv6 TCP between the clients after stopping the Moon.
 
-Build the embedded host with `cargo build -p rusttier --example tun-client` and run the interop test with `--ip-port target/debug/examples/tun-client`. This exercises ARP and NDP with a stock ZeroTier TAP and sends IPv4 and IPv6 ICMP, TCP, and UDP multicast through the caller-owned TUN. It also tests directed and limited IPv4 broadcasts and IPv6 link-local traffic in both directions. Add `--host-addresses` to test host-selected IPv4, IPv6, and IPv6 link-local addresses, or `--exit-node` to verify that local overlay destinations remain directly reachable while remote destinations use the stock gateway, including an IPv6 gateway with a link-local address.
+Build the embedded host with `cargo build -p rusttier --example tun-client` and run the interop test with `--ip-port target/debug/examples/tun-client`. This exercises ARP and NDP with a stock ZeroTier TAP, including a Neighbor Solicitation that carries an IPv6 Destination Options header. It sends IPv4 and IPv6 ICMP, TCP, and UDP multicast through the caller-owned TUN, and checks directed and limited IPv4 broadcasts and IPv6 link-local traffic in both directions. Add `--host-addresses` to test host-selected IPv4, IPv6, and IPv6 link-local addresses, or `--exit-node` to verify that local overlay destinations remain directly reachable while remote destinations use the stock gateway, including an IPv6 gateway with a link-local address.
 
 Add `--ip-port-offload` to enable Linux TUN offload. The traffic test checks that the TUN split a real kernel TCP aggregate and that the original client received the complete byte stream.
 

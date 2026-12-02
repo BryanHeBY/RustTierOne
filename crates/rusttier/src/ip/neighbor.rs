@@ -181,12 +181,73 @@ pub(super) enum Discovery {
 
 /// Returns None for ordinary IPv6 data and Some(None) for invalid discovery.
 pub(super) fn discovery(packet: &[u8]) -> Option<Option<Discovery>> {
-    let next = *packet.get(6)?;
-    let data = packet.get(40..)?;
-    if next != 58 || !matches!(data.first(), Some(135 | 136)) {
+    let (ip, mut data) = packet.split_at_checked(40)?;
+    let mut next = ip[6];
+    let mut first = true;
+    let mut options_valid = true;
+    let mut fragmented = false;
+    loop {
+        let length = match next {
+            0 | 43 | 60 => (usize::from(*data.get(1)?) + 1) * 8,
+            44 => 8,
+            58 => break,
+            // Leave other protocols, including IPsec, to the host stack.
+            _ => return None,
+        };
+        let (extension, remaining) = data.split_at_checked(length)?;
+        match next {
+            0 | 60 => {
+                options_valid &= (next != 0 || first) && options_can_be_skipped(&extension[2..]);
+            }
+            // A Routing header with segments remaining belongs to the host stack.
+            43 if extension[3] != 0 => return None,
+            44 => {
+                if u16::from_be_bytes([extension[2], extension[3]]) >> 3 != 0 {
+                    return None;
+                }
+                fragmented = true;
+            }
+            _ => {}
+        }
+        next = extension[0];
+        data = remaining;
+        first = false;
+    }
+
+    let message = *data.first()?;
+    // RFC 6980 forbids a Fragment header on ND, even with an offset of zero.
+    if fragmented && matches!(message, 133..=137 | 148) {
+        return Some(None);
+    }
+    if !matches!(message, 135 | 136) {
         return None;
     }
-    Some(parse_discovery(packet, data))
+    Some(if options_valid {
+        parse_discovery(ip, data)
+    } else {
+        None
+    })
+}
+
+fn options_can_be_skipped(mut options: &[u8]) -> bool {
+    while let Some((&kind, rest)) = options.split_first() {
+        if kind == 0 {
+            options = rest;
+            continue;
+        }
+        let Some((&length, bytes)) = rest.split_first() else {
+            return false;
+        };
+        let Some(remaining) = bytes.get(usize::from(length)..) else {
+            return false;
+        };
+        // Only options whose action permits skipping an unrecognized option.
+        if kind & 0xc0 != 0 {
+            return false;
+        }
+        options = remaining;
+    }
+    true
 }
 
 fn parse_discovery(packet: &[u8], data: &[u8]) -> Option<Discovery> {
@@ -303,4 +364,56 @@ fn icmp_checksum(source: Ipv6Addr, destination: Ipv6Addr, payload: &[u8]) -> u16
         sum = (sum & u32::from(u16::MAX)) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_headers(mut packet: Vec<u8>, first: u8, extensions: &[u8]) -> Vec<u8> {
+        packet.splice(40..40, extensions.iter().copied());
+        let length = u16::try_from(packet.len() - 40).unwrap();
+        packet[4..6].copy_from_slice(&length.to_be_bytes());
+        packet[6] = first;
+        packet
+    }
+
+    #[test]
+    fn recognizes_neighbor_discovery_after_ipv6_padding_headers() {
+        let mac = [2, 0, 0, 0, 0, 1];
+        let source = "fe80::1".parse().unwrap();
+        let target = "fe80::2".parse().unwrap();
+        let ns = solicit(mac, source, target);
+        let ns = with_headers(
+            ns.payload,
+            0,
+            &[60, 0, 0, 0, 0, 0, 0, 0, 58, 0, 1, 4, 0, 0, 0, 0],
+        );
+        assert!(matches!(discovery(&ns), Some(Some(Discovery::Solicitation {
+            source: actual_source, target: actual_target, source_mac: Some(actual_mac),
+        })) if actual_source == source && actual_target == target && actual_mac == mac));
+        let na = advertise(mac, [2, 0, 0, 0, 0, 2], source, target);
+        let na = with_headers(na.payload, 60, &[58, 0, 1, 4, 0, 0, 0, 0]);
+        assert!(
+            matches!(discovery(&na), Some(Some(Discovery::Advertisement {
+            target, target_mac, solicited: true,
+        })) if target == source && target_mac == mac)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_nd_options_and_fragment_headers() {
+        let ns = solicit(
+            [2, 0, 0, 0, 0, 1],
+            "fe80::1".parse().unwrap(),
+            "fe80::2".parse().unwrap(),
+        );
+        let bad_options = with_headers(ns.payload.clone(), 60, &[58, 0, 1, 7, 0, 0, 0, 0]);
+        assert!(matches!(discovery(&bad_options), Some(None)));
+        let fragment = with_headers(ns.payload, 44, &[58, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(matches!(discovery(&fragment), Some(None)));
+        let mut ordinary = fragment;
+        ordinary[48] = 128;
+        assert!(discovery(&ordinary).is_none());
+    }
 }

@@ -1097,15 +1097,63 @@ def test_multicast_subscriptions(rust, stock, network, ports, addresses):
     print("The Rust network API reported live IPv4 and IPv6 multicast changes and the ARP ADI", flush=True)
 
 
-def peer_link_local(node, device, peer_address):
+def overlay_peer_mac(node, device, peer_address):
     def peer_mac():
         neighbors = json.loads(run(*node.prefix, "ip", "-6", "-j", "neigh", "show",
                                    "to", peer_address, "dev", device).stdout)
         return next((entry["lladdr"] for entry in neighbors if "lladdr" in entry), None)
 
-    mac = bytearray.fromhex(until("the original TAP to learn the TUN's MAC", peer_mac).replace(":", ""))
+    return until("the original TAP to learn the TUN's MAC", peer_mac)
+
+
+def peer_link_local(node, device, peer_address):
+    mac = bytearray.fromhex(overlay_peer_mac(node, device, peer_address).replace(":", ""))
     mac[0] ^= 2
     return str(ipaddress.IPv6Address(b"\xfe\x80" + bytes(6) + mac[:3] + b"\xff\xfe" + mac[3:]))
+
+
+def check_tun_neighbor_discovery(stock, device, source, target, peer_ip):
+    # Send a normal unicast solicitation with a padded Destination Options header over the stock TAP.
+    probe = """
+import ipaddress, socket, struct, sys, time
+
+device, source, target, mac = sys.argv[1:]
+source = ipaddress.IPv6Address(source).packed
+target = ipaddress.IPv6Address(target).packed
+remote_mac = bytes.fromhex(mac.replace(':', ''))
+ethertype = b'\\x86\\xdd'
+with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x86dd)) as tap:
+    tap.bind((device, 0x86dd))
+    local_mac = tap.getsockname()[4]
+    solicitation = b'\\x87' + bytes(7) + target + b'\\x01\\x01' + local_mac
+    pseudo_header = struct.pack('!16s16sI3xB', source, target, len(solicitation), 58)
+    data = pseudo_header + solicitation
+    checksum = sum(struct.unpack(f'!{len(data) // 2}H', data))
+    while checksum >> 16:
+        checksum = (checksum & 65535) + (checksum >> 16)
+    solicitation = solicitation[:2] + struct.pack('!H', ~checksum & 65535) + solicitation[4:]
+    extensions = bytes((58, 0, 1, 4, 0, 0, 0, 0))
+    ipv6 = struct.pack('!IHBB16s16s', 6 << 28, len(extensions) + len(solicitation), 60, 255, source, target)
+    packet = remote_mac + local_mac + ethertype + ipv6 + extensions + solicitation
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        tap.send(packet)
+        tap.settimeout(0.25)
+        try:
+            while time.monotonic() < deadline:
+                reply = tap.recv(2048)
+                if (reply[:14] == local_mac + remote_mac + ethertype
+                    and reply[20:22] == bytes((58, 255)) and reply[22:54] == target + source
+                    and reply[54:56] == b'\\x88\\x00' and reply[62:86] == target + b'\\x02\\x01' + remote_mac):
+                    sys.exit(0)
+        except TimeoutError:
+            pass
+    sys.exit('no Neighbor Advertisement from the embedded TUN')
+"""
+    mac = overlay_peer_mac(stock, device, peer_ip)
+    result = run(*stock.prefix, sys.executable, "-c", probe, device, source, target, mac, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"the TUN did not handle IPv6 Destination Options in neighbor discovery: {result.stderr}")
 
 
 def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, underlay):
@@ -1164,6 +1212,8 @@ def test_ip_port(args, cleanup, rust, stock, root, network, stock_namespace, und
     until("stock to the shared TUN's IPv6 link-local address", lambda: ping(stock, f"{link_local}%{stock_device}"))
     until("the shared TUN to the stock IPv6 link-local address", lambda: ping(rust, f"{stock_link_local}%{device}"))
     print("The shared TUN and stock TAP used their IPv6 link-local addresses in both directions", flush=True)
+    check_tun_neighbor_discovery(stock, stock_device, stock_link_local, link_local, client_addresses[6])
+    print("The TUN answered a stock TAP Neighbor Solicitation carrying IPv6 Destination Options", flush=True)
     exchange_multicast(rust, stock, device, stock_device, client_addresses, stock_addresses)
     print("The shared TUN and stock TAP exchanged IPv4 and IPv6 UDP multicast using kernel socket joins", flush=True)
     for target in ("172.25.59.255", "255.255.255.255"):
