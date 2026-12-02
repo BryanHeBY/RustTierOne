@@ -218,6 +218,10 @@ async fn update_settings(State(control): State<Control>, body: Bytes) -> Result 
             .settings
             .relay()
             .map_err(|_| StatusCode::BAD_REQUEST)?;
+        parsed
+            .settings
+            .management_sources()
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
         let bytes = serde_json::to_vec_pretty(&config).map_err(config_error)?;
         let path = control.home_dir.join("local.conf");
         let directory = fs::File::open(control.home_dir.as_path()).map_err(config_error)?;

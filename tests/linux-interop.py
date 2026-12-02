@@ -1200,7 +1200,8 @@ def test_cli_compat(rust, stock, stock_cli, network, ports):
     print("Address selectors and both setting forms worked against Rust and stock daemons", flush=True)
 
 
-def local_http(node, method, path, body=None, token="authtoken.secret", carrier="header", response_header="Content-Type"):
+def local_http(node, method, path, body=None, token="authtoken.secret", carrier="header", response_header="Content-Type",
+               *, host="127.0.0.1", source_prefix=None, extra_headers=None):
     script = """
 import http.client
 import json
@@ -1208,8 +1209,8 @@ from pathlib import Path
 import sys
 from urllib.parse import urlencode
 
-home, port, method, path, body, token_file, carrier, response_header = sys.argv[1:]
-headers = {"Content-Type": "application/json"}
+home, host, port, method, path, body, token_file, carrier, response_header, extra_headers = sys.argv[1:]
+headers = {"Content-Type": "application/json", **json.loads(extra_headers)}
 if token_file:
     token = (Path(home) / token_file).read_text().strip()
     if carrier == "bearer":
@@ -1218,13 +1219,18 @@ if token_file:
         path += "?" + urlencode({"auth": token})
     else:
         headers["x-zt1-auth"] = token
-connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=5)
-connection.request(method, path, body or None, headers)
-response = connection.getresponse()
-print(json.dumps([response.status, response.getheader(response_header), response.read().decode()]))
+connection = http.client.HTTPConnection(host, int(port), timeout=5)
+try:
+    connection.request(method, path, body or None, headers)
+    response = connection.getresponse()
+    print(json.dumps([response.status, response.getheader(response_header), response.read().decode()]))
+except ConnectionRefusedError:
+    print(json.dumps([None, None, ""]))
 """
-    result = run(*node.prefix, sys.executable, "-c", script, node.home, PORT, method, path,
-                 json.dumps(body) if body is not None else "", token or "", carrier, response_header)
+    prefix = node.prefix if source_prefix is None else source_prefix
+    result = run(*prefix, sys.executable, "-c", script, node.home, host, PORT, method, path,
+                 json.dumps(body) if body is not None else "", token or "", carrier, response_header,
+                 json.dumps(extra_headers or {}))
     return json.loads(result.stdout)
 
 
@@ -1273,6 +1279,56 @@ def test_config_api(args, cleanup, rust, stock, info):
         if request(node, "GET", "/config") != [200, config] or node.request("info")["address"] != info[node]["address"]:
             raise RuntimeError(f"{node.label} lost its settings or identity on restart")
     print("Both daemons exposed loopback health and applied persisted settings after restart", flush=True)
+
+
+def test_management_api(args, cleanup, rust, stock, root_address, rust_address, stock_address):
+    allowed = str(ipaddress.ip_network(root_address))
+    management = "authtoken.secret"
+    metrics = "metricstoken.secret"
+    for node, binary, address, other in (
+        (rust, args.rusttierd, rust_address, stock),
+        (stock, args.upstream, stock_address, rust),
+    ):
+        node.start(cleanup, binary)
+        until(f"{node.label} management API", lambda: node.request("info"))
+
+        def request(path, status, *, source=(), token=management, headers=None):
+            code, _, _ = local_http(node, "GET", path, token=token, host=address,
+                                     source_prefix=source, extra_headers=headers)
+            if code != status:
+                raise RuntimeError(f"{node.label} remote {path} returned {code}, expected {status}")
+
+        default = None if node.rust else 401
+        request("/status", default)
+        if node.rust and local_http(node, "PUT", "/config/settings", {"allowManagementFrom": ["invalid"]})[0] != 400:
+            raise RuntimeError("rusttierd accepted an invalid management CIDR")
+        if local_http(node, "PUT", "/config/settings", {"allowManagementFrom": [allowed]})[0] != 200:
+            raise RuntimeError(f"{node.label} rejected a valid management CIDR")
+        request("/status", default)
+        stop(node.process)
+        node.start(cleanup, binary)
+        until(f"{node.label} management API after restart", lambda: node.request("info"))
+
+        for address_family in ("127.0.0.1", "::1"):
+            if local_http(node, "GET", "/status", host=address_family)[0] != 200:
+                raise RuntimeError(f"{node.label} did not listen on loopback {address_family}")
+        request("/health", 200, token=None)
+        request("/status", 401, token=None)
+        request("/status", 200)
+        request("/status", 401, token=metrics)
+        request("/metrics", 200, token=metrics)
+        forged_source = {"X-Forwarded-For": root_address, "Forwarded": f'for="{root_address}"'}
+        request("/status", 401, source=other.prefix, headers=forged_source)
+        request("/health", 401, source=other.prefix, token=None)
+        if node.rust:
+            request("/metrics", 401, source=other.prefix, token=metrics)
+            if local_http(node, "PUT", "/config/settings", {"allowManagementFrom": None})[0] != 200:
+                raise RuntimeError("rusttierd did not accept null to restore loopback-only access")
+            stop(node.process)
+            node.start(cleanup, binary)
+            until("Rust management API after restoring defaults", lambda: node.request("info"))
+            request("/status", None)
+    print(f"Both daemons enforced source CIDRs and token scopes over IPv{args.underlay_family}", flush=True)
 
 
 def data_counters(data, protocol):
@@ -1531,6 +1587,10 @@ def test(directory, args, cleanup, nodes):
     stock = Node(directory / "stock", stock_cli, stock_namespace.prefix)
     nodes.extend([root, rust, stock])
 
+    if args.management_api:
+        test_management_api(args, cleanup, rust, stock, root_address, rust_address, stock_address)
+        return
+
     if args.physical_paths:
         configure_physical_paths(rust, stock, rust_address, stock_address)
 
@@ -1709,6 +1769,8 @@ def main():
                           help="test address queries and network setting syntax against both daemons")
     scenario.add_argument("--config-api", action="store_true",
                           help="test loopback health and persistent configuration against both daemons")
+    scenario.add_argument("--management-api", action="store_true",
+                          help="test loopback listeners and management source CIDRs against both daemons")
     scenario.add_argument("--metrics", action="store_true",
                           help="test Prometheus metric families, live counters and authentication")
     scenario.add_argument("--sso-controller", type=Path,
@@ -1739,6 +1801,8 @@ def main():
         parser.error("--cli-compat runs a separate test")
     if args.config_api and args.exit_node:
         parser.error("--config-api runs a separate test")
+    if args.management_api and args.exit_node:
+        parser.error("--management-api runs a separate test")
     if args.metrics and args.exit_node:
         parser.error("--metrics runs a separate test")
     if args.physical_paths and args.exit_node:

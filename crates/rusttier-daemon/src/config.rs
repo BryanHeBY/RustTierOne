@@ -45,6 +45,7 @@ struct VirtualPeer {
 pub struct Settings {
     pub primary_port: Option<u16>,
     pub enable_metrics: bool,
+    allow_management_from: Option<Vec<String>>,
     allow_secondary_port: Option<bool>,
     secondary_port: u16,
     port_mapping_enabled: Option<bool>,
@@ -239,6 +240,17 @@ fn deserialize_trusted_path_id<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Settings {
+    pub fn management_sources(&self) -> io::Result<Vec<IpNet>> {
+        self.allow_management_from
+            .iter()
+            .flatten()
+            .map(|prefix| {
+                parse_prefix(prefix)
+                    .map_err(|_| invalid(format!("invalid allowManagementFrom prefix {prefix:?}")))
+            })
+            .collect()
+    }
+
     pub fn bonding(&self) -> io::Result<BondConfig> {
         let mut config = BondConfig {
             default_policy: self.default_bonding_policy.clone().unwrap_or_default(),

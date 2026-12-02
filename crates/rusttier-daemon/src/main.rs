@@ -1,6 +1,7 @@
 mod config;
 mod control;
 mod dns;
+mod management;
 mod metrics;
 mod policy;
 mod routes;
@@ -11,13 +12,12 @@ mod wire;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use rusttier::{DirectoryStateStore, NodeRuntime};
-use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
 const TOKEN_FILE: &str = "authtoken.secret";
@@ -58,6 +58,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let underlay = local_config.underlay(options.bind)?;
     let physical_paths = local_config.physical_paths(&options.state_dir)?;
     let settings = &local_config.settings;
+    let management_sources = settings.management_sources()?;
     let bonding = settings.bonding()?;
     let mut relay = settings.relay()?;
     if bonding.is_enabled() {
@@ -80,7 +81,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         settings.ports(),
     )?;
     let port = interfaces.port();
-    let http = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let http = management::Listeners::bind(port, &management_sources)
+        .map_err(|error| format!("could not bind management TCP port {port}: {error}"))?;
     let token = load_or_create_token(&options.state_dir.join(TOKEN_FILE))?;
     let metrics_token = load_or_create_token(&options.state_dir.join(METRICS_TOKEN_FILE))?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -125,7 +127,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let tap_task =
         (!options.headless).then(|| tokio::spawn(tap::run(runtime.handle(), taps, policies)));
 
-    let server = axum::serve(http, app).with_graceful_shutdown(async move {
+    let app = management::restrict(app, management_sources);
+    let server = axum::serve(
+        http,
+        app.into_make_service_with_connect_info::<management::Peer>(),
+    )
+    .with_graceful_shutdown(async move {
         tokio::select! {
             _ = interrupt.recv() => {},
             _ = terminate.recv() => {},

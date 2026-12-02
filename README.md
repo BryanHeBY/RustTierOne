@@ -22,7 +22,7 @@ sh tests/upstream-selftest.sh /path/to/zerotier-one-1.16.2.tar.gz
 
 ## Linux daemon
 
-`cargo run --bin rusttierd -- --state-dir ./node-state` starts a node with IPv4 and IPv6 UDP transport on port 9993 and a local HTTP API on `127.0.0.1:9993`. It discovers underlay addresses and binds each UDP socket to its interface. Use `--bind <address>` to select a single local address or `--port 0` to pick the port automatically. The daemon stores the port in `zerotier-one.port` and the private authentication token in `authtoken.secret` in the state directory.
+`cargo run --bin rusttierd -- --state-dir ./node-state` starts a node with IPv4 and IPv6 UDP transport on port 9993 and a local HTTP API on `127.0.0.1:9993` and `[::1]:9993` when IPv6 is available. It discovers underlay addresses and binds each UDP socket to its interface. Use `--bind <address>` to select a single local address or `--port 0` to pick the port automatically. The daemon stores the port in `zerotier-one.port` and the private authentication token in `authtoken.secret` in the state directory.
 
 The daemon uses `/dev/net/tun` and `CAP_NET_ADMIN` to create a Linux TAP interface for each authorized network. It reconciles assigned addresses, routes, and multicast subscriptions. `allowManaged` controls address and route installation, and `allowGlobal` opts into globally scoped prefixes. With `allowDefault` enabled, a controller-provided default route is installed as two `/1` routes while the node is online. Device-bound UDP can still use the physical default route, and more-specific LAN routes retain priority. Settings are stored in `networks.d/<network-id>.local.conf`. Use `--headless` for control-only operation without host interfaces.
 
@@ -74,7 +74,9 @@ Use `rusttierctl get <network-id> ip`, `ip4`, `ip6`, `ip6plane`, or `ip6prefix` 
 
 Run `rusttierctl -D ./node-state dump` to write `rusttier_dump.txt` in the current directory. Add `--output <path>` to select a file, or `--json` to print JSON to stdout. JSON can also be saved with `--output`. The report includes node status, networks, peers, the local configuration file, and interface addresses, MACs and MTUs. Report files created by the Rust CLI use mode 0600.
 
-The authenticated `GET /config` endpoint returns the stored `local.conf` configuration. Send a JSON object to `POST /config/settings` or `PUT /config/settings` to replace the specified keys under `settings`. Restart the daemon to apply the new settings. `GET /status` includes the effective transport settings, peer-observed UDP endpoints, and the signed planet's ID and timestamp. The loopback `GET /health` endpoint reports whether the node is online and its version without requiring an API token.
+The authenticated `GET /config` endpoint returns the stored `local.conf` configuration. Send a JSON object to `POST /config/settings` or `PUT /config/settings` to replace the specified keys under `settings`. Restart the daemon to apply the new settings. `GET /status` includes the effective transport settings, peer-observed UDP endpoints, and the signed planet's ID and timestamp. `GET /health` reports whether the node is online and its version without requiring an API token.
+
+Set `settings.allowManagementFrom` to an array of IPv4 or IPv6 CIDRs to allow management from those source networks after restart. A bare IP authorizes that single address. The daemon opens a remote listener only for the configured address families, checks the TCP connection's source address for every route, and still requires the corresponding token on management and metrics endpoints. Set `allowManagementFrom` to `null` or `[]` to return to loopback listeners. [ZeroTier client configuration](https://docs.zerotier.com/config/#local-configuration-options)
 
 Set `settings.enableMetrics` to `true` in `local.conf` and restart to export Prometheus client metrics. `GET /metrics` serves the snapshot from `metrics.prom`, which the daemon updates every five seconds in its state directory with mode 0600. Use `Authorization: Bearer <token>` with the value in `metricstoken.secret` to scrape the endpoint. The metrics token is scoped to `/metrics`. Metrics cover packet types and errors, network and peer activity, and bytes sent and received over UDP and TCP. [ZeroTier metrics tutorial](https://docs.zerotier.com/metrics-monitoring/)
 
@@ -125,6 +127,8 @@ Run it with `--bonding-loss` for the equivalent check with injected packet loss.
 Run it with `--diagnostics` to check the original CLI's diagnostic export from the Rust daemon and the Rust CLI's export from the original daemon. It verifies configured and effective status, peer-observed UDP addresses, and the physical and virtual interfaces. Use `--underlay-family 6` for IPv6.
 
 Run it with `--config-api` to verify health, authenticated configuration updates, and socket changes and network connectivity after restarting both daemons.
+
+Run it with `--management-api` to check both loopback listeners, remote source restrictions, and management and metrics token permissions. Repeat with `--underlay-family 6` to exercise remote IPv6 connections.
 
 Run it with `--metrics` to verify Prometheus metric families, byte counters under live traffic, and read-only metrics tokens against both daemons. The `--tcp-relay` test also verifies that TCP relay bytes are counted separately.
 
