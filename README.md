@@ -32,6 +32,8 @@ When the core reports a fatal identity collision, `rusttierd` saves the old key 
 
 The daemon uses `/dev/net/tun` and `CAP_NET_ADMIN` to create a Linux TAP interface for each authorized network. It reconciles assigned addresses, routes, and multicast subscriptions. `allowManaged` controls address and route installation, and `allowGlobal` opts into globally scoped prefixes. With `allowDefault` enabled, a controller-provided default route is installed as two `/1` routes while the node is online. Device-bound UDP can still use the physical default route, and more-specific LAN routes retain priority. Settings are stored in `networks.d/<network-id>.local.conf`. Use `--headless` for control-only operation without host interfaces.
 
+A root launcher can pass `--user <account>` to run `rusttierd` under an existing non-root Linux account. Use a state directory and files owned by that account. The daemon switches to its UID and primary GID before starting worker threads and retains only `CAP_NET_ADMIN`, `CAP_NET_RAW`, and `CAP_NET_BIND_SERVICE` available to the launcher. This also works with `-d`. [Linux capabilities](https://man7.org/linux/man-pages/man7/capabilities.7.html)
+
 The daemon uses ZeroTier's address scopes for `allowGlobal`. A comma-separated list of CIDRs in the per-network `allowManaged` file setting limits managed addresses and routes to prefixes contained in that list. Managed gateway routes use Linux metric 5000 so lower-metric physical routes with the same destination prefix retain priority. [ZeroTier One 1.16.2 managed network policy](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/service/OneService.cpp#L2997)
 
 RustTier periodically restores missing assigned addresses on its TAP. It removes managed addresses by address and prefix, and enables IPv4 secondary address promotion on the TAP when the kernel allows it. [Linux `promote_secondaries`](https://docs.kernel.org/networking/ip-sysctl.html)
@@ -169,6 +171,8 @@ Pass `--multicore` to check two real TAP queues, worker affinity on the CPUs gra
 Pass `--state-migration` to start with the original daemon and hand its state directory to RustTier. The test checks the node identity, saved membership, managed address policy, legacy TAP name, and fallback when that name is occupied.
 
 Pass `--daemon-lifecycle` to check background launch against the original daemon. The test verifies readiness, startup error propagation, PID and port discovery, exclusive state ownership, recovery after a forced exit, Unix signals, and cleanup of a stalled management request and a real TAP.
+
+Pass `--daemon-user <account>` to verify the real process credentials, retained network capabilities, TAP traffic with the original client, and state across daemon restarts. Use an existing non-root account. An unprivileged test launcher needs `getsubids` and subordinate UID/GID ranges that can map the account's IDs in the test namespace.
 
 Run it with `--config-api` to verify health, authenticated configuration updates, and network connectivity after restarting both daemons. The Rust daemon also retries a live port update after the conflicting socket closes.
 

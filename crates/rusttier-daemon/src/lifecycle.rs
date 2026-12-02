@@ -69,6 +69,9 @@ pub fn detach(options: &Options, home: &Path) -> io::Result<()> {
     if let Some(address) = options.bind {
         command.arg("--bind").arg(address.to_string());
     }
+    if let Some(user) = &options.user {
+        command.arg("--user").arg(user);
+    }
     if options.headless {
         command.arg("--headless");
     }

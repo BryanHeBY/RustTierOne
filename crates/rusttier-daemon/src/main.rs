@@ -6,6 +6,7 @@ mod lifecycle;
 mod management;
 mod metrics;
 mod policy;
+mod privileges;
 mod reload;
 mod routes;
 mod sso;
@@ -48,6 +49,9 @@ struct Options {
     /// Run the node without creating Linux TAP interfaces.
     #[arg(long)]
     headless: bool,
+    /// Start as a non-root Linux account, keeping network capabilities held by the launcher.
+    #[arg(long, value_name = "ACCOUNT")]
+    user: Option<String>,
     /// Start a background daemon and return when it is ready.
     #[arg(short = 'd', long)]
     daemonize: bool,
@@ -67,15 +71,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(lifecycle::detach(&options, home)?);
     }
     let mut startup = lifecycle::Startup::new(options.background_child);
-    let result = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(Box::<dyn Error>::from)
-        .and_then(|runtime| {
-            let result = runtime.block_on(run(&options, home, &mut startup));
-            runtime.shutdown_background();
-            result
-        });
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        if let Some(user) = &options.user {
+            privileges::switch_user(user).map_err(|error| {
+                io::Error::new(error.kind(), format!("could not start as {user}: {error}"))
+            })?;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let result = runtime.block_on(run(&options, home, &mut startup));
+        runtime.shutdown_background();
+        result
+    })();
     if let Err(error) = &result {
         startup.failed(error.as_ref());
     }

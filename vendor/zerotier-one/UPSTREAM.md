@@ -30,6 +30,8 @@ Local Ethernet loopback and synthesized IPv6 neighbor replies are delivered on t
 
 `ZT_RustTier_exportMetrics` serializes the existing process-wide client metric registry in the Prometheus text format and uses byte counts supplied by the host that owns the underlay sockets.
 
+The protocol core leaves metrics file output to the host. It omits the native `SaveToFile` instance, which would otherwise start a thread during static initialization before the Rust daemon switches to its service credentials.
+
 Direct HELLO and ECHO probes consult the existing host path-check callback. Endpoint hints also pass the core's normal path checks before probing.
 
 `ZT_RustTier_setBondingPolicy` configures the standard native multipath policies and supplies a callback for mapping host socket IDs to interface names and ports. Each node owns its bond registry, configuration, and link state.

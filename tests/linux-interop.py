@@ -9,6 +9,7 @@ from itertools import groupby
 import json
 import os
 from pathlib import Path
+import pwd
 import select
 import shutil
 import signal
@@ -1813,13 +1814,41 @@ sys.exit(result.returncode)
                *arguments, check=False)
 
 
-def test_daemon_lifecycle(args, cleanup, rust, stock):
+def become_child_subreaper():
     import ctypes
 
     # Reap background children once their launcher exits.
     PR_SET_CHILD_SUBREAPER = 36
     if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "could not become a child subreaper")
+
+
+def track_background_daemon(cleanup, node):
+    path = node.home / "zerotier-one.pid"
+    pid = until(f"{node.label} background PID", lambda: path.exists() and int(path.read_text()))
+    descriptor = os.pidfd_open(pid)
+    cleanup.callback(os.close, descriptor)
+
+    def finish(sig=signal.SIGTERM):
+        try:
+            signal.pidfd_send_signal(descriptor, sig)
+        except ProcessLookupError:
+            pass
+        if not select.select([descriptor], [], [], 10)[0]:
+            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            raise RuntimeError(f"{node.label} background process did not stop")
+        try:
+            return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        except ChildProcessError:
+            return None
+
+    cleanup.callback(finish)
+    return pid, finish
+
+
+def test_daemon_lifecycle(args, cleanup, rust, stock):
+    become_child_subreaper()
 
     def metadata(node, name):
         path = node.home / f"zerotier-one.{name}"
@@ -1835,28 +1864,6 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
             if info(node)["address"] != before or metadata(node, "pid") != pid:
                 raise RuntimeError(f"{node.label} stopped or changed identity after {sig.name}")
 
-    def track(node):
-        pid = until(f"{node.label} background PID", lambda: metadata(node, "pid"))
-        descriptor = os.pidfd_open(pid)
-        cleanup.callback(os.close, descriptor)
-
-        def finish(sig=signal.SIGTERM):
-            try:
-                signal.pidfd_send_signal(descriptor, sig)
-            except ProcessLookupError:
-                pass
-            if not select.select([descriptor], [], [], 10)[0]:
-                signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-                os.waitpid(pid, 0)
-                raise RuntimeError(f"{node.label} background process did not stop")
-            try:
-                return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-            except ChildProcessError:
-                return None
-
-        cleanup.callback(finish)
-        return pid, finish
-
     with (stock.home / "daemon.log").open("w") as logfile:
         launch = subprocess.Popen(
             [*stock.prefix, args.upstream, "-U", "-d", f"-p{PORT}", stock.home],
@@ -1865,7 +1872,7 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
         cleanup.callback(stop, launch)
         if launch.wait(timeout=8) != 0:
             raise RuntimeError("the original background launcher failed")
-    stock_pid, stock_stop = track(stock)
+    stock_pid, stock_stop = track_background_daemon(cleanup, stock)
     until("stock background management", lambda: stock.command("-j", "info", check=False).returncode == 0)
     stock_id = info(stock)["address"]
     refused = run(*stock.prefix, args.rusttierd, "--headless", "--port", "0", stock.home, check=False)
@@ -1894,7 +1901,7 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
     def start():
         run(*rust.prefix, *launch_args)
         # The launcher must not succeed before discovery and the management API are available.
-        pid, finish = track(rust)
+        pid, finish = track_background_daemon(cleanup, rust)
         port = metadata(rust, "port")
         node_id = info(rust)["address"]
         if os.getsid(pid) != pid or not port or not node_id:
@@ -1984,6 +1991,87 @@ with socket.create_connection(("127.0.0.1", int(port)), timeout=8) as client:
           flush=True)
     print("The daemons handled Unix lifecycle signals and RustTier canceled a stalled HTTP request on shutdown",
           flush=True)
+
+
+def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
+    become_child_subreaper()
+    account = pwd.getpwnam(args.daemon_user)
+    if account.pw_uid == 0:
+        raise RuntimeError("--daemon-user requires a non-root test account")
+    public = rust.home / "identity.public"
+    secret = rust.home / "identity.secret"
+    run(directory / "zerotier-idtool", "generate", secret, public)
+    secret.chmod(0o600)
+    saved_identity = public.read_text().split(":", 1)[0]
+    # Only prepare the temporary RustTier fixture. Identities and the signed
+    # Moon are already present when the account runs the client.
+    directory.chmod(0o711)
+    os.chown(rust.home, account.pw_uid, account.pw_gid)
+    rust.home.chmod(0o700)
+    for path in rust.home.rglob("*"):
+        os.chown(path, account.pw_uid, account.pw_gid, follow_symlinks=False)
+
+    rejected = run(*rust.prefix, args.rusttierd, "-d", "--user", "root", "--headless", rust.home, check=False)
+    if rejected.returncode == 0 or "must have a non-root UID" not in rejected.stderr:
+        raise RuntimeError(f"the launcher did not reject a root service account: {rejected.stderr}")
+
+    def credentials(pid):
+        return dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
+
+    allowed = sum(1 << capability for capability in (10, 12, 13))  # NET_BIND_SERVICE, NET_ADMIN, NET_RAW
+    expected = int(credentials(os.getpid())["CapPrm"], 16) & allowed
+
+    def launch():
+        run(*rust.prefix, args.rusttierd, "-d", "--user", account.pw_name, f"-p{PORT}", rust.home)
+        pid, finish = track_background_daemon(cleanup, rust)
+        for thread in (Path(f"/proc/{pid}/task")).iterdir():
+            status = credentials(thread.name)
+            if list(map(int, status["Uid"].split())) != [account.pw_uid] * 4:
+                raise RuntimeError("a daemon thread retained a different UID")
+            if list(map(int, status["Gid"].split())) != [account.pw_gid] * 4 or status["Groups"].strip():
+                raise RuntimeError("a daemon thread retained different or supplementary groups")
+            retained = {key: int(status[key], 16) for key in ("CapPrm", "CapEff")}
+            if retained != {"CapPrm": expected, "CapEff": expected}:
+                raise RuntimeError(f"unexpected capabilities for {status['Name'].strip()}: {retained}, expected {expected:#x}")
+            if status["NoNewPrivs"].strip() != "1" or any(int(status[key], 16) for key in ("CapInh", "CapAmb")):
+                raise RuntimeError("a daemon thread can gain privileges through a subsequent exec")
+        for name in ("identity.secret", "authtoken.secret", "rusttierd.log"):
+            stat = (rust.home / name).stat()
+            if stat.st_uid != account.pw_uid or stat.st_gid != account.pw_gid or stat.st_mode & 0o777 != 0o600:
+                raise RuntimeError(f"the daemon did not create private service-account state in {name}")
+        return finish, json.loads(rust.command("-j", "info").stdout)["address"]
+
+    for node in (root, stock):
+        until(f"{node.label} management API", lambda: node.request("info"))
+    finish, identity = launch()
+    if identity != saved_identity:
+        raise RuntimeError("the service-account daemon did not load the existing identity")
+    network = f"ff0a{moon}01"
+    root.join(network)
+    stock_addresses = overlay_addresses(stock.join(network))
+    rust.command("join", network)
+
+    def port():
+        networks = json.loads(rust.command("-j", "listnetworks").stdout)
+        return next((entry for entry in networks if entry["nwid"] == network and entry["status"] == "OK"
+                     and entry["portDeviceName"] != "-"), None)
+
+    first = until("service-account TAP", port)
+    addresses = overlay_addresses(first)
+    for family in (4, 6):
+        until(f"service account sent IPv{family} to stock", lambda: ping(rust, stock_addresses[family]))
+        tcp_round_trip(stock, rust, addresses[family], expected_peer=stock_addresses[family])
+    if finish() != 0:
+        raise RuntimeError("the service-account daemon did not exit cleanly")
+
+    finish, restarted_identity = launch()
+    if restarted_identity != identity or overlay_addresses(until("restored service-account TAP", port)) != addresses:
+        raise RuntimeError("the service-account daemon did not restore its identity and network membership")
+    for family in (4, 6):
+        until(f"service account recovered IPv{family} connectivity", lambda: ping(rust, stock_addresses[family]))
+    if finish() != 0:
+        raise RuntimeError("the restarted service-account daemon did not exit cleanly")
+    print("A non-root RustTier service account kept its network capabilities, state, and IPv4/IPv6 connectivity", flush=True)
 
 
 def test_web_app(args, cleanup, rust, stock, rust_address, stock_address, root_address):
@@ -2926,6 +3014,9 @@ def test(directory, args, cleanup, nodes):
     )
     root.start(cleanup, args.upstream)
     stock.start(cleanup, args.upstream)
+    if args.daemon_user:
+        test_daemon_user(args, cleanup, directory, rust, stock, root, moon_id)
+        return
     if other:
         other.start(cleanup, args.upstream)
     if args.tcp_relay:
@@ -3075,6 +3166,8 @@ def main():
                           help="reuse a stock state directory and check legacy TAP names")
     scenario.add_argument("--daemon-lifecycle", action="store_true",
                           help="test background readiness, PID files, and exclusive state ownership")
+    scenario.add_argument("--daemon-user", metavar="ACCOUNT",
+                          help="test a non-root Rust daemon, retained capabilities, and state across restarts")
     scenario.add_argument("--cli-compat", action="store_true",
                           help="test address queries and network setting syntax against both daemons")
     scenario.add_argument("--config-api", action="store_true",
@@ -3125,6 +3218,8 @@ def main():
         parser.error("--state-migration runs a separate test")
     if args.daemon_lifecycle and args.exit_node:
         parser.error("--daemon-lifecycle runs a separate test")
+    if args.daemon_user and args.exit_node:
+        parser.error("--daemon-user runs a separate test")
     if args.cli_compat and args.exit_node:
         parser.error("--cli-compat runs a separate test")
     if args.config_api and args.exit_node:
@@ -3154,7 +3249,16 @@ def main():
     if args.oidc_controller and (args.underlay_family != 4 or args.exit_node):
         parser.error("--oidc-controller requires an IPv4 underlay and runs separately")
     if not args.isolated:
-        return subprocess.call(["unshare", "-Urn", sys.executable, __file__, "--isolated", *sys.argv[1:]])
+        isolation = ["-Urn"]
+        if args.daemon_user:
+            isolation = ["--net"]
+            if os.geteuid() != 0:
+                caller = pwd.getpwuid(os.getuid()).pw_name
+                isolation.append("--map-root-user")
+                for kind, option in (([], "--map-users"), (["-g"], "--map-groups")):
+                    _, _, first, count = run("getsubids", *kind, caller).stdout.splitlines()[0].split()
+                    isolation.append(f"{option}=1:{first}:{count}")
+        return subprocess.call(["unshare", *isolation, sys.executable, __file__, "--isolated", *sys.argv[1:]])
 
     args.upstream = args.upstream.resolve(strict=True)
     args.rusttierd = args.rusttierd.resolve(strict=True)
