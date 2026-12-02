@@ -8,12 +8,33 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use rusttier::{Error as NodeError, RuntimeError, StateKey, StateStore};
+
 use crate::{Options, write_private};
 
 const PID_FILE: &str = "zerotier-one.pid";
 const PORT_FILE: &str = "zerotier-one.port";
 const READY: &str = "rusttierd ready";
 const STARTUP_ERROR: &str = "rusttierd startup failed: ";
+
+pub fn is_identity_collision(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<RuntimeError>(),
+        Some(RuntimeError::Node(NodeError::IdentityCollision))
+    )
+}
+
+pub fn backup_colliding_identity(home: &Path, store: &mut impl StateStore) -> io::Result<()> {
+    let secret = store
+        .load(StateKey::IdentitySecret)?
+        .filter(|secret| !secret.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "colliding identity is missing"))?;
+    write_private(&home.join("identity.secret.saved_after_collision"), &secret)?;
+    // The secret decides the next node's identity. Delete it last, after the
+    // backup is durable and the retired public identity has been removed.
+    store.save(StateKey::IdentityPublic, None)?;
+    store.save(StateKey::IdentitySecret, None)
+}
 
 pub fn detach(options: &Options, home: &Path) -> io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
@@ -225,4 +246,50 @@ fn stock_process(home: &Path) -> io::Result<Option<u32>> {
         process.join("cwd").join(state)
     };
     Ok((fs::canonicalize(absolute).ok().as_ref() == Some(&fs::canonicalize(home)?)).then_some(pid))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use rusttier::{DirectoryStateStore, Node, NodeOptions};
+
+    use super::*;
+
+    #[test]
+    fn collision_rotation_preserves_the_old_secret_and_membership() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = DirectoryStateStore::open(home.path()).unwrap();
+        let old = Node::new(store.try_clone().unwrap(), NodeOptions::default(), 1000).unwrap();
+        let old_id = old.id();
+        drop(old);
+        let secret = store.load(StateKey::IdentitySecret).unwrap().unwrap();
+        let public = store.load(StateKey::IdentityPublic).unwrap().unwrap();
+        let membership = StateKey::Network(0x123456789a000001);
+        store.save(membership, Some(b"cached config")).unwrap();
+        let backup = home.path().join("identity.secret.saved_after_collision");
+
+        fs::create_dir(&backup).unwrap();
+        assert!(backup_colliding_identity(home.path(), &mut store).is_err());
+        assert_eq!(
+            store.load(StateKey::IdentitySecret).unwrap(),
+            Some(secret.clone())
+        );
+        assert_eq!(store.load(StateKey::IdentityPublic).unwrap(), Some(public));
+        fs::remove_dir(&backup).unwrap();
+
+        backup_colliding_identity(home.path(), &mut store).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), secret);
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(store.load(StateKey::IdentitySecret).unwrap().is_none());
+        assert!(store.load(StateKey::IdentityPublic).unwrap().is_none());
+        assert!(DirectoryStateStore::open(home.path()).is_err());
+        let new = Node::new(store.try_clone().unwrap(), NodeOptions::default(), 2000).unwrap();
+        assert_ne!(new.id(), old_id);
+        assert_eq!(store.load(membership).unwrap().unwrap(), b"cached config");
+        assert_eq!(fs::read(&backup).unwrap(), secret);
+    }
 }

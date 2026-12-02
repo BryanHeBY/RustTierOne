@@ -81,6 +81,16 @@ impl DirectoryStateStore {
         self._lock.try_clone()
     }
 
+    /// Reuse the locked directory across consecutive node runtimes. The
+    /// directory remains locked until the last store or retained lock drops.
+    /// Use the stores with only one live node at a time.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            root: self.root.clone(),
+            _lock: self._lock.try_clone()?,
+        })
+    }
+
     fn path(&self, key: StateKey) -> PathBuf {
         match key {
             StateKey::IdentityPublic => self.root.join("identity.public"),

@@ -89,13 +89,49 @@ async fn run(
             .open("/dev/net/tun")
             .map_err(|error| format!("could not open /dev/net/tun: {error}"))?;
     }
-    let store = DirectoryStateStore::open(home).map_err(|error| {
+    let mut store = DirectoryStateStore::open(home).map_err(|error| {
         format!(
             "could not acquire state directory {}: {error}",
             home.display()
         )
     })?;
-    let _state_lock = store.retain_lock()?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let (stop, shutdown) = watch::channel(false);
+    let daemon = async {
+        while !*shutdown.borrow() {
+            match run_session(options, home, store.try_clone()?, startup, shutdown.clone()).await {
+                Err(error) if lifecycle::is_identity_collision(error.as_ref()) => {
+                    lifecycle::backup_colliding_identity(home, &mut store)?;
+                    eprintln!("rusttierd saved the colliding identity and retired it");
+                }
+                result => return result,
+            }
+        }
+        Ok(())
+    };
+    tokio::pin!(daemon);
+    tokio::select! {
+        result = &mut daemon => result,
+        _ = async {
+            tokio::select! {
+                _ = interrupt.recv() => {},
+                _ = terminate.recv() => {},
+            }
+        } => {
+            stop.send_replace(true);
+            daemon.await
+        }
+    }
+}
+
+async fn run_session(
+    options: &Options,
+    home: &Path,
+    store: DirectoryStateStore,
+    startup: &mut lifecycle::Startup,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), Box<dyn Error>> {
     let discovery = lifecycle::RuntimeFiles::claim(home)?;
     startup.attach_log(home)?;
     let policies = policy::NetworkPolicies::open(home)?;
@@ -132,9 +168,6 @@ async fn run(
         .map_err(|error| format!("could not bind management TCP port {port}: {error}"))?;
     let token = load_or_create_token(&home.join(TOKEN_FILE))?;
     let metrics_token = load_or_create_token(&home.join(METRICS_TOKEN_FILE))?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-
     let runtime = NodeRuntime::start(store, transport, live.options).await?;
     runtime
         .handle()
@@ -146,7 +179,8 @@ async fn run(
             .configure_bonding(live.bonding.clone())
             .await?;
     }
-    let identity = runtime.handle().status().await?.id;
+    let node = runtime.handle();
+    let identity = node.id();
     let metrics_path = home.join("metrics.prom");
     let (metrics_enabled, metrics_options) = watch::channel(live.metrics);
     let (stop_metrics, metrics_task) = metrics::start(
@@ -202,8 +236,8 @@ async fn run(
     )
     .with_graceful_shutdown(async move {
         tokio::select! {
-            _ = interrupt.recv() => {},
-            _ = terminate.recv() => {},
+            _ = shutdown.wait_for(|stop| *stop) => {},
+            _ = node.wait_for_stop() => {},
         }
     });
     startup.ready();
@@ -226,8 +260,8 @@ async fn run(
     let discovery_cleanup = discovery.remove();
     server_result?;
     tap_shutdown?;
-    node_shutdown?;
     discovery_cleanup?;
+    node_shutdown?;
     Ok(())
 }
 

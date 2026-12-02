@@ -1,12 +1,13 @@
 use std::future::pending;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusttier::{
     DirectoryStateStore, IncomingPacket, NetworkStatus, NodeOptions, NodeRuntime, OutgoingPacket,
     OwnedFrame, PeerRole, RuntimeError, StateKey, StateStore, WireTransport,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 
 struct HeldEgress(mpsc::UnboundedSender<OutgoingPacket>);
@@ -20,6 +21,42 @@ impl WireTransport for HeldEgress {
         let _ = self.0.send(packet);
         pending().await
     }
+}
+
+struct FailedIngress(Arc<Notify>);
+
+impl WireTransport for FailedIngress {
+    async fn receive(&self, _: &mut [u8]) -> io::Result<IncomingPacket> {
+        self.0.notified().await;
+        Err(io::ErrorKind::ConnectionReset.into())
+    }
+
+    async fn send(&self, _: OutgoingPacket) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn stopping_is_observable_without_consuming_the_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let failure = Arc::new(Notify::new());
+    let runtime = NodeRuntime::start(
+        DirectoryStateStore::open(directory.path()).unwrap(),
+        FailedIngress(failure.clone()),
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let node = runtime.handle();
+    failure.notify_one();
+    timeout(Duration::from_secs(5), node.wait_for_stop())
+        .await
+        .unwrap();
+    assert!(matches!(node.status().await, Err(RuntimeError::Closed)));
+    assert!(matches!(
+        runtime.shutdown().await,
+        Err(RuntimeError::Io(error)) if error.kind() == io::ErrorKind::ConnectionReset
+    ));
 }
 
 #[tokio::test]

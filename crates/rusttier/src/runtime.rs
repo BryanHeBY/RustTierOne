@@ -186,6 +186,12 @@ impl NodeHandle {
         self.events.resubscribe()
     }
 
+    /// Wait until the runtime stops accepting commands. The owner can then
+    /// call [`NodeRuntime::shutdown`] to retrieve the reason for stopping.
+    pub async fn wait_for_stop(&self) {
+        self.commands.closed().await;
+    }
+
     /// Observe the current set of joined networks, including restored memberships.
     pub fn memberships(&self) -> watch::Receiver<BTreeSet<u64>> {
         self.memberships.clone()

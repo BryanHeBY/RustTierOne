@@ -66,6 +66,7 @@ pub enum Error {
     NullNode,
     State(io::Error),
     HostPanicked,
+    IdentityCollision,
     Halted,
     PacketTooLarge,
     QueryFailed,
@@ -78,6 +79,7 @@ impl fmt::Display for Error {
             Self::NullNode => formatter.write_str("ZeroTier core returned no node"),
             Self::State(error) => write!(formatter, "ZeroTier state callback failed: {error}"),
             Self::HostPanicked => formatter.write_str("ZeroTier host callback panicked"),
+            Self::IdentityCollision => formatter.write_str("ZeroTier node identity collision"),
             Self::Halted => formatter.write_str("ZeroTier node halted after a fatal error"),
             Self::PacketTooLarge => formatter.write_str("packet exceeds the native length field"),
             Self::QueryFailed => formatter.write_str("ZeroTier core could not allocate a snapshot"),
@@ -943,7 +945,12 @@ unsafe extern "C" fn report_event<S: StateStore>(
     };
     // SAFETY: The user pointer owns the callback context until node deletion.
     let callbacks = unsafe { &mut *user.cast::<Callbacks<S>>() };
-    callbacks.guard(|callbacks| callbacks.host.on_event(event));
+    callbacks.guard(|callbacks| {
+        callbacks.host.on_event(event);
+        if matches!(event, NodeEvent::IdentityCollision) {
+            callbacks.fail(Error::IdentityCollision);
+        }
+    });
 }
 
 fn native_result(result: io::Result<()>) -> c_int {
@@ -962,4 +969,61 @@ unsafe fn payload<'a>(data: *const c_void, length: c_uint) -> &'a [u8] {
     }
     // SAFETY: The caller guarantees length bytes for the returned lifetime.
     unsafe { slice::from_raw_parts(data.cast(), length as usize) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::DirectoryStateStore;
+
+    struct Events(mpsc::Sender<NodeEvent>);
+
+    impl Host for Events {
+        fn send_wire(&mut self, _: WirePacket<'_>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn deliver_frame(&mut self, _: u64, _: EthernetFrame<'_>) {}
+
+        fn configure_port(&mut self, _: PortOperation, _: NetworkConfig) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn on_event(&mut self, event: NodeEvent) {
+            self.0.send(event).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_identity_collision_halts_the_node_and_notifies_the_host() {
+        let home = tempfile::tempdir().unwrap();
+        let store = DirectoryStateStore::open(home.path()).unwrap();
+        let (events, received) = mpsc::channel();
+        let mut node =
+            Node::with_host(store, Events(events), NodeOptions::default(), 1000).unwrap();
+        let user = ptr::from_mut(node.callbacks.as_mut()).cast();
+
+        let result = node.call(|raw| {
+            // SAFETY: This is the live, boxed callback context on the node's owner thread.
+            unsafe {
+                report_event::<DirectoryStateStore>(
+                    raw,
+                    user,
+                    ptr::null_mut(),
+                    ffi::ZT_EVENT_FATAL_ERROR_IDENTITY_COLLISION,
+                    ptr::null(),
+                );
+            }
+            ffi::ZT_RESULT_OK
+        });
+        assert!(matches!(result, Err(Error::IdentityCollision)));
+        assert!(
+            received
+                .try_iter()
+                .any(|event| event == NodeEvent::IdentityCollision)
+        );
+        assert!(matches!(node.background_tasks(1001), Err(Error::Halted)));
+    }
 }
