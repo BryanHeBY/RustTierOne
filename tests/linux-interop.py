@@ -1823,7 +1823,9 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     for node in (root, stock):
         until(f"{node.label} management API", lambda: node.request("info"))
     for node in (rust, stock):
-        until(f"{node.label} path to Moon", lambda: preferred_path(node, moon_id))
+        # The native core chooses one IPv4 endpoint per probe. Each client
+        # can establish a path through only one of this Moon's two interfaces.
+        until(f"{node.label} path to Moon", lambda: preferred_path(node, moon_id), seconds=60)
     network = f"ff0a{moon_id}01"
     root.join(network)
     rust_status = rust.request("info")
