@@ -1982,6 +1982,9 @@ typedef int (*ZT_MoonSnapshotFunction)(void* user, const ZT_MoonSnapshot* snapsh
 
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, ZT_MoonSnapshotFunction visitor);
 
+/** Returns whether an underlay address has global scope according to the core. */
+ZT_SDK_API int ZT_RustTier_isGlobalAddress(const struct sockaddr_storage* address);
+
 /**
  * Get this node's 40-bit ZeroTier address
  *

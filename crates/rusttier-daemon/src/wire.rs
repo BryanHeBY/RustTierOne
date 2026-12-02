@@ -1,3 +1,5 @@
+mod relay;
+
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -12,6 +14,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::tap::TapStates;
+pub use relay::{RelaySettings, RelayStatus};
 
 const INCOMING_CAPACITY: usize = 256;
 
@@ -45,6 +48,7 @@ type Bindings = Arc<RwLock<HashMap<Binding, BoundSocket>>>;
 pub struct LinuxTransport {
     incoming: Mutex<mpsc::Receiver<Datagram>>,
     bindings: Bindings,
+    relay: relay::Relay,
 }
 
 pub struct Interfaces {
@@ -54,10 +58,16 @@ pub struct Interfaces {
     incoming: mpsc::Sender<Datagram>,
     bindings: Bindings,
     taps: TapStates,
+    force_tcp_relay: bool,
 }
 
 impl Interfaces {
-    pub fn bind(address: IpAddr, port: u16, taps: TapStates) -> io::Result<(Self, LinuxTransport)> {
+    pub fn bind(
+        address: IpAddr,
+        port: u16,
+        taps: TapStates,
+        relay: RelaySettings,
+    ) -> io::Result<(Self, LinuxTransport, RelayStatus)> {
         let port = if port == 0 {
             std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?
                 .local_addr()?
@@ -73,25 +83,30 @@ impl Interfaces {
             next_socket: 0,
             incoming,
             bindings: bindings.clone(),
-            taps,
+            taps: taps.clone(),
+            force_tcp_relay: relay.forced,
         };
         match interfaces.refresh() {
             Err(error)
                 if address.is_unspecified() && error.kind() == io::ErrorKind::AddrNotAvailable => {}
             result => result?,
         }
-        if !address.is_unspecified() && bindings.read().unwrap().is_empty() {
+        if !relay.forced && !address.is_unspecified() && bindings.read().unwrap().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 format!("no usable underlay interface for {address}"),
             ));
         }
+        let (relay, status) =
+            relay::Relay::start(relay, interfaces.incoming.clone(), address, taps);
         Ok((
             interfaces,
             LinuxTransport {
                 incoming: Mutex::new(datagrams),
                 bindings,
+                relay,
             },
+            status,
         ))
     }
 
@@ -135,6 +150,9 @@ impl Interfaces {
     }
 
     fn refresh(&mut self) -> io::Result<()> {
+        if self.force_tcp_relay {
+            return Ok(());
+        }
         let candidates = candidates(self.address, &self.taps)?;
         let mut bindings = self.bindings.write().unwrap();
         bindings
@@ -246,14 +264,17 @@ impl WireTransport for LinuxTransport {
     async fn receive(&self, buffer: &mut [u8]) -> io::Result<IncomingPacket> {
         let mut incoming = self.incoming.lock().await;
         while let Some(Datagram { id, remote, data }) = incoming.recv().await {
-            if !self
-                .bindings
-                .read()
-                .unwrap()
-                .values()
-                .any(|binding| binding.id == id)
-            {
-                continue;
+            if id != relay::SOCKET_ID {
+                if !self
+                    .bindings
+                    .read()
+                    .unwrap()
+                    .values()
+                    .any(|binding| binding.id == id)
+                {
+                    continue;
+                }
+                self.relay.record_direct(remote, data.len());
             }
             let dest = buffer
                 .get_mut(..data.len())
@@ -269,6 +290,10 @@ impl WireTransport for LinuxTransport {
     }
 
     async fn send(&self, packet: OutgoingPacket) -> io::Result<()> {
+        let relayed = self.relay.enqueue(&packet);
+        if self.relay.forced() {
+            return Ok(());
+        }
         let sockets: Vec<_> = self
             .bindings
             .read()
@@ -287,7 +312,7 @@ impl WireTransport for LinuxTransport {
                 result = next;
             }
         }
-        result
+        if relayed { Ok(()) } else { result }
     }
 }
 

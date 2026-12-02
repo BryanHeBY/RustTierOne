@@ -10,4 +10,6 @@ The core initializes complete C ABI network and peer snapshots so Rust can safel
 
 `ZT_RustTier_queryMoons` visits borrowed snapshots of the core's loaded Moon definitions. The existing world parser, signature verification, orbit, and deorbit logic supply the data.
 
+`ZT_RustTier_isGlobalAddress` exposes the core's address-scope classification for the Rust relay policy.
+
 See [LICENSE.txt](LICENSE.txt) for the upstream license boundary and [LICENSE-MPL.txt](LICENSE-MPL.txt) for the core. Files under `ext/` retain their original terms and notices.

@@ -22,6 +22,8 @@ sh tests/upstream-selftest.sh /path/to/zerotier-one-1.16.2.tar.gz
 
 The daemon uses `/dev/net/tun` and `CAP_NET_ADMIN` to create a Linux TAP interface for each authorized network. It reconciles assigned addresses, routes, and multicast subscriptions. `allowManaged` controls address and route installation, and `allowGlobal` opts into globally scoped prefixes. With `allowDefault` enabled, a controller-provided default route is installed as two `/1` routes while the node is online. Device-bound UDP can still use the physical default route, and more-specific LAN routes retain priority. Settings are stored in `networks.d/<network-id>.local.conf`. Use `--headless` for control-only operation without host interfaces.
 
+If public UDP traffic is unavailable for 60 seconds, the daemon can send IPv4 underlay packets through a TCP relay while continuing to try UDP. It switches back when public UDP traffic returns. Set `settings.allowTcpFallbackRelay` to `false` in the state directory's `local.conf` to disable fallback. Use `settings.tcpFallbackRelay` with an `IP/port` endpoint to select a relay, or set `settings.forceTcpRelay` to `true` to use TCP only. The relay uses ZeroTier's framed transport, and the protocol core still authenticates and encrypts overlay traffic. [ZeroTier TCP relay configuration](https://docs.zerotier.com/relay/)
+
 `rusttierctl set <network-id> allowDNS=true` enables split DNS for the network's configured domain and servers. The daemon uses `systemd-resolved` on the local system bus and registers the domain for routing only. The resolver must be in the same network namespace, and the daemon needs permission to inspect its `/proc/<pid>/ns/net` and configure the link. The setting defaults to off. [systemd-resolved D-Bus API](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)
 
 In another terminal, use the Rust CLI with the same state directory.
@@ -52,6 +54,8 @@ python3 tests/linux-interop.py --upstream /path/to/zerotier-one --underlay-famil
 The test creates a signed Moon and two clients in private Linux network namespaces. It checks both peers' preferred underlay paths, sends IPv4 and IPv6 ICMP packets and TCP data through their TAP interfaces, toggles a network policy with both CLIs, and checks that leaving the network removes both interfaces. It also compares Moon definitions through the Rust and upstream CLIs, removes and reloads the cached definition, and fetches the original signed bytes from the seed. The namespaces have no route to the host's external networks.
 
 Pass `--exit-node` to also test IPv4 and IPv6 TCP forwarding through the upstream client. This case needs `sysctl`, restores a cached test network with managed default routes, and reaches a TCP server in a third private namespace. It verifies route cleanup after disabling `allowDefault` and after leaving the network.
+
+Run a separate relay test with `--tcp-relay /path/to/tcp-proxy`, using the relay executable built from the pinned upstream source. This case uses `nft` in the isolated client namespace. It verifies forced relay, automatic fallback when the firewall blocks UDP, and the return to direct UDP when the firewall rule is removed.
 
 ## License
 

@@ -1079,6 +1079,11 @@ enum ZT_ResultCode ZT_Node_deorbit(ZT_Node* node, void* tptr, uint64_t moonWorld
 	}
 }
 
+int ZT_RustTier_isGlobalAddress(const struct sockaddr_storage* address)
+{
+	return address && ZeroTier::InetAddress(address).ipScope() == ZeroTier::InetAddress::IP_SCOPE_GLOBAL;
+}
+
 enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, ZT_MoonSnapshotFunction visitor)
 {
 	if (! node || ! visitor) {

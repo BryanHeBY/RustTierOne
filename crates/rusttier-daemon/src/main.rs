@@ -49,6 +49,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let store = DirectoryStateStore::open(&options.state_dir)?;
     let policies = policy::NetworkPolicies::open(&options.state_dir)?;
+    let relay = wire::RelaySettings::load(&options.state_dir)
+        .map_err(|error| format!("could not read relay settings from local.conf: {error}"))?;
     let port_path = options.state_dir.join(PORT_FILE);
     match fs::remove_file(&port_path) {
         Ok(()) => {}
@@ -57,7 +59,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let taps = tap::TapStates::default();
-    let (interfaces, transport) = wire::Interfaces::bind(options.bind, options.port, taps.clone())?;
+    let (interfaces, transport, relay_status) =
+        wire::Interfaces::bind(options.bind, options.port, taps.clone(), relay)?;
     let port = interfaces.port();
     let http = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let token = load_or_create_token(&options.state_dir.join(TOKEN_FILE))?;
@@ -71,6 +74,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         port,
         taps.clone(),
         policies.clone(),
+        relay_status,
     );
     write_private(&port_path, port.to_string().as_bytes())?;
     let wire_task = tokio::spawn(interfaces.run(runtime.handle()));

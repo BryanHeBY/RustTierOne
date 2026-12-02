@@ -15,6 +15,7 @@ use tokio::sync::Mutex;
 
 use crate::policy::{NetworkPolicies, PolicyUpdate};
 use crate::tap::{TapState, TapStates};
+use crate::wire::RelayStatus;
 
 type Result = std::result::Result<Json<Value>, StatusCode>;
 
@@ -26,6 +27,7 @@ struct Control {
     mutations: Arc<Mutex<()>>,
     taps: TapStates,
     policies: NetworkPolicies,
+    relay: RelayStatus,
 }
 
 pub fn router(
@@ -34,6 +36,7 @@ pub fn router(
     port: u16,
     taps: TapStates,
     policies: NetworkPolicies,
+    relay: RelayStatus,
 ) -> Router {
     Router::new()
         .route("/status", get(status))
@@ -61,6 +64,7 @@ pub fn router(
             mutations: Arc::new(Mutex::new(())),
             taps,
             policies,
+            relay,
         })
 }
 
@@ -87,21 +91,30 @@ async fn status(State(control): State<Control>) -> Result {
         "address": status.id.to_string(),
         "publicIdentity": status.public_identity,
         "online": status.online,
-        "tcpFallbackActive": false,
+        "tcpFallbackActive": control.relay.active(),
         "versionMajor": major,
         "versionMinor": minor,
         "versionRev": revision,
         "versionBuild": 0,
         "version": format!("{major}.{minor}.{revision}"),
         "clock": clock.as_millis() as u64,
-        "config": {"settings": {"primaryPort": control.port}}
+        "config": {"settings": {
+            "primaryPort": control.port,
+            "allowTcpFallbackRelay": control.relay.settings.allowed,
+            "forceTcpRelay": control.relay.settings.forced,
+            "tcpFallbackRelay": control.relay.settings.option_value()
+        }}
     })))
 }
 
 async fn peers(State(control): State<Control>) -> Result {
     let peers = control.node.peers().await.map_err(node_error)?;
+    let tunneled = control.relay.active();
     Ok(Json(Value::Array(
-        peers.into_iter().map(peer_json).collect(),
+        peers
+            .into_iter()
+            .map(|peer| peer_json(peer, tunneled))
+            .collect(),
     )))
 }
 
@@ -109,7 +122,10 @@ async fn peer(State(control): State<Control>, Path(id): Path<String>) -> Result 
     let id = hex_id(&id, 10)?;
     let peers = control.node.peers().await.map_err(node_error)?;
     let peer = peers.into_iter().find(|peer| peer.id.as_u64() == id);
-    Ok(Json(peer.map(peer_json).unwrap_or_else(|| json!({}))))
+    Ok(Json(
+        peer.map(|peer| peer_json(peer, control.relay.active()))
+            .unwrap_or_else(|| json!({})),
+    ))
 }
 
 async fn moons(State(control): State<Control>) -> Result {
@@ -323,7 +339,7 @@ fn prefix(value: AddressPrefix) -> String {
     format!("{}/{}", value.address, value.prefix_len)
 }
 
-fn peer_json(peer: PeerInfo) -> Value {
+fn peer_json(peer: PeerInfo, tunneled: bool) -> Value {
     let (major, minor, revision) = peer
         .version
         .map_or((-1, -1, -1), |(major, minor, revision)| {
@@ -360,7 +376,7 @@ fn peer_json(peer: PeerInfo) -> Value {
         "latency": peer.latency_ms.map_or(-1, i64::from),
         "role": role,
         "isBonded": peer.bonded,
-        "tunneled": false,
+        "tunneled": tunneled,
         "paths": paths,
     })
 }
@@ -420,7 +436,14 @@ mod tests {
             .unwrap();
         let node = runtime.handle();
         let policies = NetworkPolicies::open(dir.path()).unwrap();
-        let app = router(node.clone(), TOKEN, 9993, TapStates::default(), policies);
+        let app = router(
+            node.clone(),
+            TOKEN,
+            9993,
+            TapStates::default(),
+            policies,
+            RelayStatus::default(),
+        );
 
         for candidate in [None, Some("baaaaaaaaaaaaaaaaaaaaaaa")] {
             let mut request = Request::builder().method("POST").uri(NETWORK);
@@ -491,6 +514,7 @@ mod tests {
             9993,
             TapStates::default(),
             policies,
+            RelayStatus::default(),
         );
         let path = "/moon/0123456789";
 

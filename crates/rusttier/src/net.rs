@@ -9,6 +9,12 @@ const _: () = {
     assert!(mem::align_of::<ffi::sockaddr_storage>() == mem::align_of::<libc::sockaddr_storage>());
 };
 
+/// Checks if the protocol core treats an underlay address as globally scoped.
+pub fn is_global_underlay_address(address: SocketAddr) -> bool {
+    // SAFETY: The core reads an initialized socket address during the call.
+    unsafe { ffi::ZT_RustTier_isGlobalAddress(&to_native(address)) != 0 }
+}
+
 pub(crate) fn to_native(address: SocketAddr) -> ffi::sockaddr_storage {
     let mut storage = MaybeUninit::<ffi::sockaddr_storage>::zeroed();
     // SAFETY: sockaddr_storage has space and alignment for both IP sockaddr

@@ -321,6 +321,72 @@ def test_moon_management(directory, rust, stock, stock_cli, moon_id):
     print("Moon management matched the upstream API and restored the signed definition from its seed", flush=True)
 
 
+def configure_relay(rust, address, forced):
+    config = {"settings": {"tcpFallbackRelay": f"{address}/443", "forceTcpRelay": forced}}
+    (rust.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
+
+
+def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust_namespace):
+    def tunneled():
+        status = rust.request("info") or {}
+        return status.get("tcpFallbackActive") and status.get("online")
+
+    def assert_network_connectivity():
+        rust_addresses = overlay_addresses(rust.join(network))
+        for family in (4, 6):
+            until(f"relayed IPv{family} ping", lambda: ping(rust, stock_addresses[family]))
+        tcp_round_trip(rust, stock, stock_addresses[4])
+        tcp_round_trip(stock, rust, rust_addresses[6])
+
+    with (directory / "relay.log").open("w") as output:
+        relay = subprocess.Popen([args.tcp_relay], stdout=output, stderr=subprocess.STDOUT)
+    cleanup.callback(stop, relay)
+
+    for node in (root, stock):
+        until(f"{node.label} management API", lambda: node.request("info"))
+    network = f"ff0a{moon_id}01"
+    root.join(network)
+    stock_addresses = overlay_addresses(stock.join(network))
+
+    configure_relay(rust, "192.0.0.1", True)
+    rust.start(cleanup, args.rusttierd)
+    until("forced TCP relay", tunneled)
+    if rust.command("info").stdout.split()[-1] != "TUNNELED":
+        raise RuntimeError("the CLI did not report its TCP relay connection")
+    if (rust.request("peer", moon_id) or {}).get("tunneled") is not True:
+        raise RuntimeError("the peer API did not report the tunnel")
+    if relay.poll() is not None:
+        raise RuntimeError("the upstream relay exited unexpectedly")
+    assert_network_connectivity()
+    print("Forced TCP relay carried IPv4 and IPv6 overlay traffic through the upstream proxy", flush=True)
+
+    stop(rust.process)
+    run(*rust_namespace.prefix, "nft", "-f", "-", input="""
+    table inet rusttier_test {
+        chain input { type filter hook input priority 0; udp dport 9993 drop; }
+        chain output { type filter hook output priority 0; udp sport 9993 drop; }
+    }
+    """)
+    configure_relay(rust, "192.0.0.1", False)
+    rust.start(cleanup, args.rusttierd)
+    starting = until("auto fallback daemon", lambda: rust.request("info"))
+    if starting["tcpFallbackActive"]:
+        raise RuntimeError("TCP fallback activated before giving UDP a chance")
+    until("automatic TCP fallback after UDP was blocked", tunneled, seconds=95)
+    assert_network_connectivity()
+    print("With UDP blocked, automatic fallback carried traffic through the upstream proxy", flush=True)
+
+    run(*rust_namespace.prefix, "nft", "delete", "table", "inet", "rusttier_test")
+
+    def direct():
+        status = rust.request("info") or {}
+        return status.get("online") and status.get("tcpFallbackActive") is False
+
+    until("direct UDP recovery", direct, seconds=75)
+    assert_network_connectivity()
+    print("The TCP connection closed after UDP recovered and overlay traffic kept working", flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -333,7 +399,9 @@ def test(directory, args, cleanup, nodes):
     stock_cli.symlink_to(args.upstream)
     idtool.symlink_to(args.upstream)
 
-    base = "fd18:194::" if args.underlay_family == 6 else "192.168.194."
+    # The native core treats this IETF special-use prefix as global, which is
+    # needed to exercise its fallback policy without using public networking.
+    base = "192.0.0." if args.tcp_relay else ("fd18:194::" if args.underlay_family == 6 else "192.168.194.")
     root_address, rust_address, stock_address = [f"{base}{host}" for host in (1, 2, 3)]
 
     ip("link", "set", "lo", "up")
@@ -350,8 +418,11 @@ def test(directory, args, cleanup, nodes):
     moon_id = install_moon(directory, idtool, root, (rust, stock), root_address)
     exit_network = install_exit_network(idtool, root, rust, stock) if args.exit_node else None
     root.start(cleanup, args.upstream)
-    rust.start(cleanup, args.rusttierd)
     stock.start(cleanup, args.upstream)
+    if args.tcp_relay:
+        test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust_namespace)
+        return
+    rust.start(cleanup, args.rusttierd)
     info = {node: until(f"{node.home.name} management API", lambda: node.request("info"))
             for node in nodes}
     if any(status["version"] != UPSTREAM_VERSION for status in info.values()):
@@ -401,14 +472,19 @@ def main():
     parser.add_argument("--rusttierctl", default=Path("target/debug/rusttierctl"), type=Path)
     parser.add_argument("--underlay-family", type=int, choices=(4, 6), default=4)
     parser.add_argument("--exit-node", action="store_true", help="also test IPv4 and IPv6 forwarding through the upstream client")
+    parser.add_argument("--tcp-relay", type=Path, help="test forced and automatic fallback using an upstream tcp-proxy executable")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.tcp_relay and (args.underlay_family != 4 or args.exit_node):
+        parser.error("--tcp-relay runs a separate test over an IPv4 underlay")
     if not args.isolated:
         return subprocess.call(["unshare", "-Urn", sys.executable, __file__, "--isolated", *sys.argv[1:]])
 
     args.upstream = args.upstream.resolve(strict=True)
     args.rusttierd = args.rusttierd.resolve(strict=True)
     args.rusttierctl = args.rusttierctl.resolve(strict=True)
+    if args.tcp_relay:
+        args.tcp_relay = args.tcp_relay.resolve(strict=True)
     nodes = []
     with tempfile.TemporaryDirectory(prefix="rusttier-interop-") as directory:
         try:
@@ -421,6 +497,9 @@ def main():
                 log = node.home / "daemon.log"
                 if log.exists():
                     print(f"{node.home.name} daemon log:\n{log.read_text()}", file=sys.stderr)
+            relay_log = Path(directory) / "relay.log"
+            if relay_log.exists():
+                print(f"TCP proxy log:\n{relay_log.read_text()}", file=sys.stderr)
             raise
     return 0
 

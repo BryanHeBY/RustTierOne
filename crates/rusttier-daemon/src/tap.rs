@@ -632,8 +632,13 @@ mod tests {
         };
         let addresses = ["198.51.100.96", "2001:db8:19::96"];
         let states = TapStates::default();
-        let (interfaces, transport) =
-            crate::wire::Interfaces::bind("0.0.0.0".parse().unwrap(), 0, states.clone()).unwrap();
+        let (interfaces, transport, _) = crate::wire::Interfaces::bind(
+            "0.0.0.0".parse().unwrap(),
+            0,
+            states.clone(),
+            crate::wire::RelaySettings::default(),
+        )
+        .unwrap();
         let mut config = route_fixture();
         config.routes = vec![
             ManagedRoute {
