@@ -244,7 +244,21 @@ After building the workspace, run `sh tests/linux-dns.sh` to test a DNS lookup, 
 
 ### Interoperability test
 
-Build the Rust binaries and supply a ZeroTier One 1.16.2 executable. The test requires Python 3, `ip`, `ping`, `unshare`, `nsenter`, and `/dev/net/tun`.
+Run the full Linux client suite with the SSO-enabled ZeroTier One 1.16.2 executable, its pinned source archive, and the upstream TCP proxy. Extract the archive and run `make -C /path/to/extracted-source/tcp-proxy` to build the proxy executable. [Pinned source archive](vendor/zerotier-one/UPSTREAM.md)
+
+```sh
+python3 tests/client-suite.py \
+  --upstream /path/to/zerotier-one \
+  --source-archive /path/to/zerotier-one-1.16.2.tar.gz \
+  --tcp-proxy /path/to/tcp-proxy \
+  --daemon-user nobody
+```
+
+The suite builds the Rust binaries, TUN example, and signed controller fixture. It runs the Rust and upstream tests, Vault and split DNS fixtures, and the interoperability scenarios below. Each invocation writes command output and a tab-separated result summary under `target/client-suite`. Use `--jobs` to set test concurrency, `--offline` to use a populated Cargo cache, and `--logs` to select a log directory.
+
+The full suite needs the Rust and C++ build tools, Linux user and network namespaces, `/dev/net/tun`, Python 3, `ip`, `tc` with `netem`, `ping`, `nft`, `ss`, `sysctl`, `taskset`, OpenSSL, and the split DNS tools above. Select an existing non-root account for `--daemon-user`. An unprivileged launcher needs subordinate UID and GID mappings for that account.
+
+To run only the baseline scenario, build the Rust binaries and supply a ZeroTier One 1.16.2 executable. The baseline requires Python 3, `ip`, `ping`, `unshare`, `nsenter`, and `/dev/net/tun`.
 
 ```sh
 cargo build --workspace

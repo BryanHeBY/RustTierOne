@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Run the Linux RustTier client acceptance suite against ZeroTier One 1.16.2."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+from time import monotonic
+
+
+ROOT = Path(__file__).resolve().parent.parent
+TARGET = ROOT / "target"
+PYTHON = [sys.executable, "-u"]
+
+
+def loopback(*command):
+    return ["unshare", "-Urn", "sh", "-c", 'ip link set lo up && exec "$@"', "rusttier-test", *command]
+
+
+def interop_cases(upstream, relay, user, controller):
+    base = [*PYTHON, "tests/linux-interop.py", "--upstream", upstream]
+    idtool = TARGET / "debug/rusttier-idtool"
+    tun = ("--ip-port", TARGET / "debug/examples/tun-client")
+
+    yield "relay-resume", [*base, "--tcp-relay", relay, "--relay-resume"]
+    for option in ("bonding-quality", "bonding-loss", "multicore", "nat-rendezvous",
+                   "secondary-recovery", "daemon-lifecycle", "bonding", "bonding-custom", "bonding-reload"):
+        yield option, [*base, f"--{option}"]
+    yield "daemon-user", [*base, "--daemon-user", user]
+    yield "underlay-addresses", [*base, "--underlay-addresses", "--underlay-family", "6"]
+    for policy in ("broadcast", "balance-rr", "balance-xor", "balance-aware"):
+        yield f"bonding-{policy}", [*base, "--bonding-policy", policy]
+    for protocol in ("nat-pmp", "upnp", "upnp-permanent"):
+        yield f"port-mapping-{protocol}", [*base, "--port-mapping", protocol]
+    for option in ("sso-controller", "private-controller", "managed-route-updates",
+                   "bridge-controller", "oidc-controller"):
+        yield option, [*base, f"--{option}", controller]
+
+    live = [*base, *tun, "--ip-port-controller", controller]
+    yield "tun-live", live
+    yield "tun-live-host", [*live, "--host-addresses"]
+    yield "tun-live-host-offload", [*live, "--host-addresses", "--ip-port-offload"]
+
+    for family in ("4", "6"):
+        underlay = [*base, "--underlay-family", family]
+        yield f"baseline-{family}", [*underlay, "--rusttier-idtool", idtool]
+        yield f"planet-updates-{family}", [*underlay, "--planet-updates", "--rusttier-idtool", idtool]
+        for option in ("exit-node", "path-policy", "physical-paths", "diagnostics", "state-migration",
+                       "cli-compat", "adhoc", "config-api", "local-reload", "underlay-reconnect",
+                       "management-api", "web-app", "metrics", "sso-template", "managed-scope"):
+            yield f"{option}-{family}", [*underlay, f"--{option}"]
+        for name, extra in (
+            ("tun", ()),
+            ("tun-host", ("--host-addresses",)),
+            ("tun-offload", ("--ip-port-offload",)),
+            ("tun-exit", ("--exit-node",)),
+        ):
+            yield f"{name}-{family}", [*underlay, *tun, *extra]
+
+
+def run_case(name, command, logs, env):
+    command = list(map(str, command))
+    start = monotonic()
+    with (logs / f"{name}.log").open("w", encoding="utf-8") as log:
+        print(shlex.join(command), end="\n\n", file=log, flush=True)
+        try:
+            status = subprocess.run(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
+        except OSError as error:
+            print(error, file=log)
+            status = 1
+    return name, status, monotonic() - start
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--upstream", required=True, type=Path, help="SSO-enabled ZeroTier One 1.16.2 executable")
+    parser.add_argument("--source-archive", required=True, type=Path, help="pinned upstream source archive")
+    parser.add_argument("--tcp-proxy", required=True, type=Path, help="TCP proxy built from the pinned upstream source")
+    parser.add_argument("--daemon-user", required=True, help="an existing non-root account for the credential test")
+    parser.add_argument("--jobs", type=int, default=4, help="number of test cases to run concurrently")
+    parser.add_argument("--offline", action="store_true", help="use the local Cargo cache")
+    parser.add_argument("--logs", type=Path, default=TARGET / "client-suite",
+                        help="directory in which a new log directory is created per run")
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
+    for path in (args.upstream, args.source_archive, args.tcp_proxy):
+        if not path.is_file():
+            parser.error(f"file does not exist: {path}")
+
+    args.logs.mkdir(parents=True, exist_ok=True)
+    logs = Path(tempfile.mkdtemp(prefix="run-", dir=args.logs.resolve()))
+    print(f"Test logs: {logs}", flush=True)
+    env = {**os.environ, "CARGO_TARGET_DIR": str(TARGET)}
+    if args.offline:
+        env["CARGO_NET_OFFLINE"] = "true"
+    controller = logs / "test-controller"
+    setup = [
+        ("build", ["cargo", "build", "--workspace", "--bins", "--examples", "--locked"]),
+        ("controller-build", ["sh", "tests/build-sso-controller.sh", controller]),
+    ]
+    checks = [
+        ("format", ["cargo", "fmt", "--all", "--", "--check"]),
+        ("rust-tests", ["cargo", "test", "--workspace", "--all-features", "--locked"]),
+        ("rust-privileged", loopback(
+            "cargo", "test", "--workspace", "--all-features", "--locked", "--",
+            "--ignored", "--skip", "system_resolver_applies_and_removes_tap_configuration", "--test-threads=1",
+        )),
+        ("clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--all-features", "--locked", "--", "-D", "warnings"]),
+        ("upstream-selftest", loopback("sh", "tests/upstream-selftest.sh", args.source_archive.resolve())),
+        ("idtool", [*PYTHON, "tests/idtool-interop.py", "--upstream", args.upstream.resolve()]),
+        ("split-dns", ["sh", "tests/linux-dns.sh"]),
+        ("vault-identity", [*PYTHON, "tests/vault-identity.py"]),
+        *interop_cases(args.upstream.resolve(), args.tcp_proxy.resolve(), args.daemon_user, controller),
+    ]
+
+    with (logs / "summary.tsv").open("w", encoding="utf-8") as summary:
+        print("case\texit_status\tseconds", file=summary, flush=True)
+
+        def report(result):
+            name, status, elapsed = result
+            outcome = "PASS" if status == 0 else f"FAIL ({status})"
+            print(f"{name:<28} {outcome:<12} {elapsed:7.1f}s", flush=True)
+            print(f"{name}\t{status}\t{elapsed:.1f}", file=summary, flush=True)
+            return status == 0
+
+        for name, command in setup:
+            if not report(run_case(name, command, logs, env)):
+                return 1
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            pending = [pool.submit(run_case, name, command, logs, env) for name, command in checks]
+            passed = sum(report(future.result()) for future in as_completed(pending))
+    print(f"{passed}/{len(checks)} checks passed", flush=True)
+    return int(passed != len(checks))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
