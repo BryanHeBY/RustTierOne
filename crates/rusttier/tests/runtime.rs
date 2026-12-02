@@ -68,6 +68,9 @@ async fn restores_membership_and_exposes_owned_client_status() {
     let network = 0x123456789a000001;
     let mut store = DirectoryStateStore::open(directory.path()).unwrap();
     store.save(StateKey::Network(network), Some(&[])).unwrap();
+    let saved = directory.path().join("networks.d/123456789a000001.conf");
+    let legacy = directory.path().join("networks.d/123456789A000001.conf");
+    std::fs::rename(&saved, &legacy).unwrap();
     let runtime = NodeRuntime::start(store, HeldEgress(tx.clone()), NodeOptions::default())
         .await
         .unwrap();
@@ -109,6 +112,7 @@ async fn restores_membership_and_exposes_owned_client_status() {
         .unwrap();
     assert_eq!(runtime.handle().id(), status.id);
     assert!(runtime.handle().networks().await.unwrap().is_empty());
+    assert!(!saved.exists() && !legacy.exists());
     runtime.shutdown().await.unwrap();
 }
 

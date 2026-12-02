@@ -1,6 +1,6 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -155,11 +155,47 @@ impl DirectoryStateStore {
         }
     }
 
-    fn legacy_peer_path(&self, key: StateKey) -> Option<PathBuf> {
+    fn alternate_paths(&self, key: StateKey, canonical: &Path) -> io::Result<Vec<PathBuf>> {
         match key {
-            StateKey::Peer(id) => Some(self.root.join("peers.d").join(format!("{id:010x}"))),
-            _ => None,
+            StateKey::Peer(id) => Ok(vec![self.root.join("peers.d").join(format!("{id:010x}"))]),
+            StateKey::Network(_) => case_aliases(canonical, ".conf"),
+            StateKey::Moon(_) => case_aliases(canonical, ".moon"),
+            _ => Ok(Vec::new()),
         }
+    }
+
+    fn remove_alternates(
+        &self,
+        key: StateKey,
+        canonical: &Path,
+        keep_canonical: bool,
+    ) -> io::Result<bool> {
+        let paths = self.alternate_paths(key, canonical)?;
+        if paths.is_empty() {
+            return Ok(false);
+        }
+        let kept = keep_canonical
+            .then(|| fs::symlink_metadata(canonical))
+            .transpose()?;
+        let mut removed = false;
+        for path in paths {
+            if let Some(kept) = &kept {
+                match fs::symlink_metadata(&path) {
+                    // On a case-insensitive filesystem the alternate name can
+                    // refer to the actual record we just committed.
+                    Ok(metadata)
+                        if metadata.dev() == kept.dev() && metadata.ino() == kept.ino() =>
+                    {
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            removed |= remove_if_exists(&path)?;
+        }
+        Ok(removed)
     }
 }
 
@@ -168,12 +204,19 @@ impl StateStore for DirectoryStateStore {
         let _peers = matches!(key, StateKey::Peer(_))
             .then(|| self.lock_peer_cache())
             .transpose()?;
-        match read_if_exists(&self.path(key))? {
-            Some(value) => Ok(Some(value)),
-            None => self
-                .legacy_peer_path(key)
-                .map_or(Ok(None), |path| read_if_exists(&path)),
+        let canonical = self.path(key);
+        if let Some(value) = read_if_exists(&canonical)? {
+            return Ok(Some(value));
         }
+        for path in self.alternate_paths(key, &canonical)? {
+            if matches!(key, StateKey::Network(_) | StateKey::Moon(_)) && !path.is_file() {
+                continue;
+            }
+            if let Some(value) = read_if_exists(&path)? {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
     }
 
     fn save(&mut self, key: StateKey, value: Option<&[u8]>) -> io::Result<()> {
@@ -182,7 +225,6 @@ impl StateStore for DirectoryStateStore {
             .transpose()?;
         let path = self.path(key);
         let parent = path.parent().expect("state paths always have a parent");
-        let legacy = self.legacy_peer_path(key);
         if let Some(value) = value {
             create_private_directory(parent)?;
             let mut file = tempfile::Builder::new()
@@ -193,15 +235,13 @@ impl StateStore for DirectoryStateStore {
             file.persist(&path)?;
             File::open(parent)?.sync_all()?;
             // Retire the old name only after its replacement is durable.
-            if let Some(legacy) = legacy
-                && remove_if_exists(&legacy)?
-            {
+            if self.remove_alternates(key, &path, true)? {
                 File::open(parent)?.sync_all()?;
             }
         } else {
             // Delete the fallback first so a failed deletion cannot expose stale state.
-            let removed_legacy = legacy.as_deref().map_or(Ok(false), remove_if_exists)?;
-            if remove_if_exists(&path)? || removed_legacy {
+            let removed_alternates = self.remove_alternates(key, &path, false)?;
+            if remove_if_exists(&path)? || removed_alternates {
                 File::open(parent)?.sync_all()?;
             }
         }
@@ -231,6 +271,38 @@ fn remove_if_exists(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+fn case_aliases(canonical: &Path, suffix: &str) -> io::Result<Vec<PathBuf>> {
+    let directory = canonical
+        .parent()
+        .expect("state paths always have a parent");
+    let canonical_name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("state file names are ASCII");
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let filename = entry.file_name();
+        if filename.to_str().is_some_and(|name| {
+            name != canonical_name
+                && name.ends_with(suffix)
+                && name.eq_ignore_ascii_case(canonical_name)
+        }) {
+            let kind = entry.file_type()?;
+            if kind.is_file() || kind.is_symlink() {
+                paths.push(entry.path());
+            }
+        }
+    }
+    paths.sort_unstable();
+    Ok(paths)
 }
 
 fn saved_ids(directory: &Path, suffix: &str) -> io::Result<Vec<u64>> {

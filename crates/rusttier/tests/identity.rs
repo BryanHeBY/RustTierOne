@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::rc::Rc;
 use std::thread::{self, ThreadId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -92,6 +92,51 @@ fn directory_store_excludes_another_owner_and_persists_deletion() {
     store.save(key, None).unwrap();
     store.save(key, None).unwrap();
     assert!(store.load(key).unwrap().is_none());
+}
+
+#[test]
+fn directory_store_retires_alternate_network_and_moon_filenames() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = DirectoryStateStore::open(root.path()).unwrap();
+    let id = 0x0123456789abcdef;
+    for (key, directory, suffix) in [
+        (StateKey::Network(id), "networks.d", "conf"),
+        (StateKey::Moon(id), "moons.d", "moon"),
+    ] {
+        let directory = root.path().join(directory);
+        std::fs::create_dir(&directory).unwrap();
+        let canonical = directory.join(format!("{id:016x}.{suffix}"));
+        let upper = directory.join(format!("{id:016X}.{suffix}"));
+        let mixed = directory.join(format!("0123456789abCDef.{suffix}"));
+        let backup = directory.join(format!("{id:016X}.{suffix}.bak"));
+        std::fs::write(&backup, b"old state").unwrap();
+        symlink(&backup, &upper).unwrap();
+        assert_eq!(store.load(key).unwrap().unwrap(), b"old state");
+
+        let distinct_names = !canonical.exists();
+        if distinct_names {
+            std::fs::write(&canonical, b"preferred state").unwrap();
+            assert_eq!(store.load(key).unwrap().unwrap(), b"preferred state");
+        }
+        store.save(key, Some(b"updated state")).unwrap();
+        assert_eq!(std::fs::read(&canonical).unwrap(), b"updated state");
+        if distinct_names {
+            assert!(!upper.is_symlink());
+            symlink(&backup, &upper).unwrap();
+            symlink("missing", &mixed).unwrap();
+        }
+
+        store.save(key, None).unwrap();
+        assert!(store.load(key).unwrap().is_none());
+        for path in [canonical, upper, mixed] {
+            assert!(
+                matches!(path.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
+            );
+        }
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old state");
+    }
+    assert!(store.remembered_networks().unwrap().is_empty());
+    assert!(store.remembered_moons().unwrap().is_empty());
 }
 
 #[test]

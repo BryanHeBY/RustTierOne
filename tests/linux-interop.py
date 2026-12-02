@@ -454,6 +454,7 @@ def test_multicore(node, port, cpus):
 
 def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_id):
     network = f"ff0a{moon_id}01"
+    cased_network = "ff5a005a01000000"
     legacy = "overlay-keep"
     for node in (root, stock):
         until(f"{node.label} management API", lambda: node.request("info"))
@@ -468,6 +469,8 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     settings = migrating.home / "networks.d" / f"{network}.local.conf"
     settings.parent.mkdir(exist_ok=True)
     network_cache = settings.parent / f"{network}.conf"
+    cased_cache = settings.parent / f"{cased_network}.conf"
+    cased_alias = settings.parent / f"{cased_network.upper()}.conf"
     moon_cache = migrating.home / "moons.d" / f"{int(moon_id, 16):016x}.moon"
     linked_state = migrating.home / "linked-state"
     linked_state.mkdir()
@@ -504,6 +507,9 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     def loaded_moon():
         return next((moon for moon in migrating.request("listmoons") or [] if moon["id"] == moon_cache.stem), None)
 
+    def has_cased_membership():
+        return any(port["nwid"] == cased_network for port in migrating.request("listnetworks") or [])
+
     rust_cli = migrating.cli
     migrating.rust, migrating.cli = False, stock_cli
     migrating.start(cleanup, args.upstream)
@@ -512,6 +518,7 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     if not original_moon:
         raise RuntimeError("the original daemon did not restore the linked Moon definition")
     check_interface(restored_port(), legacy)
+    migrating.join(cased_network)
     until("IPv4 traffic before migration", lambda: ping(migrating, peer_ip))
     tcp_round_trip(migrating, stock, peer_ip)
     original_policy = settings.read_bytes()
@@ -523,6 +530,7 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
         raise RuntimeError("the original daemon did not leave a peer cache to migrate")
     if not all(entry.is_symlink() for entry in (moon_cache, network_cache, settings)):
         raise RuntimeError("the original daemon did not retain the state links for migration")
+    cased_cache.rename(cased_alias)
 
     expired_files = [peer_cache.parent / name for name in ("123456789a.peer", "123456789b")]
     unrelated = peer_cache.parent / "migration-notes"
@@ -533,6 +541,7 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     migrating.rust, migrating.cli = True, rust_cli
     migrating.start(cleanup, args.rusttierd)
     until("restored linked Moon definition", lambda: loaded_moon() == original_moon)
+    until("restored membership from an uppercase filename", has_cased_membership)
     if any(entry.exists() for entry in expired_files):
         raise RuntimeError("the migrating daemon kept expired peer cache files")
     if not peer_cache.is_file() or unrelated.read_bytes() != b"test fixture":
@@ -545,6 +554,10 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
         raise RuntimeError("migration changed the original local network policy")
     until("IPv4 traffic after migration", lambda: ping(migrating, peer_ip))
     tcp_round_trip(migrating, stock, peer_ip)
+    cased_alias.touch()
+    migrating.command("leave", cased_network)
+    if cased_cache.exists() or cased_alias.exists() or has_cased_membership():
+        raise RuntimeError("RustTier left an alternate saved membership behind")
     stop(migrating.process)
     until("Rust daemon released its migrated TAP", lambda: run(
         *migrating.prefix, "ip", "link", "show", "dev", legacy, check=False,
@@ -562,6 +575,8 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     original_link = legacy_link()
     migrating.start(cleanup, args.rusttierd)
     migrated_port = restored_port()
+    if has_cased_membership():
+        raise RuntimeError("RustTier rejoined the departed membership after restarting")
     check_interface(migrated_port, canonical)
     if legacy_link() != original_link:
         raise RuntimeError("the Rust daemon modified the existing TAP during a name collision")
@@ -593,6 +608,8 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     if returned["address"] != original["address"] or loaded_moon() != original_moon:
         raise RuntimeError("the original daemon did not recover its identity and Moon on rollback")
     check_interface(restored_port(), legacy)
+    if has_cased_membership():
+        raise RuntimeError("the original daemon rejoined the departed membership after rollback")
 
     def restored_membership():
         return next((port for port in migrating.request("listnetworks") or []
