@@ -12,10 +12,13 @@
 #include "Node.hpp"
 #include "Switch.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cinttypes>   // for PRId64, etc. macros
 #include <cmath>
+#include <set>
 #include <string>
+#include <tuple>
 
 // FIXME: remove this suppression and actually fix warnings
 #ifdef __GNUC__
@@ -25,6 +28,19 @@
 namespace ZeroTier {
 
 static std::atomic<unsigned char> s_freeRandomByteCounter(0);
+
+bool Link::sameConfiguration(const Link& other) const
+{
+	return std::tie(_ifnameStr, _ipvPref, _mtu, _capacity, _enabled, _mode, _failoverToLinkStr)
+		== std::tie(other._ifnameStr, other._ipvPref, other._mtu, other._capacity, other._enabled, other._mode, other._failoverToLinkStr);
+}
+
+bool Bond::sameProfile(const Bond& other) const
+{
+	return std::tie(_policy, _failoverInterval, _upDelay, _downDelay, _packetsPerLink, _abLinkSelectMethod)
+			== std::tie(other._policy, other._failoverInterval, other._upDelay, other._downDelay, other._packetsPerLink, other._abLinkSelectMethod)
+		&& std::equal(_qw, _qw + ZT_QOS_PARAMETER_SIZE, other._qw);
+}
 
 bool Bond::configure(uint8_t policy, void* user, ZT_RustTier_SocketInfoFunction socketInfo)
 {
@@ -38,8 +54,7 @@ bool Bond::configure(uint8_t policy, void* user, ZT_RustTier_SocketInfoFunction 
 
 bool Bond::configure(const ZT_RustTier_BondConfig& config, void* user, ZT_RustTier_SocketInfoFunction socketInfo)
 {
-	Mutex::Lock _l(_bonds_m);
-	if (! _bonds.empty() || ! config.defaultPolicy || (config.profileCount && ! config.profiles) || (config.assignmentCount && ! config.assignments)) {
+	if (! config.defaultPolicy || (config.profileCount && ! config.profiles) || (config.assignmentCount && ! config.assignments)) {
 		return false;
 	}
 	std::string defaultName(config.defaultPolicy);
@@ -107,16 +122,91 @@ bool Bond::configure(const ZT_RustTier_BondConfig& config, void* user, ZT_RustTi
 		}
 	}
 
-	Mutex::Lock _linksLock(_links_m);
-	_defaultPolicy = defaultCode;
-	_defaultPolicyStr.swap(defaultName);
-	_bondPolicyTemplates.swap(templates);
-	_policyTemplateAssignments.swap(assignments);
-	_linkDefinitions.swap(definitions);
-	_interfaceToLinkMap.swap(interfaces);
-	_socketInfoUser = user;
-	_socketInfo = socketInfo;
+	std::vector<SharedPtr<Bond> > retired;
+	{
+		Mutex::Lock bondsLock(_bonds_m);
+		Mutex::Lock linksLock(_links_m);
+		std::set<std::string> changedProfiles;
+		for (const auto& entry : _bondPolicyTemplates) {
+			const auto& name = entry.first;
+			const auto next = templates.find(name);
+			const auto oldLinks = _linkDefinitions.find(name);
+			const auto nextLinks = definitions.find(name);
+			bool sameLinks = (oldLinks == _linkDefinitions.end()) == (nextLinks == definitions.end());
+			if (sameLinks && oldLinks != _linkDefinitions.end()) {
+				sameLinks = std::equal(oldLinks->second.begin(), oldLinks->second.end(), nextLinks->second.begin(), nextLinks->second.end(),
+					[](const SharedPtr<Link>& old, const SharedPtr<Link>& replacement) { return old->sameConfiguration(*replacement); });
+			}
+			if (next == templates.end() || ! entry.second->sameProfile(*next->second) || ! sameLinks) {
+				changedProfiles.insert(name);
+			}
+		}
+		for (const auto& entry : templates) {
+			if (! _bondPolicyTemplates.count(entry.first)) {
+				changedProfiles.insert(entry.first);
+			}
+		}
+		// Unchanged policies keep their links, including automatically discovered interfaces.
+		for (const auto& entry : _linkDefinitions) {
+			if (! changedProfiles.count(entry.first)) {
+				definitions[entry.first] = entry.second;
+			}
+		}
+		for (const auto& entry : _interfaceToLinkMap) {
+			if (! changedProfiles.count(entry.first)) {
+				interfaces[entry.first] = entry.second;
+			}
+		}
+		for (const auto& entry : _bonds) {
+			const auto assignment = assignments.find(entry.first);
+			const auto& policy = assignment == assignments.end() ? defaultName : assignment->second;
+			if (entry.second->_policyAlias != policy || changedProfiles.count(policy)) {
+				retired.push_back(entry.second);
+			}
+		}
+		for (const auto& bond : retired) {
+			_bonds.erase(bond->_peerId);
+		}
+		_defaultPolicy = defaultCode;
+		_defaultPolicyStr.swap(defaultName);
+		_bondPolicyTemplates.swap(templates);
+		_policyTemplateAssignments.swap(assignments);
+		_linkDefinitions.swap(definitions);
+		_interfaceToLinkMap.swap(interfaces);
+		_socketInfoUser = user;
+		_socketInfo = socketInfo;
+	}
+	for (const auto& bond : retired) {
+		bond->stopBond();
+		bond->resetPathOverrides();
+		bond->_peer->clearBond();
+	}
+	for (const auto& entry : RR->topology->allPeers()) {
+		entry.second->refreshBonding(RR->node->now());
+	}
 	return true;
+}
+
+void Bond::resetPathOverrides()
+{
+	Mutex::Lock lock(_paths_m);
+	for (auto& entry : _paths) {
+		if (entry.p) {
+			auto& path = *entry.p;
+			path._ifname[0] = '\0';
+			path._localPort = 0;
+			path._latencyMean = 0;
+			path._latencyVariance = 0;
+			path._packetLossRatio = 0;
+			path._packetErrorRatio = 0;
+			path._assignedFlowCount = 0;
+			path._eligible = false;
+			path._bonded = false;
+			path._mtu = 0;
+			path._givenLinkSpeed = 0;
+			path._relativeQuality = 0;
+		}
+	}
 }
 
 bool Bond::resolveSocket(uint64_t socket, char name[ZT_MAX_PHYSIFNAME], uint16_t& port)

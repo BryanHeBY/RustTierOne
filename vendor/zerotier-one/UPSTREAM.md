@@ -36,7 +36,7 @@ Direct HELLO and ECHO probes consult the existing host path-check callback. Endp
 
 `ZT_RustTier_bondDetails`, `ZT_RustTier_rotateBond`, and `ZT_RustTier_setBondMtu` expose the native engine's bond settings, active-backup link rotation, and per-path MTU controls to the Rust management layer. Path MTU matching compares IP addresses independently of their text representation.
 
-`ZT_RustTier_configureBonding` installs named profiles, interface definitions, and peer selections for one node before bonds form. The engine copies packet striping parameters into each bond, applies interface admission rules on broadcast and fallback paths, and can select a configured spare when a primary is unavailable.
+`ZT_RustTier_configureBonding` installs or replaces named profiles, interface definitions, and peer selections for one node. It retains authenticated paths while rebuilding affected bonds and keeps the link and flow state of unchanged bonds. The engine copies packet striping parameters into each bond, applies interface admission rules on broadcast and fallback paths, and can select a configured spare when a primary is unavailable.
 
 Round-robin counts the first packet after a link rotation and excludes peer status queries from the stripe counter. Adaptive balancing treats default link capacities equally and retains a usable candidate before quality observations arrive. Balancing policies rebuild their path tables when a local socket is removed, and existing flows move to a surviving link. A peer without bonding enabled can keep a link eligible through ordinary traffic and keepalives.
 

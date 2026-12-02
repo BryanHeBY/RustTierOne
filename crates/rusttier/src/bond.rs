@@ -68,10 +68,30 @@ impl BondConfig {
             || !self.peers.is_empty()
     }
 
+    /// Check that the configuration can be applied by the native engine.
+    pub fn validate(&self) -> Result<(), Error> {
+        self.with_native(|_| Ok(()))
+    }
+
     pub(crate) fn with_native(
         &self,
         configure: impl FnOnce(&ffi::ZT_RustTier_BondConfig) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        let known =
+            |name: &str| name.parse::<BondPolicy>().is_ok() || self.profiles.contains_key(name);
+        if (!self.default_policy.is_empty() && !known(&self.default_policy))
+            || self.profiles.iter().any(|(name, profile)| {
+                name.is_empty()
+                    || name.parse::<BondPolicy>().is_ok()
+                    || profile.base_policy == BondPolicy::None
+            })
+            || self
+                .peers
+                .iter()
+                .any(|(&id, policy)| id == 0 || id > 0xffffffffff || !known(policy))
+        {
+            return Err(invalid_config());
+        }
         let mut strings = Vec::new();
         let mut encode = |text: &str| {
             let string = CString::new(text).map_err(|_| invalid_config())?;
@@ -92,7 +112,9 @@ impl BondConfig {
                 .links
                 .iter()
                 .map(|(name, link)| {
-                    if !matches!(link.ip_preference, 0 | 4 | 6 | 46 | 64)
+                    if name.is_empty()
+                        || name.len() >= ffi::ZT_MAX_PHYSIFNAME as usize
+                        || !matches!(link.ip_preference, 0 | 4 | 6 | 46 | 64)
                         || (link.mtu != 0 && link.mtu < 68)
                         || (link.spare && !link.failover_to.is_empty())
                         || (!link.failover_to.is_empty()

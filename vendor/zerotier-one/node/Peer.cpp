@@ -508,8 +508,15 @@ void Peer::clearBond()
 	{
 		Mutex::Lock _l(_bond_m);
 		_bond = SharedPtr<Bond>();
+		_localMultipathSupported = false;
 	}
 	RR->bc->destroyBond(_id.address().toInt());
+}
+
+void Peer::refreshBonding(int64_t now)
+{
+	Mutex::Lock lock(_paths_m);
+	performMultipathStateCheck(nullptr, now);
 }
 
 void Peer::performMultipathStateCheck(void* tPtr, int64_t now)

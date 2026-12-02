@@ -2,7 +2,7 @@
 """Exercise RustTierOne and ZeroTier One 1.16.2 in private Linux network namespaces."""
 
 import argparse
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import http.client
 import ipaddress
 from itertools import groupby
@@ -973,11 +973,11 @@ def verify_wire_mtu(source, destination, interface, remote, overlay, mtu):
         stop(capture)
 
 
-def install_bond_profiles(rust, stock_id):
+def install_bond_profiles(rust, stock_id, *, reload=False):
     settings = {
         "allowSecondaryPort": False,
         "portMappingEnabled": False,
-        "defaultBondingPolicy": "striped",
+        "defaultBondingPolicy": "steady" if reload else "striped",
         "policies": {
             "striped": {
                 "basePolicy": "balance-rr",
@@ -1003,6 +1003,12 @@ def install_bond_profiles(rust, stock_id):
         },
         "peerSpecificBonds": {stock_id: "preferred"},
     }
+    if reload:
+        settings["policies"]["steady"] = {
+            "basePolicy": "active-backup",
+            "activeReselect": "failure",
+            "links": {"node-rust": {"mode": "primary"}, "backup-rust": {"mode": "spare"}},
+        }
     (rust.home / "local.conf").write_text(json.dumps({"settings": settings}), encoding="utf-8")
 
 
@@ -1056,6 +1062,119 @@ def bond_server_line(process, label):
     if not select.select([process.stdout], [], [], 12)[0] or not (line := process.stdout.readline()):
         raise RuntimeError(f"{label} produced no reply")
     return line.strip()
+
+
+@contextmanager
+def persistent_bond_tcp(source, destination, address):
+    server_code = """
+import socket, sys
+with socket.create_server((sys.argv[1], 0)) as server:
+    print(server.getsockname()[1], flush=True)
+    connection, _ = server.accept()
+    with connection, connection.makefile("rb") as stream:
+        while data := stream.read(32768):
+            connection.sendall(data)
+"""
+    client_code = """
+import os, socket, sys
+with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10) as connection:
+    with connection.makefile("rb") as stream:
+        for _ in sys.stdin:
+            data = os.urandom(32768)
+            connection.sendall(data)
+            if stream.read(len(data)) != data:
+                raise RuntimeError("TCP echo payload changed")
+            print("ok", flush=True)
+"""
+    with ExitStack() as cleanup:
+        server = subprocess.Popen(
+            [*destination.prefix, sys.executable, "-c", server_code, address],
+            stdout=subprocess.PIPE, text=True,
+        )
+        cleanup.callback(stop, server)
+        port = bond_server_line(server, "TCP echo server")
+        client = subprocess.Popen(
+            [*source.prefix, sys.executable, "-c", client_code, address, port],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        cleanup.callback(stop, client)
+
+        def exchange():
+            client.stdin.write("exchange\n")
+            client.stdin.flush()
+            if bond_server_line(client, "established TCP connection") != "ok":
+                raise RuntimeError("the established TCP connection did not echo its payload")
+
+        exchange()
+        yield exchange
+
+
+def test_bond_reload(rust, stock, other, info, stock_addresses, network):
+    other_address = overlay_addresses(other.join(network))[4]
+    stock_id = info[stock]["address"]
+    other_id = info[other]["address"]
+    until("traffic to the second stock peer", lambda: ping(rust, other_address))
+
+    def active_link(peer_id, interval=None):
+        bond = rust.request("bond", "show", peer_id)
+        if not bond or bond["numAliveLinks"] < 2 or bond["bondingPolicyStr"] != "active-backup":
+            return None
+        if interval is not None and bond["failoverInterval"] != interval:
+            return None
+        return next((path for path in bond["paths"] if path["preferred"] and path["eligible"]), None)
+
+    def policy(peer_id):
+        return (rust.request("peer", peer_id) or {}).get("bondingPolicyCode")
+
+    def relay_allowed():
+        return rust.request("info")["config"]["settings"]["allowTcpFallbackRelay"]
+
+    def update(settings, expected=200):
+        code, _, _ = local_http(rust, "PUT", "/config/settings", settings)
+        if code != expected:
+            raise RuntimeError(f"bond configuration returned {code}, expected {expected}")
+
+    until("the original bonded primary", lambda: (active_link(stock_id, 1600) or {}).get("ifname") == "node-rust")
+    until("the unchanged peer's primary", lambda: (active_link(other_id) or {}).get("ifname") == "node-rust")
+    rust.command("bond", "setmtu", "960", "node-rust", "192.168.194.4")
+    verify_wire_mtu(rust, stock, "node-rust", "192.168.194.3", stock_addresses[4], "880")
+    verify_wire_mtu(rust, other, "node-rust", "192.168.194.4", other_address, "960")
+    if relay_allowed():
+        raise RuntimeError("TCP relay was offered while bonding was active")
+
+    with persistent_bond_tcp(rust, stock, stock_addresses[4]) as exchange:
+        policies = json.loads((rust.home / "local.conf").read_text())["settings"]["policies"]
+        preferred = policies["preferred"]
+        preferred["failoverInterval"] = 2000
+        preferred["links"]["node-rust"]["mtu"] = 10
+        update({"policies": policies}, expected=400)
+        if not active_link(stock_id, 1600):
+            raise RuntimeError("invalid edit changed the active profile")
+        preferred["links"]["node-rust"]["mtu"] = 920
+        update({"policies": policies})
+        until("the live profile on the same primary",
+              lambda: (active_link(stock_id, 2000) or {}).get("ifname") == "node-rust")
+        exchange()
+        verify_wire_mtu(rust, stock, "node-rust", "192.168.194.3", stock_addresses[4], "920")
+        verify_wire_mtu(rust, other, "node-rust", "192.168.194.4", other_address, "960")
+
+        update({"peerSpecificBonds": {stock_id: "broadcast"}})
+        until("the replacement broadcast bond", lambda: policy(stock_id) == 2)
+        exchange()
+        update({"defaultBondingPolicy": "none", "peerSpecificBonds": {}, "policies": {}})
+        until("both peers unbonded and TCP relay allowed",
+              lambda: policy(stock_id) in (None, 0) and policy(other_id) in (None, 0) and relay_allowed())
+        exchange()
+        update({"peerSpecificBonds": {stock_id: "active-backup"}})
+        try:
+            until("bonding re-enabled for just one peer",
+                  lambda: active_link(stock_id) and policy(other_id) in (None, 0) and not relay_allowed())
+        except RuntimeError as error:
+            raise RuntimeError(f"{error}: stock={rust.request('peer', stock_id)!r}, "
+                               f"other={rust.request('peer', other_id)!r}, relay={relay_allowed()}") from error
+        exchange()
+    print("Live bonding changes preserved an established TCP connection and the unaffected peer's wire MTU",
+          flush=True)
 
 
 def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, flows, per_flow, phase,
@@ -2016,7 +2135,8 @@ def test(directory, args, cleanup, nodes):
         }), encoding="utf-8")
 
     other = None
-    if args.bonding or args.bonding_custom or args.bonding_policy or args.bonding_quality or args.bonding_loss:
+    if (args.bonding or args.bonding_custom or args.bonding_reload
+        or args.bonding_policy or args.bonding_quality or args.bonding_loss):
         ip("link", "add", "backup", "type", "bridge")
         ip("link", "set", "backup", "up")
         rust_namespace.attach("backup", "192.168.195.2", "backup")
@@ -2029,7 +2149,7 @@ def test(directory, args, cleanup, nodes):
         }}), encoding="utf-8")
     if args.bonding_quality or args.bonding_loss:
         install_bond_quality_profile(rust, stock, loss=args.bonding_loss)
-    if args.bonding_custom:
+    if args.bonding_custom or args.bonding_reload:
         other_namespace = NetworkNamespace(cleanup, "other", "192.168.194.4")
         other_namespace.attach("backup", "192.168.195.4", "backup")
         other = Node(directory / "other", stock_cli, other_namespace.prefix)
@@ -2048,14 +2168,14 @@ def test(directory, args, cleanup, nodes):
     if args.oidc_controller:
         test_oidc_login(directory, args, cleanup, root, rust, moon_id, root_address)
         return
-    if args.path_policy or args.bonding_custom:
+    if args.path_policy or args.bonding_custom or args.bonding_reload:
         public = stock.home / "identity.public"
         secret = stock.home / "identity.secret"
         run(idtool, "generate", secret, public)
         secret.chmod(0o600)
         stock_id = public.read_text(encoding="ascii").split(":", 1)[0]
-        if args.bonding_custom:
-            install_bond_profiles(rust, stock_id)
+        if args.bonding_custom or args.bonding_reload:
+            install_bond_profiles(rust, stock_id, reload=args.bonding_reload)
     cached_network = (
         install_cached_network(idtool, root, rust, stock, exit_routes=args.exit_node and not args.ip_port)
         if args.exit_node or args.ip_port else None
@@ -2139,6 +2259,9 @@ def test(directory, args, cleanup, nodes):
     if args.bonding_quality or args.bonding_loss:
         test_bond_quality(rust, stock, info[stock]["address"], addresses[stock][4], loss=args.bonding_loss)
         return
+    if args.bonding_reload:
+        test_bond_reload(rust, stock, other, info, addresses[stock], network)
+        return
     if other:
         test_custom_bonding(rust, stock, other, info, addresses[rust], addresses[stock], network)
         return
@@ -2217,6 +2340,8 @@ def main():
     scenario.add_argument("--bonding", action="store_true", help="test active-backup failover over two physical links")
     scenario.add_argument("--bonding-custom", action="store_true",
                           help="test named default and per-peer policies with configured interfaces")
+    scenario.add_argument("--bonding-reload", action="store_true",
+                          help="change live bond policies while carrying an established TCP connection")
     scenario.add_argument("--bonding-policy", choices=BOND_POLICY_CASES,
                           help="check the selected policy's wire traffic on both physical links")
     scenario.add_argument("--bonding-quality", action="store_true",
@@ -2225,7 +2350,7 @@ def main():
                           help="check balance-aware flow migration when one link develops packet loss")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if (args.tcp_relay or args.port_mapping or args.bonding or args.bonding_custom
+    if (args.tcp_relay or args.port_mapping or args.bonding or args.bonding_custom or args.bonding_reload
         or args.bonding_policy or args.bonding_quality or args.bonding_loss) and (
         args.underlay_family != 4 or args.exit_node
     ):

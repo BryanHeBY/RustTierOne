@@ -220,13 +220,13 @@ impl NodeHandle {
             .await
     }
 
-    /// Set the default policy before establishing actual bonds.
+    /// Replace the bonding configuration with a single default policy.
     pub async fn set_bonding_policy(&self, policy: BondPolicy) -> Result<(), RuntimeError> {
         self.request(|reply| Command::BondingPolicy(policy, reply))
             .await
     }
 
-    /// Install the node's profiles and per-peer selections before establishing bonds.
+    /// Replace the node's profiles and per-peer selections, retaining unaffected bonds.
     pub async fn configure_bonding(&self, config: BondConfig) -> Result<(), RuntimeError> {
         self.request(|reply| Command::ConfigureBonding(config, reply))
             .await

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ipnet::IpNet;
-use rusttier::{AddressPrefix, NodeHandle, NodeOptions, PhysicalPathConfig};
+use rusttier::{AddressPrefix, BondConfig, NodeHandle, NodeOptions, PhysicalPathConfig};
 use serde_json::{Map, Value};
 use tokio::sync::{Mutex, oneshot, watch};
 
@@ -20,6 +20,7 @@ pub struct LiveSettings {
     pub metrics: bool,
     pub transport: TransportOptions,
     pub management_sources: Vec<IpNet>,
+    pub bonding: BondConfig,
 }
 
 impl LiveSettings {
@@ -31,6 +32,7 @@ impl LiveSettings {
             metrics: config.settings.enable_metrics,
             transport: config.settings.transport()?,
             management_sources: config.settings.management_sources()?,
+            bonding: config.settings.bonding()?,
         })
     }
 }
@@ -44,7 +46,7 @@ pub struct Reload {
     pub options: NodeOptions,
     pub paths: Vec<(AddressPrefix, PhysicalPathConfig)>,
     pub metrics: watch::Sender<bool>,
-    pub bonding_enabled: bool,
+    pub bonding: BondConfig,
     pub management: Access,
 }
 
@@ -83,11 +85,17 @@ impl Reload {
         let bind = self.bind;
         let (source, next) = tokio::task::spawn_blocking(move || {
             let (config, source) = LocalConfig::load(&home)?;
-            config.validate()?;
             Ok::<_, io::Error>((source, LiveSettings::parse(&config, &home, bind)?))
         })
         .await
         .map_err(io::Error::other)??;
+        if next.bonding != self.bonding {
+            self.node
+                .configure_bonding(next.bonding.clone())
+                .await
+                .map_err(io::Error::other)?;
+            self.bonding = next.bonding;
+        }
         if next.options != self.options || next.paths != self.paths {
             self.node
                 .configure_local(next.options, next.paths.clone())
@@ -98,7 +106,7 @@ impl Reload {
         }
         self.transport.set_policy(next.underlay);
         self.transport
-            .set_transport(next.transport.with_bonding(self.bonding_enabled));
+            .set_transport(next.transport.with_bonding(self.bonding.is_enabled()));
         self.management.set_sources(next.management_sources);
         self.metrics.send_if_modified(|enabled| {
             if *enabled == next.metrics {

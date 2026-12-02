@@ -617,6 +617,7 @@ class Peer {
 	}
 
 	void clearBond();
+	void refreshBonding(int64_t now);
 
 	/**
 	 * @return The bonding policy used to reach this peer

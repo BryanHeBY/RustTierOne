@@ -65,8 +65,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .then(|| tap::TapWorkers::start(settings.tap()))
         .transpose()?;
     let management = management::Access::new(live.management_sources);
-    let bonding = settings.bonding()?;
-    let bonding_enabled = bonding.is_enabled();
+    let bonding_enabled = live.bonding.is_enabled();
     let port_path = options.state_dir.join(PORT_FILE);
     match fs::remove_file(&port_path) {
         Ok(()) => {}
@@ -99,7 +98,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .configure_local(live.options, live.paths.clone())
         .await?;
     if bonding_enabled {
-        runtime.handle().configure_bonding(bonding).await?;
+        runtime
+            .handle()
+            .configure_bonding(live.bonding.clone())
+            .await?;
     }
     let identity = runtime.handle().status().await?.id;
     let metrics_path = options.state_dir.join("metrics.prom");
@@ -118,7 +120,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         options: live.options,
         paths: live.paths,
         metrics: metrics_enabled,
-        bonding_enabled,
+        bonding: live.bonding,
         management: management.clone(),
     };
     let sso = sso::Sso::new(runtime.handle(), port)

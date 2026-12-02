@@ -351,7 +351,7 @@ impl<S: StateStore> Node<S> {
         })
     }
 
-    /// Set the default policy before establishing bonds with peers.
+    /// Replace the bonding configuration with a single default policy.
     pub fn set_bonding_policy(&mut self, policy: BondPolicy) -> Result<(), Error> {
         self.call(|node| {
             // SAFETY: The core stores the callback alongside the node's live host context.
@@ -359,7 +359,7 @@ impl<S: StateStore> Node<S> {
         })
     }
 
-    /// Install named profiles and peer selections before establishing bonds.
+    /// Replace named profiles and peer selections, retaining unaffected bonds.
     pub fn configure_bonding(&mut self, config: &BondConfig) -> Result<(), Error> {
         config.with_native(|config| {
             self.call(|node| {

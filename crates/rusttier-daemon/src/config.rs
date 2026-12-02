@@ -130,13 +130,6 @@ impl LocalConfig {
         Ok((parsed, source))
     }
 
-    pub fn validate(&self) -> io::Result<()> {
-        self.settings.bonding()?;
-        self.settings.transport()?;
-        self.settings.management_sources()?;
-        Ok(())
-    }
-
     pub fn underlay(&self, cli_bind: Option<IpAddr>) -> io::Result<UnderlayPolicy> {
         let global = self
             .physical
@@ -301,6 +294,9 @@ impl Settings {
                 return Err(invalid(format!("duplicate bonding peer ID {id}")));
             }
         }
+        config
+            .validate()
+            .map_err(|error| invalid(error.to_string()))?;
         Ok(config)
     }
 

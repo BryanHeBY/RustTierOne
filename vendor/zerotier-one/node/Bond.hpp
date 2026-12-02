@@ -251,6 +251,8 @@ class Link {
 		return _enabled;
 	}
 
+	bool sameConfiguration(const Link& other) const;
+
   private:
 	/**
 	 * String representation of underlying interface's system name
@@ -526,6 +528,8 @@ class Bond {
   private:
 	Mutex _bonds_m;
 	Mutex _links_m;
+	bool sameProfile(const Bond& other) const;
+	void resetPathOverrides();
 
 	/**
 	 * The minimum required monitoring interval among all bonds

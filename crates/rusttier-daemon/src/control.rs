@@ -221,7 +221,6 @@ async fn update_settings(State(control): State<Control>, body: Bytes) -> Result 
         }
         let parsed =
             LocalConfig::from_source(config.clone()).map_err(|_| StatusCode::BAD_REQUEST)?;
-        parsed.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
         LiveSettings::parse(&parsed, &control.home_dir, control.bind_override)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         let bytes = serde_json::to_vec_pretty(&config).map_err(config_error)?;
