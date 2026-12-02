@@ -1,17 +1,20 @@
 use std::future::pending;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusttier::{OutgoingPacket, is_global_underlay_address};
 use socket2::SockRef;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::{Datagram, Underlay};
+use crate::metrics::Traffic;
 
 pub(super) const SOCKET_ID: i64 = -1;
 const FALLBACK_AFTER: Duration = Duration::from_secs(60);
@@ -85,6 +88,7 @@ impl Relay {
         settings: RelaySettings,
         incoming: mpsc::Sender<Datagram>,
         underlay: Underlay,
+        traffic: Arc<Traffic>,
     ) -> (Self, RelayStatus) {
         let (outgoing, queued) = mpsc::channel(64);
         let (direct, last_direct) = watch::channel(Instant::now());
@@ -97,6 +101,7 @@ impl Relay {
                 last_direct,
                 connected,
                 underlay,
+                traffic,
             ))
         });
         (
@@ -162,6 +167,7 @@ async fn run(
     mut last_direct: watch::Receiver<Instant>,
     connected: watch::Sender<bool>,
     underlay: Underlay,
+    traffic: Arc<Traffic>,
 ) {
     while let Some(first) = outgoing.recv().await {
         if !settings.forced && last_direct.borrow().elapsed() < FALLBACK_AFTER {
@@ -176,13 +182,22 @@ async fn run(
             let (major, minor, revision) = rusttier::core_version();
             let [high, low] = (revision as u16).to_be_bytes();
             let greeting = [0x17, 0x03, 0x03, 0, 4, major as u8, minor as u8, high, low];
-            if let Ok(Ok(())) = timeout(WRITE_TIMEOUT, stream.write_all(&greeting)).await {
+            if let Ok(Ok(())) = timeout(
+                WRITE_TIMEOUT,
+                write_counted(&mut stream, &greeting, &traffic.tcp_sent),
+            )
+            .await
+            {
                 connected.send_replace(true);
                 let (read, mut write) = stream.split();
                 let send = async {
                     let mut packet = first;
                     loop {
-                        timeout(WRITE_TIMEOUT, write.write_all(&encode(&packet))).await??;
+                        timeout(
+                            WRITE_TIMEOUT,
+                            write_counted(&mut write, &encode(&packet), &traffic.tcp_sent),
+                        )
+                        .await??;
                         let Some(next) = outgoing.recv().await else {
                             return Ok::<_, io::Error>(());
                         };
@@ -192,7 +207,7 @@ async fn run(
                 tokio::select! {
                     biased;
                     _ = direct_available(&mut last_direct, settings.forced) => {}
-                    _ = receive(read, &incoming) => {}
+                    _ = receive(read, &incoming, &traffic.tcp_received) => {}
                     _ = send => {}
                 }
                 connected.send_replace(false);
@@ -259,10 +274,15 @@ fn encode(packet: &RelayDatagram) -> Vec<u8> {
 async fn receive(
     mut reader: impl AsyncRead + Unpin,
     incoming: &mpsc::Sender<Datagram>,
+    received: &AtomicU64,
 ) -> io::Result<()> {
     let mut record = Vec::new();
     loop {
-        timeout(READ_TIMEOUT, read_record(&mut reader, &mut record)).await??;
+        timeout(
+            READ_TIMEOUT,
+            read_record(&mut reader, &mut record, received),
+        )
+        .await??;
         let Some((remote, data)) = decode(&record)? else {
             continue;
         };
@@ -279,14 +299,46 @@ async fn receive(
 async fn read_record(
     reader: &mut (impl AsyncRead + Unpin),
     record: &mut Vec<u8>,
+    received: &AtomicU64,
 ) -> io::Result<()> {
     let mut header = [0; 5];
-    reader.read_exact(&mut header).await?;
+    read_counted(reader, &mut header, received).await?;
     if header[..3] != RECORD_PREFIX {
         return Err(io::ErrorKind::InvalidData.into());
     }
     record.resize(usize::from(u16::from_be_bytes([header[3], header[4]])), 0);
-    reader.read_exact(record).await?;
+    read_counted(reader, record, received).await
+}
+
+async fn read_counted(
+    reader: &mut (impl AsyncRead + Unpin),
+    mut data: &mut [u8],
+    received: &AtomicU64,
+) -> io::Result<()> {
+    while !data.is_empty() {
+        let length = reader.read(data).await?;
+        if length == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        received.fetch_add(length as u64, Ordering::Relaxed);
+        data = &mut data[length..];
+    }
+    Ok(())
+}
+
+async fn write_counted(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut data: &[u8],
+    sent: &AtomicU64,
+) -> io::Result<()> {
+    while !data.is_empty() {
+        let length = writer.write(data).await?;
+        if length == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        sent.fetch_add(length as u64, Ordering::Relaxed);
+        data = &data[length..];
+    }
     Ok(())
 }
 
@@ -330,14 +382,22 @@ mod tests {
             remote,
             data: vec![2; 16],
         };
+        let sent = AtomicU64::new(0);
+        let received = AtomicU64::new(0);
         let send = async {
-            writer.write_all(&encode(&first)).await.unwrap();
-            writer.write_all(&encode(&second)).await.unwrap();
+            write_counted(&mut writer, &encode(&first), &sent)
+                .await
+                .unwrap();
+            write_counted(&mut writer, &encode(&second), &sent)
+                .await
+                .unwrap();
         };
         let receive = async {
             let mut record = Vec::new();
             for packet in [&first, &second] {
-                read_record(&mut reader, &mut record).await.unwrap();
+                read_record(&mut reader, &mut record, &received)
+                    .await
+                    .unwrap();
                 assert_eq!(
                     decode(&record).unwrap(),
                     Some((remote.into(), packet.data.as_slice()))
@@ -345,5 +405,8 @@ mod tests {
             }
         };
         tokio::join!(send, receive);
+        let expected = (encode(&first).len() + encode(&second).len()) as u64;
+        assert_eq!(sent.load(Ordering::Relaxed), expected);
+        assert_eq!(received.load(Ordering::Relaxed), expected);
     }
 }

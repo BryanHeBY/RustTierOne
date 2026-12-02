@@ -6,6 +6,11 @@
  * https://www.zerotier.com/
  */
 
+#include "../include/ZeroTierOne.h"
+
+#include <algorithm>
+#include <sstream>
+
 // clang-format off
 #include <prometheus/simpleapi.h>
 #include <prometheus/histogram.h>
@@ -160,3 +165,36 @@ prometheus::simpleapi::counter_metric_t pool_errors { "controller_pgsql_connecti
 #endif
 }	// namespace Metrics
 }	// namespace ZeroTier
+
+enum ZT_ResultCode ZT_RustTier_exportMetrics(const ZT_RustTier_TransportMetrics* transport, void* user, ZT_RustTier_MetricsFunction visitor)
+{
+	if (! transport || ! visitor) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		auto families = prometheus::simpleapi::registry.Collect();
+		families.erase(std::remove_if(families.begin(), families.end(), [](const auto& family) { return family.name.compare(0, 3, "zt_") != 0; }), families.end());
+		for (auto& family : families) {
+			if (family.name == "zt_data") {
+				for (auto& sample : family.metric) {
+					bool udp = false;
+					bool received = false;
+					for (const auto& label : sample.label) {
+						udp |= label.name == "protocol" && label.value == "udp";
+						received |= label.name == "direction" && label.value == "rx";
+					}
+					sample.counter.value = udp ? (received ? transport->udpReceived : transport->udpSent) : (received ? transport->tcpReceived : transport->tcpSent);
+				}
+				break;
+			}
+		}
+		std::ostringstream output;
+		prometheus::TextSerializer::Serialize(output, families);
+		const auto text = output.str();
+		visitor(user, reinterpret_cast<const uint8_t*>(text.data()), text.size());
+		return ZT_RESULT_OK;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}

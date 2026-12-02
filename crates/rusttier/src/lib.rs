@@ -3,6 +3,7 @@
 mod bond;
 mod host;
 mod ip;
+mod metrics;
 mod moon;
 mod net;
 mod node;
@@ -19,6 +20,7 @@ pub use host::{
     NodeEvent, PathFamily, PeerInfo, PeerPath, PeerRole, PortOperation, WirePacket,
 };
 pub use ip::{IpPort, IpSender};
+pub use metrics::{TransportMetrics, export_metrics};
 pub use moon::{Moon, MoonRoot};
 pub use net::is_global_underlay_address;
 pub use node::{Error, Node, NodeId, NodeOptions, NodeStatus, TopologyStatus};

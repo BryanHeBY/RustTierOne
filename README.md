@@ -74,6 +74,8 @@ Run `rusttierctl -D ./node-state dump` to write `rusttier_dump.txt` in the curre
 
 The authenticated `GET /config` endpoint returns the stored `local.conf` configuration. Send a JSON object to `POST /config/settings` or `PUT /config/settings` to replace the specified keys under `settings`. Restart the daemon to apply the new settings. `GET /status` includes the effective transport settings, peer-observed UDP endpoints, and the signed planet's ID and timestamp. The loopback `GET /health` endpoint reports whether the node is online and its version without requiring an API token.
 
+Set `settings.enableMetrics` to `true` in `local.conf` and restart to export Prometheus client metrics. `GET /metrics` serves the snapshot from `metrics.prom`, which the daemon updates every five seconds in its state directory with mode 0600. Use `Authorization: Bearer <token>` with the value in `metricstoken.secret` to scrape the endpoint. The metrics token is scoped to `/metrics`. Metrics cover packet types and errors, network and peer activity, and bytes sent and received over UDP and TCP. [ZeroTier metrics tutorial](https://docs.zerotier.com/metrics-monitoring/)
+
 Use `rusttierctl listmoons` to inspect loaded Moon definitions, `rusttierctl orbit <world-id> <seed-id>` to request a definition from a seed, or `rusttierctl deorbit <world-id>` to remove it. With a signed `.moon` file already under `moons.d`, `rusttierctl orbit <world-id>` loads it directly. The upstream CLI can use the same local Moon API.
 
 Run `unshare -Urn cargo test -p rusttier-daemon kernel_ -- --ignored --test-threads=1` on a Linux system with `ip` and access to `/dev/net/tun` to verify TAP creation, address configuration, managed routing, underlay egress with a default route, and cleanup in a private network namespace.
@@ -115,6 +117,8 @@ Run it with `--bonding-loss` for the equivalent check with injected packet loss.
 Run it with `--diagnostics` to check the original CLI's diagnostic export from the Rust daemon and the Rust CLI's export from the original daemon. It verifies configured and effective status, peer-observed UDP addresses, and the physical and virtual interfaces. Use `--underlay-family 6` for IPv6.
 
 Run it with `--config-api` to verify health, authenticated configuration updates, and socket changes and network connectivity after restarting both daemons.
+
+Run it with `--metrics` to verify Prometheus metric families, byte counters under live traffic, and read-only metrics tokens against both daemons. The `--tcp-relay` test also verifies that TCP relay bytes are counted separately.
 
 Run it with `--cli-compat` to compare address queries and confirm that both setting forms update real TAP addresses against ZeroTier One 1.16.2 and the Rust daemon.
 

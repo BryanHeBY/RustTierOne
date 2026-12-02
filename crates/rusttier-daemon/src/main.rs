@@ -1,6 +1,7 @@
 mod config;
 mod control;
 mod dns;
+mod metrics;
 mod policy;
 mod routes;
 mod tap;
@@ -19,6 +20,7 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
 const TOKEN_FILE: &str = "authtoken.secret";
+const METRICS_TOKEN_FILE: &str = "metricstoken.secret";
 const PORT_FILE: &str = "zerotier-one.port";
 
 #[derive(Parser)]
@@ -78,6 +80,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let port = interfaces.port();
     let http = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let token = load_or_create_token(&options.state_dir.join(TOKEN_FILE))?;
+    let metrics_token = load_or_create_token(&options.state_dir.join(METRICS_TOKEN_FILE))?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
 
@@ -86,6 +89,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         runtime.handle().configure_bonding(bonding).await?;
     }
     let identity = runtime.handle().status().await?.id;
+    let metrics_path = options.state_dir.join("metrics.prom");
+    let metrics_task = metrics::start(
+        metrics_path.clone(),
+        settings.enable_metrics,
+        transport_status.traffic.clone(),
+    );
     let app = control::router(
         runtime.handle(),
         &token,
@@ -94,7 +103,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         transport_status,
         options.state_dir.clone(),
         source_config,
-    );
+    )
+    .merge(metrics::router(metrics_path, &token, &metrics_token));
     write_private(&port_path, port.to_string().as_bytes())?;
     let (stop_wire, wire_shutdown) = tokio::sync::oneshot::channel();
     let wire_task = tokio::spawn(interfaces.run(runtime.handle(), identity, wire_shutdown));
@@ -108,6 +118,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
     let server_result = server.await;
+    if let Some((stop, task)) = metrics_task {
+        let _ = stop.send(());
+        let _ = task.await;
+    }
     if let Some(task) = tap_task {
         task.abort();
         let _ = task.await;
@@ -133,7 +147,7 @@ fn load_or_create_token(path: &Path) -> io::Result<String> {
             if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "authtoken.secret must be a private regular file",
+                    format!("{} must be a private regular file", path.display()),
                 ));
             }
             let mut token = String::new();
@@ -142,7 +156,7 @@ fn load_or_create_token(path: &Path) -> io::Result<String> {
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "invalid token in authtoken.secret",
+                    format!("invalid token in {}", path.display()),
                 ));
             }
             Ok(token)

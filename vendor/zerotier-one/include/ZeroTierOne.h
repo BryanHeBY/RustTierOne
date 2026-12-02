@@ -14,6 +14,7 @@
 #ifndef ZT_ZEROTIER_API_H
 #define ZT_ZEROTIER_API_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 // For the struct sockaddr_storage structure
@@ -1993,6 +1994,18 @@ typedef struct {
 /** Snapshot pointers are valid only during the callback. */
 typedef void (*ZT_RustTier_TopologySnapshotFunction)(void* user, const ZT_RustTier_TopologySnapshot* snapshot);
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryTopology(ZT_Node* node, void* user, ZT_RustTier_TopologySnapshotFunction visitor);
+
+/** Underlay bytes counted by the caller that owns the UDP and TCP sockets. */
+typedef struct {
+	uint64_t udpReceived;
+	uint64_t udpSent;
+	uint64_t tcpReceived;
+	uint64_t tcpSent;
+} ZT_RustTier_TransportMetrics;
+
+/** Prometheus text is valid only during the callback. Core counters cover the entire process. */
+typedef void (*ZT_RustTier_MetricsFunction)(void* user, const uint8_t* text, size_t length);
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_exportMetrics(const ZT_RustTier_TransportMetrics* transport, void* user, ZT_RustTier_MetricsFunction visitor);
 
 /** Returns whether an underlay address has global scope according to the core. */
 ZT_SDK_API int ZT_RustTier_isGlobalAddress(const struct sockaddr_storage* address);

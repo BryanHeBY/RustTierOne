@@ -1,0 +1,131 @@
+use std::error::Error;
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use rusttier::{TransportMetrics, export_metrics};
+use serde_json::json;
+use subtle::ConstantTimeEq;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use crate::control::request_token;
+use crate::write_private;
+
+#[derive(Default)]
+pub struct Traffic {
+    pub udp_received: AtomicU64,
+    pub udp_sent: AtomicU64,
+    pub tcp_received: AtomicU64,
+    pub tcp_sent: AtomicU64,
+}
+
+impl Traffic {
+    fn snapshot(&self) -> TransportMetrics {
+        TransportMetrics {
+            udp_received: self.udp_received.load(Ordering::Relaxed),
+            udp_sent: self.udp_sent.load(Ordering::Relaxed),
+            tcp_received: self.tcp_received.load(Ordering::Relaxed),
+            tcp_sent: self.tcp_sent.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct Endpoint {
+    path: PathBuf,
+    management_token: Box<[u8]>,
+    metrics_token: Box<[u8]>,
+}
+
+pub fn router(path: PathBuf, management_token: &str, metrics_token: &str) -> Router {
+    Router::new()
+        .route("/metrics", get(serve))
+        .with_state(Arc::new(Endpoint {
+            path,
+            management_token: management_token.as_bytes().into(),
+            metrics_token: metrics_token.as_bytes().into(),
+        }))
+}
+
+async fn serve(State(endpoint): State<Arc<Endpoint>>, request: Request) -> Response {
+    if !request_token(&request).is_some_and(|token| {
+        bool::from(token.ct_eq(&endpoint.metrics_token) | token.ct_eq(&endpoint.management_token))
+    }) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
+    }
+    match tokio::task::spawn_blocking(move || read_snapshot(&endpoint.path)).await {
+        Ok(Ok(snapshot)) => (
+            [(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
+            snapshot,
+        )
+            .into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({}))).into_response(),
+    }
+}
+
+fn read_snapshot(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut snapshot = Vec::new();
+    file.read_to_end(&mut snapshot)?;
+    Ok(snapshot)
+}
+
+pub fn start(
+    path: PathBuf,
+    enabled: bool,
+    traffic: Arc<Traffic>,
+) -> Option<(oneshot::Sender<()>, JoinHandle<()>)> {
+    if let Err(error) = write_private(&path, b"") {
+        eprintln!("rusttierd could not initialize metrics.prom: {error}");
+    }
+    enabled.then(|| {
+        let (stop, stopped) = oneshot::channel();
+        (stop, tokio::spawn(run(path, traffic, stopped)))
+    })
+}
+
+async fn run(path: PathBuf, traffic: Arc<Traffic>, mut stop: oneshot::Receiver<()>) {
+    let mut timer = tokio::time::interval(Duration::from_secs(5));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let path = Arc::new(path);
+    loop {
+        let stopping = tokio::select! {
+            _ = &mut stop => true,
+            _ = timer.tick() => false,
+        };
+        let target = path.clone();
+        let counters = traffic.snapshot();
+        match tokio::task::spawn_blocking(move || publish(&target, counters)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("rusttierd could not publish metrics: {error}"),
+            Err(error) => eprintln!("rusttierd could not publish metrics: {error}"),
+        }
+        if stopping {
+            return;
+        }
+    }
+}
+
+fn publish(path: &Path, counters: TransportMetrics) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let output = export_metrics(counters)?;
+    write_private(path, &output)?;
+    Ok(())
+}

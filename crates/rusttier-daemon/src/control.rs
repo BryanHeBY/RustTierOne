@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -6,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -92,12 +93,37 @@ async fn authenticate(
     request: Request,
     next: Next,
 ) -> std::result::Result<Response, StatusCode> {
-    let mut presented = request.headers().get_all("x-zt1-auth").iter();
-    let candidate = presented.next().ok_or(StatusCode::UNAUTHORIZED)?;
-    if presented.next().is_some() || !bool::from(candidate.as_bytes().ct_eq(&token)) {
+    let candidate = request_token(&request).ok_or(StatusCode::UNAUTHORIZED)?;
+    if !bool::from(candidate.ct_eq(&token)) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(next.run(request).await)
+}
+
+pub(crate) fn request_token(request: &Request) -> Option<Cow<'_, [u8]>> {
+    let mut presented = request.headers().get_all("x-zt1-auth").iter();
+    if let Some(candidate) = presented.next() {
+        return presented
+            .next()
+            .is_none()
+            .then_some(Cow::Borrowed(candidate.as_bytes()));
+    }
+    if let Some(query) = request.uri().query() {
+        let mut credential = form_urlencoded::parse(query.as_bytes())
+            .filter_map(|(key, value)| (key == "auth").then_some(value));
+        if let Some(candidate) = credential.next() {
+            return credential.next().is_none().then(|| match candidate {
+                Cow::Borrowed(value) => Cow::Borrowed(value.as_bytes()),
+                Cow::Owned(value) => Cow::Owned(value.into_bytes()),
+            });
+        }
+    }
+    let mut presented = request.headers().get_all(header::AUTHORIZATION).iter();
+    let mut parts = presented.next()?.to_str().ok()?.split_ascii_whitespace();
+    let scheme = parts.next()?;
+    let credential = parts.next()?;
+    (scheme.eq_ignore_ascii_case("bearer") && parts.next().is_none() && presented.next().is_none())
+        .then_some(Cow::Borrowed(credential.as_bytes()))
 }
 
 async fn status(State(control): State<Control>) -> Result {

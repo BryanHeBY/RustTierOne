@@ -14,6 +14,8 @@ The core initializes complete C ABI network and peer snapshots so Rust can safel
 
 `ZT_RustTier_queryTopology` provides the signed planet ID, timestamp, and the local UDP endpoints observed by peers. Rust copies the snapshot while the native callback is active.
 
+`ZT_RustTier_exportMetrics` serializes the existing process-wide client metric registry in the Prometheus text format and uses byte counts supplied by the host that owns the underlay sockets.
+
 Direct HELLO and ECHO probes consult the existing host path-check callback. Endpoint hints also pass the core's normal path checks before probing.
 
 `ZT_RustTier_setBondingPolicy` configures the standard native multipath policies and supplies a callback for mapping host socket IDs to interface names and ports. Each node owns its bond registry, configuration, and link state.

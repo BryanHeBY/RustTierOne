@@ -5,6 +5,7 @@ mod underlay;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::metrics::Traffic;
 use crate::tap::TapStates;
 pub use relay::RelaySettings;
 use underlay::Underlay;
@@ -123,6 +125,7 @@ pub struct LocalEndpoints {
 pub struct TransportStatus {
     ports: Ports,
     pub relay: relay::RelayStatus,
+    pub traffic: Arc<Traffic>,
     endpoints: watch::Receiver<LocalEndpoints>,
 }
 
@@ -161,6 +164,7 @@ impl TransportStatus {
                 mapped: None,
             },
             relay: relay::RelayStatus::default(),
+            traffic: Arc::default(),
             endpoints: watch::channel(LocalEndpoints::default()).1,
         }
     }
@@ -171,6 +175,7 @@ pub struct LinuxTransport {
     bindings: Bindings,
     relay: relay::Relay,
     underlay: Underlay,
+    traffic: Arc<Traffic>,
 }
 
 pub struct Interfaces {
@@ -181,6 +186,7 @@ pub struct Interfaces {
     underlay: Underlay,
     force_tcp_relay: bool,
     published: watch::Sender<LocalEndpoints>,
+    traffic: Arc<Traffic>,
 }
 
 impl Interfaces {
@@ -203,6 +209,7 @@ impl Interfaces {
         let (incoming, datagrams) = mpsc::channel(INCOMING_CAPACITY);
         let (published, endpoints) = watch::channel(LocalEndpoints::default());
         let underlay = Underlay::new(policy, taps);
+        let traffic = Arc::<Traffic>::default();
         let mut interfaces = Self {
             ports,
             next_socket: 0,
@@ -211,6 +218,7 @@ impl Interfaces {
             underlay: underlay.clone(),
             force_tcp_relay: relay.forced,
             published,
+            traffic: traffic.clone(),
         };
         match interfaces.refresh() {
             Err(error)
@@ -227,8 +235,12 @@ impl Interfaces {
                 "no usable underlay interface for the configured bind addresses",
             ));
         }
-        let (relay, relay_status) =
-            relay::Relay::start(relay, interfaces.incoming.clone(), underlay.clone());
+        let (relay, relay_status) = relay::Relay::start(
+            relay,
+            interfaces.incoming.clone(),
+            underlay.clone(),
+            traffic.clone(),
+        );
         interfaces.published.send_replace(LocalEndpoints {
             listening: interfaces.endpoints(),
             mapped: None,
@@ -240,10 +252,12 @@ impl Interfaces {
                 bindings,
                 relay,
                 underlay,
+                traffic: traffic.clone(),
             },
             TransportStatus {
                 ports,
                 relay: relay_status,
+                traffic,
                 endpoints,
             },
         ))
@@ -414,7 +428,12 @@ impl Interfaces {
             };
             let id = self.next_socket;
             self.next_socket += 1;
-            let reader = tokio::spawn(read_socket(socket.clone(), id, self.incoming.clone()));
+            let reader = tokio::spawn(read_socket(
+                socket.clone(),
+                id,
+                self.incoming.clone(),
+                self.traffic.clone(),
+            ));
             bindings.insert(binding, BoundSocket { id, socket, reader });
         }
         if !bindings
@@ -440,11 +459,19 @@ fn bind_socket(binding: &Binding, port: u16) -> io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
-async fn read_socket(socket: Arc<UdpSocket>, id: i64, incoming: mpsc::Sender<Datagram>) {
+async fn read_socket(
+    socket: Arc<UdpSocket>,
+    id: i64,
+    incoming: mpsc::Sender<Datagram>,
+    traffic: Arc<Traffic>,
+) {
     let mut buffer = vec![0; 65_536];
     loop {
         match socket.recv_from(&mut buffer).await {
             Ok((length, remote)) => {
+                traffic
+                    .udp_received
+                    .fetch_add(length as u64, Ordering::Relaxed);
                 if let Ok(slot) = incoming.try_reserve() {
                     slot.send(Datagram {
                         id,
@@ -516,7 +543,7 @@ impl WireTransport for LinuxTransport {
             .collect();
         let mut result = Err(io::ErrorKind::NotConnected.into());
         for socket in sockets {
-            let next = send_packet(&socket, &packet).await;
+            let next = send_packet(&socket, &packet, &self.traffic).await;
             if result.is_err() {
                 result = next;
             }
@@ -543,7 +570,11 @@ impl WireTransport for LinuxTransport {
     }
 }
 
-async fn send_packet(socket: &UdpSocket, packet: &OutgoingPacket) -> io::Result<()> {
+async fn send_packet(
+    socket: &UdpSocket,
+    packet: &OutgoingPacket,
+    traffic: &Traffic,
+) -> io::Result<()> {
     let options = SockRef::from(socket);
     let old_ttl = if packet.ttl > 0 && packet.remote.is_ipv4() {
         let old_ttl = options.ttl_v4()?;
@@ -553,6 +584,11 @@ async fn send_packet(socket: &UdpSocket, packet: &OutgoingPacket) -> io::Result<
         None
     };
     let result = socket.send_to(&packet.payload, packet.remote).await;
+    if let Ok(length) = &result {
+        traffic
+            .udp_sent
+            .fetch_add(*length as u64, Ordering::Relaxed);
+    }
     if let Some(ttl) = old_ttl {
         options.set_ttl_v4(ttl)?;
     }

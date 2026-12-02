@@ -1365,6 +1365,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "form_urlencoded",
  "getifaddrs",
  "getrandom",
  "hex",

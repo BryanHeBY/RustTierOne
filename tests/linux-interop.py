@@ -492,7 +492,7 @@ def test_moon_management(directory, rust, stock, stock_cli, moon_id):
 
 
 def configure_relay(rust, address, forced):
-    config = {"settings": {"tcpFallbackRelay": f"{address}/443", "forceTcpRelay": forced}}
+    config = {"settings": {"tcpFallbackRelay": f"{address}/443", "forceTcpRelay": forced, "enableMetrics": True}}
     (rust.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
 
 
@@ -528,6 +528,17 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
     if relay.poll() is not None:
         raise RuntimeError("the upstream relay exited unexpectedly")
     assert_network_connectivity()
+
+    def relayed_bytes():
+        code, _, data = local_http(rust, "GET", "/metrics", token="metricstoken.secret", carrier="bearer")
+        if code == 200:
+            counters = data_counters(data, "tcp")
+            if counters.get("rx", 0) > 0 and counters.get("tx", 0) > 0:
+                return data
+
+    metrics = until("TCP relay traffic counters", relayed_bytes)
+    if data_counters(metrics, "udp") != {"rx": 0, "tx": 0}:
+        raise RuntimeError("forced TCP relay incorrectly reported UDP traffic")
     print("Forced TCP relay carried IPv4 and IPv6 overlay traffic through the upstream proxy", flush=True)
 
     stop(rust.process)
@@ -1183,27 +1194,38 @@ def test_cli_compat(rust, stock, stock_cli, network, ports):
     print("Address selectors and both setting forms worked against Rust and stock daemons", flush=True)
 
 
-def test_config_api(args, cleanup, rust, stock, info):
-    def request(node, method, path, body=None, authenticated=True):
-        script = """
+def local_http(node, method, path, body=None, token="authtoken.secret", carrier="header"):
+    script = """
 import http.client
 import json
 from pathlib import Path
 import sys
+from urllib.parse import urlencode
 
-home, port, method, path, body, auth = sys.argv[1:]
+home, port, method, path, body, token_file, carrier = sys.argv[1:]
 headers = {"Content-Type": "application/json"}
-if auth == "True":
-    headers["x-zt1-auth"] = (Path(home) / "authtoken.secret").read_text().strip()
+if token_file:
+    token = (Path(home) / token_file).read_text().strip()
+    if carrier == "bearer":
+        headers["Authorization"] = f"Bearer {token}"
+    elif carrier == "query":
+        path += "?" + urlencode({"auth": token})
+    else:
+        headers["x-zt1-auth"] = token
 connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=5)
 connection.request(method, path, body or None, headers)
 response = connection.getresponse()
-data = response.read()
-print(json.dumps([response.status, json.loads(data) if data else None]))
+print(json.dumps([response.status, response.getheader("Content-Type"), response.read().decode()]))
 """
-        result = run(*node.prefix, sys.executable, "-c", script, node.home, PORT, method, path,
-                     json.dumps(body) if body is not None else "", str(authenticated))
-        return json.loads(result.stdout)
+    result = run(*node.prefix, sys.executable, "-c", script, node.home, PORT, method, path,
+                 json.dumps(body) if body is not None else "", token or "", carrier)
+    return json.loads(result.stdout)
+
+
+def test_config_api(args, cleanup, rust, stock, info):
+    def request(node, method, path, body=None, authenticated=True):
+        status, _, data = local_http(node, method, path, body, "authtoken.secret" if authenticated else None)
+        return [status, json.loads(data) if data else None]
 
     def listen_ports(node):
         status = node.request("info")
@@ -1247,6 +1269,77 @@ print(json.dumps([response.status, json.loads(data) if data else None]))
     print("Both daemons exposed loopback health and applied persisted settings after restart", flush=True)
 
 
+def data_counters(data, protocol):
+    counters = {}
+    for line in data.splitlines():
+        if line.startswith("zt_data{"):
+            labels, value = line.removeprefix("zt_data{").split("}", 1)
+            labels = dict(label.split("=") for label in labels.split(","))
+            if labels["protocol"].strip('"') == protocol:
+                counters[labels["direction"].strip('"')] = float(value)
+    return counters
+
+
+def test_metrics(args, cleanup, root, rust, stock, info, network, addresses):
+    token = "metricstoken.secret"
+    code, _, data = local_http(root, "GET", "/metrics", token=token)
+    if code != 200 or data:
+        raise RuntimeError("the upstream client unexpectedly exports metrics by default")
+
+    def scrape(node, carrier="bearer"):
+        code, content_type, data = local_http(node, "GET", "/metrics", token=token, carrier=carrier)
+        if code != 200 or not content_type.startswith("text/plain"):
+            raise RuntimeError(f"{node.label} returned {code} and {content_type!r} for metrics")
+        return data
+
+    for node, peer in ((rust, stock), (stock, rust)):
+        if local_http(node, "GET", "/metrics", token=None)[0] != 401:
+            raise RuntimeError(f"{node.label} returned metrics without credentials")
+        for carrier in ("header", "bearer", "query"):
+            if local_http(node, "GET", "/status", token=token, carrier=carrier)[0] != 401:
+                raise RuntimeError(f"{node.label} accepted the metrics token for management")
+            if local_http(node, "GET", "/status", carrier=carrier)[0] != 200:
+                raise RuntimeError(f"{node.label} rejected management authentication via {carrier}")
+            if not scrape(node, carrier):
+                raise RuntimeError(f"{node.label} returned an empty metrics snapshot")
+        if local_http(node, "GET", "/metrics", carrier="bearer")[0] != 200:
+            raise RuntimeError(f"{node.label} rejected the management token for metrics")
+
+        before = data_counters(scrape(node), "udp")
+        if set(before) != {"rx", "tx"}:
+            raise RuntimeError(f"{node.label} omitted the UDP transfer counters")
+        if not ping(node, addresses[peer][4]):
+            raise RuntimeError(f"{node.label} lost its network before the traffic measurement")
+
+        def updated():
+            data = scrape(node)
+            after = data_counters(data, "udp")
+            if all(after[direction] > value for direction, value in before.items()):
+                return data
+
+        data = until(f"{node.label} to publish new UDP traffic counters", updated)
+        families = {line.split()[2] for line in data.splitlines() if line.startswith("# TYPE zt_")}
+        required = {"zt_packet", "zt_packet_error", "zt_data", "zt_num_networks", "zt_network_packets",
+                    "zt_network_multicast_groups_subscribed", "zt_peer_latency", "zt_peer_path_count",
+                    "zt_peer_packets", "zt_peer_packet_errors"}
+        if not required.issubset(families) or f'network_id="{network}"' not in data or (
+            f'node_id="{info[peer]["address"]}"' not in data
+        ):
+            raise RuntimeError(f"{node.label} omitted client metrics: {required - families}")
+        file = node.home / "metrics.prom"
+        if not file.exists() or "# TYPE zt_data counter" not in file.read_text():
+            raise RuntimeError(f"{node.label} did not write its Prometheus snapshot to disk")
+
+    if local_http(rust, "PUT", "/config/settings", {"enableMetrics": False})[0] != 200:
+        raise RuntimeError("failed to disable Rust metrics through the management API")
+    stop(rust.process)
+    rust.start(cleanup, args.rusttierd)
+    until("Rust management API after disabling metrics", lambda: rust.request("info"))
+    if scrape(rust) or (rust.home / "metrics.prom").read_bytes():
+        raise RuntimeError("rusttierd retained its old metrics after disabling metrics and restarting")
+    print("Both daemons exported authenticated Prometheus metrics with live traffic counters", flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
@@ -1276,6 +1369,14 @@ def test(directory, args, cleanup, nodes):
     rust = Node(directory / "rust", args.rusttierctl, rust_namespace.prefix, rust=True)
     stock = Node(directory / "stock", stock_cli, stock_namespace.prefix)
     nodes.extend([root, rust, stock])
+
+    if args.metrics:
+        for node in (rust, stock):
+            (node.home / "local.conf").write_text(json.dumps({"settings": {
+                "enableMetrics": True,
+                "allowSecondaryPort": False,
+                "portMappingEnabled": False,
+            }}), encoding="utf-8")
 
     if args.config_api:
         for node in (rust, stock):
@@ -1375,6 +1476,9 @@ def test(directory, args, cleanup, nodes):
         for version in (4, 6):
             until(f"IPv{version} traffic after restart", lambda: ping(rust, addresses[stock][version]))
         return
+    if args.metrics:
+        test_metrics(args, cleanup, root, rust, stock, info, network, addresses)
+        return
     if args.bonding:
         test_bonding(rust, stock, stock_cli, info[stock]["address"], addresses[rust], addresses[stock])
         return
@@ -1430,6 +1534,8 @@ def main():
                           help="test address queries and network setting syntax against both daemons")
     scenario.add_argument("--config-api", action="store_true",
                           help="test loopback health and persistent configuration against both daemons")
+    scenario.add_argument("--metrics", action="store_true",
+                          help="test Prometheus metric families, live counters and authentication")
     scenario.add_argument("--bonding", action="store_true", help="test active-backup failover over two physical links")
     scenario.add_argument("--bonding-custom", action="store_true",
                           help="test named default and per-peer policies with configured interfaces")
@@ -1454,6 +1560,8 @@ def main():
         parser.error("--cli-compat runs a separate test")
     if args.config_api and args.exit_node:
         parser.error("--config-api runs a separate test")
+    if args.metrics and args.exit_node:
+        parser.error("--metrics runs a separate test")
     if not args.isolated:
         return subprocess.call(["unshare", "-Urn", sys.executable, __file__, "--isolated", *sys.argv[1:]])
 

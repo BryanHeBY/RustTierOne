@@ -40,6 +40,7 @@ struct VirtualPeer {
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub primary_port: Option<u16>,
+    pub enable_metrics: bool,
     allow_secondary_port: Option<bool>,
     secondary_port: u16,
     port_mapping_enabled: Option<bool>,
