@@ -10,6 +10,7 @@ use rusttier::{FramePort, NetworkConfig, NetworkStatus, NodeHandle, OwnedFrame};
 use tokio::task::{AbortHandle, JoinSet};
 use tun_rs::{AsyncDevice, DeviceBuilder, Layer};
 
+use crate::dns::LinkDns;
 use crate::policy::{NetworkPolicies, NetworkPolicy};
 use crate::routes::ManagedRoutes;
 
@@ -183,6 +184,7 @@ async fn bridge(
             default_route_available(node, &config, &policy).await?,
         )
         .await?;
+        tap.dns.configure(&config.dns, policy.dns);
         sync_groups(port, subscriptions, tap.groups()?).await?;
         states.set(network, TapState::Ready(tap.name.clone()));
 
@@ -237,6 +239,7 @@ async fn default_route_available(
 }
 
 struct Tap {
+    dns: LinkDns,
     device: AsyncDevice,
     name: String,
     mac: [u8; 6],
@@ -267,6 +270,7 @@ impl Tap {
             mtu,
             addresses: BTreeSet::new(),
             routes,
+            dns: LinkDns::start(index, config.id),
             _interface: TapInterface {
                 index,
                 states: states.clone(),

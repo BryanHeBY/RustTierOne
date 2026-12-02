@@ -1,4 +1,5 @@
 mod control;
+mod dns;
 mod policy;
 mod routes;
 mod tap;
