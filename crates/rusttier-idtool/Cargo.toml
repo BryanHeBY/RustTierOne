@@ -1,0 +1,14 @@
+[package]
+name = "rusttier-idtool"
+description = "Work with ZeroTier identities"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+rusttier = { path = "../rusttier" }
+tempfile = "3.27"

@@ -2527,6 +2527,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusttier-idtool"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "hex",
+ "rusttier",
+ "tempfile",
+]
+
+[[package]]
 name = "rusttier-oidc"
 version = "0.1.0"
 dependencies = [

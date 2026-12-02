@@ -283,10 +283,10 @@ class Node:
         return until(f"{self.home.name} TAP", active_port)
 
 
-def install_moon(directory, idtool, root, peers, address, additional_addresses=()):
+def install_moon(directory, idtool, root, peers, address, additional_addresses=(), identity_tool=None):
     secret = root.home / "identity.secret"
     public = root.home / "identity.public"
-    run(idtool, "generate", secret, public)
+    run(identity_tool or idtool, "generate", secret, public)
     moon = json.loads(run(idtool, "initmoon", public).stdout)
     moon["roots"][0]["stableEndpoints"] = [f"{ip}/{PORT}" for ip in (address, *additional_addresses)]
     config = directory / "moon.json"
@@ -1688,7 +1688,7 @@ def test(directory, args, cleanup, nodes):
 
     additional_addresses = ("10.249.20.1",) if args.port_mapping else ()
     moon_id = install_moon(directory, idtool, root, (node for node in nodes if node is not root),
-                           root_address, additional_addresses)
+                           root_address, additional_addresses, args.rusttier_idtool)
     if args.sso_controller:
         test_sso_challenges(args, cleanup, root, rust, stock, moon_id, root_address)
         return
@@ -1800,6 +1800,7 @@ def main():
     parser.add_argument("--upstream", required=True, type=Path, help="ZeroTier One 1.16.2 executable")
     parser.add_argument("--rusttierd", default=Path("target/debug/rusttierd"), type=Path)
     parser.add_argument("--rusttierctl", default=Path("target/debug/rusttierctl"), type=Path)
+    parser.add_argument("--rusttier-idtool", type=Path, help="generate the Moon node identity with this utility")
     parser.add_argument("--underlay-family", type=int, choices=(4, 6), default=4)
     parser.add_argument("--exit-node", action="store_true", help="also test IPv4 and IPv6 forwarding through the upstream client")
     scenario = parser.add_mutually_exclusive_group()
@@ -1864,6 +1865,8 @@ def main():
     args.upstream = args.upstream.resolve(strict=True)
     args.rusttierd = args.rusttierd.resolve(strict=True)
     args.rusttierctl = args.rusttierctl.resolve(strict=True)
+    if args.rusttier_idtool:
+        args.rusttier_idtool = args.rusttier_idtool.resolve(strict=True)
     if args.tcp_relay:
         args.tcp_relay = args.tcp_relay.resolve(strict=True)
     if args.ip_port:

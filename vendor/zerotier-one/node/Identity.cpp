@@ -8,6 +8,7 @@
 
 #include "Identity.hpp"
 
+#include "../include/ZeroTierOne.h"
 #include "Constants.hpp"
 #include "ECC.hpp"
 #include "SHA512.hpp"
@@ -18,6 +19,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include <limits>
+#include <memory>
 
 // These can't be changed without a new identity type. They define the
 // parameters of the hashcash hashing/searching algorithm.
@@ -196,3 +200,118 @@ bool Identity::fromString(const char* str)
 }
 
 }	// namespace ZeroTier
+
+struct ZT_RustTier_Identity {
+	ZeroTier::Identity identity;
+};
+
+enum ZT_ResultCode ZT_RustTier_generateIdentity(uint64_t prefix, uint8_t bits, ZT_RustTier_Identity** output)
+{
+	if (! output) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	*output = nullptr;
+	if (bits > 40 || prefix >= (uint64_t(1) << bits)
+		|| (bits >= 8 && (prefix >> (bits - 8)) == ZT_ADDRESS_RESERVED_PREFIX)
+		|| (bits == 40 && ! prefix)) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		auto result = std::make_unique<ZT_RustTier_Identity>();
+		do {
+			result->identity.generate();
+		} while ((result->identity.address().toInt() >> (40 - bits)) != prefix);
+		*output = result.release();
+		return ZT_RESULT_OK;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
+enum ZT_ResultCode ZT_RustTier_parseIdentity(const char* text, ZT_RustTier_Identity** output)
+{
+	if (! output) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	*output = nullptr;
+	try {
+		auto result = std::make_unique<ZT_RustTier_Identity>();
+		if (! result->identity.fromString(text)) {
+			return ZT_RESULT_ERROR_BAD_PARAMETER;
+		}
+		*output = result.release();
+		return ZT_RESULT_OK;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
+void ZT_RustTier_deleteIdentity(ZT_RustTier_Identity* handle)
+{
+	delete handle;
+}
+
+uint64_t ZT_RustTier_identityAddress(const ZT_RustTier_Identity* handle)
+{
+	return handle ? handle->identity.address().toInt() : 0;
+}
+
+bool ZT_RustTier_identityHasPrivate(const ZT_RustTier_Identity* handle)
+{
+	return handle && handle->identity.hasPrivate();
+}
+
+enum ZT_ResultCode ZT_RustTier_validateIdentity(const ZT_RustTier_Identity* handle)
+{
+	if (! handle) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		return handle->identity.locallyValidate() ? ZT_RESULT_OK : ZT_RESULT_OK_IGNORED;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
+enum ZT_ResultCode ZT_RustTier_serializeIdentity(const ZT_RustTier_Identity* handle, bool includePrivate, void* user, ZT_RustTier_BytesFunction visitor)
+{
+	if (! handle || ! visitor || (includePrivate && ! handle->identity.hasPrivate())) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	char text[ZT_IDENTITY_STRING_BUFFER_LENGTH];
+	handle->identity.toString(includePrivate, text);
+	visitor(user, reinterpret_cast<const uint8_t*>(text), strlen(text));
+	ZeroTier::Utils::burn(text, sizeof(text));
+	return ZT_RESULT_OK;
+}
+
+enum ZT_ResultCode ZT_RustTier_signWithIdentity(const ZT_RustTier_Identity* handle, const void* data, size_t length, void* user, ZT_RustTier_BytesFunction visitor)
+{
+	if (! handle || ! handle->identity.hasPrivate() || ! data || ! visitor || length > std::numeric_limits<unsigned int>::max()) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		const auto signature = handle->identity.sign(data, static_cast<unsigned int>(length));
+		visitor(user, signature.data, sizeof(signature.data));
+		return ZT_RESULT_OK;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
+enum ZT_ResultCode ZT_RustTier_verifyIdentitySignature(const ZT_RustTier_Identity* handle, const void* data, size_t length, const void* signature, size_t signatureLength)
+{
+	if (! handle || ! data || ! signature || length > std::numeric_limits<unsigned int>::max() || signatureLength > std::numeric_limits<unsigned int>::max()) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		return handle->identity.verify(data, static_cast<unsigned int>(length), signature, static_cast<unsigned int>(signatureLength)) ? ZT_RESULT_OK : ZT_RESULT_OK_IGNORED;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}

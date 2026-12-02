@@ -2,6 +2,7 @@
 
 mod bond;
 mod host;
+mod identity;
 mod ip;
 mod metrics;
 mod moon;
@@ -20,6 +21,7 @@ pub use host::{
     NetworkStatus, NodeEvent, OidcChallenge, PathFamily, PeerInfo, PeerPath, PeerRole,
     PortOperation, WirePacket,
 };
+pub use identity::Identity;
 pub use ip::{IpPort, IpSender};
 pub use metrics::{TransportMetrics, export_metrics};
 pub use moon::{Moon, MoonRoot};

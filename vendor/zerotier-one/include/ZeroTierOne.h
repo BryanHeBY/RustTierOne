@@ -1998,6 +1998,22 @@ ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryTopology(ZT_Node* node, void* use
 /** Ask the controller of a joined network for updated configuration. */
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_requestNetworkConfiguration(ZT_Node* node, uint64_t networkId);
 
+/** Owned node identity. Release an identity with ZT_RustTier_deleteIdentity. */
+typedef struct ZT_RustTier_Identity ZT_RustTier_Identity;
+
+/** Byte slices are valid only during the visitor call. */
+typedef void (*ZT_RustTier_BytesFunction)(void* user, const uint8_t* data, size_t length);
+
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_generateIdentity(uint64_t prefix, uint8_t bits, ZT_RustTier_Identity** identity);
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_parseIdentity(const char* text, ZT_RustTier_Identity** identity);
+ZT_SDK_API void ZT_RustTier_deleteIdentity(ZT_RustTier_Identity* identity);
+ZT_SDK_API uint64_t ZT_RustTier_identityAddress(const ZT_RustTier_Identity* identity);
+ZT_SDK_API bool ZT_RustTier_identityHasPrivate(const ZT_RustTier_Identity* identity);
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_validateIdentity(const ZT_RustTier_Identity* identity);
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_serializeIdentity(const ZT_RustTier_Identity* identity, bool includePrivate, void* user, ZT_RustTier_BytesFunction visitor);
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_signWithIdentity(const ZT_RustTier_Identity* identity, const void* data, size_t length, void* user, ZT_RustTier_BytesFunction visitor);
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_verifyIdentitySignature(const ZT_RustTier_Identity* identity, const void* data, size_t length, const void* signature, size_t signatureLength);
+
 /** Underlay bytes counted by the caller that owns the UDP and TCP sockets. */
 typedef struct {
 	uint64_t udpReceived;
