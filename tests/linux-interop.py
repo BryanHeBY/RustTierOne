@@ -863,11 +863,11 @@ def test_ip_port_configuration(args, cleanup, root, rust, stock, moon_id, root_a
 
     device = "rusttier-ip"
     host = {4: "172.26.9.22", 6: "fd26:9::22"}
-    static = [f"--local-addresses={host[4]}/24,{host[6]}/64"] if args.host_addresses else []
+    selected = [f"--local-addresses={host[4]}/24,{host[6]}/64", "--follow-device-addresses"] if args.host_addresses else []
     offload = ["--offload"] if args.ip_port_offload else []
     with (rust.home / "daemon.log").open("w") as output:
         rust.process = subprocess.Popen(
-            [*rust.prefix, args.ip_port, rust.home, f"{underlay}:{PORT}", network, *static, *offload],
+            [*rust.prefix, args.ip_port, rust.home, f"{underlay}:{PORT}", network, *selected, *offload],
             stdout=output, stderr=subprocess.STDOUT,
         )
     cleanup.callback(stop, rust.process)
@@ -926,6 +926,29 @@ def test_ip_port_configuration(args, cleanup, root, rust, stock, moon_id, root_a
         if large_ping(rust, address):
             raise RuntimeError(f"the reduced MTU allowed an oversized packet to {address}")
     print("Signed updates changed the live TUN MTU and preserved the expected managed and host addresses", flush=True)
+
+    if args.host_addresses:
+        replacement = {4: "172.26.9.44", 6: "fd26:9::44"}
+        for family, length in ((4, 24), (6, 64)):
+            run(*rust.prefix, "ip", f"-{family}", "address", "del", f"{host[family]}/{length}", "dev", device)
+            run(*rust.prefix, "ip", f"-{family}", "address", "add", f"{replacement[family]}/{length}", "dev", device)
+        for family, address in replacement.items():
+            until(f"stock to resolve the replacement IPv{family} address", lambda: ping(stock, address))
+            tcp_round_trip(rust, stock, stock_addresses[family], expected_peer=address)
+            old = host[family]
+            run(*stock.prefix, "ip", f"-{family}", "neigh", "del", old, "dev", stock_device, check=False)
+            if ping(stock, old):
+                raise RuntimeError(f"the TUN still replied on its removed address {old}")
+            neighbors = json.loads(run(*stock.prefix, "ip", f"-{family}", "-j", "neigh", "show",
+                                       "to", old, "dev", stock_device).stdout)
+            if not neighbors:
+                raise RuntimeError(f"the stock kernel did not attempt neighbor discovery for {old}")
+            if any(entry.get("lladdr") for entry in neighbors):
+                raise RuntimeError(f"the port still answered neighbor discovery for {old}")
+        remaining = {*replacement.values(), *external.values()}
+        if link_at(1280, remaining, absent | set(host.values())) != index:
+            raise RuntimeError("the host address update changed the TUN device or controller address policy")
+        print("The shared TUN replaced host-owned IPv4 and IPv6 addresses and stopped answering for the old ones", flush=True)
 
 
 def test_moon_management(directory, rust, stock, stock_cli, moon_id):

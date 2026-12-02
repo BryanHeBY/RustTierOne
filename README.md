@@ -72,13 +72,13 @@ For MeowZ, dispatch ZeroTier-bound packets from the existing TUN receive loop an
 
 Run `tun-client` with `--offload` to exercise the same packet boundary on Linux. `tun-rs` splits outgoing GSO packets and completes transport checksums before each packet reaches `IpSender`. When writing packets from the overlay back to an offload TUN, the host prepends a zeroed virtio-net header.
 
-When the shared TUN uses host-selected addresses, call `IpPort::set_local_addresses` with the addresses and prefixes the host wants the overlay to resolve. Include the link-local IPv6 address when the host uses one. The port updates ARP and IPv6 neighbor discovery when this list changes. Pass `None` to return to the controller's assigned addresses and the port's derived link-local address.
+When the shared TUN uses host-selected addresses, give a clone of `IpSender` to the task that applies address changes. Call `IpSender::set_local_addresses` with the addresses and prefixes the host wants the overlay to resolve. Include the link-local IPv6 address when the host uses one. The port updates ARP and IPv6 neighbor discovery while the device writer can continue calling `IpPort::receive`. Pass `None` to return to the controller's assigned addresses and the port's derived link-local address.
 
 For multicast, call `IpSender::set_multicast_groups` with the current IPv4 and IPv6 group memberships for the overlay. The Linux example reads kernel socket memberships from `/proc/net/igmp` and `/proc/net/igmp6` for its TUN. An embedded host can also update memberships individually with `IpSender::multicast`.
 
 When started with explicit gateways, the TUN example uses them for unicast beyond the interface's configured prefixes. It sends on-link traffic, broadcast, and multicast directly through the IP port.
 
-The example follows live controller updates to the MTU and to addresses it manages. With `--local-addresses`, it keeps the host-selected addresses and still applies MTU changes. `rusttier-linux` provides the address reconciler shared with the daemon. Hosts can use it to apply a desired set of address prefixes to a Linux interface and track the prefixes they own.
+The example follows live controller updates to the MTU and to addresses it manages. With `--local-addresses`, it keeps the host-selected addresses and still applies MTU changes. Add `--follow-device-addresses` after `--local-addresses` to let the host take over address management after initial setup. The example reads the device's current addresses through `rusttier_linux::interface_addresses` and passes them to `IpSender`, allowing live replacement through the host's networking tools. The `rusttier-linux` address reconciler is also available to hosts that want to apply and track their own address prefixes.
 
 Run `cargo test -p rusttier -- --ignored` to exercise the caller-owned UDP transport over real loopback sockets.
 
@@ -228,7 +228,7 @@ Build the embedded host with `cargo build -p rusttier --example tun-client` and 
 
 Add `--ip-port-offload` to enable Linux TUN offload. The traffic test checks that the TUN split a real kernel TCP aggregate and that the original client received the complete byte stream.
 
-Build the fixture with `sh tests/build-sso-controller.sh /tmp/rusttier-test-controller` and add `--ip-port-controller /tmp/rusttier-test-controller` to the `--ip-port` test. The fixture signs new configurations while the TUN is active. The test checks address replacement and large IPv4 and IPv6 packets after an MTU increase, then checks that the lower MTU rejects them. Add `--host-addresses` to verify host-selected addresses during the same updates.
+Build the fixture with `sh tests/build-sso-controller.sh /tmp/rusttier-test-controller` and add `--ip-port-controller /tmp/rusttier-test-controller` to the `--ip-port` test. The fixture signs new configurations while the TUN is active. The test checks address replacement and large IPv4 and IPv6 packets after an MTU increase, then checks that the lower MTU rejects them. Add `--host-addresses` to verify host-selected addresses during the same updates and replace those addresses live. The stock client must resolve the replacement addresses and receive no ARP or NDP response for the removed ones.
 
 Run the interop test with `--path-policy` to verify the configured listen addresses, peer path exclusions, and actual native probes to the hinted endpoint. Run it with both underlay families.
 

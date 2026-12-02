@@ -64,30 +64,12 @@ impl IpPort {
         self.configuration.clone()
     }
 
-    /// Use the addresses configured by the host for ARP and IPv6 neighbor discovery.
-    ///
-    /// `Some` replaces the port's address list, including its synthetic IPv6
-    /// link-local address. `None` returns to the controller's assigned addresses
-    /// and the synthetic link-local address. This does not configure the TUN,
-    /// routes, or the controller's network policies.
+    /// Set the neighbor discovery addresses. See [`IpSender::set_local_addresses`].
     pub async fn set_local_addresses(
         &self,
         addresses: Option<Vec<AddressPrefix>>,
     ) -> io::Result<()> {
-        if addresses.iter().flatten().any(|prefix| {
-            let max_prefix = if prefix.address.is_ipv4() { 32 } else { 128 };
-            prefix.prefix_len > max_prefix
-                || prefix.address.is_unspecified()
-                || prefix.address.is_multicast()
-        }) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid local IP address or prefix",
-            ));
-        }
-        self.sender
-            .request(|reply| Command::LocalAddresses(addresses, reply))
-            .await
+        self.sender.set_local_addresses(addresses).await
     }
 
     /// Read the next bare IPv4 or IPv6 packet. This can be canceled safely.
@@ -104,7 +86,7 @@ impl IpPort {
     }
 }
 
-/// A cloneable sender for use alongside the IP port's receive loop.
+/// A cloneable handle for sending packets and configuring their IP port.
 #[derive(Clone)]
 pub struct IpSender {
     outgoing: mpsc::Sender<Command>,
@@ -175,6 +157,32 @@ impl IpSender {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.request(|reply| Command::MulticastGroups(groups, reply))
+            .await
+    }
+
+    /// Use the addresses configured by the host for ARP and IPv6 neighbor discovery.
+    ///
+    /// `Some` replaces the port's address list, including its synthetic IPv6
+    /// link-local address. `None` returns to the controller's assigned addresses
+    /// and the synthetic link-local address. The host still manages the TUN and
+    /// its routes. Call this from a configuration task while `IpPort::receive`
+    /// is running. The reply arrives after the port applies the update.
+    pub async fn set_local_addresses(
+        &self,
+        addresses: Option<Vec<AddressPrefix>>,
+    ) -> io::Result<()> {
+        if addresses.iter().flatten().any(|prefix| {
+            let max_prefix = if prefix.address.is_ipv4() { 32 } else { 128 };
+            prefix.prefix_len > max_prefix
+                || prefix.address.is_unspecified()
+                || prefix.address.is_multicast()
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid local IP address or prefix",
+            ));
+        }
+        self.request(|reply| Command::LocalAddresses(addresses, reply))
             .await
     }
 

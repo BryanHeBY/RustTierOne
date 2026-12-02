@@ -3,5 +3,5 @@
 mod addresses;
 pub mod netlink;
 
-pub use addresses::ManagedAddresses;
+pub use addresses::{ManagedAddresses, interface_addresses};
 pub use ipnet::IpNet;

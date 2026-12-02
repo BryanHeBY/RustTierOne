@@ -38,7 +38,7 @@ impl ManagedAddresses {
         name: &str,
         on_error: impl FnOnce(&str),
     ) -> io::Result<bool> {
-        let mut actual = list(index, name)?;
+        let mut actual = interface_addresses(index, name)?;
         self.owned.retain(|net| actual.contains(net));
         let mut failure = None;
         let mut removed = false;
@@ -62,7 +62,7 @@ impl ManagedAddresses {
         }
         // A kernel may drop secondary IPv4 addresses along with their primary.
         if removed {
-            actual = list(index, name)?;
+            actual = interface_addresses(index, name)?;
             self.owned.retain(|net| actual.contains(net));
         }
         let mut added = false;
@@ -78,7 +78,7 @@ impl ManagedAddresses {
                 }
                 Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
                     // An administrator may have installed the address after the snapshot.
-                    actual = list(index, name)?;
+                    actual = interface_addresses(index, name)?;
                     if !actual.contains(&net) {
                         failure = Some(format!("could not add {net}: {error}"));
                     }
@@ -98,7 +98,9 @@ impl ManagedAddresses {
     }
 }
 
-fn list(index: u32, name: &str) -> io::Result<Vec<IpNet>> {
+/// Read the current IPv4 and IPv6 prefixes without changing the interface.
+/// The name identifies the interface on systems that omit its index from the address list.
+pub fn interface_addresses(index: u32, name: &str) -> io::Result<Vec<IpNet>> {
     Ok(getifaddrs::getifaddrs()?
         .filter(|entry| match entry.index {
             Some(actual) => actual == index,

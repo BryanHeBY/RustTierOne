@@ -168,7 +168,8 @@ async fn ip_port_reloads_host_addresses_without_changing_controller_assignments(
     let node = runtime.handle();
     let network = 0xff0a000000000001;
     let port = node.ip_port(network).await.unwrap();
-    port.set_local_addresses(Some(Vec::new())).await.unwrap();
+    let sender = port.sender();
+    sender.set_local_addresses(Some(Vec::new())).await.unwrap();
     node.join(network).await.unwrap();
     node.request_network_configuration(network).await.unwrap();
     let configuration = port.configuration();
@@ -183,7 +184,6 @@ async fn ip_port_reloads_host_addresses_without_changing_controller_assignments(
             .iter()
             .any(|prefix| prefix.address.is_ipv4())
     );
-    let sender = port.sender();
     let mut packet = vec![0; 20];
     packet[0] = 0x45;
     packet[3] = 20;
@@ -208,20 +208,21 @@ async fn ip_port_reloads_host_addresses_without_changing_controller_assignments(
         prefix_len: 33,
     };
     assert_eq!(
-        port.set_local_addresses(Some(vec![invalid]))
+        sender
+            .set_local_addresses(Some(vec![invalid]))
             .await
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidInput
     );
-    port.set_local_addresses(None).await.unwrap();
+    sender.set_local_addresses(None).await.unwrap();
     let mut pending = Box::pin(sender.send(packet));
     assert!(
         timeout(Duration::from_millis(50), &mut pending)
             .await
             .is_err()
     );
-    port.set_local_addresses(Some(Vec::new())).await.unwrap();
+    sender.set_local_addresses(Some(Vec::new())).await.unwrap();
     let canceled = timeout(Duration::from_secs(1), &mut pending)
         .await
         .unwrap()

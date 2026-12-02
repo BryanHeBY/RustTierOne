@@ -10,7 +10,7 @@ use rusttier::{
     AddressPrefix, DirectoryStateStore, IpSender, NetworkConfig, NetworkStatus, NodeOptions,
     NodeRuntime, UdpTransport,
 };
-use rusttier_linux::{IpNet, ManagedAddresses};
+use rusttier_linux::{IpNet, ManagedAddresses, interface_addresses};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
@@ -23,12 +23,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [home, underlay, network, options @ ..] = args.as_slice() else {
         return Err(
-            "usage: tun-client STATE_DIR UNDERLAY_ADDRESS NETWORK_ID [IPV4_GATEWAY IPV6_GATEWAY] [--local-addresses=ADDR/PREFIX,...] [--offload]"
+            "usage: tun-client STATE_DIR UNDERLAY_ADDRESS NETWORK_ID [IPV4_GATEWAY IPV6_GATEWAY] [--local-addresses=ADDR/PREFIX,...] [--follow-device-addresses] [--offload]"
                 .into(),
         );
     };
     let (options, offload) = match options.split_last() {
         Some((last, remaining)) if last == "--offload" => (remaining, true),
+        _ => (options, false),
+    };
+    let (options, follow_addresses) = match options.split_last() {
+        Some((last, remaining)) if last == "--follow-device-addresses" => (remaining, true),
         _ => (options, false),
     };
     let (gateways, local_addresses) = match options.split_last() {
@@ -42,6 +46,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => (options, None),
     };
+    if follow_addresses && local_addresses.is_none() {
+        return Err("--follow-device-addresses requires initial --local-addresses".into());
+    }
     let (gateway4, gateway6) = match gateways {
         [] => (None, None),
         [v4, v6] => (
@@ -91,16 +98,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_deref()
             .unwrap_or(&config.assigned_addresses),
     )?);
-    let host_addresses = local_addresses.is_some();
-    if host_addresses {
-        ip.set_local_addresses(local_addresses).await?;
-    }
-
-    addresses
-        .reconcile(device.if_index()?, DEVICE_NAME, log_address_error)
-        .await?;
-    let (prefixes, on_link_prefixes) = watch::channel(addresses.actual().to_vec());
     let sender = ip.sender();
+    let index = device.if_index()?;
+    addresses
+        .reconcile(index, DEVICE_NAME, log_address_error)
+        .await?;
+    let (initial, address_management) = if follow_addresses {
+        let initial = observed_prefixes(index)?;
+        sender
+            .set_local_addresses(Some(overlay_addresses(&initial)))
+            .await?;
+        (initial, AddressManagement::Observe(sender.clone()))
+    } else if let Some(local_addresses) = local_addresses {
+        sender.set_local_addresses(Some(local_addresses)).await?;
+        (
+            addresses.actual().to_vec(),
+            AddressManagement::Fixed(addresses),
+        )
+    } else {
+        (
+            addresses.actual().to_vec(),
+            AddressManagement::Controller(addresses),
+        )
+    };
+    let (prefixes, on_link_prefixes) = watch::channel(initial);
     let send = send_to_overlay(&device, &sender, on_link_prefixes, gateway4, gateway6);
     let receive = async {
         let mut framed = Vec::new();
@@ -124,7 +145,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         result = send => result?,
         result = receive => result?,
         result = monitor_multicast(&sender) => result?,
-        result = monitor_configuration(&device, configuration, addresses, prefixes, host_addresses, mtu) => result?,
+        result = monitor_configuration(&device, configuration, address_management, prefixes, mtu) => result?,
     }
     ip.shutdown().await?;
     runtime.shutdown().await?;
@@ -179,12 +200,17 @@ async fn send_to_overlay(
     }
 }
 
+enum AddressManagement {
+    Controller(ManagedAddresses),
+    Fixed(ManagedAddresses),
+    Observe(IpSender),
+}
+
 async fn monitor_configuration(
     device: &AsyncDevice,
     mut configuration: watch::Receiver<Option<NetworkConfig>>,
-    mut addresses: ManagedAddresses,
+    mut address_management: AddressManagement,
     prefixes: watch::Sender<Vec<IpNet>>,
-    host_addresses: bool,
     mut mtu: u16,
 ) -> io::Result<()> {
     let index = device.if_index()?;
@@ -205,20 +231,51 @@ async fn monitor_configuration(
                         mtu = new_mtu;
                     }
                 }
-                if !host_addresses {
+                if let AddressManagement::Controller(addresses) = &mut address_management {
                     let assigned = config.as_ref().map_or(&[][..], |config| config.assigned_addresses.as_slice());
                     addresses.set_desired(desired_addresses(assigned)?);
                 }
             }
             _ = scan.tick() => {}
         }
-        if addresses
-            .reconcile(index, DEVICE_NAME, log_address_error)
-            .await?
-        {
-            prefixes.send_replace(addresses.actual().to_vec());
+        match &mut address_management {
+            AddressManagement::Controller(addresses) | AddressManagement::Fixed(addresses) => {
+                if addresses
+                    .reconcile(index, DEVICE_NAME, log_address_error)
+                    .await?
+                {
+                    prefixes.send_replace(addresses.actual().to_vec());
+                }
+            }
+            AddressManagement::Observe(sender) => {
+                let next = observed_prefixes(index)?;
+                if *prefixes.borrow() != next {
+                    sender
+                        .set_local_addresses(Some(overlay_addresses(&next)))
+                        .await?;
+                    prefixes.send_replace(next);
+                }
+            }
         }
     }
+}
+
+fn observed_prefixes(index: u32) -> io::Result<Vec<IpNet>> {
+    let mut addresses = interface_addresses(index, DEVICE_NAME)?;
+    addresses.retain(|prefix| !prefix.addr().is_unspecified() && !prefix.addr().is_multicast());
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(addresses)
+}
+
+fn overlay_addresses(addresses: &[IpNet]) -> Vec<AddressPrefix> {
+    addresses
+        .iter()
+        .map(|prefix| AddressPrefix {
+            address: prefix.addr(),
+            prefix_len: prefix.prefix_len(),
+        })
+        .collect()
 }
 
 fn log_address_error(error: &str) {
