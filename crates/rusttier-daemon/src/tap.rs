@@ -737,6 +737,71 @@ mod tests {
         assert!(source_route_present(&routes));
     }
 
+    #[tokio::test]
+    #[ignore = "requires ip, /dev/net/tun, and CAP_NET_ADMIN in an isolated Linux network namespace"]
+    async fn kernel_withdrawn_routes_stay_unmanaged_after_an_admin_replaces_them() {
+        let mut config = route_fixture();
+        let policy = NetworkPolicy::default();
+        let mut tap = Tap::open(&config, &TapStates::default(), false).unwrap();
+        tap.apply(&config, &policy).await.unwrap();
+        tap.apply_routes(&config, &policy, false).await;
+
+        let name = tap.name.clone();
+        let targets = [("-4", "192.168.229.0/24"), ("-6", "fd18:4321::/64")];
+        let assert_routes = |protocol| {
+            for (family, prefix) in targets {
+                let routes = ip(&[
+                    family, "route", "show", "exact", prefix, "dev", &name, "proto", protocol,
+                ]);
+                assert!(
+                    !routes.is_empty(),
+                    "missing {prefix} with protocol {protocol}"
+                );
+            }
+        };
+        let replace = |protocol| {
+            ip(&[
+                "-4",
+                "route",
+                "replace",
+                targets[0].1,
+                "via",
+                "10.219.2.254",
+                "dev",
+                &name,
+                "src",
+                "10.219.2.1",
+                "metric",
+                "5000",
+                "proto",
+                protocol,
+            ]);
+            ip(&[
+                "-6",
+                "route",
+                "replace",
+                targets[1].1,
+                "dev",
+                &name,
+                "metric",
+                "1024",
+                "proto",
+                protocol,
+            ]);
+        };
+        assert_routes("static");
+
+        replace("boot");
+        config.routes.clear();
+        tap.apply_routes(&config, &policy, false).await;
+        assert_routes("boot");
+
+        // The administrator can later use the same fields as the old managed route.
+        replace("static");
+        tap.apply_routes(&config, &policy, false).await;
+        assert_routes("static");
+    }
+
     fn ip(args: &[&str]) -> String {
         let result = std::process::Command::new("ip")
             .args(args)

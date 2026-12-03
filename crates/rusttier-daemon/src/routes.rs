@@ -134,7 +134,12 @@ async fn change(index: u32, route: &Route, add: bool) -> io::Result<()> {
     } else {
         RouteNetlinkMessage::DelRoute(message)
     };
-    netlink::change(message, add).await
+    match netlink::change(message, add).await {
+        // The route we installed is gone, even if a replacement with a
+        // different protocol still matches the route listing.
+        Err(error) if !add && error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        result => result,
+    }
 }
 
 fn prefix(route: &Route) -> String {
