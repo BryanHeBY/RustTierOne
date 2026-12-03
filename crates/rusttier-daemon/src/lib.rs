@@ -162,6 +162,7 @@ async fn run(
     // replaces the key and restarts the node without admitting another daemon.
     let daemon = async {
         let mut initialize = newly_opened || options.initialize_identity;
+        let mut startup_stop = shutdown.clone();
         while !*shutdown.borrow() {
             drained.send_replace(false);
             let discovery = lifecycle::RuntimeFiles::claim(home)?;
@@ -174,7 +175,13 @@ async fn run(
                 .map_err(|error| format!("could not read local.conf: {error}"))?;
             let vault = vault::Vault::configure(config.0.settings.vault.as_ref())?;
             let identity = match &vault {
-                Some(vault) => vault.prepare(home, &mut store).await?,
+                Some(vault) => tokio::select! {
+                    biased;
+                    _ = startup_stop.wait_for(|stop| *stop) => {
+                        return Err(lifecycle::startup_cancelled().into());
+                    }
+                    result = vault.prepare(home, &mut store) => result?,
+                },
                 None => {
                     vault::require_local_identity(home, &mut store)?;
                     None
@@ -218,7 +225,7 @@ async fn run(
     };
     tokio::pin!(daemon);
     tokio::select! {
-        result = &mut daemon => result,
+        biased;
         _ = async {
             tokio::select! {
                 _ = interrupt.recv() => {},
@@ -238,5 +245,6 @@ async fn run(
                 Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "shutdown timed out").into()),
             }
         }
+        result = &mut daemon => result,
     }
 }

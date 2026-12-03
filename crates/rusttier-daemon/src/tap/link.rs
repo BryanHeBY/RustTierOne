@@ -43,18 +43,25 @@ pub(super) struct Tap {
 }
 
 impl Tap {
-    pub(super) fn open(
+    pub(super) async fn open(
         config: &NetworkConfig,
         states: &TapStates,
         multi_queue: bool,
     ) -> io::Result<Self> {
         let mtu = validate_mtu(config.mtu)?;
-        let legacy = states.devicemap.as_deref().and_then(|path| {
-            device::legacy_name(path, config.id).unwrap_or_else(|error| {
-                eprintln!("rusttier-one could not read {}: {error}", path.display());
-                None
+        let legacy = if let Some(path) = states.devicemap.clone() {
+            let network = config.id;
+            tokio::task::spawn_blocking(move || {
+                device::legacy_name(&path, network).unwrap_or_else(|error| {
+                    eprintln!("rusttier-one could not read {}: {error}", path.display());
+                    None
+                })
             })
-        });
+            .await
+            .map_err(io::Error::other)?
+        } else {
+            None
+        };
         let (name, device) = device::create(config.id, legacy.as_deref(), multi_queue)?;
         device.set_mtu(mtu)?;
         device.set_mac_address(config.mac)?;

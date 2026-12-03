@@ -95,7 +95,7 @@ async fn bridge(
                 continue;
             }
             if tap.is_none() {
-                let mut device = Tap::open(&config, states, queue_count > 1)?;
+                let mut device = Tap::open(&config, states, queue_count > 1).await?;
                 let queues = (queue_count > 1)
                     .then(|| {
                         TapQueues::attach(

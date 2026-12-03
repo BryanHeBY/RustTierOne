@@ -9,9 +9,10 @@ use std::time::Duration;
 use ipnet::IpNet;
 use rusttier::{AddressPrefix, BondConfig, NodeHandle, NodeOptions, PhysicalPathConfig};
 use serde_json::{Map, Value};
-use tokio::sync::{Mutex, OwnedMutexGuard, oneshot, watch};
+use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::config::LocalConfig;
+use crate::credentials::FileVersion;
 use crate::management::Access;
 use crate::wire::{TransportOptions, TransportStatus, UnderlayPolicy};
 
@@ -58,14 +59,14 @@ impl Reload {
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_error = None;
+        let mut observed = None;
         loop {
             tokio::select! {
                 _ = &mut stop => return,
                 _ = timer.tick() => {}
             }
-            let current = self.source.clone().lock_owned().await;
             let error = self
-                .refresh(current)
+                .refresh(&mut observed)
                 .await
                 .err()
                 .map(|error| error.to_string());
@@ -78,15 +79,40 @@ impl Reload {
         }
     }
 
-    async fn refresh(&mut self, current: OwnedMutexGuard<Map<String, Value>>) -> io::Result<()> {
+    async fn refresh(
+        &mut self,
+        observed: &mut Option<(Option<FileVersion>, Option<FileVersion>)>,
+    ) -> io::Result<()> {
         let home = self.home.clone();
         let bind = self.bind;
-        let (mut current, source, next) = tokio::task::spawn_blocking(move || {
-            let (config, source) = LocalConfig::load(&home, Some(&current))?;
-            Ok::<_, io::Error>((current, source, LiveSettings::parse(&config, &home, bind)?))
+        let current = self.source.clone().lock_owned().await;
+        let previous = observed.take();
+        let (mut current, version, settings) = tokio::task::spawn_blocking(move || {
+            let version = (
+                FileVersion::read(&home.join("local.conf"))?,
+                FileVersion::read(&home.join("trustedpaths"))?,
+            );
+            let settings = (previous.as_ref() != Some(&version)).then(|| {
+                let (config, source) = LocalConfig::load(&home, Some(&current))?;
+                Ok::<_, io::Error>((source, LiveSettings::parse(&config, &home, bind)?))
+            });
+            Ok::<_, io::Error>((current, version, settings))
         })
         .await
         .map_err(io::Error::other)??;
+        let Some(settings) = settings else {
+            *observed = Some(version);
+            return Ok(());
+        };
+        let (source, next) = match settings {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    *observed = Some(version);
+                }
+                return Err(error);
+            }
+        };
         if next.bonding != self.bonding {
             self.node
                 .configure_bonding(next.bonding.clone())
@@ -116,6 +142,7 @@ impl Reload {
         if *current != source {
             *current = source;
         }
+        *observed = Some(version);
         Ok(())
     }
 }

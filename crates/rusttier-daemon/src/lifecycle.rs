@@ -25,6 +25,10 @@ const PEER_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const PEER_CACHE_SCAN_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub fn startup_cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "startup cancelled")
+}
+
 pub fn close_inherited_descriptors() {
     const FIRST_INHERITED: RawFd = libc::STDERR_FILENO + 1;
     // SAFETY: The executable calls this before starting threads or opening
@@ -264,11 +268,19 @@ pub struct RuntimeFiles<'a>(Option<&'a Path>);
 
 impl<'a> RuntimeFiles<'a> {
     pub fn claim(home: &'a Path) -> io::Result<Self> {
-        if let Some(pid) = stock_process(home)? {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("ZeroTier One process {pid} is using {}", home.display()),
-            ));
+        let owner = match stock_process(home)? {
+            DiscoveryOwner::Stale => None,
+            DiscoveryOwner::Active(pid) => Some(format!(
+                "ZeroTier One process {pid} is using {}",
+                home.display()
+            )),
+            DiscoveryOwner::Unknown(pid) => Some(format!(
+                "cannot verify state directory ownership for live process {pid}; preserved discovery files in {}",
+                home.display()
+            )),
+        };
+        if let Some(owner) = owner {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, owner));
         }
         remove_discovery_files(home)?;
         Ok(Self(Some(home)))
@@ -309,7 +321,13 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
-fn stock_process(home: &Path) -> io::Result<Option<u32>> {
+enum DiscoveryOwner {
+    Stale,
+    Active(u32),
+    Unknown(u32),
+}
+
+fn stock_process(home: &Path) -> io::Result<DiscoveryOwner> {
     let mut raw = Vec::new();
     let file = match OpenOptions::new()
         .read(true)
@@ -317,36 +335,43 @@ fn stock_process(home: &Path) -> io::Result<Option<u32>> {
         .open(home.join(PID_FILE))
     {
         Ok(file) if file.metadata()?.is_file() => file,
-        Ok(_) => return Ok(None),
+        Ok(_) => return Ok(DiscoveryOwner::Stale),
         Err(error)
             if error.kind() == io::ErrorKind::NotFound
                 || error.raw_os_error() == Some(libc::ELOOP) =>
         {
-            return Ok(None);
+            return Ok(DiscoveryOwner::Stale);
         }
         Err(error) => return Err(error),
     };
     file.take(32).read_to_end(&mut raw)?;
     let Ok(raw) = std::str::from_utf8(&raw) else {
-        return Ok(None);
+        return Ok(DiscoveryOwner::Stale);
     };
-    let Ok(pid) = raw.trim().parse::<u32>() else {
-        return Ok(None);
+    let Ok(pid @ 1..=2147483647) = raw.trim().parse::<u32>() else {
+        return Ok(DiscoveryOwner::Stale);
     };
+    // Check existence even when procfs is hidden from this user.
+    // SAFETY: The positive PID and signal 0 do not deliver a signal.
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return Ok(DiscoveryOwner::Stale);
+    }
     let process = Path::new("/proc").join(pid.to_string());
     let Ok(arguments) = fs::read(process.join("cmdline")) else {
-        return Ok(None);
+        return Ok(DiscoveryOwner::Unknown(pid));
     };
     let mut arguments = arguments
         .split(|byte| *byte == 0)
         .filter(|arg| !arg.is_empty());
-    if arguments
-        .next()
-        .and_then(|arg| Path::new(OsStr::from_bytes(arg)).file_name())
-        != Some(OsStr::new("zerotier-one"))
-    {
-        return Ok(None);
-    }
+    let Some(executable) = arguments.next() else {
+        return Ok(DiscoveryOwner::Unknown(pid));
+    };
+    let stock = Path::new(OsStr::from_bytes(executable)).file_name()
+        == Some(OsStr::new("zerotier-one"))
+        || fs::read_link(process.join("exe"))
+            .is_ok_and(|path| path.file_name() == Some(OsStr::new("zerotier-one")));
     let state_arg = arguments
         .rfind(|arg| !arg.starts_with(b"-"))
         .unwrap_or(b"/var/lib/zerotier-one");
@@ -356,7 +381,12 @@ fn stock_process(home: &Path) -> io::Result<Option<u32>> {
     } else {
         process.join("cwd").join(state)
     };
-    Ok((fs::canonicalize(absolute).ok().as_ref() == Some(&fs::canonicalize(home)?)).then_some(pid))
+    let home = fs::canonicalize(home)?;
+    Ok(match fs::canonicalize(absolute) {
+        Ok(state) if state == home => DiscoveryOwner::Active(pid),
+        Ok(_) if stock => DiscoveryOwner::Stale,
+        _ => DiscoveryOwner::Unknown(pid),
+    })
 }
 
 #[cfg(test)]

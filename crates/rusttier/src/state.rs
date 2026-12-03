@@ -1,5 +1,6 @@
 //! Define persistent node state and its lock-protected, atomic directory implementation.
 
+use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -77,6 +78,12 @@ pub struct DirectoryStateStore {
     root: PathBuf,
     _lock: File,
     peer_cache: Arc<Mutex<()>>,
+    aliases: Arc<Mutex<HashMap<PathBuf, AliasIndex>>>,
+}
+
+struct AliasIndex {
+    version: (u64, u64, i64, i64, i64, i64),
+    paths: HashMap<String, Vec<PathBuf>>,
 }
 
 impl DirectoryStateStore {
@@ -118,6 +125,7 @@ impl DirectoryStateStore {
                 root,
                 _lock: lock,
                 peer_cache: Arc::default(),
+                aliases: Arc::default(),
             },
             created,
         ))
@@ -136,6 +144,7 @@ impl DirectoryStateStore {
             root: self.root.clone(),
             _lock: self._lock.try_clone()?,
             peer_cache: Arc::clone(&self.peer_cache),
+            aliases: Arc::clone(&self.aliases),
         })
     }
 
@@ -245,13 +254,85 @@ impl DirectoryStateStore {
         }
     }
 
-    fn alternate_paths(&self, key: StateKey, canonical: &Path) -> io::Result<Vec<PathBuf>> {
+    fn alternate_paths(
+        &self,
+        key: StateKey,
+        canonical: &Path,
+        refresh: bool,
+    ) -> io::Result<Vec<PathBuf>> {
         match key {
             StateKey::Peer(id) => Ok(vec![self.root.join("peers.d").join(format!("{id:010x}"))]),
-            StateKey::Network(_) => case_aliases(canonical, ".conf"),
-            StateKey::Moon(_) => case_aliases(canonical, ".moon"),
+            StateKey::Network(_) => self.case_aliases(canonical, ".conf", refresh),
+            StateKey::Moon(_) => self.case_aliases(canonical, ".moon", refresh),
             _ => Ok(Vec::new()),
         }
+    }
+
+    fn case_aliases(
+        &self,
+        canonical: &Path,
+        suffix: &str,
+        refresh: bool,
+    ) -> io::Result<Vec<PathBuf>> {
+        let directory = canonical.parent().expect("state path has a parent");
+        let mut aliases = self
+            .aliases
+            .lock()
+            .map_err(|_| io::Error::other("state alias index lock poisoned"))?;
+        let metadata = match fs::metadata(directory) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                aliases.remove(directory);
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        let version = (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        );
+        if refresh
+            || aliases
+                .get(directory)
+                .is_none_or(|index| index.version != version)
+        {
+            let mut paths = HashMap::<String, Vec<PathBuf>>::new();
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                let filename = entry.file_name();
+                if let Some(name) = filename.to_str()
+                    && let Some(stem) = name.strip_suffix(suffix)
+                    && stem.len() == 16
+                    && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && stem.bytes().any(|byte| byte.is_ascii_uppercase())
+                {
+                    let kind = entry.file_type()?;
+                    if kind.is_file() || kind.is_symlink() {
+                        paths
+                            .entry(name.to_ascii_lowercase())
+                            .or_default()
+                            .push(entry.path());
+                    }
+                }
+            }
+            for paths in paths.values_mut() {
+                paths.sort_unstable();
+            }
+            aliases.insert(directory.to_owned(), AliasIndex { version, paths });
+        }
+        let name = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("ASCII state file name");
+        Ok(aliases[directory]
+            .paths
+            .get(name)
+            .cloned()
+            .unwrap_or_default())
     }
 
     fn remove_alternates(
@@ -260,7 +341,9 @@ impl DirectoryStateStore {
         canonical: &Path,
         keep_canonical: bool,
     ) -> io::Result<bool> {
-        let paths = self.alternate_paths(key, canonical)?;
+        // Deletion must also see newly added aliases on filesystems whose
+        // directory timestamps have not advanced since the previous scan.
+        let paths = self.alternate_paths(key, canonical, !keep_canonical)?;
         if paths.is_empty() {
             return Ok(false);
         }
@@ -300,7 +383,7 @@ impl StateStore for DirectoryStateStore {
         if let Some(value) = read_prefix(&canonical, key, limit)? {
             return Ok(Some(value));
         }
-        for path in self.alternate_paths(key, &canonical)? {
+        for path in self.alternate_paths(key, &canonical, false)? {
             if matches!(key, StateKey::Network(_) | StateKey::Moon(_)) && !path.is_file() {
                 continue;
             }
@@ -361,38 +444,6 @@ fn remove_if_exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn case_aliases(canonical: &Path, suffix: &str) -> io::Result<Vec<PathBuf>> {
-    let directory = canonical
-        .parent()
-        .expect("state paths always have a parent");
-    let canonical_name = canonical
-        .file_name()
-        .and_then(|name| name.to_str())
-        .expect("state file names are ASCII");
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let mut paths = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let filename = entry.file_name();
-        if filename.to_str().is_some_and(|name| {
-            name != canonical_name
-                && name.ends_with(suffix)
-                && name.eq_ignore_ascii_case(canonical_name)
-        }) {
-            let kind = entry.file_type()?;
-            if kind.is_file() || kind.is_symlink() {
-                paths.push(entry.path());
-            }
-        }
-    }
-    paths.sort_unstable();
-    Ok(paths)
-}
-
 fn saved_ids(directory: &Path, suffix: &str) -> io::Result<Vec<u64>> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -418,5 +469,19 @@ fn saved_ids(directory: &Path, suffix: &str) -> io::Result<Vec<u64>> {
 }
 
 fn create_private_directory(path: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(path)
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return Ok(());
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    create_private_directory(parent)?;
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => File::open(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })?
+        .sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(error) => Err(error),
+    }
 }

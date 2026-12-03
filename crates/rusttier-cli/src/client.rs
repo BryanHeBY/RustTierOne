@@ -9,14 +9,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Bytes;
+use hyper::body::{Bytes, Incoming};
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, Response};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const RESPONSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct ManagementClient {
@@ -33,8 +34,12 @@ impl ManagementClient {
         token: Option<&str>,
     ) -> Result<Self, Box<dyn Error>> {
         let (port, auth) = connection_credentials(state_dir, port, token)?;
+        let mut connector = HttpConnector::new();
+        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
         Ok(Self {
-            http: Client::builder(TokioExecutor::new()).build_http(),
+            http: Client::builder(TokioExecutor::new())
+                .retry_canceled_requests(false)
+                .build(connector),
             address: SocketAddr::new(host, port.get()),
             auth,
         })
@@ -58,33 +63,50 @@ impl ManagementClient {
 
     // The pinned CLI uses status 0 and a short message when no HTTP response is available.
     pub(super) async fn request_legacy(&self, request: Request<Full<Bytes>>) -> (u16, Bytes) {
-        let response = tokio::time::timeout(REQUEST_TIMEOUT, async {
-            let response = self.http.request(request).await.map_err(|error| {
-                if error.is_connect() {
+        let mutating = !request.method().is_safe();
+        let response = match self.response(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                let mut unknown = mutating;
+                let message = if let Some(error) =
+                    error.downcast_ref::<hyper_util::client::legacy::Error>()
+                    && error.is_connect()
+                {
+                    unknown = false;
                     let refused = std::iter::successors(error.source(), |&cause| cause.source())
                         .filter_map(|cause| cause.downcast_ref::<io::Error>())
                         .any(|cause| cause.kind() == io::ErrorKind::ConnectionRefused);
                     if refused {
-                        "connection failed"
+                        "connection failed".to_owned()
                     } else {
-                        "connection failed (2)"
+                        "connection failed (2)".to_owned()
                     }
-                    .to_owned()
                 } else {
                     error.to_string()
+                };
+                if unknown {
+                    return (
+                        0,
+                        Bytes::from(format!("{message}. Operation outcome unknown")),
+                    );
                 }
-            })?;
-            let status = response.status().as_u16();
-            let body = read_body(response)
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok::<_, String>((status, body))
-        })
-        .await;
-        match response {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => (0, Bytes::from(error)),
-            Err(_) => (0, Bytes::from_static(b"timed out")),
+                return (0, Bytes::from(message));
+            }
+        };
+        let status = response.status().as_u16();
+        match read_body(response).await {
+            Ok(body) => (status, body),
+            Err(error) => (0, Bytes::from(format!("HTTP {status}: {error}"))),
+        }
+    }
+
+    async fn response(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> Result<Response<Incoming>, Box<dyn Error>> {
+        match tokio::time::timeout(RESPONSE_IDLE_TIMEOUT, self.http.request(request)).await {
+            Ok(response) => Ok(response?),
+            Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "timed out").into()),
         }
     }
 
@@ -92,15 +114,12 @@ impl ManagementClient {
         &self,
         request: Request<Full<Bytes>>,
     ) -> Result<Bytes, Box<dyn Error>> {
-        tokio::time::timeout(REQUEST_TIMEOUT, async {
-            let response = self.http.request(request).await?;
-            let status = response.status();
-            if !status.is_success() {
-                return Err(format!("daemon returned HTTP {status}").into());
-            }
-            read_body(response).await
-        })
-        .await?
+        let response = self.response(request).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("daemon returned HTTP {status}").into());
+        }
+        read_body(response).await
     }
 }
 
@@ -176,12 +195,16 @@ fn read_auth_token(path: &Path) -> Result<Option<HeaderValue>, Box<dyn Error>> {
     Ok(Some(token))
 }
 
-async fn read_body(response: Response<hyper::body::Incoming>) -> Result<Bytes, Box<dyn Error>> {
-    let body = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
-        .collect()
-        .await
-        .map_err(|error| format!("could not read daemon response: {error}"))?;
-    Ok(body.to_bytes())
+async fn read_body(response: Response<Incoming>) -> Result<Bytes, Box<dyn Error>> {
+    let mut body = Limited::new(response.into_body(), MAX_RESPONSE_BYTES);
+    let mut bytes = Vec::new();
+    while let Some(frame) = tokio::time::timeout(RESPONSE_IDLE_TIMEOUT, body.frame()).await? {
+        let frame = frame.map_err(|error| format!("could not read daemon response: {error}"))?;
+        if let Ok(data) = frame.into_data() {
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Ok(Bytes::from(bytes))
 }
 
 #[cfg(test)]

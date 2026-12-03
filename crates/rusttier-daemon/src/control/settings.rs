@@ -11,8 +11,10 @@ use axum::{Json, Router};
 use serde_json::{Map, Value, json};
 
 use crate::config::LocalConfig;
+use crate::credentials::FileVersion;
 use crate::reload::LiveSettings;
 
+use super::mutations::Key;
 use super::{Control, Result, node_error};
 
 pub(super) fn routes() -> Router<Control> {
@@ -86,11 +88,20 @@ async fn configuration(State(control): State<Control>) -> Json<Value> {
 }
 
 async fn update_settings(State(control): State<Control>, body: Bytes) -> Result {
-    let mut changes: Map<String, Value> =
+    let changes: Map<String, Value> =
         serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    // Keep the file and memory update together if the HTTP client disconnects.
-    let mut current = control.local_config.lock_owned().await;
-    tokio::task::spawn_blocking(move || {
+    control
+        .mutations
+        .clone()
+        .run(Key::Settings, persist_settings(control, changes))
+        .await?
+}
+
+async fn persist_settings(control: Control, mut changes: Map<String, Value>) -> Result {
+    let mut current = control.local_config.clone().lock_owned().await;
+    Ok(tokio::task::spawn_blocking(move || {
+        let path = control.home_dir.join("local.conf");
+        let version = FileVersion::read(&path).map_err(config_error)?;
         // Merge into the latest on-disk state, including edits made between poll ticks.
         let (_, mut config) =
             LocalConfig::load(&control.home_dir, Some(&current)).map_err(|error| {
@@ -121,18 +132,18 @@ async fn update_settings(State(control): State<Control>, body: Bytes) -> Result 
         LiveSettings::parse(&parsed, &control.home_dir, control.bind_override)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         let bytes = serde_json::to_vec_pretty(&config).map_err(config_error)?;
-        let path = control.home_dir.join("local.conf");
         let directory = fs::File::open(control.home_dir.as_path()).map_err(config_error)?;
-        crate::credentials::stage_private(&path, &bytes)
-            .map_err(config_error)?
-            .persist(path)
-            .map_err(config_error)?;
+        let staging = crate::credentials::stage_private(&path, &bytes).map_err(config_error)?;
+        if FileVersion::read(&path).map_err(config_error)? != version {
+            return Err(StatusCode::CONFLICT);
+        }
+        staging.persist(path).map_err(config_error)?;
         *current = config;
         directory.sync_all().map_err(config_error)?;
         Ok(Json(json!({})))
     })
     .await
-    .map_err(config_error)?
+    .map_err(config_error)??)
 }
 
 fn config_error(error: impl std::fmt::Display) -> StatusCode {

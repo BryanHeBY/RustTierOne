@@ -11,6 +11,7 @@ const MAX_ACCEPTED_MUTATIONS: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Key {
+    Settings,
     Network(u64),
     Moon(u64),
 }
@@ -111,7 +112,7 @@ mod tests {
             let mutations = mutations.clone();
             async move {
                 mutations
-                    .run(Key::Network(1), async move {
+                    .run(Key::Settings, async move {
                         entered.send(()).unwrap();
                         sleep(Duration::from_secs(12)).await;
                         finished.send(()).unwrap();
@@ -138,7 +139,7 @@ mod tests {
         mutations.close_and_wait().await;
         done.await.unwrap();
         assert_eq!(
-            mutations.run(Key::Network(1), async {}).await,
+            mutations.run(Key::Settings, async {}).await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
     }

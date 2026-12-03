@@ -1,6 +1,7 @@
 //! Read local.conf and translate its compatible settings into validated daemon options.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -186,7 +187,8 @@ impl LocalConfig {
         home: &Path,
         previous: Option<&Map<String, Value>>,
     ) -> io::Result<(Self, Map<String, Value>)> {
-        let data = match fs::read(home.join("local.conf")) {
+        let data = match crate::credentials::read_config(&home.join("local.conf"), 4 * 1024 * 1024)
+        {
             Ok(data) => data,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
@@ -277,8 +279,9 @@ impl LocalConfig {
 }
 
 fn legacy_trusted_paths(home: &Path) -> io::Result<BTreeMap<IpNet, PhysicalPathConfig>> {
-    let file = match fs::read_to_string(home.join("trustedpaths")) {
-        Ok(file) => file,
+    let file = match crate::credentials::read_config(&home.join("trustedpaths"), 1024 * 1024) {
+        Ok(file) => String::from_utf8(file)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(error) => return Err(error),
     };

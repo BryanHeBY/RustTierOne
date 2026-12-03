@@ -91,7 +91,9 @@ async fn kernel_managed_addresses_survive_primary_removal() {
     let mut config = route_fixture();
     config.assigned_addresses.push(prefix("10.219.2.2", 24));
     let policy = NetworkPolicy::default();
-    let mut tap = Tap::open(&config, &TapStates::default(), false).unwrap();
+    let mut tap = Tap::open(&config, &TapStates::default(), false)
+        .await
+        .unwrap();
     let promotion = format!("/proc/sys/net/ipv4/conf/{}/promote_secondaries", tap.name);
     assert_eq!(fs::read_to_string(&promotion).unwrap().trim(), "1");
     fs::write(&promotion, "0\n").unwrap();
@@ -143,7 +145,9 @@ async fn ipv4_point_to_point_prefix_treats_the_other_endpoint_as_unicast() {
     let mut config = route_fixture();
     config.assigned_addresses = vec![prefix("10.55.5.10", 31), prefix("10.55.5.12", 32)];
     let policy = NetworkPolicy::default();
-    let mut tap = Tap::open(&config, &TapStates::default(), false).unwrap();
+    let mut tap = Tap::open(&config, &TapStates::default(), false)
+        .await
+        .unwrap();
     tap.apply(&config, &policy).await.unwrap();
     let route = ip(&["-4", "route", "get", "10.55.5.11", "oif", &tap.name]);
     assert!(
@@ -169,7 +173,9 @@ async fn kernel_managed_routes_are_reconciled() {
         flags: 0,
     });
     let policy = NetworkPolicy::default();
-    let mut tap = Tap::open(&config, &TapStates::default(), false).unwrap();
+    let mut tap = Tap::open(&config, &TapStates::default(), false)
+        .await
+        .unwrap();
     let index = tap.device.if_index().unwrap();
     let mut manager = AsyncRouteManager::new().unwrap();
     tap.apply(&config, &policy).await.unwrap();
@@ -291,7 +297,9 @@ async fn kernel_managed_routes_are_reconciled() {
 async fn kernel_withdrawn_routes_stay_unmanaged_after_an_admin_replaces_them() {
     let mut config = route_fixture();
     let policy = NetworkPolicy::default();
-    let mut tap = Tap::open(&config, &TapStates::default(), false).unwrap();
+    let mut tap = Tap::open(&config, &TapStates::default(), false)
+        .await
+        .unwrap();
     tap.apply(&config, &policy).await.unwrap();
     tap.apply_routes(&config, &policy, false).await;
 
@@ -428,7 +436,7 @@ async fn kernel_default_routes_keep_device_bound_udp_on_underlay() {
         },
     ];
     let mut policy = NetworkPolicy::default();
-    let mut tap = Tap::open(&config, &states, false).unwrap();
+    let mut tap = Tap::open(&config, &states, false).await.unwrap();
     tap.apply(&config, &policy).await.unwrap();
     tap.apply_routes(&config, &policy, true).await;
     assert_eq!(lookup(addresses[0]), physical.0);

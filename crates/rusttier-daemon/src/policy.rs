@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +11,8 @@ use ipnet::IpNet;
 use rusttier::{AddressScope, address_scope};
 use serde_json::Value;
 use tokio::sync::watch;
+
+use crate::credentials::{FileVersion, ensure_state_subdirectory, read_config};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkPolicy {
@@ -140,19 +142,10 @@ impl NetworkPolicy {
 }
 
 fn read_policy(path: &Path) -> io::Result<NetworkPolicy> {
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "network policy must be a regular file",
-        ));
-    }
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)?;
-    NetworkPolicy::parse(&contents)
+    let bytes = read_config(path, 256 * 1024)?;
+    let contents = std::str::from_utf8(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    NetworkPolicy::parse(contents)
 }
 
 fn parse_whitelist(value: &str) -> io::Result<Vec<IpNet>> {
@@ -228,14 +221,22 @@ fn remove_policy_files(
 #[derive(Clone)]
 pub struct NetworkPolicies {
     directory: Arc<PathBuf>,
+    files: Arc<Mutex<PolicyFiles>>,
     policies: Arc<Mutex<HashMap<u64, watch::Sender<NetworkPolicy>>>>,
+}
+
+struct PolicyFiles {
+    version: Option<FileVersion>,
+    paths: HashMap<u64, Vec<PathBuf>>,
 }
 
 impl NetworkPolicies {
     pub fn open(state: &Path) -> io::Result<Self> {
         let directory = state.join("networks.d");
         let mut policies = HashMap::new();
-        for (id, paths) in saved_policy_paths(&directory)? {
+        let version = FileVersion::read(&directory)?;
+        let paths = saved_policy_paths(&directory)?;
+        for (&id, paths) in &paths {
             let path = &paths[0];
             let policy = read_policy(path).unwrap_or_else(|error| {
                 eprintln!(
@@ -252,8 +253,19 @@ impl NetworkPolicies {
         }
         Ok(Self {
             directory: Arc::new(directory),
+            files: Arc::new(Mutex::new(PolicyFiles { version, paths })),
             policies: Arc::new(Mutex::new(policies)),
         })
+    }
+
+    fn files_for(&self, network: u64, refresh: bool) -> io::Result<Vec<PathBuf>> {
+        let mut files = self.files.lock().unwrap();
+        let version = FileVersion::read(&self.directory)?;
+        if refresh || files.version != version {
+            files.paths = saved_policy_paths(&self.directory)?;
+            files.version = version;
+        }
+        Ok(files.paths.get(&network).cloned().unwrap_or_default())
     }
 
     pub fn get(&self, network: u64) -> NetworkPolicy {
@@ -280,14 +292,14 @@ impl NetworkPolicies {
         }
         let previous = self.get(network);
         let path = policy_path(&self.directory, network);
-        let files = saved_policy_paths(&self.directory)?
-            .remove(&network)
-            .unwrap_or_default();
+        let files = self.files_for(network, false)?;
         let source = files.first().unwrap_or(&path);
-        let current = if previous.load_failed {
-            read_policy(source)?
-        } else {
-            previous.clone()
+        let current = match read_policy(source) {
+            Ok(policy) => policy,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && files.is_empty() => {
+                NetworkPolicy::default()
+            }
+            Err(error) => return Err(error),
         };
         let mut next = current.clone();
         if let Some(managed) = update.allow_managed {
@@ -297,10 +309,7 @@ impl NetworkPolicies {
         next.default_route = update.allow_default.unwrap_or(current.default_route);
         next.dns = update.allow_dns.unwrap_or(current.dns);
         if next != current || source != &path {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .recursive(true)
-                .create(self.directory.as_ref())?;
+            ensure_state_subdirectory(&self.directory)?;
             crate::credentials::write_private(&path, next.serialize().as_bytes())?;
         }
         if files.iter().any(|file| file != &path) {
@@ -319,10 +328,12 @@ impl NetworkPolicies {
     }
 
     pub fn remove(&self, network: u64) -> io::Result<()> {
-        if let Some(files) = saved_policy_paths(&self.directory)?.remove(&network) {
-            // Remove fallback names before the preferred file.
-            remove_policy_files(&self.directory, files.into_iter().rev(), None)?;
-        }
+        // Remove fallback names before the preferred file.
+        remove_policy_files(
+            &self.directory,
+            self.files_for(network, true)?.into_iter().rev(),
+            None,
+        )?;
         let mut policies = self.policies.lock().unwrap();
         if let Some(sender) = policies.get(&network) {
             if sender.receiver_count() == 0 {
@@ -345,6 +356,31 @@ impl NetworkPolicies {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_updates_merge_on_disk_edits_after_open() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join("networks.d");
+        fs::create_dir(&directory).unwrap();
+        let path = policy_path(&directory, 1);
+        fs::write(&path, "allowDNS=0\n").unwrap();
+        let policies = NetworkPolicies::open(home.path()).unwrap();
+        let mut update = policies.subscribe(1);
+        fs::write(&path, "allowDNS=1\n").unwrap();
+        policies
+            .update(
+                1,
+                PolicyUpdate {
+                    allow_global: Some(true),
+                    ..PolicyUpdate::default()
+                },
+            )
+            .unwrap();
+        assert!(update.has_changed().unwrap());
+        assert!(update.borrow_and_update().dns);
+        assert!(read_policy(&path).unwrap().global);
+        assert!(read_policy(&path).unwrap().dns);
+    }
 
     #[test]
     fn changing_one_network_only_notifies_its_subscribers() {

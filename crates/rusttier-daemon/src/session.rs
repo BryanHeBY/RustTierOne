@@ -148,6 +148,11 @@ pub(super) async fn run(
             .configure_bonding(live.bonding.clone())
             .await?;
     }
+    if *shutdown.borrow() {
+        runtime.shutdown().await?;
+        peer_writes.drain_after_shutdown().await;
+        return Err(lifecycle::startup_cancelled().into());
+    }
     let node = runtime.handle();
     let identity = node.id();
     let metrics_path = home.join("metrics.prom");
@@ -209,6 +214,9 @@ pub(super) async fn run(
     });
 
     let app = management::restrict(app, management);
+    // Give the signal receiver a poll before handing readiness to the launcher.
+    tokio::task::yield_now().await;
+    let cancelled = *shutdown.borrow();
     let server = management::serve(
         http,
         app,
@@ -220,7 +228,9 @@ pub(super) async fn run(
         },
         mutations.close_and_wait(),
     );
-    startup.ready();
+    if !cancelled {
+        startup.ready();
+    }
     server.await;
     drained.send_replace(true);
     let _ = stop_cache.send(());
@@ -249,7 +259,11 @@ pub(super) async fn run(
     tap_shutdown?;
     discovery_cleanup?;
     node_shutdown?;
-    Ok(())
+    if cancelled {
+        Err(lifecycle::startup_cancelled().into())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(feature = "trace")]

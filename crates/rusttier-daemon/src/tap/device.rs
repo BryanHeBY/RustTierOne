@@ -1,9 +1,8 @@
 //! Open Linux TAP devices and allocate compatible names and multiqueue handles.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::{AsRawFd, IntoRawFd};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use tun_rs::AsyncDevice;
@@ -27,23 +26,11 @@ pub(crate) fn open_tun() -> io::Result<File> {
 }
 
 pub(super) fn legacy_name(path: &Path, network: u64) -> io::Result<Option<String>> {
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
+    let contents = match crate::credentials::read_config(path, 1024 * 1024) {
+        Ok(contents) => contents,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected a regular file",
-        ));
-    }
-    let mut contents = Vec::new();
-    file.read_to_end(&mut contents)?;
     Ok(contents.rsplit(|byte| *byte == b'\n').find_map(|line| {
         let (id, name) = std::str::from_utf8(line)
             .ok()?
