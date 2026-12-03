@@ -108,15 +108,15 @@ SharedPtr<Peer> Topology::getPeer(void* tPtr, const Address& zta)
 		if (len > 0) {
 			buf.setSize(len);
 			Mutex::Lock _l(_peers_m);
-			SharedPtr<Peer>& ap = _peers[zta];
+			const SharedPtr<Peer>* const ap = _peers.get(zta);
 			if (ap) {
-				return ap;
+				return *ap;
 			}
-			ap = Peer::deserializeFromCache(RR->node->now(), tPtr, buf, RR);
-			if (! ap) {
-				_peers.erase(zta);
+			const auto cached = Peer::deserializeFromCache(RR->node->now(), tPtr, buf, RR);
+			if (cached) {
+				_peers[zta] = cached;
 			}
-			return SharedPtr<Peer>();
+			return cached;
 		}
 	}
 	catch (...) {

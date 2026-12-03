@@ -1,6 +1,8 @@
 // Exercise native node initialization and state handling with a local host fixture.
 
 #include "node/Node.hpp"
+#include "node/Peer.hpp"
+#include "node/Topology.hpp"
 
 #include <cassert>
 #include <cstring>
@@ -13,16 +15,25 @@ struct Host {
 	bool dropNetworkWrites = false;
 	unsigned int networkWrites = 0;
 	std::string networkState;
+	uint64_t peerId = 0;
+	std::string peerState;
 
-	static int load(ZT_Node*, void* user, void*, ZT_StateObjectType type, const uint64_t[2], void* output, unsigned int capacity)
+	static int load(ZT_Node*, void* user, void*, ZT_StateObjectType type, const uint64_t id[2], void* output, unsigned int capacity)
 	{
 		const auto& host = *static_cast<Host*>(user);
 		if (type == ZT_STATE_OBJECT_PLANET && host.failPlanetRead) {
 			throw std::runtime_error("injected topology initialization failure");
 		}
-		if (type == ZT_STATE_OBJECT_NETWORK_CONFIG && ! host.networkState.empty() && host.networkState.size() <= capacity) {
-			memcpy(output, host.networkState.data(), host.networkState.size());
-			return static_cast<int>(host.networkState.size());
+		const std::string* state = nullptr;
+		if (type == ZT_STATE_OBJECT_NETWORK_CONFIG) {
+			state = &host.networkState;
+		}
+		else if (type == ZT_STATE_OBJECT_PEER && id[0] == host.peerId) {
+			state = &host.peerState;
+		}
+		if (state && ! state->empty() && state->size() <= capacity) {
+			memcpy(output, state->data(), state->size());
+			return static_cast<int>(state->size());
 		}
 		return -1;
 	}
@@ -97,10 +108,37 @@ void controllerBlocksDeduplicateOnlyAfterPersistence()
 	ZT_Node_delete(raw);
 }
 
+void cachedPeerIsReturnedOnFirstLookup()
+{
+	using ZeroTier::Path;
+	using ZeroTier::Peer;
+
+	Host host;
+	ZT_Node* raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	auto* topology = node->RR->topology;
+	ZeroTier::Identity remote;
+	remote.generate();
+	host.peerId = remote.address().toInt();
+	Peer peer(node->RR, node->RR->identity, remote);
+	ZeroTier::Buffer<ZT_PEER_MAX_SERIALIZED_STATE_SIZE> saved;
+	peer.serializeForCache(saved);
+	host.peerState.assign(reinterpret_cast<const char*>(saved.data()), saved.size());
+	assert(! topology->getPeerNoCache(remote.address()));
+	{
+		const auto loaded = topology->getPeer(nullptr, remote.address());
+		assert(loaded && loaded->address() == remote.address());
+		assert(loaded.ptr() == topology->getPeerNoCache(remote.address()).ptr());
+	}
+	ZT_Node_delete(raw);
+}
+
 }
 
 int main()
 {
 	nodeInitializationRecoversFromTopologyFailure();
 	controllerBlocksDeduplicateOnlyAfterPersistence();
+	cachedPeerIsReturnedOnFirstLookup();
 }
