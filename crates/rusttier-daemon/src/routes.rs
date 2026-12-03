@@ -21,11 +21,15 @@ use crate::policy::NetworkPolicy;
 
 const GATEWAY_METRIC: u32 = 5000;
 const IPV6_DEFAULT_METRIC: u32 = 1024;
+// Mark our exclusive additions so an unconfirmed ACK never turns an
+// administrator's equivalent static route into a RustTier-owned route.
+const RUSTTIER_ROUTE_PROTOCOL: RouteProtocol = RouteProtocol::Other(99);
 
 pub struct ManagedRoutes {
     index: u32,
     snapshots: RouteSnapshots,
     installed: Vec<Route>,
+    unconfirmed: Vec<Route>,
     last_error: Option<String>,
 }
 
@@ -79,6 +83,7 @@ impl RouteSnapshots {
     }
 }
 
+#[derive(PartialEq)]
 pub(super) struct RoutePlan {
     network: u64,
     wanted: Vec<(Route, bool)>,
@@ -101,21 +106,20 @@ impl RoutePlan {
 }
 
 pub(super) struct RouteWorker {
-    plans: watch::Sender<Option<RoutePlan>>,
+    plans: watch::Sender<(u64, Option<Arc<RoutePlan>>)>,
     task: JoinHandle<()>,
 }
 
 impl RouteWorker {
     pub fn start(mut routes: ManagedRoutes) -> Self {
-        let (plans, mut updates) = watch::channel::<Option<RoutePlan>>(None);
+        let (plans, mut updates) = watch::channel((0u64, None::<Arc<RoutePlan>>));
         let task = tokio::spawn(async move {
             while updates.changed().await.is_ok() {
-                let next = updates
-                    .borrow_and_update()
-                    .as_ref()
-                    .map(|plan| (plan.network, plan.wanted.clone()));
-                if let Some((network, wanted)) = next {
-                    routes.apply(&RoutePlan { network, wanted }).await;
+                let (generation, next) = updates.borrow_and_update().clone();
+                if let Some(plan) = next {
+                    routes
+                        .apply_if_current(&plan, || updates.borrow().0 == generation)
+                        .await;
                 }
             }
         });
@@ -123,7 +127,17 @@ impl RouteWorker {
     }
 
     pub fn submit(&self, next: RoutePlan) {
-        self.plans.send_replace(Some(next));
+        self.plans.send_modify(|(generation, current)| {
+            if current.as_deref() != Some(&next) {
+                *generation = generation.wrapping_add(1);
+                *current = Some(Arc::new(next));
+            }
+        });
+    }
+
+    pub async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
     }
 }
 
@@ -139,12 +153,18 @@ impl ManagedRoutes {
             index,
             snapshots,
             installed: Vec::new(),
+            unconfirmed: Vec::new(),
             last_error: None,
         }
     }
 
+    #[cfg(test)]
     pub async fn apply(&mut self, plan: &RoutePlan) {
-        let error = self.reconcile(&plan.wanted).await;
+        self.apply_if_current(plan, || true).await;
+    }
+
+    async fn apply_if_current(&mut self, plan: &RoutePlan, current: impl Fn() -> bool) {
+        let error = self.reconcile(&plan.wanted, current).await;
         if error != self.last_error {
             if let Some(error) = &error {
                 eprintln!("rusttier-one routes for {:016x}: {error}", plan.network);
@@ -153,9 +173,13 @@ impl ManagedRoutes {
         }
     }
 
-    async fn reconcile(&mut self, wanted: &[(Route, bool)]) -> Option<String> {
+    async fn reconcile(
+        &mut self,
+        wanted: &[(Route, bool)],
+        current: impl Fn() -> bool,
+    ) -> Option<String> {
         // An incomplete dump cannot prove a route is gone.
-        if wanted.is_empty() && self.installed.is_empty() {
+        if wanted.is_empty() && self.installed.is_empty() && self.unconfirmed.is_empty() {
             return None;
         }
         let snapshot = self.snapshots.read(self.index).await;
@@ -168,15 +192,23 @@ impl ManagedRoutes {
             .ok()
             .map(|routes| routes.get(&self.index).map_or(&[][..], Vec::as_slice));
         if let Some(actual) = actual {
-            self.installed.retain(|route| {
+            let owned = |route: &Route| {
                 let expected = route_message(self.index, route);
-                actual.iter().any(|entry| same_route(entry, &expected))
-            });
+                actual.iter().any(|entry| {
+                    entry.header.protocol == RUSTTIER_ROUTE_PROTOCOL && same_route(entry, &expected)
+                })
+            };
+            self.installed.retain(owned);
+            self.installed
+                .extend(self.unconfirmed.drain(..).filter(owned));
         }
         let mut index = 0;
         while index < self.installed.len() {
             let route = &self.installed[index];
             if !wanted.iter().any(|(wanted, _)| wanted == route) {
+                if !current() {
+                    return failure;
+                }
                 let message = route_message(self.index, route);
                 match netlink::change(RouteNetlinkMessage::DelRoute(message), false).await {
                     Err(error) if error.raw_os_error() != Some(libc::ESRCH) => {
@@ -200,9 +232,18 @@ impl ManagedRoutes {
             {
                 continue;
             }
-            match netlink::change(RouteNetlinkMessage::NewRoute(message), true).await {
+            if !current() {
+                return failure;
+            }
+            match netlink::change_tracked(RouteNetlinkMessage::NewRoute(message), true).await {
                 Ok(()) => self.installed.push(route.clone()),
-                Err(error) => failure = Some(format!("could not add {}: {error}", prefix(route))),
+                Err(error) => {
+                    if error.unconfirmed {
+                        self.unconfirmed.push(route.clone());
+                        self.snapshots.invalidate();
+                    }
+                    failure = Some(format!("could not add {}: {}", prefix(route), error.error));
+                }
             }
         }
         failure
@@ -218,7 +259,7 @@ fn route_message(index: u32, route: &Route) -> RouteMessage {
     };
     message.header.table = route.table();
     message.header.kind = RouteType::Unicast;
-    message.header.protocol = RouteProtocol::Static;
+    message.header.protocol = RUSTTIER_ROUTE_PROTOCOL;
     // Linux needs link scope to validate a gateway reached through a direct IPv4 route.
     message.header.scope = if destination.is_ipv4() && route.gateway().is_none() {
         RouteScope::Link
@@ -382,5 +423,67 @@ fn matching_bits(a: IpAddr, b: IpAddr) -> u32 {
         (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros(),
         (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b)).leading_zeros(),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn route(ip: &str) -> Route {
+        Route::new(ip.parse().unwrap(), 32)
+            .with_if_index(1)
+            .with_table(libc::RT_TABLE_MAIN)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CAP_NET_ADMIN in an isolated loopback namespace"]
+    async fn recovers_unconfirmed_route_ownership_without_removing_admin_routes() {
+        let owned = route("198.51.100.4");
+        let admin = route("198.51.100.5");
+        let mut administrator = route_message(1, &admin);
+        administrator.header.protocol = RouteProtocol::Static;
+        netlink::change(RouteNetlinkMessage::NewRoute(administrator.clone()), true)
+            .await
+            .unwrap();
+        netlink::change(
+            RouteNetlinkMessage::NewRoute(route_message(1, &owned)),
+            true,
+        )
+        .await
+        .unwrap();
+        let mut routes = ManagedRoutes::new(1, RouteSnapshots::default());
+        // The kernel accepted the add, but the owner lost its acknowledgement.
+        routes.unconfirmed.extend([owned.clone(), admin]);
+        assert_eq!(routes.reconcile(&[], || true).await, None);
+        let actual = netlink::dump_routes().await.unwrap();
+        assert!(
+            !actual
+                .iter()
+                .any(|route| same_route(route, &route_message(1, &owned)))
+        );
+        assert!(actual.iter().any(|route| same_route(route, &administrator)));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CAP_NET_ADMIN in an isolated loopback namespace"]
+    async fn superseded_plan_stops_after_accounting_for_the_first_route() {
+        let first = route("198.51.100.7");
+        let remaining = route("198.51.100.8");
+        let mut routes = ManagedRoutes::new(1, RouteSnapshots::default());
+        let valid = Cell::new(true);
+        let old = [(first.clone(), true), (remaining.clone(), true)];
+        assert_eq!(routes.reconcile(&old, || valid.replace(false)).await, None);
+        assert_eq!(routes.installed, std::slice::from_ref(&first));
+        assert_eq!(routes.reconcile(&[], || true).await, None);
+        let actual = netlink::dump_routes().await.unwrap();
+        for expected in [first, remaining] {
+            assert!(
+                !actual
+                    .iter()
+                    .any(|route| same_route(route, &route_message(1, &expected)))
+            );
+        }
     }
 }

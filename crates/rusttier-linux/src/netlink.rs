@@ -16,6 +16,21 @@ use tokio::io::{Interest, unix::AsyncFd};
 /// Set `add` when creating an address or route. The request then uses exclusive
 /// creation, and the kernel reports `EEXIST` if the entry already exists.
 pub async fn change(message: RouteNetlinkMessage, add: bool) -> io::Result<()> {
+    change_tracked(message, add)
+        .await
+        .map_err(|error| error.error)
+}
+
+/// A failed route change and whether it may have reached the kernel.
+pub struct ChangeError {
+    /// The underlying kernel, socket, or timeout error.
+    pub error: io::Error,
+    /// A request was sent, but its result could not be determined.
+    pub unconfirmed: bool,
+}
+
+/// Send a change and distinguish a negative ACK from an unconfirmed request.
+pub async fn change_tracked(message: RouteNetlinkMessage, add: bool) -> Result<(), ChangeError> {
     let mut request = NetlinkMessage::from(message);
     request.header.flags = NLM_F_REQUEST | NLM_F_ACK;
     if add {
@@ -25,11 +40,13 @@ pub async fn change(message: RouteNetlinkMessage, add: bool) -> io::Result<()> {
     let mut bytes = vec![0; request.buffer_len()];
     request.serialize(&mut bytes);
 
-    let socket = route_socket()?;
-    tokio::time::timeout(Duration::from_secs(1), async {
+    let mut unconfirmed = false;
+    let result = tokio::time::timeout(Duration::from_secs(1), async {
+        let socket = route_socket()?;
         socket
             .async_io(Interest::WRITABLE, |socket| socket.send(&bytes, 0))
             .await?;
+        unconfirmed = true;
         let mut response = [0; 1024];
         let size = socket
             .async_io(Interest::READABLE, |socket| {
@@ -40,11 +57,17 @@ pub async fn change(message: RouteNetlinkMessage, add: bool) -> io::Result<()> {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         match response.payload {
             NetlinkPayload::Error(ack) if ack.code.is_none() => Ok(()),
-            NetlinkPayload::Error(error) => Err(error.into()),
+            NetlinkPayload::Error(error) => {
+                unconfirmed = false;
+                Err(error.into())
+            }
             _ => Err(io::Error::other("expected a netlink acknowledgement")),
         }
     })
-    .await?
+    .await;
+    result
+        .unwrap_or_else(|error| Err(error.into()))
+        .map_err(|error| ChangeError { error, unconfirmed })
 }
 
 /// Read a complete route snapshot of all address families. Interrupted and

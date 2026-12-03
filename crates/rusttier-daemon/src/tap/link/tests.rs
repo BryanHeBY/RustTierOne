@@ -265,7 +265,7 @@ async fn kernel_managed_routes_are_reconciled() {
             "exact",
             "192.168.229.0/24",
             "proto",
-            "static"
+            "99"
         ])
         .is_empty()
     );
@@ -338,7 +338,7 @@ async fn kernel_withdrawn_routes_stay_unmanaged_after_an_admin_replaces_them() {
             protocol,
         ]);
     };
-    assert_routes("static");
+    assert_routes("99");
 
     replace("boot");
     config.routes.clear();
@@ -527,7 +527,7 @@ async fn kernel_tap_follows_authorized_membership() {
     let node = runtime.handle();
     let states = TapStates::default();
     let policies = NetworkPolicies::open(directory.path()).unwrap();
-    let task = tokio::spawn(run(node.clone(), states.clone(), policies, 1));
+    let task = tokio::spawn(run(node.clone(), states.clone(), policies, 2));
     let network = 0xff0a000000000001;
 
     // The native core gives this ad-hoc network an IPv4 /8 and a 6plane address locally.
@@ -575,8 +575,23 @@ async fn kernel_tap_follows_authorized_membership() {
     })
     .await
     .unwrap();
-    assert_eq!(states.get(network), Some(TapState::Ready(name)));
+    assert_eq!(states.get(network), Some(TapState::Ready(name.clone())));
 
+    node.leave(network).await.unwrap();
+    node.join(network).await.unwrap();
+    let recreated = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Some(TapState::Ready(device)) = states.get(network)
+                && getifaddrs::if_nametoindex(&device).is_ok_and(|current| current != index)
+            {
+                break device;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(recreated, name);
     node.leave(network).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while interface_exists() {

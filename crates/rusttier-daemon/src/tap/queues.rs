@@ -67,6 +67,10 @@ impl TapQueues {
             _ => io::Error::new(io::ErrorKind::BrokenPipe, "TAP queue stopped"),
         }
     }
+
+    pub(super) async fn close(mut self) {
+        self.workers.shutdown().await;
+    }
 }
 
 async fn serve_queue(

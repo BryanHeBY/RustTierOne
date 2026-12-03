@@ -166,6 +166,8 @@ A root launcher can pass `--user <account>` to run `rusttier-one` under an exist
 
 A root launch automatically uses `rusttier-one` or `zerotier-one` when the account owns the existing state directory. This preserves the service account when taking over a ZeroTier installation. To enable automatic selection for a new installation, provision the directory under the dedicated account before startup. RustTier keeps the launcher's credentials for other directories, and `-U` (`--keep-user`) explicitly preserves them in both launch modes. `-U` and `--user` are mutually exclusive. [ZeroTier One 1.16.2 service account selection](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/one.cpp#L1762)
 
+RustTier marks its managed routes with Linux route protocol number 99 so it can distinguish them from administrator routes after an unconfirmed netlink write.
+
 The daemon uses ZeroTier's address scopes for `allowGlobal`. A comma-separated list of CIDRs in the per-network `allowManaged` file setting limits managed addresses and routes to prefixes contained in that list. Managed gateway routes use Linux metric 5000 so lower-metric physical routes with the same destination prefix retain priority. [ZeroTier One 1.16.2 managed network policy](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/service/OneService.cpp#L2997)
 
 Turning `allowManaged` off through the CLI keeps the CIDR list in `allowManagedWhitelist` while the policy is disabled. Turning it back on restores the same restrictions, including after a daemon restart, and writes the list using the original `allowManaged=<cidrs>` syntax.

@@ -95,10 +95,11 @@ pub async fn run(node: NodeHandle, states: TapStates, policies: NetworkPolicies,
     loop {
         let networks = membership.borrow_and_update().clone();
         handles.retain(|network, task| {
-            if networks.contains(network) && !task.is_finished() {
+            // Losing membership closes the FramePort. Let its worker close all
+            // queue descriptors before allowing a replacement for the same ID.
+            if !task.is_finished() {
                 return true;
             }
-            task.abort();
             states.remove(*network);
             false
         });
@@ -135,7 +136,12 @@ async fn serve_network(
     policies: NetworkPolicies,
     queues: usize,
 ) {
+    let mut membership = node.memberships();
     loop {
+        if membership.has_changed().is_err() || !membership.borrow_and_update().contains(&network) {
+            states.remove(network);
+            return;
+        }
         let result = match node.frame_port(network).await {
             Ok(mut port) => {
                 bridge::run_port(&node, &mut port, &states, &policies, network, queues).await
@@ -148,10 +154,13 @@ async fn serve_network(
                 eprintln!("rusttier-one TAP for {network:016x}: {error}");
             }
             states.set(network, state);
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = membership.changed() => {}
+            }
         } else {
             states.remove(network);
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
