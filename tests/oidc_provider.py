@@ -59,6 +59,7 @@ class Provider(ThreadingHTTPServer):
         self.next_key = directory / "rotated-signing.key"
         openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", self.next_key)
         self.signing = self.signing_key(self.key, "fixture-key")
+        self.first_login_key = self.signing_key(self.next_key, "first-login-key")
         self.rotated = self.signing_key(self.next_key, "rotated-key")
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, self.key)
@@ -157,6 +158,10 @@ class Handler(BaseHTTPRequestHandler):
             self.server.codes[code] = None
             nonce = "unrelated-nonce" if code == "fixture-code-0" else "fixture-nonce"
             bad_signature = code == "fixture-code-1"
+            if code == "fixture-code-2":
+                self.server.stale_jwks = self.server.signing[1]
+                self.server.signing = self.server.first_login_key
+                self.server.publish_keys_at = time.monotonic() + 1.1
             expiry = int(time.time()) + 18
             self.server.first_expiry = expiry
         elif (grant == "refresh_token" and fields.get("refresh_token") == "fixture-refresh-token"

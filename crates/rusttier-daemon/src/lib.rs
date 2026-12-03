@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use rusttier::DirectoryStateStore;
+use rusttier::{DirectoryStateStore, StateKey, StateStore};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
@@ -167,7 +167,12 @@ async fn run(
             drained.send_replace(false);
             let discovery = lifecycle::RuntimeFiles::claim(home)?;
             if initialize {
-                vault::allow_initial_identity(home)?;
+                if store
+                    .load_prefix(StateKey::IdentitySecret, 1)?
+                    .is_none_or(|key| key.is_empty())
+                {
+                    vault::allow_initial_identity(home)?;
+                }
                 initialize = false;
             }
             startup.attach_log(home)?;

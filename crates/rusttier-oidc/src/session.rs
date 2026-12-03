@@ -98,7 +98,21 @@ impl Exchange {
             .request_async(&self.http)
             .await
             .map_err(|_| Error::TokenExchange)?;
-        let token = self.verify_token(&response, false).await?;
+        // Keep the consumed code's response while the issuer publishes its key.
+        // The caller can cancel this future on challenge replacement or leave.
+        let token = tokio::time::timeout(KEY_PUBLICATION_TIMEOUT, async {
+            loop {
+                if !still_current().await {
+                    return Err(Error::Challenge);
+                }
+                match self.verify_token(&response, false).await {
+                    Err(Error::Discovery) => tokio::time::sleep(Duration::from_millis(500)).await,
+                    result => break result,
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::Discovery)??;
         let deadline = tokio::time::Instant::now()
             + INITIAL_AUTHORIZATION_TIMEOUT.min(Duration::from_millis(
                 token.expires_at_ms.saturating_sub(unix_ms()),

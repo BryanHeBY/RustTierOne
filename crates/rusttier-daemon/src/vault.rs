@@ -303,6 +303,12 @@ fn may_initialize(home: &Path) -> io::Result<bool> {
     Ok(read_metadata(&home.join(INITIAL_IDENTITY))?.as_deref() == Some("initialize\n"))
 }
 
+fn legacy_registration(home: &Path) -> io::Result<bool> {
+    // Older Vault enrollment wrote identity.secret before sending the first
+    // write. A completed local startup had already written identity.local.
+    Ok(may_initialize(home)? && !home.join(LOCAL_IDENTITY).try_exists()?)
+}
+
 fn remove_metadata(home: &Path, name: &str) -> io::Result<()> {
     match fs::remove_file(home.join(name)) {
         Ok(()) => fs::File::open(home)?.sync_all(),
@@ -376,7 +382,13 @@ pub fn require_local_identity(home: &Path, disk: &mut DirectoryStateStore) -> io
     let local = disk
         .load_prefix(StateKey::IdentitySecret, MAX_LOCAL_IDENTITY_LEN + 1)?
         .map(Zeroizing::new);
-    if let Some(expected) = pinned_identity(home)?
+    let pinned = pinned_identity(home)?;
+    if local.is_some() && pinned.is_none() && legacy_registration(home)? {
+        return Err(io::Error::other(
+            "pending Vault identity registration requires its configured Vault record",
+        ));
+    }
+    if let Some(expected) = pinned
         && !local
             .as_deref()
             .and_then(|secret| IdentityData::parse(secret).ok())
@@ -431,7 +443,7 @@ impl Vault {
         disk: &mut DirectoryStateStore,
     ) -> io::Result<Option<Arc<IdentityData>>> {
         let mut pinned = pinned_identity(home)?;
-        let registration = self.pending_registration(home)?;
+        let mut registration = self.pending_registration(home)?;
         let local = disk
             .load_prefix(StateKey::IdentitySecret, MAX_LOCAL_IDENTITY_LEN + 1)?
             .map(Zeroizing::new)
@@ -446,6 +458,15 @@ impl Vault {
             })
             .transpose()?;
         let has_local = local.is_some();
+        if let Some(candidate) = local.as_ref()
+            && pinned.is_none()
+            && registration.is_none()
+            && legacy_registration(home)?
+        {
+            self.stage_registration(home, candidate)?;
+            registration = self.pending_registration(home)?;
+        }
+        let offline_local = has_local && registration.is_none();
         if local
             .as_ref()
             .zip(registration.as_ref())
@@ -469,16 +490,12 @@ impl Vault {
                 "local identity differs from the Vault identity pin",
             ));
         }
-        if has_local || pinned.is_some() {
+        if offline_local || pinned.is_some() {
             remove_metadata(home, INITIAL_IDENTITY)?;
         }
         let mut record = match self.read().await {
             Ok(record) => record,
-            Err(error)
-                if error.kind() != io::ErrorKind::InvalidData
-                    && local.is_some()
-                    && registration.is_none() =>
-            {
+            Err(error) if error.kind() != io::ErrorKind::InvalidData && offline_local => {
                 eprintln!(
                     "rusttier-one is using its existing local identity after a Vault read failure: {error}"
                 );
@@ -582,11 +599,7 @@ impl Vault {
                         let identity = IdentityData::generate().await?;
                         // This candidate must be confirmed by Vault before it can
                         // become a startup identity, even after a lost response.
-                        let pending = Zeroizing::new(
-                            serde_json::to_vec(&(self.endpoint.as_str(), identity.secret.as_str()))
-                                .map_err(io::Error::other)?,
-                        );
-                        crate::credentials::write_private(&home.join(REGISTRATION), &pending)?;
+                        self.stage_registration(home, &identity)?;
                         identity
                     }
                 },
@@ -605,7 +618,7 @@ impl Vault {
         if let Some(version) = write_version
             && let Err(error) = self.write_verified(&identity, version).await
         {
-            if error.kind() != io::ErrorKind::InvalidData && has_local {
+            if error.kind() != io::ErrorKind::InvalidData && offline_local {
                 eprintln!(
                     "rusttier-one is using its existing local identity after a Vault write failure: {error}"
                 );
@@ -622,6 +635,14 @@ impl Vault {
         disk.save(StateKey::IdentityPublic, None)?;
         disk.save(StateKey::IdentitySecret, None)?;
         Ok(Some(Arc::new(identity)))
+    }
+
+    fn stage_registration(&self, home: &Path, identity: &IdentityData) -> io::Result<()> {
+        let pending = Zeroizing::new(
+            serde_json::to_vec(&(self.endpoint.as_str(), identity.secret.as_str()))
+                .map_err(io::Error::other)?,
+        );
+        crate::credentials::write_private(&home.join(REGISTRATION), &pending)
     }
 
     fn pending_registration(&self, home: &Path) -> io::Result<Option<IdentityData>> {

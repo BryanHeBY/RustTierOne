@@ -415,6 +415,29 @@ def test(root, vault):
     if vault.record != {"public": identity["public"]} or vault.writes != 3:
         raise RuntimeError("the oversized identity was written to Vault")
 
+    # Match the files the preceding release left after a failed first enrollment.
+    legacy = root / "pending-in-previous-release"
+    legacy.mkdir()
+    candidate = create_identity(legacy)
+    (legacy / "identity.public").unlink()
+    (legacy / ".rusttier.lock").touch()
+    (legacy / "identity.initializing").write_text("initialize\n")
+    configure(legacy, vault.server_port)
+    vault.record = None
+    vault.reject_write = True
+    with daemon(legacy, failure="Vault identity write returned"):
+        pass
+    vault.reject_read = True
+    with daemon(legacy, failure="Vault identity read returned"):
+        pass
+    if vault.record is not None or (legacy / "identity.vault.public").exists():
+        raise RuntimeError("the unconfirmed legacy identity was pinned")
+    vault.reject_read = vault.reject_write = False
+    with daemon(legacy):
+        assert_identity(legacy, candidate)
+        if vault.record != candidate or (legacy / "identity.vault.registration").exists():
+            raise RuntimeError("the upgrade did not finish the same registration")
+
 
 @contextmanager
 def openbao_server(root, binary):
