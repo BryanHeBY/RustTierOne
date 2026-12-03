@@ -107,7 +107,7 @@ void Identity::generate()
 
 bool Identity::locallyValidate() const
 {
-	if (_address.isReserved()) {
+	if (_address.isReserved() || (_privateKey && ! ECC::privateMatchesPublic(*_privateKey, _publicKey))) {
 		return false;
 	}
 

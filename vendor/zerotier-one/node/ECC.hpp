@@ -89,6 +89,16 @@ class ECC {
 		return kp;
 	}
 
+	static inline bool privateMatchesPublic(const Private& privateKey, const Public& publicKey)
+	{
+		Pair derived;
+		derived.priv = privateKey;
+		_calcPubDH(derived);
+		_calcPubED(derived);
+		Utils::burn(derived.priv.data, sizeof(derived.priv.data));
+		return Utils::secureEq(derived.pub.data, publicKey.data, sizeof(derived.pub.data));
+	}
+
 	/**
 	 * Generate a key pair satisfying a condition
 	 *

@@ -3527,6 +3527,23 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
         "allowSecondaryPort": False, "portMappingEnabled": False, "allowTcpFallbackRelay": False,
     }}))
 
+    invalid_home = rust.home / "invalid-identity"
+    invalid_home.mkdir()
+    invalid_secret = invalid_home / "identity.secret"
+    invalid_public = invalid_home / "identity.public"
+    run(args.rusttierd, "-i", "generate", invalid_secret, invalid_public)
+    public_only = invalid_public.read_bytes()
+    invalid_secret.write_bytes(public_only)
+    for mode in ((), ("-d",)):
+        result = run(*rust.prefix, args.rusttierd, *mode, "--headless", "-p0", invalid_home, check=False)
+        if (result.returncode != 1
+                or f"invalid ZeroTier private identity in {invalid_secret}" not in result.stderr):
+            raise RuntimeError(f"invalid identity startup diagnostic was {result.stderr!r}")
+        if invalid_secret.read_bytes() != public_only or invalid_public.read_bytes() != public_only:
+            raise RuntimeError("a failed identity startup rewrote the original files")
+        if any((invalid_home / f"zerotier-one.{name}").exists() for name in ("pid", "port")):
+            raise RuntimeError("invalid identity startup published readiness")
+
     def start():
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, "rb", buffering=0) as inherited:

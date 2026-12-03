@@ -43,7 +43,7 @@ namespace ZeroTier {
 /* Public Node interface (C++, exposed via CAPI bindings)                   */
 /****************************************************************************/
 
-Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const struct ZT_Node_Callbacks* callbacks, int64_t now)
+Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const struct ZT_Node_Callbacks* callbacks, int64_t now, ZT_ResultCode& result)
 	: _RR(this)
 	, RR(&_RR)
 	, _uPtr(uptr)
@@ -56,7 +56,8 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 	, _lowBandwidthMode(false)
 {
 	if (callbacks->version != 0) {
-		throw ZT_EXCEPTION_INVALID_ARGUMENT;
+		result = ZT_RESULT_FATAL_ERROR_INTERNAL;
+		return;
 	}
 	memcpy(&_cb, callbacks, sizeof(ZT_Node_Callbacks));
 	memcpy(&_config, config, sizeof(ZT_Node_Config));
@@ -79,7 +80,8 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 	if (n > 0) {
 		tmp[n] = (char)0;
 		if (! RR->identity.fromString(tmp) || ! RR->identity.hasPrivate() || ! RR->identity.locallyValidate()) {
-			throw ZT_EXCEPTION_INVALID_IDENTITY;
+			result = ZT_RUSTTIER_RESULT_FATAL_ERROR_INVALID_IDENTITY;
+			return;
 		}
 		RR->identity.toString(false, RR->publicIdentityStr);
 		RR->identity.toString(true, RR->secretIdentityStr);
@@ -164,6 +166,7 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 	}
 
 	postEvent(tptr, ZT_EVENT_UP);
+	result = ZT_RESULT_OK;
 }
 
 Node::~Node()
@@ -977,8 +980,14 @@ enum ZT_ResultCode ZT_Node_new(ZT_Node** node, const struct ZT_Node_Config* conf
 {
 	*node = (ZT_Node*)0;
 	try {
-		*node = reinterpret_cast<ZT_Node*>(new ZeroTier::Node(uptr, tptr, config, callbacks, now));
-		return ZT_RESULT_OK;
+		ZT_ResultCode result = ZT_RESULT_FATAL_ERROR_INTERNAL;
+		auto* created = new ZeroTier::Node(uptr, tptr, config, callbacks, now, result);
+		if (result != ZT_RESULT_OK) {
+			delete created;
+			return result;
+		}
+		*node = reinterpret_cast<ZT_Node*>(created);
+		return result;
 	}
 	catch (std::bad_alloc& exc) {
 		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;

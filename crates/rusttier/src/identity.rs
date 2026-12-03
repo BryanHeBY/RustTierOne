@@ -46,7 +46,7 @@ impl Identity {
         unsafe { ffi::ZT_RustTier_identityHasPrivate(self.0.as_ptr()) }
     }
 
-    /// Check that the public key derives the address carried by this identity.
+    /// Check that the public key derives the address and matches any included private key.
     pub fn validate(&self) -> Result<bool, Error> {
         // SAFETY: The identity remains valid throughout the call.
         let result = unsafe { ffi::ZT_RustTier_validateIdentity(self.0.as_ptr()) };

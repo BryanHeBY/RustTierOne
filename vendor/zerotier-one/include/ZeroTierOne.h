@@ -398,6 +398,11 @@ enum ZT_ResultCode {
 	 */
 	ZT_RESULT_FATAL_ERROR_INTERNAL = 102,
 
+	/**
+	 * RustTier extension: the saved node identity is invalid or lacks a private key
+	 */
+	ZT_RUSTTIER_RESULT_FATAL_ERROR_INVALID_IDENTITY = 103,
+
 	// Non-fatal errors (>1000)
 
 	/**

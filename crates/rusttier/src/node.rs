@@ -66,6 +66,7 @@ pub enum Error {
     NullNode,
     State(io::Error),
     HostPanicked,
+    InvalidIdentity,
     IdentityCollision,
     Halted,
     PacketTooLarge,
@@ -79,6 +80,7 @@ impl fmt::Display for Error {
             Self::NullNode => formatter.write_str("ZeroTier core returned no node"),
             Self::State(error) => write!(formatter, "ZeroTier state callback failed: {error}"),
             Self::HostPanicked => formatter.write_str("ZeroTier host callback panicked"),
+            Self::InvalidIdentity => formatter.write_str("invalid ZeroTier private identity"),
             Self::IdentityCollision => formatter.write_str("ZeroTier node identity collision"),
             Self::Halted => formatter.write_str("ZeroTier node halted after a fatal error"),
             Self::PacketTooLarge => formatter.write_str("packet exceeds the native length field"),
@@ -158,7 +160,11 @@ impl<S: StateStore> Node<S> {
             }
             // Deletion can call the store. Preserve its failed state until
             // those callbacks have returned.
-            return Err(state.error.take().unwrap_or(Error::Core(result)));
+            let native_error = match result {
+                ffi::ZT_RUSTTIER_RESULT_FATAL_ERROR_INVALID_IDENTITY => Error::InvalidIdentity,
+                _ => Error::Core(result),
+            };
+            return Err(state.error.take().unwrap_or(native_error));
         }
         Ok(Self {
             raw: raw.ok_or(Error::NullNode)?,

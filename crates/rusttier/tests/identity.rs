@@ -8,7 +8,7 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusttier::{
-    DirectoryStateStore, Error, EthernetFrame, Host, NetworkConfig, NetworkStatus, Node,
+    DirectoryStateStore, Error, EthernetFrame, Host, Identity, NetworkConfig, NetworkStatus, Node,
     NodeOptions, OwnedFrame, PortOperation, StateKey, StateStore, WirePacket,
 };
 
@@ -114,18 +114,45 @@ fn restores_the_public_identity_from_a_valid_private_key() {
 }
 
 #[test]
-fn rejects_a_public_key_in_place_of_the_private_identity() {
+fn rejects_invalid_private_identities_without_replacing_them() {
     let home = tempfile::tempdir().unwrap();
     let store = DirectoryStateStore::open(home.path()).unwrap();
     let first = Node::new(store, NodeOptions::default(), now_ms()).unwrap();
     let public = first.status().public_identity;
     drop(first);
     let secret_file = home.path().join("identity.secret");
-    std::fs::write(&secret_file, public.as_bytes()).unwrap();
+    let valid_secret = std::fs::read_to_string(&secret_file).unwrap();
+    let (_, private) = valid_secret.rsplit_once(':').unwrap();
+    let other_secret = Identity::generate(None).unwrap().secret_string().unwrap();
+    let (_, other_private) = other_secret.rsplit_once(':').unwrap();
+    let middle = private.len() / 2;
+    let malformed = "invalid identity".to_owned();
+    let bad_dh = format!(
+        "{public}:{}{}",
+        &other_private[..middle],
+        &private[middle..]
+    );
+    let bad_signing = format!(
+        "{public}:{}{}",
+        &private[..middle],
+        &other_private[middle..]
+    );
 
-    let store = DirectoryStateStore::open(home.path()).unwrap();
-    assert!(Node::new(store, NodeOptions::default(), now_ms()).is_err());
-    assert_eq!(std::fs::read(&secret_file).unwrap(), public.as_bytes());
+    let public_identity: Identity = public.parse().unwrap();
+    assert!(public_identity.validate().unwrap());
+    for mismatched in [&bad_dh, &bad_signing] {
+        let identity: Identity = mismatched.parse().unwrap();
+        assert!(!identity.validate().unwrap());
+    }
+    for invalid in [public, malformed, bad_dh, bad_signing] {
+        std::fs::write(&secret_file, invalid.as_bytes()).unwrap();
+        let store = DirectoryStateStore::open(home.path()).unwrap();
+        assert!(matches!(
+            Node::new(store, NodeOptions::default(), now_ms()),
+            Err(Error::InvalidIdentity)
+        ));
+        assert!(std::fs::read(&secret_file).unwrap() == invalid.as_bytes());
+    }
 }
 
 #[test]

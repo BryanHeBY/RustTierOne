@@ -25,7 +25,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use rusttier::{DirectoryStateStore, NodeRuntime};
+use rusttier::{DirectoryStateStore, Error as NodeError, NodeRuntime, RuntimeError};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, oneshot, watch};
 
@@ -72,7 +72,7 @@ struct Options {
     background_child: bool,
 }
 
-fn main() -> Result<ExitCode, Box<dyn Error>> {
+fn main() -> ExitCode {
     lifecycle::close_inherited_descriptors();
     let mut args = std::env::args_os();
     let program = args.next();
@@ -80,16 +80,21 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     match args.peek().and_then(|arg| arg.to_str()) {
         Some("-q") => {
             let forwarded = std::iter::once("rusttierctl".into()).chain(args.skip(1));
-            return Ok(rusttier_cli::run_from(forwarded));
+            return rusttier_cli::run_from(forwarded);
         }
         Some("-i") => {
             let forwarded = std::iter::once("rusttier-idtool".into()).chain(args.skip(1));
-            return Ok(rusttier_idtool::run_from(forwarded));
+            return rusttier_idtool::run_from(forwarded);
         }
         _ => {}
     }
-    start(Options::parse_from(program.into_iter().chain(args)))?;
-    Ok(ExitCode::SUCCESS)
+    match start(Options::parse_from(program.into_iter().chain(args))) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("rusttierd: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn start(options: Options) -> Result<(), Box<dyn Error>> {
@@ -316,7 +321,16 @@ async fn run_session(
     let metrics_token = load_or_create_token(&home.join(METRICS_TOKEN_FILE))?;
     let peer_cache = store.disk.try_clone()?;
     lifecycle::prune_old_peers(&peer_cache).await;
-    let runtime = NodeRuntime::start(store, transport, live.options).await?;
+    let runtime = NodeRuntime::start(store, transport, live.options)
+        .await
+        .map_err(|error| match error {
+            RuntimeError::Node(NodeError::InvalidIdentity) => io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{error} in {}", home.join("identity.secret").display()),
+            )
+            .into(),
+            error => Box::<dyn Error>::from(error),
+        })?;
     #[cfg(feature = "trace")]
     let trace_task = tokio::spawn(log_native_trace(runtime.handle().events()));
     runtime
