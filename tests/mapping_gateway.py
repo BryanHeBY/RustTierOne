@@ -29,7 +29,8 @@ SCHEMA = "<scpd><actionList>" + "".join(
 ) + "</actionList></scpd>"
 
 
-def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=None, commit_delays=(), mappings=None):
+def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=None, commit_delays=(),
+          mappings=None, slow_queries=None, queried=None):
     requests = []
     if protocol == "nat-pmp":
         receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -105,6 +106,10 @@ def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=N
                     response = ""
                 elif action == "GetGenericPortMappingEntry":
                     index = int(values["NewPortMappingIndex"])
+                    if slow_queries is not None and slow_queries.is_set():
+                        Event().wait(0.2)
+                    if queried is not None:
+                        queried.set()
                     entries = list(mappings.values())
                     if index >= len(entries):
                         self.reply("<Envelope><Body><Fault><detail><UPnPError><errorCode>713</errorCode>"

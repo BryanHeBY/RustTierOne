@@ -4,7 +4,7 @@ use std::future::pending;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rusttier::{OutgoingPacket, is_global_underlay_address};
@@ -19,7 +19,8 @@ use super::underlay::UnderlayPolicy;
 use super::{Binding, Datagram, INTERFACE_POLL_INTERVAL, RESUME_DELAY, Underlay};
 use crate::metrics::Traffic;
 
-pub(super) const SOCKET_ID: i64 = -1;
+// The native core reserves -1 for an unspecified socket and UDP IDs start at 0.
+static NEXT_RELAY_SOCKET: AtomicI64 = AtomicI64::new(-2);
 const FALLBACK_AFTER: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -54,10 +55,9 @@ impl RelaySettings {
 
 pub(super) struct Relay {
     pub settings: RelaySettings,
-    pub id: i64,
     outgoing: mpsc::Sender<RelayDatagram>,
     activity: watch::Sender<Activity>,
-    active: watch::Receiver<bool>,
+    active: watch::Receiver<Option<i64>>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -106,7 +106,6 @@ impl Activity {
 }
 
 struct RelayInput {
-    id: i64,
     packets: mpsc::Sender<Datagram>,
     traffic: Arc<Traffic>,
 }
@@ -119,7 +118,6 @@ struct RelayDatagram {
 impl Relay {
     pub(super) fn start(
         settings: RelaySettings,
-        id: i64,
         incoming: mpsc::Sender<Datagram>,
         underlay: Underlay,
         traffic: Arc<Traffic>,
@@ -138,12 +136,11 @@ impl Relay {
             },
         );
         let (activity, observed) = watch::channel(activity);
-        let (connected, active) = watch::channel(false);
+        let (connected, active) = watch::channel(None);
         let task = settings.allowed.then(|| {
             tokio::spawn(run(
                 settings,
                 RelayInput {
-                    id,
                     packets: incoming,
                     traffic,
                 },
@@ -155,7 +152,6 @@ impl Relay {
         });
         Self {
             settings,
-            id,
             outgoing,
             activity,
             active,
@@ -164,7 +160,12 @@ impl Relay {
     }
 
     pub(super) fn active(&self) -> bool {
-        self.active.has_changed().is_ok() && *self.active.borrow()
+        self.socket().is_some()
+    }
+
+    pub(super) fn socket(&self) -> Option<i64> {
+        self.active.has_changed().ok()?;
+        *self.active.borrow()
     }
 
     pub(super) fn poll(&self, now: Instant, wall: SystemTime) -> bool {
@@ -229,7 +230,7 @@ async fn run(
     incoming: RelayInput,
     mut outgoing: mpsc::Receiver<RelayDatagram>,
     mut activity: watch::Receiver<Activity>,
-    connected: watch::Sender<bool>,
+    connected: watch::Sender<Option<i64>>,
     underlay: Underlay,
 ) {
     let mut policy = underlay.subscribe();
@@ -251,10 +252,12 @@ async fn run(
             let greeted = tokio::select! {
                 biased;
                 _ = policy.wait_for(excludes_relay) => continue,
+                _ = underlay.wait_for_binding_loss(binding.as_ref()) => continue,
                 result = timeout(WRITE_TIMEOUT, write_counted(&mut stream, &greeting, &incoming.traffic.tcp_sent)) => result,
             };
             if let Ok(Ok(())) = greeted {
-                connected.send_replace(true);
+                let id = NEXT_RELAY_SOCKET.fetch_sub(1, Ordering::Relaxed);
+                connected.send_replace(Some(id));
                 let (read, mut write) = stream.split();
                 let transmit_activity = activity.clone();
                 let send = async {
@@ -280,12 +283,13 @@ async fn run(
                 tokio::select! {
                     biased;
                     _ = policy.wait_for(excludes_relay) => {}
+                    _ = underlay.wait_for_binding_loss(binding.as_ref()) => {}
                     _ = wait_for_activity(&mut activity, settings.forced,
                             |activity| activity.last_direct.elapsed() < FALLBACK_AFTER) => {}
-                    _ = receive(read, &incoming) => {}
+                    _ = receive(read, &incoming, id) => {}
                     _ = send => {}
                 }
-                connected.send_replace(false);
+                connected.send_replace(None);
             }
         }
         sleep(RETRY_DELAY).await;
@@ -355,7 +359,11 @@ fn encode(packet: &RelayDatagram) -> Vec<u8> {
     record
 }
 
-async fn receive(mut reader: impl AsyncRead + Unpin, incoming: &RelayInput) -> io::Result<()> {
+async fn receive(
+    mut reader: impl AsyncRead + Unpin,
+    incoming: &RelayInput,
+    id: i64,
+) -> io::Result<()> {
     let mut record = Vec::new();
     loop {
         timeout(
@@ -367,7 +375,7 @@ async fn receive(mut reader: impl AsyncRead + Unpin, incoming: &RelayInput) -> i
             continue;
         };
         if let Ok(slot) = incoming.packets.try_reserve() {
-            slot.send(Datagram::owned(incoming.id, remote, data.to_vec()));
+            slot.send(Datagram::owned(id, remote, data.to_vec()));
         }
     }
 }
@@ -454,13 +462,12 @@ mod tests {
         let (_incoming, packets) = mpsc::channel(1);
         let (outgoing, mut queue) = mpsc::channel(1);
         let (activity, _) = watch::channel(Activity::new(Instant::now(), SystemTime::now()));
-        let (_connected, active) = watch::channel(false);
+        let (_connected, active) = watch::channel(None);
         let relay = Relay {
             settings: RelaySettings {
                 forced: true,
                 ..RelaySettings::default()
             },
-            id: SOCKET_ID,
             outgoing,
             activity,
             active,

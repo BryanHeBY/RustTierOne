@@ -94,7 +94,6 @@ impl TransportStatus {
         Self {
             relay: Arc::new(RwLock::new(relay::Relay::start(
                 relay,
-                -1,
                 mpsc::channel(1).0,
                 underlay.clone(),
                 Arc::clone(&traffic),

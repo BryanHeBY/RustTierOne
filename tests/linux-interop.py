@@ -1820,6 +1820,25 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
     def relay_connections():
         return run(*rust.prefix, "ss", "-Hnt", "state", "established", "dport", "=", ":443").stdout
 
+    def move_relay_source(previous, replacement):
+        run(*rust.prefix, "ip", "addr", "del", f"{previous}/24", "dev", "node-rust")
+        assign_underlay(rust.prefix, "node-rust", replacement)
+        def reconnected():
+            # ss can display device-bound sources as address%interface:port.
+            sources = {line.split()[-2].rsplit(":", 1)[0].split("%", 1)[0]
+                       for line in relay_connections().splitlines()}
+            return replacement in sources and previous not in sources and tunneled()
+
+        try:
+            until(f"relay TCP connection from {replacement}", reconnected)
+            until(f"overlay traffic through the relay at {replacement}",
+                  lambda: ping(rust, stock_addresses[4]), seconds=35)
+        except RuntimeError as error:
+            raise RuntimeError(f"{error}\nTCP sockets {relay_connections()}\n"
+                               f"Rust peers {rust.request('listpeers')}\n"
+                               f"Stock peers {stock.request('listpeers')}") from error
+        print(f"Relay reconnected from {replacement} and restored overlay traffic", flush=True)
+
     with (directory / "relay.log").open("w") as output:
         relay = subprocess.Popen([args.tcp_relay], stdout=output, stderr=subprocess.STDOUT)
     cleanup.callback(stop, relay)
@@ -1884,6 +1903,10 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
     assert_network_connectivity()
     print("Live address and interface exclusions closed the relay and allowed later recovery", flush=True)
 
+    move_relay_source("192.0.0.2", "192.0.0.22")
+    assert_network_connectivity()
+    move_relay_source("192.0.0.22", "192.0.0.2")
+
     update_relay({"forceTcpRelay": False, "allowTcpFallbackRelay": False,
                   "portMappingEnabled": False, "allowSecondaryPort": False})
     until("the previous TCP relay session closed", lambda: not relay_connections())
@@ -1930,6 +1953,8 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
         print("Automatic fallback gave UDP a new grace period after resume", flush=True)
     else:
         until("automatic TCP fallback after UDP was blocked", tunneled, seconds=95)
+    assert_network_connectivity()
+    move_relay_source("192.0.0.2", "192.0.0.22")
     assert_network_connectivity()
     print("With UDP blocked, automatic fallback carried traffic through the upstream proxy", flush=True)
 
@@ -2091,9 +2116,11 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     }}
     """)
     hold_renewals = Event()
+    slow_queries, queried = Event(), Event()
     igd_mappings = {}
     requests = mapping_gateway.start(cleanup, args.port_mapping, "10.249.20.1", external, public_port,
-                                     hold_renewals=hold_renewals, commit_delays=(0, 0.8, 2.2), mappings=igd_mappings)
+                                     hold_renewals=hold_renewals, commit_delays=(0, 0.8, 2.2), mappings=igd_mappings,
+                                     slow_queries=slow_queries, queried=queried)
     config = {"settings": {"secondaryPort": str(secondary), "tertiaryPort": str(tertiary),
                            "allowTcpFallbackRelay": False}}
     (rust.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
@@ -2220,17 +2247,23 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
 
         # The journal identifies the old target even when the host's address
         # and the port mapping protocol both change on the next start.
-        igd_mappings[public_port] = original
-        journal_path.write_text(json.dumps([confirmed]))
+        del igd_mappings[public_port]
+        delayed = {**confirmed, "confirmed": False, "requested_at": int(time.time())}
+        journal_path.write_text(json.dumps([delayed]))
         run(*rust.prefix, "ip", "addr", "del", local + "/24", "dev", "node-rust")
         run(*rust.prefix, "ip", "addr", "add", "10.249.20.3/24", "dev", "node-rust")
         run(*rust.prefix, "ip", "route", "replace", "default", "via", "10.249.20.1", "dev", "node-rust")
         with ExitStack() as pmp:
             pmp_requests = mapping_gateway.start(pmp, "nat-pmp", "10.249.20.1", external, public_port)
+            queried.clear()
             rust.start(cleanup, args.rusttier_one)
-            until("NAT-PMP and recovered UPnP cleanup after DHCP changed",
-                  lambda: any(lifetime for _, _, lifetime in pmp_requests)
-                  and public_port not in igd_mappings and mapped())
+            until("NAT-PMP and initial UPnP check after DHCP changed",
+                  lambda: queried.is_set() and mapped())
+            igd_mappings[public_port] = original
+            until("old UPnP mapping that appeared after the initial check",
+                  lambda: public_port not in igd_mappings and mapped(), seconds=30)
+            if any(lifetime == 0 for _, _, lifetime in pmp_requests):
+                raise RuntimeError("recovering the old mapping interrupted NAT-PMP")
             stop(rust.process)
 
         # A complete, empty gateway table can retire an entire legacy journal.
@@ -2242,6 +2275,28 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
         if len(current) != 1 or current[0]["local"] != f"10.249.20.3:{tertiary}":
             raise RuntimeError("absent history remained in the UPnP journal")
         stop(rust.process)
+
+        # A full journal for an unrelated gateway leaves quota for this one.
+        other_gateway = [{**legacy, "gateway": "10.249.21.1:12345", "external": 44000 + index,
+                          "confirmed": False, "requested_at": 0}
+                         for index in range(64)]
+        journal_path.write_text(json.dumps(other_gateway))
+        rust.start(cleanup, args.rusttier_one)
+        until("an UPnP allocation with a different gateway's journal full", mapped)
+        active = igd_mappings[public_port]
+        foreign_entries = {
+            port: {**foreign, "NewExternalPort": str(port)}
+            for port in range(45000, 45008)
+        }
+        igd_mappings.clear()
+        igd_mappings.update({public_port: active, **foreign_entries})
+        slow_queries.set()
+        stop(rust.process)
+        slow_queries.clear()
+        if igd_mappings != foreign_entries:
+            raise RuntimeError("shutdown failed to retire the early match in the slow gateway table")
+        if json.loads(journal_path.read_bytes()) != other_gateway:
+            raise RuntimeError("shutdown changed journal entries belonging to the other gateway")
     print("The gateway received mapping removal after a live settings change and after shutdown", flush=True)
 
 
@@ -4249,6 +4304,29 @@ def test_local_reload(rust, stock, peer_id, local, alias, remote, overlay):
         raise RuntimeError("the API update did not preserve the external edit")
     verify_wire_mtu(rust, stock, "node-rust", remote, overlay, "880")
 
+    busy_port = "12993"
+    hold = subprocess.Popen([*rust.prefix, sys.executable, "-c", """
+import signal, socket, sys
+address, port = sys.argv[1:]
+with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.bind((address, int(port)))
+    print("ready", flush=True)
+    signal.pause()
+""", alias, busy_port], stdout=subprocess.PIPE, text=True)
+    try:
+        with hold.stdout as output:
+            if not select.select([output], [], [], 5)[0] or output.readline() != "ready\n":
+                raise RuntimeError("could not reserve the secondary port on the allowed source")
+        patch({"bind": [alias], "allowSecondaryPort": True, "secondaryPort": busy_port})
+        until("excluded source retired despite the conflicting new port", lambda: listening() == {extra})
+    finally:
+        stop(hold)
+    until("secondary port takes effect when it becomes available",
+          lambda: listening() == {extra, f"{alias}/{busy_port}"})
+    until("traffic over the only permitted source", lambda: ping(rust, overlay))
+    replace_file(config)
+    until("original source policy restored", lambda: listening() == {original, extra})
+
     replace_file({"physical": {"not-a-prefix": {"mtu": 900}}, "settings": {"bind": [alias]}})
     until("invalid local config rejected", lambda: "kept the active local.conf settings" in (
         rust.home / "daemon.log"
@@ -4264,6 +4342,7 @@ def test_local_reload(rust, stock, peer_id, local, alias, remote, overlay):
     until("live metrics disabled", lambda: not metrics())
     if read_config() != config:
         raise RuntimeError("the daemon did not load the corrected config")
+    until("traffic after blacklisting the alternative source", lambda: ping(rust, overlay), seconds=45)
     verify_wire_mtu(rust, stock, "node-rust", remote, overlay, "1432")
 
     def trust_id():

@@ -78,7 +78,6 @@ impl Interfaces {
         let traffic = Arc::<Traffic>::default();
         let relay = Arc::new(RwLock::new(relay::Relay::start(
             options.relay,
-            relay::SOCKET_ID,
             incoming.clone(),
             underlay.clone(),
             traffic.clone(),
@@ -141,7 +140,8 @@ impl Interfaces {
         let mut recovery = SecondaryRecovery::new(Instant::now());
         let mut policy = self.underlay.subscribe();
         let mut published = None;
-        let mut advertised_sockets = self.socket_ids();
+        let mut advertised_sockets = self.socket_ids(None);
+        let mut previous_relay = None;
         let mut last_error = None;
         let mut routes = None;
         let (mapper, mut mapping) = nat::Mapper::new(identity, mapping_journal);
@@ -174,6 +174,7 @@ impl Interfaces {
             };
             if let Some((change, periodic)) = change {
                 self.invalidate(&change).await;
+                self.underlay.interfaces_changed();
                 let was_automatic = self.options.automatic_secondary();
                 let mut result = self.apply_requested();
                 let automatic = self.options.automatic_secondary();
@@ -229,18 +230,30 @@ impl Interfaces {
                 .into_iter()
                 .chain(status.listening.iter().copied())
                 .collect();
-            let sockets = self.socket_ids();
+            let relay_socket = self.relay.read().unwrap().socket();
+            let sockets = self.socket_ids(relay_socket);
             let retired: Vec<_> = advertised_sockets.difference(&sockets).copied().collect();
             advertised_sockets = sockets;
-            if policy_changed || published.as_ref() != Some(&current) || !retired.is_empty() {
+            if policy_changed
+                || previous_relay != relay_socket
+                || published.as_ref() != Some(&current)
+                || !retired.is_empty()
+            {
+                let mut endpoints = current.clone();
+                if relay_socket.is_some() {
+                    // Loopback signals IPv4 reachability for peer reprobes
+                    // without advertising the proxy as a local endpoint.
+                    endpoints.push((std::net::Ipv4Addr::LOCALHOST, 0).into());
+                }
                 if node
-                    .update_wire_endpoints(current.clone(), retired)
+                    .update_wire_endpoints(endpoints, retired)
                     .await
                     .is_err()
                 {
                     break;
                 }
                 published = Some(current);
+                previous_relay = relay_socket;
             }
             self.published.send_if_modified(|previous| {
                 if *previous == status {
@@ -262,7 +275,14 @@ impl Interfaces {
         let reusable = self
             .ports
             .active(self.options.relay.forced && !next.relay.forced);
-        let ports = reusable.reconfigure(next.ports)?;
+        let reconfigure = reusable.reconfigure(next.ports);
+        let ports = match reconfigure {
+            Ok(ports) => ports,
+            Err(error) => {
+                let _ = self.refresh(self.ports, self.options.relay.forced, false);
+                return Err(error);
+            }
+        };
         let handle = self.relay.clone();
         let mut relay = handle.write().unwrap();
         let strict = self.ports != ports || self.options.relay.forced;
@@ -270,7 +290,6 @@ impl Interfaces {
         if next.relay != self.options.relay {
             *relay = relay::Relay::start(
                 next.relay,
-                relay.id - 1,
                 self.incoming.clone(),
                 self.underlay.clone(),
                 self.traffic.clone(),
@@ -358,13 +377,14 @@ impl Interfaces {
             .collect()
     }
 
-    fn socket_ids(&self) -> BTreeSet<i64> {
+    fn socket_ids(&self, relay_socket: Option<i64>) -> BTreeSet<i64> {
         self.bindings
             .read()
             .unwrap()
             .entries()
             .values()
             .map(|binding| binding.id)
+            .chain(relay_socket)
             .collect()
     }
 
@@ -386,11 +406,21 @@ impl Interfaces {
             self.bindings.write().unwrap().edit(HashMap::clear);
             return Ok(());
         }
-        let candidates = self.underlay.bindings()?;
+        let candidates = match self.underlay.bindings() {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                let policy = self.underlay.policy();
+                self.bindings.write().unwrap().edit(|bindings| {
+                    bindings.retain(|binding, _| policy.retains_binding(&binding.site));
+                });
+                return Err(error);
+            }
+        };
         self.bindings.write().unwrap().edit(|bindings| {
-            bindings.retain(|_, socket| !socket.reader.is_finished());
-            // Stage replacements before retiring any usable sockets. A failed strict
-            // rebind must leave the previous bindings available to the node.
+            bindings.retain(|binding, socket| {
+                !socket.reader.is_finished() && candidates.contains(&binding.site)
+            });
+            // Keep allowed sockets on the old ports if replacements cannot bind.
             let mut staged = HashMap::new();
             let mut failures = HashMap::new();
             for binding in candidates.iter().flat_map(|site| {
@@ -436,9 +466,7 @@ impl Interfaces {
                     }
                 }
             }
-            bindings.retain(|binding, _| {
-                candidates.contains(&binding.site) && ports.all().any(|port| port == binding.port)
-            });
+            bindings.retain(|binding, _| ports.all().any(|port| port == binding.port));
             for (binding, socket) in staged {
                 let socket = Arc::new(socket);
                 let id = self.next_socket;

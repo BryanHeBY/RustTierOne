@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::metrics::Traffic;
 
-use super::{Binding, SharedRelay, Underlay, relay};
+use super::{Binding, SharedRelay, Underlay};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct SocketBinding {
@@ -187,12 +187,17 @@ impl WireTransport for LinuxTransport {
                 // The shared queue may still contain packets from retired sockets
                 // or a relay generation superseded by a live reconfiguration.
                 if id < 0 {
-                    if !relay.settings.allowed || id != relay.id {
+                    if relay.socket() != Some(id) {
                         continue;
                     }
-                    relay::SOCKET_ID
+                    id
                 } else {
-                    if relay.forced() || !self.bindings.read().unwrap().by_id.contains_key(&id) {
+                    let bindings = self.bindings.read().unwrap();
+                    if relay.forced()
+                        || !bindings.by_id(id).is_some_and(|(binding, _)| {
+                            self.underlay.policy().retains_binding(&binding.site)
+                        })
+                    {
                         continue;
                     }
                     relay.record_direct(remote, length);
@@ -216,25 +221,31 @@ impl WireTransport for LinuxTransport {
         }
         let (relayed, selected, candidates) = {
             let relay = self.relay.read().unwrap();
+            if packet.socket < -1 && relay.socket() != Some(packet.socket) {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
             let relayed = relay.enqueue(&packet);
             if relay.forced() {
                 return relayed;
             }
             let bindings = self.bindings.read().unwrap();
-            let matches_family =
-                |binding: &SocketBinding| binding.site.address.is_ipv4() == packet.remote.is_ipv4();
-            if packet.socket == -1 {
+            let policy = self.underlay.policy();
+            let can_send = |binding: &SocketBinding| {
+                binding.site.address.is_ipv4() == packet.remote.is_ipv4()
+                    && policy.retains_binding(&binding.site)
+            };
+            if packet.socket < 0 {
                 let candidates: Vec<_> = bindings
                     .entries()
                     .iter()
-                    .filter(|(binding, _)| matches_family(binding))
+                    .filter(|(binding, _)| can_send(binding))
                     .map(|(_, socket)| socket.socket.clone())
                     .collect();
                 (relayed, None, candidates)
             } else {
                 let selected = bindings
                     .by_id(packet.socket)
-                    .filter(|(binding, _)| matches_family(binding))
+                    .filter(|(binding, _)| can_send(binding))
                     .map(|(_, socket)| socket.socket.clone());
                 (relayed, selected, Vec::new())
             }
@@ -254,8 +265,9 @@ impl WireTransport for LinuxTransport {
         if relayed.is_ok() { Ok(()) } else { result }
     }
 
-    fn allow_path(&self, peer: Option<NodeId>, _socket: i64, remote: SocketAddr) -> bool {
-        self.underlay.allows_peer(peer, remote.ip())
+    fn allow_path(&self, peer: Option<NodeId>, socket: i64, remote: SocketAddr) -> bool {
+        (socket >= -1 || self.relay.read().unwrap().socket() == Some(socket))
+            && self.underlay.allows_peer(peer, remote.ip())
     }
 
     fn path_hint(&self, peer: NodeId, family: PathFamily) -> Option<SocketAddr> {

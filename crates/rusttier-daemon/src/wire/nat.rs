@@ -1,6 +1,6 @@
 //! Acquire, refresh, and release external UDP port mappings through NAT-PMP or UPnP.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
 
 const REQUESTED_LEASE: u32 = 600;
@@ -29,6 +29,9 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 const PERMANENT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
 const UNCONFIRMED_WINDOW: Duration = Duration::from_secs(60);
 const MAX_JOURNAL_BYTES: u64 = 128 * 1024;
+const MAX_GATEWAY_REQUESTS: usize = 64;
+const MAX_JOURNAL_REQUESTS: usize = 256;
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_PORT_CANDIDATES: u16 = 60;
 const NAT_PMP_PORT: u16 = 5351;
 
@@ -123,12 +126,35 @@ async fn run_target(
 ) {
     let mut lease: Option<Lease> = None;
     let mut pending_permanent = None;
-    let mut delay = Duration::ZERO;
+    let mut next_renewal = Instant::now();
+    let mut next_recovery = next_renewal + RECOVERY_INTERVAL;
+    let mut recovery = JoinSet::new();
     loop {
+        let recover = lease.as_ref().is_some_and(|lease| {
+            matches!(lease.protocol, ProtocolLease::NatPmp(_)) && journal.has_requests()
+        });
         tokio::select! {
             biased;
             _ = requested.changed() => break,
-            _ = sleep(delay) => {}
+            _ = tokio::time::sleep_until(next_renewal) => {}
+            _ = tokio::time::sleep_until(next_recovery), if recover => {
+                if recovery.is_empty() {
+                    let target = target.clone();
+                    recovery.spawn(async move { discover_upnp(&target).await });
+                }
+                next_recovery = Instant::now() + RECOVERY_INTERVAL;
+                continue;
+            }
+            result = recovery.join_next(), if !recovery.is_empty() => {
+                if recover && let Some(Ok(Some(gateway))) = result {
+                    tokio::select! {
+                        biased;
+                        _ = requested.changed() => break,
+                        _ = recover_permanent(&gateway, journal) => {}
+                    }
+                }
+                continue;
+            }
         }
         if lease
             .as_ref()
@@ -164,13 +190,14 @@ async fn run_target(
                     expiry: lease.expiry,
                 }));
             }
-            delay = if matches!(updated, Ok(true)) {
-                remaining / 2
-            } else {
-                RETRY_DELAY.min(remaining)
-            };
+            next_renewal = Instant::now()
+                + if matches!(updated, Ok(true)) {
+                    remaining / 2
+                } else {
+                    RETRY_DELAY.min(remaining)
+                };
         } else {
-            delay = RETRY_DELAY;
+            next_renewal = Instant::now() + RETRY_DELAY;
         }
     }
     published.send_replace(None);
@@ -251,21 +278,31 @@ fn unix_seconds() -> u64 {
         .as_secs()
 }
 
-async fn port_table(gateway: &Gateway<Tokio>) -> Option<HashMap<u16, PortMappingEntry>> {
-    let mut table = HashMap::new();
+// Confirm absence only after reaching the end of the gateway's table. Entries
+// found before a timeout are usable without querying unrelated ports.
+async fn find_ports(
+    gateway: &Gateway<Tokio>,
+    ports: &HashSet<u16>,
+    found: &mut HashMap<u16, PortMappingEntry>,
+) -> bool {
     for index in 0..1024 {
         match gateway.get_generic_port_mapping_entry(index).await {
             Ok(entry)
-                if entry.remote_host.is_empty() && entry.protocol == PortMappingProtocol::UDP =>
+                if entry.remote_host.is_empty()
+                    && entry.protocol == PortMappingProtocol::UDP
+                    && ports.contains(&entry.external_port) =>
             {
-                table.insert(entry.external_port, entry);
+                found.insert(entry.external_port, entry);
+                if found.len() == ports.len() {
+                    return true;
+                }
             }
             Ok(_) => {}
-            Err(GetGenericPortMappingEntryError::SpecifiedArrayIndexInvalid) => return Some(table),
-            Err(_) => return None,
+            Err(GetGenericPortMappingEntryError::SpecifiedArrayIndexInvalid) => return true,
+            Err(_) => return false,
         }
     }
-    None
+    false
 }
 
 #[derive(PartialEq, Eq)]
@@ -278,12 +315,17 @@ enum Removal {
 
 async fn remove_owned(
     gateway: &Gateway<Tokio>,
-    table: &HashMap<u16, PortMappingEntry>,
+    entry: Option<&PortMappingEntry>,
+    finished_search: bool,
     mapping: &PermanentMapping,
     permanent: bool,
 ) -> Removal {
-    let Some(entry) = table.get(&mapping.external) else {
-        return Removal::Absent;
+    let Some(entry) = entry else {
+        return if finished_search {
+            Removal::Absent
+        } else {
+            Removal::Unavailable
+        };
     };
     if !mapping.owns(entry, permanent) {
         return Removal::Foreign;
@@ -331,6 +373,12 @@ impl Journal {
         Ok(())
     }
 
+    fn has_requests(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| !pending.is_empty())
+    }
+
     async fn change(&mut self, update: impl FnOnce(&mut Vec<PermanentMapping>)) -> io::Result<()> {
         self.settle().await?;
         let mut pending = self
@@ -338,7 +386,20 @@ impl Journal {
             .clone()
             .ok_or_else(|| io::Error::other("invalid UPnP recovery journal"))?;
         update(&mut pending);
-        if pending.len() > 64 {
+        let mut per_gateway = HashMap::new();
+        if pending.len() > MAX_JOURNAL_REQUESTS
+            || pending.iter().any(|entry| {
+                let count = per_gateway
+                    .entry((
+                        entry.gateway,
+                        entry.control.as_str(),
+                        entry.service.as_str(),
+                    ))
+                    .or_insert(0);
+                *count += 1;
+                *count > MAX_GATEWAY_REQUESTS
+            })
+        {
             return Err(io::Error::other(
                 "too many unconfirmed permanent UPnP mappings",
             ));
@@ -400,18 +461,34 @@ fn read_journal(path: &Path) -> io::Result<Vec<PermanentMapping>> {
 
 async fn recover_permanent(gateway: &Gateway<Tokio>, journal: &mut Journal) {
     let saved = journal.pending.clone().unwrap_or_default();
-    if !saved.iter().any(|mapping| mapping.matches_gateway(gateway)) {
+    let saved: Vec<_> = saved
+        .iter()
+        .filter(|mapping| mapping.matches_gateway(gateway))
+        .collect();
+    if saved.is_empty() {
         return;
     }
+    let ports = saved.iter().map(|mapping| mapping.external).collect();
+    let mut found = HashMap::new();
+    let finished_search = matches!(
+        timeout(RELEASE_TIMEOUT, find_ports(gateway, &ports, &mut found)).await,
+        Ok(true)
+    );
     let mut retired = Vec::new();
     let _ = timeout(RELEASE_TIMEOUT, async {
-        if let Some(entries) = port_table(gateway).await {
-            for mapping in saved.iter().filter(|entry| entry.matches_gateway(gateway)) {
-                match remove_owned(gateway, &entries, mapping, true).await {
-                    Removal::Removed | Removal::Foreign => retired.push(mapping),
-                    Removal::Absent if !mapping.may_still_commit() => retired.push(mapping),
-                    _ => {}
-                }
+        for mapping in saved {
+            match remove_owned(
+                gateway,
+                found.get(&mapping.external),
+                finished_search,
+                mapping,
+                true,
+            )
+            .await
+            {
+                Removal::Removed | Removal::Foreign => retired.push(mapping),
+                Removal::Absent if !mapping.may_still_commit() => retired.push(mapping),
+                _ => {}
             }
         }
     })
@@ -430,12 +507,20 @@ async fn cleanup_permanent(
     mapping: &PermanentMapping,
     journal: &mut Journal,
 ) {
+    let ports = HashSet::from([mapping.external]);
     let removed = timeout(PERMANENT_CLEANUP_TIMEOUT, async {
         loop {
-            let Some(entries) = port_table(gateway).await else {
-                break false;
-            };
-            match remove_owned(gateway, &entries, mapping, true).await {
+            let mut found = HashMap::new();
+            let complete = find_ports(gateway, &ports, &mut found).await;
+            match remove_owned(
+                gateway,
+                found.get(&mapping.external),
+                complete,
+                mapping,
+                true,
+            )
+            .await
+            {
                 Removal::Removed | Removal::Foreign => break true,
                 Removal::Absent if mapping.may_still_commit() => {
                     sleep(Duration::from_millis(100)).await
@@ -569,11 +654,7 @@ impl Lease {
         journal: &mut Journal,
         pending_permanent: &mut Option<(Gateway<Tokio>, PermanentMapping)>,
     ) -> Option<Self> {
-        let gateway = if journal
-            .pending
-            .as_ref()
-            .is_some_and(|pending| !pending.is_empty())
-        {
+        let gateway = if journal.has_requests() {
             // Reconcile previous UPnP requests even when NAT-PMP now works or
             // the local DHCP address changed since the request was recorded.
             let (pmp, gateway) = tokio::join!(discover_pmp(target), discover_upnp(target));
@@ -696,13 +777,20 @@ impl Lease {
                 .await
                 .is_ok(),
             ProtocolLease::Upnp { gateway, lifetime } => {
-                let Some(entries) = port_table(&gateway).await else {
-                    return false;
-                };
                 let mapping = self.permanent.unwrap_or_else(|| {
                     PermanentMapping::new(&gateway, target.local, self.address.port(), description)
                 });
-                remove_owned(&gateway, &entries, &mapping, lifetime == 0).await
+                let mut found = HashMap::new();
+                let complete =
+                    find_ports(&gateway, &HashSet::from([mapping.external]), &mut found).await;
+                remove_owned(
+                    &gateway,
+                    found.get(&mapping.external),
+                    complete,
+                    &mapping,
+                    lifetime == 0,
+                )
+                .await
                     != Removal::Unavailable
             }
         }

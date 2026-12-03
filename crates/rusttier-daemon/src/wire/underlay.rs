@@ -69,10 +69,14 @@ impl UnderlayPolicy {
     pub(super) fn allows_relay(&self, remote: SocketAddr, binding: Option<&Binding>) -> bool {
         self.allows_address(remote.ip())
             && match binding {
-                Some(binding) => self.allows_binding(&binding.name, binding.address, 0),
+                Some(binding) => self.retains_binding(binding),
                 // Loopback relays use the kernel's local route without an explicit bind.
                 None => !self.blocks_interface("lo"),
             }
+    }
+
+    pub(super) fn retains_binding(&self, binding: &Binding) -> bool {
+        self.allows_binding(&binding.name, binding.address, 0)
     }
 
     pub(super) fn allows_peer(&self, node: Option<NodeId>, address: IpAddr) -> bool {
@@ -137,6 +141,7 @@ impl UnderlayPolicy {
 #[derive(Clone)]
 pub(crate) struct Underlay {
     policy: Arc<watch::Sender<UnderlayPolicy>>,
+    interface_events: Arc<watch::Sender<()>>,
     taps: TapStates,
 }
 
@@ -144,6 +149,7 @@ impl Underlay {
     pub fn new(policy: UnderlayPolicy, taps: TapStates) -> Self {
         Self {
             policy: Arc::new(watch::Sender::new(policy)),
+            interface_events: Arc::new(watch::Sender::new(())),
             taps,
         }
     }
@@ -164,6 +170,28 @@ impl Underlay {
 
     pub fn subscribe(&self) -> watch::Receiver<UnderlayPolicy> {
         self.policy.subscribe()
+    }
+
+    pub(super) fn interfaces_changed(&self) {
+        self.interface_events.send_replace(());
+    }
+
+    pub(super) async fn wait_for_binding_loss(&self, binding: Option<&Binding>) {
+        let Some(binding) = binding else {
+            return std::future::pending().await;
+        };
+        let mut events = self.interface_events.subscribe();
+        loop {
+            if self
+                .bindings()
+                .is_ok_and(|bindings| !bindings.contains(binding))
+            {
+                return;
+            }
+            if events.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     pub(super) fn allows_peer(&self, node: Option<NodeId>, address: IpAddr) -> bool {
