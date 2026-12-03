@@ -10,6 +10,9 @@ use std::time::SystemTime;
 
 use rusttier_sys as ffi;
 
+pub(crate) mod directory_watch;
+use directory_watch::{StateDirectoryWatch, is_state_alias};
+
 /// State objects handled by the host, independent of their storage backend.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum StateKey {
@@ -84,6 +87,7 @@ pub struct DirectoryStateStore {
 struct AliasIndex {
     version: (u64, u64, i64, i64, i64, i64),
     paths: HashMap<String, Vec<PathBuf>>,
+    watch: Option<StateDirectoryWatch>,
 }
 
 impl DirectoryStateStore {
@@ -295,20 +299,24 @@ impl DirectoryStateStore {
             metadata.ctime(),
             metadata.ctime_nsec(),
         );
-        if refresh
-            || aliases
-                .get(directory)
-                .is_none_or(|index| index.version != version)
-        {
+        let changed = aliases.get_mut(directory).is_none_or(|index| {
+            if let Some(watch) = &mut index.watch {
+                !watch.watches(directory)
+                    || watch
+                        .changed(|name| is_state_alias(name, suffix.as_bytes()))
+                        .unwrap_or(true)
+            } else {
+                index.version != version
+            }
+        });
+        if refresh || changed {
+            let watch = StateDirectoryWatch::new(directory).ok();
             let mut paths = HashMap::<String, Vec<PathBuf>>::new();
             for entry in fs::read_dir(directory)? {
                 let entry = entry?;
                 let filename = entry.file_name();
                 if let Some(name) = filename.to_str()
-                    && let Some(stem) = name.strip_suffix(suffix)
-                    && stem.len() == 16
-                    && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    && stem.bytes().any(|byte| byte.is_ascii_uppercase())
+                    && is_state_alias(name.as_bytes(), suffix.as_bytes())
                 {
                     let kind = entry.file_type()?;
                     if kind.is_file() || kind.is_symlink() {
@@ -322,7 +330,14 @@ impl DirectoryStateStore {
             for paths in paths.values_mut() {
                 paths.sort_unstable();
             }
-            aliases.insert(directory.to_owned(), AliasIndex { version, paths });
+            aliases.insert(
+                directory.to_owned(),
+                AliasIndex {
+                    version,
+                    paths,
+                    watch,
+                },
+            );
         }
         let name = canonical
             .file_name()

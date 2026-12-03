@@ -176,6 +176,18 @@ async fn control_serializes_settings_updates_and_reports_write_errors() {
         serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),
         expected
     );
+    let limit = crate::config::LocalConfig::MAX_FILE_BYTES as usize;
+    let near_limit = format!("{{\"extension\":\"{}\"}}", "a".repeat(limit - 128));
+    fs::write(&file, near_limit).unwrap();
+    assert_eq!(call(&app, "POST", path, secondary).await.0, StatusCode::OK);
+    crate::config::LocalConfig::load(dir.path(), None).unwrap();
+    let saved = fs::read(&file).unwrap();
+    let oversize = json!({"padding": "a".repeat(128)}).to_string();
+    assert_eq!(
+        call(&app, "POST", path, &oversize).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE,
+    );
+    assert_eq!(fs::read(&file).unwrap(), saved);
     runtime.shutdown().await.unwrap();
 }
 

@@ -93,6 +93,9 @@ async fn network_snapshot(control: &Control, id: u64) -> Result {
 }
 
 fn policy_error(error: std::io::Error) -> StatusCode {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return StatusCode::CONFLICT;
+    }
     eprintln!("rusttier-one could not persist network settings: {error}");
     StatusCode::INTERNAL_SERVER_ERROR
 }

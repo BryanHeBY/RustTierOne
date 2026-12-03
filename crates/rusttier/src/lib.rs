@@ -60,6 +60,8 @@ pub use runtime::{
     FramePort, FrameSender, NodeHandle, NodeRuntime, OwnedFrame, ReceivedFrame, RuntimeError,
     RuntimeEvent,
 };
+#[doc(hidden)]
+pub use state::directory_watch::{StateDirectoryWatch, is_state_alias};
 pub use state::{DirectoryStateStore, StateKey, StateStore};
 pub use transport::{IncomingPacket, OutgoingPacket, UdpTransport, WireTransport, receive_udp};
 

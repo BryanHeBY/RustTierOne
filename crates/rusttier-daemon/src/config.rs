@@ -178,6 +178,8 @@ fn deserialize_optional_config_bool<'de, D: Deserializer<'de>>(
 }
 
 impl LocalConfig {
+    pub const MAX_FILE_BYTES: u64 = rusttier_cli::MAX_LOCAL_CONFIG_BYTES;
+
     pub fn from_source(source: Map<String, Value>) -> io::Result<Self> {
         serde_json::from_value(Value::Object(source))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
@@ -187,12 +189,12 @@ impl LocalConfig {
         home: &Path,
         previous: Option<&Map<String, Value>>,
     ) -> io::Result<(Self, Map<String, Value>)> {
-        let data = match crate::credentials::read_config(&home.join("local.conf"), 4 * 1024 * 1024)
-        {
-            Ok(data) => data,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-        };
+        let data =
+            match crate::credentials::read_config(&home.join("local.conf"), Self::MAX_FILE_BYTES) {
+                Ok(data) => data,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => return Err(error),
+            };
         let source = if data.is_empty() {
             previous.cloned().unwrap_or_default()
         } else {

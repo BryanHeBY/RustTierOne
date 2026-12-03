@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ipnet::IpNet;
-use rusttier::{AddressScope, address_scope};
+use rusttier::{AddressScope, StateDirectoryWatch, address_scope, is_state_alias};
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -228,6 +228,7 @@ pub struct NetworkPolicies {
 struct PolicyFiles {
     version: Option<FileVersion>,
     paths: HashMap<u64, Vec<PathBuf>>,
+    watch: Option<StateDirectoryWatch>,
 }
 
 impl NetworkPolicies {
@@ -235,6 +236,7 @@ impl NetworkPolicies {
         let directory = state.join("networks.d");
         let mut policies = HashMap::new();
         let version = FileVersion::read(&directory)?;
+        let watch = StateDirectoryWatch::new(&directory).ok();
         let paths = saved_policy_paths(&directory)?;
         for (&id, paths) in &paths {
             let path = &paths[0];
@@ -251,9 +253,14 @@ impl NetworkPolicies {
             });
             policies.insert(id, watch::Sender::new(policy));
         }
+        let paths = aliases_only(&directory, paths);
         Ok(Self {
             directory: Arc::new(directory),
-            files: Arc::new(Mutex::new(PolicyFiles { version, paths })),
+            files: Arc::new(Mutex::new(PolicyFiles {
+                version,
+                paths,
+                watch,
+            })),
             policies: Arc::new(Mutex::new(policies)),
         })
     }
@@ -261,8 +268,17 @@ impl NetworkPolicies {
     fn files_for(&self, network: u64, refresh: bool) -> io::Result<Vec<PathBuf>> {
         let mut files = self.files.lock().unwrap();
         let version = FileVersion::read(&self.directory)?;
-        if refresh || files.version != version {
-            files.paths = saved_policy_paths(&self.directory)?;
+        let changed = if let Some(watch) = &mut files.watch {
+            !watch.watches(&self.directory)
+                || watch
+                    .changed(|name| is_state_alias(name, b".local.conf"))
+                    .unwrap_or(true)
+        } else {
+            files.version != version
+        };
+        if refresh || changed {
+            files.watch = StateDirectoryWatch::new(&self.directory).ok();
+            files.paths = aliases_only(&self.directory, saved_policy_paths(&self.directory)?);
             files.version = version;
         }
         Ok(files.paths.get(&network).cloned().unwrap_or_default())
@@ -293,7 +309,16 @@ impl NetworkPolicies {
         let previous = self.get(network);
         let path = policy_path(&self.directory, network);
         let files = self.files_for(network, false)?;
-        let source = files.first().unwrap_or(&path);
+        let version = FileVersion::read(&path)?;
+        let source = if version.is_some() {
+            &path
+        } else {
+            files.first().unwrap_or(&path)
+        };
+        let alias_versions = files
+            .iter()
+            .map(|file| FileVersion::read(file))
+            .collect::<io::Result<Vec<_>>>()?;
         let current = match read_policy(source) {
             Ok(policy) => policy,
             Err(error) if error.kind() == io::ErrorKind::NotFound && files.is_empty() => {
@@ -308,13 +333,37 @@ impl NetworkPolicies {
         next.global = update.allow_global.unwrap_or(current.global);
         next.default_route = update.allow_default.unwrap_or(current.default_route);
         next.dns = update.allow_dns.unwrap_or(current.dns);
-        if next != current || source != &path {
+        let staging = if next != current || source != &path {
             ensure_state_subdirectory(&self.directory)?;
-            crate::credentials::write_private(&path, next.serialize().as_bytes())?;
+            Some(crate::credentials::stage_private(
+                &path,
+                next.serialize().as_bytes(),
+            )?)
+        } else {
+            None
+        };
+        if staging.is_some() || !files.is_empty() {
+            let observed = self.files_for(network, false)?;
+            if observed != files
+                || FileVersion::read(&path)? != version
+                || observed
+                    .iter()
+                    .map(|file| FileVersion::read(file))
+                    .collect::<io::Result<Vec<_>>>()?
+                    != alias_versions
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "network policy changed during the update",
+                ));
+            }
         }
-        if files.iter().any(|file| file != &path) {
-            let alternates = files.into_iter().filter(|file| file != &path);
-            remove_policy_files(&self.directory, alternates, Some(&path))?;
+        if let Some(staging) = staging {
+            staging.persist(&path)?;
+            fs::File::open(self.directory.as_path())?.sync_all()?;
+        }
+        if !files.is_empty() {
+            remove_policy_files(&self.directory, files, Some(&path))?;
         }
         if next != previous {
             self.policies
@@ -331,7 +380,10 @@ impl NetworkPolicies {
         // Remove fallback names before the preferred file.
         remove_policy_files(
             &self.directory,
-            self.files_for(network, true)?.into_iter().rev(),
+            self.files_for(network, true)?
+                .into_iter()
+                .rev()
+                .chain([policy_path(&self.directory, network)]),
             None,
         )?;
         let mut policies = self.policies.lock().unwrap();
@@ -353,9 +405,43 @@ impl NetworkPolicies {
     }
 }
 
+fn aliases_only(
+    directory: &Path,
+    mut paths: HashMap<u64, Vec<PathBuf>>,
+) -> HashMap<u64, Vec<PathBuf>> {
+    paths.retain(|&id, entries| {
+        let canonical = policy_path(directory, id);
+        entries.retain(|entry| entry != &canonical);
+        !entries.is_empty()
+    });
+    paths
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notices_an_alternate_added_after_indexing_an_existing_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join("networks.d");
+        fs::create_dir(&directory).unwrap();
+        let policies = NetworkPolicies::open(home.path()).unwrap();
+        let id = 0x0123456789abcdef;
+        let alternate = directory.join("0123456789ABCDEF.local.conf");
+        fs::write(&alternate, "allowDNS=1\n").unwrap();
+        policies
+            .update(
+                id,
+                PolicyUpdate {
+                    allow_global: Some(true),
+                    ..PolicyUpdate::default()
+                },
+            )
+            .unwrap();
+        let saved = read_policy(&policy_path(&directory, id)).unwrap();
+        assert!(saved.global && saved.dns);
+    }
 
     #[test]
     fn policy_updates_merge_on_disk_edits_after_open() {

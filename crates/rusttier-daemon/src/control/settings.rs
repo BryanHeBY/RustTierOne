@@ -132,6 +132,9 @@ async fn persist_settings(control: Control, mut changes: Map<String, Value>) -> 
         LiveSettings::parse(&parsed, &control.home_dir, control.bind_override)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         let bytes = serde_json::to_vec_pretty(&config).map_err(config_error)?;
+        if bytes.len() as u64 > LocalConfig::MAX_FILE_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
         let directory = fs::File::open(control.home_dir.as_path()).map_err(config_error)?;
         let staging = crate::credentials::stage_private(&path, &bytes).map_err(config_error)?;
         if FileVersion::read(&path).map_err(config_error)? != version {
