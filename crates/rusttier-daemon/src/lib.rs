@@ -212,10 +212,7 @@ async fn run(
             stop.send_replace(true);
             match tokio::time::timeout(lifecycle::SHUTDOWN_TIMEOUT, daemon).await {
                 Ok(result) => result,
-                Err(_) => {
-                    eprintln!("rusttier-one shutdown timed out");
-                    Ok(())
-                }
+                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "shutdown timed out").into()),
             }
         }
     }

@@ -110,16 +110,19 @@ async fn run_target(
                 let _ = timeout(RELEASE_TIMEOUT, expired.release(target)).await;
             }
         }
-        let updated = timeout(DISCOVERY_TIMEOUT, async {
-            match &mut lease {
-                Some(lease) => lease.renew(target, description).await,
-                None => {
-                    lease = Lease::discover(target, description).await;
-                    lease.is_some()
+        let updated = tokio::select! {
+            biased;
+            _ = requested.changed() => break,
+            updated = timeout(DISCOVERY_TIMEOUT, async {
+                match &mut lease {
+                    Some(lease) => lease.renew(target, description).await,
+                    None => {
+                        lease = Lease::discover(target, description).await;
+                        lease.is_some()
+                    }
                 }
-            }
-        })
-        .await;
+            }) => updated,
+        };
         if let Some(lease) = &lease {
             let remaining = lease.expiry.saturating_duration_since(Instant::now());
             if !remaining.is_zero() {

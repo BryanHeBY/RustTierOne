@@ -2050,6 +2050,8 @@ def test_nat_rendezvous(args, cleanup, root, rust, stock, moon, moon_address, ex
 
 
 def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
+    from threading import Event
+
     import mapping_gateway
 
     local = "10.249.20.2"
@@ -2069,7 +2071,9 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
         }}
     }}
     """)
-    requests = mapping_gateway.start(cleanup, args.port_mapping, "10.249.20.1", external, public_port)
+    hold_renewals = Event()
+    requests = mapping_gateway.start(cleanup, args.port_mapping, "10.249.20.1", external, public_port,
+                                     hold_renewals=hold_renewals)
     config = {"settings": {"secondaryPort": str(secondary), "tertiaryPort": str(tertiary),
                            "allowTcpFallbackRelay": False}}
     (rust.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
@@ -2142,7 +2146,14 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     until("peer traffic recovered after the mapped UDP socket was reopened", lambda: ping(stock, rust_addresses[4]))
     tcp_round_trip(stock, rust, rust_addresses[4])
 
-    stop(rust.process)
+    if args.port_mapping == "nat-pmp":
+        renew = (tertiary, public_port, 600)
+        hold_renewals.set()
+        count = requests.count(renew)
+        until("gateway to receive a renewal it will leave unanswered", lambda: requests.count(renew) > count)
+    rust.process.terminate()
+    if rust.process.wait(timeout=4.5) != 0:
+        raise RuntimeError("the daemon failed to finish port mapping cleanup during shutdown")
     until("gateway received explicit mapping removal on shutdown", lambda: requests.count(release) == 3)
     print("The gateway received mapping removal after a live settings change and after shutdown", flush=True)
 

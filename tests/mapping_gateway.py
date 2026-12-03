@@ -28,7 +28,7 @@ SCHEMA = "<scpd><actionList>" + "".join(
 ) + "</actionList></scpd>"
 
 
-def start(cleanup, protocol, internal, external, public_port):
+def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=None):
     requests = []
     if protocol == "nat-pmp":
         receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -40,6 +40,8 @@ def start(cleanup, protocol, internal, external, public_port):
             elif len(message) == 12 and message[:4] == b"\0\1\0\0":
                 local_port, suggested, lifetime = struct.unpack("!HHI", message[4:])
                 requests.append((local_port, suggested, lifetime))
+                if hold_renewals is not None and hold_renewals.is_set() and lifetime and suggested == public_port:
+                    return
                 answer = struct.pack("!BBHIHHI", 0, 129, 0, 42, local_port,
                                      public_port if lifetime else 0, 6 if lifetime else 0)
                 receiver.sendto(answer, source)
