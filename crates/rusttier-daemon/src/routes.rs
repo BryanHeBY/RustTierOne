@@ -51,7 +51,7 @@ impl ManagedRoutes {
         }
     }
 
-    async fn reconcile(&mut self, wanted: &[Route]) -> Option<String> {
+    async fn reconcile(&mut self, wanted: &[(Route, bool)]) -> Option<String> {
         // Linux removes interface-bound routes when the TAP closes. While it
         // exists, only delete records this manager installed successfully.
         if wanted.is_empty() && self.installed.is_empty() {
@@ -67,7 +67,7 @@ impl ManagedRoutes {
         let mut index = 0;
         while index < self.installed.len() {
             let route = &self.installed[index];
-            if !wanted.contains(route) {
+            if !wanted.iter().any(|(wanted, _)| wanted == route) {
                 match change(self.index, route, false).await {
                     Ok(()) => {
                         self.installed.swap_remove(index);
@@ -81,8 +81,10 @@ impl ManagedRoutes {
             index += 1;
         }
 
-        for route in wanted {
-            if self.installed.contains(route) || actual.iter().any(|entry| same_route(entry, route))
+        for (route, may_install) in wanted {
+            if !may_install
+                || self.installed.contains(route)
+                || actual.iter().any(|entry| same_route(entry, route))
             {
                 continue;
             }
@@ -166,7 +168,7 @@ fn desired_routes(
     addresses: &[IpAddr],
     index: u32,
     online: bool,
-) -> Vec<Route> {
+) -> Vec<(Route, bool)> {
     let connected: HashSet<_> = managed.iter().map(IpNet::trunc).collect();
     let mut targets = HashSet::new();
     let mut routes = Vec::new();
@@ -177,10 +179,7 @@ fn desired_routes(
         else {
             continue;
         };
-        if !policy.allows(target)
-            || connected.contains(&target)
-            || (target.prefix_len() == 0 && !online)
-        {
+        if !policy.allows(target) || connected.contains(&target) {
             continue;
         }
         let via = route.via.filter(|ip| !ip.is_unspecified());
@@ -234,16 +233,18 @@ fn desired_routes(
                 defaults.push((half, build(half)));
             }
         } else {
-            routes.push(build(target));
+            routes.push((build(target), true));
         }
     }
+    // Keep an installed exit during a loss of root connectivity. Only add
+    // missing default routes when the node is online.
     routes.extend(
         defaults
             .into_iter()
-            .filter_map(|(half, route)| targets.insert(half).then_some(route)),
+            .filter_map(|(half, route)| targets.insert(half).then_some((route, online))),
     );
     // Install on-link routes before routes that need a gateway.
-    routes.sort_by_key(|route| route.gateway().is_some());
+    routes.sort_by_key(|(route, _)| route.gateway().is_some());
     routes
 }
 

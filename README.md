@@ -160,6 +160,8 @@ RustTier accepts legacy saved values such as `allowManaged=off`. An unreadable o
 
 The daemon installs directly reachable IPv4 prefixes with link scope before adding gateway routes. This lets a managed route reach a gateway through a separate on-link prefix, even when the TAP only has an IPv4 `/32`. Managed IPv6 routes can coexist with routes for the same destination that match a specific source prefix.
 
+An installed managed default route stays active when the node temporarily loses contact with its roots. The node must be online to install missing default routes. Disabling `allowDefault` or leaving the network still removes its managed defaults. [ZeroTier One 1.16.2 managed route synchronization](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/service/OneService.cpp#L3190)
+
 When withdrawing a managed route, the daemon releases ownership once Linux reports that its route is gone. An administrator can take over that route by replacing it with a different routing protocol before the withdrawal.
 
 RustTier periodically restores missing assigned addresses on its TAP. It removes managed addresses by address and prefix, and enables IPv4 secondary address promotion on the TAP when the kernel allows it. [Linux `promote_secondaries`](https://docs.kernel.org/networking/ip-sysctl.html)

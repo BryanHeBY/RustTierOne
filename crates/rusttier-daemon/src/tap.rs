@@ -901,8 +901,30 @@ mod tests {
                 .unwrap();
             assert!(packets() > before);
         }
-        policy.default_route = false;
+
+        // The known exit remains selected if the node loses upstream reachability.
+        tap.apply_routes(&config, &policy, false).await;
+        for destination in addresses {
+            assert_eq!(lookup(destination), tap.name);
+        }
+
+        ip(&[
+            "route",
+            "del",
+            "128.0.0.0/1",
+            "via",
+            "10.219.2.254",
+            "dev",
+            &tap.name,
+        ]);
+        tap.apply_routes(&config, &policy, false).await;
+        assert_eq!(lookup(addresses[0]), physical.0);
+        assert_eq!(lookup(addresses[1]), tap.name);
         tap.apply_routes(&config, &policy, true).await;
+        assert_eq!(lookup(addresses[0]), tap.name);
+
+        policy.default_route = false;
+        tap.apply_routes(&config, &policy, false).await;
         assert_eq!(lookup(addresses[0]), physical.0);
         assert_eq!(lookup(addresses[1]), physical.0);
         drop(interfaces);
