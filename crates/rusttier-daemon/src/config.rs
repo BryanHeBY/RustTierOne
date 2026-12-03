@@ -77,6 +77,7 @@ pub struct Settings {
     concurrency: usize,
     #[serde(deserialize_with = "deserialize_config_bool")]
     cpu_pinning_enabled: bool,
+    #[serde(deserialize_with = "deserialize_bind_addresses")]
     bind: Option<Vec<IpAddr>>,
     interface_prefix_blacklist: Vec<String>,
     default_bonding_policy: Option<String>,
@@ -173,6 +174,27 @@ where
 
 fn deserialize_config_bool<'de, D: Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
     Ok(deserialize_optional_config_bool(input)?.unwrap_or_default())
+}
+
+fn deserialize_bind_addresses<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Vec<IpAddr>>, D::Error> {
+    Option::<Vec<String>>::deserialize(input)?
+        .map(|addresses| {
+            addresses
+                .iter()
+                .map(|value| {
+                    // ZeroTier's Binder replaces the suffix with the configured daemon ports.
+                    let host = match value.split_once('/') {
+                        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+                        _ => value,
+                    };
+                    host.parse()
+                        .map_err(|_| de::Error::custom(format!("invalid bind address {value:?}")))
+                })
+                .collect()
+        })
+        .transpose()
 }
 
 fn deserialize_optional_config_bool<'de, D: Deserializer<'de>>(

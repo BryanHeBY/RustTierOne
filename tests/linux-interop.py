@@ -4067,8 +4067,9 @@ def test_local_reload(rust, stock, peer_id, local, alias, remote, overlay):
     config["physical"] = {prefix: {"mtu": "880"}}
     config["ownerData"] = {"keep": True}
     replace_file(config)
-    patch({"bind": [local, alias], "enableMetrics": True})
-    config["settings"].update({"bind": [local, alias], "enableMetrics": True})
+    binding_update = {"bind": [local, f"{alias}/12993"], "enableMetrics": True}
+    patch(binding_update)
+    config["settings"].update(binding_update)
     until("both UDP sockets after live reload", lambda: listening() == {original, extra})
     until("Prometheus metrics after live reload", lambda: "# TYPE zt_data counter" in metrics())
     if read_config() != config:
@@ -5007,9 +5008,10 @@ def test(directory, args, cleanup, nodes):
             }}), encoding="utf-8")
 
     if args.config_api:
-        for node in (rust, stock):
+        for node, address in ((rust, rust_address), (stock, stock_address)):
             (node.home / "local.conf").write_text(json.dumps({
-                "settings": {"allowSecondaryPort": "True", "secondaryPort": "10993", "portMappingEnabled": 0},
+                "settings": {"bind": [f"{address}/31993"], "allowSecondaryPort": "True",
+                             "secondaryPort": "10993", "portMappingEnabled": 0},
                 "fixture": {"case": "configuration"},
             }), encoding="utf-8")
 
