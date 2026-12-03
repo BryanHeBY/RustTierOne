@@ -392,6 +392,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mtu_only_prefix_keeps_normal_path_authentication() {
+        let home = tempfile::tempdir().unwrap();
+        let config: LocalConfig =
+            serde_json::from_value(json!({ "physical": { "192.0.2.0/24": { "mtu": 880 } } }))
+                .unwrap();
+
+        let paths = config.physical_paths(home.path()).unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].1.mtu, 880);
+        assert_eq!(paths[0].1.trusted_path_id, 0);
+    }
+
+    #[test]
     fn merges_legacy_trust_with_prefix_mtu_and_json_overrides() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(

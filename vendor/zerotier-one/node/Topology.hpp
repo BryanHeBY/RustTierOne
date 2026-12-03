@@ -29,6 +29,15 @@ namespace ZeroTier {
 
 class RuntimeEnvironment;
 
+// Zero denotes an ordinary, authenticated path even when the prefix has an MTU override.
+inline constexpr bool trustedPathIdsMatch(uint64_t configured, uint64_t received)
+{
+	return configured != 0 && configured == received;
+}
+
+static_assert(! trustedPathIdsMatch(0, 0), "An MTU-only path must require authentication");
+static_assert(trustedPathIdsMatch(1, 1), "An explicit matching trusted path must remain valid");
+
 /**
  * Database of network topology
  */
@@ -358,7 +367,7 @@ class Topology {
 	inline bool shouldInboundPathBeTrusted(const InetAddress& physicalAddress, const uint64_t trustedPathId)
 	{
 		for (unsigned int i = 0, j = _numConfiguredPhysicalPaths; i < j; ++i) {
-			if ((_physicalPathConfig[i].second.trustedPathId == trustedPathId) && (_physicalPathConfig[i].first.containsAddress(physicalAddress))) {
+			if (trustedPathIdsMatch(_physicalPathConfig[i].second.trustedPathId, trustedPathId) && (_physicalPathConfig[i].first.containsAddress(physicalAddress))) {
 				return true;
 			}
 		}
