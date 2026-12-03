@@ -2586,9 +2586,10 @@ def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, fl
     if set(selected) != set(paths):
         raise RuntimeError(f"{policy} sent all test payloads on a single physical link")
     if policy == "balance-rr":
-        runs = [sum(1 for _ in group) for _, group in groupby(selected)]
-        if 64 not in runs[1:-1] or max(runs) > 64:
-            raise RuntimeError(f"expected 64 packets on each round-robin link, got runs of {runs}")
+        stripes = [(interface, sum(1 for _ in group)) for interface, group in groupby(selected)]
+        complete = {interface for interface, length in stripes[1:-1] if length == 64}
+        if complete != set(paths) or any(length > 64 for _, length in stripes):
+            raise RuntimeError(f"expected 64-packet stripes on each round-robin link, got {stripes}")
     elif any(len(set(selected[index:index + per_flow])) != 1 for index in range(0, count, per_flow)):
         raise RuntimeError(f"{policy} split a flow between physical links during steady traffic")
 
@@ -2605,7 +2606,14 @@ def test_bond_policy(rust, stock, stock_id, overlay, policy):
         return admitted == set(interfaces)
 
     until(f"{policy} to admit both links", lambda: bond_ready(paths), seconds=40)
-    flows, per_flow = (1, 160) if policy in ("broadcast", "balance-rr") else (32, 5)
+    if policy == "balance-rr":
+        # Allow for a partial stripe at each end and for unrelated packets
+        # that consume slots but do not carry the test payload.
+        flows, per_flow = 1, 384
+    elif policy == "broadcast":
+        flows, per_flow = 1, 160
+    else:
+        flows, per_flow = 32, 5
     server = subprocess.Popen(
         [*stock.prefix, sys.executable, "-c", BOND_UDP_SERVER, overlay, str(flows * per_flow), "2"],
         stdout=subprocess.PIPE, text=True,
