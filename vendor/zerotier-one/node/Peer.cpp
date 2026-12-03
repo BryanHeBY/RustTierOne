@@ -751,7 +751,7 @@ void Peer::refreshWirePaths(const int64_t* sockets, size_t count, bool hasIpv4, 
 	{
 		Mutex::Lock lock(_bond_m);
 		if (_bond) {
-			_bond->removeDisallowedPaths(now);
+			_bond->removeUnavailablePaths(sockets, count, now);
 		}
 	}
 	for (unsigned int i = 0; i < probeCount; ++i) {

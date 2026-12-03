@@ -2131,12 +2131,16 @@ bool Bond::allowsPath(const SharedPtr<Path>& path)
 	return link && link->enabled() && Link::permitsIpFamily(link->ipvPref(), path->address()) && RR->bc->linkAllowed(_policyAlias, link);
 }
 
-void Bond::removeDisallowedPaths(int64_t now)
+void Bond::removeUnavailablePaths(const int64_t* retiredSockets, size_t count, int64_t now)
 {
 	Mutex::Lock lock(_paths_m);
 	bool removed = false;
 	for (auto& path : _paths) {
-		if (path.p && ! RR->node->hostAllowsPath(nullptr, _peer->address(), path.p->localSocket(), path.p->address())) {
+		if (! path.p) {
+			continue;
+		}
+		const bool closed = count && std::find(retiredSockets, retiredSockets + count, path.p->localSocket()) != retiredSockets + count;
+		if (closed || ! RR->node->hostAllowsPath(nullptr, _peer->address(), path.p->localSocket(), path.p->address())) {
 			path = NominatedPath();
 			removed = true;
 		}

@@ -2937,7 +2937,8 @@ def test_bond_policy(rust, stock, stock_id, overlay, policy, paths, family):
             raise RuntimeError(f"{policy} dropped a healthy link after the nomination trial")
         run(*rust.prefix, "ip", "link", "set", "node-rust", "down")
         surviving = {"backup-rust": paths["backup-rust"]}
-        until(f"{policy} to retire the failed link", lambda: bond_ready(surviving), seconds=40)
+        until(f"{policy} to remove the retired socket from the bond", lambda: bond_ready(surviving)
+              and (rust.request("bond", "show", stock_id) or {}).get("numTotalLinks") == 1, seconds=8)
         capture_bond_traffic(rust, stock_id, overlay, port, policy, surviving, flows, per_flow, 1)
         if bond_server_line(server, "stock UDP receiver") != "1" or server.wait(timeout=5) != 0:
             raise RuntimeError("stock peer did not receive all payloads on the surviving link")

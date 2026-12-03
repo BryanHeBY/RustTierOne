@@ -641,7 +641,7 @@ class Bond {
 	bool allowsPath(const SharedPtr<Path>& path);
 
 	/** Apply the host's current path policy to this peer's nominated paths. */
-	void removeDisallowedPaths(int64_t now);
+	void removeUnavailablePaths(const int64_t* retiredSockets, size_t count, int64_t now);
 
 	/**
 	 * Inform the bond about the path that its peer (owning object) just learned about.
