@@ -64,4 +64,6 @@ Adaptive balancing keeps a degraded path out of flow selection while it exceeds 
 
 Adaptive paths sample ECHO round trips on both active and idle links. Successful replies and timeouts populate a bounded loss window for `packetLossRatio` and `plr_max`. The sample buffer uses its recorded entries for the mean and sample variance, including partial and wrapped windows.
 
+`per_max` uses decoding failures on authenticated packets. MAC failures still count in peer diagnostics. Background ping, update, and configuration-refresh timers read the same `lowBandwidthMode` option exposed through the C ABI.
+
 See [LICENSE.txt](LICENSE.txt) for the upstream license boundary and [LICENSE-MPL.txt](LICENSE-MPL.txt) for the core. Files under `ext/` retain their original terms and notices.

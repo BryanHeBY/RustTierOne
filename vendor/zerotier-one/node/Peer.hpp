@@ -178,7 +178,7 @@ class Peer {
 	 *
 	 * @param path Path over which packet was received
 	 */
-	void recordIncomingInvalidPacket(const SharedPtr<Path>& path);
+	void recordIncomingInvalidPacket(const SharedPtr<Path>& path, bool authenticated);
 
 	/**
 	 * Get the most appropriate direct path based on current multipath and QoS configuration

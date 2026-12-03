@@ -769,12 +769,13 @@ void Peer::recordOutgoingPacket(const SharedPtr<Path>& path, const uint64_t pack
 	}
 }
 
-void Peer::recordIncomingInvalidPacket(const SharedPtr<Path>& path)
+void Peer::recordIncomingInvalidPacket(const SharedPtr<Path>& path, bool authenticated)
 {
 #ifndef ZT_NO_PEER_METRICS
 	_packet_errors++;
 #endif
-	if (_localMultipathSupported && _bond) {
+	// Steering may only use errors attributable to the peer.
+	if (authenticated && _localMultipathSupported && _bond) {
 		_bond->recordIncomingInvalidPacket(path);
 	}
 }

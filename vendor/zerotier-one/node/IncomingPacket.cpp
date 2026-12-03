@@ -65,13 +65,14 @@ bool IncomingPacket::tryDecode(const RuntimeEnvironment* RR, void* tPtr, int32_t
 			if (! _authenticated) {
 				if (! dearmor(peer->key(), peer->aesKeys(), RR->identity)) {
 					RR->t->incomingPacketMessageAuthenticationFailure(tPtr, _path, packetId(), sourceAddress, hops(), "invalid MAC");
-					peer->recordIncomingInvalidPacket(_path);
+					peer->recordIncomingInvalidPacket(_path, false);
 					return true;
 				}
 			}
 
 			if (! uncompress()) {
 				RR->t->incomingPacketInvalid(tPtr, _path, packetId(), sourceAddress, hops(), Packet::VERB_NOP, "LZ4 decompression failed");
+				peer->recordIncomingInvalidPacket(_path, true);
 				return true;
 			}
 

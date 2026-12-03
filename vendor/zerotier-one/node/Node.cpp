@@ -53,7 +53,6 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 	, _lastGratuitousPingCheck(0)
 	, _lastHousekeepingRun(0)
 	, _lastMemoizedTraceSettings(0)
-	, _lowBandwidthMode(false)
 {
 	if (callbacks->version != 0) {
 		result = ZT_RESULT_FATAL_ERROR_INTERNAL;
@@ -329,6 +328,7 @@ ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int
 {
 	_now = now;
 	Mutex::Lock bl(_backgroundTasksLock);
+	const bool lowBandwidth = lowBandwidthModeEnabled();
 
 	// Process background bond tasks
 	unsigned long bondCheckInterval = ZT_PING_CHECK_INTERVAL;
@@ -340,7 +340,7 @@ ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int
 		}
 	}
 
-	unsigned long timeUntilNextPingCheck = _lowBandwidthMode ? (ZT_PING_CHECK_INTERVAL * 5) : ZT_PING_CHECK_INTERVAL;
+	unsigned long timeUntilNextPingCheck = lowBandwidth ? (ZT_PING_CHECK_INTERVAL * 5) : ZT_PING_CHECK_INTERVAL;
 	const int64_t timeSinceLastPingCheck = now - _lastPingCheck;
 	if (timeSinceLastPingCheck >= timeUntilNextPingCheck) {
 		try {
@@ -389,7 +389,7 @@ ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int
 
 			// Get peers we should stay connected to according to network configs
 			// Also get networks and whether they need config so we only have to do one pass over networks
-			int timerScale = _lowBandwidthMode ? 64 : 1;
+			int timerScale = lowBandwidth ? 64 : 1;
 			std::vector<std::pair<SharedPtr<Network>, bool> > networkConfigNeeded;
 			{
 				Mutex::Lock l(_networks_m);
@@ -421,7 +421,7 @@ ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int
 				if (n->second) {
 					n->first->requestConfiguration(tptr);
 				}
-				if (! _lowBandwidthMode) {
+				if (! lowBandwidth) {
 					n->first->sendUpdatesToMembers(tptr);
 				}
 			}

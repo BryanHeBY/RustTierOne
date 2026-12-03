@@ -1381,7 +1381,7 @@ class Bond {
 		float latency;				  // The mean latency (computed from a sliding window.)
 		float latencyVariance;		  // Packet delay variance (computed from a sliding window.)
 		float packetLossRatio;		  // Fraction of completed path probes that timed out.
-		float packetErrorRatio;		  // The ratio of packets that failed their MAC/CRC checks to those that did not.
+		float packetErrorRatio;		  // The recent fraction of authenticated packets that failed decoding.
 		float relativeQuality;		  // The relative quality of the link.
 		float relativeLinkCapacity;	  // The relative capacity of the link.
 

@@ -368,7 +368,6 @@ class Node : public NetworkController::Sender {
 	int64_t _lastMemoizedTraceSettings;
 	volatile int64_t _prngState[2];
 	bool _online;
-	bool _lowBandwidthMode;
 };
 
 }	// namespace ZeroTier

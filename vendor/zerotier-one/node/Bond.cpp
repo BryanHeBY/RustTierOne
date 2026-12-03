@@ -622,7 +622,8 @@ void Bond::recordIncomingInvalidPacket(const SharedPtr<Path>& path)
 	Mutex::Lock _l(_paths_m);
 	for (int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 		if (_paths[i].p == path) {
-			//_paths[i].packetValiditySamples.push(false);
+			_paths[i].packetValiditySamples.push(false);
+			break;
 		}
 	}
 }
@@ -669,6 +670,7 @@ void Bond::recordIncomingPacket(const SharedPtr<Path>& path, uint64_t packetId, 
 		return;
 	}
 	auto& nominated = _paths[pathIdx];
+	nominated.packetValiditySamples.push(true);
 	if (echoReplyId && nominated.echoSentAt && nominated.echoId == echoReplyId) {
 		const int64_t elapsed = now - nominated.echoSentAt;
 		if (elapsed >= 0) {
@@ -695,7 +697,6 @@ void Bond::recordIncomingPacket(const SharedPtr<Path>& path, uint64_t packetId, 
 					// debug("Recording QoS information (table size = %d)", _paths[pathIdx].qosStatsIn.size());
 					_paths[pathIdx].qosStatsIn[packetId] = now;
 					++(_paths[pathIdx].packetsReceivedSinceLastQoS);
-					//_paths[pathIdx].packetValiditySamples.push(true);
 				}
 				else {
 					// debug("QoS buffer full, will not record information");
@@ -1471,6 +1472,9 @@ void Bond::estimatePathQuality(int64_t now)
 		if (_paths[i].echoLossSamples.count() >= ZT_QOS_SHORTTERM_SAMPLE_WIN_MIN_REQ_SIZE) {
 			_paths[i].packetLossRatio = _paths[i].echoLossSamples.mean();
 		}
+		if (_paths[i].packetValiditySamples.count() >= ZT_QOS_SHORTTERM_SAMPLE_WIN_MIN_REQ_SIZE) {
+			_paths[i].packetErrorRatio = 1.0f - _paths[i].packetValiditySamples.mean();
+		}
 		// Normalize current observations according to default or user-defined limits.
 		lat[i] = 1.0 / expf(4 * Utils::normalize(_paths[i].latency, 0, _qw[ZT_QOS_LAT_MAX_IDX], 0, 1));
 		pdv[i] = 1.0 / expf(4 * Utils::normalize(_paths[i].latencyVariance, 0, _qw[ZT_QOS_PDV_MAX_IDX], 0, 1));
@@ -1544,7 +1548,6 @@ void Bond::estimatePathQuality(int64_t now)
 		_paths[i].p->_packetErrorRatio = _paths[i].packetErrorRatio;
 		_paths[i].p->_bonded = _paths[i].bonded;
 		_paths[i].p->_eligible = _paths[i].eligible;
-		//_paths[i].packetErrorRatio = 1.0 - (_paths[i].packetValiditySamples.count() ? _paths[i].packetValiditySamples.mean() : 1.0);
 		// _valid is written elsewhere
 		_paths[i].p->_relativeQuality = _paths[i].relativeQuality;
 		_paths[i].p->_localPort = _paths[i].localPort;
