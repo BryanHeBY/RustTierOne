@@ -46,8 +46,11 @@ struct Options {
     /// Override the token from the state directory.
     #[arg(short = 'T', long, global = true)]
     token: Option<String>,
-    /// Print JSON output.
-    #[arg(short, long, global = true)]
+    /// Use ZeroTier One's JSON mode for commands that support it.
+    #[arg(short = 'j', global = true)]
+    upstream_json: bool,
+    /// Print JSON, including typed properties, Moon state and diagnostics.
+    #[arg(long, global = true)]
     json: bool,
     /// GET an absolute API path and write the response body unchanged.
     #[arg(value_name = "PATH", value_parser = api_path)]
@@ -66,7 +69,7 @@ enum Command {
     Status,
     /// Export a diagnostic report with node, network, peer and interface data.
     Dump {
-        /// Destination file. Defaults to rusttier_dump.txt for text reports.
+        /// Destination file. Defaults to zerotier_dump.txt for text reports.
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -114,12 +117,12 @@ enum Command {
     },
     /// Request membership in a virtual network.
     Join {
-        #[arg(value_parser = hex_id::<16>)]
+        #[arg(default_value = "")]
         id: String,
     },
     /// Release membership in a virtual network.
     Leave {
-        #[arg(value_parser = hex_id::<16>)]
+        #[arg(default_value = "")]
         id: String,
     },
     /// List loaded Moon definitions and their stable endpoints.
@@ -304,11 +307,18 @@ pub async fn run_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 }
 
 async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
-    let command = match (options.command, options.path) {
+    let mut command = match (options.command, options.path) {
         (Some(command), None) => command,
         (None, Some(path)) => Command::ApiPath(path),
         _ => return Err("expected one command or API path".into()),
     };
+    if let Command::Join { id } | Command::Leave { id } = &mut command {
+        let Ok(network) = hex_id::<16>(id) else {
+            println!("invalid network id");
+            return Ok(ExitCode::from(2));
+        };
+        *id = network;
+    }
     let network_update = match &command {
         Command::Set { setting, value, .. } => Some((setting.property, setting.resolve(*value)?)),
         _ => None,
@@ -409,12 +419,30 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
                 .await??
         }
     };
-    let response = serde_json::from_slice(&response)?;
     let mut out = io::stdout().lock();
-    if let Command::Get { id, property } = command {
-        print_network_property(&mut out, &response, &id, &property, options.json)?;
-    } else {
-        print_response(&mut out, command, options.json, &response)?;
+    let json = options.json || options.upstream_json;
+    if matches!(command, Command::Set { .. })
+        || (json
+            && matches!(
+                command,
+                Command::Join { .. }
+                    | Command::Leave { .. }
+                    | Command::Deorbit { .. }
+                    | Command::Bond(BondCommand::Rotate { .. })
+            ))
+    {
+        out.write_all(&response)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let response = serde_json::from_slice(&response)?;
+    match command {
+        Command::Get { id, property } => {
+            print_network_property(&mut out, &response, &id, &property, options.json)?;
+        }
+        Command::Orbit { .. } | Command::Bond(BondCommand::SetMtu { .. }) => {
+            print_response(&mut out, command, options.json, &response)?;
+        }
+        _ => print_response(&mut out, command, json, &response)?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -592,12 +620,13 @@ fn print_response(
             command,
             Command::Peer { .. }
                 | Command::Network { .. }
-                | Command::Set { .. }
                 | Command::ListMoons
                 | Command::Moon { .. }
         )
     {
-        serde_json::to_writer_pretty(&mut *out, response)?;
+        let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
+        let mut serializer = serde_json::Serializer::with_formatter(&mut *out, formatter);
+        serde::Serialize::serialize(response, &mut serializer)?;
         writeln!(out)?;
         return Ok(());
     }
@@ -884,10 +913,12 @@ mod tests {
     #[test]
     fn parses_ids_and_rejects_invalid_path_segments() {
         let options =
-            Options::try_parse_from(["rusttierctl", "join", "123456789A000001", "-j"]).unwrap();
-        assert!(options.json);
-        assert!(matches!(options.command, Some(Command::Join { id }) if id == "123456789a000001"));
-        assert!(Options::try_parse_from(["rusttierctl", "join", "123456789/000001"]).is_err());
+            Options::try_parse_from(["rusttierctl", "network", "123456789A000001", "-j"]).unwrap();
+        assert!(options.upstream_json);
+        assert!(
+            matches!(options.command, Some(Command::Network { id }) if id == "123456789a000001")
+        );
+        assert!(Options::try_parse_from(["rusttierctl", "network", "123456789/000001"]).is_err());
         assert!(Options::try_parse_from(["rusttierctl", "-p", "0", "info"]).is_err());
     }
 
@@ -907,7 +938,7 @@ mod tests {
         assert_eq!(options.token.as_deref(), Some("fixture"));
         assert_eq!(options.path.unwrap().as_str(), "/config?key=a%2Fb");
         assert!(options.command.is_none());
-        assert!(options.json);
+        assert!(options.upstream_json);
         for path in [
             "http://192.0.2.9/status",
             "//192.0.2.9/status",

@@ -1752,10 +1752,10 @@ def test_moon_management(directory, rust, stock, stock_cli, moon_id):
         raise RuntimeError("deorbit did not clear the Moon and its cached definition")
 
     shutil.copyfile(directory / cache.name, cache)
-    if rust.request("orbit", moon_id) != expected:
+    if json.loads(rust.command("--json", "orbit", moon_id).stdout) != expected:
         raise RuntimeError("orbit did not load the cached signed definition")
     rust.command("deorbit", world_id)
-    pending = rust.request("orbit", moon_id, moon_id)
+    pending = json.loads(rust.command("--json", "orbit", moon_id, moon_id).stdout)
     if not pending or pending.get("waiting") is not True:
         raise RuntimeError("orbit did not report the pending seed request")
     # The native core can wait for its next 60-second full HELLO on an existing path.
@@ -3078,7 +3078,7 @@ def test_diagnostics(directory, rust, stock, stock_cli, info, network, port, und
     if settings["allowSecondaryPort"] or status["config"]["fixture"] != config["fixture"]:
         raise RuntimeError("runtime status lost fields from the loaded local configuration")
 
-    report = rust.request("dump")
+    report = json.loads(rust.command("--json", "dump").stdout)
     if report["status"]["address"] != rust_id or report["localConfig"] != source:
         raise RuntimeError("Rust diagnostics did not report the node and its local configuration")
     if network not in {entry["nwid"] for entry in report["networks"]}:
@@ -3095,12 +3095,18 @@ def test_diagnostics(directory, rust, stock, stock_cli, info, network, port, und
     if interfaces[port["portDeviceName"]]["mtu"] != port["mtu"]:
         raise RuntimeError("the diagnostics TAP MTU differs from runtime status")
 
-    run(*rust.prefix, rust.cli, f"-D{rust.home}", "dump", cwd=directory)
-    text_report = (directory / "rusttier_dump.txt").read_text(encoding="utf-8")
-    if any(field not in text_report for field in (rust_id, stock_id, network, "local.conf", "node-rust")):
-        raise RuntimeError("the default Rust text dump lost diagnostic data")
+    for flags in ((), ("-j",)):
+        original = run(*upstream_cli, *flags, "dump", cwd=directory)
+        rust_result = run(*rust.prefix, rust.cli, f"-D{rust.home}", *flags, "dump", cwd=directory)
+        if rust_result.stdout != original.stdout:
+            raise RuntimeError("the CLIs reported different default dump paths")
+        report_path = directory / "zerotier_dump.txt"
+        text_report = report_path.read_text(encoding="utf-8")
+        fields = (rust_id, stock_id, network, "local.conf\n----------", "Name: node-rust", "platform: Linux")
+        if any(field not in text_report for field in fields) or report_path.stat().st_mode & 0o777 != 0o600:
+            raise RuntimeError("the default Rust text dump lost diagnostic data or permissions")
     output = directory / "report.json"
-    rust.command("-j", "dump", "-o", output)
+    rust.command("--json", "dump", "-o", output)
     if json.loads(output.read_text(encoding="utf-8"))["status"]["address"] != rust_id:
         raise RuntimeError("Rust diagnostics did not save JSON to the requested file")
     token = (rust.home / "authtoken.secret").read_text(encoding="ascii").strip()
@@ -3111,7 +3117,7 @@ def test_diagnostics(directory, rust, stock, stock_cli, info, network, port, und
     stock_dump = (directory / "zerotier_dump.txt").read_text(encoding="utf-8")
     if any(field not in stock_dump for field in (rust_id, stock_id, network, "planetWorldId", "local.conf")):
         raise RuntimeError("the original CLI dump did not collect diagnostics from rusttierd")
-    upstream_report = json.loads(run(*stock.prefix, rust.cli, f"-D{stock.home}", "-j", "dump").stdout)
+    upstream_report = json.loads(run(*stock.prefix, rust.cli, f"-D{stock.home}", "--json", "dump").stdout)
     if upstream_report["status"]["address"] != stock_id or network not in {
         entry["nwid"] for entry in upstream_report["networks"]
     }:
@@ -3195,6 +3201,14 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
         for command in ("info", "status", "listnetworks"):
             if run(*rust_cli, command).stdout != run(*native, command).stdout:
                 raise RuntimeError(f"{node.label} {command} text differs between the clients")
+        for command in ("listnetworks", "listmoons"):
+            if run(*rust_cli, "-j", command).stdout != run(*native, "-j", command).stdout:
+                raise RuntimeError(f"{node.label} {command} JSON formatting differs between the clients")
+        for command in ("join", "leave"):
+            for arguments in ((), ("123",)):
+                original, result = (run(*cli, command, *arguments, check=False) for cli in (native, rust_cli))
+                if (result.returncode, result.stdout, result.stderr) != (original.returncode, original.stdout, original.stderr):
+                    raise RuntimeError(f"{node.label} {command} differed on a malformed network ID")
         for command in (("bond", "list"), ("listbonds",)):
             if run(*rust_cli, *command).stdout != run(*native, *command).stdout:
                 raise RuntimeError(f"{node.label} empty bond list differs between the clients")
@@ -3295,14 +3309,15 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
                 raise RuntimeError(f"{node.label} CLI did not return its MTU as a network property")
         for property in ("name", "assignedAddresses", "nonexistent-property"):
             commands = [run(*cli, "get", network, property) for cli in (native, rust_cli)]
-            if (commands[0].stdout, commands[0].stderr) != (commands[1].stdout, commands[1].stderr):
+            legacy_json = run(*rust_cli, "-j", "get", network, property)
+            if len({(result.stdout, result.stderr) for result in (*commands, legacy_json)}) != 1:
                 raise RuntimeError(f"{node.label} CLI output differs for property {property}")
         unjoined = "0000000000000001"
         for cli in (native, rust_cli):
             result = run(*cli, "get", unjoined, "mtu")
             if result.stdout or result.stderr != "unknown network ID, check that you are a member of the network\n":
                 raise RuntimeError(f"{node.label} CLI did not report the missing network")
-        structured = json.loads(run(*rust_cli, "get", network, "assignedAddresses", "-j").stdout)
+        structured = json.loads(run(*rust_cli, "get", network, "assignedAddresses", "--json").stdout)
         if structured != port["assignedAddresses"]:
             raise RuntimeError(f"{node.label} CLI lost the structured property in JSON mode")
 
@@ -3316,7 +3331,7 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
         for cli in (native, rust_cli):
             if run(*cli, "get", network, "allowManaged").stdout != "0\n":
                 raise RuntimeError(f"{node.label} CLI did not report the disabled setting as 0")
-        if json.loads(run(*rust_cli, "get", network, "allowManaged", "-j").stdout) is not False:
+        if json.loads(run(*rust_cli, "get", network, "allowManaged", "--json").stdout) is not False:
             raise RuntimeError(f"{node.label} CLI lost the boolean property in JSON mode")
         if not node.rust:
             # The pinned Linux TAP caches the old address list for one second.
@@ -3330,6 +3345,10 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
                   lambda: set(assigned).issubset(interface_addresses(node, device)))
         except RuntimeError as error:
             raise RuntimeError(f"{error}: expected {assigned}, assigned {interface_addresses(node, device)}") from error
+        updated = run(*rust_cli, "set", network, "allowManaged=true").stdout
+        original = run(*native, "set", network, "allowManaged=true").stdout
+        if updated != original:
+            raise RuntimeError(f"{node.label} CLI reformatted the network-setting response")
 
         # Some management clients send an edited network snapshot back in full.
         path = f"/network/{network}"
@@ -3368,11 +3387,15 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
             raise RuntimeError(f"{node.label} did not resolve the padded Moon ID")
         if run(*rust_cli, "orbit", world_id, moon_id).stdout != run(*native, "orbit", moon_id, moon_id).stdout:
             raise RuntimeError(f"{node.label} orbit text differs between clients")
-        if json.loads(run(*rust_cli, "-j", "orbit", world_id, moon_id).stdout) != moon:
+        if run(*rust_cli, "-j", "orbit", world_id, moon_id).stdout != run(*native, "-j", "orbit", moon_id, moon_id).stdout:
+            raise RuntimeError(f"{node.label} orbit -j output differs between clients")
+        if json.loads(run(*rust_cli, "--json", "orbit", world_id, moon_id).stdout) != moon:
             raise RuntimeError(f"{node.label} did not return the Moon definition in JSON mode")
         unused_moon = "0123456789" if moon_id != "0123456789" else "0123456788"
         if run(*rust_cli, "deorbit", f"000000{unused_moon}").stdout != run(*native, "deorbit", unused_moon).stdout:
             raise RuntimeError(f"{node.label} deorbit text differs between clients")
+        if run(*rust_cli, "-j", "deorbit", unused_moon).stdout != run(*native, "-j", "deorbit", unused_moon).stdout:
+            raise RuntimeError(f"{node.label} deorbit -j output differs between clients")
     print("Both CLIs matched peer, status, network, and membership text against Rust and stock daemons", flush=True)
     print("Both CLIs used the copied home token only when the state token was missing or empty", flush=True)
     print("Address selectors and both setting forms worked against Rust and stock daemons", flush=True)
@@ -4387,7 +4410,7 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
             config = explicit_cli(executable, node, address, (), path, "-j")
             if config.returncode != 0 or config.stdout != raw:
                 raise RuntimeError(f"{executable.name} changed {node.label}'s raw configuration response")
-        diagnostic = explicit_cli(rust.cli, node, address, (), "dump", "-j")
+        diagnostic = explicit_cli(rust.cli, node, address, (), "dump", "--json")
         if diagnostic.returncode != 0 or json.loads(diagnostic.stdout)["status"]["address"] != expected:
             raise RuntimeError(f"the Rust CLI dump did not query remote node {node.label}")
         membership = "123456789a000001"

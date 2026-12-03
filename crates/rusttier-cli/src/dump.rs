@@ -76,7 +76,7 @@ pub async fn export(
         "localConfig": config,
         "interfaces": interfaces()?,
     });
-    let destination = output.or_else(|| (!json_output).then_some(Path::new("rusttier_dump.txt")));
+    let destination = output.or_else(|| (!json_output).then_some(Path::new("zerotier_dump.txt")));
     if let Some(path) = destination {
         let dir = path
             .parent()
@@ -86,7 +86,7 @@ pub async fn export(
         write_report(&mut file, &report, json_output)?;
         file.persist(path)?;
         if !json_output {
-            println!("Wrote diagnostic report to {}", path.display());
+            println!("Writing dump to: {}", std::path::absolute(path)?.display());
         }
     } else {
         write_report(&mut io::stdout().lock(), &report, json_output)?;
@@ -111,30 +111,55 @@ fn write_report(
         writeln!(out)?;
         return Ok(());
     }
+    let platform = match std::env::consts::OS {
+        "linux" => "Linux",
+        "macos" => "macOS",
+        "windows" => "Windows",
+        platform => platform,
+    };
+    writeln!(out, "platform: {platform}")?;
     writeln!(
         out,
-        "Platform {}",
-        report["platform"].as_str().unwrap_or("-")
-    )?;
-    writeln!(
-        out,
-        "Protocol version {}",
-        report["status"]["version"].as_str().unwrap_or("-")
+        "zerotier version: {}",
+        env!("RUSTTIER_UPSTREAM_VERSION")
     )?;
     for key in ["status", "networks", "peers"] {
-        writeln!(out, "\n{key}")?;
+        writeln!(out, "\n{key}\n{}", "-".repeat(key.len()))?;
         serde_json::to_writer_pretty(&mut *out, &report[key])?;
         writeln!(out)?;
     }
-    writeln!(out, "\nlocal.conf")?;
+    writeln!(out, "\nlocal.conf\n----------")?;
     writeln!(
         out,
         "{}",
-        report["localConfig"].as_str().unwrap_or("None present")
+        report["localConfig"].as_str().unwrap_or("None Present")
     )?;
-    writeln!(out, "\nNetwork interfaces")?;
-    serde_json::to_writer_pretty(&mut *out, &report["interfaces"])?;
-    writeln!(out)?;
+    writeln!(out, "\nNetwork Interfaces\n------------------\n")?;
+    for (index, interface) in report["interfaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        writeln!(out, "Interface {index}\n-----------")?;
+        writeln!(out, "Name: {}", interface["name"].as_str().unwrap_or("-"))?;
+        if let Some(mtu) = interface["mtu"].as_u64() {
+            writeln!(out, "MTU: {mtu}")?;
+        }
+        if let Some(mac) = interface["mac"].as_str() {
+            writeln!(out, "MAC: {mac}")?;
+        }
+        writeln!(out, "Addresses: ")?;
+        for address in interface["addresses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let address = address.split_once('/').map_or(address, |(ip, _)| ip);
+            writeln!(out, "{address}")?;
+        }
+    }
     Ok(())
 }
 

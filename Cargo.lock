@@ -2524,6 +2524,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
