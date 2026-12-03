@@ -192,7 +192,8 @@ async fn change(index: u32, net: IpNet, add: bool) -> io::Result<()> {
         .push(AddressAttribute::Address(net.addr()));
     if let IpNet::V4(v4) = net {
         address.attributes.push(AddressAttribute::Local(net.addr()));
-        if add {
+        // /31 has two usable hosts and /32 is a host address.
+        if add && v4.prefix_len() < 31 {
             address
                 .attributes
                 .push(AddressAttribute::Broadcast(v4.broadcast()));

@@ -34,6 +34,7 @@ pub struct TapStates {
     states: Arc<RwLock<HashMap<u64, TapState>>>,
     interfaces: Arc<RwLock<HashMap<u32, Vec<IpNet>>>>,
     address_snapshot: Arc<Mutex<Option<(Instant, InterfaceAddressSnapshot)>>>,
+    route_snapshots: crate::routes::RouteSnapshots,
     devicemap: Option<Arc<PathBuf>>,
 }
 

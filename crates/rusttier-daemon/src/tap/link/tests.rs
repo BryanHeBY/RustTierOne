@@ -138,6 +138,24 @@ async fn kernel_managed_addresses_survive_primary_removal() {
 }
 
 #[tokio::test]
+#[ignore = "requires ip, /dev/net/tun, and CAP_NET_ADMIN in an isolated Linux network namespace"]
+async fn ipv4_point_to_point_prefix_treats_the_other_endpoint_as_unicast() {
+    let mut config = route_fixture();
+    config.assigned_addresses = vec![prefix("10.55.5.10", 31), prefix("10.55.5.12", 32)];
+    let policy = NetworkPolicy::default();
+    let mut tap = Tap::open(&config, &TapStates::default(), false).unwrap();
+    tap.apply(&config, &policy).await.unwrap();
+    let route = ip(&["-4", "route", "get", "10.55.5.11", "oif", &tap.name]);
+    assert!(
+        route.starts_with("10.55.5.11 "),
+        "unexpected point-to-point route {route:?}"
+    );
+    let addresses = ip(&["-4", "address", "show", "dev", &tap.name]);
+    assert!(addresses.contains("10.55.5.12/32"));
+    assert!(!addresses.contains(" brd "));
+}
+
+#[tokio::test]
 #[ignore = "requires /dev/net/tun and CAP_NET_ADMIN in an isolated Linux network namespace"]
 async fn kernel_managed_routes_are_reconciled() {
     use route_manager::AsyncRouteManager;

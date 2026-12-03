@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use rusttier::NetworkConfig;
-use rusttier_linux::{IpNet, ManagedAddresses, interface_addresses};
+use rusttier_linux::{IpNet, ManagedAddresses};
 use tun_rs::AsyncDevice;
 
 use crate::dns::LinkDns;
@@ -66,7 +66,7 @@ impl Tap {
             format!("/proc/sys/net/ipv4/conf/{name}/promote_secondaries"),
             "1\n",
         );
-        let routes = ManagedRoutes::new(index)?;
+        let routes = ManagedRoutes::new(index, states.route_snapshots.clone());
         states.interfaces.write().unwrap().insert(index, Vec::new());
         states.invalidate_address_snapshot();
         Ok(Self {
@@ -108,7 +108,10 @@ impl Tap {
                 .filter(|&net| net.prefix_len() != 0 && policy.allows(net))
                 .collect(),
         );
-        let actual = interface_addresses(self.interface.index, &self.name)?;
+        let actual = self
+            .interface
+            .states
+            .observed_addresses(self.interface.index, &self.name)?;
         self.reconcile_observed(actual).await?;
         Ok(())
     }
@@ -130,6 +133,7 @@ impl Tap {
             .await?;
         if changed {
             self.interface.states.invalidate_address_snapshot();
+            self.interface.states.route_snapshots.invalidate().await;
             self.interface
                 .states
                 .interfaces
