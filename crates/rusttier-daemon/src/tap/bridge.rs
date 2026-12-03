@@ -50,7 +50,7 @@ async fn bridge(
 ) -> io::Result<()> {
     let mut configuration = port.configuration();
     let sender = port.sender();
-    let mut policy_updates = policies.subscribe();
+    let mut policy_updates = policies.subscribe(network);
     let mut tap = None;
     let mut buffer = vec![0; 65_536];
     let mut scan = tokio::time::interval(Duration::from_secs(1));
@@ -64,11 +64,7 @@ async fn bridge(
     loop {
         let config = configuration.borrow_and_update().clone();
         let Some(config) = config else { return Ok(()) };
-        let policy = policy_updates
-            .borrow_and_update()
-            .get(&network)
-            .cloned()
-            .unwrap_or_default();
+        let policy = policy_updates.borrow_and_update().clone();
         if config.status != NetworkStatus::Ok {
             tap = None;
             states.remove(network);

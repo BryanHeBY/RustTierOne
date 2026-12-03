@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ipnet::IpNet;
 use rusttier::{AddressScope, address_scope};
@@ -228,7 +228,7 @@ fn remove_policy_files(
 #[derive(Clone)]
 pub struct NetworkPolicies {
     directory: Arc<PathBuf>,
-    policies: Arc<watch::Sender<HashMap<u64, NetworkPolicy>>>,
+    policies: Arc<Mutex<HashMap<u64, watch::Sender<NetworkPolicy>>>>,
 }
 
 impl NetworkPolicies {
@@ -248,24 +248,29 @@ impl NetworkPolicies {
                     ..NetworkPolicy::default()
                 }
             });
-            policies.insert(id, policy);
+            policies.insert(id, watch::Sender::new(policy));
         }
         Ok(Self {
             directory: Arc::new(directory),
-            policies: Arc::new(watch::Sender::new(policies)),
+            policies: Arc::new(Mutex::new(policies)),
         })
     }
 
     pub fn get(&self, network: u64) -> NetworkPolicy {
         self.policies
-            .borrow()
+            .lock()
+            .unwrap()
             .get(&network)
-            .cloned()
+            .map(|sender| sender.borrow().clone())
             .unwrap_or_default()
     }
 
-    pub fn subscribe(&self) -> watch::Receiver<HashMap<u64, NetworkPolicy>> {
-        self.policies.subscribe()
+    pub fn subscribe(&self, network: u64) -> watch::Receiver<NetworkPolicy> {
+        let mut policies = self.policies.lock().unwrap();
+        policies.retain(|_, sender| {
+            sender.receiver_count() != 0 || *sender.borrow() != NetworkPolicy::default()
+        });
+        policies.entry(network).or_default().subscribe()
     }
 
     // The management API serializes network operations, including file writes.
@@ -303,9 +308,12 @@ impl NetworkPolicies {
             remove_policy_files(&self.directory, alternates, Some(&path))?;
         }
         if next != previous {
-            self.policies.send_modify(|policies| {
-                policies.insert(network, next);
-            });
+            self.policies
+                .lock()
+                .unwrap()
+                .entry(network)
+                .or_default()
+                .send_replace(next);
         }
         Ok(())
     }
@@ -315,8 +323,21 @@ impl NetworkPolicies {
             // Remove fallback names before the preferred file.
             remove_policy_files(&self.directory, files.into_iter().rev(), None)?;
         }
-        self.policies
-            .send_if_modified(|policies| policies.remove(&network).is_some());
+        let mut policies = self.policies.lock().unwrap();
+        if let Some(sender) = policies.get(&network) {
+            if sender.receiver_count() == 0 {
+                policies.remove(&network);
+            } else {
+                sender.send_if_modified(|policy| {
+                    let default = NetworkPolicy::default();
+                    if *policy == default {
+                        return false;
+                    }
+                    *policy = default;
+                    true
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -324,6 +345,30 @@ impl NetworkPolicies {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_one_network_only_notifies_its_subscribers() {
+        let home = tempfile::tempdir().unwrap();
+        let policies = NetworkPolicies::open(home.path()).unwrap();
+        let mut changed = policies.subscribe(1);
+        let unchanged = policies.subscribe(2);
+        policies
+            .update(
+                1,
+                PolicyUpdate {
+                    allow_dns: Some(true),
+                    ..PolicyUpdate::default()
+                },
+            )
+            .unwrap();
+        assert!(changed.has_changed().unwrap());
+        assert!(changed.borrow_and_update().dns);
+        assert!(!unchanged.has_changed().unwrap());
+        policies.remove(1).unwrap();
+        assert!(changed.has_changed().unwrap());
+        assert!(!changed.borrow_and_update().dns);
+        assert!(!unchanged.has_changed().unwrap());
+    }
 
     #[test]
     fn policy_updates_and_leave_retire_alternate_filenames() {
