@@ -2382,6 +2382,82 @@ def install_bond_profiles(rust, stock_id, *, reload=False):
     (rust.home / "local.conf").write_text(json.dumps({"settings": settings}), encoding="utf-8")
 
 
+def ip_preference_profiles(preference):
+    return {"dual-stack": {
+        "basePolicy": "balance-rr",
+        "links": {"node-rust": {"mode": "primary", "ipvPref": str(preference), "mtu": 880}},
+    }}
+
+
+def test_bond_ip_preference(rust, stock, info, overlays, local, remote):
+    rust_id, stock_id = (info[node]["address"] for node in (rust, stock))
+    endpoints = {f"{address}/{PORT}": family for family, address in remote.items()}
+
+    def wait_for_paths(eligible, bonded):
+        def current():
+            details = rust.request("bond", "show", stock_id)
+            if not details or details["bondingPolicyStr"] != "balance-rr":
+                return False
+            paths = {endpoints[path["address"]]: path for path in details["paths"]
+                     if path["ifname"] == "node-rust" and path["address"] in endpoints}
+            live = {family for family, path in paths.items() if path["eligible"]}
+            selected = {family for family, path in paths.items() if path["bonded"]}
+            return live == eligible and selected == bonded
+
+        try:
+            until(f"eligible families {eligible} and bonded families {bonded}", current, seconds=40)
+        except RuntimeError as error:
+            raise RuntimeError(f"{error}: {rust.request('bond', 'show', stock_id)}") from error
+
+    def set_preference(preference):
+        code, _, data = local_http(rust, "PUT", "/config/settings", {
+            "policies": ip_preference_profiles(preference),
+        })
+        if code != 200:
+            raise RuntimeError(f"could not set ipvPref={preference}: {code} {data}")
+
+    wait_for_paths({4, 6}, {6})
+    with ExitStack() as connections:
+        exchanges = [connections.enter_context(persistent_tcp(rust, stock, overlays[family]))
+                     for family in (4, 6)]
+
+        def check_traffic(family):
+            with capture_udp_payload(rust, "node-rust", remote[family], 880) as capture:
+                for exchange in exchanges:
+                    exchange()
+                if capture.wait(timeout=9) != 0:
+                    raise RuntimeError(f"no traffic used the selected IPv{family} path")
+
+        for preferred, fallback in ((6, 4), (4, 6)):
+            if preferred == 4:
+                set_preference(46)
+                wait_for_paths({4, 6}, {4})
+            check_traffic(preferred)
+            bits = {4: 24, 6: 64}[preferred]
+            run(*rust.prefix, "ip", "address", "del", f"{local[preferred]}/{bits}", "dev", "node-rust")
+            wait_for_paths({fallback}, {fallback})
+            # The original peer ages its remote paths independently. Leave
+            # both TCP streams open while it converges on the remaining path.
+            until(f"stock peer returning over IPv{fallback}",
+                  lambda: preferred_path(stock, rust_id) == f"{local[fallback]}/{PORT}", seconds=40)
+            check_traffic(fallback)
+            assign_underlay(rust.prefix, "node-rust", local[preferred])
+            wait_for_paths({4, 6}, {preferred})
+            check_traffic(preferred)
+            print(f"IPv{preferred} preference fell back to IPv{fallback} and recovered", flush=True)
+
+        for family in (4, 6):
+            set_preference(family)
+            wait_for_paths({family}, {family})
+            check_traffic(family)
+        set_preference(0)
+        wait_for_paths({4, 6}, {4, 6})
+        for exchange in exchanges:
+            exchange()
+    print("Bond family preferences switched and recovered on one physical link without closing either TCP session",
+          flush=True)
+
+
 def test_custom_bonding(rust, stock, other, info, rust_addresses, stock_addresses, network):
     other_addresses = overlay_addresses(other.join(network))
     until("traffic to the default bonding profile's peer", lambda: ping(rust, other_addresses[4]))
@@ -4673,6 +4749,23 @@ def test(directory, args, cleanup, nodes):
         }), encoding="utf-8")
 
     other = None
+    additional_addresses = ("10.249.20.1",) if args.port_mapping else ()
+    if args.bonding_ip_preference:
+        other_family = 6 if args.underlay_family == 4 else 4
+        second_base = "fd18:194::" if other_family == 6 else "192.168.194."
+        other_root, other_rust, other_stock = [f"{second_base}{host}" for host in (1, 2, 3)]
+        assign_underlay((), "underlay", other_root)
+        assign_underlay(rust.prefix, "node-rust", other_rust)
+        assign_underlay(stock.prefix, "node-stock", other_stock)
+        additional_addresses = (other_root,)
+        preference_local = {args.underlay_family: rust_address, other_family: other_rust}
+        preference_remote = {args.underlay_family: stock_address, other_family: other_stock}
+        for node, settings in ((rust, {
+            "defaultBondingPolicy": "dual-stack", "policies": ip_preference_profiles(64),
+        }), (stock, {})):
+            (node.home / "local.conf").write_text(json.dumps({"settings": {
+                "allowSecondaryPort": False, "portMappingEnabled": False, **settings,
+            }}), encoding="utf-8")
     backup_base = "fd18:195::" if args.underlay_family == 6 else "192.168.195."
     bond_paths = {"node-rust": stock_address, "backup-rust": f"{backup_base}3"}
     if (args.bonding or args.bonding_custom or args.bonding_reload
@@ -4703,7 +4796,6 @@ def test(directory, args, cleanup, nodes):
         test_planet_updates(directory, args, cleanup, args.rusttier_idtool or idtool, root, rust, stock,
                             (root_address, rust_address, stock_address))
         return
-    additional_addresses = ("10.249.20.1",) if args.port_mapping else ()
     moon_id = install_moon(directory, args.rusttier_idtool or idtool, root,
                            (node for node in nodes if node is not root), root_address, additional_addresses)
     if args.nat_rendezvous:
@@ -4828,6 +4920,10 @@ def test(directory, args, cleanup, nodes):
     if args.bonding_policy:
         test_bond_policy(rust, stock, info[stock]["address"], addresses[stock][4], args.bonding_policy,
                          bond_paths, args.underlay_family)
+        return
+    if args.bonding_ip_preference:
+        test_bond_ip_preference(rust, stock, info, addresses[stock],
+                                preference_local, preference_remote)
         return
     if args.bonding_quality or args.bonding_loss:
         test_bond_quality(rust, stock, info[stock]["address"], addresses[stock][4], loss=args.bonding_loss)
@@ -4956,6 +5052,8 @@ def main():
                           help="change live bond policies while carrying an established TCP connection")
     scenario.add_argument("--bonding-policy", choices=BOND_POLICY_CASES,
                           help="check the selected policy's wire traffic on both physical links")
+    scenario.add_argument("--bonding-ip-preference", action="store_true",
+                          help="test address family preference, failover, and failback on a dual-stack link")
     scenario.add_argument("--bonding-quality", action="store_true",
                           help="check balance-aware flow migration when one link develops latency")
     scenario.add_argument("--bonding-loss", action="store_true",
@@ -4976,7 +5074,7 @@ def main():
     ):
         parser.error("relay, NAT, port mapping, and custom, reload, quality, and loss bonding scenarios "
                      "require an IPv4 underlay and run separately")
-    if (args.bonding or args.bonding_policy) and args.exit_node:
+    if (args.bonding or args.bonding_policy or args.bonding_ip_preference) and args.exit_node:
         parser.error("standard bonding policies run separately from --exit-node")
     if args.path_policy and args.exit_node:
         parser.error("--path-policy runs a separate test")

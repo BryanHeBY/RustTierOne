@@ -28,7 +28,8 @@ def interop_cases(upstream, relay, user, controller):
 
     yield "relay-resume", [*base, "--tcp-relay", relay, "--relay-resume"]
     for option in ("bonding-quality", "bonding-loss", "multicore", "nat-rendezvous",
-                   "secondary-recovery", "daemon-lifecycle", "bonding", "bonding-custom", "bonding-reload"):
+                   "secondary-recovery", "daemon-lifecycle", "bonding", "bonding-custom", "bonding-reload",
+                   "bonding-ip-preference"):
         yield option, [*base, f"--{option}"]
     yield "daemon-user", [*base, "--daemon-user", user]
     yield "legacy-tun", ["sh", "tests/linux-legacy-tun.sh", "--upstream", upstream]

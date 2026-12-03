@@ -326,6 +326,8 @@ Run it with `--bonding-policy broadcast`, `--bonding-policy balance-rr`, `--bond
 
 Add `--underlay-family 6` to `--bonding` or `--bonding-policy` to run the same checks on IPv6 physical links.
 
+Run with `--bonding-ip-preference` to verify `ipvPref` on a dual-stack primary link. The test checks both preferred-family orders and both single-family settings, then verifies that `0` admits both paths. It removes and restores the preferred address in each direction and verifies the selected underlay with packet capture while keeping IPv4 and IPv6 overlay TCP sessions open.
+
 Run it with `--bonding-quality` to test latency-based migration with both links up. This case needs `tc` and the Linux `netem` queue discipline. It adds delay to one link, checks established and new UDP flows on the other, then removes the delay and verifies that the recovered link carries new flows again.
 
 Run it with `--bonding-loss` for the equivalent check with injected packet loss. The `packetLossRatio` field for a `balance-aware` path represents the fraction of recent round-trip probes that timed out. The policy uses it for the configured `linkQuality.plr_max` threshold.
