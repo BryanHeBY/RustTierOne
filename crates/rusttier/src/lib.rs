@@ -61,7 +61,7 @@ pub use runtime::{
     RuntimeEvent,
 };
 pub use state::{DirectoryStateStore, StateKey, StateStore};
-pub use transport::{IncomingPacket, OutgoingPacket, UdpTransport, WireTransport};
+pub use transport::{IncomingPacket, OutgoingPacket, UdpTransport, WireTransport, receive_udp};
 
 /// Version of the linked ZeroTier One protocol core.
 pub fn core_version() -> (i32, i32, i32) {

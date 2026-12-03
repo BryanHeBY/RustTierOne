@@ -7,7 +7,9 @@ use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
-use rusttier::{IncomingPacket, NodeId, OutgoingPacket, PathFamily, SocketInfo, WireTransport};
+use rusttier::{
+    IncomingPacket, NodeId, OutgoingPacket, PathFamily, SocketInfo, WireTransport, receive_udp,
+};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc};
@@ -86,26 +88,16 @@ pub(super) async fn read_socket(
     traffic: Arc<Traffic>,
 ) {
     let mut buffer = vec![0; 65_536];
-    loop {
-        match socket.recv_from(&mut buffer).await {
-            Ok((length, remote)) => {
-                traffic
-                    .udp_received
-                    .fetch_add(length as u64, Ordering::Relaxed);
-                if let Ok(slot) = incoming.try_reserve() {
-                    slot.send(Datagram {
-                        id,
-                        remote,
-                        data: buffer[..length].to_vec(),
-                    });
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::Interrupted
-                ) => {}
-            Err(_) => break,
+    while let Ok((length, remote)) = receive_udp(&socket, &mut buffer).await {
+        traffic
+            .udp_received
+            .fetch_add(length as u64, Ordering::Relaxed);
+        if let Ok(slot) = incoming.try_reserve() {
+            slot.send(Datagram {
+                id,
+                remote,
+                data: buffer[..length].to_vec(),
+            });
         }
     }
 }

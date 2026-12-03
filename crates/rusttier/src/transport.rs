@@ -115,9 +115,23 @@ pub trait WireTransport: Send + Sync + 'static {
 /// node runtime.
 pub struct UdpTransport(pub UdpSocket);
 
+/// Receive a UDP datagram, retrying interrupted reads and asynchronous ICMP port errors.
+pub async fn receive_udp(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    loop {
+        match socket.recv_from(buffer).await {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionRefused
+                ) => {}
+            result => return result,
+        }
+    }
+}
+
 impl WireTransport for UdpTransport {
     async fn receive(&self, buffer: &mut [u8]) -> io::Result<IncomingPacket> {
-        let (length, remote) = self.0.recv_from(buffer).await?;
+        let (length, remote) = receive_udp(&self.0, buffer).await?;
         Ok(IncomingPacket {
             socket: 0,
             remote,
@@ -141,6 +155,34 @@ mod tests {
     use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg, setsockopt, sockopt};
 
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires permission to bind loopback UDP sockets"]
+    async fn receives_again_after_an_icmp_port_error() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_address = peer.local_addr().unwrap();
+        drop(peer);
+
+        let transport = UdpTransport(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        transport.0.connect(peer_address).await.unwrap();
+        transport.0.send(b"unreachable").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), transport.0.ready(Interest::ERROR))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let peer = UdpSocket::bind(peer_address).await.unwrap();
+        peer.send_to(b"reachable", transport.0.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut buffer = [0; 128];
+        let packet = tokio::time::timeout(Duration::from_secs(2), transport.receive(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.remote, peer_address);
+        assert_eq!(&buffer[..packet.length], b"reachable");
+    }
 
     #[tokio::test]
     #[ignore = "requires permission to bind loopback UDP sockets"]
