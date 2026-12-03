@@ -1,8 +1,5 @@
 //! Handle browser login and callback routes and render a private completion page.
 
-use std::fs::OpenOptions;
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path as FsPath;
 use std::sync::LazyLock;
 
@@ -18,6 +15,7 @@ use serde::Deserialize;
 use super::{BrowserError, Sso};
 
 pub(super) const TEMPLATE_FILE: &str = "sso-auth.template.html";
+const MAX_TEMPLATE_BYTES: u64 = 256 * 1024;
 
 impl Sso {
     pub fn router(self) -> Router {
@@ -98,16 +96,9 @@ impl BrowserPage {
     }
 
     fn render(self, template: &FsPath, network: Option<u64>) -> Option<String> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(template)
-            .ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        let mut source = String::new();
-        file.read_to_string(&mut source).ok()?;
+        let source =
+            String::from_utf8(crate::credentials::read_config(template, MAX_TEMPLATE_BYTES).ok()?)
+                .ok()?;
 
         // Inja uses `else if` in both block tags and line statements.
         static ELSE_IF: LazyLock<Regex> = LazyLock::new(|| {

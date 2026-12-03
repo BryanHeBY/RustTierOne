@@ -19,6 +19,9 @@ use hyper::{Method, Request, StatusCode};
 use args::{BondCommand, Command, Options, hex_id};
 use client::ManagementClient;
 
+/// Maximum supported size of the daemon's local.conf file.
+pub const MAX_LOCAL_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Run the management CLI with an argument list that starts with the program name.
 ///
 /// The argument parser exits the process for requests such as `--help` and for
