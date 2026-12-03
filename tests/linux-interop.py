@@ -4571,9 +4571,13 @@ def test_private_network(args, cleanup, root, rust, stock, moon_id, root_address
     info = until("Rust private client management API", lambda: rust.request("info"))
     rust.command("join", network)
 
-    def status(expected):
+    def snapshot():
         return next((entry for entry in rust.request("listnetworks") or []
-                     if entry["nwid"] == network and entry["status"] == expected), None)
+                     if entry["nwid"] == network), {})
+
+    def status(expected):
+        port = snapshot()
+        return port if port.get("status") == expected else None
 
     def active():
         port = status("OK") or {}
@@ -4584,8 +4588,12 @@ def test_private_network(args, cleanup, root, rust, stock, moon_id, root_address
         raise RuntimeError("the Rust client created an interface without authorization")
     deny.unlink()
 
-    def assert_private_traffic():
-        port = until("authorized private TAP", active)
+    def assert_private_traffic(phase):
+        try:
+            until(f"controller configuration after {phase}", lambda: status("OK"), seconds=45)
+            port = until(f"private TAP after {phase}", active)
+        except RuntimeError as error:
+            raise RuntimeError(f"{error}. Network {snapshot()!r}. Controller path {preferred_path(rust, moon_id)!r}") from error
         if port["type"] != "PRIVATE":
             raise RuntimeError("the Rust client was not in a private network")
         addresses = overlay_addresses(port)
@@ -4640,7 +4648,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         finally:
             stop(process)
 
-    device, addresses = assert_private_traffic()
+    device, addresses = assert_private_traffic("initial authorization")
     rust.command("set", network, "allowDNS=true")
     print("The original and Rust clients exchanged dual-stack traffic using signed private memberships", flush=True)
 
@@ -4687,32 +4695,51 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
                        lambda: status("ACCESS_DENIED"), seconds=90)
         if denied["portDeviceName"] != "-" or not denied["allowDNS"]:
             raise RuntimeError("authorization loss did not hide the TAP or retain local policy")
-        until("private TAP removed on denial", lambda: run(
-            *rust.prefix, "ip", "link", "show", "dev", device, check=False,
-        ).returncode != 0)
     finally:
         stop(traffic)
+
+    def tap_removed(name):
+        try:
+            result = run(*rust.prefix, "ip", "link", "show", "dev", name, check=False, timeout=2)
+            return result.returncode != 0 and "does not exist" in result.stderr
+        except subprocess.TimeoutExpired:
+            return False
+
+    until("kernel TAP removed on denial", lambda: tap_removed(device))
     if "frame authorization is unavailable" in (rust.home / "daemon.log").read_text(encoding="utf-8"):
         raise RuntimeError("authorization loss was incorrectly reported as a TAP worker failure")
     for family in (4, 6):
         if ping(stock, addresses[family]):
             raise RuntimeError(f"the denied client still answered in IPv{family}")
-    root.process.send_signal(signal.SIGSTOP)
-    try:
-        stop(rust.process)
-        rust.start(cleanup, args.rusttier_one)
-        until("Rust management after restarting offline", lambda: rust.request("info"))
-        denied = until("cached private membership denial after restart", lambda: status("ACCESS_DENIED"))
-        if denied["portDeviceName"] != "-" or not denied["allowDNS"]:
-            raise RuntimeError("the denied network restored its TAP or lost local policy after restart")
-        deny.unlink()
-    finally:
-        root.process.send_signal(signal.SIGCONT)
-    _, restored = assert_private_traffic()
-    if restored != addresses or rust.request("info")["address"] != info["address"]:
-        raise RuntimeError("reauthorization changed the client identity or assigned addresses")
-    print("Denial removed the TAP across an offline restart, and reauthorization restored traffic on the same identity",
-          flush=True)
+
+    def restart_blocked(expected, controller_flag):
+        root.process.send_signal(signal.SIGSTOP)
+        try:
+            stop(rust.process)
+            rust.start(cleanup, args.rusttier_one)
+            until("Rust management after restarting offline", lambda: rust.request("info"))
+            blocked = until(f"cached {expected} after restart", lambda: status(expected))
+            if blocked["portDeviceName"] != "-" or not blocked["allowDNS"] or not tap_removed(device):
+                raise RuntimeError(f"{expected} restored a TAP or lost local policy after restart")
+            if expected == "AUTHENTICATION_REQUIRED" and blocked.get("authenticationURL"):
+                raise RuntimeError("the daemon restored a stale controller login URL")
+            controller_flag.unlink()
+        finally:
+            root.process.send_signal(signal.SIGCONT)
+        _, restored = assert_private_traffic(expected)
+        if restored != addresses or rust.request("info")["address"] != info["address"]:
+            raise RuntimeError("reauthorization changed the client identity or assigned addresses")
+        print(f"{expected} survived an offline restart and fresh authorization restored dual-stack traffic", flush=True)
+
+    restart_blocked("ACCESS_DENIED", deny)
+    flag, expected = (("challenge-private-member", "AUTHENTICATION_REQUIRED") if args.underlay_family == 4
+                      else ("remove-private-network", "NOT_FOUND"))
+    controller_flag = root.home / flag
+    controller_flag.touch()
+    blocked = until(f"controller {expected} after configuration refresh", lambda: status(expected), seconds=90)
+    if expected == "AUTHENTICATION_REQUIRED" and not blocked.get("authenticationURL"):
+        raise RuntimeError("the online challenge did not publish the controller login URL")
+    restart_blocked(expected, controller_flag)
 
 
 def test_ethernet_bridge(args, cleanup, root, rust, stock, moon_id, root_address):

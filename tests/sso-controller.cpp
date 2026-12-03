@@ -183,6 +183,17 @@ class FixtureController : public NetworkController {
 			sender->ncSendError(private_network, request, peer, NC_ERROR_ACCESS_DENIED, nullptr, 0);
 			return;
 		}
+		if (member.host == 2 && std::filesystem::is_regular_file(home / "challenge-private-member")) {
+			Dictionary<8192> payload;
+			payload.add(ZT_AUTHINFO_DICT_KEY_VERSION, uint64_t(0));
+			payload.add(ZT_AUTHINFO_DICT_KEY_AUTHENTICATION_URL, login_url);
+			sender->ncSendError(private_network, request, peer, NC_ERROR_AUTHENTICATION_REQUIRED, payload.data(), payload.sizeBytes());
+			return;
+		}
+		if (member.host == 2 && std::filesystem::is_regular_file(home / "remove-private-network")) {
+			sender->ncSendError(private_network, request, peer, NC_ERROR_OBJECT_NOT_FOUND, nullptr, 0);
+			return;
+		}
 		NetworkConfig config;
 		config.networkId = private_network;
 		config.issuedTo = peer;

@@ -34,9 +34,6 @@ namespace ZeroTier {
 
 namespace {
 
-// A membership marker replaces the cached config after an explicit controller denial.
-constexpr char ACCESS_DENIED_STATE[] = "access-denied\n";
-
 // Returns true if packet appears valid; pos and proto will be set
 static inline bool _ipv6GetPayload(const uint8_t* frameData, unsigned int frameLen, unsigned int& pos, unsigned int& proto)
 {
@@ -686,11 +683,17 @@ Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void
 		Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>* dict = new Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>();
 		try {
 			int n = RR->node->stateObjectGet(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, tmp, dict->unsafeData(), ZT_NETWORKCONFIG_DICT_CAPACITY - 1);
-			if (n == (int)(sizeof(ACCESS_DENIED_STATE) - 1) && memcmp(dict->unsafeData(), ACCESS_DENIED_STATE, sizeof(ACCESS_DENIED_STATE) - 1) == 0) {
-				_netconfFailure = NETCONF_FAILURE_ACCESS_DENIED;
-				got = true;
+			if (n > 1) {
+				const std::string_view saved(dict->unsafeData(), n);
+				for (const auto failure : { NETCONF_FAILURE_ACCESS_DENIED, NETCONF_FAILURE_NOT_FOUND, NETCONF_FAILURE_AUTHENTICATION_REQUIRED }) {
+					if (saved == _failureMarker(failure)) {
+						_netconfFailure = failure;
+						got = true;
+						break;
+					}
+				}
 			}
-			else if (n > 1) {
+			if (! got && n > 1) {
 				NetworkConfig* nconf = new NetworkConfig();
 				try {
 					if (nconf->fromDictionary(*dict)) {
@@ -1226,12 +1229,51 @@ uint64_t Network::handleConfigChunk(void* tPtr, const uint64_t packetId, const A
 	return 0;
 }
 
+std::string_view Network::_failureMarker(NetconfFailure failure)
+{
+	switch (failure) {
+		case NETCONF_FAILURE_ACCESS_DENIED:
+			return "access-denied\n";
+		case NETCONF_FAILURE_NOT_FOUND:
+			return "not-found\n";
+		case NETCONF_FAILURE_AUTHENTICATION_REQUIRED:
+			return "authentication-required\n";
+		default:
+			return {};
+	}
+}
+
+void Network::_setNetconfFailure(void* tPtr, NetconfFailure failure)
+{
+	// Keep the joined network across restarts without reviving its old config or SSO challenge.
+	_netconfFailure = failure;
+	const auto marker = _failureMarker(failure);
+	const uint64_t id[2] = { _id, 0 };
+	RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, marker.data(), marker.size());
+}
+
 void Network::setAccessDenied(void* tPtr)
 {
 	Mutex::Lock _l(_lock);
-	_netconfFailure = NETCONF_FAILURE_ACCESS_DENIED;
-	const uint64_t id[2] = { _id, 0 };
-	RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, ACCESS_DENIED_STATE, sizeof(ACCESS_DENIED_STATE) - 1);
+	_setNetconfFailure(tPtr, NETCONF_FAILURE_ACCESS_DENIED);
+	_sendUpdateEvent(tPtr);
+}
+
+void Network::setNotFound(void* tPtr)
+{
+	Mutex::Lock _l(_lock);
+	_setNetconfFailure(tPtr, NETCONF_FAILURE_NOT_FOUND);
+	_sendUpdateEvent(tPtr);
+}
+
+void Network::setAuthenticationRequired(void* tPtr, const char* url)
+{
+	Mutex::Lock _l(_lock);
+	_setNetconfFailure(tPtr, NETCONF_FAILURE_AUTHENTICATION_REQUIRED);
+	_authenticationURL = (url) ? url : "";
+	_config.ssoEnabled = true;
+	_config.ssoVersion = 0;
+	_config.authenticationExpiryTime = 0;
 	_sendUpdateEvent(tPtr);
 }
 
@@ -1843,7 +1885,7 @@ Membership& Network::_membership(const Address& a)
 void Network::setAuthenticationRequired(void* tPtr, const char* issuerURL, const char* centralEndpoint, const char* clientID, const char* ssoProvider, const char* nonce, const char* state)
 {
 	Mutex::Lock _l(_lock);
-	_netconfFailure = NETCONF_FAILURE_AUTHENTICATION_REQUIRED;
+	_setNetconfFailure(tPtr, NETCONF_FAILURE_AUTHENTICATION_REQUIRED);
 	_config.ssoEnabled = true;
 	_config.ssoVersion = 1;
 	_config.authenticationExpiryTime = 0;

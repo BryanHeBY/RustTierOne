@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <stdint.h>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #define ZT_NETWORK_MAX_INCOMING_UPDATES 3
@@ -231,27 +232,12 @@ class Network {
 	/**
 	 * Set netconf failure to 'not found' -- called by IncomingPacket when controller reports this
 	 */
-	inline void setNotFound(void* tPtr)
-	{
-		Mutex::Lock _l(_lock);
-		_netconfFailure = NETCONF_FAILURE_NOT_FOUND;
-
-		_sendUpdateEvent(tPtr);
-	}
+	void setNotFound(void* tPtr);
 
 	/**
 	 * Set netconf failure to 'authentication required' possibly with an authorization URL
 	 */
-	inline void setAuthenticationRequired(void* tPtr, const char* url)
-	{
-		Mutex::Lock _l(_lock);
-		_netconfFailure = NETCONF_FAILURE_AUTHENTICATION_REQUIRED;
-		_authenticationURL = (url) ? url : "";
-		_config.ssoEnabled = true;
-		_config.ssoVersion = 0;
-		_config.authenticationExpiryTime = 0;
-		_sendUpdateEvent(tPtr);
-	}
+	void setAuthenticationRequired(void* tPtr, const char* url);
 
 	/**
 	 * set netconf failure to 'authentication required' along with info needed
@@ -449,6 +435,9 @@ class Network {
 	}
 
   private:
+	enum NetconfFailure { NETCONF_FAILURE_NONE, NETCONF_FAILURE_ACCESS_DENIED, NETCONF_FAILURE_NOT_FOUND, NETCONF_FAILURE_AUTHENTICATION_REQUIRED };
+	static std::string_view _failureMarker(NetconfFailure failure);
+	void _setNetconfFailure(void* tPtr, NetconfFailure failure);   // assumes _lock is locked
 	ZT_VirtualNetworkStatus _status() const;
 	void _externalConfig(ZT_VirtualNetworkConfig* ec) const;   // assumes _lock is locked
 	bool _gate(const SharedPtr<Peer>& peer);
@@ -485,7 +474,7 @@ class Network {
 
 	bool _destroyed;
 
-	enum { NETCONF_FAILURE_NONE, NETCONF_FAILURE_ACCESS_DENIED, NETCONF_FAILURE_NOT_FOUND, NETCONF_FAILURE_INIT_FAILED, NETCONF_FAILURE_AUTHENTICATION_REQUIRED } _netconfFailure;
+	NetconfFailure _netconfFailure;
 	int _portError;	  // return value from port config callback
 	std::string _authenticationURL;
 
