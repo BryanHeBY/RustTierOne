@@ -173,10 +173,6 @@ impl ResolvedLink {
 
     fn disconnect(&mut self) {
         self.bus = None;
-        if let Some(applied) = &mut self.applied {
-            // A request may have reached the service before its reply was lost.
-            applied.settings = None;
-        }
     }
 
     async fn reconcile(&mut self, desired: Option<SplitDns>) -> zbus::Result<()> {
@@ -193,19 +189,31 @@ impl ResolvedLink {
         let owner = match dbus.get_name_owner(BusName::try_from(SERVICE)?).await {
             Ok(owner) => owner,
             Err(fdo::Error::NameHasNoOwner(_)) if desired.is_none() => {
-                self.applied = None;
+                // A replacement resolver can reload the per-link state from /run.
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
         };
-        if self
-            .applied
-            .as_ref()
-            .is_some_and(|applied| applied.owner != owner)
-        {
-            self.applied = None;
-        }
         let resolver = Proxy::new(bus, owner.as_ref().clone(), PATH, INTERFACE).await?;
+        let pid = dbus
+            .get_connection_unix_process_id(BusName::Unique(owner.as_ref().clone()))
+            .await?;
+        // Link indexes are scoped to a network namespace.
+        ensure_local_namespace(pid)?;
+        if let Some(applied) = &mut self.applied
+            && applied.owner != owner
+        {
+            let current = LinkSettings::read(&resolver, self.index).await?;
+            if applied
+                .settings
+                .as_ref()
+                .is_some_and(|written| current.matches(written))
+            {
+                applied.owner = owner.clone();
+            } else {
+                self.applied = None;
+            }
+        }
         let previous = self
             .applied
             .as_ref()
@@ -218,12 +226,6 @@ impl ResolvedLink {
             return Ok(());
         }
 
-        let pid = dbus
-            .get_connection_unix_process_id(BusName::Unique(owner.as_ref().clone()))
-            .await?;
-        // Link indexes are scoped to a network namespace. A host bus may also
-        // be mounted inside a container with a different network namespace.
-        ensure_local_namespace(pid)?;
         let Some(desired) = desired else {
             if let Some(applied) = &self.applied {
                 applied.original.restore(&resolver, self.index).await?;
@@ -241,7 +243,9 @@ impl ResolvedLink {
             });
         }
         let applied = self.applied.as_mut().unwrap();
-        applied.settings = None;
+        // The request can take effect before the reply is lost. Read back the
+        // link before deciding whether a future reconciliation needs a write.
+        applied.settings = Some(desired.clone());
         if let Err(error) = configure_resolver(&resolver, self.index, &desired).await {
             if applied
                 .original
@@ -253,7 +257,6 @@ impl ResolvedLink {
             }
             return Err(error);
         }
-        applied.settings = Some(desired);
         Ok(())
     }
 }

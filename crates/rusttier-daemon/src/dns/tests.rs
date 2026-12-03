@@ -258,6 +258,36 @@ async fn resolver_configuration_is_reverted_and_restored_across_service_changes(
 }
 
 #[tokio::test]
+#[ignore = "requires dbus-daemon and permission to bind a private Unix socket"]
+async fn resolver_restart_with_saved_link_state_keeps_original_settings() {
+    let bus = PrivateBus::start().await;
+    let resolver = MockResolver::default();
+    let original = vec![("admin.example".into(), false)];
+    resolver.set_link_domains(17, original.clone());
+    let service = bus.resolver(resolver.clone()).await;
+    let mut link = ResolvedLink::new(17);
+    link.bus = Some(
+        Builder::address(bus.address.as_str())
+            .build()
+            .await
+            .unwrap(),
+    );
+    let dns = SplitDns {
+        domain: "managed.example".into(),
+        servers: vec!["10.8.0.53".parse().unwrap()],
+    };
+    link.reconcile(Some(dns)).await.unwrap();
+
+    service.release_name(SERVICE).await.unwrap();
+    link.reconcile(None).await.unwrap();
+    // The new owner reloads the same DNS values from the previous instance's runtime state.
+    let _replacement = bus.resolver(resolver.clone()).await;
+    link.reconcile(None).await.unwrap();
+    assert_eq!(MockLink(resolver).domains(), original);
+    assert!(link.applied.is_none());
+}
+
+#[tokio::test]
 #[ignore = "run through tests/linux-dns.sh with an isolated systemd-resolved instance"]
 async fn system_resolver_applies_and_removes_tap_configuration() {
     use tun_rs::{DeviceBuilder, Layer};
