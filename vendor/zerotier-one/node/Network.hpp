@@ -226,13 +226,7 @@ class Network {
 	/**
 	 * Set netconf failure to 'access denied' -- called in IncomingPacket when controller reports this
 	 */
-	inline void setAccessDenied(void* tPtr)
-	{
-		Mutex::Lock _l(_lock);
-		_netconfFailure = NETCONF_FAILURE_ACCESS_DENIED;
-
-		_sendUpdateEvent(tPtr);
-	}
+	void setAccessDenied(void* tPtr);
 
 	/**
 	 * Set netconf failure to 'not found' -- called by IncomingPacket when controller reports this

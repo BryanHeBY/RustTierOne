@@ -4666,11 +4666,22 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
     for family in (4, 6):
         if ping(stock, addresses[family]):
             raise RuntimeError(f"the denied client still answered in IPv{family}")
-    deny.unlink()
+    root.process.send_signal(signal.SIGSTOP)
+    try:
+        stop(rust.process)
+        rust.start(cleanup, args.rusttier_one)
+        until("Rust management after restarting offline", lambda: rust.request("info"))
+        denied = until("cached private membership denial after restart", lambda: status("ACCESS_DENIED"))
+        if denied["portDeviceName"] != "-" or not denied["allowDNS"]:
+            raise RuntimeError("the denied network restored its TAP or lost local policy after restart")
+        deny.unlink()
+    finally:
+        root.process.send_signal(signal.SIGCONT)
     _, restored = assert_private_traffic()
     if restored != addresses or rust.request("info")["address"] != info["address"]:
         raise RuntimeError("reauthorization changed the client identity or assigned addresses")
-    print("Denial removed the TAP and stopped traffic, and reauthorization restored traffic on the same identity", flush=True)
+    print("Denial removed the TAP across an offline restart, and reauthorization restored traffic on the same identity",
+          flush=True)
 
 
 def test_ethernet_bridge(args, cleanup, root, rust, stock, moon_id, root_address):

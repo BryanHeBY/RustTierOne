@@ -16,6 +16,8 @@ The core initializes complete C ABI network and peer snapshots so Rust can safel
 
 Inbound trusted paths require a matching nonzero trust ID. An MTU-only physical prefix continues to require the normal node authentication.
 
+An explicit controller denial replaces the last authorized configuration with a remembered-membership marker. On restart the core restores the denied state and requests fresh authorization. Other cached network configurations continue to support offline startup.
+
 Node startup requires a private key in `identity.secret` and returns `ZT_RUSTTIER_RESULT_FATAL_ERROR_INVALID_IDENTITY` for an invalid saved identity. The native constructor reports invalid state without C++ exception unwinding, and the C entry point destroys any partially initialized node before returning the error. Validation derives both public key components from the private key when present. The core repairs a missing or mismatched public identity record from the validated private identity, comparing the complete record length and contents.
 
 User message submission validates the node address and packet capacity before appending the payload. An empty message requires no payload pointer.

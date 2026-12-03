@@ -34,6 +34,9 @@ namespace ZeroTier {
 
 namespace {
 
+// A membership marker replaces the cached config after an explicit controller denial.
+constexpr char ACCESS_DENIED_STATE[] = "access-denied\n";
+
 // Returns true if packet appears valid; pos and proto will be set
 static inline bool _ipv6GetPayload(const uint8_t* frameData, unsigned int frameLen, unsigned int& pos, unsigned int& proto)
 {
@@ -683,7 +686,11 @@ Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void
 		Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>* dict = new Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>();
 		try {
 			int n = RR->node->stateObjectGet(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, tmp, dict->unsafeData(), ZT_NETWORKCONFIG_DICT_CAPACITY - 1);
-			if (n > 1) {
+			if (n == (int)(sizeof(ACCESS_DENIED_STATE) - 1) && memcmp(dict->unsafeData(), ACCESS_DENIED_STATE, sizeof(ACCESS_DENIED_STATE) - 1) == 0) {
+				_netconfFailure = NETCONF_FAILURE_ACCESS_DENIED;
+				got = true;
+			}
+			else if (n > 1) {
 				NetworkConfig* nconf = new NetworkConfig();
 				try {
 					if (nconf->fromDictionary(*dict)) {
@@ -1219,6 +1226,15 @@ uint64_t Network::handleConfigChunk(void* tPtr, const uint64_t packetId, const A
 	return 0;
 }
 
+void Network::setAccessDenied(void* tPtr)
+{
+	Mutex::Lock _l(_lock);
+	_netconfFailure = NETCONF_FAILURE_ACCESS_DENIED;
+	const uint64_t id[2] = { _id, 0 };
+	RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, ACCESS_DENIED_STATE, sizeof(ACCESS_DENIED_STATE) - 1);
+	_sendUpdateEvent(tPtr);
+}
+
 int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveToDisk)
 {
 	if (_destroyed) {
@@ -1230,14 +1246,13 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 		if ((nconf.issuedTo != RR->identity.address()) || (nconf.networkId != _id)) {
 			return 0;	// invalid config that is not for us or not for this network
 		}
-		if (_config == nconf) {
-			return 1;	// OK config, but duplicate of what we already have
-		}
-
 		ZT_VirtualNetworkConfig ctmp;
 		bool oldPortInitialized;
 		{	// do things that require lock here, but unlock before calling callbacks
 			Mutex::Lock _l(_lock);
+			if (_config == nconf && _netconfFailure == NETCONF_FAILURE_NONE) {
+				return 1;	// OK config, but duplicate of what we already have
+			}
 
 			_config = nconf;
 			_authenticationURL = nconf.ssoEnabled ? nconf.authenticationURL : "";
