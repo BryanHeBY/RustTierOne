@@ -59,6 +59,9 @@ pub enum Error {
     /// The network authorization service failed to confirm authorization.
     #[error("the network authorization service rejected the login")]
     Authorization,
+    /// The authorization service may accept the same request after recovery.
+    #[error("the network authorization service is temporarily unavailable")]
+    AuthorizationUnavailable,
     /// The network authorization service reported an unavailable seat.
     #[error("the network authorization service requires an available seat")]
     Capacity,

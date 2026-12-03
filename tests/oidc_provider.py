@@ -40,6 +40,8 @@ class Provider(ThreadingHTTPServer):
         self.jwks_requests_at_refresh = None
         self.jwks_outage = False
         self.stale_jwks = None
+        self.publish_keys_at = None
+        self.refresh_submissions = []
         self.certificate = directory / "ca.pem"
         self.key = directory / "server.key"
         cert = directory / "server.pem"
@@ -107,9 +109,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.jwks_outage:
                 self.server.jwks_outage = False
                 self.send_json(503, {"error": "temporarily_unavailable"})
-            elif self.server.stale_jwks is not None:
+            elif self.server.publish_keys_at is not None and time.monotonic() < self.server.publish_keys_at:
                 self.send_json(200, {"keys": [self.server.stale_jwks]})
-                self.server.stale_jwks = None
             else:
                 self.send_json(200, {"keys": [self.server.signing[1]]})
         elif path.path == "/authorize":
@@ -164,6 +165,7 @@ class Handler(BaseHTTPRequestHandler):
             self.server.stale_jwks = self.server.signing[1]
             self.server.signing = self.server.rotated
             self.server.jwks_outage = True
+            self.server.publish_keys_at = time.monotonic() + 21
             nonce = None  # A compliant refreshed ID token may omit the nonce claim.
             expiry = int(time.time()) + 180
             self.server.refreshed_expiry = expiry
@@ -187,6 +189,11 @@ class Handler(BaseHTTPRequestHandler):
         )):
             self.send_json(400, {"errorMessage": "invalid state"})
             return
+        if state == "refresh":
+            self.server.refresh_submissions.append(fields["id_token"])
+            if len(self.server.refresh_submissions) == 1:
+                self.send_json(503, {"errorMessage": "authorization temporarily unavailable"})
+                return
         Path(self.server.authorization).touch()
         self.send_json(200, {})
 

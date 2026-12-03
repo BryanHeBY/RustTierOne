@@ -29,7 +29,7 @@ SCHEMA = "<scpd><actionList>" + "".join(
 ) + "</actionList></scpd>"
 
 
-def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=None, commit_delays=()):
+def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=None, commit_delays=(), mappings=None):
     requests = []
     if protocol == "nat-pmp":
         receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -47,7 +47,8 @@ def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=N
                                      public_port if lifetime else 0, 6 if lifetime else 0)
                 receiver.sendto(answer, source)
     else:
-        mappings = {}
+        if mappings is None:
+            mappings = {}
         delays = iter(commit_delays)
 
         class Handler(BaseHTTPRequestHandler):

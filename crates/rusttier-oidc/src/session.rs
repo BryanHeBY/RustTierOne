@@ -1,6 +1,7 @@
 //! Token exchange, claim verification, and controller authorization for a browser login.
 
-use std::time::{Duration, Instant};
+use std::future::{Future, ready};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use openidconnect::core::{
     CoreIdTokenVerifier, CoreJsonWebKeySet, CoreProviderMetadata, CoreTokenResponse,
@@ -72,6 +73,7 @@ impl Exchange {
             expires_at_ms: token.expires_at_ms,
             refresh_token: response.refresh_token().cloned(),
             pending_refresh: None,
+            pending_authorization: None,
             exchange: self,
         })
     }
@@ -173,9 +175,17 @@ impl Exchange {
             .form(&fields)
             .send()
             .await
-            .map_err(|_| Error::Authorization)?;
+            .map_err(|_| Error::AuthorizationUnavailable)?;
         if response.status() == StatusCode::PAYMENT_REQUIRED {
             return Err(Error::Capacity);
+        }
+        if response.status().is_server_error()
+            || matches!(
+                response.status(),
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+            )
+        {
+            return Err(Error::AuthorizationUnavailable);
         }
         if !response.status().is_success() {
             return Err(Error::Authorization);
@@ -205,6 +215,7 @@ pub struct Session {
     expires_at_ms: u64,
     refresh_token: Option<RefreshToken>,
     pending_refresh: Option<(Instant, CoreTokenResponse)>,
+    pending_authorization: Option<(VerifiedToken, Option<RefreshToken>)>,
     exchange: Exchange,
 }
 
@@ -219,11 +230,60 @@ impl Session {
         self.refresh_token.is_some()
     }
 
+    /// Report whether a replacement response can still be verified or submitted.
+    ///
+    /// This recovery window is independent of the expiration of the existing lease.
+    pub fn renewal_pending(&self) -> bool {
+        self.pending_refresh
+            .as_ref()
+            .is_some_and(|(received, _)| received.elapsed() < KEY_PUBLICATION_TIMEOUT)
+            || self
+                .pending_authorization
+                .as_ref()
+                .is_some_and(|(token, _)| token.expires_at_ms > unix_ms())
+    }
+
     /// Refresh the provider session and submit the replacement ID token to the controller.
     ///
     /// Renewal requires a refresh token and an ID token for the same subject.
     /// On success, hosts can request a fresh network configuration from the node.
     pub async fn refresh(&mut self) -> Result<(), Error> {
+        self.refresh_if(|| ready(true)).await
+    }
+
+    /// Refresh, checking that the host still accepts this challenge before submission.
+    pub async fn refresh_if<F: Future<Output = bool>>(
+        &mut self,
+        still_current: impl FnOnce() -> F,
+    ) -> Result<(), Error> {
+        if self.pending_authorization.is_none() {
+            self.verify_refresh().await?;
+        }
+        let (token, _) = self.pending_authorization.as_ref().unwrap();
+        if !still_current().await {
+            self.pending_authorization = None;
+            self.refresh_token = None;
+            return Err(Error::Challenge);
+        }
+        if token.expires_at_ms <= unix_ms() {
+            self.pending_authorization = None;
+            self.refresh_token = None;
+            return Err(Error::InvalidToken);
+        }
+        let authorized = self.exchange.authorize(token, "refresh", true).await;
+        if matches!(authorized, Err(Error::AuthorizationUnavailable)) {
+            return authorized;
+        }
+        let (token, replacement) = self.pending_authorization.take().unwrap();
+        authorized?;
+        if let Some(replacement) = replacement {
+            self.refresh_token = Some(replacement);
+        }
+        self.expires_at_ms = token.expires_at_ms;
+        Ok(())
+    }
+
+    async fn verify_refresh(&mut self) -> Result<(), Error> {
         if self.pending_refresh.is_none() {
             let refresh_token = self
                 .refresh_token
@@ -256,11 +316,14 @@ impl Session {
         if token.subject != self.subject {
             return Err(Error::InvalidToken);
         }
-        if let Some(replacement) = response.refresh_token() {
-            self.refresh_token = Some(replacement.clone());
-        }
-        self.exchange.authorize(&token, "refresh", true).await?;
-        self.expires_at_ms = token.expires_at_ms;
+        self.pending_authorization = Some((token, response.refresh_token().cloned()));
         Ok(())
     }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }

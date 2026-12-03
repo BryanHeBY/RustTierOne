@@ -2091,8 +2091,9 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     }}
     """)
     hold_renewals = Event()
+    igd_mappings = {}
     requests = mapping_gateway.start(cleanup, args.port_mapping, "10.249.20.1", external, public_port,
-                                     hold_renewals=hold_renewals, commit_delays=(0, 0.8, 2.2))
+                                     hold_renewals=hold_renewals, commit_delays=(0, 0.8, 2.2), mappings=igd_mappings)
     config = {"settings": {"secondaryPort": str(secondary), "tertiaryPort": str(tertiary),
                            "allowTcpFallbackRelay": False}}
     (rust.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
@@ -2205,6 +2206,42 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
               lambda: requests.count(release) == 6 and mapped())
         if any(request == (None, None, tertiary, 0) for request in requests):
             raise RuntimeError("the daemon deleted the gateway's conflicting port")
+
+        journal_path = rust.home / "upnp-mappings.json"
+        confirmed, = json.loads(journal_path.read_bytes())
+        if not confirmed["confirmed"]:
+            raise RuntimeError("the active UPnP mapping had no confirmed recovery record")
+        original = dict(igd_mappings[public_port])
+        foreign = {**original, "NewInternalClient": "10.249.20.9", "NewPortMappingDescription": "administrator"}
+        igd_mappings[public_port] = foreign
+        stop(rust.process)
+        if igd_mappings.get(public_port) != foreign or json.loads(journal_path.read_bytes()):
+            raise RuntimeError("shutdown removed a mapping reassigned by the gateway administrator")
+
+        # The journal identifies the old target even when the host's address
+        # and the port mapping protocol both change on the next start.
+        igd_mappings[public_port] = original
+        journal_path.write_text(json.dumps([confirmed]))
+        run(*rust.prefix, "ip", "addr", "del", local + "/24", "dev", "node-rust")
+        run(*rust.prefix, "ip", "addr", "add", "10.249.20.3/24", "dev", "node-rust")
+        run(*rust.prefix, "ip", "route", "replace", "default", "via", "10.249.20.1", "dev", "node-rust")
+        with ExitStack() as pmp:
+            pmp_requests = mapping_gateway.start(pmp, "nat-pmp", "10.249.20.1", external, public_port)
+            rust.start(cleanup, args.rusttier_one)
+            until("NAT-PMP and recovered UPnP cleanup after DHCP changed",
+                  lambda: any(lifetime for _, _, lifetime in pmp_requests)
+                  and public_port not in igd_mappings and mapped())
+            stop(rust.process)
+
+        # A complete, empty gateway table can retire an entire legacy journal.
+        legacy = {key: value for key, value in confirmed.items() if key not in {"confirmed", "requested_at"}}
+        journal_path.write_text(json.dumps([{**legacy, "external": 44000 + index} for index in range(64)]))
+        rust.start(cleanup, args.rusttier_one)
+        until("a new UPnP allocation after retiring absent historical records", mapped)
+        current = json.loads(journal_path.read_bytes())
+        if len(current) != 1 or current[0]["local"] != f"10.249.20.3:{tertiary}":
+            raise RuntimeError("absent history remained in the UPnP journal")
+        stop(rust.process)
     print("The gateway received mapping removal after a live settings change and after shutdown", flush=True)
 
 
@@ -5063,12 +5100,13 @@ def test_oidc_login(directory, args, cleanup, root, rust, moon, root_address):
         return (config.get("status") == "OK" and config.get("portDeviceName") != "-"
                 and provider.refreshed_expiry and config.get("authenticationExpiryTime") == provider.refreshed_expiry * 1000)
 
-    until("refreshed SSO lease and TAP configuration", renewed)
-    if provider.jwks_requests != provider.jwks_requests_at_refresh + 3:
-        raise RuntimeError("renewal did not retry the failed fetch and the stale JWKS response")
-    if provider.central_requests != ["fixture-state", "refresh"] or provider.token_requests != [
+    until("refreshed SSO lease and TAP configuration", renewed, seconds=42)
+    if provider.jwks_requests < provider.jwks_requests_at_refresh + 5:
+        raise RuntimeError("renewal did not continue checking JWKS after the old lease expired")
+    if (provider.central_requests != ["fixture-state", "refresh", "refresh"]
+        or len(set(provider.refresh_submissions)) != 1 or provider.token_requests != [
         "authorization_code", "authorization_code", "authorization_code", "refresh_token"
-    ]:
+    ]):
         raise RuntimeError("the client did not perform the expected token exchange and refresh")
     rust.command("leave", network)
     if local_http(rust, "GET", urlsplit(url).path, token=None)[0] != 400:

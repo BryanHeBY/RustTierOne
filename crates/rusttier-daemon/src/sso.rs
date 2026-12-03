@@ -92,15 +92,19 @@ impl Sso {
             return View::default();
         }
         if let Some(Entry {
-            phase: Phase::Authorized { expires_at_ms, .. },
+            phase:
+                Phase::Authorized {
+                    expires_at_ms,
+                    task,
+                },
             challenge: previous,
             ..
         }) = entries.get(&config.id)
-            && *expires_at_ms > now_ms()
             && session_applies(previous, challenge, config.status)
+            && (*expires_at_ms > now_ms() || task.as_ref().is_some_and(|task| !task.is_finished()))
         {
             return View {
-                expires_at_ms: Some(*expires_at_ms),
+                expires_at_ms: (*expires_at_ms > now_ms()).then_some(*expires_at_ms),
                 login_url: None,
             };
         }
@@ -301,18 +305,13 @@ async fn renew(
     loop {
         sleep(delay).await;
         let Some(inner) = weak.upgrade() else { return };
-        let Ok(Some(config)) = inner.node.network(network).await else {
-            return;
-        };
-        let current = config.sso.and_then(|sso| sso.oidc);
-        if !current
-            .as_ref()
-            .is_some_and(|current| session_applies(&challenge, current, config.status))
-        {
+        if !renewal_applies(&inner, network, &ticket, &challenge).await {
             return;
         }
-        let renewed = session.refresh().await.is_ok();
-        if renewed {
+        let renewed = session
+            .refresh_if(|| renewal_applies(&inner, network, &ticket, &challenge))
+            .await;
+        if renewed.is_ok() {
             let expires_at = session.expires_at_ms();
             {
                 let mut entries = inner.entries.lock().unwrap();
@@ -328,14 +327,40 @@ async fn renew(
             }
             let _ = inner.node.request_network_configuration(network).await;
             delay = refresh_delay(expires_at);
-        } else {
+        } else if session.renewal_pending() {
+            delay = Duration::from_secs(5);
+        } else if matches!(renewed, Err(rusttier_oidc::Error::TokenExchange)) {
             let remaining = session.expires_at_ms().saturating_sub(now_ms());
             if remaining == 0 {
                 return;
             }
             delay = Duration::from_millis(remaining.min(5_000));
+        } else {
+            return;
         }
     }
+}
+
+async fn renewal_applies(
+    inner: &Inner,
+    network: u64,
+    ticket: &str,
+    challenge: &OidcChallenge,
+) -> bool {
+    let Ok(Some(config)) = inner.node.network(network).await else {
+        return false;
+    };
+    config
+        .sso
+        .and_then(|sso| sso.oidc)
+        .as_ref()
+        .is_some_and(|current| session_applies(challenge, current, config.status))
+        && inner
+            .entries
+            .lock()
+            .unwrap()
+            .get(&network)
+            .is_some_and(|entry| entry.ticket == ticket)
 }
 
 fn now_ms() -> u64 {
