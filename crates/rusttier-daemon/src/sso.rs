@@ -97,7 +97,7 @@ impl Sso {
             ..
         }) = entries.get(&config.id)
             && *expires_at_ms > now_ms()
-            && same_provider(previous, challenge)
+            && session_applies(previous, challenge, config.status)
         {
             return View {
                 expires_at_ms: Some(*expires_at_ms),
@@ -276,6 +276,20 @@ fn same_provider(previous: &OidcChallenge, current: &OidcChallenge) -> bool {
         && (current.client_id.is_empty() || current.client_id == previous.client_id)
 }
 
+fn session_applies(
+    previous: &OidcChallenge,
+    current: &OidcChallenge,
+    status: NetworkStatus,
+) -> bool {
+    match status {
+        NetworkStatus::Ok => same_provider(previous, current),
+        // A live lease can finish handling its own challenge. A new nonce or
+        // state starts a separate login even if the provider stayed the same.
+        NetworkStatus::AuthenticationRequired => previous == current,
+        _ => false,
+    }
+}
+
 async fn renew(
     weak: Weak<Inner>,
     network: u64,
@@ -291,12 +305,9 @@ async fn renew(
             return;
         };
         let current = config.sso.and_then(|sso| sso.oidc);
-        if !matches!(
-            config.status,
-            NetworkStatus::Ok | NetworkStatus::AuthenticationRequired
-        ) || !current
+        if !current
             .as_ref()
-            .is_some_and(|current| same_provider(&challenge, current))
+            .is_some_and(|current| session_applies(&challenge, current, config.status))
         {
             return;
         }
@@ -347,4 +358,42 @@ enum BrowserError {
     Busy,
     Denied,
     Oidc(rusttier_oidc::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_controller_challenges_replace_a_live_session() {
+        let original = OidcChallenge {
+            issuer_url: "https://issuer.example".into(),
+            authorization_service_url: "https://controller.example/authorize".into(),
+            client_id: "client".into(),
+            provider: "default".into(),
+            nonce: "first-nonce".into(),
+            state: "first-state".into(),
+        };
+        assert!(session_applies(
+            &original,
+            &original,
+            NetworkStatus::AuthenticationRequired
+        ));
+        for updated in [
+            OidcChallenge {
+                nonce: "next-nonce".into(),
+                ..original.clone()
+            },
+            OidcChallenge {
+                state: "next-state".into(),
+                ..original.clone()
+            },
+        ] {
+            assert!(!session_applies(
+                &original,
+                &updated,
+                NetworkStatus::AuthenticationRequired
+            ));
+        }
+    }
 }
