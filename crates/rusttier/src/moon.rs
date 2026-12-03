@@ -79,6 +79,7 @@ impl Drop for WorldSigningKey {
 
 /// Serialize and sign a Moon or Planet definition using the linked protocol core.
 /// `timestamp` is milliseconds since the Unix epoch. `next_signing_key` authorizes future updates.
+/// A Moon requires at least one root with a valid public identity.
 pub fn sign_world(
     kind: WorldType,
     id: u64,

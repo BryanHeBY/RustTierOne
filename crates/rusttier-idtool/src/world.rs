@@ -21,7 +21,6 @@ struct WorldFile {
     #[serde(rename = "signingKey_SECRET")]
     signing_key_secret: String,
     updates_must_be_signed_by: String,
-    #[serde(default)]
     roots: Vec<RootFile>,
 }
 

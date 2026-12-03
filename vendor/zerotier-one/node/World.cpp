@@ -28,6 +28,14 @@ struct TemporaryKeyPair {
 	}
 };
 
+bool validWorldRoot(const ZeroTier::World::Root& root)
+{
+	return ! root.identity.hasPrivate() && root.identity.locallyValidate()
+		&& std::all_of(root.stableEndpoints.begin(), root.stableEndpoints.end(), [](const ZeroTier::InetAddress& endpoint) {
+			return (endpoint.isV4() || endpoint.isV6()) && endpoint.port() != 0;
+		});
+}
+
 }  // namespace
 
 ZT_ResultCode ZT_RustTier_moonId(const void* data, size_t length, uint64_t* id)
@@ -42,10 +50,8 @@ ZT_ResultCode ZT_RustTier_moonId(const void* data, size_t length, uint64_t* id)
 		if (world.deserialize(encoded) != length || world.type() != World::TYPE_MOON || ! world.id() || world.roots().empty()) {
 			return ZT_RESULT_ERROR_BAD_PARAMETER;
 		}
-		for (const auto& root : world.roots()) {
-			if (root.identity.hasPrivate() || ! root.identity.locallyValidate()) {
-				return ZT_RESULT_ERROR_BAD_PARAMETER;
-			}
+		if (! std::all_of(world.roots().begin(), world.roots().end(), validWorldRoot)) {
+			return ZT_RESULT_ERROR_BAD_PARAMETER;
 		}
 		*id = world.id();
 		return ZT_RESULT_OK;
@@ -78,6 +84,7 @@ ZT_ResultCode ZT_RustTier_signWorld(const ZT_RustTier_WorldDefinition* definitio
 {
 	using namespace ZeroTier;
 	if ((! definition) || (! keys) || (! visitor) || (definition->id == 0) || (definition->rootCount > ZT_WORLD_MAX_ROOTS)
+		|| (definition->type == ZT_RUSTTIER_WORLD_MOON && definition->rootCount == 0)
 		|| ((definition->rootCount != 0) && (! definition->roots))
 		|| ((definition->type != ZT_RUSTTIER_WORLD_MOON) && (definition->type != ZT_RUSTTIER_WORLD_PLANET))) {
 		return ZT_RESULT_ERROR_BAD_PARAMETER;
@@ -93,11 +100,10 @@ ZT_ResultCode ZT_RustTier_signWorld(const ZT_RustTier_WorldDefinition* definitio
 				return ZT_RESULT_ERROR_BAD_PARAMETER;
 			}
 			for (size_t j = 0; j < input.endpointCount; ++j) {
-				const InetAddress endpoint(input.endpoints[j]);
-				if (((! endpoint.isV4()) && (! endpoint.isV6())) || (endpoint.port() == 0)) {
-					return ZT_RESULT_ERROR_BAD_PARAMETER;
-				}
-				root.stableEndpoints.push_back(endpoint);
+				root.stableEndpoints.emplace_back(input.endpoints[j]);
+			}
+			if (! validWorldRoot(root)) {
+				return ZT_RESULT_ERROR_BAD_PARAMETER;
 			}
 			std::sort(root.stableEndpoints.begin(), root.stableEndpoints.end());
 		}

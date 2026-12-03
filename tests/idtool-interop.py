@@ -63,6 +63,11 @@ def test_worlds(directory, rust, stock):
 
     published = rust_dir / filename
     before = published.read_bytes()
+    rootless = {**template, "worldType": "moon", "roots": []}
+    for invalid in (rootless, {key: value for key, value in rootless.items() if key != "roots"}):
+        config.write_text(json.dumps(invalid), encoding="utf-8")
+        if run(rust, "genmoon", config, cwd=rust_dir, check=False).returncode == 0:
+            raise RuntimeError("Rust idtool signed a Moon without a root")
     template["signingKey_SECRET"] = other["signingKey_SECRET"]
     config.write_text(json.dumps(template), encoding="utf-8")
     if run(rust, "genmoon", config, cwd=rust_dir, check=False).returncode == 0:
