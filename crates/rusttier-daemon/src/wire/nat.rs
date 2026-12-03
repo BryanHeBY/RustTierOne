@@ -94,6 +94,7 @@ async fn run_target(
     description: &str,
 ) {
     let mut lease: Option<Lease> = None;
+    let mut pending_permanent = None;
     let mut delay = Duration::ZERO;
     loop {
         tokio::select! {
@@ -117,12 +118,15 @@ async fn run_target(
                 match &mut lease {
                     Some(lease) => lease.renew(target, description).await,
                     None => {
-                        lease = Lease::discover(target, description).await;
+                        lease = Lease::discover(target, description, &mut pending_permanent).await;
                         lease.is_some()
                     }
                 }
             }) => updated,
         };
+        if let Some(gateway) = pending_permanent.take() {
+            cleanup_permanent(&gateway, target, description).await;
+        }
         if let Some(lease) = &lease {
             let remaining = lease.expiry.saturating_duration_since(Instant::now());
             if !remaining.is_zero() {
@@ -145,6 +149,34 @@ async fn run_target(
     if let Some(lease) = lease {
         let _ = timeout(RELEASE_TIMEOUT, lease.release(target)).await;
     }
+    if let Some(gateway) = pending_permanent {
+        cleanup_permanent(&gateway, target, description).await;
+    }
+}
+
+async fn cleanup_permanent(gateway: &Gateway<Tokio>, target: &Target, description: &str) {
+    let _ = timeout(RELEASE_TIMEOUT, async {
+        for index in 0..1024 {
+            let Ok(entry) = gateway.get_generic_port_mapping_entry(index).await else {
+                break;
+            };
+            if entry.remote_host.is_empty()
+                && entry.external_port == target.local.port()
+                && entry.protocol == PortMappingProtocol::UDP
+                && entry.internal_port == target.local.port()
+                && entry.internal_client.parse::<Ipv4Addr>().ok().as_ref()
+                    == Some(target.local.ip())
+                && entry.port_mapping_description == description
+                && entry.lease_duration == 0
+            {
+                let _ = gateway
+                    .remove_port(PortMappingProtocol::UDP, entry.external_port)
+                    .await;
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 enum ProtocolLease {
@@ -162,7 +194,11 @@ struct Lease {
 }
 
 impl Lease {
-    async fn discover(target: &Target, description: &str) -> Option<Self> {
+    async fn discover(
+        target: &Target,
+        description: &str,
+        pending_permanent: &mut Option<Gateway<Tokio>>,
+    ) -> Option<Self> {
         if let Ok(socket) = nat_pmp_socket(target).await
             && let Ok((address, lifetime)) =
                 nat_pmp_map(&socket, target.local.port(), target.local.port()).await
@@ -192,10 +228,12 @@ impl Lease {
             Ok(()) => local_port,
             Err(AddPortError::OnlyPermanentLeasesSupported) => {
                 lease_seconds = 0;
+                *pending_permanent = Some(gateway.clone());
                 gateway
                     .add_port(protocol, local_port, local, lease_seconds, description)
                     .await
                     .ok()?;
+                *pending_permanent = None;
                 local_port
             }
             Err(AddPortError::PortInUse) => gateway

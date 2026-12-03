@@ -18,6 +18,7 @@ ACTIONS = {
         "NewEnabled", "NewPortMappingDescription", "NewLeaseDuration",
     ),
     "DeletePortMapping": ("NewRemoteHost", "NewExternalPort", "NewProtocol"),
+    "GetGenericPortMappingEntry": ("NewPortMappingIndex",),
     "GetExternalIPAddress": (),
 }
 SCHEMA = "<scpd><actionList>" + "".join(
@@ -46,6 +47,8 @@ def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=N
                                      public_port if lifetime else 0, 6 if lifetime else 0)
                 receiver.sendto(answer, source)
     else:
+        mappings = {}
+
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
                 pass
@@ -73,16 +76,34 @@ def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=N
                     response = f"<NewExternalIPAddress>{external}</NewExternalIPAddress>"
                 elif action == "AddPortMapping" and values.get("NewProtocol") == "UDP":
                     lifetime = int(values["NewLeaseDuration"])
-                    requests.append((values["NewInternalClient"], int(values["NewInternalPort"]),
-                                     int(values["NewExternalPort"]), lifetime))
+                    mapping = (values["NewInternalClient"], int(values["NewInternalPort"]),
+                               int(values["NewExternalPort"]), lifetime)
                     if protocol == "upnp-permanent" and lifetime:
+                        requests.append(mapping)
                         self.reply("<Envelope><Body><Fault><detail><UPnPError><errorCode>725</errorCode>"
                                    "<errorDescription>OnlyPermanentLeasesSupported</errorDescription>"
                                    "</UPnPError></detail></Fault></Body></Envelope>", 500)
                         return
+                    mappings[int(values["NewExternalPort"])] = values
+                    requests.append(mapping)
+                    if protocol == "upnp-permanent" and hold_renewals is not None and hold_renewals.is_set():
+                        # Keep the committed mapping while the daemon waits for its response.
+                        Event().wait(6)
+                        return
                     response = ""
+                elif action == "GetGenericPortMappingEntry":
+                    index = int(values["NewPortMappingIndex"])
+                    entries = list(mappings.values())
+                    if index >= len(entries):
+                        self.reply("<Envelope><Body><Fault><detail><UPnPError><errorCode>713</errorCode>"
+                                   "<errorDescription>SpecifiedArrayIndexInvalid</errorDescription>"
+                                   "</UPnPError></detail></Fault></Body></Envelope>", 500)
+                        return
+                    response = "".join(f"<{key}>{entries[index][key] or ''}</{key}>"
+                                       for key in ACTIONS["AddPortMapping"])
                 elif action == "DeletePortMapping" and values.get("NewProtocol") == "UDP":
                     requests.append((None, None, int(values["NewExternalPort"]), 0))
+                    mappings.pop(int(values["NewExternalPort"]), None)
                     response = ""
                 else:
                     self.send_error(400)

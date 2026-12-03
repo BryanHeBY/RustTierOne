@@ -67,6 +67,7 @@ impl Exchange {
             subject: token.subject,
             expires_at_ms: token.expires_at_ms,
             refresh_token: response.refresh_token().cloned(),
+            pending_refresh: None,
             exchange: self,
         })
     }
@@ -196,6 +197,7 @@ pub struct Session {
     subject: String,
     expires_at_ms: u64,
     refresh_token: Option<RefreshToken>,
+    pending_refresh: Option<CoreTokenResponse>,
     exchange: Exchange,
 }
 
@@ -215,19 +217,37 @@ impl Session {
     /// Renewal requires a refresh token and an ID token for the same subject.
     /// On success, hosts can request a fresh network configuration from the node.
     pub async fn refresh(&mut self) -> Result<(), Error> {
-        let refresh_token = self
-            .refresh_token
-            .as_ref()
-            .ok_or(Error::MissingRefreshToken)?;
-        let response = self
+        if self.pending_refresh.is_none() {
+            let refresh_token = self
+                .refresh_token
+                .as_ref()
+                .ok_or(Error::MissingRefreshToken)?;
+            let response = self
+                .exchange
+                .client
+                .exchange_refresh_token(refresh_token)
+                .map_err(|_| Error::TokenExchange)?
+                .request_async(&self.exchange.http)
+                .await
+                .map_err(|_| Error::TokenExchange)?;
+            self.pending_refresh = Some(response);
+        }
+        // A successful exchange can consume a one-time credential. Keep its
+        // response across discovery errors and canceled verification futures.
+        let token = match self
             .exchange
-            .client
-            .exchange_refresh_token(refresh_token)
-            .map_err(|_| Error::TokenExchange)?
-            .request_async(&self.exchange.http)
+            .verify_token(self.pending_refresh.as_ref().unwrap(), true)
             .await
-            .map_err(|_| Error::TokenExchange)?;
-        let token = self.exchange.verify_token(&response, true).await?;
+        {
+            Err(Error::Discovery) => return Err(Error::Discovery),
+            result => {
+                if result.is_err() {
+                    self.pending_refresh = None;
+                }
+                result?
+            }
+        };
+        let response = self.pending_refresh.take().unwrap();
         if token.subject != self.subject {
             return Err(Error::InvalidToken);
         }

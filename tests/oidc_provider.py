@@ -38,6 +38,7 @@ class Provider(ThreadingHTTPServer):
         self.central_requests = []
         self.jwks_requests = 0
         self.jwks_requests_at_refresh = None
+        self.jwks_outage = False
         self.certificate = directory / "ca.pem"
         self.key = directory / "server.key"
         cert = directory / "server.pem"
@@ -102,7 +103,11 @@ class Handler(BaseHTTPRequestHandler):
                                  "token_endpoint_auth_methods_supported": ["none"]})
         elif path.path == "/jwks":
             self.server.jwks_requests += 1
-            self.send_json(200, {"keys": [self.server.signing[1]]})
+            if self.server.jwks_outage:
+                self.server.jwks_outage = False
+                self.send_json(503, {"error": "temporarily_unavailable"})
+            else:
+                self.send_json(200, {"keys": [self.server.signing[1]]})
         elif path.path == "/authorize":
             fields = {key: value[0] for key, value in parse_qs(path.query).items()}
             expected = {"client_id": "rusttier-test", "response_type": "code", "nonce": "fixture-nonce",
@@ -149,9 +154,11 @@ class Handler(BaseHTTPRequestHandler):
             bad_signature = code == "fixture-code-1"
             expiry = int(time.time()) + 12
             self.server.first_expiry = expiry
-        elif grant == "refresh_token" and fields.get("refresh_token") == "fixture-refresh-token":
+        elif (grant == "refresh_token" and fields.get("refresh_token") == "fixture-refresh-token"
+              and self.server.refreshed_expiry is None):
             self.server.jwks_requests_at_refresh = self.server.jwks_requests
             self.server.signing = self.server.rotated
+            self.server.jwks_outage = True
             nonce = None  # A compliant refreshed ID token may omit the nonce claim.
             expiry = int(time.time()) + 180
             self.server.refreshed_expiry = expiry
@@ -164,7 +171,8 @@ class Handler(BaseHTTPRequestHandler):
             signature = ("B" if signature.startswith("A") else "A") + signature[1:]
             token = f"{content}.{signature}"
         self.send_json(200, {"token_type": "Bearer", "access_token": "fixture-access-token",
-                             "refresh_token": "fixture-refresh-token", "id_token": token})
+                             "refresh_token": "rotated-refresh-token" if grant == "refresh_token" else "fixture-refresh-token",
+                             "id_token": token})
 
     def authorize(self, fields):
         state = fields.get("state")

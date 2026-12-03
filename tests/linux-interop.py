@@ -2155,6 +2155,16 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     if rust.process.wait(timeout=4.5) != 0:
         raise RuntimeError("the daemon failed to finish port mapping cleanup during shutdown")
     until("gateway received explicit mapping removal on shutdown", lambda: requests.count(release) == 3)
+    if args.port_mapping == "upnp-permanent":
+        hold_renewals.set()
+        permanent = (local, tertiary, public_port, 0)
+        count = requests.count(permanent)
+        rust.start(cleanup, args.rusttier_one)
+        until("gateway committed a permanent mapping without replying", lambda: requests.count(permanent) > count)
+        rust.process.terminate()
+        if rust.process.wait(timeout=4.5) != 0:
+            raise RuntimeError("the daemon could not shut down during the pending permanent mapping")
+        until("gateway to remove the pending permanent mapping", lambda: requests.count(release) == 4)
     print("The gateway received mapping removal after a live settings change and after shutdown", flush=True)
 
 
@@ -3118,7 +3128,7 @@ def test_diagnostics(directory, rust, stock, stock_cli, info, network, port, und
         raise RuntimeError("runtime status lost fields from the loaded local configuration")
 
     report = json.loads(rust.command("--json", "dump").stdout)
-    if report["status"]["address"] != rust_id or report["localConfig"] != source:
+    if report["status"]["address"] != rust_id or json.loads(report["localConfig"]) != config:
         raise RuntimeError("Rust diagnostics did not report the node and its local configuration")
     if network not in {entry["nwid"] for entry in report["networks"]}:
         raise RuntimeError("Rust diagnostics omitted the joined network")
@@ -3718,27 +3728,39 @@ headers = (
     f"X-ZT1-Auth: {token}\\r\\nContent-Type: application/json\\r\\n"
     "Content-Length: 32\\r\\nExpect: 100-continue\\r\\n\\r\\n"
 )
-with socket.create_connection(("127.0.0.1", int(port)), timeout=8) as client:
+with socket.create_connection(("127.0.0.1", int(port)), timeout=14) as client:
     with client.makefile("rb") as response:
         client.sendall(headers.encode())
         if not response.readline().startswith(b"HTTP/1.1 100") or response.readline() != b"\\r\\n":
             raise RuntimeError("daemon did not start reading the unfinished request")
         print("ready", flush=True)
-        sys.stdin.read(1)
+        idle_timeout = sys.stdin.read(1) == "i"
         try:
-            if response.read(1):
-                raise RuntimeError("unfinished request received a final response")
+            status = response.readline()
+            if status and not (idle_timeout and status.startswith((b"HTTP/1.1 400 ", b"HTTP/1.1 408 "))):
+                raise RuntimeError(f"unfinished request received an unexpected response: {status!r}")
         except ConnectionResetError:
             pass
 """
-    blocked = subprocess.Popen(
-        [*rust.prefix, sys.executable, "-c", pending_request, rust.home, str(port)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    cleanup.callback(stop, blocked)
-    if not select.select([blocked.stdout], [], [], 8)[0] or blocked.stdout.readline().strip() != "ready":
-        raise RuntimeError("the unfinished HTTP request did not reach the daemon")
+    def stall_request():
+        process = subprocess.Popen(
+            [*rust.prefix, sys.executable, "-c", pending_request, rust.home, str(port)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        cleanup.callback(stop, process)
+        if not select.select([process.stdout], [], [], 8)[0] or process.stdout.readline().strip() != "ready":
+            raise RuntimeError("the unfinished HTTP request did not reach the daemon")
+        return process
+
     before = config.read_bytes()
+    started = time.monotonic()
+    idle = stall_request()
+    _, error = idle.communicate(input="i", timeout=15)
+    if (idle.returncode != 0 or time.monotonic() - started < 8
+            or config.read_bytes() != before or info(rust)["address"] != node_id):
+        raise RuntimeError(f"the daemon did not time out an idle request body: {error}")
+
+    blocked = stall_request()
     started = time.monotonic()
     if finish() != 0 or time.monotonic() - started > 6.5:
         raise RuntimeError("the unfinished HTTP request held up SIGTERM")
@@ -3843,6 +3865,18 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
 
     first = until("service-account TAP", port)
     addresses = overlay_addresses(first)
+    private_config = directory / "private-diagnostics"
+    private_config.mkdir(mode=0o700)
+    (private_config / "local.conf").write_text("{}", encoding="utf-8")
+    token = (rust.home / "authtoken.secret").read_text(encoding="ascii").strip()
+    delegated_dump = run(
+        *rust.prefix, "setpriv", f"--reuid={account.pw_uid}", f"--regid={account.pw_gid}", "--clear-groups",
+        rust.cli, "-H127.0.0.1", f"-p{PORT}", f"-T{token}", f"-D{private_config}", "--json", "dump",
+    )
+    report = json.loads(delegated_dump.stdout)
+    if (report["status"]["address"] != identity or network not in {entry["nwid"] for entry in report["networks"]}
+            or "Permission denied" not in report["localConfig"]):
+        raise RuntimeError("the delegated diagnostic report did not retain API data after a local permission error")
     for family in (4, 6):
         until(f"service account sent IPv{family} to stock", lambda: ping(rust, stock_addresses[family]))
         tcp_round_trip(stock, rust, addresses[family], expected_peer=stock_addresses[family])
@@ -4990,8 +5024,8 @@ def test_oidc_login(directory, args, cleanup, root, rust, moon, root_address):
                 and provider.refreshed_expiry and config.get("authenticationExpiryTime") == provider.refreshed_expiry * 1000)
 
     until("refreshed SSO lease and TAP configuration", renewed)
-    if provider.jwks_requests != provider.jwks_requests_at_refresh + 1:
-        raise RuntimeError("renewal did not fetch the rotated signing key exactly once")
+    if provider.jwks_requests != provider.jwks_requests_at_refresh + 2:
+        raise RuntimeError("renewal did not retry the one failed rotated-key fetch")
     if provider.central_requests != ["fixture-state", "refresh"] or provider.token_requests != [
         "authorization_code", "authorization_code", "authorization_code", "refresh_token"
     ]:
