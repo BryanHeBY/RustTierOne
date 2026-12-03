@@ -241,8 +241,10 @@ async fn drive(
     memberships: watch::Sender<BTreeSet<u64>>,
     retired_ports: Arc<Notify>,
 ) -> Result<(), RuntimeError> {
+    let wall = unix_ms()?;
     let mut clock = CoreClock {
-        wall: unix_ms()?,
+        wall,
+        realtime: wall,
         tick: Instant::now(),
     };
     let mut deadline = clock.wall;
@@ -263,7 +265,8 @@ async fn drive(
         tokio::select! {
             request = requests.recv() => {
                 let Some(request) = request else { return Ok(()) };
-                handle_command(request, &mut node, &ports, &memberships, &mut multicast, &retired_ports, (clock.now()?, &mut deadline))?;
+                let now = clock.now()?;
+                handle_command(request, &mut node, &ports, &memberships, &mut multicast, &retired_ports, (now, clock.realtime, &mut deadline))?;
             }
             packet = transport.receive(&mut buffer) => {
                 let packet = packet?;
@@ -285,7 +288,7 @@ fn handle_command(
     memberships: &watch::Sender<BTreeSet<u64>>,
     multicast: &mut MulticastOwnersByNetwork,
     retired_ports: &Arc<Notify>,
-    (now, deadline): (i64, &mut i64),
+    (now, realtime, deadline): (i64, i64, &mut i64),
 ) -> Result<(), RuntimeError> {
     match request {
         Command::Online(reply) => {
@@ -324,10 +327,28 @@ fn handle_command(
             );
         }
         Command::Peers(reply) => {
-            let _ = reply.send(node.peers().map_err(Into::into));
+            let _ = reply.send(
+                node.peers()
+                    .map(|mut peers| {
+                        for peer in &mut peers {
+                            peer_wall_times(peer, now, realtime);
+                        }
+                        peers
+                    })
+                    .map_err(Into::into),
+            );
         }
         Command::Peer(id, reply) => {
-            let _ = reply.send(node.peer(id).map_err(Into::into));
+            let _ = reply.send(
+                node.peer(id)
+                    .map(|peer| {
+                        peer.map(|mut peer| {
+                            peer_wall_times(&mut peer, now, realtime);
+                            peer
+                        })
+                    })
+                    .map_err(Into::into),
+            );
         }
         Command::Join(network, reply) => {
             let result = node.join(network);
@@ -499,6 +520,7 @@ pub(super) fn unix_ms() -> io::Result<i64> {
 
 struct CoreClock {
     wall: i64,
+    realtime: i64,
     tick: Instant,
 }
 
@@ -514,9 +536,18 @@ impl CoreClock {
             .try_into()
             .unwrap_or(i64::MAX);
         self.wall = wall.max(self.wall.saturating_add(elapsed));
+        self.realtime = wall;
         // Account for sub-millisecond portions on busy owner loops.
         self.tick += Duration::from_millis(elapsed as u64);
         self.wall
+    }
+}
+
+fn peer_wall_times(peer: &mut PeerInfo, now: i64, realtime: i64) {
+    let offset = now.saturating_sub(realtime).max(0) as u64;
+    for path in &mut peer.paths {
+        path.last_send = path.last_send.saturating_sub(offset);
+        path.last_receive = path.last_receive.saturating_sub(offset);
     }
 }
 
@@ -526,10 +557,39 @@ fn native_clock_advances_during_realtime_rollback() {
     let start = Instant::now();
     let mut clock = CoreClock {
         wall: 50_000,
+        realtime: 50_000,
         tick: start,
     };
     assert_eq!(clock.sample(100, start + Duration::from_millis(25)), 50_025);
     assert_eq!(clock.sample(200, start + Duration::from_millis(50)), 50_050);
+    let mut peer = PeerInfo {
+        id: NodeId(1),
+        version: None,
+        latency_ms: None,
+        role: crate::PeerRole::Leaf,
+        bonded: false,
+        bond_policy: None,
+        bond_details: None,
+        alive_links: 0,
+        total_links: 0,
+        paths: vec![crate::PeerPath {
+            remote: "192.0.2.1:9993".parse().unwrap(),
+            last_send: 0,
+            last_receive: 50_025,
+            local_socket: 1,
+            local_port: 9993,
+            trusted_path_id: 0,
+            preferred: true,
+            expired: false,
+            interface: String::new(),
+            bonded: false,
+            eligible: false,
+            metrics: None,
+        }],
+    };
+    peer_wall_times(&mut peer, clock.wall, clock.realtime);
+    assert_eq!(peer.paths[0].last_receive, 175);
+    assert_eq!(peer.paths[0].last_send, 0);
     assert_eq!(
         clock.sample(70_000, start + Duration::from_millis(100)),
         70_000

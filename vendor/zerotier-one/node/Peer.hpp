@@ -275,18 +275,17 @@ class Peer {
 	void refreshWirePaths(const int64_t* sockets, size_t count, bool hasIpv4, bool hasIpv6, int64_t now);
 
 	/**
-	 * @param now Current time
-	 * @return All known paths to this peer
+	 * @return All known paths and their last receive times for this peer
 	 */
-	inline std::vector<SharedPtr<Path> > paths(const int64_t now) const
+	inline std::vector<std::pair<SharedPtr<Path>, int64_t>> paths() const
 	{
-		std::vector<SharedPtr<Path> > pp;
+		std::vector<std::pair<SharedPtr<Path>, int64_t>> pp;
 		Mutex::Lock _l(_paths_m);
 		for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 			if (! _paths[i].p) {
 				break;
 			}
-			pp.push_back(_paths[i].p);
+			pp.emplace_back(_paths[i].p, _paths[i].lr);
 		}
 		return pp;
 	}

@@ -154,11 +154,11 @@ Node::~Node()
 	if (RR->bc) {
 		RR->bc->clearBonds();
 	}
+	Hashtable<uint64_t, SharedPtr<Network>>::Iterator entries(_networks);
 	for (;;) {
 		SharedPtr<Network> network;
 		{
 			Mutex::Lock lock(_networks_m);
-			Hashtable<uint64_t, SharedPtr<Network>>::Iterator entries(_networks);
 			uint64_t* id = nullptr;
 			SharedPtr<Network>* entry = nullptr;
 			if (! entries.next(id, entry)) {
@@ -266,7 +266,7 @@ class _PingPeersThatNeedPing {
 			int roleBasedTimerScale = (role == ZT_PEER_ROLE_LEAF) ? 2 : 16;
 
 			// Unless we don't any have paths to the roots, then we shouldn't wait a long time to contact them
-			bool hasPaths = p->paths(RR->node->now()).size() > 0;
+			bool hasPaths = ! p->paths().empty();
 			roleBasedTimerScale = (role != ZT_PEER_ROLE_LEAF && ! hasPaths) ? 0 : roleBasedTimerScale;
 
 			if ((RR->node->now() - p->lastSentFullHello()) <= (ZT_PATH_HEARTBEAT_PERIOD * roleBasedTimerScale)) {
@@ -371,16 +371,15 @@ ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int
 
 			// Clean up any old local controller auth memorizations.
 			{
-				_localControllerAuthorizations_m.lock();
+				Mutex::Lock lock(_localControllerAuthorizations_m);
 				Hashtable<_LocalControllerAuth, int64_t>::Iterator i(_localControllerAuthorizations);
 				_LocalControllerAuth* k = (_LocalControllerAuth*)0;
 				int64_t* v = (int64_t*)0;
 				while (i.next(k, v)) {
-					if ((*v - now) > (ZT_NETWORK_AUTOCONF_DELAY * 3)) {
+					if ((now - *v) >= (ZT_NETWORK_AUTOCONF_DELAY * 3)) {
 						_localControllerAuthorizations.erase(*k);
 					}
 				}
-				_localControllerAuthorizations_m.unlock();
 			}
 
 			// Get peers we should stay connected to according to network configs
@@ -466,6 +465,7 @@ ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int
 
 ZT_ResultCode Node::join(uint64_t nwid, void* uptr, void* tptr)
 {
+	Mutex::Lock lifecycle(_networkLifecycle[nwid % 64]);
 	SharedPtr<Network> network;
 	{
 		Mutex::Lock lock(_networks_m);
@@ -481,40 +481,32 @@ ZT_ResultCode Node::join(uint64_t nwid, void* uptr, void* tptr)
 
 ZT_ResultCode Node::leave(uint64_t nwid, void** uptr, void* tptr)
 {
+	Mutex::Lock lifecycle(_networkLifecycle[nwid % 64]);
 	if (uptr) {
 		*uptr = nullptr;
 	}
-	ZT_VirtualNetworkConfig ctmp;
-	void** nUserPtr = (void**)0;
-	// Keep a local SharedPtr to the network so we can call the destroy
-	// callback after releasing the lock, without leaving a window during
-	// which _networks still contains a destroyed-but-not-erased entry.
-	SharedPtr<Network> nwHold;
-	{
-		Mutex::Lock _l(_networks_m);
-		SharedPtr<Network>* nw = _networks.get(nwid);
-		RR->sw->removeNetworkQoSControlBlock(nwid);
-		if (! nw) {
-			return ZT_RESULT_OK;
-		}
-		if (uptr) {
-			*uptr = *(*nw)->userPtr();
-		}
-		(*nw)->externalConfig(&ctmp);
-		(*nw)->destroy();
-		nUserPtr = (*nw)->userPtr();
-
-		// Move the SharedPtr out and erase the map entry atomically with
-		// destroy(), under the same lock. From here on _networks does not
-		// contain this nwid; a concurrent join() will construct fresh.
-		nwHold = *nw;
-		_networks.erase(nwid);
-		const uint64_t id[2] = { nwid, 0 };
-		stateObjectDelete(tptr, ZT_STATE_OBJECT_NETWORK_CONFIG, id);
+	SharedPtr<Network> network(this->network(nwid));
+	RR->sw->removeNetworkQoSControlBlock(nwid);
+	if (! network) {
+		return ZT_RESULT_OK;
 	}
-
-	if (nUserPtr) {
-		RR->node->configureVirtualNetworkPort(tptr, nwid, nUserPtr, ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY, &ctmp);
+	// Wait for this instance's callbacks before taking the map lock. A
+	// configuration callback can query the same network synchronously.
+	Mutex::Lock dispatch(network->_portDispatch);
+	ZT_VirtualNetworkConfig ctmp;
+	network->externalConfig(&ctmp);
+	if (uptr) {
+		*uptr = *network->userPtr();
+	}
+	network->destroy();
+	{
+		Mutex::Lock lock(_networks_m);
+		_networks.erase(nwid);
+	}
+	const uint64_t id[2] = { nwid, 0 };
+	stateObjectDelete(tptr, ZT_STATE_OBJECT_NETWORK_CONFIG, id);
+	if (network->_portInitialized) {
+		configureVirtualNetworkPort(tptr, nwid, network->userPtr(), ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY, &ctmp);
 	}
 
 	return ZT_RESULT_OK;
@@ -624,31 +616,31 @@ void Node::_fillPeer(const SharedPtr<Peer>& peer, ZT_Peer* p) const
 	}
 	p->role = RR->topology->role(peer->identity().address());
 
-	std::vector<SharedPtr<Path> > paths(peer->paths(_now));
+	const auto paths = peer->paths();
 	SharedPtr<Path> bestp(peer->getAppropriatePath(_now, false, ZT_QOS_NO_FLOW, false));
 	p->pathCount = 0;
-	for (std::vector<SharedPtr<Path> >::iterator path(paths.begin()); path != paths.end(); ++path) {
-		if ((*path)->valid()) {
-			memcpy(&(p->paths[p->pathCount].address), &((*path)->address()), sizeof(struct sockaddr_storage));
-			p->paths[p->pathCount].localSocket = (*path)->localSocket();
-			p->paths[p->pathCount].localPort = (*path)->localPort();
-			p->paths[p->pathCount].lastSend = (*path)->lastOut();
-			p->paths[p->pathCount].lastReceive = (*path)->lastIn();
-			p->paths[p->pathCount].trustedPathId = RR->topology->getOutboundPathTrust((*path)->address());
-			p->paths[p->pathCount].expired = ! (*path)->alive(_now);
-			p->paths[p->pathCount].preferred = ((*path) == bestp) ? 1 : 0;
-			p->paths[p->pathCount].scope = (*path)->ipScope();
+	for (const auto& [path, lastReceive] : paths) {
+		if (path->valid()) {
+			memcpy(&(p->paths[p->pathCount].address), &(path->address()), sizeof(struct sockaddr_storage));
+			p->paths[p->pathCount].localSocket = path->localSocket();
+			p->paths[p->pathCount].localPort = path->localPort();
+			p->paths[p->pathCount].lastSend = path->lastOut();
+			p->paths[p->pathCount].lastReceive = lastReceive;
+			p->paths[p->pathCount].trustedPathId = RR->topology->getOutboundPathTrust(path->address());
+			p->paths[p->pathCount].expired = (_now - lastReceive) >= ZT_PEER_PATH_EXPIRATION;
+			p->paths[p->pathCount].preferred = (path == bestp) ? 1 : 0;
+			p->paths[p->pathCount].scope = path->ipScope();
 			if (peer->bond()) {
-				p->paths[p->pathCount].latencyMean = (*path)->latencyMean();
-				p->paths[p->pathCount].latencyVariance = (*path)->latencyVariance();
-				p->paths[p->pathCount].packetLossRatio = (*path)->packetLossRatio();
-				p->paths[p->pathCount].packetErrorRatio = (*path)->packetErrorRatio();
-				p->paths[p->pathCount].assignedFlowCount = (*path)->assignedFlowCount();
-				p->paths[p->pathCount].relativeQuality = (*path)->relativeQuality();
-				p->paths[p->pathCount].linkSpeed = (*path)->givenLinkSpeed();
-				p->paths[p->pathCount].bonded = (*path)->bonded();
-				p->paths[p->pathCount].eligible = (*path)->eligible();
-				std::string ifname = std::string((*path)->ifname());
+				p->paths[p->pathCount].latencyMean = path->latencyMean();
+				p->paths[p->pathCount].latencyVariance = path->latencyVariance();
+				p->paths[p->pathCount].packetLossRatio = path->packetLossRatio();
+				p->paths[p->pathCount].packetErrorRatio = path->packetErrorRatio();
+				p->paths[p->pathCount].assignedFlowCount = path->assignedFlowCount();
+				p->paths[p->pathCount].relativeQuality = path->relativeQuality();
+				p->paths[p->pathCount].linkSpeed = path->givenLinkSpeed();
+				p->paths[p->pathCount].bonded = path->bonded();
+				p->paths[p->pathCount].eligible = path->eligible();
+				std::string ifname = std::string(path->ifname());
 				memset(p->paths[p->pathCount].ifname, 0x0, std::min((int)ifname.length() + 1, ZT_MAX_PHYSIFNAME));
 				memcpy(p->paths[p->pathCount].ifname, ifname.c_str(), std::min((int)ifname.length(), ZT_MAX_PHYSIFNAME));
 			}
@@ -874,9 +866,10 @@ std::vector<World> Node::moons() const
 
 void Node::ncSendConfig(uint64_t nwid, uint64_t requestPacketId, const Address& destination, const NetworkConfig& nc, bool sendLegacyFormatConfig)
 {
-	_localControllerAuthorizations_m.lock();
-	_localControllerAuthorizations[_LocalControllerAuth(nwid, destination)] = now();
-	_localControllerAuthorizations_m.unlock();
+	{
+		Mutex::Lock lock(_localControllerAuthorizations_m);
+		_localControllerAuthorizations[_LocalControllerAuth(nwid, destination)] = now();
+	}
 
 	if (destination == RR->identity.address()) {
 		SharedPtr<Network> n(network(nwid));

@@ -273,9 +273,8 @@ class Node : public NetworkController::Sender {
 
 	inline bool localControllerHasAuthorized(const int64_t now, const uint64_t nwid, const Address& addr) const
 	{
-		_localControllerAuthorizations_m.lock();
+		Mutex::Lock lock(_localControllerAuthorizations_m);
 		const int64_t* const at = _localControllerAuthorizations.get(_LocalControllerAuth(nwid, addr));
-		_localControllerAuthorizations_m.unlock();
 		if (at) {
 			return ((now - *at) < (ZT_NETWORK_AUTOCONF_DELAY * 3));
 		}
@@ -315,6 +314,8 @@ class Node : public NetworkController::Sender {
   private:
 	void _destroyRuntimeComponents();
 	void _fillPeer(const SharedPtr<Peer>& peer, ZT_Peer* output) const;
+	// Serialize membership changes for the same ID, including port callbacks.
+	Mutex _networkLifecycle[64];
 
   public:
 	RuntimeEnvironment _RR;

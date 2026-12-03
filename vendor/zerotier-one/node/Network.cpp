@@ -719,6 +719,7 @@ Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void
 
 void Network::start(void* tPtr)
 {
+	Mutex::Lock dispatch(_portDispatch);
 	ZT_VirtualNetworkConfig config;
 	{
 		Mutex::Lock lock(_lock);
@@ -1221,8 +1222,8 @@ uint64_t Network::handleConfigChunk(void* tPtr, const uint64_t packetId, const A
 		if (c->haveBytes == totalLength) {
 			c->data.unsafeData()[c->haveBytes] = (char)0;	// ensure null terminated
 
-			nc = new NetworkConfig();
 			try {
+				nc = new NetworkConfig();
 				if (! nc->fromDictionary(c->data)) {
 					delete nc;
 					nc = (NetworkConfig*)0;
@@ -1232,16 +1233,27 @@ uint64_t Network::handleConfigChunk(void* tPtr, const uint64_t packetId, const A
 				delete nc;
 				nc = (NetworkConfig*)0;
 			}
+			if (! nc) {
+				c->haveChunks = 0;
+				c->haveBytes = 0;
+			}
 		}
 	}
 
 	if (nc) {
-		this->setConfiguration(tPtr, *nc, true);
+		const int applied = this->setConfiguration(tPtr, *nc, true);
 		delete nc;
-		return configUpdateId;
-	}
-	else {
-		return 0;
+		if (applied) {
+			return configUpdateId;
+		}
+		Mutex::Lock lock(_lock);
+		for (auto& pending : _incomingConfigChunks) {
+			if (pending.updateId == configUpdateId) {
+				pending.haveChunks = 0;
+				pending.haveBytes = 0;
+				break;
+			}
+		}
 	}
 
 	return 0;
@@ -1318,6 +1330,7 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 		if ((nconf.issuedTo != RR->identity.address()) || (nconf.networkId != _id)) {
 			return 0;	// invalid config that is not for us or not for this network
 		}
+		Mutex::Lock dispatch(_portDispatch);
 		ZT_VirtualNetworkConfig ctmp;
 		bool notifyPort;
 		{
@@ -1329,21 +1342,24 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 				return 1;
 			}
 
+			std::string authenticationURL(nconf.ssoEnabled ? nconf.authenticationURL : "");
+			if (saveToDisk) {
+				auto dict = std::make_unique<Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>>();
+				if (! nconf.toDictionary(*dict, false)) {
+					return 0;
+				}
+				const uint64_t id[2] = { _id, 0 };
+				RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, dict->data(), dict->sizeBytes());
+			}
+
 			_config = nconf;
 			++_snapshotRevision;
 			_newFrameEpoch(false);
-			_authenticationURL = nconf.ssoEnabled ? nconf.authenticationURL : "";
+			_authenticationURL.swap(authenticationURL);
 			_lastConfigUpdate = RR->node->now();
 			_netconfFailure = NETCONF_FAILURE_NONE;
 			_netconfFailurePersisted = false;
 
-			if (saveToDisk) {
-				auto dict = std::make_unique<Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>>();
-				if (nconf.toDictionary(*dict, false)) {
-					const uint64_t id[2] = { _id, 0 };
-					RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, dict->data(), dict->sizeBytes());
-				}
-			}
 			notifyPort = notify && _portInitialized;
 			if (notifyPort) {
 				_externalConfig(&ctmp);
@@ -1937,6 +1953,7 @@ void Network::setAuthenticationRequired(void* tPtr, const char* issuerURL, const
 
 void Network::_sendUpdateEvent(void* tPtr)
 {
+	Mutex::Lock dispatch(_portDispatch);
 	ZT_VirtualNetworkConfig config;
 	{
 		Mutex::Lock lock(_lock);

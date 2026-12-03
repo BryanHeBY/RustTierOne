@@ -47,6 +47,7 @@ class Peer;
  */
 class Network {
 	friend class SharedPtr<Network>;
+	friend class Node;
 
   public:
 	/**
@@ -459,6 +460,8 @@ class Network {
 	void _sendUpdateEvent(void* tPtr);
 
 	const RuntimeEnvironment* const RR;
+	// Host callbacks can query network state, so they use a separate lock.
+	Mutex _portDispatch;
 	void* _uPtr;
 	const uint64_t _id;
 	std::string _nwidStr;
