@@ -10,6 +10,7 @@ mod jsonp;
 mod lifecycle;
 mod management;
 mod metrics;
+mod peer_cache;
 mod policy;
 mod privileges;
 mod reload;
@@ -147,6 +148,7 @@ async fn run(
             home.display()
         )
     })?;
+    let peer_writes = peer_cache::PeerWrites::start(store.try_clone()?)?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut quit = signal(SignalKind::quit())?;
@@ -167,6 +169,7 @@ async fn run(
             let session_store = vault::SessionStore {
                 disk: store.try_clone()?,
                 identity: identity.clone(),
+                peer_writes: peer_writes.clone(),
             };
             match session::run(
                 options,

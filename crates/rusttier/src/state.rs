@@ -160,6 +160,54 @@ impl DirectoryStateStore {
         Ok(removed)
     }
 
+    /// Publish a batch of disposable peer cache entries with atomic file replacement.
+    ///
+    /// This best-effort cache operation skips filesystem durability barriers.
+    /// A missing or corrupt cache entry can be rediscovered by the core.
+    pub fn save_peer_cache_batch<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (u64, Option<&'a [u8]>)>,
+    ) -> io::Result<()> {
+        let _peers = self.lock_peer_cache()?;
+        let mut failure = None;
+        for (peer, value) in entries {
+            if let Err(error) = self.save_value(StateKey::Peer(peer), value, false) {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn save_value(&self, key: StateKey, value: Option<&[u8]>, durable: bool) -> io::Result<()> {
+        let path = self.path(key);
+        let parent = path.parent().expect("state paths always have a parent");
+        if let Some(value) = value {
+            create_private_directory(parent)?;
+            let mut file = tempfile::Builder::new()
+                .prefix(".rusttier-")
+                .tempfile_in(parent)?;
+            file.write_all(value)?;
+            if durable {
+                file.as_file().sync_all()?;
+            }
+            file.persist(&path)?;
+            if durable {
+                File::open(parent)?.sync_all()?;
+            }
+            // Retire the old name after publishing its replacement.
+            if self.remove_alternates(key, &path, true)? && durable {
+                File::open(parent)?.sync_all()?;
+            }
+        } else {
+            // Delete the fallback first so a failed deletion cannot expose stale state.
+            let removed_alternates = self.remove_alternates(key, &path, false)?;
+            if (remove_if_exists(&path)? || removed_alternates) && durable {
+                File::open(parent)?.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+
     fn lock_peer_cache(&self) -> io::Result<MutexGuard<'_, ()>> {
         self.peer_cache
             .lock()
@@ -227,9 +275,7 @@ impl StateStore for DirectoryStateStore {
     }
 
     fn load_prefix(&mut self, key: StateKey, limit: usize) -> io::Result<Option<Vec<u8>>> {
-        let _peers = matches!(key, StateKey::Peer(_))
-            .then(|| self.lock_peer_cache())
-            .transpose()?;
+        // Cache file replacements are atomic, so reads can proceed during a batch.
         let canonical = self.path(key);
         if let Some(value) = read_prefix(&canonical, key, limit)? {
             return Ok(Some(value));
@@ -249,29 +295,7 @@ impl StateStore for DirectoryStateStore {
         let _peers = matches!(key, StateKey::Peer(_))
             .then(|| self.lock_peer_cache())
             .transpose()?;
-        let path = self.path(key);
-        let parent = path.parent().expect("state paths always have a parent");
-        if let Some(value) = value {
-            create_private_directory(parent)?;
-            let mut file = tempfile::Builder::new()
-                .prefix(".rusttier-")
-                .tempfile_in(parent)?;
-            file.write_all(value)?;
-            file.as_file().sync_all()?;
-            file.persist(&path)?;
-            File::open(parent)?.sync_all()?;
-            // Retire the old name only after its replacement is durable.
-            if self.remove_alternates(key, &path, true)? {
-                File::open(parent)?.sync_all()?;
-            }
-        } else {
-            // Delete the fallback first so a failed deletion cannot expose stale state.
-            let removed_alternates = self.remove_alternates(key, &path, false)?;
-            if remove_if_exists(&path)? || removed_alternates {
-                File::open(parent)?.sync_all()?;
-            }
-        }
-        Ok(())
+        self.save_value(key, value, true)
     }
 
     fn remembered_networks(&mut self) -> io::Result<Vec<u64>> {

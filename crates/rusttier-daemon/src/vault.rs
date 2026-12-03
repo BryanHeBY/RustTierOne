@@ -367,6 +367,7 @@ fn vault_io(error: reqwest::Error) -> io::Error {
 pub struct SessionStore {
     pub disk: DirectoryStateStore,
     pub identity: Option<Arc<IdentityData>>,
+    pub(super) peer_writes: crate::peer_cache::PeerWrites,
 }
 
 impl StateStore for SessionStore {
@@ -375,6 +376,11 @@ impl StateStore for SessionStore {
     }
 
     fn load_prefix(&mut self, key: StateKey, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        if let StateKey::Peer(peer) = key
+            && let Some(pending) = self.peer_writes.load(peer, limit)
+        {
+            return Ok(pending);
+        }
         match self
             .identity
             .as_ref()
@@ -392,6 +398,10 @@ impl StateStore for SessionStore {
     }
 
     fn save(&mut self, key: StateKey, value: Option<&[u8]>) -> io::Result<()> {
+        if let StateKey::Peer(peer) = key {
+            self.peer_writes.save(peer, value);
+            return Ok(());
+        }
         match self
             .identity
             .as_ref()
@@ -402,12 +412,7 @@ impl StateStore for SessionStore {
                 "the active Vault identity cannot be changed by the node",
             )),
             None => match self.disk.save(key, value) {
-                Err(error)
-                    if matches!(
-                        key,
-                        StateKey::IdentityPublic | StateKey::Peer(_) | StateKey::Planet
-                    ) =>
-                {
+                Err(error) if matches!(key, StateKey::IdentityPublic | StateKey::Planet) => {
                     eprintln!("rusttier-one could not save cached {key:?}: {error}");
                     Ok(())
                 }
@@ -452,6 +457,7 @@ mod tests {
         std::fs::create_dir(&public).unwrap();
 
         let store = SessionStore {
+            peer_writes: crate::peer_cache::PeerWrites::start(disk.try_clone().unwrap()).unwrap(),
             disk,
             identity: None,
         };
@@ -465,8 +471,10 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let planet = home.path().join("planet");
         std::fs::create_dir(&planet).unwrap();
+        let disk = DirectoryStateStore::open(home.path()).unwrap();
         let store = SessionStore {
-            disk: DirectoryStateStore::open(home.path()).unwrap(),
+            peer_writes: crate::peer_cache::PeerWrites::start(disk.try_clone().unwrap()).unwrap(),
+            disk,
             identity: None,
         };
         let node = rusttier::Node::new(store, rusttier::NodeOptions::default(), 0).unwrap();
