@@ -318,9 +318,9 @@ Run it with `--physical-paths` to verify legacy trusted paths and measure UDP pa
 
 Run it with `--bonding` to test an active-backup bond against the original client. It inspects and rotates the two links with both CLIs, checks emitted UDP datagram sizes after each MTU change, then disconnects the preferred interface and sends IPv4 and IPv6 traffic over the surviving link.
 
-Run it with `--bonding-custom` to test a named default profile and a peer-specific override against two original clients. It checks the configured striping, failover timing, link capacity and MTU, and traffic over the configured spare link.
+Run it with `--bonding-custom` to test a named default profile and a peer-specific override against two original clients. It captures 7-packet stripes on both default links and checks failover timing, link capacity and MTU, and traffic over the configured spare link.
 
-Run it with `--bonding-reload` to blacklist a primary path, update a profile, replace a peer's policy, and disable and re-enable bonding while an established TCP connection carries traffic. It measures the new wire MTU and checks that an unchanged peer retains a manual MTU override.
+Run it with `--bonding-reload` to blacklist a primary path, update a profile, replace a peer's policy, and disable and re-enable bonding while established IPv4 and IPv6 TCP connections carry traffic. It measures the new wire MTU and checks that an unchanged peer retains a manual MTU override. Add `--underlay-family 6` to either scenario to test the same behavior on IPv6 physical links.
 
 Run it with `--bonding-policy broadcast`, `--bonding-policy balance-rr`, `--bonding-policy balance-xor`, or `--bonding-policy balance-aware` to check how each policy sends UDP traffic on two physical links. The test compares on-wire packet IDs for broadcast, counts round-robin bursts, verifies per-flow link selection for both balancing policies, and repeats the traffic after taking one interface down.
 

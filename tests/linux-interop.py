@@ -2348,7 +2348,7 @@ def verify_wire_mtu(source, destination, interface, remote, overlay, mtu):
             raise RuntimeError(f"no outgoing UDP datagram with the configured wire MTU {mtu}")
 
 
-def install_bond_profiles(rust, stock_id, *, reload=False):
+def install_bond_profiles(rust, stock_id, family, *, reload=False):
     settings = {
         "allowSecondaryPort": False,
         "portMappingEnabled": False,
@@ -2369,7 +2369,7 @@ def install_bond_profiles(rust, stock_id, *, reload=False):
                 "links": {
                     "node-rust": {
                         "mode": "primary", "failoverTo": "backup-rust",
-                        "capacity": "1000", "mtu": "880", "ipvPref": "4",
+                        "capacity": "1000", "mtu": "880", "ipvPref": str(family),
                     },
                     "backup-rust": {"mode": "spare", "capacity": 100},
                     "unused-rust": {"mode": "spare", "enabled": "0"},
@@ -2463,9 +2463,10 @@ def test_bond_ip_preference(rust, stock, info, overlays, local, remote):
           flush=True)
 
 
-def test_custom_bonding(rust, stock, other, info, rust_addresses, stock_addresses, network):
-    other_addresses = overlay_addresses(other.join(network))
-    until("traffic to the default bonding profile's peer", lambda: ping(rust, other_addresses[4]))
+def test_custom_bonding(rust, stock, other, info, addresses, network, paths, other_paths, family):
+    rust_addresses, stock_addresses = addresses[rust], addresses[stock]
+    other_address = overlay_addresses(other.join(network))[family]
+    until("traffic to the default bonding profile's peer", lambda: ping(rust, other_address))
     stock_id = info[stock]["address"]
     other_id = info[other]["address"]
 
@@ -2473,9 +2474,29 @@ def test_custom_bonding(rust, stock, other, info, rust_addresses, stock_addresse
         details = rust.request("bond", "show", peer)
         return details if details and details["bondingPolicyStr"] == policy else None
 
-    striped = until("the named default bond", lambda: show(other_id, "balance-rr"), seconds=40)
+    def striped_links():
+        details = show(other_id, "balance-rr")
+        if details and {path["ifname"] for path in details["paths"]
+                        if path["bonded"] and path["eligible"]} == other_paths.keys():
+            return details
+        return None
+
+    striped = until("both links on the named default bond", striped_links, seconds=40)
     if striped["packetsPerLink"] != 7 or striped["failoverInterval"] != 2600:
         raise RuntimeError(f"default profile settings were ignored: {striped!r}")
+    count = 84
+    server = subprocess.Popen(
+        [*other.prefix, sys.executable, "-c", BOND_UDP_SERVER, other_address, str(count), "1"],
+        stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        port = bond_server_line(server, "stock receiver on the named default bond")
+        capture_bond_traffic(rust, other_id, other_address, port, "balance-rr", other_paths, 1, count, 0,
+                             packets_per_link=7)
+        if bond_server_line(server, "stock receiver on the named default bond") != "0" or server.wait(timeout=5):
+            raise RuntimeError("the named default bond did not deliver every striped payload")
+    finally:
+        stop(server)
 
     def manual_links():
         details = show(stock_id, "active-backup")
@@ -2498,13 +2519,14 @@ def test_custom_bonding(rust, stock, other, info, rust_addresses, stock_addresse
     if (preferred["failoverInterval"], preferred["upDelay"], preferred["downDelay"],
         preferred["linkSelectMethod"]) != (1600, 100, 200, 2):
         raise RuntimeError(f"peer-specific profile settings were ignored: {preferred!r}")
-    verify_wire_mtu(rust, stock, "node-rust", "192.168.194.3", stock_addresses[4], "880")
+    verify_wire_mtu(rust, stock, "node-rust", paths["node-rust"], stock_addresses[family], "880")
     run(*rust.prefix, "ip", "link", "set", "node-rust", "down")
     until("failover to the configured spare",
-          lambda: (preferred_path(rust, stock_id) or "").startswith("192.168.195.3/"), seconds=40)
+          lambda: (preferred_path(rust, stock_id) or "").startswith(f"{paths['backup-rust']}/"), seconds=40)
     until("IPv4 connectivity over the configured spare", lambda: ping(rust, stock_addresses[4]))
     until("IPv6 connectivity over the configured spare", lambda: ping(stock, rust_addresses[6]))
     tcp_round_trip(rust, stock, stock_addresses[4])
+    tcp_round_trip(stock, rust, rust_addresses[6])
     print("Named policies selected per peer, honored striping and link settings, and used the configured spare",
           flush=True)
 
@@ -2561,8 +2583,9 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10) as co
         yield exchange
 
 
-def test_bond_reload(rust, stock, other, info, stock_addresses, network):
-    other_address = overlay_addresses(other.join(network))[4]
+def test_bond_reload(rust, stock, other, info, stock_addresses, network, paths, other_underlay, family):
+    other_address = overlay_addresses(other.join(network))[family]
+    stock_primary, stock_backup = paths["node-rust"], paths["backup-rust"]
     stock_id = info[stock]["address"]
     other_id = info[other]["address"]
     until("traffic to the second stock peer", lambda: ping(rust, other_address))
@@ -2588,18 +2611,25 @@ def test_bond_reload(rust, stock, other, info, stock_addresses, network):
 
     until("the original bonded primary", lambda: (active_link(stock_id, 1600) or {}).get("ifname") == "node-rust")
     until("the unchanged peer's primary", lambda: (active_link(other_id) or {}).get("ifname") == "node-rust")
-    rust.command("bond", "setmtu", "960", "node-rust", "192.168.194.4")
-    verify_wire_mtu(rust, stock, "node-rust", "192.168.194.3", stock_addresses[4], "880")
-    verify_wire_mtu(rust, other, "node-rust", "192.168.194.4", other_address, "960")
+    rust.command("bond", "setmtu", "960", "node-rust", other_underlay)
+    verify_wire_mtu(rust, stock, "node-rust", stock_primary, stock_addresses[family], "880")
+    verify_wire_mtu(rust, other, "node-rust", other_underlay, other_address, "960")
     if relay_allowed():
         raise RuntimeError("TCP relay was offered while bonding was active")
 
-    with persistent_tcp(rust, stock, stock_addresses[4]) as exchange:
-        reload_path_settings(rust, "virtual", {stock_id: {"blacklist": ["192.168.194.3/32"]}})
+    with ExitStack() as connections:
+        exchanges = [connections.enter_context(persistent_tcp(rust, stock, stock_addresses[version]))
+                     for version in (4, 6)]
+
+        def exchange():
+            for send in exchanges:
+                send()
+
+        reload_path_settings(rust, "virtual", {stock_id: {"blacklist": [str(ipaddress.ip_network(stock_primary))]}})
         until("established bond failover after blacklisting its primary path",
-              lambda: (preferred_path(rust, stock_id) or "").startswith("192.168.195.3/"), seconds=8)
+              lambda: (preferred_path(rust, stock_id) or "").startswith(f"{stock_backup}/"), seconds=8)
         exchange()
-        verify_wire_mtu(rust, other, "node-rust", "192.168.194.4", other_address, "960")
+        verify_wire_mtu(rust, other, "node-rust", other_underlay, other_address, "960")
         reload_path_settings(rust, "virtual", {})
         until("both links available again after clearing the blacklist", lambda: active_link(stock_id, 1600))
         exchange()
@@ -2616,8 +2646,8 @@ def test_bond_reload(rust, stock, other, info, stock_addresses, network):
         until("the live profile on the same primary",
               lambda: (active_link(stock_id, 2000) or {}).get("ifname") == "node-rust")
         exchange()
-        verify_wire_mtu(rust, stock, "node-rust", "192.168.194.3", stock_addresses[4], "920")
-        verify_wire_mtu(rust, other, "node-rust", "192.168.194.4", other_address, "960")
+        verify_wire_mtu(rust, stock, "node-rust", stock_primary, stock_addresses[family], "920")
+        verify_wire_mtu(rust, other, "node-rust", other_underlay, other_address, "960")
 
         update({"peerSpecificBonds": {stock_id: "broadcast", other_id: "none"}})
         until("a replacement broadcast bond and a peer opted out of the default",
@@ -2635,12 +2665,12 @@ def test_bond_reload(rust, stock, other, info, stock_addresses, network):
             raise RuntimeError(f"{error}: stock={rust.request('peer', stock_id)!r}, "
                                f"other={rust.request('peer', other_id)!r}, relay={relay_allowed()}") from error
         exchange()
-    print("Live path and bonding changes preserved an established TCP connection and the unaffected peer's wire MTU",
+    print("Live path and bonding changes preserved both established TCP sessions and the unaffected peer's wire MTU",
           flush=True)
 
 
 def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, flows, per_flow, phase,
-                         source_port=44000):
+                         source_port=44000, *, packets_per_link=64):
     count = flows * per_flow
     capture = subprocess.Popen(
         [*rust.prefix, sys.executable, "-c", BOND_WIRE_CAPTURE, stock_id, PORT, str(count),
@@ -2679,9 +2709,9 @@ def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, fl
         raise RuntimeError(f"{policy} sent all test payloads on a single physical link")
     if policy == "balance-rr":
         stripes = [(interface, sum(1 for _ in group)) for interface, group in groupby(selected)]
-        complete = {interface for interface, length in stripes[1:-1] if length == 64}
-        if complete != set(paths) or any(length > 64 for _, length in stripes):
-            raise RuntimeError(f"expected 64-packet stripes on each round-robin link, got {stripes}")
+        complete = {interface for interface, length in stripes[1:-1] if length == packets_per_link}
+        if complete != set(paths) or any(length > packets_per_link for _, length in stripes):
+            raise RuntimeError(f"expected {packets_per_link}-packet stripes on each round-robin link, got {stripes}")
     elif any(len(set(selected[index:index + per_flow])) != 1 for index in range(0, count, per_flow)):
         raise RuntimeError(f"{policy} split a flow between physical links during steady traffic")
 
@@ -4787,14 +4817,17 @@ def test(directory, args, cleanup, nodes):
     if args.bonding_quality or args.bonding_loss:
         install_bond_quality_profile(rust, stock, loss=args.bonding_loss)
     if args.bonding_custom or args.bonding_reload:
-        other_namespace = NetworkNamespace(cleanup, "other", "192.168.194.4")
-        other_namespace.attach("backup", "192.168.195.4", "backup")
+        other_underlay = f"{base}4"
+        other_paths = {"node-rust": other_underlay, "backup-rust": f"{backup_base}4"}
+        other_namespace = NetworkNamespace(cleanup, "other", other_underlay)
+        other_namespace.attach("backup", other_paths["backup-rust"], "backup")
         other = Node(directory / "other", stock_cli, other_namespace.prefix)
         nodes.append(other)
         ip("link", "add", "unused", "type", "bridge")
         ip("link", "set", "unused", "up")
-        rust_namespace.attach("unused", "192.168.196.2", "unused")
-        stock_namespace.attach("unused", "192.168.196.3", "unused")
+        unused_base = "fd18:196::" if args.underlay_family == 6 else "192.168.196."
+        rust_namespace.attach("unused", f"{unused_base}2", "unused")
+        stock_namespace.attach("unused", f"{unused_base}3", "unused")
 
     if args.planet_updates:
         test_planet_updates(directory, args, cleanup, args.rusttier_idtool or idtool, root, rust, stock,
@@ -4831,7 +4864,7 @@ def test(directory, args, cleanup, nodes):
         secret.chmod(0o600)
         stock_id = public.read_text(encoding="ascii").split(":", 1)[0]
         if args.bonding_custom or args.bonding_reload:
-            install_bond_profiles(rust, stock_id, reload=args.bonding_reload)
+            install_bond_profiles(rust, stock_id, args.underlay_family, reload=args.bonding_reload)
     cached_network = (
         install_cached_network(idtool, root, rust, stock, exit_routes=args.exit_node and not args.ip_port)
         if args.exit_node or args.ip_port else None
@@ -4934,10 +4967,12 @@ def test(directory, args, cleanup, nodes):
                           bond_paths, loss=args.bonding_loss)
         return
     if args.bonding_reload:
-        test_bond_reload(rust, stock, other, info, addresses[stock], network)
+        test_bond_reload(rust, stock, other, info, addresses[stock], network,
+                         bond_paths, other_underlay, args.underlay_family)
         return
     if other:
-        test_custom_bonding(rust, stock, other, info, addresses[rust], addresses[stock], network)
+        test_custom_bonding(rust, stock, other, info, addresses, network,
+                            bond_paths, other_paths, args.underlay_family)
         return
     until("Rust direct path", lambda: (preferred_path(rust, info[stock]["address"]) or "").startswith(f"{stock_address}/"))
     until("upstream direct path", lambda: (preferred_path(stock, info[rust]["address"]) or "").startswith(f"{rust_address}/"))
@@ -5073,13 +5108,12 @@ def main():
         parser.error("--ip-port-offload requires --ip-port")
     if args.ip_port_controller and (not args.ip_port or args.exit_node):
         parser.error("--ip-port-controller requires --ip-port without --exit-node")
-    if (args.tcp_relay or args.port_mapping or args.nat_rendezvous or args.bonding_custom or args.bonding_reload) and (
+    if (args.tcp_relay or args.port_mapping or args.nat_rendezvous) and (
         args.underlay_family != 4 or args.exit_node
     ):
-        parser.error("relay, NAT, port mapping, custom bonding, and bond reload "
-                     "require an IPv4 underlay and run separately")
+        parser.error("relay, NAT, and port mapping require an IPv4 underlay and run separately")
     if (args.bonding or args.bonding_policy or args.bonding_ip_preference
-        or args.bonding_quality or args.bonding_loss) and args.exit_node:
+        or args.bonding_quality or args.bonding_loss or args.bonding_custom or args.bonding_reload) and args.exit_node:
         parser.error("bonding scenarios run separately from --exit-node")
     if args.path_policy and args.exit_node:
         parser.error("--path-policy runs a separate test")
