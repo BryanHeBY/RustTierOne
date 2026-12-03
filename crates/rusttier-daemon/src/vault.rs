@@ -29,6 +29,8 @@ pub struct Settings {
     token: String,
     #[serde(rename = "vaultPath")]
     path: String,
+    #[serde(rename = "vaultKvVersion")]
+    version: Option<u8>,
 }
 
 pub fn redact(config: &mut Map<String, Value>) {
@@ -79,11 +81,13 @@ pub struct Vault {
     client: Client,
     endpoint: Url,
     token: HeaderValue,
+    versioned: bool,
 }
 
 struct Credentials {
     endpoint: Url,
     token: HeaderValue,
+    versioned: bool,
 }
 
 pub struct IdentityData {
@@ -136,6 +140,7 @@ impl IdentityData {
 struct Record {
     identity: Option<IdentityData>,
     public: Option<String>,
+    version: u64,
 }
 
 impl Credentials {
@@ -176,7 +181,23 @@ impl Credentials {
                 "Vault address and token are required",
             ));
         }
+        let versioned = match settings.version.unwrap_or(1) {
+            1 => false,
+            2 => true,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Vault KV version must be 1 or 2",
+                ));
+            }
+        };
         let mut path = environment("VAULT_PATH").unwrap_or_else(|| settings.path.clone());
+        if versioned && path.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Vault KV v2 requires an explicit data path",
+            ));
+        }
         if path.is_empty() {
             path = DEFAULT_PATH.into();
         }
@@ -196,7 +217,11 @@ impl Credentials {
         let mut token = HeaderValue::from_str(&token)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid Vault token"))?;
         token.set_sensitive(true);
-        Ok(Some(Self { endpoint, token }))
+        Ok(Some(Self {
+            endpoint,
+            token,
+            versioned,
+        }))
     }
 }
 
@@ -273,7 +298,12 @@ pub fn validate(settings: Option<&Settings>) -> io::Result<()> {
 
 impl Vault {
     pub fn configure(settings: Option<&Settings>) -> io::Result<Option<Self>> {
-        let Some(Credentials { endpoint, token }) = Credentials::resolve(settings)? else {
+        let Some(Credentials {
+            endpoint,
+            token,
+            versioned,
+        }) = Credentials::resolve(settings)?
+        else {
             return Ok(None);
         };
         let client = Client::builder()
@@ -285,6 +315,7 @@ impl Vault {
             client,
             endpoint,
             token,
+            versioned,
         }))
     }
 
@@ -328,10 +359,11 @@ impl Vault {
             }
             Err(error) => return Err(error),
         };
-        let (identity, needs_write) = match record {
+        let (identity, write_version) = match record {
             Some(Record {
                 identity: Some(identity),
                 public,
+                version,
             }) => {
                 if local
                     .as_ref()
@@ -343,11 +375,12 @@ impl Vault {
                     ));
                 }
                 let repair = public.as_deref() != Some(&identity.public);
-                (identity, repair)
+                (identity, repair.then_some(version))
             }
             Some(Record {
                 identity: None,
                 public,
+                version,
             }) => {
                 let identity = local.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData,
                     "Vault contains an incomplete identity and the local private key is missing"))?;
@@ -357,7 +390,7 @@ impl Vault {
                         "Vault and local identities differ",
                     ));
                 }
-                (identity, true)
+                (identity, Some(version))
             }
             None => (
                 match local {
@@ -372,7 +405,7 @@ impl Vault {
                     }
                     None => IdentityData::generate().await?,
                 },
-                true,
+                Some(0),
             ),
         };
         if pinned
@@ -384,7 +417,9 @@ impl Vault {
                 "Vault record differs from the pinned identity",
             ));
         }
-        if needs_write && let Err(error) = self.write_verified(&identity).await {
+        if let Some(version) = write_version
+            && let Err(error) = self.write_verified(&identity, version).await
+        {
             if error.kind() != io::ErrorKind::InvalidData && has_local {
                 eprintln!(
                     "rusttier-one is using its existing local identity after a Vault write failure: {error}"
@@ -414,15 +449,20 @@ impl Vault {
             &home.join("identity.secret.saved_after_collision"),
             active.secret.as_bytes(),
         )?;
-        let remote = self.read().await?.and_then(|record| record.identity);
-        if !remote.is_some_and(|identity| identity.secret == active.secret) {
+        let remote = self.read().await?;
+        let Some(record) = remote.filter(|record| {
+            record
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.secret == active.secret)
+        }) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Vault identity changed during collision recovery",
             ));
-        }
+        };
         let next = IdentityData::generate().await?;
-        self.write_verified(&next).await?;
+        self.write_verified(&next, record.version).await?;
         crate::credentials::write_private(&home.join(IDENTITY_PIN), next.public.as_bytes())
     }
 
@@ -454,20 +494,44 @@ impl Vault {
             bytes.extend_from_slice(&chunk);
         }
         #[derive(Deserialize)]
-        struct Response<'a> {
-            #[serde(borrow)]
-            data: Fields<'a>,
+        struct Response<T> {
+            data: T,
+        }
+        #[derive(Deserialize)]
+        struct Versioned<T> {
+            data: T,
+            metadata: Version,
+        }
+        #[derive(Deserialize)]
+        struct Version {
+            version: u64,
         }
         #[derive(Deserialize)]
         struct Fields<'a> {
             secret: Option<&'a str>,
             public: Option<&'a str>,
         }
-        let fields = serde_json::from_slice::<Response<'_>>(&bytes)
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid Vault identity record")
-            })?
-            .data;
+        let invalid =
+            |_| io::Error::new(io::ErrorKind::InvalidData, "invalid Vault identity record");
+        let (fields, version) = if self.versioned {
+            let record = serde_json::from_slice::<Response<Versioned<Fields<'_>>>>(&bytes)
+                .map_err(invalid)?
+                .data;
+            if record.metadata.version == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Vault KV v2 record version",
+                ));
+            }
+            (record.data, record.metadata.version)
+        } else {
+            (
+                serde_json::from_slice::<Response<Fields<'_>>>(&bytes)
+                    .map_err(invalid)?
+                    .data,
+                0,
+            )
+        };
         let identity = fields
             .secret
             .filter(|secret| !secret.is_empty())
@@ -476,19 +540,37 @@ impl Vault {
         Ok(Some(Record {
             identity,
             public: fields.public.map(str::to_owned),
+            version,
         }))
     }
 
-    async fn write_verified(&self, identity: &IdentityData) -> io::Result<()> {
+    async fn write_verified(&self, identity: &IdentityData, expected: u64) -> io::Result<()> {
         #[derive(serde::Serialize)]
         struct Fields<'a> {
             secret: &'a str,
             public: &'a str,
         }
-        let body = serde_json::to_vec(&Fields {
+        #[derive(serde::Serialize)]
+        struct Cas {
+            cas: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct Versioned<'a> {
+            options: Cas,
+            data: Fields<'a>,
+        }
+        let fields = Fields {
             secret: &identity.secret,
             public: &identity.public,
-        })
+        };
+        let body = if self.versioned {
+            serde_json::to_vec(&Versioned {
+                options: Cas { cas: expected },
+                data: fields,
+            })
+        } else {
+            serde_json::to_vec(&fields)
+        }
         .map_err(io::Error::other)?;
         let response = self
             .request(Method::POST)
@@ -498,6 +580,12 @@ impl Vault {
             .await
             .map_err(vault_io)?;
         let status = response.status();
+        if self.versioned && status == StatusCode::BAD_REQUEST {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Vault rejected the conditional identity write",
+            ));
+        }
         if !matches!(status, StatusCode::OK | StatusCode::NO_CONTENT) {
             return Err(io::Error::other(format!(
                 "Vault identity write returned {status}"
@@ -670,6 +758,7 @@ mod tests {
             ))
             .unwrap(),
             token: HeaderValue::from_static("local-fixture"),
+            versioned: false,
         };
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();

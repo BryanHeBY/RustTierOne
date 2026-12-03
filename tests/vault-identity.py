@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -250,6 +251,12 @@ def test(root, vault):
             time.sleep(0.05)
         if cli(home, "/config")["settings"] != settings:
             raise RuntimeError("file reload published settings alongside an incomplete Vault configuration")
+        candidate.write_text('{"settings":{"vault":{"vaultToken":' + json.dumps(CONFIG_TOKEN) + '}},"settings":{}}')
+        candidate.replace(config)
+        report_file = home / "diagnostic.txt"
+        subprocess.run([CLI, "-D", home, "dump", "--output", report_file], check=True, capture_output=True)
+        if CONFIG_TOKEN in json.dumps(cli(home, "--json", "dump")) or CONFIG_TOKEN in report_file.read_text():
+            raise RuntimeError("duplicate JSON keys retained a credential in diagnostic output")
         candidate.write_bytes(written)
         candidate.replace(config)
 
@@ -396,7 +403,38 @@ def test_openbao(root, binary):
             pass
         with daemon(fresh, vault_path=None):
             assert_identity(fresh, cubbyhole)
-    print("OpenBao KV v1 migration, read-only fallback and restart, and default cubbyhole startup passed")
+
+        api("/v1/sys/mounts/versioned", {"type": "kv", "options": {"version": "2"}})
+        api("/v1/versioned/config", {"cas_required": True})
+        path = "versioned/data/rusttier"
+        homes = [root / "cas-first", root / "cas-second"]
+        for home in homes:
+            home.mkdir()
+            configure(home, port, vault_path=path)
+            config = home / "local.conf"
+            settings = json.loads(config.read_bytes())
+            settings["settings"]["vault"]["vaultKvVersion"] = 2
+            config.write_text(json.dumps(settings))
+
+        def claim(home):
+            identity = create_identity(home)
+            try:
+                with daemon(home, vault_path=None):
+                    assert_identity(home, identity)
+            except RuntimeError as error:
+                if "Vault rejected the conditional identity write" not in str(error) and "Vault and local identities differ" not in str(error):
+                    raise
+                if (home / "identity.secret").read_text().strip() != identity["secret"]:
+                    raise RuntimeError("the losing Vault writer lost its local key") from error
+                return None
+            return identity
+
+        with ThreadPoolExecutor() as pool:
+            claimed = [identity for identity in pool.map(claim, homes) if identity is not None]
+        remote = api(f"/v1/{path}")["data"]
+        if claimed != [remote["data"]] or remote["metadata"]["version"] != 1:
+            raise RuntimeError("more than one node overwrote the initially empty Vault KV v2 record")
+    print("OpenBao KV v1 migration, cubbyhole identity pinning, and concurrent KV v2 initialization passed")
 
 
 def main():

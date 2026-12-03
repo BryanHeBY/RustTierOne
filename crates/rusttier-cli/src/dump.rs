@@ -55,18 +55,13 @@ pub(super) async fn export(
     let config = match fs::read_to_string(&config_path) {
         Ok(config) => Some(match serde_json::from_str::<Value>(&config) {
             Ok(mut parsed) => {
-                if redact_vault_token(&mut parsed, "/settings/vault") {
-                    serde_json::to_string_pretty(&parsed)?
-                } else {
-                    config
-                }
+                redact_vault_token(&mut parsed, "/settings/vault");
+                serde_json::to_string_pretty(&parsed)?
             }
             Err(_) => "local.conf could not be parsed".into(),
         }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(format!("could not read {}: {error}", config_path.display()).into());
-        }
+        Err(error) => Some(format!("could not read {}: {error}", config_path.display())),
     };
     let report = json!({
         "platform": std::env::consts::OS,
@@ -95,11 +90,10 @@ pub(super) async fn export(
     Ok(ExitCode::SUCCESS)
 }
 
-fn redact_vault_token(value: &mut Value, path: &str) -> bool {
-    value
-        .pointer_mut(path)
-        .and_then(Value::as_object_mut)
-        .is_some_and(|vault| vault.remove("vaultToken").is_some())
+fn redact_vault_token(value: &mut Value, path: &str) {
+    if let Some(vault) = value.pointer_mut(path).and_then(Value::as_object_mut) {
+        vault.remove("vaultToken");
+    }
 }
 
 fn write_report(
