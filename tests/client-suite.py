@@ -33,8 +33,11 @@ def interop_cases(upstream, relay, user, controller):
     yield "daemon-user", [*base, "--daemon-user", user]
     yield "legacy-tun", ["sh", "tests/linux-legacy-tun.sh", "--upstream", upstream]
     yield "underlay-addresses", [*base, "--underlay-addresses", "--underlay-family", "6"]
-    for policy in ("broadcast", "balance-rr", "balance-xor", "balance-aware"):
-        yield f"bonding-{policy}", [*base, "--bonding-policy", policy]
+    yield "bonding-6", [*base, "--bonding", "--underlay-family", "6"]
+    for family in ("4", "6"):
+        suffix = "" if family == "4" else "-6"
+        for policy in ("broadcast", "balance-rr", "balance-xor", "balance-aware"):
+            yield f"bonding-{policy}{suffix}", [*base, "--bonding-policy", policy, "--underlay-family", family]
     for protocol in ("nat-pmp", "upnp", "upnp-permanent"):
         yield f"port-mapping-{protocol}", [*base, "--port-mapping", protocol]
     for family in ("4", "6"):

@@ -74,6 +74,7 @@ for flow in range(flows):
 """
 
 BOND_WIRE_CAPTURE = BOND_TEST_PAYLOAD + """
+import ipaddress
 import json
 import socket
 import struct
@@ -83,7 +84,7 @@ import time
 peer, port, count, duplicate, paths_json = sys.argv[1:]
 peer = bytes.fromhex(peer)
 port, count, duplicate = int(port), int(count), bool(int(duplicate))
-paths = {interface: socket.inet_aton(ip) for interface, ip in json.loads(paths_json).items()}
+paths = {interface: ipaddress.ip_address(ip) for interface, ip in json.loads(paths_json).items()}
 expected = count * (len(paths) if duplicate else 1)
 seen = set()
 observed = []
@@ -100,11 +101,19 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3)) as capt
         except TimeoutError:
             break
         interface, protocol, direction = address[:3]
-        if direction != socket.PACKET_OUTGOING or protocol != 0x800 or interface not in paths:
+        if direction != socket.PACKET_OUTGOING or interface not in paths:
             continue
-        if packet[9] != socket.IPPROTO_UDP or packet[16:20] != paths[interface]:
+        remote = paths[interface]
+        if (remote.version == 4 and protocol == 0x800 and len(packet) >= 20
+                and packet[9] == socket.IPPROTO_UDP and packet[16:20] == remote.packed):
+            udp = (packet[0] & 15) * 4
+        elif (remote.version == 6 and protocol == 0x86dd and len(packet) >= 40
+                and packet[6] == socket.IPPROTO_UDP and packet[24:40] == remote.packed):
+            udp = 40
+        else:
             continue
-        udp = (packet[0] & 15) * 4
+        if len(packet) < udp + 8:
+            continue
         destination, length = struct.unpack_from('!HH', packet, udp + 2)
         zt = udp + 8
         # Unfragmented encrypted FRAME overhead is 28 (header) + 10 (network and EtherType)
@@ -2216,7 +2225,7 @@ def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
     print("The live physical blacklist sent outbound traffic through the Moon and restored the direct path", flush=True)
 
 
-def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_addresses):
+def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_addresses, paths, family):
     def active_path():
         peer = rust.request("peer", stock_id)
         if not peer or peer.get("bondingPolicyCode") != 1 or peer["numAliveLinks"] < 2:
@@ -2279,13 +2288,14 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
         except RuntimeError as error:
             raise RuntimeError(f"{error}: {rust.request('peer', stock_id)}") from error
 
-    remote = "192.168.194.3" if first == "node-rust" else "192.168.195.3"
+    remote = paths[first]
     original_mtu = stock_command("-j", "bond", "setmtu", "850", first, remote).stdout
     verify_wire_mtu(rust, stock, first, remote, stock_addresses[4], "850")
     if rust.command("bond", "setmtu", "900", first, remote).stdout != original_mtu:
         raise RuntimeError("bond setmtu text differs from the original CLI")
     verify_wire_mtu(rust, stock, first, remote, stock_addresses[4], "900")
-    missing = rust.command("bond", "setmtu", "900", first, "192.0.2.99", check=False)
+    unknown = "192.0.2.99" if family == 4 else "2001:db8::99"
+    missing = rust.command("bond", "setmtu", "900", first, unknown, check=False)
     if (missing.returncode, missing.stdout, missing.stderr) != (1, "400 Failed to set MTU: Unable to find specified link\n", ""):
         raise RuntimeError("bond setmtu did not report the unknown path")
     for mtu in ("67", "65536"):
@@ -2307,7 +2317,8 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
     until("IPv6 over the surviving link", lambda: ping(stock, rust_addresses[6]))
     tcp_round_trip(rust, stock, stock_addresses[4])
     tcp_round_trip(stock, rust, rust_addresses[6])
-    print(f"Active-backup switched from {first} to {second} and preserved stock peer connectivity", flush=True)
+    print(f"Active-backup switched from {first} to {second} over IPv{family} and preserved stock peer connectivity",
+          flush=True)
 
 
 @contextmanager
@@ -2594,9 +2605,7 @@ def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, fl
         raise RuntimeError(f"{policy} split a flow between physical links during steady traffic")
 
 
-def test_bond_policy(rust, stock, stock_id, overlay, policy):
-    paths = {"node-rust": "192.168.194.3", "backup-rust": "192.168.195.3"}
-
+def test_bond_policy(rust, stock, stock_id, overlay, policy, paths, family):
     def bond_ready(interfaces):
         peer = rust.request("bond", "show", stock_id)
         if not peer or peer.get("bondingPolicyStr") != policy or peer["numAliveLinks"] != len(interfaces):
@@ -2629,14 +2638,15 @@ def test_bond_policy(rust, stock, stock_id, overlay, policy):
         if not bond_ready(paths):
             raise RuntimeError(f"{policy} dropped a healthy link after the nomination trial")
         run(*rust.prefix, "ip", "link", "set", "node-rust", "down")
-        paths.pop("node-rust")
-        until(f"{policy} to retire the failed link", lambda: bond_ready(paths), seconds=40)
-        capture_bond_traffic(rust, stock_id, overlay, port, policy, paths, flows, per_flow, 1)
+        surviving = {"backup-rust": paths["backup-rust"]}
+        until(f"{policy} to retire the failed link", lambda: bond_ready(surviving), seconds=40)
+        capture_bond_traffic(rust, stock_id, overlay, port, policy, surviving, flows, per_flow, 1)
         if bond_server_line(server, "stock UDP receiver") != "1" or server.wait(timeout=5) != 0:
             raise RuntimeError("stock peer did not receive all payloads on the surviving link")
     finally:
         stop(server)
-    print(f"{policy} used both physical links and delivered UDP traffic after loss of an interface", flush=True)
+    print(f"{policy} used both IPv{family} physical links and delivered UDP traffic after loss of an interface",
+          flush=True)
 
 
 def install_bond_quality_profile(rust, stock, loss):
@@ -4663,12 +4673,14 @@ def test(directory, args, cleanup, nodes):
         }), encoding="utf-8")
 
     other = None
+    backup_base = "fd18:195::" if args.underlay_family == 6 else "192.168.195."
+    bond_paths = {"node-rust": stock_address, "backup-rust": f"{backup_base}3"}
     if (args.bonding or args.bonding_custom or args.bonding_reload
         or args.bonding_policy or args.bonding_quality or args.bonding_loss):
         ip("link", "add", "backup", "type", "bridge")
         ip("link", "set", "backup", "up")
-        rust_namespace.attach("backup", "192.168.195.2", "backup")
-        stock_namespace.attach("backup", "192.168.195.3", "backup")
+        rust_namespace.attach("backup", f"{backup_base}2", "backup")
+        stock_namespace.attach("backup", bond_paths["backup-rust"], "backup")
     if args.bonding or args.bonding_policy:
         (rust.home / "local.conf").write_text(json.dumps({"settings": {
             "allowSecondaryPort": False,
@@ -4810,10 +4822,12 @@ def test(directory, args, cleanup, nodes):
         test_physical_paths(rust, stock, info, addresses, rust_address, stock_address, args.underlay_family)
         return
     if args.bonding:
-        test_bonding(rust, stock, stock_cli, info[stock]["address"], addresses[rust], addresses[stock])
+        test_bonding(rust, stock, stock_cli, info[stock]["address"], addresses[rust], addresses[stock],
+                     bond_paths, args.underlay_family)
         return
     if args.bonding_policy:
-        test_bond_policy(rust, stock, info[stock]["address"], addresses[stock][4], args.bonding_policy)
+        test_bond_policy(rust, stock, info[stock]["address"], addresses[stock][4], args.bonding_policy,
+                         bond_paths, args.underlay_family)
         return
     if args.bonding_quality or args.bonding_loss:
         test_bond_quality(rust, stock, info[stock]["address"], addresses[stock][4], loss=args.bonding_loss)
@@ -4956,11 +4970,14 @@ def main():
         parser.error("--ip-port-offload requires --ip-port")
     if args.ip_port_controller and (not args.ip_port or args.exit_node):
         parser.error("--ip-port-controller requires --ip-port without --exit-node")
-    if (args.tcp_relay or args.port_mapping or args.nat_rendezvous or args.bonding or args.bonding_custom or args.bonding_reload
-        or args.bonding_policy or args.bonding_quality or args.bonding_loss) and (
+    if (args.tcp_relay or args.port_mapping or args.nat_rendezvous or args.bonding_custom or args.bonding_reload
+        or args.bonding_quality or args.bonding_loss) and (
         args.underlay_family != 4 or args.exit_node
     ):
-        parser.error("relay, NAT, port mapping, and bonding scenarios require an IPv4 underlay and run separately")
+        parser.error("relay, NAT, port mapping, and custom, reload, quality, and loss bonding scenarios "
+                     "require an IPv4 underlay and run separately")
+    if (args.bonding or args.bonding_policy) and args.exit_node:
+        parser.error("standard bonding policies run separately from --exit-node")
     if args.path_policy and args.exit_node:
         parser.error("--path-policy runs a separate test")
     if args.diagnostics and args.exit_node:
