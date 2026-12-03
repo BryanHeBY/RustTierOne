@@ -2182,6 +2182,9 @@ ZT_SDK_API void ZT_Node_status(ZT_Node* node, ZT_NodeStatus* status);
  */
 ZT_SDK_API ZT_PeerList* ZT_Node_peers(ZT_Node* node);
 
+/** Copy one in-memory peer. Returns OK_IGNORED with no match. */
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryPeer(ZT_Node* node, uint64_t address, ZT_Peer* output);
+
 /**
  * Get the status of a virtual network
  *

@@ -293,6 +293,11 @@ impl NodeHandle {
         self.request(Command::Peers).await
     }
 
+    /// Read a single peer and its current paths.
+    pub async fn peer(&self, id: u64) -> Result<Option<PeerInfo>, RuntimeError> {
+        self.request(|reply| Command::Peer(id, reply)).await
+    }
+
     /// Request a network membership. Authorization may still be pending.
     pub async fn join(&self, network: u64) -> Result<(), RuntimeError> {
         self.request(|reply| Command::Join(network, reply)).await

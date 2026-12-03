@@ -573,64 +573,80 @@ ZT_PeerList* Node::peers() const
 	pl->peerCount = 0;
 	for (std::vector<std::pair<Address, SharedPtr<Peer> > >::iterator pi(peers.begin()); pi != peers.end(); ++pi) {
 		ZT_Peer* p = &(pl->peers[pl->peerCount++]);
-		p->address = pi->second->address().toInt();
-		p->isBonded = 0;
-		if (pi->second->remoteVersionKnown()) {
-			p->versionMajor = pi->second->remoteVersionMajor();
-			p->versionMinor = pi->second->remoteVersionMinor();
-			p->versionRev = pi->second->remoteVersionRevision();
-		}
-		else {
-			p->versionMajor = -1;
-			p->versionMinor = -1;
-			p->versionRev = -1;
-		}
-		p->latency = pi->second->latency(_now);
-		if (p->latency >= 0xffff) {
-			p->latency = -1;
-		}
-		p->role = RR->topology->role(pi->second->identity().address());
-
-		std::vector<SharedPtr<Path> > paths(pi->second->paths(_now));
-		SharedPtr<Path> bestp(pi->second->getAppropriatePath(_now, false, ZT_QOS_NO_FLOW, false));
-		p->pathCount = 0;
-		for (std::vector<SharedPtr<Path> >::iterator path(paths.begin()); path != paths.end(); ++path) {
-			if ((*path)->valid()) {
-				memcpy(&(p->paths[p->pathCount].address), &((*path)->address()), sizeof(struct sockaddr_storage));
-				p->paths[p->pathCount].localSocket = (*path)->localSocket();
-				p->paths[p->pathCount].localPort = (*path)->localPort();
-				p->paths[p->pathCount].lastSend = (*path)->lastOut();
-				p->paths[p->pathCount].lastReceive = (*path)->lastIn();
-				p->paths[p->pathCount].trustedPathId = RR->topology->getOutboundPathTrust((*path)->address());
-				p->paths[p->pathCount].expired = 0;
-				p->paths[p->pathCount].preferred = ((*path) == bestp) ? 1 : 0;
-				p->paths[p->pathCount].scope = (*path)->ipScope();
-				if (pi->second->bond()) {
-					p->paths[p->pathCount].latencyMean = (*path)->latencyMean();
-					p->paths[p->pathCount].latencyVariance = (*path)->latencyVariance();
-					p->paths[p->pathCount].packetLossRatio = (*path)->packetLossRatio();
-					p->paths[p->pathCount].packetErrorRatio = (*path)->packetErrorRatio();
-					p->paths[p->pathCount].assignedFlowCount = (*path)->assignedFlowCount();
-					p->paths[p->pathCount].relativeQuality = (*path)->relativeQuality();
-					p->paths[p->pathCount].linkSpeed = (*path)->givenLinkSpeed();
-					p->paths[p->pathCount].bonded = (*path)->bonded();
-					p->paths[p->pathCount].eligible = (*path)->eligible();
-					std::string ifname = std::string((*path)->ifname());
-					memset(p->paths[p->pathCount].ifname, 0x0, std::min((int)ifname.length() + 1, ZT_MAX_PHYSIFNAME));
-					memcpy(p->paths[p->pathCount].ifname, ifname.c_str(), std::min((int)ifname.length(), ZT_MAX_PHYSIFNAME));
-				}
-				++p->pathCount;
-			}
-		}
-		if (pi->second->bond()) {
-			p->isBonded = pi->second->bond();
-			p->bondingPolicy = pi->second->bondingPolicy();
-			p->numAliveLinks = pi->second->getNumAliveLinks();
-			p->numTotalLinks = pi->second->getNumTotalLinks();
-		}
+		_fillPeer(pi->second, p);
 	}
 
 	return pl;
+}
+
+bool Node::peer(uint64_t address, ZT_Peer* output) const
+{
+	const auto peer = RR->topology->getPeerNoCache(Address(address));
+	if (! peer) {
+		return false;
+	}
+	memset(output, 0, sizeof(*output));
+	_fillPeer(peer, output);
+	return true;
+}
+
+void Node::_fillPeer(const SharedPtr<Peer>& peer, ZT_Peer* p) const
+{
+	p->address = peer->address().toInt();
+	p->isBonded = 0;
+	if (peer->remoteVersionKnown()) {
+		p->versionMajor = peer->remoteVersionMajor();
+		p->versionMinor = peer->remoteVersionMinor();
+		p->versionRev = peer->remoteVersionRevision();
+	}
+	else {
+		p->versionMajor = -1;
+		p->versionMinor = -1;
+		p->versionRev = -1;
+	}
+	p->latency = peer->latency(_now);
+	if (p->latency >= 0xffff) {
+		p->latency = -1;
+	}
+	p->role = RR->topology->role(peer->identity().address());
+
+	std::vector<SharedPtr<Path> > paths(peer->paths(_now));
+	SharedPtr<Path> bestp(peer->getAppropriatePath(_now, false, ZT_QOS_NO_FLOW, false));
+	p->pathCount = 0;
+	for (std::vector<SharedPtr<Path> >::iterator path(paths.begin()); path != paths.end(); ++path) {
+		if ((*path)->valid()) {
+			memcpy(&(p->paths[p->pathCount].address), &((*path)->address()), sizeof(struct sockaddr_storage));
+			p->paths[p->pathCount].localSocket = (*path)->localSocket();
+			p->paths[p->pathCount].localPort = (*path)->localPort();
+			p->paths[p->pathCount].lastSend = (*path)->lastOut();
+			p->paths[p->pathCount].lastReceive = (*path)->lastIn();
+			p->paths[p->pathCount].trustedPathId = RR->topology->getOutboundPathTrust((*path)->address());
+			p->paths[p->pathCount].expired = 0;
+			p->paths[p->pathCount].preferred = ((*path) == bestp) ? 1 : 0;
+			p->paths[p->pathCount].scope = (*path)->ipScope();
+			if (peer->bond()) {
+				p->paths[p->pathCount].latencyMean = (*path)->latencyMean();
+				p->paths[p->pathCount].latencyVariance = (*path)->latencyVariance();
+				p->paths[p->pathCount].packetLossRatio = (*path)->packetLossRatio();
+				p->paths[p->pathCount].packetErrorRatio = (*path)->packetErrorRatio();
+				p->paths[p->pathCount].assignedFlowCount = (*path)->assignedFlowCount();
+				p->paths[p->pathCount].relativeQuality = (*path)->relativeQuality();
+				p->paths[p->pathCount].linkSpeed = (*path)->givenLinkSpeed();
+				p->paths[p->pathCount].bonded = (*path)->bonded();
+				p->paths[p->pathCount].eligible = (*path)->eligible();
+				std::string ifname = std::string((*path)->ifname());
+				memset(p->paths[p->pathCount].ifname, 0x0, std::min((int)ifname.length() + 1, ZT_MAX_PHYSIFNAME));
+				memcpy(p->paths[p->pathCount].ifname, ifname.c_str(), std::min((int)ifname.length(), ZT_MAX_PHYSIFNAME));
+			}
+			++p->pathCount;
+		}
+	}
+	if (peer->bond()) {
+		p->isBonded = peer->bond();
+		p->bondingPolicy = peer->bondingPolicy();
+		p->numAliveLinks = peer->getNumAliveLinks();
+		p->numTotalLinks = peer->getNumTotalLinks();
+	}
 }
 
 ZT_VirtualNetworkConfig* Node::networkConfig(uint64_t nwid) const
@@ -1397,6 +1413,22 @@ ZT_PeerList* ZT_Node_peers(ZT_Node* node)
 	}
 	catch (...) {
 		return (ZT_PeerList*)0;
+	}
+}
+
+enum ZT_ResultCode ZT_RustTier_queryPeer(ZT_Node* node, uint64_t address, ZT_Peer* output)
+{
+	if (! node || ! output || address > 0xffffffffffULL) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		return reinterpret_cast<ZeroTier::Node*>(node)->peer(address, output) ? ZT_RESULT_OK : ZT_RESULT_OK_IGNORED;
+	}
+	catch (const std::bad_alloc&) {
+		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
 	}
 }
 

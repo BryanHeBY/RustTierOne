@@ -43,6 +43,7 @@ pub(super) enum Command {
     RotateBond(u64, Reply<bool>),
     BondMtu(u16, String, IpAddr, Reply<bool>),
     Peers(Reply<Vec<PeerInfo>>),
+    Peer(u64, Reply<Option<PeerInfo>>),
     Join(u64, Reply<()>),
     Leave(u64, Reply<()>),
     SendUserMessage(u64, u64, Vec<u8>, Reply<()>),
@@ -318,6 +319,9 @@ fn handle_command(
         }
         Command::Peers(reply) => {
             let _ = reply.send(node.peers().map_err(Into::into));
+        }
+        Command::Peer(id, reply) => {
+            let _ = reply.send(node.peer(id).map_err(Into::into));
         }
         Command::Join(network, reply) => {
             let result = node.join(network);

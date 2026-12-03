@@ -48,8 +48,7 @@ async fn peer_status(
     id: &str,
 ) -> std::result::Result<Option<PeerInfo>, StatusCode> {
     let id = hex_id(id, 10)?;
-    let peers = node.peers().await.map_err(node_error)?;
-    Ok(peers.into_iter().find(|peer| peer.id.as_u64() == id))
+    node.peer(id).await.map_err(node_error)
 }
 
 async fn bond_show(State(control): State<Control>, Path(id): Path<String>) -> Result {

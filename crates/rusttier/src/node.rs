@@ -527,6 +527,23 @@ impl<S: StateStore> Node<S> {
         Ok(peers)
     }
 
+    /// Copy the current path and bond snapshot for a single known peer.
+    pub fn peer(&self, id: u64) -> Result<Option<PeerInfo>, Error> {
+        let mut output = std::mem::MaybeUninit::uninit();
+        // SAFETY: On OK the native query initializes the entire peer record.
+        match unsafe { ffi::ZT_RustTier_queryPeer(self.raw.as_ptr(), id, output.as_mut_ptr()) } {
+            ffi::ZT_RESULT_OK => {
+                let mut peer = PeerInfo::from_native(unsafe { output.assume_init_ref() });
+                if peer.bonded {
+                    peer.bond_details = self.bond_details(id)?;
+                }
+                Ok(Some(peer))
+            }
+            ffi::ZT_RESULT_OK_IGNORED => Ok(None),
+            code => Err(Error::Core(code)),
+        }
+    }
+
     /// Subscribe to an Ethernet multicast group on a joined network.
     pub fn subscribe_multicast(
         &mut self,

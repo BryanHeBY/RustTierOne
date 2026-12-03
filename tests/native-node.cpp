@@ -136,6 +136,10 @@ void cachedPeerIsReturnedOnFirstLookup()
 		const auto loaded = topology->getPeer(nullptr, remote.address());
 		assert(loaded && loaded->address() == remote.address());
 		assert(loaded.ptr() == topology->getPeerNoCache(remote.address()).ptr());
+		ZT_Peer snapshot;
+		assert(ZT_RustTier_queryPeer(raw, host.peerId, &snapshot) == ZT_RESULT_OK);
+		assert(snapshot.address == host.peerId && snapshot.pathCount == 0);
+		assert(ZT_RustTier_queryPeer(raw, node->RR->identity.address().toInt(), &snapshot) == ZT_RESULT_OK_IGNORED);
 	}
 	ZT_Node_delete(raw);
 }

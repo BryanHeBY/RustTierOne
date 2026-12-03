@@ -80,6 +80,7 @@ class Node : public NetworkController::Sender {
 	uint64_t address() const;
 	void status(ZT_NodeStatus* status) const;
 	ZT_PeerList* peers() const;
+	bool peer(uint64_t address, ZT_Peer* output) const;
 	ZT_VirtualNetworkConfig* networkConfig(uint64_t nwid) const;
 	ZT_VirtualNetworkList* networks() const;
 	void freeQueryResult(void* qr);
@@ -313,6 +314,7 @@ class Node : public NetworkController::Sender {
 
   private:
 	void _destroyRuntimeComponents();
+	void _fillPeer(const SharedPtr<Peer>& peer, ZT_Peer* output) const;
 
   public:
 	RuntimeEnvironment _RR;
