@@ -215,6 +215,9 @@ impl Applied {
     ) -> zbus::Result<()> {
         let domains = vec![(desired.domain.clone(), true)];
         if actual.domains != domains {
+            if !self.domains.owns(&actual.domains) {
+                self.original.domains = actual.domains.clone();
+            }
             self.domains.pending = Some(domains);
             resolver
                 .call::<_, _, ()>(
@@ -229,7 +232,7 @@ impl Applied {
         let normalized = normalize_servers(&addresses, None);
         let old_servers = actual.normalized_servers();
         if old_servers != normalized {
-            if self.servers.applied.is_some() && !self.servers.owns(&old_servers) {
+            if !self.servers.owns(&old_servers) {
                 self.original.servers = actual.servers.clone();
                 self.original.extended_servers = actual.extended_servers.clone();
             }

@@ -573,8 +573,6 @@ async fn system_resolver_applies_and_removes_tap_configuration() {
             .unwrap(),
         "opportunistic"
     );
-    link.configure(&dns, true);
-    wait_for_policy(&manager, index as i32, true).await;
     let servers: ExtendedDnsAddresses = vec![
         (
             libc::AF_INET,
@@ -593,17 +591,46 @@ async fn system_resolver_applies_and_removes_tap_configuration() {
             String::new(),
         ),
     ];
+    // The DNS servers can already match when the policy is first enabled.
+    let initial: DnsAddresses = servers
+        .iter()
+        .map(|(family, address, _, _)| (*family, address.clone()))
+        .collect();
+    manager
+        .call::<_, _, ()>("SetLinkDNS", &(index as i32, &initial))
+        .await
+        .unwrap();
+    link.configure(&dns, true);
+    wait_for_policy(&manager, index as i32, true).await;
     manager
         .call::<_, _, ()>("SetLinkDNSEx", &(index as i32, &servers))
         .await
         .unwrap();
+    let administrator_domains = vec![("corp.example".to_string(), true)];
+    manager
+        .call::<_, _, ()>("SetLinkDomains", &(index as i32, &administrator_domains))
+        .await
+        .unwrap();
+    wait_for_policy(&manager, index as i32, true).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while dbus_link
+            .get_property::<ExtendedDnsAddresses>("DNSEx")
+            .await
+            .unwrap()
+            == servers
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
     link.configure(&dns, false);
     tokio::time::timeout(Duration::from_secs(3), async {
         while !dbus_link
             .get_property::<Domains>("Domains")
             .await
             .unwrap()
-            .is_empty()
+            .eq(&administrator_domains)
         {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
