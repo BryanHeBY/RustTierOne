@@ -475,6 +475,7 @@ class Network {
 	bool _destroyed;
 
 	NetconfFailure _netconfFailure;
+	bool _netconfFailurePersisted;
 	int _portError;	  // return value from port config callback
 	std::string _authenticationURL;
 

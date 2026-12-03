@@ -659,6 +659,7 @@ Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void
 	, _lastConfigUpdate(0)
 	, _destroyed(false)
 	, _netconfFailure(NETCONF_FAILURE_NONE)
+	, _netconfFailurePersisted(false)
 	, _portError(0)
 	, _num_multicast_groups { Metrics::network_num_multicast_groups.Add({ { "network_id", _nwidStr } }) }
 	, _incoming_packets_accepted { Metrics::network_packets.Add({ { "direction", "rx" }, { "network_id", _nwidStr }, { "accepted", "yes" } }) }
@@ -688,6 +689,7 @@ Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void
 				for (const auto failure : { NETCONF_FAILURE_ACCESS_DENIED, NETCONF_FAILURE_NOT_FOUND, NETCONF_FAILURE_AUTHENTICATION_REQUIRED }) {
 					if (saved == _failureMarker(failure)) {
 						_netconfFailure = failure;
+						_netconfFailurePersisted = true;
 						got = true;
 						break;
 					}
@@ -1245,11 +1247,19 @@ std::string_view Network::_failureMarker(NetconfFailure failure)
 
 void Network::_setNetconfFailure(void* tPtr, NetconfFailure failure)
 {
+	if (failure == _netconfFailure && _netconfFailurePersisted) {
+		return;
+	}
 	// Keep the joined network across restarts without reviving its old config or SSO challenge.
 	_netconfFailure = failure;
+	_netconfFailurePersisted = false;
 	const auto marker = _failureMarker(failure);
 	const uint64_t id[2] = { _id, 0 };
 	RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, marker.data(), marker.size());
+	// The legacy put callback has no result. Verify once before suppressing duplicate writes.
+	char saved[sizeof("authentication-required\n")];
+	int length = RR->node->stateObjectGet(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, saved, sizeof(saved));
+	_netconfFailurePersisted = length == (int)marker.size() && std::string_view(saved, length) == marker;
 }
 
 void Network::setAccessDenied(void* tPtr)
@@ -1300,6 +1310,7 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 			_authenticationURL = nconf.ssoEnabled ? nconf.authenticationURL : "";
 			_lastConfigUpdate = RR->node->now();
 			_netconfFailure = NETCONF_FAILURE_NONE;
+			_netconfFailurePersisted = false;
 
 			oldPortInitialized = _portInitialized;
 			_portInitialized = true;
