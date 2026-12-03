@@ -22,11 +22,13 @@ const LINK_INTERFACE: &str = "org.freedesktop.resolve1.Link";
 
 type DnsAddresses = Vec<(i32, Vec<u8>)>;
 type ExtendedDnsAddresses = Vec<(i32, Vec<u8>, u16, String)>;
+type Domains = Vec<(String, bool)>;
 
+#[derive(Clone)]
 struct LinkSettings {
     servers: DnsAddresses,
     extended_servers: Option<ExtendedDnsAddresses>,
-    domains: Vec<(String, bool)>,
+    domains: Domains,
     default_route: bool,
 }
 
@@ -150,10 +152,146 @@ async fn run(mut link: ResolvedLink, mut updates: watch::Receiver<Option<SplitDn
     }
 }
 
+#[derive(Default)]
+struct Written<T> {
+    applied: Option<T>,
+    pending: Option<T>,
+}
+
+impl<T: PartialEq> Written<T> {
+    fn owns(&self, value: &T) -> bool {
+        self.applied.as_ref() == Some(value) || self.pending.as_ref() == Some(value)
+    }
+
+    fn confirm(&mut self) {
+        self.applied = self.pending.take();
+    }
+}
+
 struct Applied {
     owner: OwnedUniqueName,
-    settings: Option<SplitDns>,
     original: LinkSettings,
+    servers: Written<DnsAddresses>,
+    domains: Written<Domains>,
+    default_route: bool,
+}
+
+impl Applied {
+    fn new(owner: OwnedUniqueName, original: LinkSettings) -> Self {
+        Self {
+            owner,
+            original,
+            servers: Written::default(),
+            domains: Written::default(),
+            default_route: false,
+        }
+    }
+
+    fn transfer(&mut self, owner: OwnedUniqueName, current: &LinkSettings) {
+        let retained_domains = self.domains.owns(&current.domains);
+        let retained_servers = self.servers.owns(&current.servers);
+        if !retained_domains {
+            self.original.domains = current.domains.clone();
+            self.domains = Written::default();
+        }
+        if !retained_servers {
+            self.original.servers = current.servers.clone();
+            self.original.extended_servers = current.extended_servers.clone();
+            self.servers = Written::default();
+        }
+        if current.default_route || !(retained_domains || retained_servers) {
+            self.default_route = false;
+            self.original.default_route = current.default_route;
+        }
+        self.owner = owner;
+    }
+
+    async fn apply(
+        &mut self,
+        resolver: &Proxy<'_>,
+        index: i32,
+        mut actual: LinkSettings,
+        desired: SplitDns,
+    ) -> zbus::Result<()> {
+        let domains = vec![(desired.domain.clone(), true)];
+        if actual.domains != domains {
+            let was_default = actual.default_route;
+            self.domains.pending = Some(domains);
+            resolver
+                .call::<_, _, ()>(
+                    "SetLinkDomains",
+                    &(index, self.domains.pending.as_ref().unwrap()),
+                )
+                .await?;
+            self.domains.confirm();
+            actual = LinkSettings::read(resolver, index).await?;
+            if was_default && !actual.default_route {
+                self.default_route = false;
+            }
+        }
+        let addresses = desired.addresses();
+        if actual.servers != addresses
+            || actual.extended_servers.as_ref().is_some_and(|servers| {
+                servers
+                    .iter()
+                    .any(|(_, _, port, name)| !matches!(port, 0 | 53) || !name.is_empty())
+            })
+        {
+            self.servers.pending = Some(addresses);
+            resolver
+                .call::<_, _, ()>(
+                    "SetLinkDNS",
+                    &(index, self.servers.pending.as_ref().unwrap()),
+                )
+                .await?;
+            self.servers.confirm();
+            actual = LinkSettings::read(resolver, index).await?;
+        }
+        // A route-only domain already disables automatic default routing.
+        // Only override a default route that stays active after installing it.
+        if actual.default_route {
+            self.default_route = true;
+            resolver
+                .call::<_, _, ()>("SetLinkDefaultRoute", &(index, false))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn restore(
+        &mut self,
+        resolver: &Proxy<'_>,
+        index: i32,
+        actual: &LinkSettings,
+    ) -> zbus::Result<()> {
+        if self.servers.owns(&actual.servers) {
+            if let Some(servers) = &self.original.extended_servers {
+                resolver
+                    .call::<_, _, ()>("SetLinkDNSEx", &(index, servers))
+                    .await?;
+            } else {
+                resolver
+                    .call::<_, _, ()>("SetLinkDNS", &(index, &self.original.servers))
+                    .await?;
+            }
+        }
+        self.servers = Written::default();
+        if self.domains.owns(&actual.domains) {
+            resolver
+                .call::<_, _, ()>("SetLinkDomains", &(index, &self.original.domains))
+                .await?;
+        }
+        self.domains = Written::default();
+        if self.default_route && !actual.default_route {
+            // Setting this property is only necessary if we overrode an
+            // explicit default route while split DNS was enabled.
+            resolver
+                .call::<_, _, ()>("SetLinkDefaultRoute", &(index, true))
+                .await?;
+        }
+        self.default_route = false;
+        Ok(())
+    }
 }
 
 struct ResolvedLink {
@@ -200,58 +338,29 @@ impl ResolvedLink {
             .await?;
         // Link indexes are scoped to a network namespace.
         ensure_local_namespace(pid)?;
+        let current = LinkSettings::read(&resolver, self.index).await?;
         if let Some(applied) = &mut self.applied
             && applied.owner != owner
         {
-            let current = LinkSettings::read(&resolver, self.index).await?;
-            if applied
-                .settings
-                .as_ref()
-                .is_some_and(|written| current.matches(written))
-            {
-                applied.owner = owner.clone();
-            } else {
-                self.applied = None;
-            }
+            applied.transfer(owner.clone(), &current);
         }
-        let previous = self
-            .applied
-            .as_ref()
-            .and_then(|state| state.settings.as_ref());
-        if let Some(expected) = desired.as_ref().filter(|next| Some(*next) == previous)
-            && LinkSettings::read(&resolver, self.index)
-                .await?
-                .matches(expected)
-        {
-            return Ok(());
-        }
-
         let Some(desired) = desired else {
-            if let Some(applied) = &self.applied {
-                applied.original.restore(&resolver, self.index).await?;
+            if let Some(applied) = &mut self.applied {
+                applied.restore(&resolver, self.index, &current).await?;
                 self.applied = None;
             }
             return Ok(());
         };
 
-        // Keep the pre-RustTier values across updates and interrupted requests.
-        if self.applied.is_none() {
-            self.applied = Some(Applied {
-                owner: owner.clone(),
-                settings: None,
-                original: LinkSettings::read(&resolver, self.index).await?,
-            });
-        }
-        let applied = self.applied.as_mut().unwrap();
-        // The request can take effect before the reply is lost. Read back the
-        // link before deciding whether a future reconciliation needs a write.
-        applied.settings = Some(desired.clone());
-        if let Err(error) = configure_resolver(&resolver, self.index, &desired).await {
-            if applied
-                .original
-                .restore(&resolver, self.index)
-                .await
-                .is_ok()
+        let applied = self
+            .applied
+            .get_or_insert_with(|| Applied::new(owner.clone(), current.clone()));
+        if let Err(error) = applied.apply(&resolver, self.index, current, desired).await {
+            if let Ok(current) = LinkSettings::read(&resolver, self.index).await
+                && applied
+                    .restore(&resolver, self.index, &current)
+                    .await
+                    .is_ok()
             {
                 self.applied = None;
             }
@@ -287,32 +396,6 @@ impl LinkSettings {
             default_route,
         })
     }
-
-    fn matches(&self, desired: &SplitDns) -> bool {
-        self.servers == desired.addresses()
-            && self.domains == [(desired.domain.clone(), true)]
-            && !self.default_route
-    }
-
-    async fn restore(&self, resolver: &Proxy<'_>, index: i32) -> zbus::Result<()> {
-        // RevertLink would also reset unrelated settings such as LLMNR and DNSSEC.
-        if let Some(servers) = &self.extended_servers {
-            resolver
-                .call::<_, _, ()>("SetLinkDNSEx", &(index, servers))
-                .await?;
-        } else {
-            resolver
-                .call::<_, _, ()>("SetLinkDNS", &(index, &self.servers))
-                .await?;
-        }
-        resolver
-            .call::<_, _, ()>("SetLinkDomains", &(index, &self.domains))
-            .await?;
-        resolver
-            .call::<_, _, ()>("SetLinkDefaultRoute", &(index, self.default_route))
-            .await?;
-        Ok(())
-    }
 }
 
 fn ensure_local_namespace(pid: u32) -> io::Result<()> {
@@ -344,22 +427,6 @@ async fn ensure_local_bus(bus: &Connection) -> io::Result<()> {
             "system bus is in a different PID namespace",
         ));
     }
-    Ok(())
-}
-
-async fn configure_resolver(resolver: &Proxy<'_>, index: i32, dns: &SplitDns) -> zbus::Result<()> {
-    resolver
-        .call::<_, _, ()>("SetLinkDefaultRoute", &(index, false))
-        .await?;
-    resolver
-        .call::<_, _, ()>(
-            "SetLinkDomains",
-            &(index, vec![(dns.domain.as_str(), true)]),
-        )
-        .await?;
-    resolver
-        .call::<_, _, ()>("SetLinkDNS", &(index, dns.addresses()))
-        .await?;
     Ok(())
 }
 

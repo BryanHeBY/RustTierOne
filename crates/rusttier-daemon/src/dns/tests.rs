@@ -204,20 +204,22 @@ async fn resolver_configuration_is_reverted_and_restored_across_service_changes(
     };
     first.fail_dns.store(true, Ordering::Relaxed);
     assert!(link.reconcile(Some(dns.clone())).await.is_err());
-    assert!(first.calls.lock().unwrap().ends_with(&[
-        Call::Servers(17, vec![]),
-        Call::Domains(17, vec![]),
-        Call::DefaultRoute(17, true),
-    ]));
+    assert!(
+        first
+            .calls
+            .lock()
+            .unwrap()
+            .ends_with(&[Call::Servers(17, vec![]), Call::Domains(17, vec![]),])
+    );
     first.calls.lock().unwrap().clear();
     link.reconcile(Some(dns.clone())).await.unwrap();
     link.reconcile(Some(dns.clone())).await.unwrap();
     assert_eq!(
         *first.calls.lock().unwrap(),
         [
-            Call::DefaultRoute(17, false),
             Call::Domains(17, vec![("dev.example".into(), true)]),
             Call::Servers(17, vec![(libc::AF_INET, vec![10, 8, 0, 53])]),
+            Call::DefaultRoute(17, false),
         ]
     );
 
@@ -244,12 +246,10 @@ async fn resolver_configuration_is_reverted_and_restored_across_service_changes(
     assert_eq!(
         &second.calls.lock().unwrap()[3..],
         [
-            Call::DefaultRoute(17, false),
             Call::Domains(17, vec![("dev.example".into(), true)]),
             Call::Servers(17, vec![(libc::AF_INET, vec![10, 8, 0, 53])]),
             Call::DefaultRoute(17, false),
             Call::Domains(17, vec![("updates.example".into(), true)]),
-            Call::Servers(17, vec![(libc::AF_INET, vec![10, 8, 0, 53])]),
             Call::Servers(17, original_servers),
             Call::Domains(17, original_domains),
             Call::DefaultRoute(17, true),
@@ -285,6 +285,41 @@ async fn resolver_restart_with_saved_link_state_keeps_original_settings() {
     link.reconcile(None).await.unwrap();
     assert_eq!(MockLink(resolver).domains(), original);
     assert!(link.applied.is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires dbus-daemon and a private Unix socket"]
+async fn resolver_restart_with_only_domains_written_recovers_their_baseline() {
+    let bus = PrivateBus::start().await;
+    let first = MockResolver::default();
+    let service = bus.resolver(first.clone()).await;
+    let original = vec![("admin.example".into(), false)];
+    first.set_link_domains(17, original.clone());
+    let mut link = ResolvedLink::new(17);
+    link.bus = Some(
+        Builder::address(bus.address.as_str())
+            .build()
+            .await
+            .unwrap(),
+    );
+    let dns = SplitDns {
+        domain: "managed.example".into(),
+        servers: vec!["10.8.0.53".parse().unwrap()],
+    };
+    link.reconcile(Some(dns.clone())).await.unwrap();
+    service.release_name(SERVICE).await.unwrap();
+
+    // A replacement recovered the domains but started with different addresses.
+    let next = MockResolver::default();
+    next.set_link_domains(17, vec![(dns.domain, true)]);
+    let existing = vec![(libc::AF_INET, vec![192, 0, 2, 53])];
+    next.set_link_dns(17, existing.clone()).unwrap();
+    let _replacement = bus.resolver(next.clone()).await;
+    link.reconcile(None).await.unwrap();
+    let state = MockLink(next);
+    assert_eq!(state.domains(), original);
+    assert_eq!(state.dns(), existing);
+    assert!(state.default_route());
 }
 
 #[tokio::test]
@@ -368,6 +403,50 @@ async fn system_resolver_applies_and_removes_tap_configuration() {
             .await
             .unwrap()
     );
+
+    link.configure(&dns, false);
+    wait_for_policy(&manager, index as i32, false).await;
+    // A link without a DNS scope has no effective default route. Give the
+    // link an administrative DNS server before checking automatic routing.
+    manager
+        .call::<_, _, ()>(
+            "SetLinkDNS",
+            &(index as i32, vec![(libc::AF_INET, vec![10u8, 50, 3, 53])]),
+        )
+        .await
+        .unwrap();
+    assert!(
+        dbus_link
+            .get_property::<bool>("DefaultRoute")
+            .await
+            .unwrap()
+    );
+    manager
+        .call::<_, _, ()>(
+            "SetLinkDomains",
+            &(index as i32, vec![("admin.example", true)]),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !dbus_link
+            .get_property::<bool>("DefaultRoute")
+            .await
+            .unwrap()
+    );
+    manager
+        .call::<_, _, ()>(
+            "SetLinkDomains",
+            &(index as i32, Vec::<(String, bool)>::new()),
+        )
+        .await
+        .unwrap();
+    manager
+        .call::<_, _, ()>("SetLinkDNS", &(index as i32, DnsAddresses::new()))
+        .await
+        .unwrap();
+    link.configure(&dns, true);
+    wait_for_policy(&manager, index as i32, true).await;
 
     let server = tokio::net::UdpSocket::bind("10.50.3.53:53").await.unwrap();
     let reply = async {
