@@ -49,24 +49,34 @@ async fn orbit(State(control): State<Control>, Path(id): Path<String>, body: Byt
             Some(_) => return Err(StatusCode::BAD_REQUEST.into()),
         }
     };
-    let _mutation = control.mutations.lock().await;
-    control.node.orbit(id, seed).await.map_err(node_error)?;
-    let value = match current_moon(&control.node, id).await? {
-        Some(moon) => moon_json(moon),
-        None if seed.is_some() => json!({
-            "id": format!("{id:016x}"), "roots": [], "timestamp": 0, "signature": null,
-            "updatesMustBeSignedBy": null, "waiting": true,
-        }),
-        None => json!({}),
-    };
-    Ok(Json(value))
+    control
+        .mutations
+        .clone()
+        .run(super::mutations::Key::Moon(id), async move {
+            control.node.orbit(id, seed).await.map_err(node_error)?;
+            let value = match current_moon(&control.node, id).await? {
+                Some(moon) => moon_json(moon),
+                None if seed.is_some() => json!({
+                    "id": format!("{id:016x}"), "roots": [], "timestamp": 0, "signature": null,
+                    "updatesMustBeSignedBy": null, "waiting": true,
+                }),
+                None => json!({}),
+            };
+            Ok(Json(value))
+        })
+        .await?
 }
 
 async fn deorbit(State(control): State<Control>, Path(id): Path<String>) -> Result {
     let id = moon_id(&id)?;
-    let _mutation = control.mutations.lock().await;
-    control.node.deorbit(id).await.map_err(node_error)?;
-    Ok(Json(json!({"result": true})))
+    control
+        .mutations
+        .clone()
+        .run(super::mutations::Key::Moon(id), async move {
+            control.node.deorbit(id).await.map_err(node_error)?;
+            Ok(Json(json!({"result": true})))
+        })
+        .await?
 }
 
 async fn current_moon(node: &NodeHandle, id: u64) -> std::result::Result<Option<Moon>, StatusCode> {

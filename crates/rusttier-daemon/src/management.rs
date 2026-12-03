@@ -226,7 +226,12 @@ async fn retry_at(retry: Option<Instant>) {
     }
 }
 
-pub async fn serve(mut listeners: Listeners, app: Router, shutdown: impl Future<Output = ()>) {
+pub async fn serve(
+    mut listeners: Listeners,
+    app: Router,
+    shutdown: impl Future<Output = ()>,
+    finish_mutations: impl Future<Output = ()>,
+) {
     let mut shutdown = pin!(shutdown);
     let mut connections = JoinSet::new();
     let (drain, draining) = watch::channel(());
@@ -242,6 +247,7 @@ pub async fn serve(mut listeners: Listeners, app: Router, shutdown: impl Future<
     }
     drop(listeners);
     drop(drain);
+    finish_mutations.await;
     let drained = timeout(HTTP_DRAIN_TIMEOUT, async {
         while connections.join_next().await.is_some() {}
     });

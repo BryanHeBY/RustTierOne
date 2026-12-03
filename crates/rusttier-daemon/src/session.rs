@@ -84,7 +84,7 @@ pub(super) async fn run(
     ),
     discovery: lifecycle::RuntimeFiles<'_>,
     startup: &mut lifecycle::Startup,
-    mut shutdown: watch::Receiver<bool>,
+    (mut shutdown, drained): (watch::Receiver<bool>, &watch::Sender<bool>),
 ) -> Result<(), Box<dyn Error>> {
     let policies = policy::NetworkPolicies::open(home)?;
     let live = reload::LiveSettings::parse(&local_config, home, options.bind)?;
@@ -172,6 +172,7 @@ pub(super) async fn run(
     let sso = sso::Sso::new(runtime.handle(), port, home)
         .inspect_err(|error| eprintln!("rusttier-one could not initialize OIDC: {error}"))
         .ok();
+    let mutations = control::Mutations::default();
     let app = control::router(
         runtime.handle(),
         &token,
@@ -183,6 +184,7 @@ pub(super) async fn run(
             config: source,
             bind_override: options.bind,
             sso,
+            mutations: mutations.clone(),
         },
     )
     .merge(metrics::router(metrics_path, &token, &metrics_token))
@@ -207,14 +209,20 @@ pub(super) async fn run(
     });
 
     let app = management::restrict(app, management);
-    let server = management::serve(http, app, async move {
-        tokio::select! {
-            _ = shutdown.wait_for(|stop| *stop) => {},
-            _ = node.wait_for_stop() => {},
-        }
-    });
+    let server = management::serve(
+        http,
+        app,
+        async move {
+            tokio::select! {
+                _ = shutdown.wait_for(|stop| *stop) => {},
+                _ = node.wait_for_stop() => {},
+            }
+        },
+        mutations.close_and_wait(),
+    );
     startup.ready();
     server.await;
+    drained.send_replace(true);
     let _ = stop_cache.send(());
     let _ = stop_reload.send(());
     let _ = reload_task.await;

@@ -23,9 +23,12 @@ use crate::tap::TapStates;
 use crate::wire::TransportStatus;
 
 mod moons;
+mod mutations;
 mod networks;
 mod peers;
 mod settings;
+
+pub use mutations::Mutations;
 
 #[cfg(test)]
 mod tests;
@@ -63,7 +66,7 @@ struct Control {
     node: NodeHandle,
     version: (i32, i32, i32),
     // Serialize mutations that pair native node state with local policy or caches.
-    mutations: Arc<Mutex<()>>,
+    mutations: Mutations,
     taps: TapStates,
     policies: NetworkPolicies,
     transport: TransportStatus,
@@ -78,6 +81,7 @@ pub struct LocalManagement {
     pub config: Arc<Mutex<Map<String, Value>>>,
     pub bind_override: Option<IpAddr>,
     pub sso: Option<Sso>,
+    pub mutations: Mutations,
 }
 
 pub fn router(
@@ -104,7 +108,7 @@ pub fn router(
         .with_state(Control {
             node,
             version: rusttier::core_version(),
-            mutations: Arc::new(Mutex::new(())),
+            mutations: local.mutations,
             taps,
             policies,
             transport,

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::policy::PolicyUpdate;
 use crate::tap::TapState;
 
+use super::mutations::Key;
 use super::{ApiError, Control, Result, hex_id, node_error};
 
 pub(super) fn routes() -> Router<Control> {
@@ -37,49 +38,48 @@ async fn network(State(control): State<Control>, Path(id): Path<String>) -> Resu
 async fn join(State(control): State<Control>, Path(id): Path<String>, body: Bytes) -> Result {
     let id = hex_id(&id, 16)?;
     let update = PolicyUpdate::from_body(&body);
-    let mutation = control.mutations.clone().lock_owned().await;
-    // Once accepted, finish the mutation even if the HTTP client disconnects.
-    tokio::spawn(async move {
-        let _mutation = mutation;
-        let policies = control.policies.clone();
-        tokio::task::spawn_blocking(move || policies.update(id, update))
-            .await
-            .map_err(task_error)?
-            .map_err(policy_error)?;
-        control.node.join(id).await.map_err(node_error)?;
-        network_snapshot(&control, id).await
-    })
-    .await
-    .map_err(task_error)?
+    control
+        .mutations
+        .clone()
+        .run(Key::Network(id), async move {
+            let policies = control.policies.clone();
+            tokio::task::spawn_blocking(move || policies.update(id, update))
+                .await
+                .map_err(task_error)?
+                .map_err(policy_error)?;
+            control.node.join(id).await.map_err(node_error)?;
+            network_snapshot(&control, id).await
+        })
+        .await?
 }
 
 async fn leave(State(control): State<Control>, Path(id): Path<String>) -> Result {
     let id = hex_id(&id, 16)?;
-    let mutation = control.mutations.clone().lock_owned().await;
-    tokio::spawn(async move {
-        let _mutation = mutation;
-        let joined = control
-            .node
-            .network(id)
-            .await
-            .map_err(node_error)?
-            .is_some();
-        control.node.leave(id).await.map_err(node_error)?;
-        if let Some(sso) = &control.sso {
-            sso.forget(id);
-        }
-        tokio::task::spawn_blocking(move || control.policies.remove(id))
-            .await
-            .map_err(task_error)?
-            .map_err(policy_error)?;
-        Ok(Json(if joined {
-            json!({"result": true})
-        } else {
-            json!({})
-        }))
-    })
-    .await
-    .map_err(task_error)?
+    control
+        .mutations
+        .clone()
+        .run(Key::Network(id), async move {
+            let joined = control
+                .node
+                .network(id)
+                .await
+                .map_err(node_error)?
+                .is_some();
+            control.node.leave(id).await.map_err(node_error)?;
+            if let Some(sso) = &control.sso {
+                sso.forget(id);
+            }
+            tokio::task::spawn_blocking(move || control.policies.remove(id))
+                .await
+                .map_err(task_error)?
+                .map_err(policy_error)?;
+            Ok(Json(if joined {
+                json!({"result": true})
+            } else {
+                json!({})
+            }))
+        })
+        .await?
 }
 
 async fn network_snapshot(control: &Control, id: u64) -> Result {

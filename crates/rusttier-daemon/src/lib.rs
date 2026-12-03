@@ -157,11 +157,13 @@ async fn run(
     let mut terminate = signal(SignalKind::terminate())?;
     let mut quit = signal(SignalKind::quit())?;
     let (stop, shutdown) = watch::channel(false);
+    let (drained, mut wait_for_drain) = watch::channel(false);
     // Keep the directory lock across session restarts. An identity collision
     // replaces the key and restarts the node without admitting another daemon.
     let daemon = async {
         let mut initialize = newly_opened || options.initialize_identity;
         while !*shutdown.borrow() {
+            drained.send_replace(false);
             let discovery = lifecycle::RuntimeFiles::claim(home)?;
             if initialize {
                 vault::allow_initial_identity(home)?;
@@ -190,7 +192,7 @@ async fn run(
                 config,
                 discovery,
                 startup,
-                shutdown.clone(),
+                (shutdown.clone(), &drained),
             )
             .await
             {
@@ -225,6 +227,12 @@ async fn run(
             }
         } => {
             stop.send_replace(true);
+            // Accepted management writes keep the core alive until they finish.
+            // Bound the remaining asynchronous teardown once all are drained.
+            tokio::select! {
+                result = &mut daemon => return result,
+                _ = wait_for_drain.wait_for(|done| *done) => {}
+            }
             match tokio::time::timeout(lifecycle::SHUTDOWN_TIMEOUT, daemon).await {
                 Ok(result) => result,
                 Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "shutdown timed out").into()),
