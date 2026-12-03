@@ -218,7 +218,7 @@ impl WireTransport for LinuxTransport {
             let relay = self.relay.read().unwrap();
             let relayed = relay.enqueue(&packet);
             if relay.forced() {
-                return Ok(());
+                return relayed;
             }
             let bindings = self.bindings.read().unwrap();
             let matches_family =
@@ -251,7 +251,7 @@ impl WireTransport for LinuxTransport {
                 result = next;
             }
         }
-        if relayed { Ok(()) } else { result }
+        if relayed.is_ok() { Ok(()) } else { result }
     }
 
     fn allow_path(&self, peer: Option<NodeId>, _socket: i64, remote: SocketAddr) -> bool {

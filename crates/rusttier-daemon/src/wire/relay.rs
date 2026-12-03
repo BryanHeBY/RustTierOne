@@ -189,26 +189,30 @@ impl Relay {
         }
     }
 
-    pub(super) fn enqueue(&self, packet: &OutgoingPacket) -> bool {
+    pub(super) fn enqueue(&self, packet: &OutgoingPacket) -> io::Result<()> {
         let SocketAddr::V4(remote) = packet.remote else {
-            return false;
+            return Err(io::ErrorKind::Unsupported.into());
         };
-        if !self.settings.allowed
-            || !(MIN_DATAGRAM..=usize::from(u16::MAX) - IPV4_ADDRESS_LENGTH)
-                .contains(&packet.payload.len())
-            || !is_global_underlay_address(packet.remote)
-            || (!self.forced() && !self.activity.borrow().ready_now())
-        {
-            return false;
+        if !self.settings.allowed || (!self.forced() && !self.activity.borrow().ready_now()) {
+            return Err(io::ErrorKind::NotConnected.into());
         }
-        let Ok(slot) = self.outgoing.try_reserve() else {
-            return false;
-        };
+        if !(MIN_DATAGRAM..=usize::from(u16::MAX) - IPV4_ADDRESS_LENGTH)
+            .contains(&packet.payload.len())
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if !is_global_underlay_address(packet.remote) {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        let slot = self.outgoing.try_reserve().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
+            mpsc::error::TrySendError::Closed(()) => io::ErrorKind::BrokenPipe,
+        })?;
         slot.send(RelayDatagram {
             remote,
             data: packet.payload.clone(),
         });
-        true
+        Ok(())
     }
 }
 
@@ -441,6 +445,53 @@ fn decode(record: &[u8]) -> io::Result<Option<(SocketAddr, &[u8])>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tap::TapStates;
+    use crate::wire::LinuxTransport;
+    use rusttier::WireTransport;
+
+    #[tokio::test]
+    async fn forced_transport_reports_relay_backpressure() {
+        let (_incoming, packets) = mpsc::channel(1);
+        let (outgoing, mut queue) = mpsc::channel(1);
+        let (activity, _) = watch::channel(Activity::new(Instant::now(), SystemTime::now()));
+        let (_connected, active) = watch::channel(false);
+        let relay = Relay {
+            settings: RelaySettings {
+                forced: true,
+                ..RelaySettings::default()
+            },
+            id: SOCKET_ID,
+            outgoing,
+            activity,
+            active,
+            task: None,
+        };
+        let transport = LinuxTransport {
+            incoming: packets.into(),
+            bindings: Default::default(),
+            relay: Arc::new(std::sync::RwLock::new(relay)),
+            underlay: Underlay::new(UnderlayPolicy::default(), TapStates::default()),
+            traffic: Arc::default(),
+        };
+        let datagram = || OutgoingPacket {
+            socket: -1,
+            remote: "192.0.0.1:9993".parse().unwrap(),
+            ttl: 0,
+            payload: vec![1; MIN_DATAGRAM],
+        };
+        transport.send(datagram()).await.unwrap();
+        assert_eq!(
+            transport.send(datagram()).await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(queue.try_recv().unwrap().data, datagram().payload);
+        transport.send(datagram()).await.unwrap();
+        drop(queue);
+        assert_eq!(
+            transport.send(datagram()).await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
 
     #[test]
     fn resume_restarts_the_udp_grace_even_before_the_interface_poll_runs() {
