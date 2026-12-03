@@ -1,6 +1,6 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -61,6 +61,7 @@ pub trait StateStore {
 }
 
 /// On-disk storage using the ZeroTier One client's state file names.
+/// Reading an existing private identity restricts any group or other access to it.
 pub struct DirectoryStateStore {
     root: PathBuf,
     _lock: File,
@@ -219,14 +220,14 @@ impl StateStore for DirectoryStateStore {
             .then(|| self.lock_peer_cache())
             .transpose()?;
         let canonical = self.path(key);
-        if let Some(value) = read_prefix(&canonical, limit)? {
+        if let Some(value) = read_prefix(&canonical, key, limit)? {
             return Ok(Some(value));
         }
         for path in self.alternate_paths(key, &canonical)? {
             if matches!(key, StateKey::Network(_) | StateKey::Moon(_)) && !path.is_file() {
                 continue;
             }
-            if let Some(value) = read_prefix(&path, limit)? {
+            if let Some(value) = read_prefix(&path, key, limit)? {
                 return Ok(Some(value));
             }
         }
@@ -271,18 +272,22 @@ impl StateStore for DirectoryStateStore {
     }
 }
 
-fn read_prefix(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+fn read_prefix(path: &Path, key: StateKey, limit: usize) -> io::Result<Option<Vec<u8>>> {
     match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => {
-            if !file.metadata()?.is_file() {
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("{} is not a regular state file", path.display()),
                 ));
+            }
+            if key == StateKey::IdentitySecret && metadata.mode() & 0o077 != 0 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
             let mut value = Vec::new();
             file.take(limit as u64).read_to_end(&mut value)?;

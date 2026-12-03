@@ -64,10 +64,21 @@ fn restores_identity_from_private_state_files() {
     assert!(metadata.len() > 0);
     assert_eq!(metadata.permissions().mode() & 0o077, 0);
     assert!(root.path().join("identity.public").is_file());
+    let encoded = std::fs::read(&secret).unwrap();
+    let target = root.path().join("key-store.secret");
+    std::fs::rename(&secret, &target).unwrap();
+    symlink(&target, &secret).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
 
     let store = DirectoryStateStore::open(root.path()).unwrap();
     let second = Node::new(store, NodeOptions::default(), now_ms()).unwrap();
     assert_eq!(second.id(), id);
+    assert!(secret.is_symlink());
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(std::fs::read(&secret).unwrap() == encoded);
 }
 
 #[test]

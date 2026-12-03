@@ -575,6 +575,10 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
         path = migrating.home / name
         credentials[path] = b" \t" + path.read_bytes() + b" \t\r\n"
         path.write_bytes(credentials[path])
+    private_identity = migrating.home / "identity.secret"
+    credentials[private_identity] = private_identity.read_bytes()
+    for path in credentials:
+        path.chmod(0o644)
     settings.rename(settings_alias)
     cased_cache.rename(cased_alias)
     cased_settings.rename(cased_settings_alias)
@@ -597,7 +601,9 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
     if local_http(migrating, "GET", "/metrics", token="metricstoken.secret", carrier="bearer")[0] != 200:
         raise RuntimeError("the migrated daemon did not accept the padded metrics token")
     if any(path.read_bytes() != value for path, value in credentials.items()):
-        raise RuntimeError("migration rewrote the original token files")
+        raise RuntimeError("migration rewrote the original private credentials")
+    if any(path.stat().st_mode & 0o777 != 0o600 for path in credentials):
+        raise RuntimeError("migration did not restrict the original private credentials")
     if any(migrating.request("info")[field] != original[field]
            for field in ("planetWorldId", "planetWorldTimestamp")):
         raise RuntimeError("migration changed the saved Planet")
@@ -689,9 +695,14 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
         raise RuntimeError("RustTier removed or modified the existing TAP on shutdown")
     run(*migrating.prefix, "ip", "tuntap", "del", "dev", legacy, "mode", "tap")
 
+    original_private = (private_identity, migrating.home / "authtoken.secret")
+    for path in original_private:
+        path.chmod(0o644)
     migrating.rust, migrating.cli = False, stock_cli
     migrating.start(cleanup, args.upstream)
     returned = until("original daemon after rollback", lambda: migrating.request("info"))
+    if any(path.stat().st_mode & 0o777 != 0o600 for path in original_private):
+        raise RuntimeError("the original daemon did not restore private identity and token modes")
     if returned["address"] != original["address"] or loaded_moon() != original_moon:
         raise RuntimeError("the original daemon did not recover its identity and Moon on rollback")
     check_interface(restored_port(), legacy)
@@ -3684,7 +3695,7 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
     public = rust.home / "identity.public"
     secret = rust.home / "identity.secret"
     run(directory / "zerotier-idtool", "generate", secret, public)
-    secret.chmod(0o600)
+    secret.chmod(0o644)
     (rust.home / "local.conf").write_text(json.dumps({"settings": {
         "allowSecondaryPort": False, "portMappingEnabled": False, "allowTcpFallbackRelay": False,
     }}), encoding="utf-8")

@@ -438,11 +438,14 @@ fn load_or_create_token(path: &Path) -> io::Result<String> {
     {
         Ok(file) => {
             let metadata = file.metadata()?;
-            if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+            if !metadata.is_file() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("{} must be a private regular file", path.display()),
                 ));
+            }
+            if metadata.permissions().mode() & 0o077 != 0 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
             let mut contents = String::new();
             file.take((MAX_FILE_BYTES + 1) as u64)
