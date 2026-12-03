@@ -2805,7 +2805,7 @@ def test_bond_reload(rust, stock, other, info, stock_addresses, network, paths, 
 
 
 def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, flows, per_flow, phase,
-                         source_port=44000, *, packets_per_link=64):
+                         source_port=44000, *, packets_per_link=64, expected_link=None):
     count = flows * per_flow
     capture = subprocess.Popen(
         [*rust.prefix, sys.executable, "-c", BOND_WIRE_CAPTURE, stock_id, PORT, str(count),
@@ -2832,6 +2832,12 @@ def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, fl
     if any(len(frame) != copies for frame in frames):
         totals = {interface: sum(interface in frame for frame in frames) for interface in paths}
         raise RuntimeError(f"{policy} wire packet counts do not match {count} payloads: {totals}")
+    if expected_link is not None:
+        on_expected = sum(expected_link in frame for frame in frames)
+        if on_expected != count:
+            totals = {interface: sum(interface in frame for frame in frames) for interface in paths}
+            raise RuntimeError(f"{policy} expected all {count} payloads on {expected_link}: {totals}")
+        return
     if len(paths) == 1:
         return
     if policy == "broadcast":
@@ -2903,6 +2909,8 @@ def install_bond_quality_profile(rust, stock, loss):
         "policies": {"quality-sensitive": {
             "basePolicy": "balance-aware",
             "failoverInterval": 2400 if loss else 1600,
+            # Keep the link eligible across the timeout of an intentionally lost probe.
+            "downDelay": 4000 if loss else 0,
             "linkQuality": (
                 {"lat_max": 1000, "pdv_max": 1000, "plr_max": "0.20", "plr_weight": 1}
                 if loss else {"lat_max": "40", "lat_weight": 1, "plr_max": 0.50}
@@ -2914,7 +2922,28 @@ def install_bond_quality_profile(rust, stock, loss):
         (node.home / "local.conf").write_text(json.dumps({"settings": settings}), encoding="utf-8")
 
 
-def test_bond_quality(rust, stock, stock_id, overlay, paths, loss):
+def inject_bond_probe_loss(stock, rust_address, stock_address):
+    ip_family = "ip" if ipaddress.ip_address(rust_address).version == 4 else "ip6"
+    # ZeroTier 1.16.2 sends an empty ECHO probe in a 28-byte packet.
+    # Drop alternate probes while keeping overlay payloads visible on both links.
+    run(*stock.prefix, "nft", "-f", "-", input=f"""
+    table inet bond_loss {{
+        counter dropped {{ }}
+        counter passed {{ }}
+        chain input {{
+            type filter hook input priority filter;
+            iifname "node-stock" {ip_family} saddr {rust_address} {ip_family} daddr {stock_address} \
+                udp sport {PORT} udp dport {PORT} udp length 36 jump probes
+        }}
+        chain probes {{
+            numgen inc mod 2 0 counter name dropped drop
+            counter name passed
+        }}
+    }}
+    """)
+
+
+def test_bond_quality(rust, stock, stock_id, overlay, paths, rust_address, loss):
     primary, backup = "node-rust", "backup-rust"
     flows, per_flow, phases = 16, 10, 6
     metric, bad, recovered = ("packetLossRatio", 0.20, 0.18) if loss else ("latencyMean", 40, 30)
@@ -2942,8 +2971,7 @@ def test_bond_quality(rust, stock, stock_id, overlay, paths, loss):
               lambda: (links := link_state()) and all(path["assignedFlowCount"] for path in links.values()),
               seconds=20)
         if loss:
-            # Probe timeouts accumulate more slowly than replies in the rolling window.
-            run(*rust.prefix, "tc", "qdisc", "add", "dev", primary, "root", "netem", "loss", "60%")
+            inject_bond_probe_loss(stock, rust_address, paths[primary])
         else:
             run(*rust.prefix, "tc", "qdisc", "add", "dev", primary, "root", "netem", "delay", "120ms")
             run(*stock.prefix, "tc", "qdisc", "add", "dev", "node-stock", "root", "netem", "delay", "120ms")
@@ -2961,7 +2989,6 @@ def test_bond_quality(rust, stock, stock_id, overlay, paths, loss):
             until(f"existing flows to move away from {impairment}", flows_moved, seconds=55)
         except RuntimeError as error:
             raise RuntimeError(f"{error}: {rust.request('bond', 'show', stock_id)}") from error
-        surviving = {backup: paths[backup]}
         for phase in range(1, phases - 1):
             if phase > 1:
                 time.sleep(2)
@@ -2969,24 +2996,25 @@ def test_bond_quality(rust, stock, stock_id, overlay, paths, loss):
             # are allocated across more than one quality observation window.
             base = 44000 if phase == 1 else 44000 + phase * flows
             try:
-                capture_bond_traffic(rust, stock_id, overlay, port, "balance-aware", surviving,
-                                     flows, per_flow, phase, base)
+                capture_bond_traffic(rust, stock_id, overlay, port, "balance-aware", paths,
+                                     flows, per_flow, phase, base, expected_link=backup)
             except (RuntimeError, subprocess.SubprocessError) as error:
                 raise RuntimeError(f"{impairment} phase {phase}: {error}: "
                                    f"{rust.request('bond', 'show', stock_id)}") from error
             if bond_server_line(server, "stock UDP receiver") != str(phase):
                 raise RuntimeError("stock peer did not receive the payloads after quality-based migration")
+        if not link_state():
+            raise RuntimeError(f"both physical links must stay eligible during {impairment}")
         if loss:
-            # Random drops can briefly exceed the link's receive-age timeout.
-            # flows_moved already observed migration while both links were eligible.
-            peer = rust.request("bond", "show", stock_id) or {}
-            known_links = {path.get("ifname") for path in peer.get("paths", [])}
-            if not paths.keys() <= known_links:
-                raise RuntimeError(f"loss removed a physical path from the bond: {peer}")
-        elif not link_state():
-            raise RuntimeError("both physical links must stay eligible during the delay test")
-        run(*rust.prefix, "tc", "qdisc", "del", "dev", primary, "root")
-        if not loss:
+            ruleset = json.loads(run(*stock.prefix, "nft", "-j", "list", "table", "inet", "bond_loss").stdout)
+            probes = {counter["name"]: counter["packets"] for entry in ruleset["nftables"]
+                      if (counter := entry.get("counter"))}
+            if min(probes["dropped"], probes["passed"]) < 3 or abs(probes["dropped"] - probes["passed"]) > 1:
+                raise RuntimeError(f"expected alternating probe loss, got {probes}")
+            print(f"The primary link passed {probes['passed']} probes and dropped {probes['dropped']}", flush=True)
+            run(*stock.prefix, "nft", "delete", "table", "inet", "bond_loss")
+        else:
+            run(*rust.prefix, "tc", "qdisc", "del", "dev", primary, "root")
             run(*stock.prefix, "tc", "qdisc", "del", "dev", "node-stock", "root")
         try:
             until(f"{metric} to recover on the idle link",
@@ -5136,7 +5164,7 @@ def test(directory, args, cleanup, nodes):
         return
     if args.bonding_quality or args.bonding_loss:
         test_bond_quality(rust, stock, info[stock]["address"], addresses[stock][args.underlay_family],
-                          bond_paths, loss=args.bonding_loss)
+                          bond_paths, rust_address, loss=args.bonding_loss)
         return
     if args.bonding_reload:
         test_bond_reload(rust, stock, other, info, addresses[stock], network,

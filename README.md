@@ -332,7 +332,7 @@ Run with `--bonding-ip-preference` to verify `ipvPref` on a dual-stack primary l
 
 Run it with `--bonding-quality` to test latency-based migration with both links up. This case needs `tc` and the Linux `netem` queue discipline. It adds delay to one link, checks established and new UDP flows on the other, then removes the delay and verifies that the recovered link carries new flows again.
 
-Run it with `--bonding-loss` for the equivalent check with injected packet loss. The `packetLossRatio` field for a `balance-aware` path represents the fraction of recent round-trip probes that timed out. The policy uses it for the configured `linkQuality.plr_max` threshold.
+Run it with `--bonding-loss` to drop alternate round-trip probes on one link using `nft`. The test counts both dropped and forwarded probes and captures data on both eligible links to check migration and recovery. The `packetLossRatio` field for a `balance-aware` path represents the fraction of recent round-trip probes that timed out. The policy uses it for the configured `linkQuality.plr_max` threshold.
 
 Add `--underlay-family 6` to `--bonding-quality` or `--bonding-loss` to test the same migration and recovery over IPv6 physical links with IPv6 overlay flows.
 
