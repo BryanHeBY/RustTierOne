@@ -291,14 +291,39 @@ def test(root, vault):
     with daemon(new, failure="invalid ZeroTier private identity"):
         pass
     (new / "identity.secret").unlink()
+    management_token = "preprovisioned-management-token"
+    (new / "authtoken.secret").write_text(management_token)
+    (new / "authtoken.secret").chmod(0o600)
     with daemon(new):
         if vault.record is None or vault.writes != 2:
             raise RuntimeError("first startup did not create a complete Vault identity")
         assert_identity(new, vault.record)
+        if (new / "authtoken.secret").read_text() != management_token:
+            raise RuntimeError("Vault initialization replaced the preprovisioned management token")
     with daemon(new):
         assert_identity(new, vault.record)
         if vault.writes != 2:
             raise RuntimeError("the generated identity changed after restart")
+
+    # Older RustTier releases removed both local key files after migration and
+    # left the daemon credentials, but had no public identity pin.
+    original = vault.record
+    pin = new / "identity.vault.public"
+    pin.unlink()
+    vault.record = identity
+    with daemon(new, failure="existing Vault-only state requires"):
+        pass
+    saved_config = (new / "local.conf").read_bytes()
+    (new / "local.conf").unlink()
+    with daemon(new, token="", failure="existing Vault-only state requires"):
+        pass
+    (new / "local.conf").write_bytes(saved_config)
+    pin.write_text(original["public"] + "\n")
+    with daemon(new, failure="Vault record differs from the pinned identity"):
+        pass
+    vault.record = original
+    with daemon(new):
+        assert_identity(new, original)
 
     oversized = root / "oversized"
     oversized.mkdir()

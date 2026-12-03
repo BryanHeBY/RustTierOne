@@ -16,6 +16,8 @@ use zeroize::Zeroizing;
 
 const DEFAULT_PATH: &str = "cubbyhole/zerotier";
 const IDENTITY_PIN: &str = "identity.vault.public";
+const IDENTITY_ROTATION: &str = "identity.vault.rotation";
+const LOCAL_IDENTITY: &str = "identity.local";
 const MAX_READ: usize = 16 * 1024;
 // Node.cpp reads the private identity into a 2048-byte buffer including its terminator.
 const MAX_LOCAL_IDENTITY_LEN: usize = 2047;
@@ -243,24 +245,35 @@ fn parse_address(address: &str) -> io::Result<Url> {
     Ok(url)
 }
 
-fn pinned_identity(home: &Path) -> io::Result<Option<String>> {
+fn read_metadata(path: &Path) -> io::Result<Option<String>> {
     let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(home.join(IDENTITY_PIN))
+        .open(path)
     {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let mut public = String::new();
+    let mut value = String::new();
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid Vault identity pin",
+            "invalid Vault identity metadata",
         ));
     }
-    file.take(2048).read_to_string(&mut public)?;
+    file.take((MAX_READ + 1) as u64)
+        .read_to_string(&mut value)?;
+    if value.len() > MAX_READ {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Vault identity metadata is too large",
+        ));
+    }
+    Ok(Some(value))
+}
+
+fn public_identity(public: &str) -> io::Result<String> {
     let identity: Identity = public
         .parse()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Vault identity pin"))?;
@@ -270,14 +283,64 @@ fn pinned_identity(home: &Path) -> io::Result<Option<String>> {
             "invalid Vault identity pin",
         ));
     }
-    Ok(Some(public))
+    Ok(public.to_owned())
+}
+
+fn pinned_identity(home: &Path) -> io::Result<Option<String>> {
+    read_metadata(&home.join(IDENTITY_PIN))?
+        .map(|public| public_identity(public.trim()))
+        .transpose()
+}
+
+// RustTier creates this credential before any legacy Vault-only session could
+// become ready. A separately provisioned management token says nothing about
+// whether a node has ever held an identity.
+fn legacy_remote_identity(home: &Path) -> io::Result<bool> {
+    home.join(crate::credentials::METRICS_TOKEN_FILE)
+        .try_exists()
+}
+
+fn require_identity_pin() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "existing Vault-only state requires its trusted old public identity in identity.vault.public",
+    )
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct Rotation {
+    previous: String,
+    next: String,
+    endpoint: Url,
+    version: u64,
+}
+
+fn pending_rotation(home: &Path) -> io::Result<Option<Rotation>> {
+    read_metadata(&home.join(IDENTITY_ROTATION))?
+        .map(|json| serde_json::from_str(&json).map_err(io::Error::other))
+        .transpose()
+}
+
+fn pin(home: &Path, public: &str) -> io::Result<()> {
+    crate::credentials::write_private(&home.join(IDENTITY_PIN), public.as_bytes())
+}
+
+fn finish_rotation(home: &Path, public: &str) -> io::Result<()> {
+    pin(home, public)?;
+    fs::remove_file(home.join(IDENTITY_ROTATION))?;
+    fs::File::open(home)?.sync_all()
 }
 
 pub fn require_local_identity(home: &Path, disk: &mut DirectoryStateStore) -> io::Result<()> {
+    if pending_rotation(home)?.is_some() {
+        return Err(io::Error::other(
+            "pending Vault identity rotation requires its configured Vault record",
+        ));
+    }
+    let local = disk
+        .load_prefix(StateKey::IdentitySecret, MAX_LOCAL_IDENTITY_LEN + 1)?
+        .map(Zeroizing::new);
     if let Some(expected) = pinned_identity(home)? {
-        let local = disk
-            .load_prefix(StateKey::IdentitySecret, MAX_LOCAL_IDENTITY_LEN + 1)?
-            .map(Zeroizing::new);
         if !local
             .as_deref()
             .and_then(|secret| IdentityData::parse(secret).ok())
@@ -287,6 +350,14 @@ pub fn require_local_identity(home: &Path, disk: &mut DirectoryStateStore) -> io
                 io::ErrorKind::InvalidData,
                 "Vault-managed identity requires its configured Vault record or a matching local key",
             ));
+        }
+    } else {
+        let marker = home.join(LOCAL_IDENTITY);
+        if !marker.try_exists()? {
+            if local.is_none() && legacy_remote_identity(home)? {
+                return Err(require_identity_pin());
+            }
+            crate::credentials::write_private(&marker, b"local\n")?;
         }
     }
     Ok(())
@@ -324,7 +395,7 @@ impl Vault {
         home: &Path,
         disk: &mut DirectoryStateStore,
     ) -> io::Result<Option<Arc<IdentityData>>> {
-        let pinned = pinned_identity(home)?;
+        let mut pinned = pinned_identity(home)?;
         let local = disk
             .load_prefix(StateKey::IdentitySecret, MAX_LOCAL_IDENTITY_LEN + 1)?
             .map(Zeroizing::new)
@@ -339,6 +410,9 @@ impl Vault {
             })
             .transpose()?;
         let has_local = local.is_some();
+        if !has_local && pinned.is_none() && legacy_remote_identity(home)? {
+            return Err(require_identity_pin());
+        }
         if local
             .as_ref()
             .zip(pinned.as_ref())
@@ -359,12 +433,57 @@ impl Vault {
             }
             Err(error) => return Err(error),
         };
+        if let Some(rotation) = pending_rotation(home)? {
+            let previous = public_identity(&rotation.previous)?;
+            let next = public_identity(&rotation.next)?;
+            let matches_pin = pinned
+                .as_deref()
+                .is_some_and(|value| value == previous || value == next);
+            if !matches_pin
+                || rotation.endpoint != self.endpoint
+                || self.versioned != (rotation.version != 0)
+            {
+                return Err(io::Error::other(
+                    "pending Vault identity rotation does not match the configured record",
+                ));
+            }
+            let remote = record.as_ref().and_then(|record| {
+                record
+                    .identity
+                    .as_ref()
+                    .map(|identity| (identity, record.version))
+            });
+            match remote {
+                Some((identity, version))
+                    if identity.public == next
+                        && (!self.versioned
+                            || rotation.version.checked_add(1) == Some(version)) =>
+                {
+                    finish_rotation(home, &next)?;
+                    pinned = Some(next);
+                }
+                Some((identity, version))
+                    if identity.public == previous && version == rotation.version =>
+                {
+                    // The original key can still be used. Keep the recovery
+                    // record in case the outstanding remote write commits later.
+                }
+                _ => {
+                    return Err(io::Error::other(
+                        "Vault record differs from the pending identity rotation",
+                    ));
+                }
+            }
+        }
         let (identity, write_version) = match record {
             Some(Record {
                 identity: Some(identity),
                 public,
                 version,
             }) => {
+                if !has_local && pinned.is_none() {
+                    return Err(require_identity_pin());
+                }
                 if local
                     .as_ref()
                     .is_some_and(|local| local.secret != identity.secret)
@@ -395,15 +514,21 @@ impl Vault {
             None => (
                 match local {
                     Some(identity) => identity,
-                    None if pinned.is_some()
-                        || home.join(crate::credentials::TOKEN_FILE).exists() =>
-                    {
+                    None if pinned.is_some() => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "Vault identity record is missing for an initialized node",
                         ));
                     }
-                    None => IdentityData::generate().await?,
+                    None => {
+                        let identity = IdentityData::generate().await?;
+                        // Keep the key if Vault commits but the response is lost.
+                        disk.save(
+                            StateKey::IdentitySecret,
+                            identity.bytes(StateKey::IdentitySecret),
+                        )?;
+                        identity
+                    }
                 },
                 Some(0),
             ),
@@ -429,10 +554,7 @@ impl Vault {
             return Err(error);
         }
         if pinned.is_none() {
-            crate::credentials::write_private(
-                &home.join(IDENTITY_PIN),
-                identity.public.as_bytes(),
-            )?;
+            pin(home, &identity.public)?;
         }
         // Retire the local copies after the remote identity and its local pin are durable.
         disk.save(StateKey::IdentityPublic, None)?;
@@ -445,6 +567,11 @@ impl Vault {
         home: &Path,
         active: &IdentityData,
     ) -> io::Result<()> {
+        if pending_rotation(home)?.is_some() {
+            return Err(io::Error::other(
+                "a previous Vault identity rotation is still pending",
+            ));
+        }
         crate::credentials::write_private(
             &home.join("identity.secret.saved_after_collision"),
             active.secret.as_bytes(),
@@ -462,8 +589,18 @@ impl Vault {
             ));
         };
         let next = IdentityData::generate().await?;
+        let rotation = Rotation {
+            previous: active.public.clone(),
+            next: next.public.clone(),
+            endpoint: self.endpoint.clone(),
+            version: record.version,
+        };
+        crate::credentials::write_private(
+            &home.join(IDENTITY_ROTATION),
+            &serde_json::to_vec(&rotation).map_err(io::Error::other)?,
+        )?;
         self.write_verified(&next, record.version).await?;
-        crate::credentials::write_private(&home.join(IDENTITY_PIN), next.public.as_bytes())
+        finish_rotation(home, &next.public)
     }
 
     fn request(&self, method: Method) -> reqwest::RequestBuilder {
@@ -736,15 +873,39 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires permission to bind a private loopback HTTP socket"]
     async fn backs_up_vault_collision_before_replacing_the_matching_identity() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Fixture {
+            record: Mutex<Value>,
+            lose_write_confirmation: AtomicBool,
+        }
         let identity = IdentityData::generate().await.unwrap();
         let original = json!({ "secret": &*identity.secret, "public": &identity.public });
-        let record = Arc::new(Mutex::new(original));
-        let app = Router::new().route("/v1/cubbyhole/zerotier", get(|State(record): State<Arc<Mutex<Value>>>| async move {
-            Json(json!({ "data": record.lock().await.clone() }))
-        }).post(|State(record): State<Arc<Mutex<Value>>>, Json(identity): Json<Value>| async move {
-            *record.lock().await = identity;
-            StatusCode::NO_CONTENT
-        })).with_state(record.clone());
+        let fixture = Arc::new(Fixture {
+            record: Mutex::new(original),
+            lose_write_confirmation: AtomicBool::new(false),
+        });
+        let app = Router::new()
+            .route(
+                "/v1/cubbyhole/zerotier",
+                get(|State(fixture): State<Arc<Fixture>>| async move {
+                    Json(json!({ "data": fixture.record.lock().await.clone() }))
+                })
+                .post(
+                    |State(fixture): State<Arc<Fixture>>, Json(identity): Json<Value>| async move {
+                        *fixture.record.lock().await = identity;
+                        if fixture
+                            .lose_write_confirmation
+                            .swap(false, Ordering::Relaxed)
+                        {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::NO_CONTENT
+                        }
+                    },
+                ),
+            )
+            .with_state(fixture.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let vault = Vault {
             client: Client::builder()
@@ -764,6 +925,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let home = tempfile::tempdir().unwrap();
+        pin(home.path(), &identity.public).unwrap();
         vault
             .replace_colliding_identity(home.path(), &identity)
             .await
@@ -771,7 +933,7 @@ mod tests {
         let backup = home.path().join("identity.secret.saved_after_collision");
         assert!(std::fs::read_to_string(&backup).unwrap() == *identity.secret);
         assert_eq!(backup.metadata().unwrap().permissions().mode() & 0o077, 0);
-        let new = record.lock().await.clone();
+        let new = fixture.record.lock().await.clone();
         assert_ne!(new["public"].as_str(), Some(identity.public.as_str()));
         assert!(
             vault
@@ -779,7 +941,36 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(*record.lock().await == new);
+        assert!(*fixture.record.lock().await == new);
+
+        let active = IdentityData::parse(new["secret"].as_str().unwrap().as_bytes()).unwrap();
+        fixture
+            .lose_write_confirmation
+            .store(true, Ordering::Relaxed);
+        assert!(
+            vault
+                .replace_colliding_identity(home.path(), &active)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            pinned_identity(home.path()).unwrap().as_deref(),
+            Some(active.public.as_str())
+        );
+        let previous_attempt = pending_rotation(home.path()).unwrap().unwrap();
+        assert_ne!(previous_attempt.next, previous_attempt.previous);
+        let mut disk = DirectoryStateStore::open(home.path()).unwrap();
+        let recovered = vault
+            .prepare(home.path(), &mut disk)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.public, previous_attempt.next);
+        assert_eq!(
+            pinned_identity(home.path()).unwrap().unwrap(),
+            recovered.public
+        );
+        assert!(pending_rotation(home.path()).unwrap().is_none());
         server.abort();
     }
 }
