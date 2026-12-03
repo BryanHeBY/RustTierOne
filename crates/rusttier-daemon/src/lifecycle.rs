@@ -162,6 +162,9 @@ pub fn detach(options: &Options, home: &Path) -> io::Result<()> {
     if options.headless {
         command.arg("--headless");
     }
+    if options.initialize_identity {
+        command.arg("--initialize-identity");
+    }
     // The child calls only an async-signal-safe syscall before exec.
     unsafe {
         command.pre_exec(|| {

@@ -82,15 +82,30 @@ pub struct DirectoryStateStore {
 impl DirectoryStateStore {
     /// Open and lock a state directory for one RustTier node.
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::open_with_initialization_status(root).map(|(store, _)| store)
+    }
+
+    /// Open and lock the state directory and report whether this call made its lock file.
+    ///
+    /// An existing lock file can survive startup failure. Callers can use its presence
+    /// to require explicit initialization when a directory has no identifiable key.
+    pub fn open_with_initialization_status(root: impl Into<PathBuf>) -> io::Result<(Self, bool)> {
         let root = root.into();
         create_private_directory(&root)?;
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(root.join(".rusttier.lock"))?;
+        let lock_path = root.join(".rusttier.lock");
+        let options = |new| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(new)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&lock_path)
+        };
+        let (lock, created) = match options(true) {
+            Ok(lock) => (lock, true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (options(false)?, false),
+            Err(error) => return Err(error),
+        };
         if !lock.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -98,11 +113,14 @@ impl DirectoryStateStore {
             ));
         }
         lock.try_lock()?;
-        Ok(Self {
-            root,
-            _lock: lock,
-            peer_cache: Arc::default(),
-        })
+        Ok((
+            Self {
+                root,
+                _lock: lock,
+                peer_cache: Arc::default(),
+            },
+            created,
+        ))
     }
 
     /// Keep exclusive ownership of the state directory after the store is dropped.

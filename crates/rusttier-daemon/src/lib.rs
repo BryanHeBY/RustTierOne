@@ -70,6 +70,9 @@ struct Options {
     /// Start a background daemon and return when it is ready.
     #[arg(short = 'd', long)]
     daemonize: bool,
+    /// Register a new identity in a state directory whose previous use is ambiguous.
+    #[arg(long)]
+    initialize_identity: bool,
     #[arg(long, hide = true, conflicts_with = "daemonize")]
     background_child: bool,
 }
@@ -142,12 +145,13 @@ async fn run(
     if !options.headless {
         tap::open_tun()?;
     }
-    let mut store = DirectoryStateStore::open(home).map_err(|error| {
-        format!(
-            "could not acquire state directory {}: {error}",
-            home.display()
-        )
-    })?;
+    let (mut store, newly_opened) = DirectoryStateStore::open_with_initialization_status(home)
+        .map_err(|error| {
+            format!(
+                "could not acquire state directory {}: {error}",
+                home.display()
+            )
+        })?;
     let peer_writes = peer_cache::PeerWrites::start(store.try_clone()?)?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
@@ -156,8 +160,13 @@ async fn run(
     // Keep the directory lock across session restarts. An identity collision
     // replaces the key and restarts the node without admitting another daemon.
     let daemon = async {
+        let mut initialize = newly_opened || options.initialize_identity;
         while !*shutdown.borrow() {
             let discovery = lifecycle::RuntimeFiles::claim(home)?;
+            if initialize {
+                vault::allow_initial_identity(home)?;
+                initialize = false;
+            }
             startup.attach_log(home)?;
             let config = config::LocalConfig::load(home, None)
                 .map_err(|error| format!("could not read local.conf: {error}"))?;

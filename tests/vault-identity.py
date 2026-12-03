@@ -103,7 +103,7 @@ def cli(home, *args):
 
 
 @contextmanager
-def daemon(home, *, failure=None, token=TOKEN, vault_path=PATH.removeprefix("/v1/"), pin_address=True):
+def daemon(home, *, failure=None, token=TOKEN, vault_path=PATH.removeprefix("/v1/"), pin_address=True, initialize=False):
     env = {**os.environ, "VAULT_TOKEN": token}
     for name in ("VAULT_ADDR", "VAULT_PATH"):
         env.pop(name, None)
@@ -113,7 +113,8 @@ def daemon(home, *, failure=None, token=TOKEN, vault_path=PATH.removeprefix("/v1
         env["VAULT_PATH"] = vault_path
     env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
     with (home / "daemon.log").open("w+") as log:
-        process = subprocess.Popen([DAEMON, "--headless", "--bind", "127.0.0.1", "-p0", home],
+        initialization = ["--initialize-identity"] if initialize else []
+        process = subprocess.Popen([DAEMON, "--headless", *initialization, "--bind", "127.0.0.1", "-p0", home],
                                    stdout=log, stderr=subprocess.STDOUT, env=env)
         try:
             if failure:
@@ -294,6 +295,7 @@ def test(root, vault):
     management_token = "preprovisioned-management-token"
     (new / "authtoken.secret").write_text(management_token)
     (new / "authtoken.secret").chmod(0o600)
+    (new / "metricstoken.secret").write_text("preprovisioned-metrics-token")
     with daemon(new):
         if vault.record is None or vault.writes != 2:
             raise RuntimeError("first startup did not create a complete Vault identity")
@@ -311,11 +313,11 @@ def test(root, vault):
     pin = new / "identity.vault.public"
     pin.unlink()
     vault.record = identity
-    with daemon(new, failure="existing Vault-only state requires"):
+    with daemon(new, failure="state without a saved identity requires"):
         pass
     saved_config = (new / "local.conf").read_bytes()
     (new / "local.conf").unlink()
-    with daemon(new, token="", failure="existing Vault-only state requires"):
+    with daemon(new, token="", failure="state without a saved identity requires"):
         pass
     (new / "local.conf").write_bytes(saved_config)
     pin.write_text(original["public"] + "\n")
@@ -324,6 +326,28 @@ def test(root, vault):
     vault.record = original
     with daemon(new):
         assert_identity(new, original)
+
+    # The old daemon could remove the private key before it wrote either token.
+    interrupted = root / "legacy-before-readiness"
+    interrupted.mkdir()
+    (interrupted / ".rusttier.lock").touch()
+    with daemon(interrupted, token="", failure="state without a saved identity requires"):
+        pass
+    configure(interrupted, vault.server_port)
+    vault.record = None
+    with daemon(interrupted, failure="state without a saved identity requires"):
+        pass
+    if vault.record is not None or (interrupted / "identity.secret").exists():
+        raise RuntimeError("ambiguous startup generated a new key")
+    with daemon(interrupted, initialize=True):
+        assert_identity(interrupted, vault.record)
+
+    local = root / "local-with-preprovisioned-metrics"
+    local.mkdir()
+    (local / "metricstoken.secret").write_text("preprovisioned-metrics-token")
+    with daemon(local, token=""):
+        if not (local / "identity.secret").is_file():
+            raise RuntimeError("preprovisioned metrics credential prevented local initialization")
 
     oversized = root / "oversized"
     oversized.mkdir()
@@ -338,7 +362,7 @@ def test(root, vault):
         pass
     if secret.read_bytes() != padded or public.read_text() != identity["public"]:
         raise RuntimeError("the oversized identity was changed on disk")
-    if vault.record != {"public": identity["public"]} or vault.writes != 2:
+    if vault.record != {"public": identity["public"]} or vault.writes != 3:
         raise RuntimeError("the oversized identity was written to Vault")
 
 
