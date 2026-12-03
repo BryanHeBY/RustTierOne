@@ -1145,7 +1145,9 @@ def test_managed_dns(args, cleanup, root, rust, stock, moon_id, root_address):
     until("stock DNS peer management API", lambda: stock.request("info"))
     stock_device = stock.join(network)["portDeviceName"]
     until("Rust DNS client management API", lambda: rust.request("info"))
-    device = rust.join(network)["portDeviceName"]
+    joined = rust.join(network)
+    device = joined["portDeviceName"]
+    client_addresses = overlay_addresses(joined)
     index = json.loads(run(*rust.prefix, "ip", "-j", "link", "show", "dev", device).stdout)[0]["ifindex"]
 
     fixture = Path(__file__).with_name("dns-udp-fixture.py").resolve()
@@ -1154,14 +1156,29 @@ def test_managed_dns(args, cleanup, root, rust, stock, moon_id, root_address):
         address, domain, answer = endpoint
         return (*node.prefix, sys.executable, fixture, mode, address, tap, f"build.{domain}", answer)
 
+    def selected_source(node, target, tap):
+        result = run(*node.prefix, "ip", "-j", "route", "get", target, "oif", tap, check=False)
+        if result.returncode != 0:
+            return None
+        [route] = json.loads(result.stdout)
+        return route.get("prefsrc") if route.get("dev") == tap else None
+
+    def wait_dns_path(address):
+        client = client_addresses[ipaddress.ip_address(address).version]
+        # An IPv6 route can already use the TAP while DAD is still running.
+        # A ping can succeed with an underlay source, which the device-bound
+        # DNS server cannot reply to through this TAP.
+        until(f"DNS path with overlay sources {client} and {address}", lambda: (
+            selected_source(rust, address, device) == client
+            and selected_source(stock, client, stock_device) == address
+            and ping(rust, address)
+        ))
+
     first = ("172.27.6.1", "first.rusttier.example", "192.0.2.10")
     second = ("fd27:6::1", "second.rusttier.example", "192.0.2.20")
     for endpoint in (first, second):
         address = endpoint[0]
-        until(f"DNS server {address} reachable over the TAP", lambda: ping(rust, address))
-        [route] = json.loads(run(*rust.prefix, "ip", "-j", "route", "get", address).stdout)
-        if route.get("dev") != device:
-            raise RuntimeError(f"DNS server {address} routed outside {device}: {route}")
+        wait_dns_path(address)
         server = subprocess.Popen(dns_command(stock, "serve", stock_device, endpoint),
                                   stdout=subprocess.PIPE, text=True)
         cleanup.callback(stop, server)
@@ -1253,7 +1270,7 @@ def test_managed_dns(args, cleanup, root, rust, stock, moon_id, root_address):
         )
 
     until("both DNS TAPs to apply the revision 2 MTU", updated_tap_mtu)
-    until("IPv6 DNS server to respond on the updated TAPs", lambda: ping(rust, second[0]))
+    wait_dns_path(second[0])
     probe_log, _ = probe.communicate(timeout=5)
     if probe.returncode != 0:
         raise RuntimeError(f"direct IPv6 DNS probe failed: {probe_log.strip()}")
