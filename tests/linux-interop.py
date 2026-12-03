@@ -2688,8 +2688,15 @@ def test_bond_quality(rust, stock, stock_id, overlay, loss):
                                    f"{rust.request('bond', 'show', stock_id)}") from error
             if bond_server_line(server, "stock UDP receiver") != str(phase):
                 raise RuntimeError("stock peer did not receive the payloads after quality-based migration")
-        if not link_state():
-            raise RuntimeError("both physical links must stay eligible during the quality test")
+        if loss:
+            # Random drops can briefly exceed the link's receive-age timeout.
+            # flows_moved already observed migration while both links were eligible.
+            peer = rust.request("bond", "show", stock_id) or {}
+            known_links = {path.get("ifname") for path in peer.get("paths", [])}
+            if not paths.keys() <= known_links:
+                raise RuntimeError(f"loss removed a physical path from the bond: {peer}")
+        elif not link_state():
+            raise RuntimeError("both physical links must stay eligible during the delay test")
         run(*rust.prefix, "tc", "qdisc", "del", "dev", primary, "root")
         if not loss:
             run(*stock.prefix, "tc", "qdisc", "del", "dev", "node-stock", "root")
