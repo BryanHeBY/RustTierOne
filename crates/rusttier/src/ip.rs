@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::runtime::{AuthorizedPacket, PortToken, ip_mtu_allows};
+use crate::runtime::{AuthorizedPacket, PacketDelivery, PortToken, ip_mtu_allows};
 use crate::{AddressPrefix, FramePort, NetworkConfig, NetworkStatus, OwnedFrame, RuntimeError};
 use neighbor::{
     ALL_NODES, ARP, ArpMessage, BROADCAST, Discovery, IPV6, IpHeader, Mac, advertise, discovery,
@@ -95,11 +95,31 @@ impl IpPort {
     /// Leaving the network closes this port. Open a new port to reuse the TUN
     /// after joining again.
     pub async fn receive(&mut self) -> Option<Vec<u8>> {
+        self.receive_authorized().await.map(|packet| packet.payload)
+    }
+
+    /// Read a bare IP packet for a caller-owned write queue or device.
+    /// Recheck delivery with [`ReceivedIpPacket::is_deliverable`] after waiting
+    /// for the host writer. This follows the same cancellation rules as
+    /// [`Self::receive`].
+    pub async fn receive_guarded(&mut self) -> Option<ReceivedIpPacket> {
+        let packet = self.receive_authorized().await?;
+        Some(ReceivedIpPacket {
+            packet: packet.payload,
+            delivery: PacketDelivery::new(
+                packet.authorization,
+                &self.sender.token,
+                &self.configuration,
+            ),
+        })
+    }
+
+    async fn receive_authorized(&mut self) -> Option<AuthorizedPacket<Vec<u8>>> {
         while let Some(packet) = self.incoming.recv().await {
             if ip_mtu_allows(self.configuration.borrow().as_ref(), packet.payload.len())
                 && self.sender.token.authorization() == Some(packet.authorization)
             {
-                return Some(packet.payload);
+                return Some(packet);
             }
         }
         None
@@ -110,6 +130,31 @@ impl IpPort {
     pub async fn shutdown(self) -> Result<(), RuntimeError> {
         let _ = self.stop.send(());
         self.task.await.map_err(io::Error::other)?
+    }
+}
+
+/// A complete IPv4 or IPv6 packet with its overlay delivery authorization.
+pub struct ReceivedIpPacket {
+    packet: Vec<u8>,
+    delivery: PacketDelivery,
+}
+
+impl ReceivedIpPacket {
+    pub fn packet(&self) -> &[u8] {
+        &self.packet
+    }
+
+    /// Check the original authorization and the current MTU immediately before
+    /// submitting to the host device. Reauthorization does not revive old packets.
+    pub fn is_deliverable(&self) -> bool {
+        self.delivery.is_valid(Some(self.packet.len()))
+    }
+
+    /// Wait until authorization is lost, the packet exceeds the current MTU,
+    /// or the runtime port closes. A host waiting for writable readiness can
+    /// use this to discard the packet early.
+    pub async fn invalidated(&self) {
+        self.delivery.invalidated(Some(self.packet.len())).await;
     }
 }
 

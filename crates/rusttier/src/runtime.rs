@@ -396,9 +396,12 @@ impl FramePort {
     pub async fn receive_guarded(&mut self) -> Option<ReceivedFrame> {
         let packet = self.receive_authorized().await?;
         Some(ReceivedFrame {
-            packet,
-            token: self.sender.token.clone(),
-            configuration: self.configuration.clone(),
+            frame: packet.payload,
+            delivery: PacketDelivery::new(
+                packet.authorization,
+                &self.sender.token,
+                &self.configuration,
+            ),
         })
     }
 
@@ -459,27 +462,56 @@ impl FramePort {
 
 /// An Ethernet frame tagged with the authorization that allowed its delivery.
 pub struct ReceivedFrame {
-    packet: AuthorizedPacket<OwnedFrame>,
-    token: Arc<PortToken>,
-    configuration: watch::Receiver<Option<NetworkConfig>>,
+    frame: OwnedFrame,
+    delivery: PacketDelivery,
 }
 
 impl ReceivedFrame {
     pub fn frame(&self) -> &OwnedFrame {
-        &self.packet.payload
+        &self.frame
     }
 
     /// Check just before submitting the frame to a host device. A subsequent
     /// grant cannot make a frame valid again after its authorization expires.
     pub fn is_authorized(&self) -> bool {
-        self.configuration.has_changed().is_ok()
-            && self.token.authorization() == Some(self.packet.authorization)
+        self.delivery.is_valid(None)
     }
 
     /// Wait for this frame to expire or its runtime port to close.
     pub async fn authorization_lost(&self) {
+        self.delivery.invalidated(None).await;
+    }
+}
+
+pub(crate) struct PacketDelivery {
+    generation: u64,
+    token: Arc<PortToken>,
+    configuration: watch::Receiver<Option<NetworkConfig>>,
+}
+
+impl PacketDelivery {
+    pub(crate) fn new(
+        generation: u64,
+        token: &Arc<PortToken>,
+        configuration: &watch::Receiver<Option<NetworkConfig>>,
+    ) -> Self {
+        Self {
+            generation,
+            token: token.clone(),
+            configuration: configuration.clone(),
+        }
+    }
+
+    pub(crate) fn is_valid(&self, ip_length: Option<usize>) -> bool {
+        self.configuration.has_changed().is_ok()
+            && ip_length
+                .is_none_or(|length| ip_mtu_allows(self.configuration.borrow().as_ref(), length))
+            && self.token.authorization() == Some(self.generation)
+    }
+
+    pub(crate) async fn invalidated(&self, ip_length: Option<usize>) {
         let mut configuration = self.configuration.clone();
-        while self.is_authorized() && configuration.changed().await.is_ok() {}
+        while self.is_valid(ip_length) && configuration.changed().await.is_ok() {}
     }
 }
 
@@ -1380,7 +1412,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ip_port_applies_mtu_to_packets_already_waiting_for_the_host() {
+    async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
         let network = 0x123456789a000006;
         let mut config = network_config(network);
         config.mtu = 1800;
@@ -1422,7 +1454,7 @@ mod tests {
             frames,
             configuration,
         });
-        for size in [1800u16, 64] {
+        let deliver = |host: &mut RuntimeHost<NoWire>, size: u16| {
             let mut packet = vec![0; usize::from(size)];
             packet[0] = 0x45;
             packet[2..4].copy_from_slice(&size.to_be_bytes());
@@ -1437,8 +1469,30 @@ mod tests {
                     payload: &packet,
                 },
             );
+        };
+        deliver(&mut host, 1800);
+        deliver(&mut host, 64);
+        let (large, small) = tokio::time::timeout(Duration::from_secs(1), async {
+            (
+                port.receive_guarded().await.unwrap(),
+                port.receive_guarded().await.unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(large.packet().len(), 1800);
+        assert!(large.is_deliverable());
+        let waiting = large.invalidated();
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            () = &mut waiting => panic!("packet already invalid"),
+            () = std::future::ready(()) => {}
         }
-        // The adapter has decoded both frames, while the caller has not read them yet.
+
+        deliver(&mut host, 1800);
+        deliver(&mut host, 64);
+        // These two frames have been decoded, while the caller has not read them.
         tokio::time::timeout(Duration::from_secs(1), async {
             while host.ports.borrow()[&network].frames.capacity() != PACKET_CAPACITY {
                 tokio::task::yield_now().await;
@@ -1451,7 +1505,13 @@ mod tests {
             validate_frame_sender(&host.ports, network, &token, authorization, Some(1800)).is_ok()
         );
         config.mtu = 1280;
-        host.configure_port(PortOperation::Update, config).unwrap();
+        host.configure_port(PortOperation::Update, config.clone())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+            .await
+            .unwrap();
+        assert!(!large.is_deliverable());
+        assert!(small.is_deliverable());
         assert!(matches!(
             validate_frame_sender(&host.ports, network, &token, authorization, Some(1800)),
             Err(RuntimeError::Io(error)) if error.kind() == io::ErrorKind::InvalidData
@@ -1465,6 +1525,27 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(packet.len(), 64);
+
+        let mut denied = config.clone();
+        denied.status = NetworkStatus::AccessDenied;
+        host.configure_port(PortOperation::Update, denied).unwrap();
+        host.configure_port(PortOperation::Update, config.clone())
+            .unwrap();
+        assert!(!small.is_deliverable());
+
+        // Wait for the adapter to consume the new authorization before delivery.
+        port.set_local_addresses(None).await.unwrap();
+        deliver(&mut host, 64);
+        let fresh = tokio::time::timeout(Duration::from_secs(1), port.receive_guarded())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(fresh.is_deliverable());
+        host.configure_port(PortOperation::Down, config).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), fresh.invalidated())
+            .await
+            .unwrap();
+        assert!(!fresh.is_deliverable());
         port.shutdown().await.unwrap();
         responder.await.unwrap();
     }

@@ -124,18 +124,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let send = send_to_overlay(&device, &sender, on_link_prefixes, gateway4, gateway6);
     let receive = async {
         let mut framed = Vec::new();
-        while let Some(packet) = ip.receive().await {
+        while let Some(packet) = ip.receive_guarded().await {
             let bytes = if offload {
                 framed.clear();
                 // The overlay delivers complete packets. No GSO or checksum flags are needed.
                 framed.resize(VIRTIO_NET_HDR_LEN, 0);
-                framed.extend_from_slice(&packet);
+                framed.extend_from_slice(packet.packet());
                 &framed
             } else {
-                &packet
+                packet.packet()
             };
-            if device.send(bytes).await? != bytes.len() {
-                return Err(io::ErrorKind::WriteZero.into());
+            while packet.is_deliverable() {
+                match device.try_send(bytes) {
+                    Ok(written) if written == bytes.len() => break,
+                    Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        tokio::select! {
+                            () = packet.invalidated() => break,
+                            ready = device.writable() => ready?,
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok::<_, io::Error>(())

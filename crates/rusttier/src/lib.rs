@@ -22,7 +22,7 @@ pub use host::{
     PeerPath, PeerRole, PortOperation, RemoteTrace, UserMessage, WirePacket,
 };
 pub use identity::Identity;
-pub use ip::{IpPort, IpSender};
+pub use ip::{IpPort, IpSender, ReceivedIpPacket};
 pub use metrics::{TransportMetrics, export_metrics};
 pub use moon::{Moon, MoonRoot, WORLD_KEY_SIZE, WorldSigningKey, WorldType, sign_world};
 pub use net::{
