@@ -140,10 +140,13 @@ async fn bridge(
                 _ = scan.tick() => {
                     if tap.reconcile_addresses().await? {
                         tap.apply_routes(&config, &policy, default_route_available(node, &config, &policy).await?).await;
+                        sync_groups(port, subscriptions, tap.groups()).await?;
                     }
+                }
+                _ = route_retry.tick() => {
+                    tap.apply_routes(&config, &policy, default_route_available(node, &config, &policy).await?).await;
                     sync_groups(port, subscriptions, tap.groups()).await?;
                 }
-                _ = route_retry.tick() => tap.apply_routes(&config, &policy, default_route_available(node, &config, &policy).await?).await,
             }
         }
     }

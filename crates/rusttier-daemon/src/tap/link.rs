@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use rusttier::NetworkConfig;
-use rusttier_linux::{IpNet, ManagedAddresses};
+use rusttier_linux::{IpNet, ManagedAddresses, interface_addresses};
 use tun_rs::AsyncDevice;
 
 use crate::dns::LinkDns;
@@ -27,6 +27,7 @@ struct TapInterface {
 impl Drop for TapInterface {
     fn drop(&mut self) {
         self.states.interfaces.write().unwrap().remove(&self.index);
+        self.states.invalidate_address_snapshot();
     }
 }
 
@@ -67,6 +68,7 @@ impl Tap {
         );
         let routes = ManagedRoutes::new(index)?;
         states.interfaces.write().unwrap().insert(index, Vec::new());
+        states.invalidate_address_snapshot();
         Ok(Self {
             device: Arc::new(device),
             name,
@@ -106,18 +108,28 @@ impl Tap {
                 .filter(|&net| net.prefix_len() != 0 && policy.allows(net))
                 .collect(),
         );
-        self.reconcile_addresses().await?;
+        let actual = interface_addresses(self.interface.index, &self.name)?;
+        self.reconcile_observed(actual).await?;
         Ok(())
     }
 
     pub(super) async fn reconcile_addresses(&mut self) -> io::Result<bool> {
+        let actual = self
+            .interface
+            .states
+            .observed_addresses(self.interface.index, &self.name)?;
+        self.reconcile_observed(actual).await
+    }
+
+    async fn reconcile_observed(&mut self, actual: Vec<IpNet>) -> io::Result<bool> {
         let changed = self
             .addresses
-            .reconcile(self.interface.index, &self.name, |error| {
+            .reconcile_observed(self.interface.index, &self.name, actual, |error| {
                 eprintln!("rusttier-one addresses for {}: {error}", self.name);
             })
             .await?;
         if changed {
+            self.interface.states.invalidate_address_snapshot();
             self.interface
                 .states
                 .interfaces

@@ -1,6 +1,6 @@
 //! Reconciles overlay addresses on a Linux interface and tracks which addresses it owns.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 
 use ipnet::IpNet;
@@ -47,7 +47,21 @@ impl ManagedAddresses {
         name: &str,
         on_error: impl FnOnce(&str),
     ) -> io::Result<bool> {
-        let mut actual = interface_addresses(index, name)?;
+        self.reconcile_observed(index, name, interface_addresses(index, name)?, on_error)
+            .await
+    }
+
+    /// Apply the desired set using a recent snapshot of this interface's addresses.
+    ///
+    /// The caller supplies the initial snapshot. Kernel responses that can change
+    /// the address set trigger a fresh read during reconciliation.
+    pub async fn reconcile_observed(
+        &mut self,
+        index: u32,
+        name: &str,
+        mut actual: Vec<IpNet>,
+        on_error: impl FnOnce(&str),
+    ) -> io::Result<bool> {
         // Addresses removed outside this reconciler no longer count as owned.
         self.owned.retain(|net| actual.contains(net));
         let mut failure = None;
@@ -108,6 +122,46 @@ impl ManagedAddresses {
     }
 }
 
+/// A single system-wide address read that can be shared by several interfaces.
+#[derive(Default)]
+pub struct InterfaceAddressSnapshot {
+    indexed: HashMap<u32, Vec<IpNet>>,
+    by_name: HashMap<String, Vec<IpNet>>,
+}
+
+impl InterfaceAddressSnapshot {
+    /// Capture the IPv4 and IPv6 prefixes of all interfaces in the current namespace.
+    pub fn read() -> io::Result<Self> {
+        let mut snapshot = Self::default();
+        for entry in getifaddrs::getifaddrs()? {
+            let Some(prefix) = address_prefix(&entry.address) else {
+                continue;
+            };
+            if let Some(index) = entry.index {
+                snapshot.indexed.entry(index).or_default().push(prefix);
+            } else if let Some(name) = entry.name.split(':').next() {
+                snapshot
+                    .by_name
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(prefix);
+            }
+        }
+        Ok(snapshot)
+    }
+
+    /// Return the prefixes for one interface, using its name for unindexed entries.
+    pub fn addresses(&self, index: u32, name: &str) -> Vec<IpNet> {
+        self.indexed
+            .get(&index)
+            .into_iter()
+            .flatten()
+            .chain(self.by_name.get(name).into_iter().flatten())
+            .copied()
+            .collect()
+    }
+}
+
 /// Read the current IPv4 and IPv6 prefixes without changing the interface.
 /// The name identifies the interface on systems that omit its index from the address list.
 pub fn interface_addresses(index: u32, name: &str) -> io::Result<Vec<IpNet>> {
@@ -116,12 +170,13 @@ pub fn interface_addresses(index: u32, name: &str) -> io::Result<Vec<IpNet>> {
             Some(actual) => actual == index,
             None => entry.name.split(':').next() == Some(name),
         })
-        .filter_map(|entry| {
-            let ip = entry.address.ip_addr()?;
-            let prefix = ipnet::ip_mask_to_prefix(entry.address.netmask()?).ok()?;
-            IpNet::new(ip, prefix).ok()
-        })
+        .filter_map(|entry| address_prefix(&entry.address))
         .collect())
+}
+
+fn address_prefix(address: &getifaddrs::Address) -> Option<IpNet> {
+    let prefix = ipnet::ip_mask_to_prefix(address.netmask()?).ok()?;
+    IpNet::new(address.ip_addr()?, prefix).ok()
 }
 
 async fn change(index: u32, net: IpNet, add: bool) -> io::Result<()> {

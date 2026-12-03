@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use rusttier::NodeHandle;
-use rusttier_linux::IpNet;
+use rusttier_linux::{InterfaceAddressSnapshot, IpNet};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::policy::NetworkPolicies;
@@ -33,6 +33,7 @@ pub enum TapState {
 pub struct TapStates {
     states: Arc<RwLock<HashMap<u64, TapState>>>,
     interfaces: Arc<RwLock<HashMap<u32, Vec<IpNet>>>>,
+    address_snapshot: Arc<Mutex<Option<(Instant, InterfaceAddressSnapshot)>>>,
     devicemap: Option<Arc<PathBuf>>,
 }
 
@@ -59,6 +60,22 @@ impl TapStates {
             .values()
             .flatten()
             .any(|prefix| prefix.contains(&address))
+    }
+
+    fn observed_addresses(&self, index: u32, name: &str) -> io::Result<Vec<IpNet>> {
+        let mut cached = self.address_snapshot.lock().unwrap();
+        if cached
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
+        {
+            *cached = Some((Instant::now(), InterfaceAddressSnapshot::read()?));
+        }
+        let (_, snapshot) = cached.as_ref().unwrap();
+        Ok(snapshot.addresses(index, name))
+    }
+
+    fn invalidate_address_snapshot(&self) {
+        *self.address_snapshot.lock().unwrap() = None;
     }
 
     fn set(&self, network: u64, state: TapState) {

@@ -8,5 +8,5 @@
 mod addresses;
 pub mod netlink;
 
-pub use addresses::{ManagedAddresses, interface_addresses};
+pub use addresses::{InterfaceAddressSnapshot, ManagedAddresses, interface_addresses};
 pub use ipnet::IpNet;
