@@ -171,9 +171,9 @@ impl<T: PartialEq> Written<T> {
 struct Applied {
     owner: OwnedUniqueName,
     original: LinkSettings,
-    servers: Written<DnsAddresses>,
+    servers: Written<ExtendedDnsAddresses>,
     domains: Written<Domains>,
-    default_route: bool,
+    default_route: Written<bool>,
 }
 
 impl Applied {
@@ -183,13 +183,13 @@ impl Applied {
             original,
             servers: Written::default(),
             domains: Written::default(),
-            default_route: false,
+            default_route: Written::default(),
         }
     }
 
     fn transfer(&mut self, owner: OwnedUniqueName, current: &LinkSettings) {
         let retained_domains = self.domains.owns(&current.domains);
-        let retained_servers = self.servers.owns(&current.servers);
+        let retained_servers = self.servers.owns(&current.normalized_servers());
         if !retained_domains {
             self.original.domains = current.domains.clone();
             self.domains = Written::default();
@@ -199,8 +199,8 @@ impl Applied {
             self.original.extended_servers = current.extended_servers.clone();
             self.servers = Written::default();
         }
-        if current.default_route || !(retained_domains || retained_servers) {
-            self.default_route = false;
+        if !self.default_route.owns(&current.default_route) {
+            self.default_route = Written::default();
             self.original.default_route = current.default_route;
         }
         self.owner = owner;
@@ -215,7 +215,6 @@ impl Applied {
     ) -> zbus::Result<()> {
         let domains = vec![(desired.domain.clone(), true)];
         if actual.domains != domains {
-            let was_default = actual.default_route;
             self.domains.pending = Some(domains);
             resolver
                 .call::<_, _, ()>(
@@ -225,24 +224,18 @@ impl Applied {
                 .await?;
             self.domains.confirm();
             actual = LinkSettings::read(resolver, index).await?;
-            if was_default && !actual.default_route {
-                self.default_route = false;
-            }
         }
         let addresses = desired.addresses();
-        if actual.servers != addresses
-            || actual.extended_servers.as_ref().is_some_and(|servers| {
-                servers
-                    .iter()
-                    .any(|(_, _, port, name)| !matches!(port, 0 | 53) || !name.is_empty())
-            })
-        {
-            self.servers.pending = Some(addresses);
+        let normalized = normalize_servers(&addresses, None);
+        let old_servers = actual.normalized_servers();
+        if old_servers != normalized {
+            if self.servers.applied.is_some() && !self.servers.owns(&old_servers) {
+                self.original.servers = actual.servers.clone();
+                self.original.extended_servers = actual.extended_servers.clone();
+            }
+            self.servers.pending = Some(normalized);
             resolver
-                .call::<_, _, ()>(
-                    "SetLinkDNS",
-                    &(index, self.servers.pending.as_ref().unwrap()),
-                )
+                .call::<_, _, ()>("SetLinkDNS", &(index, &addresses))
                 .await?;
             self.servers.confirm();
             actual = LinkSettings::read(resolver, index).await?;
@@ -250,10 +243,12 @@ impl Applied {
         // A route-only domain already disables automatic default routing.
         // Only override a default route that stays active after installing it.
         if actual.default_route {
-            self.default_route = true;
+            self.original.default_route = actual.default_route;
+            self.default_route.pending = Some(false);
             resolver
                 .call::<_, _, ()>("SetLinkDefaultRoute", &(index, false))
                 .await?;
+            self.default_route.confirm();
         }
         Ok(())
     }
@@ -264,7 +259,7 @@ impl Applied {
         index: i32,
         actual: &LinkSettings,
     ) -> zbus::Result<()> {
-        if self.servers.owns(&actual.servers) {
+        if self.servers.owns(&actual.normalized_servers()) {
             if let Some(servers) = &self.original.extended_servers {
                 resolver
                     .call::<_, _, ()>("SetLinkDNSEx", &(index, servers))
@@ -282,14 +277,14 @@ impl Applied {
                 .await?;
         }
         self.domains = Written::default();
-        if self.default_route && !actual.default_route {
+        if self.default_route.owns(&actual.default_route) {
             // Setting this property is only necessary if we overrode an
             // explicit default route while split DNS was enabled.
             resolver
-                .call::<_, _, ()>("SetLinkDefaultRoute", &(index, true))
+                .call::<_, _, ()>("SetLinkDefaultRoute", &(index, self.original.default_route))
                 .await?;
         }
-        self.default_route = false;
+        self.default_route = Written::default();
         Ok(())
     }
 }
@@ -371,6 +366,10 @@ impl ResolvedLink {
 }
 
 impl LinkSettings {
+    fn normalized_servers(&self) -> ExtendedDnsAddresses {
+        normalize_servers(&self.servers, self.extended_servers.as_ref())
+    }
+
     async fn read(resolver: &Proxy<'_>, index: i32) -> zbus::Result<Self> {
         let path: OwnedObjectPath = resolver.call("GetLink", &(index,)).await?;
         let properties = PropertiesProxy::builder(resolver.connection())
@@ -395,6 +394,29 @@ impl LinkSettings {
             domains,
             default_route,
         })
+    }
+}
+
+fn normalize_servers(
+    addresses: &DnsAddresses,
+    extended: Option<&ExtendedDnsAddresses>,
+) -> ExtendedDnsAddresses {
+    match extended {
+        Some(servers) => servers
+            .iter()
+            .map(|(family, bytes, port, name)| {
+                (
+                    *family,
+                    bytes.clone(),
+                    if *port == 0 { 53 } else { *port },
+                    name.clone(),
+                )
+            })
+            .collect(),
+        None => addresses
+            .iter()
+            .map(|(family, bytes)| (*family, bytes.clone(), 53, String::new()))
+            .collect(),
     }
 }
 

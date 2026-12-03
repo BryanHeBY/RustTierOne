@@ -289,6 +289,33 @@ async fn resolver_restart_with_saved_link_state_keeps_original_settings() {
 
 #[tokio::test]
 #[ignore = "requires dbus-daemon and a private Unix socket"]
+async fn resolver_restart_retains_an_independent_default_route_override() {
+    let bus = PrivateBus::start().await;
+    let resolver = MockResolver::default();
+    let dns = SplitDns {
+        domain: "managed.example".into(),
+        servers: vec!["10.8.0.53".parse().unwrap()],
+    };
+    resolver.set_link_domains(17, vec![(dns.domain.clone(), true)]);
+    resolver.set_link_dns(17, dns.addresses()).unwrap();
+    let service = bus.resolver(resolver.clone()).await;
+    let mut link = ResolvedLink::new(17);
+    link.bus = Some(
+        Builder::address(bus.address.as_str())
+            .build()
+            .await
+            .unwrap(),
+    );
+    link.reconcile(Some(dns)).await.unwrap();
+    assert!(!MockLink(resolver.clone()).default_route());
+    service.release_name(SERVICE).await.unwrap();
+    let _replacement = bus.resolver(resolver.clone()).await;
+    link.reconcile(None).await.unwrap();
+    assert!(MockLink(resolver).default_route());
+}
+
+#[tokio::test]
+#[ignore = "requires dbus-daemon and a private Unix socket"]
 async fn resolver_restart_with_only_domains_written_recovers_their_baseline() {
     let bus = PrivateBus::start().await;
     let first = MockResolver::default();
@@ -548,6 +575,48 @@ async fn system_resolver_applies_and_removes_tap_configuration() {
     );
     link.configure(&dns, true);
     wait_for_policy(&manager, index as i32, true).await;
+    let servers: ExtendedDnsAddresses = vec![
+        (
+            libc::AF_INET,
+            vec![10, 50, 3, 53],
+            0,
+            "resolver.example".into(),
+        ),
+        (
+            libc::AF_INET6,
+            "fd50:3::53"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets()
+                .to_vec(),
+            0,
+            String::new(),
+        ),
+    ];
+    manager
+        .call::<_, _, ()>("SetLinkDNSEx", &(index as i32, &servers))
+        .await
+        .unwrap();
+    link.configure(&dns, false);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !dbus_link
+            .get_property::<Domains>("Domains")
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        dbus_link
+            .get_property::<ExtendedDnsAddresses>("DNSEx")
+            .await
+            .unwrap(),
+        servers
+    );
     drop(device);
     drop(link);
     wait_for_policy(&manager, index as i32, false).await;
