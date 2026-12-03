@@ -124,6 +124,7 @@ pub(super) async fn run(
     let token = load_or_create_token(&home.join(TOKEN_FILE))?;
     let metrics_token = load_or_create_token(&home.join(METRICS_TOKEN_FILE))?;
     let peer_cache = store.disk.try_clone()?;
+    let peer_writes = store.peer_writes.clone();
     lifecycle::prune_old_peers(&peer_cache).await;
     let runtime = NodeRuntime::start(store, transport, live.options)
         .await
@@ -228,6 +229,7 @@ pub(super) async fn run(
     let _ = wire_task.await;
     let _ = cache_task.await;
     let node_shutdown = runtime.shutdown().await;
+    peer_writes.drain_after_shutdown().await;
     #[cfg(feature = "trace")]
     let _ = trace_task.await;
     let discovery_cleanup = discovery.remove();

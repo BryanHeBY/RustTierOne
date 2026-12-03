@@ -172,7 +172,9 @@ impl DirectoryStateStore {
         let mut failure = None;
         for (peer, value) in entries {
             if let Err(error) = self.save_value(StateKey::Peer(peer), value, false) {
-                failure.get_or_insert(error);
+                failure.get_or_insert_with(|| {
+                    io::Error::new(error.kind(), format!("peer {peer:010x}: {error}"))
+                });
             }
         }
         failure.map_or(Ok(()), Err)

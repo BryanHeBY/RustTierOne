@@ -3888,7 +3888,7 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
     if network_cache.stat().st_mode & 0o777 != 0o600 or peer_cache.stat().st_mode & 0o777 != 0:
         raise RuntimeError("the daemon did not repair the network cache or leave the inaccessible peer cache in place")
     log = (rust.home / "rusttierd.log").read_text(encoding="utf-8")
-    if f"could not save cached Peer({int(stock_id, 16)})" not in log:
+    if "could not write peer cache batch" not in log:
         raise RuntimeError("the read-only directory did not exercise a failed peer cache write")
     peer_cache.parent.chmod(0o700)
 
