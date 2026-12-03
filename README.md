@@ -56,6 +56,30 @@ cargo zigbuild --release --locked --target riscv64gc-unknown-linux-musl -p rustt
 
 Use `CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER=qemu-riscv64` with `cargo-zigbuild test --locked --workspace --target riscv64gc-unknown-linux-musl` to test without a RISC-V board. The GNU target `riscv64gc-unknown-linux-gnu` uses `riscv64-linux-gnu-` tools by default. Set `CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc` and point `BINDGEN_EXTRA_CLANG_ARGS_riscv64gc_unknown_linux_gnu` at that toolchain's C headers and sysroot.
 
+### Android embedding
+
+Build `rusttier` on Linux with the Android NDK. The native core targets Android API 24, matching MeowZ. Set the Cargo linker for the final Android executable or shared library to the corresponding NDK Clang driver. For `arm64-v8a` with NDK r28c on an x86-64 host, use the following commands.
+
+```sh
+rustup target add aarch64-linux-android
+export ANDROID_NDK_HOME=/path/to/android-ndk-r28c
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+cargo build --locked -p rusttier --lib --target aarch64-linux-android
+```
+
+| Android ABI | Rust target | NDK linker |
+| --- | --- | --- |
+| `arm64-v8a` | `aarch64-linux-android` | `aarch64-linux-android24-clang` |
+| `armeabi-v7a` | `armv7-linux-androideabi` | `armv7a-linux-androideabi24-clang` |
+| `x86` | `i686-linux-android` | `i686-linux-android24-clang` |
+| `x86_64` | `x86_64-linux-android` | `x86_64-linux-android24-clang` |
+
+The core defaults to the NDK's static libc++ and libc++abi, matching MeowZ's single native library. When embedding in an app that uses shared libc++, set the per-target `CXXSTDLIB` to `c++_shared` and package it with the app. Build the Android library with `-p rusttier --lib`. [NDK build configuration](https://developer.android.com/ndk/guides/other_build_systems) · [NDK C++ runtimes](https://developer.android.com/ndk/guides/cpp-support)
+
+An Android host should protect its underlay UDP sockets with `VpnService.protect` before handing them to `UdpTransport` or its own `WireTransport`. Use `IpPort` with the app's existing TUN read and write paths.
+
+## Rust host interfaces
+
 The `rusttier` crate provides a single-owner native node and an async `NodeRuntime`. The caller supplies a `WireTransport` and a state store. A `FramePort` delivers Ethernet frames and network configuration updates for a joined network.
 
 `UdpTransport` applies the core's IPv4 TTL and IPv6 hop limit to individual UDP datagrams. A host that selects among its own Tokio sockets can call `OutgoingPacket::send_udp` after selecting the socket.

@@ -4,6 +4,49 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+struct AndroidNdk {
+    tools: PathBuf,
+    clang_target: String,
+}
+
+impl AndroidNdk {
+    fn new(host: &str, target: &str) -> Self {
+        println!("cargo::rerun-if-env-changed=ANDROID_NDK_HOME");
+        let root = PathBuf::from(env::var_os("ANDROID_NDK_HOME").expect("set ANDROID_NDK_HOME"));
+        let host_tag = if host.starts_with("aarch64-") {
+            "linux-arm64"
+        } else {
+            "linux-x86_64"
+        };
+        let tools = root.join("toolchains/llvm/prebuilt").join(host_tag);
+        assert!(
+            tools.is_dir(),
+            "Android NDK toolchain missing at {}",
+            tools.display()
+        );
+        let compiler = if target == "armv7-linux-androideabi" {
+            "armv7a-linux-androideabi"
+        } else {
+            target
+        };
+        Self {
+            tools,
+            clang_target: format!("{compiler}24"),
+        }
+    }
+
+    fn tool(&self, name: &str) -> OsString {
+        let binary = match name {
+            "CC" => format!("{}-clang", self.clang_target),
+            "CXX" => format!("{}-clang++", self.clang_target),
+            "AR" => "llvm-ar".into(),
+            "RANLIB" => "llvm-ranlib".into(),
+            _ => unreachable!("unknown build tool {name}"),
+        };
+        self.tools.join("bin").join(binary).into_os_string()
+    }
+}
+
 fn run(command: &mut Command) {
     let output = command
         .output()
@@ -31,9 +74,9 @@ fn target_env(name: &str, target: &str, cross: bool) -> Option<OsString> {
     names.iter().find_map(env::var_os)
 }
 
-fn configure_tools(make: &mut Command, target: &str, cross: bool) {
+fn configure_tools(make: &mut Command, target: &str, cross: bool, android: Option<&AndroidNdk>) {
     println!("cargo::rerun-if-env-changed=CROSS_COMPILE");
-    let prefix = cross.then(|| {
+    let prefix = (cross && android.is_none()).then(|| {
         env::var_os("CROSS_COMPILE").unwrap_or_else(|| {
             // GNU tool prefixes omit the ISA baselines in these Rust target names.
             let tool_target = target
@@ -49,6 +92,9 @@ fn configure_tools(make: &mut Command, target: &str, cross: bool) {
         ("RANLIB", "ranlib"),
     ] {
         let selected = target_env(name, target, cross).or_else(|| {
+            if let Some(ndk) = android {
+                return Some(ndk.tool(name));
+            }
             let mut executable = prefix.clone()?;
             executable.push(tool);
             Some(executable)
@@ -78,9 +124,11 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS");
     let cross = host != target;
     assert!(
-        target_os == "linux" && host.split('-').any(|part| part == "linux"),
-        "the ZeroTier core build requires a Linux build host and target"
+        matches!(target_os.as_str(), "linux" | "android")
+            && host.split('-').any(|part| part == "linux"),
+        "the ZeroTier core build requires a Linux build host and a Linux or Android target"
     );
+    let android = (target_os == "android").then(|| AndroidNdk::new(&host, &target));
 
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
     let source = manifest.join("../../vendor/zerotier-one");
@@ -101,7 +149,10 @@ fn main() {
     if cfg!(feature = "trace") {
         make.arg("ZT_TRACE=1");
     }
-    configure_tools(&mut make, &target, cross);
+    if android.is_some() {
+        make.arg("ZT_CORE_ANDROID=1");
+    }
+    configure_tools(&mut make, &target, cross, android.as_ref());
     run(make.arg("core"));
 
     let mut bindings = bindgen::Builder::default()
@@ -115,16 +166,37 @@ fn main() {
         .allowlist_var("ZT_.*")
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .prepend_enum_name(false);
-    let cpp = target_env("CXXSTDLIB", &target, cross).unwrap_or_else(|| "stdc++".into());
+    if let Some(ndk) = &android {
+        let sysroot = ndk.tools.join("sysroot");
+        bindings = bindings
+            .clang_arg(format!("--target={}", ndk.clang_target))
+            .clang_arg(format!("--sysroot={}", sysroot.display()));
+    }
+    let cpp = target_env("CXXSTDLIB", &target, cross).unwrap_or_else(|| {
+        if android.is_some() {
+            "c++_static"
+        } else {
+            "stdc++"
+        }
+        .into()
+    });
     if !cpp.is_empty() {
         let cpp = cpp.to_str().expect("UTF-8 C++ library name");
         // Cargo omits crt-static from the build script's feature list. Let the
         // target crate select linkage and the final linker locate its C++ library.
-        bindings = bindings.raw_line(format!(
-            r#"#[cfg_attr(target_feature = "crt-static", link(name = {cpp:?}, kind = "static", modifiers = "-bundle"))]
+        let declaration = if android.is_some() && cpp == "c++_static" {
+            r#"#[link(name = "c++_static", kind = "static", modifiers = "-bundle")]
+#[link(name = "c++abi", kind = "static", modifiers = "-bundle")]
+unsafe extern "C" {}"#
+                .to_owned()
+        } else {
+            format!(
+                r#"#[cfg_attr(target_feature = "crt-static", link(name = {cpp:?}, kind = "static", modifiers = "-bundle"))]
 #[cfg_attr(not(target_feature = "crt-static"), link(name = {cpp:?}, kind = "dylib"))]
 unsafe extern "C" {{}}"#
-        ));
+            )
+        };
+        bindings = bindings.raw_line(declaration);
     }
     bindings
         .generate()
@@ -133,7 +205,7 @@ unsafe extern "C" {{}}"#
         .expect("write generated bindings");
 
     println!("cargo::rustc-link-search=native={}", build.display());
-    if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
+    if android.is_none() && env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
         println!("cargo::rustc-link-lib=dylib=pthread");
     }
 }

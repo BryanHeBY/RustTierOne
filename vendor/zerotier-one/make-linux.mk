@@ -249,13 +249,17 @@ ifeq ($(CC_MACH),arm64)
 	ZT_ARCHITECTURE=4
 	ZT_SSO_SUPPORTED=1
 	ZT_USE_X64_ASM_ED25519=0
-	override DEFS+=-DZT_NO_TYPE_PUNNING -DZT_ARCH_ARM_HAS_NEON -march=armv8-a+crypto -mtune=generic -mstrict-align
+	ifneq ($(ZT_CORE_ANDROID),1)
+		override DEFS+=-DZT_NO_TYPE_PUNNING -DZT_ARCH_ARM_HAS_NEON -march=armv8-a+crypto -mtune=generic -mstrict-align
+	endif
 endif
 ifeq ($(CC_MACH),aarch64)
 	ZT_ARCHITECTURE=4
 	ZT_SSO_SUPPORTED=1
 	ZT_USE_X64_ASM_ED25519=0
-	override DEFS+=-DZT_NO_TYPE_PUNNING -DZT_ARCH_ARM_HAS_NEON -march=armv8-a+crypto -mtune=generic -mstrict-align
+	ifneq ($(ZT_CORE_ANDROID),1)
+		override DEFS+=-DZT_NO_TYPE_PUNNING -DZT_ARCH_ARM_HAS_NEON -march=armv8-a+crypto -mtune=generic -mstrict-align
+	endif
 	ifeq ($(ZT_CONTROLLER),1)
 		EXT_ARCH=arm64
 	endif
@@ -394,8 +398,12 @@ ifeq ($(ZT_USE_ARM32_NEON_ASM_CRYPTO),1)
 endif
 
 # Position Independence
-override CFLAGS+=-fPIC -fPIE
-override CXXFLAGS+=-fPIC -fPIE
+override CFLAGS+=-fPIC
+override CXXFLAGS+=-fPIC
+ifneq ($(ZT_CORE_ANDROID),1)
+	override CFLAGS+=-fPIE
+	override CXXFLAGS+=-fPIE
+endif
 
 # Non-executable stack
 override LDFLAGS+=-Wl,-z,noexecstack

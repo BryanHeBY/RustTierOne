@@ -122,7 +122,11 @@ pub(crate) fn to_native(address: SocketAddr) -> ffi::sockaddr_storage {
 }
 
 pub(crate) fn from_native(storage: &ffi::sockaddr_storage) -> Option<SocketAddr> {
-    match i32::from(storage.ss_family) {
+    let address = ptr::from_ref(storage).cast::<libc::sockaddr_storage>();
+    // SAFETY: Both declarations describe the same C layout. Read only the
+    // family, which Bionic exposes through an anonymous union in bindgen.
+    let family = unsafe { (&raw const (*address).ss_family).read() };
+    match i32::from(family) {
         libc::AF_INET => {
             // SAFETY: The native family identifies a sockaddr_in in storage.
             let address = unsafe { &*ptr::from_ref(storage).cast::<libc::sockaddr_in>() };

@@ -10,6 +10,8 @@ The Linux `core` target uses the selected compiler flags, archiver, and `ranlib`
 
 For Cargo's ARMv7 target, the cross-toolchain selects the ABI and instruction baseline. The core uses its portable crypto implementation and retains peer metrics.
 
+For Android embedding, the core honors the NDK's instruction baseline and builds position-independent objects for the application's shared library.
+
 The core initializes complete C ABI network and peer snapshots so Rust can safely convert fixed-size strings and arrays. Network snapshots respect the multicast array's capacity and return null on allocation failure.
 
 Node startup requires a private key in `identity.secret` and returns `ZT_RUSTTIER_RESULT_FATAL_ERROR_INVALID_IDENTITY` for an invalid saved identity. The native constructor reports invalid state without C++ exception unwinding, and the C entry point destroys any partially initialized node before returning the error. Validation derives both public key components from the private key when present. The core repairs a missing or mismatched public identity record from the validated private identity, comparing the complete record length and contents.
