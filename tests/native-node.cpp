@@ -51,7 +51,15 @@ struct Host {
 	}
 
 	static void event(ZT_Node*, void*, void*, ZT_Event, const void*) {}
-	static int configurePort(ZT_Node*, void*, void*, uint64_t, void**, ZT_VirtualNetworkConfigOperation, const ZT_VirtualNetworkConfig*) { return 0; }
+	static int configurePort(ZT_Node* node, void*, void*, uint64_t id, void**, ZT_VirtualNetworkConfigOperation operation, const ZT_VirtualNetworkConfig* config)
+	{
+		if (operation == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP || operation == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE) {
+			auto* current = ZT_Node_networkConfig(node, id);
+			assert(current && current->status == config->status);
+			ZT_Node_freeQueryResult(node, current);
+		}
+		return 0;
+	}
 	static void frame(ZT_Node*, void* user, void*, uint64_t, void**, uint64_t, uint64_t, unsigned int, unsigned int, const void*, unsigned int)
 	{
 		++static_cast<Host*>(user)->frames;
@@ -193,14 +201,20 @@ void blockedNetworksStopSynchronousFrames()
 			assert(ZT_Node_processVirtualNetworkFrame(raw, nullptr, 1000, id, mac.toInt(), mac.toInt(), 0x88b5, 0, data, sizeof(data), &next) == ZT_RESULT_OK);
 		};
 		assert(network->gate(nullptr, peer));
+		const auto queued = network->frameAuthorization();
+		assert(queued.valid());
+		const auto snapshot = ZT_RustTier_networkSnapshotRevision(raw, id);
 		submit();
 		assert(host.frames == 1);
 		network->setAccessDenied(nullptr);
+		assert(! queued.valid());
+		assert(ZT_RustTier_networkSnapshotRevision(raw, id) != snapshot);
 		assert(network->hasConfig() && ! network->gate(nullptr, peer));
 		assert(network->filterIncomingPacket(nullptr, peer, config.issuedTo, mac, mac, data, sizeof(data), 0x88b5, 0) == 0);
 		submit();
 		assert(host.frames == 1);
 		assert(network->setConfiguration(nullptr, config, false) == 2);
+		assert(network->frameAuthorization().valid() && ! queued.valid());
 		submit();
 		assert(host.frames == 2);
 	}
@@ -223,6 +237,33 @@ void leaveReturnsHostPointer()
 	ZT_Node_delete(raw);
 }
 
+void networkMetricsFollowTheLastActiveMember()
+{
+	constexpr uint64_t id = 0x123456789a000005;
+	Host first, second;
+	ZT_Node* a = nullptr;
+	ZT_Node* b = nullptr;
+	assert(first.start(&a) == ZT_RESULT_OK && second.start(&b) == ZT_RESULT_OK);
+	assert(ZT_Node_join(a, id, nullptr, nullptr) == ZT_RESULT_OK);
+	assert(ZT_Node_join(b, id, nullptr, nullptr) == ZT_RESULT_OK);
+	const auto published = [] {
+		ZT_RustTier_TransportMetrics transport{};
+		std::string metrics;
+		const auto capture = [](void* out, const uint8_t* text, size_t size) {
+			static_cast<std::string*>(out)->assign(reinterpret_cast<const char*>(text), size);
+		};
+		assert(ZT_RustTier_exportMetrics(&transport, &metrics, capture) == ZT_RESULT_OK);
+		return metrics.find("network_id=\"123456789a000005\"") != std::string::npos;
+	};
+	assert(published());
+	assert(ZT_Node_leave(a, id, nullptr, nullptr) == ZT_RESULT_OK);
+	assert(published());
+	assert(ZT_Node_leave(b, id, nullptr, nullptr) == ZT_RESULT_OK);
+	assert(! published());
+	ZT_Node_delete(a);
+	ZT_Node_delete(b);
+}
+
 }
 
 int main()
@@ -233,4 +274,5 @@ int main()
 	endpointReplacementIsAtomic();
 	blockedNetworksStopSynchronousFrames();
 	leaveReturnsHostPointer();
+	networkMetricsFollowTheLastActiveMember();
 }

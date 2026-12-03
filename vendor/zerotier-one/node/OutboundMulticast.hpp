@@ -11,6 +11,7 @@
 
 #include "Address.hpp"
 #include "Constants.hpp"
+#include "FrameAuthorization.hpp"
 #include "MAC.hpp"
 #include "MulticastGroup.hpp"
 #include "Packet.hpp"
@@ -60,6 +61,7 @@ class OutboundMulticast {
 		const RuntimeEnvironment* RR,
 		uint64_t timestamp,
 		uint64_t nwid,
+		const FrameAuthorization& authorization,
 		bool disableCompression,
 		unsigned int limit,
 		unsigned int gatherLimit,
@@ -148,6 +150,7 @@ class OutboundMulticast {
   private:
 	uint64_t _timestamp;
 	uint64_t _nwid;
+	FrameAuthorization _authorization;
 	MAC _macSrc;
 	MAC _macDest;
 	unsigned int _limit;

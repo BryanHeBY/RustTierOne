@@ -338,7 +338,8 @@ bool IncomingPacket::_doQOS_MEASUREMENT(const RuntimeEnvironment* RR, void* tPtr
 	if (! peer->rateGateQoS(RR->node->now(), _path)) {
 		return true;
 	}
-	if (payloadLength() > ZT_QOS_MAX_PACKET_SIZE || payloadLength() < ZT_QOS_MIN_PACKET_SIZE) {
+	constexpr unsigned int recordSize = sizeof(uint64_t) + sizeof(uint16_t);
+	if (payloadLength() > ZT_QOS_MAX_PACKET_SIZE || payloadLength() < ZT_QOS_MIN_PACKET_SIZE || payloadLength() % recordSize != 0) {
 		return true;   // ignore
 	}
 	const int64_t now = RR->node->now();

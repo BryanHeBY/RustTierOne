@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <memory>
 
 // FIXME: remove this suppression and actually fix warnings
 #ifdef __GNUC__
@@ -153,9 +154,20 @@ Node::~Node()
 	if (RR->bc) {
 		RR->bc->clearBonds();
 	}
-	{
-		Mutex::Lock _l(_networks_m);
-		_networks.clear();	 // destroy all networks before shutdown
+	for (;;) {
+		SharedPtr<Network> network;
+		{
+			Mutex::Lock lock(_networks_m);
+			Hashtable<uint64_t, SharedPtr<Network>>::Iterator entries(_networks);
+			uint64_t* id = nullptr;
+			SharedPtr<Network>* entry = nullptr;
+			if (! entries.next(id, entry)) {
+				break;
+			}
+			network = *entry;
+			const auto key = *id;
+			_networks.erase(key);
+		}
 	}
 	_destroyRuntimeComponents();
 }
@@ -454,11 +466,16 @@ ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int
 
 ZT_ResultCode Node::join(uint64_t nwid, void* uptr, void* tptr)
 {
-	Mutex::Lock _l(_networks_m);
-	SharedPtr<Network>& nw = _networks[nwid];
-	if (! nw) {
-		nw = SharedPtr<Network>(new Network(RR, tptr, nwid, uptr, (const NetworkConfig*)0));
+	SharedPtr<Network> network;
+	{
+		Mutex::Lock lock(_networks_m);
+		if (_networks.get(nwid)) {
+			return ZT_RESULT_OK;
+		}
+		network = SharedPtr<Network>(new Network(RR, tptr, nwid, uptr));
+		_networks[nwid] = network;
 	}
+	network->start(tptr);
 	return ZT_RESULT_OK;
 }
 
@@ -492,18 +509,13 @@ ZT_ResultCode Node::leave(uint64_t nwid, void** uptr, void* tptr)
 		// contain this nwid; a concurrent join() will construct fresh.
 		nwHold = *nw;
 		_networks.erase(nwid);
+		const uint64_t id[2] = { nwid, 0 };
+		stateObjectDelete(tptr, ZT_STATE_OBJECT_NETWORK_CONFIG, id);
 	}
 
 	if (nUserPtr) {
 		RR->node->configureVirtualNetworkPort(tptr, nwid, nUserPtr, ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY, &ctmp);
 	}
-
-	// nwHold goes out of scope here, finally releasing the Network.
-
-	uint64_t tmp[2];
-	tmp[0] = nwid;
-	tmp[1] = 0;
-	RR->node->stateObjectDelete(tptr, ZT_STATE_OBJECT_NETWORK_CONFIG, tmp);
 
 	return ZT_RESULT_OK;
 }
@@ -563,7 +575,8 @@ ZT_PeerList* Node::peers() const
 	std::sort(peers.begin(), peers.end());
 
 	// Fields for inactive paths and bonds must also be initialized for C ABI readers.
-	char* buf = (char*)::calloc(1, sizeof(ZT_PeerList) + (sizeof(ZT_Peer) * peers.size()));
+	std::unique_ptr<char, decltype(&::free)> buffer((char*)::calloc(1, sizeof(ZT_PeerList) + (sizeof(ZT_Peer) * peers.size())), &::free);
+	char* buf = buffer.get();
 	if (! buf) {
 		return (ZT_PeerList*)0;
 	}
@@ -576,6 +589,7 @@ ZT_PeerList* Node::peers() const
 		_fillPeer(pi->second, p);
 	}
 
+	buffer.release();
 	return pl;
 }
 
@@ -621,7 +635,7 @@ void Node::_fillPeer(const SharedPtr<Peer>& peer, ZT_Peer* p) const
 			p->paths[p->pathCount].lastSend = (*path)->lastOut();
 			p->paths[p->pathCount].lastReceive = (*path)->lastIn();
 			p->paths[p->pathCount].trustedPathId = RR->topology->getOutboundPathTrust((*path)->address());
-			p->paths[p->pathCount].expired = 0;
+			p->paths[p->pathCount].expired = ! (*path)->alive(_now);
 			p->paths[p->pathCount].preferred = ((*path) == bestp) ? 1 : 0;
 			p->paths[p->pathCount].scope = (*path)->ipScope();
 			if (peer->bond()) {
@@ -654,11 +668,12 @@ ZT_VirtualNetworkConfig* Node::networkConfig(uint64_t nwid) const
 	Mutex::Lock _l(_networks_m);
 	const SharedPtr<Network>* nw = _networks.get(nwid);
 	if (nw) {
-		ZT_VirtualNetworkConfig* nc = (ZT_VirtualNetworkConfig*)::malloc(sizeof(ZT_VirtualNetworkConfig));
+		std::unique_ptr<ZT_VirtualNetworkConfig, decltype(&::free)> nc(
+			(ZT_VirtualNetworkConfig*)::malloc(sizeof(ZT_VirtualNetworkConfig)), &::free);
 		if (nc) {
-			(*nw)->externalConfig(nc);
+			(*nw)->externalConfig(nc.get());
 		}
-		return nc;
+		return nc.release();
 	}
 	return (ZT_VirtualNetworkConfig*)0;
 }
@@ -667,7 +682,8 @@ ZT_VirtualNetworkList* Node::networks() const
 {
 	Mutex::Lock _l(_networks_m);
 
-	char* buf = (char*)::malloc(sizeof(ZT_VirtualNetworkList) + (sizeof(ZT_VirtualNetworkConfig) * _networks.size()));
+	std::unique_ptr<char, decltype(&::free)> buffer((char*)::malloc(sizeof(ZT_VirtualNetworkList) + (sizeof(ZT_VirtualNetworkConfig) * _networks.size())), &::free);
+	char* buf = buffer.get();
 	if (! buf) {
 		return (ZT_VirtualNetworkList*)0;
 	}
@@ -682,6 +698,7 @@ ZT_VirtualNetworkList* Node::networks() const
 		(*v)->externalConfig(&(nl->networks[nl->networkCount++]));
 	}
 
+	buffer.release();
 	return nl;
 }
 
@@ -1440,6 +1457,15 @@ ZT_VirtualNetworkConfig* ZT_Node_networkConfig(ZT_Node* node, uint64_t nwid)
 	catch (...) {
 		return (ZT_VirtualNetworkConfig*)0;
 	}
+}
+
+uint64_t ZT_RustTier_networkSnapshotRevision(ZT_Node* node, uint64_t nwid)
+{
+	if (! node) {
+		return 0;
+	}
+	const auto network = reinterpret_cast<ZeroTier::Node*>(node)->network(nwid);
+	return network ? network->snapshotRevision() : 0;
 }
 
 ZT_VirtualNetworkList* ZT_Node_networks(ZT_Node* node)

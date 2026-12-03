@@ -70,6 +70,7 @@ namespace prometheus {
       std::unordered_map<Hash, MetricPtr>  metrics;
       std::unordered_map<Hash, Labels>     labels;
       std::unordered_map<Metric*, Hash>    labels_reverse_lookup;
+      std::unordered_map<Metric*, std::size_t> scoped_refs;
 
 
       /// \brief Compute the hash value of a map of labels.
@@ -186,6 +187,12 @@ namespace prometheus {
       void Remove (Metric* metric) {
         std::lock_guard<std::mutex> lock{ mutex };
 
+        if (scoped_refs.count(metric) == 0)
+          RemoveLocked(metric);
+      }
+
+    protected:
+      void RemoveLocked(Metric* metric) {
         if (labels_reverse_lookup.count(metric) == 0)
           return;
 
@@ -196,6 +203,7 @@ namespace prometheus {
 
       }
 
+    public:
       /// \brief Returns true if the dimensional data with the given labels exist
       ///
       /// \param labels A set of key-value pairs (= labels) of the dimensional data.
@@ -285,8 +293,33 @@ namespace prometheus {
       /// \throw std::runtime_exception on invalid label names.
       template <typename... Args>
       CustomMetric& Add (const Labels& new_labels, Args&&... args) {
-        const Hash hash = hash_labels (new_labels);
         std::lock_guard<std::mutex> lock{ mutex };
+        return AddLocked(new_labels, std::forward<Args>(args)...);
+      }
+
+      // Scoped registrations share a labeled series across live objects.
+      template <typename... Args>
+      std::shared_ptr<CustomMetric> AddScoped(const Labels& labels, Args&&... args) {
+        CustomMetric* metric;
+        {
+          std::lock_guard<std::mutex> lock{ mutex };
+          metric = &AddLocked(labels, std::forward<Args>(args)...);
+          ++scoped_refs[metric];
+        }
+        return std::shared_ptr<CustomMetric>(metric, [this](CustomMetric* released) {
+          std::lock_guard<std::mutex> lock{ mutex };
+          auto ref = scoped_refs.find(released);
+          if (--ref->second == 0) {
+            scoped_refs.erase(ref);
+            RemoveLocked(released);
+          }
+        });
+      }
+
+    private:
+      template <typename... Args>
+      CustomMetric& AddLocked(const Labels& new_labels, Args&&... args) {
+        const Hash hash = hash_labels(new_labels);
 
         // try to find existing one
         auto metrics_iter = metrics.find(hash);
@@ -322,6 +355,7 @@ namespace prometheus {
         return metric;
       }
 
+    public:
       /// \brief Return a builder to configure and register a Counter metric.
       ///
       /// @copydetails family_base_t<>::family_base_t()

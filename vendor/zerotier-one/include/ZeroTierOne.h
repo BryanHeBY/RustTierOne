@@ -1523,6 +1523,7 @@ typedef void ZT_Node;
  *
  * The supplied config pointer is not guaranteed to remain valid, so make
  * a copy if you want one.
+ * Read-only status and network snapshot queries may be made from this callback.
  *
  * This should not call multicastSubscribe() or other network-modifying
  * methods, as this could cause a deadlock in multithreaded or interrupt
@@ -2196,6 +2197,9 @@ ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryPeer(ZT_Node* node, uint64_t addr
  * @return Network configuration or NULL if we are not a member of this network
  */
 ZT_SDK_API ZT_VirtualNetworkConfig* ZT_Node_networkConfig(ZT_Node* node, uint64_t nwid);
+
+/** Return the current snapshot revision, or zero if the network is absent. */
+ZT_SDK_API uint64_t ZT_RustTier_networkSnapshotRevision(ZT_Node* node, uint64_t nwid);
 
 /**
  * Enumerate and get status of all networks

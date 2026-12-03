@@ -648,7 +648,7 @@ static _doZtFilterResult _doZtFilter(
 
 const ZeroTier::MulticastGroup Network::BROADCAST(ZeroTier::MAC(0xffffffffffffULL), 0);
 
-Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void* uptr, const NetworkConfig* nconf)
+Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void* uptr)
 	: RR(renv)
 	, _uPtr(uptr)
 	, _id(nwid)
@@ -661,21 +661,17 @@ Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void
 	, _netconfFailure(NETCONF_FAILURE_NONE)
 	, _netconfFailurePersisted(false)
 	, _portError(0)
-	, _num_multicast_groups { Metrics::network_num_multicast_groups.Add({ { "network_id", _nwidStr } }) }
-	, _incoming_packets_accepted { Metrics::network_packets.Add({ { "direction", "rx" }, { "network_id", _nwidStr }, { "accepted", "yes" } }) }
-	, _incoming_packets_dropped { Metrics::network_packets.Add({ { "direction", "rx" }, { "network_id", _nwidStr }, { "accepted", "no" } }) }
-	, _outgoing_packets_accepted { Metrics::network_packets.Add({ { "direction", "tx" }, { "network_id", _nwidStr }, { "accepted", "yes" } }) }
-	, _outgoing_packets_dropped { Metrics::network_packets.Add({ { "direction", "tx" }, { "network_id", _nwidStr }, { "accepted", "no" } }) }
+	, _num_multicast_groups { Metrics::network_num_multicast_groups.AddScoped({ { "network_id", _nwidStr } }) }
+	, _incoming_packets_accepted { Metrics::network_packets.AddScoped({ { "direction", "rx" }, { "network_id", _nwidStr }, { "accepted", "yes" } }) }
+	, _incoming_packets_dropped { Metrics::network_packets.AddScoped({ { "direction", "rx" }, { "network_id", _nwidStr }, { "accepted", "no" } }) }
+	, _outgoing_packets_accepted { Metrics::network_packets.AddScoped({ { "direction", "tx" }, { "network_id", _nwidStr }, { "accepted", "yes" } }) }
+	, _outgoing_packets_dropped { Metrics::network_packets.AddScoped({ { "direction", "tx" }, { "network_id", _nwidStr }, { "accepted", "no" } }) }
 {
 	for (int i = 0; i < ZT_NETWORK_MAX_INCOMING_UPDATES; ++i) {
 		_incomingConfigChunks[i].ts = 0;
 	}
 
-	if (nconf) {
-		this->setConfiguration(tPtr, *nconf, false);
-		_lastConfigUpdate = 0;	 // still want to re-request since it's likely outdated
-	}
-	else {
+	{
 		uint64_t tmp[2];
 		tmp[0] = nwid;
 		tmp[1] = 0;
@@ -699,7 +695,7 @@ Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void
 				NetworkConfig* nconf = new NetworkConfig();
 				try {
 					if (nconf->fromDictionary(*dict)) {
-						this->setConfiguration(tPtr, *nconf, false);
+						this->setConfiguration(tPtr, *nconf, false, false);
 						_lastConfigUpdate = 0;	 // still want to re-request an update since it's likely outdated
 						got = true;
 					}
@@ -718,27 +714,39 @@ Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void
 		}
 	}
 
-	if (! _portInitialized) {
-		ZT_VirtualNetworkConfig ctmp;
-		memset(&ctmp, 0, sizeof(ZT_VirtualNetworkConfig));
-		_externalConfig(&ctmp);
-		_portError = RR->node->configureVirtualNetworkPort(tPtr, _id, &_uPtr, ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP, &ctmp);
-		_portInitialized = true;
-	}
-
 	Metrics::network_num_joined++;
+}
+
+void Network::start(void* tPtr)
+{
+	ZT_VirtualNetworkConfig config;
+	{
+		Mutex::Lock lock(_lock);
+		if (_destroyed || _portInitialized) {
+			return;
+		}
+		_portInitialized = true;
+		_externalConfig(&config);
+	}
+	const int error = RR->node->configureVirtualNetworkPort(tPtr, _id, &_uPtr, ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP, &config);
+	Mutex::Lock lock(_lock);
+	_portError = error;
+	++_snapshotRevision;
+	_newFrameEpoch(_permitsFrames());
 }
 
 Network::~Network()
 {
+	_newFrameEpoch(false);
 	ZT_VirtualNetworkConfig ctmp;
 	_externalConfig(&ctmp);
 	Metrics::network_num_joined--;
+	_num_multicast_groups -= _myMulticastGroups.size();
 	if (_destroyed) {
 		// This is done in Node::leave() so we can pass tPtr properly
 		// RR->node->configureVirtualNetworkPort((void *)0,_id,&_uPtr,ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY,&ctmp);
 	}
-	else {
+	else if (_portInitialized) {
 		RR->node->configureVirtualNetworkPort((void*)0, _id, &_uPtr, ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DOWN, &ctmp);
 	}
 }
@@ -816,7 +824,7 @@ bool Network::filterOutgoingPacket(
 							macSource.appendTo(outp);
 							outp.append((uint16_t)etherType);
 							outp.append(frameData, ccLength2);
-							RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW);
+							RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, frameAuthorization());
 						}
 
 						break;
@@ -853,7 +861,7 @@ bool Network::filterOutgoingPacket(
 			macSource.appendTo(outp);
 			outp.append((uint16_t)etherType);
 			outp.append(frameData, ccLength);
-			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW);
+			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, frameAuthorization());
 		}
 
 		if ((ztDest != ztFinalDest) && (ztFinalDest)) {
@@ -864,7 +872,7 @@ bool Network::filterOutgoingPacket(
 			macSource.appendTo(outp);
 			outp.append((uint16_t)etherType);
 			outp.append(frameData, frameLen);
-			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW);
+			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, frameAuthorization());
 
 			if (_config.remoteTraceTarget) {
 				RR->t->networkFilter(
@@ -993,7 +1001,7 @@ int Network::filterIncomingPacket(
 						macSource.appendTo(outp);
 						outp.append((uint16_t)etherType);
 						outp.append(frameData, ccLength2);
-						RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW);
+						RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, frameAuthorization());
 					}
 					break;
 				}
@@ -1025,7 +1033,7 @@ int Network::filterIncomingPacket(
 			macSource.appendTo(outp);
 			outp.append((uint16_t)etherType);
 			outp.append(frameData, ccLength);
-			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW);
+			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, frameAuthorization());
 		}
 
 		if ((ztDest != ztFinalDest) && (ztFinalDest)) {
@@ -1036,7 +1044,7 @@ int Network::filterIncomingPacket(
 			macSource.appendTo(outp);
 			outp.append((uint16_t)etherType);
 			outp.append(frameData, frameLen);
-			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW);
+			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, frameAuthorization());
 
 			if (_config.remoteTraceTarget) {
 				RR->t->networkFilter(tPtr, *this, rrl, (c) ? &crrl : (Trace::RuleResultLog*)0, c, sourcePeer->address(), ztDest, macSource, macDest, frameData, frameLen, etherType, vlanId, false, true, 0);
@@ -1071,6 +1079,7 @@ void Network::multicastSubscribe(void* tPtr, const MulticastGroup& mg)
 	Mutex::Lock _l(_lock);
 	if (! std::binary_search(_myMulticastGroups.begin(), _myMulticastGroups.end(), mg)) {
 		_myMulticastGroups.insert(std::upper_bound(_myMulticastGroups.begin(), _myMulticastGroups.end(), mg), mg);
+		++_snapshotRevision;
 		_sendUpdatesToMembers(tPtr, &mg);
 		_num_multicast_groups++;
 	}
@@ -1082,6 +1091,7 @@ void Network::multicastUnsubscribe(const MulticastGroup& mg)
 	std::vector<MulticastGroup>::iterator i(std::lower_bound(_myMulticastGroups.begin(), _myMulticastGroups.end(), mg));
 	if ((i != _myMulticastGroups.end()) && (*i == mg)) {
 		_myMulticastGroups.erase(i);
+		++_snapshotRevision;
 		_num_multicast_groups--;
 	}
 }
@@ -1253,11 +1263,12 @@ std::string_view Network::_failureMarker(NetconfFailure failure)
 
 void Network::_setNetconfFailure(void* tPtr, NetconfFailure failure)
 {
-	if (failure == _netconfFailure && _netconfFailurePersisted) {
+	if (_destroyed || (failure == _netconfFailure && _netconfFailurePersisted)) {
 		return;
 	}
 	// Keep the joined network across restarts without reviving its old config or SSO challenge.
 	_netconfFailure = failure;
+	_newFrameEpoch(false);
 	_netconfFailurePersisted = false;
 	const auto marker = _failureMarker(failure);
 	const uint64_t id[2] = { _id, 0 };
@@ -1270,34 +1281,37 @@ void Network::_setNetconfFailure(void* tPtr, NetconfFailure failure)
 
 void Network::setAccessDenied(void* tPtr)
 {
-	Mutex::Lock _l(_lock);
-	_setNetconfFailure(tPtr, NETCONF_FAILURE_ACCESS_DENIED);
+	{
+		Mutex::Lock _l(_lock);
+		_setNetconfFailure(tPtr, NETCONF_FAILURE_ACCESS_DENIED);
+	}
 	_sendUpdateEvent(tPtr);
 }
 
 void Network::setNotFound(void* tPtr)
 {
-	Mutex::Lock _l(_lock);
-	_setNetconfFailure(tPtr, NETCONF_FAILURE_NOT_FOUND);
+	{
+		Mutex::Lock _l(_lock);
+		_setNetconfFailure(tPtr, NETCONF_FAILURE_NOT_FOUND);
+	}
 	_sendUpdateEvent(tPtr);
 }
 
 void Network::setAuthenticationRequired(void* tPtr, const char* url)
 {
-	Mutex::Lock _l(_lock);
-	_setNetconfFailure(tPtr, NETCONF_FAILURE_AUTHENTICATION_REQUIRED);
-	_authenticationURL = (url) ? url : "";
-	_config.ssoEnabled = true;
-	_config.ssoVersion = 0;
-	_config.authenticationExpiryTime = 0;
+	{
+		Mutex::Lock _l(_lock);
+		_setNetconfFailure(tPtr, NETCONF_FAILURE_AUTHENTICATION_REQUIRED);
+		_authenticationURL = (url) ? url : "";
+		_config.ssoEnabled = true;
+		_config.ssoVersion = 0;
+		_config.authenticationExpiryTime = 0;
+	}
 	_sendUpdateEvent(tPtr);
 }
 
-int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveToDisk)
+int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveToDisk, bool notify)
 {
-	if (_destroyed) {
-		return 0;
-	}
 
 	// _lock is NOT locked when this is called
 	try {
@@ -1305,40 +1319,42 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 			return 0;	// invalid config that is not for us or not for this network
 		}
 		ZT_VirtualNetworkConfig ctmp;
-		bool oldPortInitialized;
-		{	// do things that require lock here, but unlock before calling callbacks
-			Mutex::Lock _l(_lock);
+		bool notifyPort;
+		{
+			Mutex::Lock lock(_lock);
+			if (_destroyed) {
+				return 0;
+			}
 			if (_config == nconf && _netconfFailure == NETCONF_FAILURE_NONE) {
-				return 1;	// OK config, but duplicate of what we already have
+				return 1;
 			}
 
 			_config = nconf;
+			++_snapshotRevision;
+			_newFrameEpoch(false);
 			_authenticationURL = nconf.ssoEnabled ? nconf.authenticationURL : "";
 			_lastConfigUpdate = RR->node->now();
 			_netconfFailure = NETCONF_FAILURE_NONE;
 			_netconfFailurePersisted = false;
 
-			oldPortInitialized = _portInitialized;
-			_portInitialized = true;
-
-			_externalConfig(&ctmp);
-		}
-
-		_portError = RR->node->configureVirtualNetworkPort(tPtr, _id, &_uPtr, (oldPortInitialized) ? ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE : ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP, &ctmp);
-
-		if (saveToDisk) {
-			Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>* const d = new Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>();
-			try {
-				if (nconf.toDictionary(*d, false)) {
-					uint64_t tmp[2];
-					tmp[0] = _id;
-					tmp[1] = 0;
-					RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, tmp, d->data(), d->sizeBytes());
+			if (saveToDisk) {
+				auto dict = std::make_unique<Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>>();
+				if (nconf.toDictionary(*dict, false)) {
+					const uint64_t id[2] = { _id, 0 };
+					RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, dict->data(), dict->sizeBytes());
 				}
 			}
-			catch (...) {
+			notifyPort = notify && _portInitialized;
+			if (notifyPort) {
+				_externalConfig(&ctmp);
 			}
-			delete d;
+		}
+		if (notifyPort) {
+			const int portError = RR->node->configureVirtualNetworkPort(tPtr, _id, &_uPtr, ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE, &ctmp);
+			Mutex::Lock lock(_lock);
+			_portError = portError;
+			++_snapshotRevision;
+			_newFrameEpoch(_permitsFrames());
 		}
 
 		return 2;	// OK and configuration has changed
@@ -1702,6 +1718,7 @@ void Network::destroy()
 {
 	Mutex::Lock _l(_lock);
 	_destroyed = true;
+	_newFrameEpoch(false);
 }
 
 ZT_VirtualNetworkStatus Network::_status() const
@@ -1741,8 +1758,7 @@ void Network::_externalConfig(ZT_VirtualNetworkConfig* ec) const
 	ec->type = (_config) ? (_config.isPrivate() ? ZT_NETWORK_TYPE_PRIVATE : ZT_NETWORK_TYPE_PUBLIC) : ZT_NETWORK_TYPE_PRIVATE;
 	ec->mtu = (_config) ? _config.mtu : ZT_DEFAULT_MTU;
 	ec->dhcp = 0;
-	std::vector<Address> ab(_config.activeBridges());
-	ec->bridge = (std::find(ab.begin(), ab.end(), RR->identity.address()) != ab.end()) ? 1 : 0;
+	ec->bridge = _config.isActiveBridge(RR->identity.address()) ? 1 : 0;
 	ec->broadcastEnabled = (_config) ? (_config.enableBroadcast() ? 1 : 0) : 0;
 	ec->portError = _portError;
 	ec->netconfRevision = (_config) ? (unsigned long)_config.revision : 0;
@@ -1901,27 +1917,36 @@ Membership& Network::_membership(const Address& a)
 
 void Network::setAuthenticationRequired(void* tPtr, const char* issuerURL, const char* centralEndpoint, const char* clientID, const char* ssoProvider, const char* nonce, const char* state)
 {
-	Mutex::Lock _l(_lock);
-	_setNetconfFailure(tPtr, NETCONF_FAILURE_AUTHENTICATION_REQUIRED);
-	_config.ssoEnabled = true;
-	_config.ssoVersion = 1;
-	_config.authenticationExpiryTime = 0;
-	_authenticationURL.clear();
+	{
+		Mutex::Lock _l(_lock);
+		_setNetconfFailure(tPtr, NETCONF_FAILURE_AUTHENTICATION_REQUIRED);
+		_config.ssoEnabled = true;
+		_config.ssoVersion = 1;
+		_config.authenticationExpiryTime = 0;
+		_authenticationURL.clear();
 
-	Utils::scopy(_config.issuerURL, sizeof(_config.issuerURL), issuerURL);
-	Utils::scopy(_config.centralAuthURL, sizeof(_config.centralAuthURL), centralEndpoint);
-	Utils::scopy(_config.ssoClientID, sizeof(_config.ssoClientID), clientID);
-	Utils::scopy(_config.ssoNonce, sizeof(_config.ssoNonce), nonce);
-	Utils::scopy(_config.ssoState, sizeof(_config.ssoState), state);
-	Utils::scopy(_config.ssoProvider, sizeof(_config.ssoProvider), ssoProvider);
+		Utils::scopy(_config.issuerURL, sizeof(_config.issuerURL), issuerURL);
+		Utils::scopy(_config.centralAuthURL, sizeof(_config.centralAuthURL), centralEndpoint);
+		Utils::scopy(_config.ssoClientID, sizeof(_config.ssoClientID), clientID);
+		Utils::scopy(_config.ssoNonce, sizeof(_config.ssoNonce), nonce);
+		Utils::scopy(_config.ssoState, sizeof(_config.ssoState), state);
+		Utils::scopy(_config.ssoProvider, sizeof(_config.ssoProvider), ssoProvider);
+	}
 	_sendUpdateEvent(tPtr);
 }
 
 void Network::_sendUpdateEvent(void* tPtr)
 {
-	ZT_VirtualNetworkConfig ctmp;
-	_externalConfig(&ctmp);
-	RR->node->configureVirtualNetworkPort(tPtr, _id, &_uPtr, (_portInitialized) ? ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE : ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP, &ctmp);
+	ZT_VirtualNetworkConfig config;
+	{
+		Mutex::Lock lock(_lock);
+		if (! _portInitialized || _destroyed) {
+			return;
+		}
+		++_snapshotRevision;
+		_externalConfig(&config);
+	}
+	RR->node->configureVirtualNetworkPort(tPtr, _id, &_uPtr, ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE, &config);
 }
 
 }	// namespace ZeroTier

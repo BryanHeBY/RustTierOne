@@ -203,6 +203,7 @@ void Bond::resetPathOverrides()
 			path._eligible = false;
 			path._bonded = false;
 			path._mtu = 0;
+			path._bondMtuOverride = 0;
 			path._givenLinkSpeed = 0;
 			path._relativeQuality = 0;
 		}
@@ -310,7 +311,8 @@ bool Bond::setMtuByTuple(uint16_t mtu, const std::string& interfaceName, const I
 		if (_paths[i].p) {
 			SharedPtr<Link> sl = getLink(_paths[i].p);
 			if (sl && sl->ifname() == interfaceName && _paths[i].p->address().ipsEqual(remote)) {
-				_paths[i].p->_mtu = mtu;
+				_paths[i].p->_bondMtuOverride = mtu;
+				_paths[i].p->_mtu = mtu ? mtu : sl->mtu();
 				found = true;
 			}
 		}
@@ -1496,7 +1498,7 @@ void Bond::estimatePathQuality(int64_t now)
 			if (link) {
 				const uint32_t linkSpeed = link->capacity();
 				_paths[i].p->_givenLinkSpeed = linkSpeed;
-				_paths[i].p->_mtu = link->mtu() ? link->mtu() : _paths[i].p->_mtu;
+				_paths[i].p->_mtu = _paths[i].p->_bondMtuOverride ? _paths[i].p->_bondMtuOverride : link->mtu();
 				_paths[i].p->_assignedFlowCount = _paths[i].assignedFlowCount;
 				maxObservedLinkCap = linkSpeed > maxObservedLinkCap ? linkSpeed : maxObservedLinkCap;
 			}

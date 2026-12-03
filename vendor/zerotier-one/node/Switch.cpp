@@ -620,8 +620,9 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 
 void Switch::aqm_enqueue(void* tPtr, const SharedPtr<Network>& network, Packet& packet, const bool encrypt, const int qosBucket, const uint64_t nwid, const int32_t flowId)
 {
+	const auto authorization = network->frameAuthorization();
 	if (! network->qosEnabled()) {
-		send(tPtr, packet, encrypt, nwid, flowId);
+		send(tPtr, packet, encrypt, nwid, flowId, authorization);
 		return;
 	}
 	NetworkQoSControlBlock* nqcb = _netQueueControlBlock[network->id()];
@@ -644,7 +645,7 @@ void Switch::aqm_enqueue(void* tPtr, const SharedPtr<Network>& network, Packet& 
 	// Enqueue packet and move queue to appropriate list
 
 	const Address dest(packet.destination());
-	TXQueueEntry* txEntry = new TXQueueEntry(dest, nwid, RR->node->now(), packet, encrypt, flowId);
+	TXQueueEntry* txEntry = new TXQueueEntry(dest, nwid, RR->node->now(), packet, encrypt, flowId, authorization);
 
 	ManagedQueue* selectedQueue = nullptr;
 	for (size_t i = 0; i < ZT_AQM_NUM_BUCKETS; i++) {
@@ -824,7 +825,8 @@ void Switch::aqm_dequeue(void* tPtr)
 					queueAtFrontOfList->byteCredit -= len;
 					// Send the packet!
 					queueAtFrontOfList->q.pop_front();
-					send(tPtr, entryToEmit->packet, entryToEmit->encrypt, entryToEmit->nwid, entryToEmit->flowId);
+					send(tPtr, entryToEmit->packet, entryToEmit->encrypt, entryToEmit->nwid, entryToEmit->flowId, entryToEmit->authorization);
+					delete entryToEmit;
 					(*nqcb).second->_currEnqueuedPackets--;
 				}
 				if (queueAtFrontOfList) {
@@ -857,7 +859,8 @@ void Switch::aqm_dequeue(void* tPtr)
 					queueAtFrontOfList->byteLength -= len;
 					queueAtFrontOfList->byteCredit -= len;
 					queueAtFrontOfList->q.pop_front();
-					send(tPtr, entryToEmit->packet, entryToEmit->encrypt, entryToEmit->nwid, entryToEmit->flowId);
+					send(tPtr, entryToEmit->packet, entryToEmit->encrypt, entryToEmit->nwid, entryToEmit->flowId, entryToEmit->authorization);
+					delete entryToEmit;
 					(*nqcb).second->_currEnqueuedPackets--;
 				}
 				if (queueAtFrontOfList) {
@@ -873,16 +876,18 @@ void Switch::aqm_dequeue(void* tPtr)
 
 void Switch::removeNetworkQoSControlBlock(uint64_t nwid)
 {
-	NetworkQoSControlBlock* nq = _netQueueControlBlock[nwid];
-	if (nq) {
-		_netQueueControlBlock.erase(nwid);
-		delete nq;
-		nq = NULL;
+	const auto entry = _netQueueControlBlock.find(nwid);
+	if (entry != _netQueueControlBlock.end()) {
+		delete entry->second;
+		_netQueueControlBlock.erase(entry);
 	}
 }
 
-void Switch::send(void* tPtr, Packet& packet, const bool encrypt, const uint64_t nwid, const int32_t flowId)
+void Switch::send(void* tPtr, Packet& packet, bool encrypt, uint64_t nwid, int32_t flowId, const FrameAuthorization& authorization)
 {
+	if ((packet.verb() == Packet::VERB_FRAME || packet.verb() == Packet::VERB_EXT_FRAME || packet.verb() == Packet::VERB_MULTICAST_FRAME) && ! authorization.valid()) {
+		return;
+	}
 	const Address dest(packet.destination());
 	if (dest == RR->identity.address()) {
 		return;
@@ -894,7 +899,7 @@ void Switch::send(void* tPtr, Packet& packet, const bool encrypt, const uint64_t
 			if (_txQueue.size() >= ZT_TX_QUEUE_SIZE) {
 				_txQueue.pop_front();
 			}
-			_txQueue.push_back(TXQueueEntry(dest, nwid, RR->node->now(), packet, encrypt, flowId));
+			_txQueue.push_back(TXQueueEntry(dest, nwid, RR->node->now(), packet, encrypt, flowId, authorization));
 		}
 		if (! RR->topology->getPeer(tPtr, dest)) {
 			requestWhois(tPtr, RR->node->now(), dest);
@@ -948,14 +953,10 @@ void Switch::doAnythingWaitingForPeer(void* tPtr, const SharedPtr<Peer>& peer)
 
 	{
 		Mutex::Lock _l(_txQueue_m);
-		for (std::list<TXQueueEntry>::iterator txi(_txQueue.begin()); txi != _txQueue.end();) {
-			if (txi->dest == peer->address()) {
-				if (_trySend(tPtr, txi->packet, txi->encrypt, txi->nwid, txi->flowId)) {
-					_txQueue.erase(txi++);
-				}
-				else {
-					++txi;
-				}
+		for (auto txi = _txQueue.begin(); txi != _txQueue.end();) {
+			if (! txi->isAuthorized() || (now - txi->creationTime) > ZT_TRANSMIT_QUEUE_TIMEOUT
+				|| (txi->dest == peer->address() && _trySend(tPtr, txi->packet, txi->encrypt, txi->nwid, txi->flowId))) {
+				txi = _txQueue.erase(txi);
 			}
 			else {
 				++txi;
@@ -977,10 +978,8 @@ unsigned long Switch::doTimerTasks(void* tPtr, int64_t now)
 		Mutex::Lock _l(_txQueue_m);
 
 		for (std::list<TXQueueEntry>::iterator txi(_txQueue.begin()); txi != _txQueue.end();) {
-			if (_trySend(tPtr, txi->packet, txi->encrypt, 0, txi->flowId)) {
-				_txQueue.erase(txi++);
-			}
-			else if ((now - txi->creationTime) > ZT_TRANSMIT_QUEUE_TIMEOUT) {
+			if (! txi->isAuthorized() || (now - txi->creationTime) > ZT_TRANSMIT_QUEUE_TIMEOUT
+				|| _trySend(tPtr, txi->packet, txi->encrypt, txi->nwid, txi->flowId)) {
 				_txQueue.erase(txi++);
 			}
 			else {

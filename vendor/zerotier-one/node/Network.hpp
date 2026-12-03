@@ -15,6 +15,7 @@
 #include "CertificateOfMembership.hpp"
 #include "Constants.hpp"
 #include "Dictionary.hpp"
+#include "FrameAuthorization.hpp"
 #include "Hashtable.hpp"
 #include "MAC.hpp"
 #include "Membership.hpp"
@@ -73,7 +74,8 @@ class Network {
 	 * @param uptr Arbitrary pointer used by externally-facing API (for user use)
 	 * @param nconf Network config, if known
 	 */
-	Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void* uptr, const NetworkConfig* nconf);
+	Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void* uptr);
+	void start(void* tPtr);
 
 	~Network();
 
@@ -107,6 +109,9 @@ class Network {
 		Mutex::Lock _l(_lock);
 		return _permitsFrames();
 	}
+
+	FrameAuthorization frameAuthorization() const { return { _frameEpoch, _frameEpoch->load() }; }
+	uint64_t snapshotRevision() const { Mutex::Lock lock(_lock); return _snapshotRevision; }
 	inline const NetworkConfig& config() const
 	{
 		return _config;
@@ -227,7 +232,7 @@ class Network {
 	 * @param saveToDisk Save to disk? Used during loading, should usually be true otherwise.
 	 * @return 0 == bad, 1 == accepted but duplicate/unchanged, 2 == accepted and new
 	 */
-	int setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveToDisk);
+	int setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveToDisk, bool notify = true);
 
 	/**
 	 * Set netconf failure to 'access denied' -- called in IncomingPacket when controller reports this
@@ -446,6 +451,7 @@ class Network {
 	ZT_VirtualNetworkStatus _status() const;
 	void _externalConfig(ZT_VirtualNetworkConfig* ec) const;   // assumes _lock is locked
 	bool _permitsFrames() const { return ! _destroyed && _status() == ZT_NETWORK_STATUS_OK; }
+	void _newFrameEpoch(bool authorized) { _frameEpoch->store(((_frameEpoch->load() + 2) & ~uint64_t(1)) | (authorized ? 1 : 0)); }
 	void _sendUpdatesToMembers(void* tPtr, const MulticastGroup* const newMulticastGroup);
 	void _announceMulticastGroupsTo(void* tPtr, const Address& peer, const std::vector<MulticastGroup>& allMulticastGroups);
 	std::vector<MulticastGroup> _allMulticastGroups() const;
@@ -459,6 +465,7 @@ class Network {
 	uint64_t _lastAnnouncedMulticastGroupsUpstream;
 	MAC _mac;	// local MAC address
 	bool _portInitialized;
+	const std::shared_ptr<std::atomic<uint64_t>> _frameEpoch = std::make_shared<std::atomic<uint64_t>>(0);
 
 	std::vector<MulticastGroup> _myMulticastGroups;					// multicast groups that we belong to (according to tap)
 	Hashtable<MulticastGroup, uint64_t> _multicastGroupsBehindMe;	// multicast groups that seem to be behind us and when we last saw them (if we are a bridge)
@@ -477,7 +484,8 @@ class Network {
 	};
 	_IncomingConfigChunk _incomingConfigChunks[ZT_NETWORK_MAX_INCOMING_UPDATES];
 
-	bool _destroyed;
+	std::atomic<bool> _destroyed;
+	uint64_t _snapshotRevision = 1;
 
 	NetconfFailure _netconfFailure;
 	bool _netconfFailurePersisted;

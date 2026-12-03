@@ -144,6 +144,10 @@ void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& networ
 {
 	unsigned long idxbuf[4096];
 	unsigned long* indexes = idxbuf;
+	const auto authorization = network->frameAuthorization();
+	if (! authorization.valid()) {
+		return;
+	}
 
 	// If we're in hub-and-spoke designated multicast replication mode, see if we
 	// have a multicast replicator active. If so, pick the best and send it
@@ -184,7 +188,9 @@ void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& networ
 					outp.compress();
 					outp.armor(bestMulticastReplicator->key(), true, false, bestMulticastReplicator->aesKeysIfSupported(), bestMulticastReplicator->identity());
 					Metrics::pkt_multicast_frame_out++;
-					bestMulticastReplicatorPath->send(RR, tPtr, outp.data(), outp.size(), now);
+					if (authorization.valid()) {
+						bestMulticastReplicatorPath->send(RR, tPtr, outp.data(), outp.size(), now);
+					}
 					return;
 				}
 			}
@@ -225,6 +231,7 @@ void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& networ
 				RR,
 				now,
 				network->id(),
+				authorization,
 				false,
 				limit,
 				1,	 // we'll still gather a little from peers to keep multicast list fresh
@@ -313,7 +320,7 @@ void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& networ
 			gs.txQueue.push_back(OutboundMulticast());
 			OutboundMulticast& out = gs.txQueue.back();
 
-			out.init(RR, now, network->id(), false, limit, gatherLimit, src, mg, etherType, data, len);
+			out.init(RR, now, network->id(), authorization, false, limit, gatherLimit, src, mg, etherType, data, len);
 
 			if (origin) {
 				out.logAsSent(origin);

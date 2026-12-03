@@ -21,6 +21,7 @@ void OutboundMulticast::init(
 	const RuntimeEnvironment* RR,
 	uint64_t timestamp,
 	uint64_t nwid,
+	const FrameAuthorization& authorization,
 	bool disableCompression,
 	unsigned int limit,
 	unsigned int gatherLimit,
@@ -34,6 +35,7 @@ void OutboundMulticast::init(
 
 	_timestamp = timestamp;
 	_nwid = nwid;
+	_authorization = authorization;
 	if (src) {
 		_macSrc = src;
 		flags |= 0x04;
@@ -73,6 +75,9 @@ void OutboundMulticast::init(
 
 void OutboundMulticast::sendOnly(const RuntimeEnvironment* RR, void* tPtr, const Address& toAddr)
 {
+	if (! _authorization.valid()) {
+		return;
+	}
 	const SharedPtr<Network> nw(RR->node->network(_nwid));
 	uint8_t QoSBucket = 255;   // Dummy value
 	if ((nw) && (nw->filterOutgoingPacket(tPtr, true, RR->identity.address(), toAddr, _macSrc, _macDest, _frameData, _frameLen, _etherType, 0, QoSBucket))) {
@@ -81,7 +86,7 @@ void OutboundMulticast::sendOnly(const RuntimeEnvironment* RR, void* tPtr, const
 		_packet.setDestination(toAddr);
 		RR->node->expectReplyTo(_packet.packetId());
 		_tmp = _packet;
-		RR->sw->send(tPtr, _tmp, true, _nwid, ZT_QOS_NO_FLOW);
+		RR->sw->send(tPtr, _tmp, true, _nwid, ZT_QOS_NO_FLOW, _authorization);
 	}
 }
 

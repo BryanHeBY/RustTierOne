@@ -171,7 +171,7 @@ class Switch {
 	 * @param encrypt Encrypt packet payload? (always true except for HELLO)
 	 * @param nwid Network ID to which this packet is related or 0 if none
 	 */
-	void send(void* tPtr, Packet& packet, const bool encrypt, const uint64_t nwid, const int32_t flowId /* = ZT_QOS_NO_FLOW*/);
+	void send(void* tPtr, Packet& packet, bool encrypt, uint64_t nwid, int32_t flowId, const FrameAuthorization& authorization = {});
 
 	/**
 	 * Request WHOIS on a given address
@@ -261,7 +261,8 @@ class Switch {
 		TXQueueEntry()
 		{
 		}
-		TXQueueEntry(Address d, uint64_t nwid, uint64_t ct, const Packet& p, bool enc, int32_t fid) : dest(d), nwid(nwid), creationTime(ct), packet(p), encrypt(enc), flowId(fid)
+		TXQueueEntry(Address d, uint64_t nwid, uint64_t ct, const Packet& p, bool enc, int32_t fid, const FrameAuthorization& authorization)
+			: dest(d), nwid(nwid), creationTime(ct), packet(p), encrypt(enc), flowId(fid), authorization(authorization)
 		{
 		}
 
@@ -271,6 +272,8 @@ class Switch {
 		Packet packet;	 // unencrypted/unMAC'd packet -- this is done at send time
 		bool encrypt;
 		int32_t flowId;
+		FrameAuthorization authorization;
+		bool isAuthorized() const { return ! authorization.current || authorization.valid(); }
 	};
 	std::list<TXQueueEntry> _txQueue;
 	Mutex _txQueue_m;

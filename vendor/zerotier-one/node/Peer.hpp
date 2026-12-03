@@ -558,7 +558,7 @@ class Peer {
 		}
 	}
 
-	template <unsigned int C> inline static SharedPtr<Peer> deserializeFromCache(int64_t now, void* tPtr, Buffer<C>& b, const RuntimeEnvironment* renv)
+	template <unsigned int C> inline static SharedPtr<Peer> deserializeFromCache(int64_t now, void* tPtr, Buffer<C>& b, const RuntimeEnvironment* renv, const Address& expected)
 	{
 		try {
 			unsigned int ptr = 0;
@@ -568,7 +568,7 @@ class Peer {
 
 			Identity id;
 			ptr += id.deserialize(b, ptr);
-			if (! id) {
+			if (! id || id.address() != expected) {
 				return SharedPtr<Peer>();
 			}
 
@@ -728,7 +728,7 @@ class Peer {
 	SharedPtr<Bond> _bond;
 
 #ifndef ZT_NO_PEER_METRICS
-	prometheus::Histogram<uint64_t>& _peer_latency;
+	std::shared_ptr<prometheus::Histogram<uint64_t>> _peer_latency;
 	prometheus::simpleapi::gauge_metric_t _alive_path_count;
 	prometheus::simpleapi::gauge_metric_t _dead_path_count;
 	prometheus::simpleapi::counter_metric_t _incoming_packet;

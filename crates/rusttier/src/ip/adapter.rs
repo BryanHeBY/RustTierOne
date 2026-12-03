@@ -512,6 +512,7 @@ impl Adapter {
 
     async fn resolved(&mut self, address: IpAddr, local: Mac, remote: Mac, port: &FramePort) {
         if self.neighbors.len() >= NEIGHBOR_CAPACITY
+            && !self.neighbors.contains_key(&address)
             && let Some(oldest) = self
                 .neighbors
                 .iter()

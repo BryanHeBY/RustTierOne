@@ -9,7 +9,7 @@ use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
@@ -241,29 +241,36 @@ async fn drive(
     memberships: watch::Sender<BTreeSet<u64>>,
     retired_ports: Arc<Notify>,
 ) -> Result<(), RuntimeError> {
-    let mut deadline = unix_ms()?;
+    let mut clock = CoreClock {
+        wall: unix_ms()?,
+        tick: Instant::now(),
+    };
+    let mut deadline = clock.wall;
     let mut buffer = vec![0; DATAGRAM_BUFFER];
     let mut multicast = MulticastOwnersByNetwork::new();
 
     loop {
-        let now = unix_ms()?;
+        let now = clock.now()?;
         if now >= deadline {
             deadline = node.background_tasks(now)?;
             // A controller can change status without a port config callback.
-            ports.refresh(|network| node.network(network));
+            ports.refresh(
+                |network| node.network_snapshot_revision(network),
+                |network| node.network(network),
+            );
         }
-        let delay = Duration::from_millis(deadline.saturating_sub(now).max(0) as u64);
+        let delay = Duration::from_millis(deadline.saturating_sub(now).clamp(0, 1000) as u64);
         tokio::select! {
             request = requests.recv() => {
                 let Some(request) = request else { return Ok(()) };
-                handle_command(request, &mut node, &ports, &memberships, &mut multicast, &retired_ports, &mut deadline)?;
+                handle_command(request, &mut node, &ports, &memberships, &mut multicast, &retired_ports, (clock.now()?, &mut deadline))?;
             }
             packet = transport.receive(&mut buffer) => {
                 let packet = packet?;
                 let payload = buffer
                     .get(..packet.length)
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad wire packet length"))?;
-                node.receive_wire(unix_ms()?, packet.socket, packet.remote, payload, &mut deadline)?;
+                node.receive_wire(clock.now()?, packet.socket, packet.remote, payload, &mut deadline)?;
             }
             _ = retired_ports.notified() => reap_closed_ports(&mut node, &ports, &mut multicast)?,
             _ = tokio::time::sleep(delay) => {}
@@ -278,7 +285,7 @@ fn handle_command(
     memberships: &watch::Sender<BTreeSet<u64>>,
     multicast: &mut MulticastOwnersByNetwork,
     retired_ports: &Arc<Notify>,
-    deadline: &mut i64,
+    (now, deadline): (i64, &mut i64),
 ) -> Result<(), RuntimeError> {
     match request {
         Command::Online(reply) => {
@@ -296,7 +303,6 @@ fn handle_command(
             require_all,
             reply,
         } => {
-            let now = unix_ms()?;
             let result = node
                 .replace_local_endpoints(&endpoints, require_all)
                 .and_then(|()| node.refresh_wire_paths(&retired, &endpoints, now));
@@ -416,7 +422,7 @@ fn handle_command(
                     limit_to_mtu.then_some(frame.payload.len()),
                 )
                 .and_then(|()| {
-                    node.send_frame(unix_ms()?, network, frame.as_borrowed(), deadline)
+                    node.send_frame(now, network, frame.as_borrowed(), deadline)
                         .map_err(Into::into)
                 });
             let _ = reply.send(result);
@@ -489,4 +495,43 @@ pub(super) fn unix_ms() -> io::Result<i64> {
         .as_millis()
         .try_into()
         .map_err(io::Error::other)
+}
+
+struct CoreClock {
+    wall: i64,
+    tick: Instant,
+}
+
+impl CoreClock {
+    fn now(&mut self) -> io::Result<i64> {
+        Ok(self.sample(unix_ms()?, Instant::now()))
+    }
+
+    fn sample(&mut self, wall: i64, tick: Instant) -> i64 {
+        let elapsed = tick
+            .duration_since(self.tick)
+            .as_millis()
+            .try_into()
+            .unwrap_or(i64::MAX);
+        self.wall = wall.max(self.wall.saturating_add(elapsed));
+        // Account for sub-millisecond portions on busy owner loops.
+        self.tick += Duration::from_millis(elapsed as u64);
+        self.wall
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_clock_advances_during_realtime_rollback() {
+    let start = Instant::now();
+    let mut clock = CoreClock {
+        wall: 50_000,
+        tick: start,
+    };
+    assert_eq!(clock.sample(100, start + Duration::from_millis(25)), 50_025);
+    assert_eq!(clock.sample(200, start + Duration::from_millis(50)), 50_050);
+    assert_eq!(
+        clock.sample(70_000, start + Duration::from_millis(100)),
+        70_000
+    );
 }

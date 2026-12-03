@@ -18,6 +18,8 @@ Inbound trusted paths require a matching nonzero trust ID. An MTU-only physical 
 
 A controller denial, authentication challenge, or network-not-found response replaces the last authorized configuration with a remembered-membership marker. On restart the core restores the blocked status and requests a fresh configuration or challenge. Other cached network configurations continue to support offline startup.
 
+Locally originated network frames retain their authorization epoch through multicast and transmit queues. Revocation, configuration replacement, and leave invalidate the old epoch without dropping queued node control packets. Network port callbacks run after releasing the network and membership table locks. Membership state is retired before a concurrent join can publish a replacement.
+
 Node startup requires a private key in `identity.secret` and returns `ZT_RUSTTIER_RESULT_FATAL_ERROR_INVALID_IDENTITY` for an invalid saved identity. The native constructor reports invalid state without C++ exception unwinding, and the C entry point destroys any partially initialized node before returning the error. Validation derives both public key components from the private key when present. The core repairs a missing or mismatched public identity record from the validated private identity, comparing the complete record length and contents.
 
 If a runtime component fails during startup, the core destroys the components already constructed in reverse order and frees the original allocation.

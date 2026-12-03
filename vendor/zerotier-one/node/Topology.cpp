@@ -112,7 +112,7 @@ SharedPtr<Peer> Topology::getPeer(void* tPtr, const Address& zta)
 			if (ap) {
 				return *ap;
 			}
-			const auto cached = Peer::deserializeFromCache(RR->node->now(), tPtr, buf, RR);
+			const auto cached = Peer::deserializeFromCache(RR->node->now(), tPtr, buf, RR, zta);
 			if (cached) {
 				_peers[zta] = cached;
 			}

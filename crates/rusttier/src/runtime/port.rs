@@ -6,7 +6,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
 use std::rc::Rc;
@@ -334,6 +334,7 @@ struct PortBinding {
     token: Arc<PortToken>,
     frames: mpsc::Sender<AuthorizedPacket<OwnedFrame>>,
     configuration: watch::Sender<Option<NetworkConfig>>,
+    revision: Cell<Option<u64>>,
 }
 
 impl PortBinding {
@@ -377,9 +378,20 @@ impl PortRegistry {
         }
     }
 
-    pub(super) fn refresh(&self, config: impl Fn(u64) -> Option<NetworkConfig>) {
+    pub(super) fn refresh(
+        &self,
+        revision: impl Fn(u64) -> u64,
+        config: impl Fn(u64) -> Option<NetworkConfig>,
+    ) {
         for (&network, port) in self.0.borrow().iter() {
-            update_configuration(port, config(network));
+            let next = revision(network);
+            if port.revision.get() != Some(next) {
+                let snapshot = (next != 0).then(|| config(network)).flatten();
+                if snapshot.is_some() || next == 0 {
+                    port.revision.set(Some(next));
+                }
+                update_configuration(port, snapshot);
+            }
         }
     }
 
@@ -425,6 +437,7 @@ impl PortRegistry {
         ports.insert(
             network,
             PortBinding {
+                revision: Cell::default(),
                 token: token.clone(),
                 frames: frames_tx,
                 configuration: config_tx,

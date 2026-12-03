@@ -50,6 +50,13 @@ namespace prometheus {
         return CustomWrapper(family_, family_->Add(labels));
       }
 
+      CustomWrapper AddScoped(const typename CustomWrapper::Family::Labels& labels) {
+        auto handle = family_->AddScoped(labels);
+        CustomWrapper metric(family_, *handle);
+        metric.scope_ = std::move(handle);
+        return metric;
+      }
+
     };
 
 
@@ -64,6 +71,7 @@ namespace prometheus {
 
       Family*  family_ { nullptr };
       Metric*  metric_ { nullptr };
+      std::shared_ptr<Metric> scope_;
 
       friend family_wrapper_t<counter_metric_t>;
       counter_metric_t(typename Metric::Family* family, Metric& metric)
@@ -100,6 +108,7 @@ namespace prometheus {
 
       Family*  family_ { nullptr };
       Metric*  metric_ { nullptr };
+      std::shared_ptr<Metric> scope_;
 
       friend family_wrapper_t<gauge_metric_t>;
       gauge_metric_t(typename Metric::Family* family, Metric& metric)

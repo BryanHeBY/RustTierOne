@@ -478,6 +478,11 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    pub(crate) fn network_snapshot_revision(&self, network: u64) -> u64 {
+        // SAFETY: The handle is live and the owning thread serializes native queries.
+        unsafe { ffi::ZT_RustTier_networkSnapshotRevision(self.raw.as_ptr(), network) }
+    }
+
     /// Copy the current configuration for one joined network, if known.
     pub fn network(&self, network: u64) -> Option<NetworkConfig> {
         // SAFETY: The query returns either null or an owned native allocation
