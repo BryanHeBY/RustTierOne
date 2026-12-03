@@ -191,7 +191,7 @@ impl Interfaces {
                         true
                     };
                     if recovery.poll(now, online, resumed)
-                        && !self.bindings.read().unwrap().is_empty()
+                        && !self.bindings.read().unwrap().entries().is_empty()
                     {
                         recovery.defer(now);
                         result = self.rotate_secondary();
@@ -310,6 +310,7 @@ impl Interfaces {
                 let index = route.if_index()?;
                 let preferred = route.pref_source();
                 let (site, socket_id) = bindings
+                    .entries()
                     .iter()
                     .filter_map(|(binding, socket)| {
                         let site = &binding.site;
@@ -348,6 +349,7 @@ impl Interfaces {
         self.bindings
             .read()
             .unwrap()
+            .entries()
             .keys()
             .map(|binding| SocketAddr::new(binding.site.address, binding.port))
             .collect::<BTreeSet<_>>()
@@ -359,19 +361,19 @@ impl Interfaces {
         self.bindings
             .read()
             .unwrap()
+            .entries()
             .values()
             .map(|binding| binding.id)
             .collect()
     }
 
     async fn invalidate(&self, changes: &interfaces::Changes) {
-        let retired: Vec<_> = self
-            .bindings
-            .write()
-            .unwrap()
-            .extract_if(|binding, _| changes.invalidates(&binding.site))
-            .map(|(_, socket)| socket)
-            .collect();
+        let retired: Vec<_> = self.bindings.write().unwrap().edit(|bindings| {
+            bindings
+                .extract_if(|binding, _| changes.invalidates(&binding.site))
+                .map(|(_, socket)| socket)
+                .collect()
+        });
         for mut socket in retired {
             socket.reader.abort();
             let _ = (&mut socket.reader).await;
@@ -380,79 +382,80 @@ impl Interfaces {
 
     fn refresh(&mut self, ports: Ports, forced: bool, strict: bool) -> io::Result<()> {
         if forced {
-            self.bindings.write().unwrap().clear();
+            self.bindings.write().unwrap().edit(HashMap::clear);
             return Ok(());
         }
         let candidates = self.underlay.bindings()?;
-        let mut bindings = self.bindings.write().unwrap();
-        bindings.retain(|_, socket| !socket.reader.is_finished());
-        // Stage replacements before retiring any usable sockets. A failed strict
-        // rebind must leave the previous bindings available to the node.
-        let mut staged = HashMap::new();
-        let mut failures = HashMap::new();
-        for binding in candidates.iter().flat_map(|site| {
-            ports.all().map(move |port| SocketBinding {
-                site: site.clone(),
-                port,
-            })
-        }) {
-            if bindings.contains_key(&binding) || staged.contains_key(&binding) {
-                continue;
-            }
-            match bind_socket(&binding.site, binding.port) {
-                Ok(socket) => {
-                    staged.insert(binding, socket);
+        self.bindings.write().unwrap().edit(|bindings| {
+            bindings.retain(|_, socket| !socket.reader.is_finished());
+            // Stage replacements before retiring any usable sockets. A failed strict
+            // rebind must leave the previous bindings available to the node.
+            let mut staged = HashMap::new();
+            let mut failures = HashMap::new();
+            for binding in candidates.iter().flat_map(|site| {
+                ports.all().map(move |port| SocketBinding {
+                    site: site.clone(),
+                    port,
+                })
+            }) {
+                if bindings.contains_key(&binding) || staged.contains_key(&binding) {
+                    continue;
                 }
-                Err(error) => {
-                    failures.insert(
-                        binding.port,
-                        io::Error::new(
-                            error.kind(),
-                            format!(
-                                "could not bind {} on {}: {error}",
-                                SocketAddr::new(binding.site.address, binding.port),
-                                binding.site.name,
+                match bind_socket(&binding.site, binding.port) {
+                    Ok(socket) => {
+                        staged.insert(binding, socket);
+                    }
+                    Err(error) => {
+                        failures.insert(
+                            binding.port,
+                            io::Error::new(
+                                error.kind(),
+                                format!(
+                                    "could not bind {} on {}: {error}",
+                                    SocketAddr::new(binding.site.address, binding.port),
+                                    binding.site.name,
+                                ),
                             ),
-                        ),
-                    );
+                        );
+                    }
                 }
             }
-        }
-        let would_listen = |port| {
-            staged
-                .keys()
-                .chain(bindings.keys())
-                .any(|binding| binding.port == port && candidates.contains(&binding.site))
-        };
-        if strict {
-            for port in ports.all() {
-                if !would_listen(port)
-                    && let Some(error) = failures.remove(&port)
-                {
-                    return Err(error);
+            let would_listen = |port| {
+                staged
+                    .keys()
+                    .chain(bindings.keys())
+                    .any(|binding| binding.port == port && candidates.contains(&binding.site))
+            };
+            if strict {
+                for port in ports.all() {
+                    if !would_listen(port)
+                        && let Some(error) = failures.remove(&port)
+                    {
+                        return Err(error);
+                    }
                 }
             }
-        }
-        bindings.retain(|binding, _| {
-            candidates.contains(&binding.site) && ports.all().any(|port| port == binding.port)
-        });
-        for (binding, socket) in staged {
-            let socket = Arc::new(socket);
-            let id = self.next_socket;
-            self.next_socket += 1;
-            let reader = tokio::spawn(read_socket(
-                socket.clone(),
-                id,
-                self.incoming.clone(),
-                self.traffic.clone(),
-            ));
-            bindings.insert(binding, BoundSocket { id, socket, reader });
-        }
-        if !bindings.keys().any(|binding| binding.port == ports.primary)
-            && let Some(error) = failures.remove(&ports.primary)
-        {
-            return Err(error);
-        }
-        Ok(())
+            bindings.retain(|binding, _| {
+                candidates.contains(&binding.site) && ports.all().any(|port| port == binding.port)
+            });
+            for (binding, socket) in staged {
+                let socket = Arc::new(socket);
+                let id = self.next_socket;
+                self.next_socket += 1;
+                let reader = tokio::spawn(read_socket(
+                    socket.clone(),
+                    id,
+                    self.incoming.clone(),
+                    self.traffic.clone(),
+                ));
+                bindings.insert(binding, BoundSocket { id, socket, reader });
+            }
+            if !bindings.keys().any(|binding| binding.port == ports.primary)
+                && let Some(error) = failures.remove(&ports.primary)
+            {
+                return Err(error);
+            }
+            Ok(())
+        })
     }
 }

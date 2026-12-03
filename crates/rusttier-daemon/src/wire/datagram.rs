@@ -38,12 +38,65 @@ impl Drop for BoundSocket {
 }
 
 pub(super) struct Datagram {
-    pub(super) id: i64,
-    pub(super) remote: SocketAddr,
-    pub(super) data: Vec<u8>,
+    id: i64,
+    remote: SocketAddr,
+    data: Vec<u8>,
+    length: usize,
+    recycle: Option<mpsc::Sender<Vec<u8>>>,
 }
 
-pub(super) type Bindings = Arc<RwLock<HashMap<SocketBinding, BoundSocket>>>;
+impl Datagram {
+    pub(super) fn owned(id: i64, remote: SocketAddr, data: Vec<u8>) -> Self {
+        Self {
+            id,
+            remote,
+            length: data.len(),
+            data,
+            recycle: None,
+        }
+    }
+}
+
+impl Drop for Datagram {
+    fn drop(&mut self) {
+        if let Some(recycle) = &self.recycle {
+            let _ = recycle.try_send(std::mem::take(&mut self.data));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SocketTable {
+    entries: HashMap<SocketBinding, BoundSocket>,
+    by_id: HashMap<i64, SocketBinding>,
+}
+
+impl SocketTable {
+    pub(super) fn entries(&self) -> &HashMap<SocketBinding, BoundSocket> {
+        &self.entries
+    }
+
+    /// Publish the identity index together with the binding changes under the same write lock.
+    pub(super) fn edit<T>(
+        &mut self,
+        edit: impl FnOnce(&mut HashMap<SocketBinding, BoundSocket>) -> T,
+    ) -> T {
+        let result = edit(&mut self.entries);
+        self.by_id.clear();
+        self.by_id.extend(
+            self.entries
+                .iter()
+                .map(|(binding, socket)| (socket.id, binding.clone())),
+        );
+        result
+    }
+
+    fn by_id(&self, id: i64) -> Option<(&SocketBinding, &BoundSocket)> {
+        self.entries.get_key_value(self.by_id.get(&id)?)
+    }
+}
+
+pub(super) type Bindings = Arc<RwLock<SocketTable>>;
 
 pub struct LinuxTransport {
     pub(super) incoming: Mutex<mpsc::Receiver<Datagram>>,
@@ -87,17 +140,34 @@ pub(super) async fn read_socket(
     incoming: mpsc::Sender<Datagram>,
     traffic: Arc<Traffic>,
 ) {
-    let mut buffer = vec![0; 65_536];
+    const DATAGRAM_SIZE: usize = 65_536;
+    const SPARES: usize = 2;
+    let (recycle, mut returned) = mpsc::channel(SPARES);
+    let mut allocated = 0;
+    let mut buffer = vec![0; DATAGRAM_SIZE];
     while let Ok((length, remote)) = receive_udp(&socket, &mut buffer).await {
         traffic
             .udp_received
             .fetch_add(length as u64, Ordering::Relaxed);
         if let Ok(slot) = incoming.try_reserve() {
-            slot.send(Datagram {
-                id,
-                remote,
-                data: buffer[..length].to_vec(),
+            let spare = returned.try_recv().ok().or_else(|| {
+                (allocated < SPARES).then(|| {
+                    allocated += 1;
+                    vec![0; DATAGRAM_SIZE]
+                })
             });
+            let datagram = match spare {
+                Some(spare) => Datagram {
+                    id,
+                    remote,
+                    length,
+                    data: std::mem::replace(&mut buffer, spare),
+                    recycle: Some(recycle.clone()),
+                },
+                // Bound the number of full-size buffers per socket when the queue backs up.
+                None => Datagram::owned(id, remote, buffer[..length].to_vec()),
+            };
+            slot.send(datagram);
         }
     }
 }
@@ -105,7 +175,10 @@ pub(super) async fn read_socket(
 impl WireTransport for LinuxTransport {
     async fn receive(&self, buffer: &mut [u8]) -> io::Result<IncomingPacket> {
         let mut incoming = self.incoming.lock().await;
-        while let Some(Datagram { id, remote, data }) = incoming.recv().await {
+        while let Some(datagram) = incoming.recv().await {
+            let Datagram {
+                id, remote, length, ..
+            } = datagram;
             if !self.underlay.policy().allows_address(remote.ip()) {
                 continue;
             }
@@ -119,28 +192,19 @@ impl WireTransport for LinuxTransport {
                     }
                     relay::SOCKET_ID
                 } else {
-                    if relay.forced()
-                        || !self
-                            .bindings
-                            .read()
-                            .unwrap()
-                            .values()
-                            .any(|binding| binding.id == id)
-                    {
+                    if relay.forced() || !self.bindings.read().unwrap().by_id.contains_key(&id) {
                         continue;
                     }
-                    relay.record_direct(remote, data.len());
+                    relay.record_direct(remote, length);
                     id
                 }
             };
-            let dest = buffer
-                .get_mut(..data.len())
-                .ok_or(io::ErrorKind::InvalidData)?;
-            dest.copy_from_slice(&data);
+            let dest = buffer.get_mut(..length).ok_or(io::ErrorKind::InvalidData)?;
+            dest.copy_from_slice(&datagram.data[..length]);
             return Ok(IncomingPacket {
                 socket,
                 remote,
-                length: data.len(),
+                length,
             });
         }
         Err(io::ErrorKind::BrokenPipe.into())
@@ -150,27 +214,33 @@ impl WireTransport for LinuxTransport {
         if !self.underlay.policy().allows_address(packet.remote.ip()) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let (relayed, sockets) = {
+        let (relayed, selected, candidates) = {
             let relay = self.relay.read().unwrap();
             let relayed = relay.enqueue(&packet);
             if relay.forced() {
                 return Ok(());
             }
-            let sockets: Vec<_> = self
-                .bindings
-                .read()
-                .unwrap()
-                .iter()
-                .filter(|(binding, socket)| {
-                    binding.site.address.is_ipv4() == packet.remote.is_ipv4()
-                        && (packet.socket == -1 || socket.id == packet.socket)
-                })
-                .map(|(_, socket)| socket.socket.clone())
-                .collect();
-            (relayed, sockets)
+            let bindings = self.bindings.read().unwrap();
+            let matches_family =
+                |binding: &SocketBinding| binding.site.address.is_ipv4() == packet.remote.is_ipv4();
+            if packet.socket == -1 {
+                let candidates: Vec<_> = bindings
+                    .entries()
+                    .iter()
+                    .filter(|(binding, _)| matches_family(binding))
+                    .map(|(_, socket)| socket.socket.clone())
+                    .collect();
+                (relayed, None, candidates)
+            } else {
+                let selected = bindings
+                    .by_id(packet.socket)
+                    .filter(|(binding, _)| matches_family(binding))
+                    .map(|(_, socket)| socket.socket.clone());
+                (relayed, selected, Vec::new())
+            }
         };
         let mut result = Err(io::ErrorKind::NotConnected.into());
-        for socket in sockets {
+        for socket in selected.into_iter().chain(candidates) {
             let next = packet.send_udp(&socket).await;
             if next.is_ok() {
                 self.traffic
@@ -195,7 +265,7 @@ impl WireTransport for LinuxTransport {
     fn socket_info(&self, socket: u64) -> Option<SocketInfo> {
         let socket = i64::try_from(socket).ok()?;
         let bindings = self.bindings.read().unwrap();
-        let (binding, _) = bindings.iter().find(|(_, bound)| bound.id == socket)?;
+        let (binding, _) = bindings.by_id(socket)?;
         Some(SocketInfo {
             interface: binding.site.name.clone(),
             local_port: binding.port,

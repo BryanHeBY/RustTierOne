@@ -363,11 +363,7 @@ async fn receive(mut reader: impl AsyncRead + Unpin, incoming: &RelayInput) -> i
             continue;
         };
         if let Ok(slot) = incoming.packets.try_reserve() {
-            slot.send(Datagram {
-                id: incoming.id,
-                remote,
-                data: data.to_vec(),
-            });
+            slot.send(Datagram::owned(incoming.id, remote, data.to_vec()));
         }
     }
 }
