@@ -118,7 +118,7 @@ pub async fn run(node: NodeHandle, states: TapStates, policies: NetworkPolicies,
             }
             task = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(Err(error)) = task && !error.is_cancelled() {
-                    eprintln!("rusttierd TAP worker failed: {error}");
+                    eprintln!("rusttier-one TAP worker failed: {error}");
                 }
             }
         }
@@ -140,7 +140,7 @@ async fn serve_network(
         if let Err(error) = result {
             let state = TapState::Failed(error.raw_os_error().unwrap_or(libc::EIO));
             if states.get(network).as_ref() != Some(&state) {
-                eprintln!("rusttierd TAP for {network:016x}: {error}");
+                eprintln!("rusttier-one TAP for {network:016x}: {error}");
             }
             states.set(network, state);
         } else {
@@ -320,7 +320,7 @@ impl Tap {
         let mtu = validate_mtu(config.mtu)?;
         let legacy = states.devicemap.as_deref().and_then(|path| {
             device::legacy_name(path, config.id).unwrap_or_else(|error| {
-                eprintln!("rusttierd could not read {}: {error}", path.display());
+                eprintln!("rusttier-one could not read {}: {error}", path.display());
                 None
             })
         });
@@ -380,7 +380,7 @@ impl Tap {
         let changed = self
             .addresses
             .reconcile(self.interface.index, &self.name, |error| {
-                eprintln!("rusttierd addresses for {}: {error}", self.name);
+                eprintln!("rusttier-one addresses for {}: {error}", self.name);
             })
             .await?;
         if changed {

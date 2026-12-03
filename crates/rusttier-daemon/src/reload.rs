@@ -68,7 +68,7 @@ impl Reload {
                 .map(|error| error.to_string());
             if error != last_error {
                 if let Some(error) = &error {
-                    eprintln!("rusttierd kept the active local.conf settings: {error}");
+                    eprintln!("rusttier-one kept the active local.conf settings: {error}");
                 }
                 last_error = error;
             }

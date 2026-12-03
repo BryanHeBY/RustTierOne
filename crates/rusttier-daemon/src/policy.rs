@@ -237,7 +237,7 @@ impl NetworkPolicies {
             let path = &paths[0];
             let policy = read_policy(path).unwrap_or_else(|error| {
                 eprintln!(
-                    "rusttierd disabled managed settings for {id:016x}: {}: {error}",
+                    "rusttier-one disabled managed settings for {id:016x}: {}: {error}",
                     path.display()
                 );
                 NetworkPolicy {

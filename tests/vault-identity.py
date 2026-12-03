@@ -20,8 +20,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 PATH = "/v1/secret/rusttier/identity"
 TOKEN = "test-vault-token-for-loopback-only"
 CONFIG_TOKEN = "sentinel-token-from-the-local-config"
-DAEMON = Path("target/debug/rusttierd").resolve()
-CLI = Path("target/debug/rusttierctl").resolve()
+DAEMON = Path("target/debug/rusttier-one").resolve()
+CLI = Path("target/debug/rusttier-cli").resolve()
 IDTOOL = Path("target/debug/rusttier-idtool").resolve()
 
 

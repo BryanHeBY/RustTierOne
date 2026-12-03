@@ -70,7 +70,9 @@ impl Listeners {
                 let last_error =
                     (!ipv6_unavailable(&error)).then(|| format!("{listen_v6}: {error}"));
                 if let Some(error) = &last_error {
-                    eprintln!("rusttierd could not listen for IPv6 loopback management: {error}");
+                    eprintln!(
+                        "rusttier-one could not listen for IPv6 loopback management: {error}"
+                    );
                 }
                 (None, last_error)
             }
@@ -109,7 +111,7 @@ impl Listeners {
         let error = v4.err().map(|error| format!("{listen_v4}: {error}")).or(v6);
         if error != self.last_error {
             if let Some(error) = &error {
-                eprintln!("rusttierd could not update a management listener: {error}");
+                eprintln!("rusttier-one could not update a management listener: {error}");
             }
             self.last_error = error;
         }

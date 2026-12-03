@@ -131,7 +131,7 @@ async fn run(mut link: ResolvedLink, mut updates: watch::Receiver<Option<SplitDn
         };
         if error != last_error {
             if let Some(error) = &error {
-                eprintln!("rusttierd DNS for {network:016x}: {error}");
+                eprintln!("rusttier-one DNS for {network:016x}: {error}");
             }
             last_error = error;
         }

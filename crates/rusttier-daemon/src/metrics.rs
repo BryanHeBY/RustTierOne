@@ -95,7 +95,7 @@ pub fn start(
     traffic: Arc<Traffic>,
 ) -> (oneshot::Sender<()>, JoinHandle<()>) {
     if let Err(error) = write_private(&path, b"") {
-        eprintln!("rusttierd could not initialize metrics.prom: {error}");
+        eprintln!("rusttier-one could not initialize metrics.prom: {error}");
     }
     let (stop, stopped) = oneshot::channel();
     (stop, tokio::spawn(run(path, enabled, traffic, stopped)))
@@ -141,8 +141,8 @@ async fn run(
         .await
         {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("rusttierd could not publish metrics: {error}"),
-            Err(error) => eprintln!("rusttierd could not publish metrics: {error}"),
+            Ok(Err(error)) => eprintln!("rusttier-one could not publish metrics: {error}"),
+            Err(error) => eprintln!("rusttier-one could not publish metrics: {error}"),
         }
         if stopping {
             return;

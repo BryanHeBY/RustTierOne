@@ -270,7 +270,7 @@ async fn update_settings(State(control): State<Control>, body: Bytes) -> Result 
 }
 
 fn config_error(error: impl std::fmt::Display) -> StatusCode {
-    eprintln!("rusttierd could not persist local.conf: {error}");
+    eprintln!("rusttier-one could not persist local.conf: {error}");
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
@@ -489,12 +489,12 @@ fn hex_id(id: &str, width: usize) -> std::result::Result<u64, StatusCode> {
 }
 
 fn node_error(error: rusttier::RuntimeError) -> StatusCode {
-    eprintln!("rusttierd control request failed: {error}");
+    eprintln!("rusttier-one control request failed: {error}");
     StatusCode::SERVICE_UNAVAILABLE
 }
 
 fn policy_error(error: std::io::Error) -> StatusCode {
-    eprintln!("rusttierd could not persist network settings: {error}");
+    eprintln!("rusttier-one could not persist network settings: {error}");
     StatusCode::INTERNAL_SERVER_ERROR
 }
 

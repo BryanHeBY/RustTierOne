@@ -17,8 +17,8 @@ use crate::{Options, write_private};
 
 const PID_FILE: &str = "zerotier-one.pid";
 const PORT_FILE: &str = "zerotier-one.port";
-const READY: &str = "rusttierd ready";
-const STARTUP_ERROR: &str = "rusttierd startup failed: ";
+const READY: &str = "rusttier-one ready";
+const STARTUP_ERROR: &str = "rusttier-one startup failed: ";
 const PEER_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const PEER_CACHE_SCAN_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -83,7 +83,7 @@ pub async fn prune_old_peers(cache: &DirectoryStateStore) {
     }
     .await;
     if let Err(error) = result {
-        eprintln!("rusttierd could not prune the peer cache: {error}");
+        eprintln!("rusttier-one could not prune the peer cache: {error}");
     }
 }
 
@@ -229,7 +229,7 @@ impl Startup {
         if let Some(log) = self.log.take() {
             self.report(READY);
             if let Err(error) = redirect(&log, libc::STDOUT_FILENO) {
-                eprintln!("rusttierd could not redirect background output: {error}");
+                eprintln!("rusttier-one could not redirect background output: {error}");
             }
         }
     }

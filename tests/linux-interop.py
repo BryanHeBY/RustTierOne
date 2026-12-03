@@ -350,7 +350,7 @@ def test_planet_updates(directory, args, cleanup, idtool, root, rust, stock, und
     if timestamps != sorted(set(timestamps)):
         raise RuntimeError("the signed Planet revisions do not have increasing timestamps")
 
-    clients = ((rust, args.rusttierd), (stock, args.upstream))
+    clients = ((rust, args.rusttier_one), (stock, args.upstream))
     root_id = initial_key["id"]
 
     def running_on(node, world):
@@ -594,7 +594,7 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
         entry.write_bytes(b"test fixture")
         os.utime(entry, (old, old))
     migrating.rust, migrating.cli = True, rust_cli
-    migrating.start(cleanup, args.rusttierd)
+    migrating.start(cleanup, args.rusttier_one)
     until("migrated daemon with padded token files", lambda: migrating.request("info"))
     if local_http(migrating, "GET", "/status", token="metricstoken.secret", carrier="bearer")[0] != 401:
         raise RuntimeError("the migrated metrics token gained management access")
@@ -644,7 +644,7 @@ def test_state_migration(args, cleanup, root, migrating, stock, stock_cli, moon_
         return link["ifindex"], link["address"], link["mtu"]
 
     original_link = legacy_link()
-    migrating.start(cleanup, args.rusttierd)
+    migrating.start(cleanup, args.rusttier_one)
     migrated_port = restored_port()
     if cased_membership():
         raise RuntimeError("RustTier rejoined the departed membership after restarting")
@@ -839,7 +839,7 @@ def test_managed_scope(args, cleanup, idtool, rust, stock):
     allowlist_policy = ("allowManaged=10.0.0.0/8,192.0.2.0/24,fd71:32::/64,fd71:88::/64,198.18.0.0/16,240.0.0.0/4\n"
                         "allowGlobal=1\nallowDefault=0\nallowDNS=0\n")
 
-    for node, binary in ((rust, args.rusttierd), (stock, args.upstream)):
+    for node, binary in ((rust, args.rusttier_one), (stock, args.upstream)):
         public = node.home / "identity.public"
         secret = node.home / "identity.secret"
         run(idtool, "generate", secret, public)
@@ -1038,7 +1038,7 @@ def test_managed_route_updates(args, cleanup, root, rust, stock, stock_namespace
         root.process = subprocess.Popen([args.managed_route_updates, root.home, root_address, moon_id],
                                         stdout=output, stderr=subprocess.STDOUT)
     cleanup.callback(stop, root.process)
-    for node, executable in ((stock, args.upstream), (rust, args.rusttierd)):
+    for node, executable in ((stock, args.upstream), (rust, args.rusttier_one)):
         node.start(cleanup, executable)
         until(f"{node.label} management API", lambda: node.request("info"))
     stock_tap = stock.join(network)["portDeviceName"]
@@ -1140,7 +1140,7 @@ def test_managed_dns(args, cleanup, root, rust, stock, moon_id, root_address):
         raise RuntimeError("could not start the isolated resolver")
     rust.prefix = ("nsenter", f"--target={resolver.pid}", "--net", "--mount", "--")
     bus_address = "unix:path=/run/dbus/rusttier-test"
-    rust.start(cleanup, args.rusttierd, env={**os.environ, "DBUS_SYSTEM_BUS_ADDRESS": bus_address})
+    rust.start(cleanup, args.rusttier_one, env={**os.environ, "DBUS_SYSTEM_BUS_ADDRESS": bus_address})
     stock.start(cleanup, args.upstream)
     until("stock DNS peer management API", lambda: stock.request("info"))
     stock_device = stock.join(network)["portDeviceName"]
@@ -1804,7 +1804,7 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
     stock_addresses = overlay_addresses(stock.join(network))
 
     configure_relay(rust, "192.0.0.1", True, moon_id)
-    rust.start(cleanup, args.rusttierd)
+    rust.start(cleanup, args.rusttier_one)
     until("forced TCP relay", tunneled)
     if rust.command("info").stdout.split()[-1] != "TUNNELED":
         raise RuntimeError("the CLI did not report its TCP relay connection")
@@ -1861,7 +1861,7 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
     }
     """)
     configure_relay(rust, "192.0.0.1", False, moon_id)
-    rust.start(cleanup, args.rusttierd)
+    rust.start(cleanup, args.rusttier_one)
     starting = until("auto fallback daemon", lambda: rust.request("info"))
     if starting["tcpFallbackActive"]:
         raise RuntimeError("TCP fallback activated before giving UDP a chance")
@@ -1961,7 +1961,7 @@ def test_nat_rendezvous(args, cleanup, root, rust, stock, moon, moon_address, ex
                            ports[idx], moon_address, externals[1 - idx], ports[1 - idx])
         for idx, client in enumerate(clients)
     ]
-    for node, binary in ((root, args.upstream), (rust, args.rusttierd), (stock, args.upstream)):
+    for node, binary in ((root, args.upstream), (rust, args.rusttier_one), (stock, args.upstream)):
         config = {"settings": {"allowSecondaryPort": False, "allowTcpFallbackRelay": False,
                                "portMappingEnabled": False}}
         (node.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
@@ -2046,7 +2046,7 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     config = {"settings": {"secondaryPort": str(secondary), "tertiaryPort": str(tertiary),
                            "allowTcpFallbackRelay": False}}
     (rust.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
-    rust.start(cleanup, args.rusttierd)
+    rust.start(cleanup, args.rusttier_one)
 
     def runtime_config():
         return (rust.request("info") or {}).get("config", {}).get("settings", {})
@@ -2164,7 +2164,7 @@ def test_secondary_recovery(args, cleanup, rust, stock, rust_address, stock_addr
             for node in paused:
                 node.process.send_signal(signal.SIGCONT)
 
-    fixtures = [(stock, args.upstream, stock_address), (rust, args.rusttierd, rust_address)]
+    fixtures = [(stock, args.upstream, stock_address), (rust, args.rusttier_one, rust_address)]
     before = {}
     for node, binary, address in fixtures:
         configure(node, 0)
@@ -2221,7 +2221,7 @@ def test_underlay_addresses(args, cleanup, rust, stock, rust_address, stock_addr
         staged.replace(node.home / "local.conf")
 
     temporary = {}
-    fixtures = [(stock, args.upstream, stock_address), (rust, args.rusttierd, rust_address)]
+    fixtures = [(stock, args.upstream, stock_address), (rust, args.rusttier_one, rust_address)]
     for node, _, stable in fixtures:
         device = f"node-{node.home.name}"
         run(*node.prefix, "sysctl", "-qw", f"net.ipv6.conf.{device}.use_tempaddr=2")
@@ -2297,7 +2297,7 @@ def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
     }
     config_file = rust.home / "local.conf"
     config_file.write_text(json.dumps(config), encoding="utf-8")
-    rust.start(cleanup, args.rusttierd)
+    rust.start(cleanup, args.rusttier_one)
     info = {node: until(f"{node.label} management API", lambda: node.request("info")) for node in (rust, stock, root)}
     settings = info[rust]["config"]["settings"]
     if settings["listeningOn"] != [f"{local}/{PORT}"]:
@@ -2352,7 +2352,7 @@ def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
     stop(rust.process)
     config["virtual"] = {}
     config_file.write_text(json.dumps(config), encoding="utf-8")
-    rust.start(cleanup, args.rusttierd)
+    rust.start(cleanup, args.rusttier_one)
     until("restarted daemon", lambda: rust.request("info"))
     until("restored overlay after clearing peer policy", lambda: ping(rust, stock_addresses[4]))
     until("direct path after clearing peer policy",
@@ -3116,7 +3116,7 @@ def test_diagnostics(directory, rust, stock, stock_cli, info, network, port, und
     run(*upstream_cli, "dump", cwd=directory)
     stock_dump = (directory / "zerotier_dump.txt").read_text(encoding="utf-8")
     if any(field not in stock_dump for field in (rust_id, stock_id, network, "planetWorldId", "local.conf")):
-        raise RuntimeError("the original CLI dump did not collect diagnostics from rusttierd")
+        raise RuntimeError("the original CLI dump did not collect diagnostics from rusttier-one")
     upstream_report = json.loads(run(*stock.prefix, rust.cli, f"-D{stock.home}", "--json", "dump").stdout)
     if upstream_report["status"]["address"] != stock_id or network not in {
         entry["nwid"] for entry in upstream_report["networks"]
@@ -3184,11 +3184,11 @@ def check_cli_versions(directory, args, stock_cli):
     if expected != UPSTREAM_VERSION + "\n":
         raise RuntimeError("the original CLI did not identify the pinned ZeroTier release")
     missing = directory / "version-without-state"
-    for executable, package in ((args.rusttierctl, "rusttier-cli"), (args.rusttierd, "rusttier-daemon")):
+    for executable, name in ((args.rusttier_cli, "rusttier-cli"), (args.rusttier_one, "rusttier-one")):
         if run(executable, f"-D{missing}", "-v").stdout != expected:
-            raise RuntimeError(f"{package} did not report the pinned ZeroTier version offline")
-        if not run(executable, "--version").stdout.startswith(package + " "):
-            raise RuntimeError(f"{package} did not report its RustTier package version")
+            raise RuntimeError(f"{name} did not report the pinned ZeroTier version offline")
+        if not run(executable, "--version").stdout.startswith(name + " "):
+            raise RuntimeError(f"{name} did not report its RustTier version")
     if missing.exists():
         raise RuntimeError("a version query created a state directory")
 
@@ -3531,14 +3531,14 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
     stock_pid, stock_stop = track_background_daemon(cleanup, stock)
     until("stock background management", lambda: stock.command("-j", "info", check=False).returncode == 0)
     stock_id = info(stock)["address"]
-    refused = run(*stock.prefix, args.rusttierd, "--headless", "--port", "0", stock.home, check=False)
+    refused = run(*stock.prefix, args.rusttier_one, "--headless", "--port", "0", stock.home, check=False)
     if refused.returncode == 0 or f"ZeroTier One process {stock_pid}" not in refused.stderr:
         raise RuntimeError(f"RustTier did not detect the running original client: {refused.stderr}")
     if metadata(stock, "pid") != stock_pid or metadata(stock, "port") != int(PORT) or info(stock)["address"] != stock_id:
         raise RuntimeError("the refused migration touched the running original client's state")
     daemon_tools(stock, args.upstream)
     diagnostic_signals(stock, stock_pid)
-    launch_args = (args.rusttierd, "-U", "-d", "--headless", "--bind", "127.0.0.1", "-p0", rust.home)
+    launch_args = (args.rusttier_one, "-U", "-d", "--headless", "--bind", "127.0.0.1", "-p0", rust.home)
     result = run(*rust.prefix, *launch_args, "--user", "root", check=False)
     if result.returncode != 2 or "cannot be used with" not in result.stderr:
         raise RuntimeError(f"the daemon did not reject conflicting launch credentials: {result.stderr}")
@@ -3562,11 +3562,11 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
     invalid_home.mkdir()
     invalid_secret = invalid_home / "identity.secret"
     invalid_public = invalid_home / "identity.public"
-    run(args.rusttierd, "-i", "generate", invalid_secret, invalid_public)
+    run(args.rusttier_one, "-i", "generate", invalid_secret, invalid_public)
     public_only = invalid_public.read_bytes()
     invalid_secret.write_bytes(public_only)
     for mode in ((), ("-d",)):
-        result = run(*rust.prefix, args.rusttierd, *mode, "--headless", "-p0", invalid_home, check=False)
+        result = run(*rust.prefix, args.rusttier_one, *mode, "--headless", "-p0", invalid_home, check=False)
         if (result.returncode != 1
                 or f"invalid ZeroTier private identity in {invalid_secret}" not in result.stderr):
             raise RuntimeError(f"invalid identity startup diagnostic was {result.stderr!r}")
@@ -3711,7 +3711,7 @@ with socket.create_connection(("127.0.0.1", int(port)), timeout=8) as client:
 
     with (rust.home / "daemon.log").open("w") as logfile:
         foreground = subprocess.Popen(
-            [*rust.prefix, args.rusttierd, "-U", "--port", "0", "-D", rust.home],
+            [*rust.prefix, args.rusttier_one, "-U", "--port", "0", "-D", rust.home],
             stdout=logfile, stderr=subprocess.STDOUT,
         )
         rust.process = foreground
@@ -3719,7 +3719,7 @@ with socket.create_connection(("127.0.0.1", int(port)), timeout=8) as client:
     until("foreground discovery file", lambda: metadata(rust, "port"))
     if metadata(rust, "pid") != foreground.pid or info(rust)["address"] != node_id:
         raise RuntimeError("foreground startup did not publish its identity and PID")
-    daemon_tools(rust, args.rusttierd)
+    daemon_tools(rust, args.rusttier_one)
     diagnostic_signals(rust, foreground.pid)
     tap = rust.join("ff0a010203000001")["portDeviceName"]
     run(*rust.prefix, "ip", "link", "show", "dev", tap)
@@ -3757,7 +3757,7 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
     for path in rust.home.rglob("*"):
         os.chown(path, account.pw_uid, account.pw_gid, follow_symlinks=False)
 
-    rejected = run(*rust.prefix, args.rusttierd, "-d", "--user", "root", "--headless", rust.home, check=False)
+    rejected = run(*rust.prefix, args.rusttier_one, "-d", "--user", "root", "--headless", rust.home, check=False)
     if rejected.returncode == 0 or "must have a non-root UID" not in rejected.stderr:
         raise RuntimeError(f"the launcher did not reject a root service account: {rejected.stderr}")
 
@@ -3768,7 +3768,7 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
     expected = int(credentials(os.getpid())["CapPrm"], 16) & allowed
 
     def launch(*options, prefix=()):
-        run(*rust.prefix, *prefix, args.rusttierd, "-d", *options, f"-p{PORT}", rust.home)
+        run(*rust.prefix, *prefix, args.rusttier_one, "-d", *options, f"-p{PORT}", rust.home)
         pid, finish = track_background_daemon(cleanup, rust)
         for thread in (Path(f"/proc/{pid}/task")).iterdir():
             status = credentials(thread.name)
@@ -3858,15 +3858,15 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
     if restarted_identity != identity or finish() != 0:
         raise RuntimeError("startup with the RustTier service account did not restore the identity")
 
-    run(*rust.prefix, *prefix, args.rusttierd, "-d", "-U", f"-p{PORT}", rust.home)
+    run(*rust.prefix, *prefix, args.rusttier_one, "-d", "-U", f"-p{PORT}", rust.home)
     pid, finish = track_background_daemon(cleanup, rust)
     if list(map(int, credentials(pid)["Uid"].split())) != [0] * 4 or finish() != 0:
         raise RuntimeError("-U did not preserve the credentials of the root launcher")
     if rust.home.stat().st_uid != account.pw_uid or secret.stat().st_uid != account.pw_uid:
         raise RuntimeError("starting with -U changed ownership of existing service-account state")
 
-    root_owned = Node(directory / "root-owned", args.rusttierctl, rust.prefix, rust=True)
-    run(*root_owned.prefix, *prefix, args.rusttierd, "-d", "--headless", "-p0", root_owned.home)
+    root_owned = Node(directory / "root-owned", args.rusttier_cli, rust.prefix, rust=True)
+    run(*root_owned.prefix, *prefix, args.rusttier_one, "-d", "--headless", "-p0", root_owned.home)
     pid, finish = track_background_daemon(cleanup, root_owned)
     if list(map(int, credentials(pid)["Uid"].split())) != [0] * 4 or finish() != 0:
         raise RuntimeError("an unrelated root-owned state directory was switched to the service account")
@@ -3878,7 +3878,7 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
 
 
 def test_web_app(args, cleanup, rust, stock, rust_address, stock_address, root_address):
-    for node, binary, address in ((rust, args.rusttierd, rust_address), (stock, args.upstream, stock_address)):
+    for node, binary, address in ((rust, args.rusttier_one, rust_address), (stock, args.upstream, stock_address)):
         file = node.home / "local.conf"
         settings = {
             "allowSecondaryPort": False, "portMappingEnabled": False,
@@ -3970,7 +3970,7 @@ def test_web_app(args, cleanup, rust, stock, rust_address, stock_address, root_a
             for path in ("/app/%2e%2e/outside.txt", "/app/outside.txt", "/app/link/outside.txt", "/app/pipe.txt"):
                 check(path, [404, None, ""])
             if local_http(node, "PUT", "/config/settings", {"allowManagementFrom": []})[0] != 200:
-                raise RuntimeError("could not revoke remote management access on rusttierd")
+                raise RuntimeError("could not revoke remote management access on rusttier-one")
             until("remote app access revoked", lambda: request("/app/demo/", host=address, source=())[0] in (401, None))
             check("/app/demo/", [200, "text/html", "dashboard"])
     print("Both daemons served opted-in apps over IPv4 and IPv6 with SPA routing and byte ranges", flush=True)
@@ -3988,7 +3988,7 @@ def test_config_api(args, cleanup, rust, stock, info):
         return set()
 
     path = "/config/settings"
-    for node, binary in ((stock, args.upstream), (rust, args.rusttierd)):
+    for node, binary in ((stock, args.upstream), (rust, args.rusttier_one)):
         until(f"{node.label} second UDP port", lambda: listen_ports(node) == {PORT, "10993"})
         if node.rust:
             [address, _] = node.request("info")["config"]["settings"]["listeningOn"][0].split("/")
@@ -4042,7 +4042,7 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
         if request(node, "GET", "/config") != [200, config] or json.loads(file.read_text()) != config:
             raise RuntimeError(f"{node.label} returned a different settings merge from its file")
         if node.rust and file.stat().st_mode & 0o777 != 0o600:
-            raise RuntimeError("rusttierd did not write local.conf privately")
+            raise RuntimeError("rusttier-one did not write local.conf privately")
         if node.rust:
             until("running daemon released its secondary port", lambda: listen_ports(node) == {PORT})
         stop(node.process)
@@ -4296,7 +4296,7 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
     def enable_while_running(node, address):
         with occupy_management_port(node, address):
             if update_sources(node, [allowed]) != 200:
-                raise RuntimeError("rusttierd rejected a valid management CIDR")
+                raise RuntimeError("rusttier-one rejected a valid management CIDR")
             until("management listener conflict reported", lambda: "could not update a management listener" in (
                 node.home / "daemon.log"
             ).read_text())
@@ -4337,7 +4337,7 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
                 node, "GET", "/status", host=alternate_target, source_prefix=(),
             )[0] == 200)
             if update_sources(node, [alternate_source]) != 200:
-                raise RuntimeError("rusttierd rejected removing just one remote address family")
+                raise RuntimeError("rusttier-one rejected removing just one remote address family")
             until("removed address family's remote listener closed", lambda: local_http(
                 node, "GET", "/status", host=address, source_prefix=(),
             )[0] is None)
@@ -4346,7 +4346,7 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
             if local_http(node, "GET", "/status", host=alternate_target, source_prefix=())[0] != 200:
                 raise RuntimeError("the other remote address family was affected by the listener change")
             if update_sources(node, None) != 200:
-                raise RuntimeError("rusttierd did not accept null to restore loopback-only access")
+                raise RuntimeError("rusttier-one did not accept null to restore loopback-only access")
             until("remaining remote management listener closed", lambda: local_http(
                 node, "GET", "/status", host=alternate_target, source_prefix=(),
             )[0] is None)
@@ -4354,7 +4354,7 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
             if local_http(node, "GET", "/status", host=loopback)[0] != 200:
                 raise RuntimeError(f"restoring loopback management lost {loopback}")
     for node, binary, address, other in (
-        (rust, args.rusttierd, rust_address, stock),
+        (rust, args.rusttier_one, rust_address, stock),
         (stock, args.upstream, stock_address, rust),
     ):
         if node.rust:
@@ -4379,7 +4379,7 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
         default = None if node.rust else 401
         request("/status", default)
         if node.rust and local_http(node, "PUT", "/config/settings", {"allowManagementFrom": ["invalid"]})[0] != 400:
-            raise RuntimeError("rusttierd accepted an invalid management CIDR")
+            raise RuntimeError("rusttier-one accepted an invalid management CIDR")
         if node.rust:
             enable_while_running(node, address)
         else:
@@ -4505,10 +4505,10 @@ def test_metrics(args, cleanup, root, rust, stock, info, network, addresses):
     if local_http(rust, "PUT", "/config/settings", {"enableMetrics": False})[0] != 200:
         raise RuntimeError("failed to disable Rust metrics through the management API")
     stop(rust.process)
-    rust.start(cleanup, args.rusttierd)
+    rust.start(cleanup, args.rusttier_one)
     until("Rust management API after disabling metrics", lambda: rust.request("info"))
     if scrape(rust) or (rust.home / "metrics.prom").read_bytes():
-        raise RuntimeError("rusttierd retained its old metrics after disabling metrics and restarting")
+        raise RuntimeError("rusttier-one retained its old metrics after disabling metrics and restarting")
     print("Both daemons exported authenticated Prometheus metrics with live traffic counters", flush=True)
 
 
@@ -4528,7 +4528,7 @@ def test_private_network(args, cleanup, root, rust, stock, moon_id, root_address
 
     deny = root.home / "deny-private-member"
     deny.touch()
-    rust.start(cleanup, args.rusttierd)
+    rust.start(cleanup, args.rusttier_one)
     info = until("Rust private client management API", lambda: rust.request("info"))
     rust.command("join", network)
 
@@ -4675,7 +4675,7 @@ def test_ethernet_bridge(args, cleanup, root, rust, stock, moon_id, root_address
                                         stdout=output, stderr=subprocess.STDOUT)
     cleanup.callback(stop, root.process)
 
-    for node, binary in ((stock, args.upstream), (rust, args.rusttierd)):
+    for node, binary in ((stock, args.upstream), (rust, args.rusttier_one)):
         node.start(cleanup, binary)
         until(f"{node.label} bridge test management API", lambda: node.request("info"))
     stock_port = stock.join(network)
@@ -4763,7 +4763,7 @@ def test_sso_challenges(args, cleanup, root, rust, stock, moon, root_address):
         return until(f"{node.label} network {network} to report {status}", check)
 
     login = "https://login.example.invalid/start?mode=legacy"
-    for node, binary in ((rust, args.rusttierd), (stock, args.upstream)):
+    for node, binary in ((rust, args.rusttier_one), (stock, args.upstream)):
         node.start(cleanup, binary)
         until(f"{node.label} management API", lambda: node.request("info"))
         until(f"{node.label} path to SSO fixture", lambda: preferred_path(node, moon))
@@ -4782,7 +4782,7 @@ def test_sso_challenges(args, cleanup, root, rust, stock, moon, root_address):
         if granted["ssoEnabled"] is not True or type(granted["authenticationExpiryTime"]) is not int:
             raise RuntimeError(f"{node.label} omitted SSO metadata for an authorized network")
         if node.rust and (granted["authenticationURL"] != login or granted["authenticationExpiryTime"] <= time.time() * 1000):
-            raise RuntimeError("rusttierd lost the controller's signed legacy SSO configuration")
+            raise RuntimeError("rusttier-one lost the controller's signed legacy SSO configuration")
 
         cli = run(*node.prefix, rust.cli, f"-D{node.home}", "listnetworks").stdout
         if f"AUTH EXPIRED, URL: {login}" not in cli or (node.rust and "AUTH OK, expires in:" not in cli):
@@ -4792,7 +4792,7 @@ def test_sso_challenges(args, cleanup, root, rust, stock, moon, root_address):
 
 def test_sso_template(args, cleanup, rust, stock):
     path = "/sso?error=access_denied&error_description=Try+again"
-    for node, binary, expected in ((rust, args.rusttierd, 400), (stock, args.upstream, 500)):
+    for node, binary, expected in ((rust, args.rusttier_one, 400), (stock, args.upstream, 500)):
         node.start(cleanup, binary)
         until(f"{node.label} management API", lambda: node.request("info"))
         base = local_http(node, "GET", path, token=None)
@@ -4829,7 +4829,7 @@ def test_oidc_login(directory, args, cleanup, root, rust, moon, root_address):
         root.process = subprocess.Popen([args.oidc_controller, root.home, root_address, moon, provider.issuer],
                                         stdout=output, stderr=subprocess.STDOUT)
     cleanup.callback(stop, root.process)
-    rust.start(cleanup, args.rusttierd, env={**os.environ, "SSL_CERT_FILE": str(provider.certificate),
+    rust.start(cleanup, args.rusttier_one, env={**os.environ, "SSL_CERT_FILE": str(provider.certificate),
                                            "NO_PROXY": root_address, "no_proxy": root_address})
     until("Rust management API", lambda: rust.request("info"))
     until("Rust path to OIDC controller", lambda: preferred_path(rust, moon))
@@ -4971,7 +4971,7 @@ def test(directory, args, cleanup, nodes):
     ip("link", "set", "lo", "up")
     if args.cli_compat:
         check_cli_versions(directory, args, stock_cli)
-        check_cli_connection_errors(directory, (stock_cli, args.rusttierctl))
+        check_cli_connection_errors(directory, (stock_cli, args.rusttier_cli))
     ip("link", "add", "underlay", "type", "bridge")
     assign_underlay((), "underlay", root_address)
     ip("link", "set", "underlay", "up")
@@ -4980,7 +4980,7 @@ def test(directory, args, cleanup, nodes):
     if args.port_mapping:
         mapping_lan(rust_namespace)
     root = Node(directory / "moon", stock_cli)
-    rust = Node(directory / "rust", args.rusttierctl, rust_namespace.prefix, rust=True)
+    rust = Node(directory / "rust", args.rusttier_cli, rust_namespace.prefix, rust=True)
     stock = Node(directory / "stock", stock_cli, stock_namespace.prefix)
     nodes.extend([root, rust, stock])
 
@@ -5165,7 +5165,7 @@ def test(directory, args, cleanup, nodes):
         (rust.home / "local.conf").write_text(json.dumps({"settings": {
             "multicoreEnabled": True, "concurrency": "2", "cpuPinningEnabled": True,
         }}), encoding="utf-8")
-    rust.start(cleanup, args.rusttierd, cpus=cpus)
+    rust.start(cleanup, args.rusttier_one, cpus=cpus)
     info = {node: until(f"{node.home.name} management API", lambda: node.request("info"))
             for node in nodes}
     if any(status["version"] != UPSTREAM_VERSION for status in info.values()):
@@ -5281,8 +5281,8 @@ def test(directory, args, cleanup, nodes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", required=True, type=Path, help="ZeroTier One 1.16.2 executable")
-    parser.add_argument("--rusttierd", default=Path("target/debug/rusttierd"), type=Path)
-    parser.add_argument("--rusttierctl", default=Path("target/debug/rusttierctl"), type=Path)
+    parser.add_argument("--rusttier-one", "--rusttierd", default=Path("target/debug/rusttier-one"), type=Path)
+    parser.add_argument("--rusttier-cli", "--rusttierctl", default=Path("target/debug/rusttier-cli"), type=Path)
     parser.add_argument("--rusttier-idtool", type=Path, help="generate both the Moon identity and signed world with this utility")
     parser.add_argument("--underlay-family", type=int, choices=(4, 6), default=4)
     parser.add_argument("--exit-node", action="store_true", help="also test IPv4 and IPv6 forwarding through the upstream client")
@@ -5445,8 +5445,8 @@ def main():
         return subprocess.call(["unshare", *isolation, sys.executable, __file__, "--isolated", *sys.argv[1:]])
 
     args.upstream = args.upstream.resolve(strict=True)
-    args.rusttierd = args.rusttierd.resolve(strict=True)
-    args.rusttierctl = args.rusttierctl.resolve(strict=True)
+    args.rusttier_one = args.rusttier_one.resolve(strict=True)
+    args.rusttier_cli = args.rusttier_cli.resolve(strict=True)
     if args.rusttier_idtool:
         args.rusttier_idtool = args.rusttier_idtool.resolve(strict=True)
     if args.tcp_relay:

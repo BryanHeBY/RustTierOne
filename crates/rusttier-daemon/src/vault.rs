@@ -175,7 +175,7 @@ impl Vault {
             Ok(record) => record,
             Err(error) if error.kind() != io::ErrorKind::InvalidData && local.is_some() => {
                 eprintln!(
-                    "rusttierd is using its existing local identity after a Vault read failure: {error}"
+                    "rusttier-one is using its existing local identity after a Vault read failure: {error}"
                 );
                 return Ok(None);
             }
@@ -223,7 +223,7 @@ impl Vault {
         if needs_write && let Err(error) = self.write_verified(&identity).await {
             if error.kind() != io::ErrorKind::InvalidData && has_local {
                 eprintln!(
-                    "rusttierd is using its existing local identity after a Vault write failure: {error}"
+                    "rusttier-one is using its existing local identity after a Vault write failure: {error}"
                 );
                 return Ok(None);
             }
@@ -374,7 +374,7 @@ impl StateStore for SessionStore {
             Some(bytes) => Ok(Some(bytes[..bytes.len().min(limit)].to_vec())),
             None => match self.disk.load_prefix(key, limit) {
                 Err(error) if key != StateKey::IdentitySecret => {
-                    eprintln!("rusttierd could not read cached {key:?}: {error}");
+                    eprintln!("rusttier-one could not read cached {key:?}: {error}");
                     Ok(None)
                 }
                 result => result,
@@ -399,7 +399,7 @@ impl StateStore for SessionStore {
                         StateKey::IdentityPublic | StateKey::Peer(_) | StateKey::Planet
                     ) =>
                 {
-                    eprintln!("rusttierd could not save cached {key:?}: {error}");
+                    eprintln!("rusttier-one could not save cached {key:?}: {error}");
                     Ok(())
                 }
                 result => result,

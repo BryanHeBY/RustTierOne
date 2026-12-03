@@ -300,7 +300,7 @@ pub async fn run_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match run(options).await {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("rusttierctl: {error}");
+            eprintln!("rusttier-cli: {error}");
             ExitCode::FAILURE
         }
     }
@@ -327,7 +327,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         match connection_credentials(&options.state_dir, options.port, options.token.as_deref()) {
             Ok(credentials) => credentials,
             Err(error) => {
-                eprintln!("rusttierctl: {error}");
+                eprintln!("rusttier-cli: {error}");
                 return Ok(ExitCode::from(2));
             }
         };
@@ -913,19 +913,19 @@ mod tests {
     #[test]
     fn parses_ids_and_rejects_invalid_path_segments() {
         let options =
-            Options::try_parse_from(["rusttierctl", "network", "123456789A000001", "-j"]).unwrap();
+            Options::try_parse_from(["rusttier-cli", "network", "123456789A000001", "-j"]).unwrap();
         assert!(options.upstream_json);
         assert!(
             matches!(options.command, Some(Command::Network { id }) if id == "123456789a000001")
         );
-        assert!(Options::try_parse_from(["rusttierctl", "network", "123456789/000001"]).is_err());
-        assert!(Options::try_parse_from(["rusttierctl", "-p", "0", "info"]).is_err());
+        assert!(Options::try_parse_from(["rusttier-cli", "network", "123456789/000001"]).is_err());
+        assert!(Options::try_parse_from(["rusttier-cli", "-p", "0", "info"]).is_err());
     }
 
     #[test]
     fn parses_legacy_connection_switches_and_origin_form_paths() {
         let options = Options::try_parse_from([
-            "rusttierctl",
+            "rusttier-cli",
             "-H2001:db8::9",
             "-p9993",
             "-Tfixture",
@@ -945,7 +945,7 @@ mod tests {
             "/status#fragment",
             "/status admin",
         ] {
-            assert!(Options::try_parse_from(["rusttierctl", path]).is_err());
+            assert!(Options::try_parse_from(["rusttier-cli", path]).is_err());
         }
     }
 

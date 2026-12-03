@@ -45,7 +45,7 @@ impl ManagedRoutes {
         let error = self.reconcile(&wanted).await;
         if error != self.last_error {
             if let Some(error) = &error {
-                eprintln!("rusttierd routes for {:016x}: {error}", config.id);
+                eprintln!("rusttier-one routes for {:016x}: {error}", config.id);
             }
             self.last_error = error;
         }

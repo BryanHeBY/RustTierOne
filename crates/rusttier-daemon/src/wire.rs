@@ -367,7 +367,7 @@ impl Interfaces {
             relay: relay.clone(),
             monitor: interfaces::Monitor::new()
                 .inspect_err(|error| {
-                    eprintln!("rusttierd could not monitor underlay changes: {error}")
+                    eprintln!("rusttier-one could not monitor underlay changes: {error}")
                 })
                 .ok(),
             options,
@@ -438,7 +438,7 @@ impl Interfaces {
                     match event {
                         Ok(changes) => Some((changes, false)),
                         Err(error) => {
-                            eprintln!("rusttierd underlay monitor stopped: {error}");
+                            eprintln!("rusttier-one underlay monitor stopped: {error}");
                             self.monitor = None;
                             Some((interfaces::Changes::default(), false))
                         }
@@ -474,7 +474,7 @@ impl Interfaces {
                 let error = result.err().map(|error| error.to_string());
                 if error != last_error {
                     if let Some(error) = &error {
-                        eprintln!("rusttierd could not refresh underlay interfaces: {error}");
+                        eprintln!("rusttier-one could not refresh underlay interfaces: {error}");
                     }
                     last_error = error;
                 }

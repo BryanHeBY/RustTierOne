@@ -36,9 +36,10 @@ const AUTOMATIC_PORT_ATTEMPTS: usize = 256;
 
 #[derive(Parser)]
 #[command(
+    name = "rusttier-one",
     version,
     about,
-    after_help = "Run rusttierd -q <args> for rusttierctl or rusttierd -i <args> for rusttier-idtool."
+    after_help = "Run rusttier-one -q <args> for rusttier-cli or rusttier-one -i <args> for rusttier-idtool."
 )]
 struct Options {
     /// Print the linked ZeroTier One version.
@@ -79,7 +80,7 @@ fn main() -> ExitCode {
     let mut args = args.peekable();
     match args.peek().and_then(|arg| arg.to_str()) {
         Some("-q") => {
-            let forwarded = std::iter::once("rusttierctl".into()).chain(args.skip(1));
+            let forwarded = std::iter::once("rusttier-cli".into()).chain(args.skip(1));
             return rusttier_cli::run_from(forwarded);
         }
         Some("-i") => {
@@ -91,7 +92,7 @@ fn main() -> ExitCode {
     match start(Options::parse_from(program.into_iter().chain(args))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("rusttierd: {error}");
+            eprintln!("rusttier-one: {error}");
             ExitCode::FAILURE
         }
     }
@@ -185,7 +186,7 @@ async fn run(
                         }
                         (None, _) => lifecycle::backup_colliding_identity(home, &mut store)?,
                     }
-                    eprintln!("rusttierd saved the colliding identity and retired it");
+                    eprintln!("rusttier-one saved the colliding identity and retired it");
                 }
                 result => return result,
             }
@@ -206,7 +207,7 @@ async fn run(
             match tokio::time::timeout(lifecycle::SHUTDOWN_TIMEOUT, daemon).await {
                 Ok(result) => result,
                 Err(_) => {
-                    eprintln!("rusttierd shutdown timed out");
+                    eprintln!("rusttier-one shutdown timed out");
                     Ok(())
                 }
             }
@@ -290,7 +291,9 @@ async fn run_session(
     let settings = &local_config.settings;
     let web_app = if settings.enable_web_server {
         web::router(home)
-            .inspect_err(|error| eprintln!("rusttierd could not open the app directory: {error}"))
+            .inspect_err(|error| {
+                eprintln!("rusttier-one could not open the app directory: {error}")
+            })
             .unwrap_or_default()
     } else {
         axum::Router::new()
@@ -365,7 +368,7 @@ async fn run_session(
         management: management.clone(),
     };
     let sso = sso::Sso::new(runtime.handle(), port, home)
-        .inspect_err(|error| eprintln!("rusttierd could not initialize OIDC: {error}"))
+        .inspect_err(|error| eprintln!("rusttier-one could not initialize OIDC: {error}"))
         .ok();
     let app = control::router(
         runtime.handle(),
