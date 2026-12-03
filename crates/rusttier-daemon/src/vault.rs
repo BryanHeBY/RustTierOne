@@ -12,6 +12,8 @@ use zeroize::Zeroizing;
 
 const DEFAULT_PATH: &str = "cubbyhole/zerotier";
 const MAX_READ: usize = 16 * 1024;
+// Node.cpp reads the private identity into a 2048-byte buffer including its terminator.
+const MAX_LOCAL_IDENTITY_LEN: usize = 2047;
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -155,10 +157,18 @@ impl Vault {
         disk: &mut DirectoryStateStore,
     ) -> io::Result<Option<Arc<IdentityData>>> {
         let local = disk
-            .load(StateKey::IdentitySecret)?
+            .load_prefix(StateKey::IdentitySecret, MAX_LOCAL_IDENTITY_LEN + 1)?
             .filter(|bytes| !bytes.is_empty())
             .map(Zeroizing::new)
-            .map(|bytes| IdentityData::parse(&bytes))
+            .map(|bytes| {
+                if bytes.len() > MAX_LOCAL_IDENTITY_LEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "local private identity is too large",
+                    ));
+                }
+                IdentityData::parse(&bytes)
+            })
             .transpose()?;
         let has_local = local.is_some();
         let record = match self.read().await {

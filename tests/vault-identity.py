@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Exercise the daemon's Vault startup against an isolated KV v1 endpoint."""
 
+import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -11,6 +13,8 @@ import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.error import URLError
+from urllib.request import ProxyHandler, Request, build_opener
 
 
 PATH = "/v1/secret/rusttier/identity"
@@ -84,11 +88,11 @@ def create_identity(home):
     return {name: (home / f"identity.{name}").read_text().strip() for name in ("public", "secret")}
 
 
-def configure(home, vault):
+def configure(home, port, *, vault_path="unused/path"):
     (home / "local.conf").write_text(json.dumps({"settings": {"vault": {
-        "vaultURL": f"http://127.0.0.1:{vault.server_port}",
+        "vaultURL": f"http://127.0.0.1:{port}",
         "vaultToken": CONFIG_TOKEN,
-        "vaultPath": "unused/path",
+        "vaultPath": vault_path,
     }}}))
 
 
@@ -98,16 +102,24 @@ def cli(home, *args):
 
 
 @contextmanager
-def daemon(home, *, failure=None):
-    env = {**os.environ, "VAULT_TOKEN": TOKEN, "VAULT_PATH": PATH.removeprefix("/v1/")}
-    env.pop("VAULT_ADDR", None)
+def daemon(home, *, failure=None, token=TOKEN, vault_path=PATH.removeprefix("/v1/")):
+    env = {**os.environ, "VAULT_TOKEN": token}
+    for name in ("VAULT_ADDR", "VAULT_PATH"):
+        env.pop(name, None)
+    if vault_path is not None:
+        env["VAULT_PATH"] = vault_path
     env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
     with (home / "daemon.log").open("w+") as log:
         process = subprocess.Popen([DAEMON, "--headless", "--bind", "127.0.0.1", "-p0", home],
                                    stdout=log, stderr=subprocess.STDOUT, env=env)
         try:
             if failure:
-                if process.wait(timeout=10) == 0 or (home / "zerotier-one.port").exists():
+                deadline = time.monotonic() + 10
+                while process.poll() is None and not (home / "zerotier-one.port").exists():
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"daemon did not exit with {failure!r}")
+                    time.sleep(0.05)
+                if process.returncode in (None, 0) or (home / "zerotier-one.port").exists():
                     raise RuntimeError("daemon published readiness despite an unavailable identity")
                 log.seek(0)
                 if failure not in log.read():
@@ -142,7 +154,7 @@ def assert_identity(home, identity):
 def test(root, vault):
     home = root / "migrating"
     home.mkdir()
-    configure(home, vault)
+    configure(home, vault.server_port)
     identity = create_identity(home)
     # The original optional client could leave just the public field on KV v1.
     vault.record = {"public": identity["public"]}
@@ -185,7 +197,7 @@ def test(root, vault):
 
     standby = root / "standby"
     standby.mkdir()
-    configure(standby, vault)
+    configure(standby, vault.server_port)
     second = create_identity(standby)
     with daemon(standby):
         assert_identity(standby, second)
@@ -198,7 +210,7 @@ def test(root, vault):
 
     new = root / "new-node"
     new.mkdir()
-    configure(new, vault)
+    configure(new, vault.server_port)
     (new / "identity.secret").touch()
     vault.record = None
     with daemon(new):
@@ -210,14 +222,115 @@ def test(root, vault):
         if vault.writes != 2:
             raise RuntimeError("the generated identity changed after restart")
 
+    oversized = root / "oversized"
+    oversized.mkdir()
+    configure(oversized, vault.server_port)
+    secret = oversized / "identity.secret"
+    public = oversized / "identity.public"
+    padded = identity["secret"].encode().ljust(2048, b" ")
+    secret.write_bytes(padded)
+    public.write_text(identity["public"])
+    vault.record = {"public": identity["public"]}
+    with daemon(oversized, failure="local private identity is too large"):
+        pass
+    if secret.read_bytes() != padded or public.read_text() != identity["public"]:
+        raise RuntimeError("the oversized identity was changed on disk")
+    if vault.record != {"public": identity["public"]} or vault.writes != 2:
+        raise RuntimeError("the oversized identity was written to Vault")
+
+
+@contextmanager
+def openbao_server(root, binary):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    base = f"http://127.0.0.1:{port}"
+    opener = build_opener(ProxyHandler({}))
+
+    def api(path, value=None):
+        request = Request(base + path, data=None if value is None else json.dumps(value).encode(),
+                          headers={"Content-Type": "application/json", "X-Vault-Token": TOKEN})
+        with opener.open(request, timeout=2) as response:
+            body = response.read()
+        return json.loads(body) if body else None
+
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("VAULT_", "BAO_"))}
+    with (root / "openbao.log").open("w") as log:
+        service = subprocess.Popen([binary, "server", "-dev", "-dev-kv-v1", "-dev-no-store-token",
+                                    f"-dev-listen-address=127.0.0.1:{port}", f"-dev-root-token-id={TOKEN}"],
+                                   stdout=log, stderr=subprocess.STDOUT, env=env)
+        try:
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    api("/v1/sys/health")
+                    break
+                except URLError as error:
+                    if service.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("OpenBao did not start on isolated loopback") from error
+                    time.sleep(0.05)
+            yield port, api
+        finally:
+            if service.poll() is None:
+                service.terminate()
+                try:
+                    service.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    service.kill()
+                    service.wait()
+
+
+def test_openbao(root, binary):
+    with openbao_server(root, binary) as (port, api):
+        home = root / "kv-v1"
+        home.mkdir()
+        configure(home, port)
+        identity = create_identity(home)
+        public_only = {"public": identity["public"]}
+        api(PATH, public_only)
+        api("/v1/sys/policies/acl/rusttier-read", {
+            "policy": 'path "secret/rusttier/identity" { capabilities = ["read"] }',
+        })
+        reader = api("/v1/auth/token/create", {
+            "policies": ["rusttier-read"], "no_default_policy": True, "ttl": "5m",
+        })["auth"]["client_token"]
+        with daemon(home, token=reader):
+            assert_identity(home, identity)
+            if not (home / "identity.secret").is_file() or api(PATH)["data"] != public_only:
+                raise RuntimeError("a denied OpenBao write did not preserve both copies")
+        with daemon(home):
+            assert_identity(home, identity)
+            if api(PATH)["data"] != identity or any((home / f"identity.{name}").exists() for name in identity):
+                raise RuntimeError("the migrated identity was not stored only in OpenBao")
+        with daemon(home, token=reader):
+            assert_identity(home, identity)
+
+        fresh = root / "cubbyhole"
+        fresh.mkdir()
+        configure(fresh, port, vault_path="")
+        with daemon(fresh, vault_path=None):
+            cubbyhole = api("/v1/cubbyhole/zerotier")["data"]
+            assert_identity(fresh, cubbyhole)
+            if set(cubbyhole) != {"secret", "public"} or (fresh / "identity.secret").exists():
+                raise RuntimeError("first startup did not store the complete cubbyhole identity")
+        with daemon(fresh, vault_path=None):
+            assert_identity(fresh, cubbyhole)
+    print("OpenBao KV v1 migration, read-only fallback and restart, and default cubbyhole startup passed")
+
 
 def main():
-    if len(sys.argv) == 1:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--openbao", type=Path, help="verify against this OpenBao executable")
+    parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not args.isolated:
         return subprocess.call(["unshare", "-Urn", "sh", "-c",
                                 'ip link set lo up && exec "$@"', "vault-test", sys.executable,
-                                __file__, "--isolated"])
-    if sys.argv[1:] != ["--isolated"]:
-        return 2
+                                __file__, "--isolated", *sys.argv[1:]])
+    if args.openbao:
+        with tempfile.TemporaryDirectory(prefix="rusttier-openbao-") as directory:
+            test_openbao(Path(directory), args.openbao.resolve(strict=True))
+        return 0
     with tempfile.TemporaryDirectory(prefix="rusttier-vault-") as directory, Vault(("127.0.0.1", 0), VaultHandler) as vault:
         server = threading.Thread(target=vault.serve_forever)
         server.start()

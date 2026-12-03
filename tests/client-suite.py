@@ -91,6 +91,7 @@ def main():
     parser.add_argument("--source-archive", required=True, type=Path, help="pinned upstream source archive")
     parser.add_argument("--tcp-proxy", required=True, type=Path, help="TCP proxy built from the pinned upstream source")
     parser.add_argument("--daemon-user", required=True, help="an existing non-root account for the credential test")
+    parser.add_argument("--openbao", type=Path, help="also run the Vault identity test against this OpenBao executable")
     parser.add_argument("--jobs", type=int, default=4, help="number of test cases to run concurrently")
     parser.add_argument("--offline", action="store_true", help="use the local Cargo cache")
     parser.add_argument("--logs", type=Path, default=TARGET / "client-suite",
@@ -101,6 +102,8 @@ def main():
     for path in (args.upstream, args.source_archive, args.tcp_proxy):
         if not path.is_file():
             parser.error(f"file does not exist: {path}")
+    if args.openbao is not None and not args.openbao.is_file():
+        parser.error(f"file does not exist: {args.openbao}")
 
     args.logs.mkdir(parents=True, exist_ok=True)
     logs = Path(tempfile.mkdtemp(prefix="run-", dir=args.logs.resolve()))
@@ -125,8 +128,10 @@ def main():
         ("idtool", [*PYTHON, "tests/idtool-interop.py", "--upstream", args.upstream.resolve()]),
         ("split-dns", ["sh", "tests/linux-dns.sh"]),
         ("vault-identity", [*PYTHON, "tests/vault-identity.py"]),
-        *interop_cases(args.upstream.resolve(), args.tcp_proxy.resolve(), args.daemon_user, controller),
     ]
+    if args.openbao is not None:
+        checks.append(("vault-openbao", [*PYTHON, "tests/vault-identity.py", "--openbao", args.openbao.resolve()]))
+    checks.extend(interop_cases(args.upstream.resolve(), args.tcp_proxy.resolve(), args.daemon_user, controller))
 
     with (logs / "summary.tsv").open("w", encoding="utf-8") as summary:
         print("case\texit_status\tseconds", file=summary, flush=True)
