@@ -36,6 +36,8 @@ class Provider(ThreadingHTTPServer):
         self.refreshed_expiry = None
         self.token_requests = []
         self.central_requests = []
+        self.jwks_requests = 0
+        self.jwks_requests_at_refresh = None
         self.certificate = directory / "ca.pem"
         self.key = directory / "server.key"
         cert = directory / "server.pem"
@@ -50,22 +52,30 @@ class Provider(ThreadingHTTPServer):
         openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={address}", "-keyout", self.key, "-out", request)
         openssl("x509", "-req", "-in", request, "-CA", self.certificate, "-CAkey", ca_key, "-CAcreateserial",
                 "-days", "1", "-extfile", extensions, "-out", cert)
-        modulus = openssl("rsa", "-in", self.key, "-modulus", "-noout").strip().split("=", 1)[1]
-        self.jwks = {"keys": [{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "fixture-key",
-                               "n": encode(bytes.fromhex(modulus)), "e": "AQAB"}]}
+        self.next_key = directory / "rotated-signing.key"
+        openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", self.next_key)
+        self.signing = self.signing_key(self.key, "fixture-key")
+        self.rotated = self.signing_key(self.next_key, "rotated-key")
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, self.key)
         self.socket = context.wrap_socket(self.socket, server_side=True)
+
+    @staticmethod
+    def signing_key(key, kid):
+        modulus = openssl("rsa", "-in", key, "-modulus", "-noout").strip().split("=", 1)[1]
+        return key, {"kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid,
+                     "n": encode(bytes.fromhex(modulus)), "e": "AQAB"}
 
     def issue(self, nonce, expiry):
         claims = {"iss": self.issuer, "sub": "alice", "aud": "rusttier-test", "iat": int(time.time()), "exp": expiry,
                   "at_hash": encode(hashlib.sha256(b"fixture-access-token").digest()[:16])}
         if nonce is not None:
             claims["nonce"] = nonce
-        head = encode(json.dumps({"alg": "RS256", "kid": "fixture-key"}).encode())
+        key, jwk = self.signing
+        head = encode(json.dumps({"alg": "RS256", "kid": jwk["kid"]}).encode())
         body = encode(json.dumps(claims).encode())
         message = f"{head}.{body}".encode()
-        signature = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", self.key], input=message)
+        signature = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key], input=message)
         return f"{head}.{body}.{encode(signature)}"
 
 
@@ -91,7 +101,8 @@ class Handler(BaseHTTPRequestHandler):
                                  "id_token_signing_alg_values_supported": ["RS256"],
                                  "token_endpoint_auth_methods_supported": ["none"]})
         elif path.path == "/jwks":
-            self.send_json(200, self.server.jwks)
+            self.server.jwks_requests += 1
+            self.send_json(200, {"keys": [self.server.signing[1]]})
         elif path.path == "/authorize":
             fields = {key: value[0] for key, value in parse_qs(path.query).items()}
             expected = {"client_id": "rusttier-test", "response_type": "code", "nonce": "fixture-nonce",
@@ -139,6 +150,8 @@ class Handler(BaseHTTPRequestHandler):
             expiry = int(time.time()) + 12
             self.server.first_expiry = expiry
         elif grant == "refresh_token" and fields.get("refresh_token") == "fixture-refresh-token":
+            self.server.jwks_requests_at_refresh = self.server.jwks_requests
+            self.server.signing = self.server.rotated
             nonce = None  # A compliant refreshed ID token may omit the nonce claim.
             expiry = int(time.time()) + 180
             self.server.refreshed_expiry = expiry

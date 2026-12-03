@@ -114,7 +114,7 @@ impl Client {
             .map_err(|_| Error::Discovery)?;
         https_url(metadata.authorization_endpoint().as_str()).map_err(|_| Error::Discovery)?;
         let client = CoreClient::from_provider_metadata(
-            metadata,
+            metadata.clone(),
             ClientId::new(challenge.client_id.clone()),
             None,
         )
@@ -138,7 +138,13 @@ impl Client {
             state,
             verifier,
             controller_state: controller_state.to_owned(),
-            exchange: Exchange::new(self.http.clone(), client, authorization_service, nonce),
+            exchange: Exchange::new(
+                self.http.clone(),
+                client,
+                metadata,
+                authorization_service,
+                nonce,
+            ),
         })
     }
 }

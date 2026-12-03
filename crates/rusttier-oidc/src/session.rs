@@ -1,9 +1,11 @@
 //! Token exchange, claim verification, and controller authorization for a browser login.
 
-use openidconnect::core::CoreTokenResponse;
+use openidconnect::core::{
+    CoreIdTokenVerifier, CoreJsonWebKeySet, CoreProviderMetadata, CoreTokenResponse,
+};
 use openidconnect::{
-    AccessTokenHash, AuthorizationCode, Nonce, NonceVerifier, OAuth2TokenResponse,
-    PkceCodeVerifier, RefreshToken, TokenResponse,
+    AccessTokenHash, AuthorizationCode, ClaimsVerificationError, Nonce, NonceVerifier,
+    OAuth2TokenResponse, PkceCodeVerifier, RefreshToken, SignatureVerificationError, TokenResponse,
 };
 use reqwest::{StatusCode, Url};
 
@@ -12,6 +14,7 @@ use super::{Error, ProviderClient};
 pub(super) struct Exchange {
     http: reqwest::Client,
     client: ProviderClient,
+    metadata: CoreProviderMetadata,
     authorization_service: Url,
     nonce: Nonce,
 }
@@ -22,23 +25,30 @@ struct VerifiedToken {
     expires_at_ms: u64,
 }
 
+enum VerificationFailure {
+    UnknownKey,
+    Invalid,
+}
+
 impl Exchange {
     pub(super) fn new(
         http: reqwest::Client,
         client: ProviderClient,
+        metadata: CoreProviderMetadata,
         authorization_service: Url,
         nonce: Nonce,
     ) -> Self {
         Self {
             http,
             client,
+            metadata,
             authorization_service,
             nonce,
         }
     }
 
     pub(super) async fn complete_login(
-        self,
+        mut self,
         code: String,
         verifier: PkceCodeVerifier,
         controller_state: &str,
@@ -51,7 +61,7 @@ impl Exchange {
             .request_async(&self.http)
             .await
             .map_err(|_| Error::TokenExchange)?;
-        let token = self.verify_token(&response, &self.nonce)?;
+        let token = self.verify_token(&response, false).await?;
         self.authorize(&token, controller_state, false).await?;
         Ok(Session {
             subject: token.subject,
@@ -61,25 +71,71 @@ impl Exchange {
         })
     }
 
-    fn verify_token(
+    async fn verify_token(
+        &mut self,
+        response: &CoreTokenResponse,
+        refresh: bool,
+    ) -> Result<VerifiedToken, Error> {
+        match self.verify_with(response, refresh, self.metadata.jwks()) {
+            Ok(token) => Ok(token),
+            Err(VerificationFailure::Invalid) => Err(Error::InvalidToken),
+            Err(VerificationFailure::UnknownKey) => {
+                // Fetch only from the issuer's discovered URI and verify the same response once.
+                let keys = CoreJsonWebKeySet::fetch_async(self.metadata.jwks_uri(), &self.http)
+                    .await
+                    .map_err(|_| Error::Discovery)?;
+                let token = self
+                    .verify_with(response, refresh, &keys)
+                    .map_err(|_| Error::InvalidToken)?;
+                self.metadata = self.metadata.clone().set_jwks(keys);
+                Ok(token)
+            }
+        }
+    }
+
+    fn verify_with(
         &self,
         response: &CoreTokenResponse,
-        nonce: impl NonceVerifier,
-    ) -> Result<VerifiedToken, Error> {
-        let id_token = response.id_token().ok_or(Error::InvalidToken)?;
-        let verifier = self.client.id_token_verifier();
+        refresh: bool,
+        keys: &CoreJsonWebKeySet,
+    ) -> Result<VerifiedToken, VerificationFailure> {
+        let invalid = |_| VerificationFailure::Invalid;
+        let id_token = response.id_token().ok_or(VerificationFailure::Invalid)?;
+        let verifier = CoreIdTokenVerifier::new_public_client(
+            self.client.client_id().clone(),
+            self.metadata.issuer().clone(),
+            keys.clone(),
+        )
+        .set_allowed_algs(
+            self.metadata
+                .id_token_signing_alg_values_supported()
+                .clone(),
+        );
         let claims = id_token
-            .claims(&verifier, nonce)
-            .map_err(|_| Error::InvalidToken)?;
+            .claims(&verifier, |nonce: Option<&Nonce>| {
+                if refresh && nonce.is_none() {
+                    Ok(())
+                } else {
+                    (&self.nonce).verify(nonce)
+                }
+            })
+            .map_err(|error| match error {
+                ClaimsVerificationError::SignatureVerification(
+                    SignatureVerificationError::NoMatchingKey,
+                ) => VerificationFailure::UnknownKey,
+                _ => VerificationFailure::Invalid,
+            })?;
         if let Some(expected) = claims.access_token_hash() {
-            let algorithm = id_token.signing_alg().map_err(|_| Error::InvalidToken)?;
+            let algorithm = id_token
+                .signing_alg()
+                .map_err(|_| VerificationFailure::Invalid)?;
             let key = id_token
                 .signing_key(&verifier)
-                .map_err(|_| Error::InvalidToken)?;
+                .map_err(|_| VerificationFailure::Invalid)?;
             let actual = AccessTokenHash::from_token(response.access_token(), algorithm, key)
-                .map_err(|_| Error::InvalidToken)?;
+                .map_err(|_| VerificationFailure::Invalid)?;
             if actual != *expected {
-                return Err(Error::InvalidToken);
+                return Err(VerificationFailure::Invalid);
             }
         }
         Ok(VerifiedToken {
@@ -89,7 +145,7 @@ impl Exchange {
                 .expiration()
                 .timestamp_millis()
                 .try_into()
-                .map_err(|_| Error::InvalidToken)?,
+                .map_err(invalid)?,
         })
     }
 
@@ -171,11 +227,7 @@ impl Session {
             .request_async(&self.exchange.http)
             .await
             .map_err(|_| Error::TokenExchange)?;
-        let token = self
-            .exchange
-            .verify_token(&response, |nonce: Option<&Nonce>| {
-                nonce.map_or(Ok(()), |nonce| (&self.exchange.nonce).verify(Some(nonce)))
-            })?;
+        let token = self.exchange.verify_token(&response, true).await?;
         if token.subject != self.subject {
             return Err(Error::InvalidToken);
         }

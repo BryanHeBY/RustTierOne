@@ -4923,6 +4923,10 @@ def test_oidc_login(directory, args, cleanup, root, rust, moon, root_address):
             return config.get("authenticationURL")
 
     url = until("controller challenge to expose a browser link", login_url)
+    report = json.loads(rust.command("--json", "dump").stdout)
+    pending = next(port for port in report["networks"] if port["nwid"] == network)
+    if pending.get("authenticationURL") or url in json.dumps(report) or login_url() != url:
+        raise RuntimeError("diagnostic output retained the SSO ticket or invalidated the management login link")
     tls = ssl.create_default_context(cafile=provider.certificate)
 
     def authorization_location():
@@ -4986,6 +4990,8 @@ def test_oidc_login(directory, args, cleanup, root, rust, moon, root_address):
                 and provider.refreshed_expiry and config.get("authenticationExpiryTime") == provider.refreshed_expiry * 1000)
 
     until("refreshed SSO lease and TAP configuration", renewed)
+    if provider.jwks_requests != provider.jwks_requests_at_refresh + 1:
+        raise RuntimeError("renewal did not fetch the rotated signing key exactly once")
     if provider.central_requests != ["fixture-state", "refresh"] or provider.token_requests != [
         "authorization_code", "authorization_code", "authorization_code", "refresh_token"
     ]:

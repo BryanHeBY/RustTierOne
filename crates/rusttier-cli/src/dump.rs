@@ -42,7 +42,12 @@ pub(super) async fn export(
         }
     };
     let mut status: Value = serde_json::from_slice(&status)?;
-    let networks: Value = serde_json::from_slice(&networks)?;
+    let mut networks: Value = serde_json::from_slice(&networks)?;
+    if let Some(networks) = networks.as_array_mut() {
+        for network in networks.iter_mut().filter_map(Value::as_object_mut) {
+            network.remove("authenticationURL");
+        }
+    }
     let peers: Value = serde_json::from_slice(&peers)?;
     // The daemon snapshot and the file on disk can each contain Vault credentials.
     redact_vault_token(&mut status, "/config/settings/vault");
