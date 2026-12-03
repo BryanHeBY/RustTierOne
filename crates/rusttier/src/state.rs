@@ -272,8 +272,18 @@ impl StateStore for DirectoryStateStore {
 }
 
 fn read_prefix(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
-    match File::open(path) {
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
         Ok(file) => {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} is not a regular state file", path.display()),
+                ));
+            }
             let mut value = Vec::new();
             file.take(limit as u64).read_to_end(&mut value)?;
             Ok(Some(value))

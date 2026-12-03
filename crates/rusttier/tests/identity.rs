@@ -95,6 +95,20 @@ fn directory_store_excludes_another_owner_and_persists_deletion() {
 }
 
 #[test]
+fn directory_store_rejects_a_fifo_without_a_writer() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = DirectoryStateStore::open(home.path()).unwrap();
+    let path = home.path().join("planet");
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: The CString points to a live, null-terminated path in the fixture directory.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert_eq!(
+        store.load(StateKey::Planet).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn directory_store_retires_alternate_network_and_moon_filenames() {
     let root = tempfile::tempdir().unwrap();
     let mut store = DirectoryStateStore::open(root.path()).unwrap();

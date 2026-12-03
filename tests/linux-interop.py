@@ -3323,6 +3323,9 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
     secret = rust.home / "identity.secret"
     run(directory / "zerotier-idtool", "generate", secret, public)
     secret.chmod(0o600)
+    (rust.home / "local.conf").write_text(json.dumps({"settings": {
+        "allowSecondaryPort": False, "portMappingEnabled": False, "allowTcpFallbackRelay": False,
+    }}), encoding="utf-8")
     saved_identity = public.read_text().split(":", 1)[0]
     # Only prepare the temporary RustTier fixture. Identities and the signed
     # Moon are already present when the account runs the client.
@@ -3385,14 +3388,34 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
     if finish() != 0:
         raise RuntimeError("the service-account daemon did not exit cleanly")
 
+    network_cache = rust.home / "networks.d" / f"{network}.conf"
+    stock_id = stock.request("info")["address"]
+    peer_cache = rust.home / "peers.d" / f"{stock_id}.peer"
+    for cache in (network_cache, peer_cache):
+        cache.chmod(0)
+    peer_cache.parent.chmod(0o500)
+
     finish, restarted_identity = launch()
     if restarted_identity != identity or overlay_addresses(until("restored service-account TAP", port)) != addresses:
         raise RuntimeError("the service-account daemon did not restore its identity and network membership")
     for family in (4, 6):
-        until(f"service account recovered IPv{family} connectivity", lambda: ping(rust, stock_addresses[family]))
+        try:
+            until(f"stock reached the restarted service account over IPv{family}", lambda: ping(stock, addresses[family]))
+            until(f"service account recovered IPv{family} connectivity", lambda: ping(rust, stock_addresses[family]))
+        except RuntimeError as error:
+            log = (rust.home / "rusttierd.log").read_text(encoding="utf-8")
+            peers = rust.command("-j", "listpeers", check=False).stdout
+            raise RuntimeError(f"{error}\npeer state: {peers}\ndaemon log:\n{log}") from error
     if finish() != 0:
         raise RuntimeError("the restarted service-account daemon did not exit cleanly")
-    print("A non-root RustTier service account kept its network capabilities, state, and IPv4/IPv6 connectivity", flush=True)
+    if network_cache.stat().st_mode & 0o777 != 0o600 or peer_cache.stat().st_mode & 0o777 != 0:
+        raise RuntimeError("the daemon did not repair the network cache or leave the inaccessible peer cache in place")
+    log = (rust.home / "rusttierd.log").read_text(encoding="utf-8")
+    if f"could not save cached Peer({int(stock_id, 16)})" not in log:
+        raise RuntimeError("the read-only directory did not exercise a failed peer cache write")
+    peer_cache.parent.chmod(0o700)
+    print("A non-root RustTier service account recovered its membership and traffic from unreadable network and peer caches",
+          flush=True)
 
 
 def test_web_app(args, cleanup, rust, stock, rust_address, stock_address, root_address):

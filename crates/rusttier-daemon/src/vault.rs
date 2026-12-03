@@ -362,7 +362,15 @@ impl StateStore for SessionStore {
             .and_then(|identity| identity.bytes(key))
         {
             Some(bytes) => Ok(Some(bytes[..bytes.len().min(limit)].to_vec())),
-            None => self.disk.load_prefix(key, limit),
+            None => match self.disk.load_prefix(key, limit) {
+                Err(error)
+                    if !matches!(key, StateKey::IdentitySecret | StateKey::IdentityPublic) =>
+                {
+                    eprintln!("rusttierd could not read cached {key:?}: {error}");
+                    Ok(None)
+                }
+                result => result,
+            },
         }
     }
 
@@ -376,7 +384,13 @@ impl StateStore for SessionStore {
             Some(_) => Err(io::Error::other(
                 "the active Vault identity cannot be changed by the node",
             )),
-            None => self.disk.save(key, value),
+            None => match self.disk.save(key, value) {
+                Err(error) if matches!(key, StateKey::Peer(_) | StateKey::Planet) => {
+                    eprintln!("rusttierd could not save cached {key:?}: {error}");
+                    Ok(())
+                }
+                result => result,
+            },
         }
     }
 
@@ -401,6 +415,20 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn unavailable_planet_cache_uses_the_builtin_world() {
+        let home = tempfile::tempdir().unwrap();
+        let planet = home.path().join("planet");
+        std::fs::create_dir(&planet).unwrap();
+        let store = SessionStore {
+            disk: DirectoryStateStore::open(home.path()).unwrap(),
+            identity: None,
+        };
+        let node = rusttier::Node::new(store, rusttier::NodeOptions::default(), 0).unwrap();
+        assert_ne!(node.topology_status().unwrap().planet_world_id, 0);
+        assert!(planet.is_dir());
+    }
 
     #[tokio::test]
     #[ignore = "requires permission to bind a private loopback HTTP socket"]
