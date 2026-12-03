@@ -1143,7 +1143,7 @@ def test_managed_dns(args, cleanup, root, rust, stock, moon_id, root_address):
     rust.start(cleanup, args.rusttierd, env={**os.environ, "DBUS_SYSTEM_BUS_ADDRESS": bus_address})
     stock.start(cleanup, args.upstream)
     until("stock DNS peer management API", lambda: stock.request("info"))
-    stock.join(network)
+    stock_device = stock.join(network)["portDeviceName"]
     until("Rust DNS client management API", lambda: rust.request("info"))
     device = rust.join(network)["portDeviceName"]
     index = json.loads(run(*rust.prefix, "ip", "-j", "link", "show", "dev", device).stdout)[0]["ifindex"]
@@ -1153,9 +1153,10 @@ import socket
 import struct
 import sys
 
-address, domain, answer = sys.argv[1:]
+address, device, domain, answer = sys.argv[1:]
 family = socket.AF_INET6 if ':' in address else socket.AF_INET
 with socket.socket(family, socket.SOCK_DGRAM) as server:
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode() + b'\x00')
     server.bind((address, 53))
     print('ready', flush=True)
     while True:
@@ -1178,7 +1179,11 @@ with socket.socket(family, socket.SOCK_DGRAM) as server:
     second = ("fd27:6::1", "second.rusttier.example", "192.0.2.20")
     for address, domain, answer in (first, second):
         until(f"DNS server {address} reachable over the TAP", lambda: ping(rust, address))
-        server = subprocess.Popen([*stock.prefix, sys.executable, "-c", dns_server, address, f"build.{domain}", answer],
+        [route] = json.loads(run(*rust.prefix, "ip", "-j", "route", "get", address).stdout)
+        if route.get("dev") != device:
+            raise RuntimeError(f"DNS server {address} routed outside {device}: {route}")
+        server = subprocess.Popen([*stock.prefix, sys.executable, "-c", dns_server,
+                                   address, stock_device, f"build.{domain}", answer],
                                   stdout=subprocess.PIPE, text=True)
         cleanup.callback(stop, server)
         if bond_server_line(server, f"stock DNS server {address}") != "ready":
@@ -1217,7 +1222,10 @@ with socket.socket(family, socket.SOCK_DGRAM) as server:
         result = bus("call", service, manager, f"{service}.Manager", "ResolveHostname",
                      "isit", "0", f"build.{domain}", str(socket.AF_INET), "1")
         addresses, _, _ = json.loads(result.stdout)["data"]
-        if addresses != [[index, socket.AF_INET, list(ipaddress.ip_address(answer).packed)]]:
+        # The resolver labels returned addresses with a scope. The server's
+        # device-bound socket verifies the interface that carried the DNS query.
+        records = [(family, data) for _, family, data in addresses]
+        if records != [(socket.AF_INET, list(ipaddress.ip_address(answer).packed))]:
             raise RuntimeError(f"resolver did not obtain the stock peer's answer for {domain}: {addresses}")
 
     def revision(number, expected=None):
