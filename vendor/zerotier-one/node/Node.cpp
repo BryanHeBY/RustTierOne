@@ -77,17 +77,7 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 	idtmp[1] = 0;
 	char tmp[2048];
 	int n = stateObjectGet(tptr, ZT_STATE_OBJECT_IDENTITY_SECRET, idtmp, tmp, sizeof(tmp) - 1);
-	if (n > 0) {
-		tmp[n] = (char)0;
-		if (! RR->identity.fromString(tmp) || ! RR->identity.hasPrivate() || ! RR->identity.locallyValidate()) {
-			result = ZT_RUSTTIER_RESULT_FATAL_ERROR_INVALID_IDENTITY;
-			return;
-		}
-		RR->identity.toString(false, RR->publicIdentityStr);
-		RR->identity.toString(true, RR->secretIdentityStr);
-	}
-
-	if (n <= 0) {
+	if (n == -1) {
 		RR->identity.generate();
 		RR->identity.toString(false, RR->publicIdentityStr);
 		RR->identity.toString(true, RR->secretIdentityStr);
@@ -97,6 +87,17 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 		stateObjectPut(tptr, ZT_STATE_OBJECT_IDENTITY_PUBLIC, idtmp, RR->publicIdentityStr, (unsigned int)strlen(RR->publicIdentityStr));
 	}
 	else {
+		if (n <= 0 || n >= (int)sizeof(tmp)) {
+			result = ZT_RUSTTIER_RESULT_FATAL_ERROR_INVALID_IDENTITY;
+			return;
+		}
+		tmp[n] = (char)0;
+		if (! RR->identity.fromString(tmp) || ! RR->identity.hasPrivate() || ! RR->identity.locallyValidate()) {
+			result = ZT_RUSTTIER_RESULT_FATAL_ERROR_INVALID_IDENTITY;
+			return;
+		}
+		RR->identity.toString(false, RR->publicIdentityStr);
+		RR->identity.toString(true, RR->secretIdentityStr);
 		idtmp[0] = RR->identity.address().toInt();
 		idtmp[1] = 0;
 		n = stateObjectGet(tptr, ZT_STATE_OBJECT_IDENTITY_PUBLIC, idtmp, tmp, sizeof(tmp) - 1);

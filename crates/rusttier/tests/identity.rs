@@ -123,6 +123,8 @@ fn rejects_invalid_private_identities_without_replacing_them() {
     let public = first.status().public_identity;
     drop(first);
     let secret_file = home.path().join("identity.secret");
+    let public_file = home.path().join("identity.public");
+    let original_public = std::fs::read(&public_file).unwrap();
     let valid_secret = std::fs::read_to_string(&secret_file).unwrap();
     let (_, private) = valid_secret.rsplit_once(':').unwrap();
     let other_secret = Identity::generate(None).unwrap().secret_string().unwrap();
@@ -146,7 +148,7 @@ fn rejects_invalid_private_identities_without_replacing_them() {
         let identity: Identity = mismatched.parse().unwrap();
         assert!(!identity.validate().unwrap());
     }
-    for invalid in [public, malformed, bad_dh, bad_signing] {
+    for invalid in [String::new(), public, malformed, bad_dh, bad_signing] {
         std::fs::write(&secret_file, invalid.as_bytes()).unwrap();
         let store = DirectoryStateStore::open(home.path()).unwrap();
         assert!(matches!(
@@ -154,6 +156,7 @@ fn rejects_invalid_private_identities_without_replacing_them() {
             Err(Error::InvalidIdentity)
         ));
         assert!(std::fs::read(&secret_file).unwrap() == invalid.as_bytes());
+        assert_eq!(std::fs::read(&public_file).unwrap(), original_public);
     }
 }
 
