@@ -38,8 +38,45 @@ pub fn redact(config: &mut Map<String, Value>) {
     }
 }
 
+pub fn merge_token(previous: Option<&Value>, next: &mut Map<String, Value>) -> io::Result<()> {
+    let Some(previous) = previous else {
+        return Ok(());
+    };
+    let address = |url: Option<&Value>| {
+        let address = url.and_then(Value::as_str).unwrap_or_default();
+        let address = if address.is_empty() {
+            std::env::var("VAULT_ADDR").unwrap_or_default()
+        } else {
+            address.to_owned()
+        };
+        Url::parse(&address).ok().map(|url| url.origin())
+    };
+    let previous_origin = address(previous.get("vaultURL"));
+    let same_origin = previous_origin.is_some() && previous_origin == address(next.get("vaultURL"));
+    if !same_origin
+        && next
+            .get("vaultToken")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "changing the Vault origin requires an explicit token",
+        ));
+    }
+    if same_origin && let Some(token) = previous.get("vaultToken") {
+        next.entry("vaultToken").or_insert_with(|| token.clone());
+    }
+    Ok(())
+}
+
 pub struct Vault {
     client: Client,
+    endpoint: Url,
+    token: HeaderValue,
+}
+
+struct Credentials {
     endpoint: Url,
     token: HeaderValue,
 }
@@ -96,8 +133,8 @@ struct Record {
     public: Option<String>,
 }
 
-impl Vault {
-    pub fn configure(settings: Option<&Settings>) -> io::Result<Option<Self>> {
+impl Credentials {
+    fn resolve(settings: Option<&Settings>) -> io::Result<Option<Self>> {
         let explicit = settings.is_some();
         let defaults = Settings::default();
         let settings = settings.unwrap_or(&defaults);
@@ -149,6 +186,19 @@ impl Vault {
         let mut token = HeaderValue::from_str(&token)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid Vault token"))?;
         token.set_sensitive(true);
+        Ok(Some(Self { endpoint, token }))
+    }
+}
+
+pub fn validate(settings: Option<&Settings>) -> io::Result<()> {
+    Credentials::resolve(settings).map(|_| ())
+}
+
+impl Vault {
+    pub fn configure(settings: Option<&Settings>) -> io::Result<Option<Self>> {
+        let Some(Credentials { endpoint, token }) = Credentials::resolve(settings)? else {
+            return Ok(None);
+        };
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))

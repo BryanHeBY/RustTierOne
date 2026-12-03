@@ -27,6 +27,7 @@ pub struct LiveSettings {
 
 impl LiveSettings {
     pub fn parse(config: &LocalConfig, home: &Path, bind: Option<IpAddr>) -> io::Result<Self> {
+        crate::vault::validate(config.settings.vault.as_ref())?;
         Ok(Self {
             underlay: config.underlay(bind)?,
             options: config.settings.node(),

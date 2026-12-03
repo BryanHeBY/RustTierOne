@@ -223,6 +223,33 @@ def test(root, vault):
         invalid = {"vault": {**settings["vault"], "vaultToken": ""}}
         if update(invalid) != 400 or config.read_bytes() != written:
             raise RuntimeError("the management API persisted incomplete Vault credentials")
+        for changed in (f"https://127.0.0.1:{vault.server_port}", f"http://localhost:{vault.server_port}",
+                        f"http://127.0.0.1:{vault.server_port % 65535 + 1}"):
+            if update({"vault": {**settings["vault"], "vaultURL": changed}}) != 400 or config.read_bytes() != written:
+                raise RuntimeError("the management API reused a token across Vault origins")
+
+        changed = f"http://localhost:{vault.server_port}"
+        migrated = {**settings["vault"], "vaultURL": changed, "vaultToken": CONFIG_TOKEN}
+        if update({"vault": migrated}) != 200 or json.loads(config.read_bytes())["settings"]["vault"] != migrated:
+            raise RuntimeError("the management API did not accept an explicit credential for the new Vault origin")
+        if update({"vault": {**settings["vault"], "vaultToken": TOKEN}}) != 200:
+            raise RuntimeError("the management API could not restore the test Vault configuration")
+
+        invalid = json.loads(written)
+        del invalid["settings"]["vault"]["vaultToken"]
+        invalid["settings"]["enableMetrics"] = True
+        candidate = config.with_suffix(".next")
+        candidate.write_text(json.dumps(invalid))
+        candidate.replace(config)
+        deadline = time.monotonic() + 5
+        while "kept the active local.conf settings: Vault address and token are required" not in (home / "daemon.log").read_text():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("file reload accepted an incomplete Vault configuration")
+            time.sleep(0.05)
+        if cli(home, "/config")["settings"] != settings:
+            raise RuntimeError("file reload published settings alongside an incomplete Vault configuration")
+        candidate.write_bytes(written)
+        candidate.replace(config)
 
     with daemon(home, token="", vault_path=None):
         assert_identity(home, identity)
