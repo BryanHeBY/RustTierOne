@@ -13,8 +13,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zbus::fdo::{self, DBusProxy, PropertiesProxy};
 use zbus::names::{BusName, InterfaceName, OwnedUniqueName};
-use zbus::zvariant::OwnedObjectPath;
-use zbus::{Connection, Proxy};
+use zbus::{Connection, OwnedObjectPath, Proxy};
 
 const SERVICE: &str = "org.freedesktop.resolve1";
 const PATH: &str = "/org/freedesktop/resolve1";
@@ -253,8 +252,8 @@ async fn resolver_matches(
 ) -> zbus::Result<bool> {
     let path: OwnedObjectPath = resolver.call("GetLink", &(index,)).await?;
     let properties = PropertiesProxy::builder(resolver.connection())
-        .destination(resolver.destination().to_owned())?
-        .path(path)?
+        .destination(resolver.destination().to_owned())
+        .path(path)
         .build()
         .await?;
     let mut actual = properties

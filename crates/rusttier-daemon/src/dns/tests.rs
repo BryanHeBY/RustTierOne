@@ -81,13 +81,9 @@ impl PrivateBus {
 
     async fn resolver(&self, manager: MockResolver) -> Connection {
         Builder::address(self.address.as_str())
-            .unwrap()
             .name(SERVICE)
-            .unwrap()
             .serve_at(MOCK_LINK, MockLink(manager.clone()))
-            .unwrap()
             .serve_at(PATH, manager)
-            .unwrap()
             .build()
             .await
             .unwrap()
@@ -206,7 +202,6 @@ async fn resolver_configuration_is_reverted_and_restored_across_service_changes(
     let service = bus.resolver(first.clone()).await;
     let mut link = ResolvedLink::new(17);
     let client = Builder::address(bus.address.as_str())
-        .unwrap()
         .build()
         .await
         .unwrap();
@@ -254,19 +249,16 @@ async fn resolver_configuration_is_reverted_and_restored_across_service_changes(
 #[ignore = "run through tests/linux-dns.sh with an isolated systemd-resolved instance"]
 async fn system_resolver_applies_and_removes_tap_configuration() {
     use tun_rs::{DeviceBuilder, Layer};
+    use zbus::OwnedObjectPath;
     use zbus::proxy::{Builder as ProxyBuilder, CacheProperties};
-    use zbus::zvariant::OwnedObjectPath;
 
     assert!(std::env::var_os("RUSTTIER_TEST_SYSTEM_RESOLVED").is_some());
     let bus = Connection::system().await.unwrap();
     ensure_local_bus(&bus).await.unwrap();
     let manager: Proxy<'_> = ProxyBuilder::new(&bus)
         .destination(SERVICE)
-        .unwrap()
         .path(PATH)
-        .unwrap()
         .interface(INTERFACE)
-        .unwrap()
         .cache_properties(CacheProperties::No)
         .build()
         .await
@@ -322,11 +314,8 @@ async fn system_resolver_applies_and_removes_tap_configuration() {
     let path: OwnedObjectPath = manager.call("GetLink", &(index as i32,)).await.unwrap();
     let dbus_link: Proxy<'_> = ProxyBuilder::new(&bus)
         .destination(SERVICE)
-        .unwrap()
         .path(path)
-        .unwrap()
         .interface(LINK_INTERFACE)
-        .unwrap()
         .cache_properties(CacheProperties::No)
         .build()
         .await
