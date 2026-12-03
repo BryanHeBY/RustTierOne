@@ -421,17 +421,27 @@ impl<S: StateStore> Node<S> {
     }
 
     /// Publish the host's current local transport endpoints for peer discovery.
+    /// Any unadvertisable endpoint rejects the entire batch. An empty list clears it.
     pub fn set_local_endpoints(&mut self, endpoints: &[SocketAddr]) -> Result<(), Error> {
+        self.replace_local_endpoints(endpoints, true)
+    }
+
+    pub(crate) fn replace_local_endpoints(
+        &mut self,
+        endpoints: &[SocketAddr],
+        require_all: bool,
+    ) -> Result<(), Error> {
+        let addresses: Vec<_> = endpoints.iter().copied().map(net::to_native).collect();
         self.call(|node| {
-            // SAFETY: The owning thread serializes both operations. The native
-            // core copies each address before the temporary sockaddr is dropped.
+            // SAFETY: The owning thread keeps the complete socket address array live for the call.
             unsafe {
-                ffi::ZT_Node_clearLocalInterfaceAddresses(node);
-                for &endpoint in endpoints {
-                    ffi::ZT_Node_addLocalInterfaceAddress(node, &net::to_native(endpoint));
-                }
+                ffi::ZT_RustTier_replaceLocalInterfaceAddresses(
+                    node,
+                    addresses.as_ptr(),
+                    addresses.len(),
+                    i32::from(require_all),
+                )
             }
-            ffi::ZT_RESULT_OK
         })
     }
 

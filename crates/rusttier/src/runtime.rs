@@ -229,22 +229,35 @@ impl NodeHandle {
     }
 
     /// Publish the host's current local transport endpoints for peer discovery.
+    /// Any unadvertisable endpoint rejects the entire batch. An empty list clears it.
     pub async fn set_local_endpoints(
         &self,
         endpoints: Vec<SocketAddr>,
     ) -> Result<(), RuntimeError> {
-        self.update_wire_endpoints(endpoints, Vec::new()).await
+        self.request(|reply| Command::LocalEndpoints {
+            endpoints,
+            retired: Vec::new(),
+            require_all: true,
+            reply,
+        })
+        .await
     }
 
-    /// Publish current endpoints and retire closed or disallowed paths on the node owner thread.
+    /// Update a transport's bound endpoints and retire closed or disallowed paths on the node owner thread.
+    /// Endpoints such as loopback addresses are used to track available socket families only.
     /// Call this with the same endpoints when the host's path policy changes.
     pub async fn update_wire_endpoints(
         &self,
         endpoints: Vec<SocketAddr>,
         retired_sockets: Vec<i64>,
     ) -> Result<(), RuntimeError> {
-        self.request(|reply| Command::LocalEndpoints(endpoints, retired_sockets, reply))
-            .await
+        self.request(|reply| Command::LocalEndpoints {
+            endpoints,
+            retired: retired_sockets,
+            require_all: false,
+            reply,
+        })
+        .await
     }
 
     /// Replace the bonding configuration with a single default policy.

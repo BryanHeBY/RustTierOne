@@ -42,6 +42,8 @@ The state-object comments mark paths as code so Rustdoc preserves the angle-brac
 
 `ZT_RustTier_retireLocalSockets` removes paths whose underlay sockets the host has closed and probes those peers through the sockets currently available. `ZT_RustTier_refreshWirePaths` also accepts the host's available address families. It rechecks cached direct and bonded paths against the host callback and keeps retired endpoints until the host allows them and their address family is available.
 
+`ZT_RustTier_replaceLocalInterfaceAddresses` publishes an endpoint list atomically. A strict update rejects any unsupported endpoint and keeps the previous list. Hosts can also pass all bound sockets and advertise just the supported endpoints.
+
 The `ZT_RustTier_*Identity` functions expose owned identity handles, native formatting, validation, and signatures to the Rust tooling.
 
 `ZT_RustTier_generateWorldKeyPair` and `ZT_RustTier_signWorld` expose the core's world signing and serialization to the Rust tooling for Moon and Planet definitions.

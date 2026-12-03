@@ -32,7 +32,12 @@ pub(super) enum Command {
     Online(Reply<bool>),
     Status(Reply<NodeStatus>),
     TopologyStatus(Reply<TopologyStatus>),
-    LocalEndpoints(Vec<SocketAddr>, Vec<i64>, Reply<()>),
+    LocalEndpoints {
+        endpoints: Vec<SocketAddr>,
+        retired: Vec<i64>,
+        require_all: bool,
+        reply: Reply<()>,
+    },
     BondingPolicy(BondPolicy, Reply<()>),
     ConfigureBonding(BondConfig, Reply<()>),
     RotateBond(u64, Reply<bool>),
@@ -284,10 +289,15 @@ fn handle_command(
         Command::TopologyStatus(reply) => {
             let _ = reply.send(node.topology_status().map_err(Into::into));
         }
-        Command::LocalEndpoints(endpoints, retired, reply) => {
+        Command::LocalEndpoints {
+            endpoints,
+            retired,
+            require_all,
+            reply,
+        } => {
             let now = unix_ms()?;
             let result = node
-                .set_local_endpoints(&endpoints)
+                .replace_local_endpoints(&endpoints, require_all)
                 .and_then(|()| node.refresh_wire_paths(&retired, &endpoints, now));
             let _ = reply.send(result.map_err(Into::into));
         }

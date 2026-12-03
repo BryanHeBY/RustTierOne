@@ -2093,6 +2093,9 @@ enum ZT_RustTier_AddressScope {
 
 ZT_SDK_API enum ZT_RustTier_AddressScope ZT_RustTier_addressScope(const struct sockaddr_storage* address);
 
+/* Bulk replacement retains the old list on error. Set requireAll to reject unsupported endpoints. */
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_replaceLocalInterfaceAddresses(ZT_Node* node, const struct sockaddr_storage* addresses, size_t count, int requireAll);
+
 /** Resolve a host-owned socket to a NUL-terminated interface name and local port. */
 typedef int (*ZT_RustTier_SocketInfoFunction)(void*, uint64_t, char[ZT_MAX_PHYSIFNAME], uint16_t*);
 

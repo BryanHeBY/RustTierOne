@@ -1,4 +1,4 @@
-//! Check how a native identity collision reaches the host and halts the node.
+//! Check node lifecycle events and validation at the native boundary.
 
 use std::sync::mpsc;
 
@@ -53,4 +53,19 @@ fn native_identity_collision_halts_the_node_and_notifies_the_host() {
             .any(|event| event == NodeEvent::IdentityCollision)
     );
     assert!(matches!(node.background_tasks(1001), Err(Error::Halted)));
+}
+
+#[test]
+fn invalid_local_endpoints_return_a_nonfatal_error() {
+    let home = tempfile::tempdir().unwrap();
+    let store = DirectoryStateStore::open(home.path()).unwrap();
+    let mut node = Node::new(store, NodeOptions::default(), 1000).unwrap();
+    let valid = "192.168.10.2:9993".parse().unwrap();
+    let invalid = "127.0.0.1:9993".parse().unwrap();
+    assert!(matches!(
+        node.set_local_endpoints(&[valid, invalid]),
+        Err(Error::Core(ffi::ZT_RESULT_ERROR_BAD_PARAMETER))
+    ));
+    node.set_local_endpoints(&[valid]).unwrap();
+    node.set_local_endpoints(&[]).unwrap();
 }

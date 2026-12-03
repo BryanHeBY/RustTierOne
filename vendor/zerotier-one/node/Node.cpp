@@ -691,6 +691,27 @@ void Node::clearLocalInterfaceAddresses()
 	_directPaths.clear();
 }
 
+ZT_ResultCode Node::replaceLocalInterfaceAddresses(const struct sockaddr_storage* addresses, size_t count, bool requireAll)
+{
+	std::vector<InetAddress> next;
+	next.reserve(count);
+	for (size_t i = 0; i < count; ++i) {
+		const InetAddress address(addresses[i]);
+		if (! address.port() || ! Path::isAddressValidForPath(address)) {
+			if (requireAll) {
+				return ZT_RESULT_ERROR_BAD_PARAMETER;
+			}
+			continue;
+		}
+		if (std::find(next.begin(), next.end(), address) == next.end()) {
+			next.push_back(address);
+		}
+	}
+	Mutex::Lock _l(_directPaths_m);
+	_directPaths.swap(next);
+	return ZT_RESULT_OK;
+}
+
 int Node::sendUserMessage(void* tptr, uint64_t dest, uint64_t typeId, const void* data, unsigned int len)
 {
 	const Address recipient(dest);
@@ -1135,6 +1156,22 @@ enum ZT_RustTier_AddressScope ZT_RustTier_addressScope(const struct sockaddr_sto
 	static_assert((int)InetAddress::IP_SCOPE_PRIVATE == (int)ZT_RUSTTIER_ADDRESS_SCOPE_PRIVATE);
 
 	return address ? static_cast<ZT_RustTier_AddressScope>(InetAddress(address).ipScope()) : ZT_RUSTTIER_ADDRESS_SCOPE_NONE;
+}
+
+enum ZT_ResultCode ZT_RustTier_replaceLocalInterfaceAddresses(ZT_Node* node, const struct sockaddr_storage* addresses, size_t count, int requireAll)
+{
+	if (! node || (count && ! addresses)) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		return reinterpret_cast<ZeroTier::Node*>(node)->replaceLocalInterfaceAddresses(addresses, count, requireAll != 0);
+	}
+	catch (const std::bad_alloc&) {
+		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
 }
 
 enum ZT_ResultCode ZT_RustTier_setBondingPolicy(ZT_Node* node, uint8_t policy, ZT_RustTier_SocketInfoFunction socketInfo)

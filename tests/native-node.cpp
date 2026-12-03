@@ -134,6 +134,28 @@ void cachedPeerIsReturnedOnFirstLookup()
 	ZT_Node_delete(raw);
 }
 
+void endpointReplacementIsAtomic()
+{
+	using ZeroTier::InetAddress;
+
+	Host host;
+	ZT_Node* raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	const InetAddress initial("192.168.10.2/9993");
+	const InetAddress replacement("fd00::2/9993");
+	const InetAddress unsupported("127.0.0.1/9993");
+	const sockaddr_storage mixed[] = { replacement, unsupported, replacement };
+	assert(ZT_RustTier_replaceLocalInterfaceAddresses(raw, &initial, 1, 1) == ZT_RESULT_OK);
+	assert(ZT_RustTier_replaceLocalInterfaceAddresses(raw, mixed, 3, 1) == ZT_RESULT_ERROR_BAD_PARAMETER);
+	assert(node->directPaths() == std::vector<InetAddress>{ initial });
+	assert(ZT_RustTier_replaceLocalInterfaceAddresses(raw, mixed, 3, 0) == ZT_RESULT_OK);
+	assert(node->directPaths() == std::vector<InetAddress>{ replacement });
+	assert(ZT_RustTier_replaceLocalInterfaceAddresses(raw, nullptr, 0, 1) == ZT_RESULT_OK);
+	assert(node->directPaths().empty());
+	ZT_Node_delete(raw);
+}
+
 }
 
 int main()
@@ -141,4 +163,5 @@ int main()
 	nodeInitializationRecoversFromTopologyFailure();
 	controllerBlocksDeduplicateOnlyAfterPersistence();
 	cachedPeerIsReturnedOnFirstLookup();
+	endpointReplacementIsAtomic();
 }
