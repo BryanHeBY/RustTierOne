@@ -92,7 +92,10 @@ void PacketMultiplexer::setUpPostDecodeReceiveThreads(unsigned int concurrency, 
 				MAC sourceMac = MAC(packet->source);
 				MAC destMac = MAC(packet->dest);
 
-				RR->node->putFrame(packet->tPtr, packet->nwid, packet->nuptr, sourceMac, destMac, packet->etherType, 0, (const void*)packet->data, packet->len);
+				const auto network = RR->node->network(packet->nwid);
+				if (network && network->userPtr() == packet->nuptr && network->permitsFrames()) {
+					RR->node->putFrame(packet->tPtr, packet->nwid, network->userPtr(), sourceMac, destMac, packet->etherType, 0, (const void*)packet->data, packet->len);
+				}
 				{
 					Mutex::Lock l(_rxPacketVector_m);
 					_rxPacketVector.push_back(packet);

@@ -766,6 +766,9 @@ bool Network::filterOutgoingPacket(
 
 	Mutex::Lock _l(_lock);
 
+	if (! _permitsFrames()) {
+		return false;
+	}
 	Membership* const membership = (ztDest) ? _memberships.get(ztDest) : (Membership*)0;
 
 	switch (_doZtFilter(RR, rrl, _config, membership, false, ztSource, ztFinalDest, macSource, macDest, frameData, frameLen, etherType, vlanId, _config.rules, _config.ruleCount, cc, ccLength, ccWatch, qosBucket)) {
@@ -955,6 +958,9 @@ int Network::filterIncomingPacket(
 
 	Mutex::Lock _l(_lock);
 
+	if (! _permitsFrames()) {
+		return 0;
+	}
 	Membership& membership = _membership(sourcePeer->address());
 
 	switch (_doZtFilter(RR, rrl, _config, &membership, true, sourcePeer->address(), ztFinalDest, macSource, macDest, frameData, frameLen, etherType, vlanId, _config.rules, _config.ruleCount, cc, ccLength, ccWatch, qosBucket)) {
@@ -1537,7 +1543,7 @@ bool Network::gate(void* tPtr, const SharedPtr<Peer>& peer)
 	// int64_t comRevocationThreshold = 0;
 	Mutex::Lock _l(_lock);
 	try {
-		if (_config) {
+		if (_permitsFrames()) {
 			Membership* m = _memberships.get(peer->address());
 			// if (m) {
 			//	comTimestamp = m->comTimestamp();

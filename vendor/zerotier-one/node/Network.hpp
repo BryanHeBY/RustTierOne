@@ -102,6 +102,11 @@ class Network {
 		Mutex::Lock _l(_lock);
 		return _status();
 	}
+	inline bool permitsFrames() const
+	{
+		Mutex::Lock _l(_lock);
+		return _permitsFrames();
+	}
 	inline const NetworkConfig& config() const
 	{
 		return _config;
@@ -440,7 +445,7 @@ class Network {
 	void _setNetconfFailure(void* tPtr, NetconfFailure failure);   // assumes _lock is locked
 	ZT_VirtualNetworkStatus _status() const;
 	void _externalConfig(ZT_VirtualNetworkConfig* ec) const;   // assumes _lock is locked
-	bool _gate(const SharedPtr<Peer>& peer);
+	bool _permitsFrames() const { return ! _destroyed && _status() == ZT_NETWORK_STATUS_OK; }
 	void _sendUpdatesToMembers(void* tPtr, const MulticastGroup* const newMulticastGroup);
 	void _announceMulticastGroupsTo(void* tPtr, const Address& peer, const std::vector<MulticastGroup>& allMulticastGroups);
 	std::vector<MulticastGroup> _allMulticastGroups() const;

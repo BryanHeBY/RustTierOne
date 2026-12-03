@@ -17,6 +17,7 @@ struct Host {
 	std::string networkState;
 	uint64_t peerId = 0;
 	std::string peerState;
+	unsigned int frames = 0;
 
 	static int load(ZT_Node*, void* user, void*, ZT_StateObjectType type, const uint64_t id[2], void* output, unsigned int capacity)
 	{
@@ -51,6 +52,10 @@ struct Host {
 
 	static void event(ZT_Node*, void*, void*, ZT_Event, const void*) {}
 	static int configurePort(ZT_Node*, void*, void*, uint64_t, void**, ZT_VirtualNetworkConfigOperation, const ZT_VirtualNetworkConfig*) { return 0; }
+	static void frame(ZT_Node*, void* user, void*, uint64_t, void**, uint64_t, uint64_t, unsigned int, unsigned int, const void*, unsigned int)
+	{
+		++static_cast<Host*>(user)->frames;
+	}
 
 	ZT_ResultCode start(ZT_Node** node)
 	{
@@ -60,6 +65,7 @@ struct Host {
 		callbacks.statePutFunction = save;
 		callbacks.eventCallback = event;
 		callbacks.virtualNetworkConfigFunction = configurePort;
+		callbacks.virtualNetworkFrameFunction = frame;
 		return ZT_Node_new(node, &config, this, nullptr, &callbacks, 1000);
 	}
 };
@@ -156,6 +162,63 @@ void endpointReplacementIsAtomic()
 	ZT_Node_delete(raw);
 }
 
+void blockedNetworksStopSynchronousFrames()
+{
+	constexpr uint64_t id = 0x123456789a000005;
+	Host host;
+	ZT_Node* raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	assert(node->join(id, nullptr, nullptr) == ZT_RESULT_OK);
+	{
+		const auto network = node->network(id);
+		ZeroTier::NetworkConfig config;
+		config.networkId = id;
+		config.issuedTo = node->RR->identity.address();
+		config.type = ZT_NETWORK_TYPE_PUBLIC;
+		config.ruleCount = 1;
+		config.rules[0].t = ZT_NETWORK_RULE_ACTION_ACCEPT;
+		assert(network->setConfiguration(nullptr, config, false) == 2);
+		ZeroTier::Identity remote;
+		remote.generate();
+		ZeroTier::SharedPtr<ZeroTier::Peer> peer(new ZeroTier::Peer(node->RR, node->RR->identity, remote));
+		const auto mac = network->mac();
+		const uint8_t data[] = { 1, 2 };
+		volatile int64_t next = 0;
+		const auto submit = [&] {
+			assert(ZT_Node_processVirtualNetworkFrame(raw, nullptr, 1000, id, mac.toInt(), mac.toInt(), 0x88b5, 0, data, sizeof(data), &next) == ZT_RESULT_OK);
+		};
+		assert(network->gate(nullptr, peer));
+		submit();
+		assert(host.frames == 1);
+		network->setAccessDenied(nullptr);
+		assert(network->hasConfig() && ! network->gate(nullptr, peer));
+		assert(network->filterIncomingPacket(nullptr, peer, config.issuedTo, mac, mac, data, sizeof(data), 0x88b5, 0) == 0);
+		submit();
+		assert(host.frames == 1);
+		assert(network->setConfiguration(nullptr, config, false) == 2);
+		submit();
+		assert(host.frames == 2);
+	}
+	ZT_Node_delete(raw);
+}
+
+void leaveReturnsHostPointer()
+{
+	constexpr uint64_t id = 0x123456789a000005;
+	Host host;
+	ZT_Node* raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	int context = 7;
+	void* returned = nullptr;
+	assert(ZT_Node_join(raw, id, &context, nullptr) == ZT_RESULT_OK);
+	assert(ZT_Node_leave(raw, id, &returned, nullptr) == ZT_RESULT_OK);
+	assert(returned == &context);
+	assert(ZT_Node_leave(raw, id, &returned, nullptr) == ZT_RESULT_OK);
+	assert(returned == nullptr);
+	ZT_Node_delete(raw);
+}
+
 }
 
 int main()
@@ -164,4 +227,6 @@ int main()
 	controllerBlocksDeduplicateOnlyAfterPersistence();
 	cachedPeerIsReturnedOnFirstLookup();
 	endpointReplacementIsAtomic();
+	blockedNetworksStopSynchronousFrames();
+	leaveReturnsHostPointer();
 }

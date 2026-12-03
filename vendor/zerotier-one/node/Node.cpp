@@ -464,6 +464,9 @@ ZT_ResultCode Node::join(uint64_t nwid, void* uptr, void* tptr)
 
 ZT_ResultCode Node::leave(uint64_t nwid, void** uptr, void* tptr)
 {
+	if (uptr) {
+		*uptr = nullptr;
+	}
 	ZT_VirtualNetworkConfig ctmp;
 	void** nUserPtr = (void**)0;
 	// Keep a local SharedPtr to the network so we can call the destroy
@@ -478,7 +481,7 @@ ZT_ResultCode Node::leave(uint64_t nwid, void** uptr, void* tptr)
 			return ZT_RESULT_OK;
 		}
 		if (uptr) {
-			*uptr = (*nw)->userPtr();
+			*uptr = *(*nw)->userPtr();
 		}
 		(*nw)->externalConfig(&ctmp);
 		(*nw)->destroy();

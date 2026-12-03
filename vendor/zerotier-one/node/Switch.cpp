@@ -265,7 +265,7 @@ void Switch::onRemotePacket(void* tPtr, const int64_t localSocket, const InetAdd
 
 void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, const MAC& from, const MAC& to, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, LocalFrameReply& reply)
 {
-	if (! network->hasConfig()) {
+	if (! network->permitsFrames()) {
 		return;
 	}
 
