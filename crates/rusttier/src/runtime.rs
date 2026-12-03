@@ -511,18 +511,25 @@ impl PacketDelivery {
 
     pub(crate) async fn invalidated(&self, ip_length: Option<usize>) {
         let mut configuration = self.configuration.clone();
-        while self.is_valid(ip_length) && configuration.changed().await.is_ok() {}
+        tokio::select! {
+            () = self.token.retired.notified() => {},
+            () = async {
+                while self.is_valid(ip_length) && configuration.changed().await.is_ok() {}
+            } => {},
+        }
     }
 }
 
 struct FrameQueue {
     receiver: mpsc::Receiver<AuthorizedPacket<OwnedFrame>>,
+    token: Arc<PortToken>,
     retired_ports: Arc<Notify>,
 }
 
 impl Drop for FrameQueue {
     fn drop(&mut self) {
         self.receiver.close();
+        self.token.retire();
         self.retired_ports.notify_one();
     }
 }
@@ -601,14 +608,47 @@ enum Command {
     },
 }
 
-pub(crate) struct PortToken(AtomicU64);
+pub(crate) struct PortToken {
+    generation: AtomicU64,
+    retired: Notify,
+}
 
 impl PortToken {
+    // This even generation permanently retires the port without authorizing delivery.
+    const RETIRED: u64 = u64::MAX - 1;
+
+    fn new(authorized: bool) -> Self {
+        Self {
+            generation: AtomicU64::new(u64::from(authorized)),
+            retired: Notify::new(),
+        }
+    }
+
     pub(crate) fn authorization(&self) -> Option<u64> {
         // Odd generations authorize delivery. A revoke and subsequent grant
         // advance the generation so frames queued before the revoke expire.
-        let generation = self.0.load(Ordering::Acquire);
+        let generation = self.generation.load(Ordering::Acquire);
         (generation & 1 != 0).then_some(generation)
+    }
+
+    fn advance_authorization(&self) {
+        let generation = self.generation.load(Ordering::Relaxed);
+        if generation != Self::RETIRED {
+            // Only the runtime advances this value. A concurrent retirement
+            // can win the exchange and must remain permanent.
+            let _ = self.generation.compare_exchange(
+                generation,
+                generation + 1,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    pub(crate) fn retire(&self) {
+        if self.generation.swap(Self::RETIRED, Ordering::AcqRel) != Self::RETIRED {
+            self.retired.notify_waiters();
+        }
     }
 }
 
@@ -1149,9 +1189,7 @@ fn open_port(
     if ports.contains_key(&network) {
         return Err(RuntimeError::PortInUse(network));
     }
-    let token = Arc::new(PortToken(AtomicU64::new(u64::from(is_authorized(
-        config.as_ref(),
-    )))));
+    let token = Arc::new(PortToken::new(is_authorized(config.as_ref())));
     let (frames_tx, frames) = mpsc::channel(PACKET_CAPACITY);
     let (config_tx, configuration) = watch::channel(config);
     ports.insert(
@@ -1163,9 +1201,10 @@ fn open_port(
         },
     );
     Ok(PortChannels {
-        token,
+        token: token.clone(),
         frames: FrameQueue {
             receiver: frames,
+            token,
             retired_ports,
         },
         configuration,
@@ -1178,7 +1217,7 @@ fn update_configuration(port: &PortBinding, next: Option<NetworkConfig>) {
             return false;
         }
         if is_authorized(current.as_ref()) != is_authorized(next.as_ref()) {
-            port.token.0.fetch_add(1, Ordering::Release);
+            port.token.advance_authorization();
         }
         *current = next;
         true
@@ -1361,18 +1400,17 @@ mod tests {
         .unwrap();
         let (_memberships, memberships) = watch::channel(BTreeSet::from([network]));
         let (commands, _requests) = mpsc::channel(1);
-        let mut port = channels.bind(
-            NodeHandle {
-                id: NodeId(0x123456789a),
-                memberships,
-                commands,
-                events: Arc::new(host.events.subscribe()),
-            },
-            network,
-        );
+        let node = NodeHandle {
+            id: NodeId(0x123456789a),
+            memberships,
+            commands,
+            events: Arc::new(host.events.subscribe()),
+        };
+        let mut port = channels.bind(node.clone(), network);
+        let mac = config.mac;
         let frame = |payload| EthernetFrame {
             source: [2, 0, 0, 0, 0, 2],
-            destination: config.mac,
+            destination: mac,
             ether_type: 0x800,
             vlan_id: 0,
             payload,
@@ -1401,14 +1439,43 @@ mod tests {
         let after = port.receive_guarded().await.unwrap();
         let mut updated = config;
         updated.mtu -= 100;
-        host.configure_port(PortOperation::Update, updated).unwrap();
+        host.configure_port(PortOperation::Update, updated.clone())
+            .unwrap();
         assert!(after.is_authorized());
         assert_eq!(after.frame().payload, b"queued after grant");
 
+        let waiting = after.authorization_lost();
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            () = &mut waiting => panic!("active frame expired"),
+            () = std::future::ready(()) => {}
+        }
+        drop(port);
+        // The native owner has not had a chance to reap the closed host port.
+        assert!(host.ports.borrow().contains_key(&network));
+        assert!(!after.is_authorized());
+        tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+            .await
+            .unwrap();
+        host.ports.borrow_mut().clear();
+        let mut replacement = open_port(
+            network,
+            &mut host.ports.borrow_mut(),
+            Some(updated),
+            Arc::new(Notify::new()),
+        )
+        .unwrap()
+        .bind(node, network);
+        host.deliver_frame(network, frame(b"new port"));
+        let current = replacement.receive_guarded().await.unwrap();
+        assert!(current.is_authorized());
+        assert!(!after.is_authorized());
+
         // Closing the runtime drops the configuration publisher.
         host.ports.borrow_mut().clear();
-        assert!(!after.is_authorized());
-        assert!(port.receive_guarded().await.is_none());
+        assert!(!current.is_authorized());
+        assert!(replacement.receive_guarded().await.is_none());
     }
 
     #[tokio::test]
@@ -1541,12 +1608,23 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(fresh.is_deliverable());
-        host.configure_port(PortOperation::Down, config).unwrap();
+        // Dropping the IP port must invalidate the packet synchronously.
+        // Its adapter still owns the frame receiver until it is polled again.
+        drop(port);
+        assert!(!host.ports.borrow()[&network].frames.is_closed());
+        assert!(!fresh.is_deliverable());
         tokio::time::timeout(Duration::from_secs(1), fresh.invalidated())
             .await
             .unwrap();
+        let mut denied = config.clone();
+        denied.status = NetworkStatus::AccessDenied;
+        host.configure_port(PortOperation::Update, denied).unwrap();
+        host.configure_port(PortOperation::Update, config).unwrap();
         assert!(!fresh.is_deliverable());
-        port.shutdown().await.unwrap();
-        responder.await.unwrap();
+        assert!(token.authorization().is_none());
+        tokio::time::timeout(Duration::from_secs(1), responder)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

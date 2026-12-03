@@ -34,7 +34,7 @@ pub struct IpPort {
     sender: IpSender,
     incoming: mpsc::Receiver<AuthorizedPacket<Vec<u8>>>,
     configuration: watch::Receiver<Option<NetworkConfig>>,
-    stop: oneshot::Sender<()>,
+    stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<Result<(), RuntimeError>>,
 }
 
@@ -69,7 +69,7 @@ impl IpPort {
             sender: IpSender { outgoing, token },
             incoming,
             configuration,
-            stop,
+            stop: Some(stop),
             task,
         }
     }
@@ -127,9 +127,22 @@ impl IpPort {
 
     /// Release the multicast subscriptions and its frame port. This also
     /// succeeds when leaving the network has already closed the port.
-    pub async fn shutdown(self) -> Result<(), RuntimeError> {
-        let _ = self.stop.send(());
-        self.task.await.map_err(io::Error::other)?
+    pub async fn shutdown(mut self) -> Result<(), RuntimeError> {
+        self.close();
+        (&mut self.task).await.map_err(io::Error::other)?
+    }
+
+    fn close(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            self.sender.token.retire();
+            let _ = stop.send(());
+        }
+    }
+}
+
+impl Drop for IpPort {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

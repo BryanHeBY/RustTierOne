@@ -74,6 +74,8 @@ A broadcast ARP announcement or an IPv6 all-nodes Neighbor Advertisement with th
 
 An explicit `NodeHandle::leave` closes the network's packet port. The receive loop reaches EOF and `IpPort::shutdown` completes normally. A host can keep its TUN open and attach a new port after joining the network again.
 
+Dropping a host packet port immediately invalidates its guarded frames and packets. `IpPort::shutdown` also waits for the adapter to release its frame port before the host opens a replacement.
+
 `IpPort` checks buffered IP packets against the current overlay MTU before handing them to the TUN host or the native core. If the MTU decreases, packets that still fit can continue through the queue. Use `IpPort::receive_guarded` when the host queues a packet or waits for a shared TUN writer. Keep the returned `ReceivedIpPacket` in the queue and check `is_deliverable` immediately before submitting the write. The example also waits on `invalidated` when the device is busy so a revocation or MTU reduction can end the wait.
 
 For MeowZ, dispatch ZeroTier-bound packets from the existing TUN receive loop and send received overlay packets through the existing device writer. Provide complete IP packets and use the existing virtio-net normalization path when offload is enabled. Observe `IpPort::configuration` so MeowZ can apply overlay addresses and the MTU according to its routing policy. `IpPort::default_local_addresses` includes the controller assignments and the IPv6 link-local address that the port uses for neighbor discovery.
