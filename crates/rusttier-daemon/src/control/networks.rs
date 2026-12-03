@@ -38,44 +38,48 @@ async fn join(State(control): State<Control>, Path(id): Path<String>, body: Byte
     let id = hex_id(&id, 16)?;
     let update = PolicyUpdate::from_body(&body);
     let mutation = control.mutations.clone().lock_owned().await;
-    let policies = control.policies.clone();
-    let _mutation = tokio::task::spawn_blocking(move || {
-        policies.update(id, update)?;
-        Ok::<_, std::io::Error>(mutation)
+    // Once accepted, finish the mutation even if the HTTP client disconnects.
+    tokio::spawn(async move {
+        let _mutation = mutation;
+        let policies = control.policies.clone();
+        tokio::task::spawn_blocking(move || policies.update(id, update))
+            .await
+            .map_err(task_error)?
+            .map_err(policy_error)?;
+        control.node.join(id).await.map_err(node_error)?;
+        network_snapshot(&control, id).await
     })
     .await
-    .map_err(|error| policy_error(std::io::Error::other(error)))?
-    .map_err(policy_error)?;
-    control.node.join(id).await.map_err(node_error)?;
-    network_snapshot(&control, id).await
+    .map_err(task_error)?
 }
 
 async fn leave(State(control): State<Control>, Path(id): Path<String>) -> Result {
     let id = hex_id(&id, 16)?;
     let mutation = control.mutations.clone().lock_owned().await;
-    let joined = control
-        .node
-        .network(id)
-        .await
-        .map_err(node_error)?
-        .is_some();
-    control.node.leave(id).await.map_err(node_error)?;
-    if let Some(sso) = &control.sso {
-        sso.forget(id);
-    }
-    let policies = control.policies.clone();
-    tokio::task::spawn_blocking(move || {
+    tokio::spawn(async move {
         let _mutation = mutation;
-        policies.remove(id)
+        let joined = control
+            .node
+            .network(id)
+            .await
+            .map_err(node_error)?
+            .is_some();
+        control.node.leave(id).await.map_err(node_error)?;
+        if let Some(sso) = &control.sso {
+            sso.forget(id);
+        }
+        tokio::task::spawn_blocking(move || control.policies.remove(id))
+            .await
+            .map_err(task_error)?
+            .map_err(policy_error)?;
+        Ok(Json(if joined {
+            json!({"result": true})
+        } else {
+            json!({})
+        }))
     })
     .await
-    .map_err(|error| policy_error(std::io::Error::other(error)))?
-    .map_err(policy_error)?;
-    Ok(Json(if joined {
-        json!({"result": true})
-    } else {
-        json!({})
-    }))
+    .map_err(task_error)?
 }
 
 async fn network_snapshot(control: &Control, id: u64) -> Result {
@@ -91,6 +95,10 @@ async fn network_snapshot(control: &Control, id: u64) -> Result {
 fn policy_error(error: std::io::Error) -> StatusCode {
     eprintln!("rusttier-one could not persist network settings: {error}");
     StatusCode::INTERNAL_SERVER_ERROR
+}
+
+fn task_error(error: tokio::task::JoinError) -> StatusCode {
+    policy_error(std::io::Error::other(error))
 }
 
 fn network_json(config: NetworkConfig, control: &Control) -> Value {

@@ -8,12 +8,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
 use axum::serve::Listener;
-use hyper::body::Incoming;
+use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -257,15 +258,20 @@ async fn serve_connection(
 ) {
     let service = service_fn(move |mut request: hyper::Request<Incoming>| {
         request.extensions_mut().insert(Peer(remote));
-        app.clone().call(request)
+        app.clone().call(request.map(|incoming| {
+            Body::new(RequestBody {
+                incoming,
+                deadline: None,
+            })
+        }))
     });
     let mut connection = pin!(
         http1::Builder::new()
             .timer(TokioTimer::new())
+            .header_read_timeout(HTTP_IO_TIMEOUT)
             .serve_connection(
                 TokioIo::new(DeadlineStream {
                     stream,
-                    read: None,
                     write: None
                 }),
                 service
@@ -283,8 +289,44 @@ async fn serve_connection(
 
 struct DeadlineStream {
     stream: TcpStream,
-    read: Option<Pin<Box<Sleep>>>,
     write: Option<Pin<Box<Sleep>>>,
+}
+
+struct RequestBody {
+    incoming: Incoming,
+    deadline: Option<Pin<Box<Sleep>>>,
+}
+
+impl HttpBody for RequestBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        // Hyper also reads the socket when no body bytes are expected, for
+        // example to detect a disconnect while a handler or download runs.
+        // Only a consumer waiting for an actual request body starts this timer.
+        match Pin::new(&mut self.incoming).poll_frame(cx) {
+            Poll::Ready(frame) => {
+                self.deadline = None;
+                Poll::Ready(frame.map(|result| result.map_err(io::Error::other)))
+            }
+            Poll::Pending => match io_deadline::<()>(Poll::Pending, &mut self.deadline, cx) {
+                Poll::Ready(Err(error)) => Poll::Ready(Some(Err(error))),
+                _ => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.incoming.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.incoming.size_hint()
+    }
 }
 
 fn io_deadline<T>(
@@ -318,8 +360,7 @@ impl AsyncRead for DeadlineStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let io = Pin::new(&mut self.stream).poll_read(cx, buf);
-        io_deadline(io, &mut self.read, cx)
+        Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 
@@ -370,5 +411,78 @@ async fn allow_source(
         Ok(next.run(request).await)
     } else {
         Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::{get, post};
+    use futures_util::stream;
+
+    #[tokio::test(start_paused = true)]
+    #[ignore = "requires local TCP sockets"]
+    async fn no_read_timeout_after_a_body_or_during_a_download() {
+        let app = Router::new()
+            .route(
+                "/mutation",
+                post(|body: Bytes| async move {
+                    sleep(HTTP_IO_TIMEOUT + Duration::from_secs(2)).await;
+                    body
+                }),
+            )
+            .route(
+                "/download",
+                get(|| async {
+                    let chunks =
+                        stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b"first")) });
+                    let delayed = stream::once(async {
+                        sleep(HTTP_IO_TIMEOUT + Duration::from_secs(2)).await;
+                        Ok::<_, io::Error>(Bytes::from_static(b"second"))
+                    });
+                    use futures_util::StreamExt;
+                    Body::from_stream(chunks.chain(delayed))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (_drain, draining) = watch::channel(());
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, peer) = listener.accept().await.unwrap();
+                tokio::spawn(serve_connection(
+                    stream,
+                    peer,
+                    app.clone(),
+                    draining.clone(),
+                ));
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mutation = async {
+            client
+                .post(format!("http://{address}/mutation"))
+                .body("complete")
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        };
+        let download = async {
+            client
+                .get(format!("http://{address}/download"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        };
+        let (mutation, download) = tokio::join!(mutation, download);
+        assert_eq!(mutation, "complete");
+        assert_eq!(download, "firstsecond");
+        server.abort();
     }
 }
