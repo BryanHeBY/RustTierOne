@@ -15,7 +15,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
 
-use super::{Datagram, INTERFACE_POLL_INTERVAL, RESUME_DELAY, Underlay};
+use super::underlay::UnderlayPolicy;
+use super::{Binding, Datagram, INTERFACE_POLL_INTERVAL, RESUME_DELAY, Underlay};
 use crate::metrics::Traffic;
 
 pub(super) const SOCKET_ID: i64 = -1;
@@ -227,6 +228,7 @@ async fn run(
     connected: watch::Sender<bool>,
     underlay: Underlay,
 ) {
+    let mut policy = underlay.subscribe();
     while let Some(first) = outgoing.recv().await {
         if !settings.forced && !activity.borrow().ready_now() {
             continue;
@@ -236,16 +238,18 @@ async fn run(
             _ = wait_for_activity(&mut activity, settings.forced, |activity| !activity.ready_now()) => continue,
             result = timeout(CONNECT_TIMEOUT, connect(settings.address, &underlay)) => result,
         };
-        if let Ok(Ok(mut stream)) = connection {
+        if let Ok(Ok((mut stream, binding))) = connection {
+            let excludes_relay =
+                |policy: &UnderlayPolicy| !policy.allows_relay(settings.address, binding.as_ref());
             let (major, minor, revision) = rusttier::core_version();
             let [high, low] = (revision as u16).to_be_bytes();
             let greeting = [0x17, 0x03, 0x03, 0, 4, major as u8, minor as u8, high, low];
-            if let Ok(Ok(())) = timeout(
-                WRITE_TIMEOUT,
-                write_counted(&mut stream, &greeting, &incoming.traffic.tcp_sent),
-            )
-            .await
-            {
+            let greeted = tokio::select! {
+                biased;
+                _ = policy.wait_for(excludes_relay) => continue,
+                result = timeout(WRITE_TIMEOUT, write_counted(&mut stream, &greeting, &incoming.traffic.tcp_sent)) => result,
+            };
+            if let Ok(Ok(())) = greeted {
                 connected.send_replace(true);
                 let (read, mut write) = stream.split();
                 let transmit_activity = activity.clone();
@@ -271,6 +275,7 @@ async fn run(
                 };
                 tokio::select! {
                     biased;
+                    _ = policy.wait_for(excludes_relay) => {}
                     _ = wait_for_activity(&mut activity, settings.forced,
                             |activity| activity.last_direct.elapsed() < FALLBACK_AFTER) => {}
                     _ = receive(read, &incoming) => {}
@@ -295,12 +300,18 @@ async fn wait_for_activity(
     }
 }
 
-async fn connect(remote: SocketAddr, underlay: &Underlay) -> io::Result<TcpStream> {
+async fn connect(
+    remote: SocketAddr,
+    underlay: &Underlay,
+) -> io::Result<(TcpStream, Option<Binding>)> {
     if !underlay.policy().allows_address(remote.ip()) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     if remote.ip().is_loopback() {
-        return TcpStream::connect(remote).await;
+        if !underlay.policy().allows_relay(remote, None) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        return Ok((TcpStream::connect(remote).await?, None));
     }
     let mut attempts = JoinSet::new();
     for binding in underlay.bindings()? {
@@ -313,7 +324,8 @@ async fn connect(remote: SocketAddr, underlay: &Underlay) -> io::Result<TcpStrea
                 };
                 SockRef::from(&socket).bind_device(Some(binding.name.as_bytes()))?;
                 socket.bind((binding.address, 0).into())?;
-                socket.connect(remote).await
+                let stream = socket.connect(remote).await?;
+                Ok((stream, Some(binding)))
             });
         }
     }

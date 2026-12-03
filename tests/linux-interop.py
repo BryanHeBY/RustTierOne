@@ -1846,6 +1846,25 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
     until("active session on the reloaded relay endpoint", lambda: "192.0.0.19:443" in relay_connections()
           and "192.0.0.1:443" not in relay_connections() and tunneled())
     assert_network_connectivity()
+
+    def relay_closed():
+        status = rust.request("info") or {}
+        return status.get("tcpFallbackActive") is False and not relay_connections()
+
+    config_path = rust.home / "local.conf"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config_path.write_text(json.dumps({**config, "physical": {"192.0.0.19/32": {"blacklist": True}}}),
+                           encoding="utf-8")
+    until("physical exclusion to close the established relay", relay_closed)
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    until("TCP relay to reconnect after clearing the address exclusion", tunneled)
+    update_relay({"interfacePrefixBlacklist": ["node-rust"]})
+    until("interface exclusion to close the established relay", relay_closed)
+    update_relay({"interfacePrefixBlacklist": []})
+    until("TCP relay to reconnect after clearing the interface exclusion", tunneled)
+    assert_network_connectivity()
+    print("Live address and interface exclusions closed the relay and allowed later recovery", flush=True)
+
     update_relay({"forceTcpRelay": False, "allowTcpFallbackRelay": False,
                   "portMappingEnabled": False, "allowSecondaryPort": False})
     until("the previous TCP relay session closed", lambda: not relay_connections())

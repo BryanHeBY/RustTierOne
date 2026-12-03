@@ -66,6 +66,15 @@ impl UnderlayPolicy {
         !self.blocked.iter().any(|prefix| prefix.contains(&address))
     }
 
+    pub(super) fn allows_relay(&self, remote: SocketAddr, binding: Option<&Binding>) -> bool {
+        self.allows_address(remote.ip())
+            && match binding {
+                Some(binding) => self.allows_binding(&binding.name, binding.address, 0),
+                // Loopback relays use the kernel's local route without an explicit bind.
+                None => !self.blocks_interface("lo"),
+            }
+    }
+
     pub(super) fn allows_peer(&self, node: Option<NodeId>, address: IpAddr) -> bool {
         self.allows_address(address)
             && node
@@ -90,10 +99,7 @@ impl UnderlayPolicy {
 
     fn allows_binding(&self, name: &str, ip: IpAddr, flags: u32) -> bool {
         if flags & (libc::IFA_F_TENTATIVE | libc::IFA_F_DADFAILED) != 0
-            || self
-                .interfaces
-                .iter()
-                .any(|prefix| !prefix.is_empty() && name.starts_with(prefix))
+            || self.blocks_interface(name)
             || !self.allows_address(ip)
             || name.starts_with("zt")
         {
@@ -119,6 +125,12 @@ impl UnderlayPolicy {
                     | AddressScope::PseudoPrivate
                     | AddressScope::Shared
             )
+    }
+
+    fn blocks_interface(&self, name: &str) -> bool {
+        self.interfaces
+            .iter()
+            .any(|prefix| !prefix.is_empty() && name.starts_with(prefix))
     }
 }
 
