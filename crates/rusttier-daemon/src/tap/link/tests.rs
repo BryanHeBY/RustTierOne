@@ -265,7 +265,7 @@ async fn kernel_managed_routes_are_reconciled() {
             "exact",
             "192.168.229.0/24",
             "proto",
-            "99"
+            "252"
         ])
         .is_empty()
     );
@@ -338,12 +338,12 @@ async fn kernel_withdrawn_routes_stay_unmanaged_after_an_admin_replaces_them() {
             protocol,
         ]);
     };
-    assert_routes("99");
+    assert_routes("252");
 
-    replace("boot");
+    replace("99");
     config.routes.clear();
     tap.apply_routes(&config, &policy, false).await;
-    assert_routes("boot");
+    assert_routes("99");
 
     // The administrator can later use the same fields as the old managed route.
     replace("static");

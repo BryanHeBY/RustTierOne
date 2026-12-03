@@ -107,7 +107,7 @@ pub(super) async fn run(
     let taps = if options.headless {
         tap::TapStates::default()
     } else {
-        tap::TapStates::new(home)
+        tap::TapStates::new(home, settings.managed_route_protocol)
     };
     let BoundService {
         interfaces,

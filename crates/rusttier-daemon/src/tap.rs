@@ -35,13 +35,15 @@ pub struct TapStates {
     interfaces: Arc<RwLock<HashMap<u32, Vec<IpNet>>>>,
     address_snapshot: Arc<Mutex<Option<(Instant, InterfaceAddressSnapshot)>>>,
     route_snapshots: crate::routes::RouteSnapshots,
+    route_protocol: crate::routes::ManagedProtocol,
     devicemap: Option<Arc<PathBuf>>,
 }
 
 impl TapStates {
-    pub fn new(home: &Path) -> Self {
+    pub fn new(home: &Path, route_protocol: crate::routes::ManagedProtocol) -> Self {
         Self {
             devicemap: Some(Arc::new(home.join("devicemap"))),
+            route_protocol,
             ..Self::default()
         }
     }

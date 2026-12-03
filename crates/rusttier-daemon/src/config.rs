@@ -51,6 +51,8 @@ struct VirtualPeer {
 pub struct Settings {
     #[serde(deserialize_with = "deserialize_optional_number")]
     pub primary_port: Option<u16>,
+    #[serde(deserialize_with = "deserialize_managed_route_protocol")]
+    pub managed_route_protocol: crate::routes::ManagedProtocol,
     #[serde(deserialize_with = "deserialize_config_bool")]
     pub enable_metrics: bool,
     #[serde(deserialize_with = "deserialize_config_bool")]
@@ -94,6 +96,19 @@ enum ConfigNumber<T> {
     Number(T),
     Text(String),
     Boolean(bool),
+}
+
+fn deserialize_managed_route_protocol<'de, D>(
+    input: D,
+) -> Result<crate::routes::ManagedProtocol, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match deserialize_optional_number(input)? {
+        Some(number) => crate::routes::ManagedProtocol::local(number)
+            .ok_or_else(|| de::Error::custom("managedRouteProtocol must be between 200 and 252")),
+        None => Ok(crate::routes::ManagedProtocol::default()),
+    }
 }
 
 fn deserialize_number<'de, D, T>(input: D) -> Result<T, D::Error>

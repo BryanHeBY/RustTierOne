@@ -66,7 +66,8 @@ impl Tap {
             format!("/proc/sys/net/ipv4/conf/{name}/promote_secondaries"),
             "1\n",
         );
-        let routes = ManagedRoutes::new(index, states.route_snapshots.clone());
+        let routes =
+            ManagedRoutes::new(index, states.route_protocol, states.route_snapshots.clone());
         states.interfaces.write().unwrap().insert(index, Vec::new());
         states.invalidate_address_snapshot();
         Ok(Self {

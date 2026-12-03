@@ -21,12 +21,27 @@ use crate::policy::NetworkPolicy;
 
 const GATEWAY_METRIC: u32 = 5000;
 const IPV6_DEFAULT_METRIC: u32 = 1024;
-// Mark our exclusive additions so an unconfirmed ACK never turns an
-// administrator's equivalent static route into a RustTier-owned route.
-const RUSTTIER_ROUTE_PROTOCOL: RouteProtocol = RouteProtocol::Other(99);
+/// Protocol number reserved by this daemon for identifying managed routes.
+#[derive(Clone, Copy)]
+pub struct ManagedProtocol(RouteProtocol);
+
+impl Default for ManagedProtocol {
+    fn default() -> Self {
+        Self(RouteProtocol::Other(252))
+    }
+}
+
+impl ManagedProtocol {
+    pub fn local(number: u8) -> Option<Self> {
+        (200..=252)
+            .contains(&number)
+            .then_some(Self(RouteProtocol::Other(number)))
+    }
+}
 
 pub struct ManagedRoutes {
     index: u32,
+    protocol: ManagedProtocol,
     snapshots: RouteSnapshots,
     installed: Vec<Route>,
     unconfirmed: Vec<Route>,
@@ -148,9 +163,10 @@ impl Drop for RouteWorker {
 }
 
 impl ManagedRoutes {
-    pub fn new(index: u32, snapshots: RouteSnapshots) -> Self {
+    pub fn new(index: u32, protocol: ManagedProtocol, snapshots: RouteSnapshots) -> Self {
         Self {
             index,
+            protocol,
             snapshots,
             installed: Vec::new(),
             unconfirmed: Vec::new(),
@@ -193,9 +209,9 @@ impl ManagedRoutes {
             .map(|routes| routes.get(&self.index).map_or(&[][..], Vec::as_slice));
         if let Some(actual) = actual {
             let owned = |route: &Route| {
-                let expected = route_message(self.index, route);
+                let expected = route_message(self.index, route, self.protocol);
                 actual.iter().any(|entry| {
-                    entry.header.protocol == RUSTTIER_ROUTE_PROTOCOL && same_route(entry, &expected)
+                    entry.header.protocol == self.protocol.0 && same_route(entry, &expected)
                 })
             };
             self.installed.retain(owned);
@@ -209,7 +225,7 @@ impl ManagedRoutes {
                 if !current() {
                     return failure;
                 }
-                let message = route_message(self.index, route);
+                let message = route_message(self.index, route, self.protocol);
                 match netlink::change(RouteNetlinkMessage::DelRoute(message), false).await {
                     Err(error) if error.raw_os_error() != Some(libc::ESRCH) => {
                         failure = Some(format!("could not delete {}: {error}", prefix(route)));
@@ -225,7 +241,7 @@ impl ManagedRoutes {
 
         let Some(actual) = actual else { return failure };
         for (route, may_install) in wanted {
-            let message = route_message(self.index, route);
+            let message = route_message(self.index, route, self.protocol);
             if !may_install
                 || self.installed.contains(route)
                 || actual.iter().any(|entry| same_route(entry, &message))
@@ -250,7 +266,7 @@ impl ManagedRoutes {
     }
 }
 
-fn route_message(index: u32, route: &Route) -> RouteMessage {
+fn route_message(index: u32, route: &Route, protocol: ManagedProtocol) -> RouteMessage {
     let destination = route.destination();
     let mut message = RouteMessage::default();
     message.header.address_family = match destination {
@@ -259,7 +275,7 @@ fn route_message(index: u32, route: &Route) -> RouteMessage {
     };
     message.header.table = route.table();
     message.header.kind = RouteType::Unicast;
-    message.header.protocol = RUSTTIER_ROUTE_PROTOCOL;
+    message.header.protocol = protocol.0;
     // Linux needs link scope to validate a gateway reached through a direct IPv4 route.
     message.header.scope = if destination.is_ipv4() && route.gateway().is_none() {
         RouteScope::Link
@@ -442,26 +458,29 @@ mod tests {
     async fn recovers_unconfirmed_route_ownership_without_removing_admin_routes() {
         let owned = route("198.51.100.4");
         let admin = route("198.51.100.5");
-        let mut administrator = route_message(1, &admin);
-        administrator.header.protocol = RouteProtocol::Static;
+        let mut administrator = route_message(1, &admin, ManagedProtocol::default());
+        // Open/R owns protocol 99, even if the route otherwise matches ours.
+        administrator.header.protocol = RouteProtocol::Other(99);
         netlink::change(RouteNetlinkMessage::NewRoute(administrator.clone()), true)
             .await
             .unwrap();
         netlink::change(
-            RouteNetlinkMessage::NewRoute(route_message(1, &owned)),
+            RouteNetlinkMessage::NewRoute(route_message(1, &owned, ManagedProtocol::default())),
             true,
         )
         .await
         .unwrap();
-        let mut routes = ManagedRoutes::new(1, RouteSnapshots::default());
+        let mut routes =
+            ManagedRoutes::new(1, ManagedProtocol::default(), RouteSnapshots::default());
         // The kernel accepted the add, but the owner lost its acknowledgement.
         routes.unconfirmed.extend([owned.clone(), admin]);
         assert_eq!(routes.reconcile(&[], || true).await, None);
         let actual = netlink::dump_routes().await.unwrap();
         assert!(
-            !actual
-                .iter()
-                .any(|route| same_route(route, &route_message(1, &owned)))
+            !actual.iter().any(|route| same_route(
+                route,
+                &route_message(1, &owned, ManagedProtocol::default())
+            ))
         );
         assert!(actual.iter().any(|route| same_route(route, &administrator)));
     }
@@ -471,7 +490,8 @@ mod tests {
     async fn superseded_plan_stops_after_accounting_for_the_first_route() {
         let first = route("198.51.100.7");
         let remaining = route("198.51.100.8");
-        let mut routes = ManagedRoutes::new(1, RouteSnapshots::default());
+        let mut routes =
+            ManagedRoutes::new(1, ManagedProtocol::default(), RouteSnapshots::default());
         let valid = Cell::new(true);
         let old = [(first.clone(), true), (remaining.clone(), true)];
         assert_eq!(routes.reconcile(&old, || valid.replace(false)).await, None);
@@ -479,11 +499,10 @@ mod tests {
         assert_eq!(routes.reconcile(&[], || true).await, None);
         let actual = netlink::dump_routes().await.unwrap();
         for expected in [first, remaining] {
-            assert!(
-                !actual
-                    .iter()
-                    .any(|route| same_route(route, &route_message(1, &expected)))
-            );
+            assert!(!actual.iter().any(|route| same_route(
+                route,
+                &route_message(1, &expected, ManagedProtocol::default())
+            )));
         }
     }
 }
