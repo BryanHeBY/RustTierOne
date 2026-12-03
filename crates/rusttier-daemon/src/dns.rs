@@ -21,6 +21,14 @@ const INTERFACE: &str = "org.freedesktop.resolve1.Manager";
 const LINK_INTERFACE: &str = "org.freedesktop.resolve1.Link";
 
 type DnsAddresses = Vec<(i32, Vec<u8>)>;
+type ExtendedDnsAddresses = Vec<(i32, Vec<u8>, u16, String)>;
+
+struct LinkSettings {
+    servers: DnsAddresses,
+    extended_servers: Option<ExtendedDnsAddresses>,
+    domains: Vec<(String, bool)>,
+    default_route: bool,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SplitDns {
@@ -145,6 +153,7 @@ async fn run(mut link: ResolvedLink, mut updates: watch::Receiver<Option<SplitDn
 struct Applied {
     owner: OwnedUniqueName,
     settings: Option<SplitDns>,
+    original: LinkSettings,
 }
 
 struct ResolvedLink {
@@ -201,9 +210,10 @@ impl ResolvedLink {
             .applied
             .as_ref()
             .and_then(|state| state.settings.as_ref());
-        let already_written = desired.as_ref().filter(|next| Some(*next) == previous);
-        if let Some(expected) = already_written
-            && resolver_matches(&resolver, self.index, expected).await?
+        if let Some(expected) = desired.as_ref().filter(|next| Some(*next) == previous)
+            && LinkSettings::read(&resolver, self.index)
+                .await?
+                .matches(expected)
         {
             return Ok(());
         }
@@ -214,25 +224,28 @@ impl ResolvedLink {
         // Link indexes are scoped to a network namespace. A host bus may also
         // be mounted inside a container with a different network namespace.
         ensure_local_namespace(pid)?;
-        if self.applied.is_some() && already_written.is_none() {
-            resolver
-                .call::<_, _, ()>("RevertLink", &(self.index,))
-                .await?;
-            self.applied = None;
-        }
         let Some(desired) = desired else {
+            if let Some(applied) = &self.applied {
+                applied.original.restore(&resolver, self.index).await?;
+                self.applied = None;
+            }
             return Ok(());
         };
 
-        // Record partial updates before the first mutation so a timeout is
-        // handled the same way as an error reported by resolved.
-        self.applied = Some(Applied {
-            owner: owner.clone(),
-            settings: None,
-        });
+        // Keep the pre-RustTier values across updates and interrupted requests.
+        if self.applied.is_none() {
+            self.applied = Some(Applied {
+                owner: owner.clone(),
+                settings: None,
+                original: LinkSettings::read(&resolver, self.index).await?,
+            });
+        }
+        let applied = self.applied.as_mut().unwrap();
+        applied.settings = None;
         if let Err(error) = configure_resolver(&resolver, self.index, &desired).await {
-            if resolver
-                .call::<_, _, ()>("RevertLink", &(self.index,))
+            if applied
+                .original
+                .restore(&resolver, self.index)
                 .await
                 .is_ok()
             {
@@ -240,35 +253,63 @@ impl ResolvedLink {
             }
             return Err(error);
         }
-        self.applied.as_mut().unwrap().settings = Some(desired);
+        applied.settings = Some(desired);
         Ok(())
     }
 }
 
-async fn resolver_matches(
-    resolver: &Proxy<'_>,
-    index: i32,
-    desired: &SplitDns,
-) -> zbus::Result<bool> {
-    let path: OwnedObjectPath = resolver.call("GetLink", &(index,)).await?;
-    let properties = PropertiesProxy::builder(resolver.connection())
-        .destination(resolver.destination().to_owned())
-        .path(path)
-        .build()
-        .await?;
-    let mut actual = properties
-        .get_all(InterfaceName::try_from(LINK_INTERFACE)?)
-        .await?;
-    let (Some(servers), Some(domains), Some(default)) = (
-        actual.remove("DNS"),
-        actual.remove("Domains"),
-        actual.remove("DefaultRoute"),
-    ) else {
-        return Ok(false);
-    };
-    Ok(DnsAddresses::try_from(servers)? == desired.addresses()
-        && Vec::<(String, bool)>::try_from(domains)? == [(desired.domain.clone(), true)]
-        && !bool::try_from(default)?)
+impl LinkSettings {
+    async fn read(resolver: &Proxy<'_>, index: i32) -> zbus::Result<Self> {
+        let path: OwnedObjectPath = resolver.call("GetLink", &(index,)).await?;
+        let properties = PropertiesProxy::builder(resolver.connection())
+            .destination(resolver.destination().to_owned())
+            .path(path)
+            .build()
+            .await?;
+        let mut actual = properties
+            .get_all(InterfaceName::try_from(LINK_INTERFACE)?)
+            .await?;
+        let mut take = |property| {
+            actual.remove(property).ok_or_else(|| {
+                zbus::Error::Failure(format!("systemd-resolved omitted link property {property}"))
+            })
+        };
+        let servers = take("DNS")?.try_into()?;
+        let domains = take("Domains")?.try_into()?;
+        let default_route = take("DefaultRoute")?.try_into()?;
+        Ok(Self {
+            servers,
+            extended_servers: actual.remove("DNSEx").map(TryInto::try_into).transpose()?,
+            domains,
+            default_route,
+        })
+    }
+
+    fn matches(&self, desired: &SplitDns) -> bool {
+        self.servers == desired.addresses()
+            && self.domains == [(desired.domain.clone(), true)]
+            && !self.default_route
+    }
+
+    async fn restore(&self, resolver: &Proxy<'_>, index: i32) -> zbus::Result<()> {
+        // RevertLink would also reset unrelated settings such as LLMNR and DNSSEC.
+        if let Some(servers) = &self.extended_servers {
+            resolver
+                .call::<_, _, ()>("SetLinkDNSEx", &(index, servers))
+                .await?;
+        } else {
+            resolver
+                .call::<_, _, ()>("SetLinkDNS", &(index, &self.servers))
+                .await?;
+        }
+        resolver
+            .call::<_, _, ()>("SetLinkDomains", &(index, &self.domains))
+            .await?;
+        resolver
+            .call::<_, _, ()>("SetLinkDefaultRoute", &(index, self.default_route))
+            .await?;
+        Ok(())
+    }
 }
 
 fn ensure_local_namespace(pid: u32) -> io::Result<()> {

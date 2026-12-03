@@ -102,7 +102,6 @@ enum Call {
     DefaultRoute(i32, bool),
     Domains(i32, Vec<(String, bool)>),
     Servers(i32, Vec<(i32, Vec<u8>)>),
-    Revert(i32),
 }
 
 #[derive(Clone, Default)]
@@ -143,24 +142,13 @@ impl MockResolver {
         }
         Ok(())
     }
-
-    fn revert_link(&self, index: i32) {
-        self.calls.lock().unwrap().push(Call::Revert(index));
-    }
 }
 
 struct MockLink(MockResolver);
 
 impl MockLink {
     fn last_value<T>(&self, pick: impl FnMut(&Call) -> Option<T>) -> Option<T> {
-        self.0
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .take_while(|call| !matches!(call, Call::Revert(_)))
-            .find_map(pick)
+        self.0.calls.lock().unwrap().iter().rev().find_map(pick)
     }
 }
 
@@ -216,7 +204,11 @@ async fn resolver_configuration_is_reverted_and_restored_across_service_changes(
     };
     first.fail_dns.store(true, Ordering::Relaxed);
     assert!(link.reconcile(Some(dns.clone())).await.is_err());
-    assert_eq!(first.calls.lock().unwrap().pop(), Some(Call::Revert(17)));
+    assert!(first.calls.lock().unwrap().ends_with(&[
+        Call::Servers(17, vec![]),
+        Call::Domains(17, vec![]),
+        Call::DefaultRoute(17, true),
+    ]));
     first.calls.lock().unwrap().clear();
     link.reconcile(Some(dns.clone())).await.unwrap();
     link.reconcile(Some(dns.clone())).await.unwrap();
@@ -232,15 +224,35 @@ async fn resolver_configuration_is_reverted_and_restored_across_service_changes(
     service.release_name(SERVICE).await.unwrap();
     let second = MockResolver::default();
     let _replacement = bus.resolver(second.clone()).await;
-    link.reconcile(Some(dns)).await.unwrap();
+    let original_servers = vec![(libc::AF_INET, vec![192, 0, 2, 53])];
+    let original_domains = vec![("admin.example".into(), false)];
+    second.set_link_domains(17, original_domains.clone());
+    second.set_link_dns(17, original_servers.clone()).unwrap();
+    second
+        .calls
+        .lock()
+        .unwrap()
+        .push(Call::DefaultRoute(17, true));
+    link.reconcile(Some(dns.clone())).await.unwrap();
+    link.reconcile(Some(SplitDns {
+        domain: "updates.example".into(),
+        ..dns
+    }))
+    .await
+    .unwrap();
     link.reconcile(None).await.unwrap();
     assert_eq!(
-        second.calls.lock().unwrap().as_slice(),
+        &second.calls.lock().unwrap()[3..],
         [
             Call::DefaultRoute(17, false),
             Call::Domains(17, vec![("dev.example".into(), true)]),
             Call::Servers(17, vec![(libc::AF_INET, vec![10, 8, 0, 53])]),
-            Call::Revert(17),
+            Call::DefaultRoute(17, false),
+            Call::Domains(17, vec![("updates.example".into(), true)]),
+            Call::Servers(17, vec![(libc::AF_INET, vec![10, 8, 0, 53])]),
+            Call::Servers(17, original_servers),
+            Call::Domains(17, original_domains),
+            Call::DefaultRoute(17, true),
         ]
     );
 }
@@ -404,8 +416,27 @@ async fn system_resolver_applies_and_removes_tap_configuration() {
     // D-Bus owner changing. The active worker must restore them.
     wait_for_policy(&manager, index as i32, true).await;
 
+    manager
+        .call::<_, _, ()>("SetLinkLLMNR", &(index as i32, "no"))
+        .await
+        .unwrap();
+    manager
+        .call::<_, _, ()>("SetLinkDNSOverTLS", &(index as i32, "opportunistic"))
+        .await
+        .unwrap();
     link.configure(&dns, false);
     wait_for_policy(&manager, index as i32, false).await;
+    assert_eq!(
+        dbus_link.get_property::<String>("LLMNR").await.unwrap(),
+        "no"
+    );
+    assert_eq!(
+        dbus_link
+            .get_property::<String>("DNSOverTLS")
+            .await
+            .unwrap(),
+        "opportunistic"
+    );
     link.configure(&dns, true);
     wait_for_policy(&manager, index as i32, true).await;
     drop(device);
