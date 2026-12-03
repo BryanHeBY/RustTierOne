@@ -1029,24 +1029,31 @@ def test_managed_route_updates(args, cleanup, root, rust, stock, stock_namespace
         (6, "2001:db8:717::/64", "2001:db8:717::5", "fd27:6::1", "fd27:6::11"),
     )
 
-    def tap_index():
+    def tap_link():
         links = json.loads(run(*rust.prefix, "ip", "-j", "link", "show", "dev", device).stdout)
-        return links[0]["ifindex"]
+        return links[0]
 
     def gateways(family, prefix):
         entries = json.loads(run(*rust.prefix, "ip", f"-{family}", "-j", "route", "show", "exact", prefix,
                                  "dev", device).stdout)
         return {(entry.get("gateway"), entry.get("metric", 0)) for entry in entries}
 
-    def check_revision(revision):
+    def check_revision(revision, assigned=overlay):
+        mtu = 1280 if revision == 2 else 1500
+
         def active_revision():
             snapshot = rust.request("/network/" + network) or {}
             return (snapshot.get("netconfRevision") == revision and snapshot.get("status") == "OK"
-                    and snapshot.get("portDeviceName") == device)
+                    and snapshot.get("portDeviceName") == device and snapshot.get("mtu") == mtu
+                    and overlay_addresses(snapshot) == assigned)
 
         until(f"signed managed-route revision {revision}", active_revision)
+        until(f"revision {revision} MTU on the TAP", lambda: tap_link()["mtu"] == mtu)
+        until(f"revision {revision} assigned addresses on the TAP",
+              lambda: set(assigned.values()).issubset(interface_addresses(rust, device)))
         for family, prefix, target, first, second in targets:
-            expected = ({(first, 5000)}, {(second, 5000), (first, 5900)}, {(first, 5900)})[revision - 1]
+            expected = ({(first, 5000)}, {(second, 5000), (first, 5900)}, {(first, 5900)},
+                        {(first, 5000), (first, 5900)})[revision - 1]
             until(f"IPv{family} installed routes for revision {revision}",
                   lambda: gateways(family, prefix) == expected)
             chosen = json.loads(run(*rust.prefix, "ip", "-j", "route", "get", target).stdout)[0]
@@ -1054,27 +1061,42 @@ def test_managed_route_updates(args, cleanup, root, rust, stock, stock_namespace
                 raise RuntimeError(f"IPv{family} selected the wrong gateway for revision {revision}: {chosen}")
             until(f"IPv{family} traffic through the stock router for revision {revision}",
                   lambda: ping(rust, target))
-            tcp_round_trip(rust, destination, target, expected_peer=overlay[family])
+            tcp_round_trip(rust, destination, target, expected_peer=assigned[family])
 
-    index = tap_index()
+    index = tap_link()["ifindex"]
     check_revision(1)
     for family, prefix, _, first, _ in targets:
         run(*rust.prefix, "ip", f"-{family}", "route", "add", prefix, "via", first, "dev", device,
             "metric", "5900")
     revision_file = root.home / "route-revision"
-    revision_file.write_text("2\n", encoding="ascii")
-    check_revision(2)
-    for family, prefix, _, _, second in targets:
-        run(*rust.prefix, "ip", f"-{family}", "route", "del", prefix, "via", second, "dev", device,
-            "metric", "5000")
-    check_revision(2)
+    with ExitStack() as connections:
+        exchanges = [connections.enter_context(persistent_tcp(rust, destination, target))
+                     for _, _, target, _, _ in targets]
+        revision_file.write_text("2\n", encoding="ascii")
+        check_revision(2)
+        for exchange in exchanges:
+            exchange()
+        for family, prefix, _, _, second in targets:
+            run(*rust.prefix, "ip", f"-{family}", "route", "del", prefix, "via", second, "dev", device,
+                "metric", "5000")
+        check_revision(2)
 
-    revision_file.write_text("3\n", encoding="ascii")
-    check_revision(3)
-    if tap_index() != index:
-        raise RuntimeError("the daemon recreated its TAP while reconciling managed routes")
-    print("Both managed routes changed, recovered after kernel deletion, and withdrew with the manual fallbacks intact",
-          flush=True)
+        revision_file.write_text("3\n", encoding="ascii")
+        check_revision(3)
+        for exchange in exchanges:
+            exchange()
+
+    manual = "10.213.98.10"
+    run(*rust.prefix, "ip", "-4", "address", "add", f"{manual}/32", "dev", device)
+    revision_file.write_text("4\n", encoding="ascii")
+    check_revision(4, {family: str(ipaddress.ip_address(address) + 32) for family, address in overlay.items()})
+    if tap_link()["ifindex"] != index:
+        raise RuntimeError("the daemon recreated its TAP during signed configuration updates")
+    addresses = interface_addresses(rust, device)
+    if manual not in addresses or addresses.intersection(overlay.values()):
+        raise RuntimeError(f"the TAP did not retain manual addresses and retire replaced assignments: {addresses}")
+    print("Signed route and MTU changes preserved open IPv4 and IPv6 TCP sessions", flush=True)
+    print("The same TAP recovered missing routes and replaced assigned addresses while preserving manual state", flush=True)
 
 
 def test_exit_node(cleanup, rust, stock, stock_namespace, network):
@@ -2405,7 +2427,8 @@ def bond_server_line(process, label):
 def persistent_tcp(source, destination, address):
     server_code = """
 import socket, sys
-with socket.create_server((sys.argv[1], 0)) as server:
+family = socket.AF_INET6 if ':' in sys.argv[1] else socket.AF_INET
+with socket.create_server((sys.argv[1], 0), family=family) as server:
     print(server.getsockname()[1], flush=True)
     connection, _ = server.accept()
     with connection, connection.makefile("rb") as stream:
@@ -4191,14 +4214,35 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
     check_flow_rules(2, False)
     check_flow_rules(3, True)
     print("Signed live flow rules blocked and restored IPv4 in both directions while IPv6 stayed available", flush=True)
-    deny.touch()
-    denied = until("controller denial after the automatic configuration refresh",
-                   lambda: status("ACCESS_DENIED"), seconds=90)
-    if denied["portDeviceName"] != "-" or not denied["allowDNS"]:
-        raise RuntimeError("authorization loss did not hide the TAP or retain local policy")
-    until("private TAP removed on denial", lambda: run(
-        *rust.prefix, "ip", "link", "show", "dev", device, check=False,
-    ).returncode != 0)
+    sender = """
+import socket, sys, time
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+    udp.setblocking(False)
+    print('ready', flush=True)
+    while True:
+        try:
+            udp.sendto(b'private traffic during authorization change', (sys.argv[1], 29871))
+        except OSError:
+            pass
+        time.sleep(0.00025)
+"""
+    traffic = subprocess.Popen([*rust.prefix, sys.executable, "-c", sender, stock_addresses[4]],
+                               stdout=subprocess.PIPE, text=True)
+    try:
+        if bond_server_line(traffic, "authorization change traffic") != "ready":
+            raise RuntimeError("the authorization change traffic did not start")
+        deny.touch()
+        denied = until("controller denial after the automatic configuration refresh",
+                       lambda: status("ACCESS_DENIED"), seconds=90)
+        if denied["portDeviceName"] != "-" or not denied["allowDNS"]:
+            raise RuntimeError("authorization loss did not hide the TAP or retain local policy")
+        until("private TAP removed on denial", lambda: run(
+            *rust.prefix, "ip", "link", "show", "dev", device, check=False,
+        ).returncode != 0)
+    finally:
+        stop(traffic)
+    if "frame authorization is unavailable" in (rust.home / "daemon.log").read_text(encoding="utf-8"):
+        raise RuntimeError("authorization loss was incorrectly reported as a TAP worker failure")
     for family in (4, 6):
         if ping(stock, addresses[family]):
             raise RuntimeError(f"the denied client still answered in IPv{family}")

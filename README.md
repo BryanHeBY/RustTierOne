@@ -288,7 +288,7 @@ Run `python3 tests/idtool-interop.py --upstream /path/to/zerotier-one` to cross-
 
 Pass `--exit-node` to also test IPv4 and IPv6 TCP forwarding through the upstream client. This case needs `sysctl`, restores a cached test network with managed default routes, and reaches a TCP server in a third private namespace. The IPv4 exit uses a separate managed on-link route to reach its gateway. The test verifies route cleanup after disabling `allowDefault` and after leaving the network.
 
-Run with `--managed-route-updates /tmp/rusttier-test-controller` to exercise live updates from the signed controller fixture. The test changes the next hop, checks recovery after removing the managed routes from Linux, and then withdraws both routes through the controller. It verifies gateway selection, preservation of manually installed fallback routes, and IPv4 and IPv6 TCP through the original client. Add `--underlay-family 6` to repeat it over IPv6 UDP. [Fixture build script](tests/build-sso-controller.sh)
+Run with `--managed-route-updates /tmp/rusttier-test-controller` to exercise signed changes to routes, MTU, and assigned addresses on one Linux TAP. The test keeps IPv4 and IPv6 TCP sessions open while the MTU and next hops change, deletes routes from Linux to check recovery, and verifies that controller updates preserve manually installed addresses and fallback routes. Add `--underlay-family 6` to repeat it over IPv6 UDP. [Fixture build script](tests/build-sso-controller.sh)
 
 Run with `--managed-scope` to compare managed TAP addresses, gateway routes, and CIDR allowlists against the original daemon. This case checks the priority of a matching physical LAN route, accepts a legacy `allowManaged=off` file on both clients, and restarts RustTier with management disabled before re-enabling its saved restrictions. It also starts RustTier with a malformed policy alongside a valid one and verifies that the affected network can recover after repair.
 
@@ -352,7 +352,7 @@ Run it with `--metrics` to verify Prometheus metric families, byte counters unde
 
 Build `sh tests/build-sso-controller.sh /tmp/rusttier-sso-controller` and pass the path via `--sso-controller` to test both clients against a fixture that sends legacy browser and version 1 OIDC challenges over the ZeroTier wire protocol.
 
-Pass the fixture via `--private-controller` to test signed private memberships against the original client. A live flow rule blocks IPv4 datagrams in both directions while IPv6 continues on the same TAP, and a later revision restores IPv4. The scenario also checks that denial removes the TAP and that reauthorization restores both address families, the local network policy, and the node identity.
+Pass the fixture via `--private-controller` to test signed private memberships against the original client. A live flow rule blocks IPv4 datagrams in both directions while IPv6 continues on the same TAP, and a later revision restores IPv4. The scenario also checks that denial during outbound traffic removes the TAP and that reauthorization restores both address families, the local network policy, and the node identity.
 
 Pass the same fixture via `--bridge-controller` to test a Linux bridge to a LAN host in a separate namespace. The original client resolves the host's MAC with ARP and NDP and exchanges IPv4 and IPv6 TCP. The fixture toggles signed bridge permission while both members stay joined.
 

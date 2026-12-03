@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use rusttier::{FramePort, NetworkConfig, NetworkStatus, NodeHandle, OwnedFrame};
+use rusttier::{
+    FramePort, FrameSender, NetworkConfig, NetworkStatus, NodeHandle, OwnedFrame, RuntimeError,
+};
 use rusttier_linux::{IpNet, ManagedAddresses};
 use tokio::task::{AbortHandle, JoinSet};
 use tun_rs::AsyncDevice;
@@ -185,6 +187,7 @@ async fn bridge(
     subscriptions: &mut BTreeSet<MulticastGroup>,
 ) -> io::Result<()> {
     let mut configuration = port.configuration();
+    let sender = port.sender();
     let mut policy_updates = policies.subscribe();
     let mut tap = None;
     let mut buffer = vec![0; 65_536];
@@ -220,7 +223,7 @@ async fn bridge(
                     TapQueues::attach(
                         &device.device,
                         &device.name,
-                        port.sender(),
+                        sender.clone(),
                         device.mtu,
                         queue_count,
                     )
@@ -261,7 +264,7 @@ async fn bridge(
                     if size <= HEADER_LEN + usize::from(tap.mtu)
                         && let Some(frame) = decode_frame(&buffer[..size])
                     {
-                        port.send(frame).await.map_err(io::Error::other)?;
+                        forward_frame(&sender, frame).await?;
                     }
                 }
                 frame = port.receive() => {
@@ -491,6 +494,14 @@ fn decode_frame(bytes: &[u8]) -> Option<OwnedFrame> {
         vlan_id: 0,
         payload: payload.to_vec(),
     })
+}
+
+async fn forward_frame(sender: &FrameSender, frame: OwnedFrame) -> io::Result<()> {
+    match sender.send(frame).await {
+        // The core can revoke authorization while a frame is being read from the TAP.
+        Err(RuntimeError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        result => result.map_err(io::Error::other),
+    }
 }
 
 fn ethernet_header(frame: &OwnedFrame) -> [u8; HEADER_LEN] {
@@ -842,6 +853,29 @@ mod tests {
         async fn send(&self, _: OutgoingPacket) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn an_unauthorized_tap_frame_does_not_fail_the_worker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = DirectoryStateStore::open(home.path()).unwrap();
+        let runtime = NodeRuntime::start(store, Detached, NodeOptions::default())
+            .await
+            .unwrap();
+        let node = runtime.handle();
+        let network = 0x123456789a000001;
+        node.join(network).await.unwrap();
+        let port = node.frame_port(network).await.unwrap();
+        let sender = port.sender();
+        let frame = decode_frame(&[0; HEADER_LEN + 1]).unwrap();
+        assert!(matches!(
+            sender.send(frame.clone()).await,
+            Err(RuntimeError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        forward_frame(&sender, frame.clone()).await.unwrap();
+        node.leave(network).await.unwrap();
+        assert!(forward_frame(&sender, frame).await.is_err());
+        runtime.shutdown().await.unwrap();
     }
 
     #[tokio::test]

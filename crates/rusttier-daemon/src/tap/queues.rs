@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tun_rs::AsyncDevice;
 
-use super::{HEADER_LEN, decode_frame, device, ethernet_header};
+use super::{HEADER_LEN, decode_frame, device, ethernet_header, forward_frame};
 
 const WRITE_CAPACITY: usize = 64;
 
@@ -83,7 +83,7 @@ async fn serve_queue(
                 if size <= HEADER_LEN + usize::from(mtu.load(Ordering::Relaxed))
                     && let Some(frame) = decode_frame(&buffer[..size])
                 {
-                    sender.send(frame).await.map_err(io::Error::other)?;
+                    forward_frame(&sender, frame).await?;
                 }
             }
             frame = outgoing.recv() => {

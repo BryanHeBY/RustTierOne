@@ -95,7 +95,7 @@ class FixtureController : public NetworkController {
 		}
 		uint64_t revision = 0;
 		std::ifstream(home / "route-revision") >> revision;
-		if (revision <= route_revision || revision > 3) {
+		if (revision <= route_revision || revision > 4) {
 			return;
 		}
 		route_revision = revision;
@@ -274,17 +274,19 @@ class FixtureController : public NetworkController {
 		config.type = ZT_NETWORK_TYPE_PUBLIC;
 		config.flags = ZT_NETWORKCONFIG_FLAG_ENABLE_BROADCAST;
 		config.multicastLimit = 64;
-		config.mtu = 1500;
-		const auto number = std::to_string(host);
+		config.mtu = route_revision == 2 ? 1280 : 1500;
+		const auto assigned_host = route_revision == 4 && host != 1 ? host + 32 : host;
+		char ipv6[32];
+		std::snprintf(ipv6, sizeof(ipv6), "fd27:6::%x/64", assigned_host);
 		config.staticIpCount = 2;
-		config.staticIps[0] = InetAddress(("172.27.6." + number + "/24").c_str());
-		config.staticIps[1] = InetAddress(("fd27:6::" + number + "/64").c_str());
-		if (host != 1 && route_revision < 3) {
+		config.staticIps[0] = InetAddress(("172.27.6." + std::to_string(assigned_host) + "/24").c_str());
+		config.staticIps[1] = InetAddress(ipv6);
+		if (host != 1 && route_revision != 3) {
 			config.routeCount = 2;
 			config.routes[0].target = InetAddress("198.51.100.0/24");
-			config.routes[0].via = InetAddress(route_revision == 1 ? "172.27.6.1" : "172.27.6.11");
+			config.routes[0].via = InetAddress(route_revision == 2 ? "172.27.6.11" : "172.27.6.1");
 			config.routes[1].target = InetAddress("2001:db8:717::/64");
-			config.routes[1].via = InetAddress(route_revision == 1 ? "fd27:6::1" : "fd27:6::11");
+			config.routes[1].via = InetAddress(route_revision == 2 ? "fd27:6::11" : "fd27:6::1");
 		}
 		config.ruleCount = 1;
 		config.rules[0].t = ZT_NETWORK_RULE_ACTION_ACCEPT;
