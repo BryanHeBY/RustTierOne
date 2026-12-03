@@ -1,20 +1,24 @@
 //! Token exchange, claim verification, and controller authorization for a browser login.
 
 use std::future::{Future, ready};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use openidconnect::core::{
     CoreIdTokenVerifier, CoreJsonWebKeySet, CoreProviderMetadata, CoreTokenResponse,
 };
 use openidconnect::{
-    AccessTokenHash, AuthorizationCode, ClaimsVerificationError, Nonce, NonceVerifier,
-    OAuth2TokenResponse, PkceCodeVerifier, RefreshToken, SignatureVerificationError, TokenResponse,
+    AccessTokenHash, AsyncHttpClient, AuthorizationCode, ClaimsVerificationError, HttpClientError,
+    HttpRequest, HttpResponse, Nonce, NonceVerifier, OAuth2TokenResponse, PkceCodeVerifier,
+    RefreshToken, RequestTokenError, SignatureVerificationError, TokenResponse,
 };
 use reqwest::{StatusCode, Url};
 
 use super::{Error, ProviderClient};
 
 const KEY_PUBLICATION_TIMEOUT: Duration = Duration::from_secs(60);
+const INITIAL_AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) struct Exchange {
     http: reqwest::Client,
@@ -35,6 +39,33 @@ enum VerificationFailure {
     Invalid,
 }
 
+// OAuth2's parsed error can omit the status of a non-JSON token response.
+struct TokenEndpoint {
+    client: reqwest::Client,
+    temporary_status: AtomicBool,
+}
+
+impl<'c> AsyncHttpClient<'c> for TokenEndpoint {
+    type Error = HttpClientError<reqwest::Error>;
+    type Future = Pin<Box<dyn Future<Output = Result<HttpResponse, Self::Error>> + Send + 'c>>;
+
+    fn call(&'c self, request: HttpRequest) -> Self::Future {
+        Box::pin(async move {
+            let result = self.client.call(request).await?;
+            let status = result.status();
+            self.temporary_status.store(
+                status.is_server_error()
+                    || matches!(
+                        status,
+                        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                    ),
+                Ordering::Relaxed,
+            );
+            Ok(result)
+        })
+    }
+}
+
 impl Exchange {
     pub(super) fn new(
         http: reqwest::Client,
@@ -52,11 +83,12 @@ impl Exchange {
         }
     }
 
-    pub(super) async fn complete_login(
+    pub(super) async fn complete_login<F: Future<Output = bool>>(
         mut self,
         code: String,
         verifier: PkceCodeVerifier,
         controller_state: &str,
+        still_current: impl Fn() -> F,
     ) -> Result<Session, Error> {
         let response = self
             .client
@@ -67,7 +99,27 @@ impl Exchange {
             .await
             .map_err(|_| Error::TokenExchange)?;
         let token = self.verify_token(&response, false).await?;
-        self.authorize(&token, controller_state, false).await?;
+        let deadline = tokio::time::Instant::now()
+            + INITIAL_AUTHORIZATION_TIMEOUT.min(Duration::from_millis(
+                token.expires_at_ms.saturating_sub(unix_ms()),
+            ));
+        tokio::time::timeout_at(deadline, async {
+            let mut backoff = Duration::from_millis(250);
+            loop {
+                if !still_current().await {
+                    return Err(Error::Challenge);
+                }
+                match self.authorize(&token, controller_state, false).await {
+                    Err(Error::AuthorizationUnavailable) => {
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                    }
+                    result => return result,
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::AuthorizationUnavailable)??;
         Ok(Session {
             subject: token.subject,
             expires_at_ms: token.expires_at_ms,
@@ -193,7 +245,11 @@ impl Exchange {
         if !refresh {
             // An initial authorization can report a rejection inside a success response.
             let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| Error::Authorization)? {
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| Error::AuthorizationUnavailable)?
+            {
                 if chunk.len() > 65_536 - body.len() {
                     return Err(Error::Authorization);
                 }
@@ -215,7 +271,7 @@ pub struct Session {
     expires_at_ms: u64,
     refresh_token: Option<RefreshToken>,
     pending_refresh: Option<(Instant, CoreTokenResponse)>,
-    pending_authorization: Option<(VerifiedToken, Option<RefreshToken>)>,
+    pending_authorization: Option<VerifiedToken>,
     exchange: Exchange,
 }
 
@@ -237,10 +293,7 @@ impl Session {
         self.pending_refresh
             .as_ref()
             .is_some_and(|(received, _)| received.elapsed() < KEY_PUBLICATION_TIMEOUT)
-            || self
-                .pending_authorization
-                .as_ref()
-                .is_some_and(|(token, _)| token.expires_at_ms > unix_ms())
+            || self.pending_authorization.is_some()
     }
 
     /// Refresh the provider session and submit the replacement ID token to the controller.
@@ -256,10 +309,17 @@ impl Session {
         &mut self,
         still_current: impl FnOnce() -> F,
     ) -> Result<(), Error> {
+        if self
+            .pending_authorization
+            .as_ref()
+            .is_some_and(|token| token.expires_at_ms <= unix_ms())
+        {
+            self.pending_authorization = None;
+        }
         if self.pending_authorization.is_none() {
             self.verify_refresh().await?;
         }
-        let (token, _) = self.pending_authorization.as_ref().unwrap();
+        let token = self.pending_authorization.as_ref().unwrap();
         if !still_current().await {
             self.pending_authorization = None;
             self.refresh_token = None;
@@ -267,18 +327,14 @@ impl Session {
         }
         if token.expires_at_ms <= unix_ms() {
             self.pending_authorization = None;
-            self.refresh_token = None;
-            return Err(Error::InvalidToken);
+            return Err(Error::TokenUnavailable);
         }
         let authorized = self.exchange.authorize(token, "refresh", true).await;
         if matches!(authorized, Err(Error::AuthorizationUnavailable)) {
             return authorized;
         }
-        let (token, replacement) = self.pending_authorization.take().unwrap();
+        let token = self.pending_authorization.take().unwrap();
         authorized?;
-        if let Some(replacement) = replacement {
-            self.refresh_token = Some(replacement);
-        }
         self.expires_at_ms = token.expires_at_ms;
         Ok(())
     }
@@ -289,14 +345,35 @@ impl Session {
                 .refresh_token
                 .as_ref()
                 .ok_or(Error::MissingRefreshToken)?;
+            let http = TokenEndpoint {
+                client: self.exchange.http.clone(),
+                temporary_status: AtomicBool::new(false),
+            };
             let response = self
                 .exchange
                 .client
                 .exchange_refresh_token(refresh_token)
                 .map_err(|_| Error::TokenExchange)?
-                .request_async(&self.exchange.http)
+                .request_async(&http)
                 .await
-                .map_err(|_| Error::TokenExchange)?;
+                .map_err(|error| match error {
+                    RequestTokenError::ServerResponse(ref response)
+                        if response.error().as_ref() == "invalid_grant" =>
+                    {
+                        Error::TokenExchange
+                    }
+                    RequestTokenError::ServerResponse(ref response)
+                        if matches!(
+                            response.error().as_ref(),
+                            "temporarily_unavailable" | "server_error"
+                        ) =>
+                    {
+                        Error::TokenUnavailable
+                    }
+                    RequestTokenError::Request(_) => Error::TokenUnavailable,
+                    _ if http.temporary_status.load(Ordering::Relaxed) => Error::TokenUnavailable,
+                    _ => Error::TokenExchange,
+                })?;
             self.pending_refresh = Some((Instant::now(), response));
         }
         // A successful exchange can consume a one-time credential. Keep its
@@ -316,7 +393,10 @@ impl Session {
         if token.subject != self.subject {
             return Err(Error::InvalidToken);
         }
-        self.pending_authorization = Some((token, response.refresh_token().cloned()));
+        if let Some(replacement) = response.refresh_token() {
+            self.refresh_token = Some(replacement.clone());
+        }
+        self.pending_authorization = Some(token);
         Ok(())
     }
 }

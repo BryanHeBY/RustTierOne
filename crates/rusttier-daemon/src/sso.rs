@@ -230,8 +230,11 @@ impl Sso {
                 if self.current_challenge(network).await.as_ref() == Some(&challenge) =>
             {
                 tokio::select! {
+                    biased;
                     _ = active.changed() => return (Some(network), Err(BrowserError::Expired)),
-                    result = pending.exchange(&state, code) => result.map_err(BrowserError::Oidc),
+                    result = pending.exchange_if(&state, code, || async {
+                        self.current_challenge(network).await.as_ref() == Some(&challenge)
+                    }) => result.map_err(BrowserError::Oidc),
                 }
             }
             (Some(_), None) => Err(BrowserError::Denied),
@@ -302,6 +305,7 @@ async fn renew(
     mut session: Session,
 ) {
     let mut delay = refresh_delay(session.expires_at_ms());
+    let mut retry_deadline = None;
     loop {
         sleep(delay).await;
         let Some(inner) = weak.upgrade() else { return };
@@ -312,6 +316,7 @@ async fn renew(
             .refresh_if(|| renewal_applies(&inner, network, &ticket, &challenge))
             .await;
         if renewed.is_ok() {
+            retry_deadline = None;
             let expires_at = session.expires_at_ms();
             {
                 let mut entries = inner.entries.lock().unwrap();
@@ -327,14 +332,15 @@ async fn renew(
             }
             let _ = inner.node.request_network_configuration(network).await;
             delay = refresh_delay(expires_at);
-        } else if session.renewal_pending() {
-            delay = Duration::from_secs(5);
-        } else if matches!(renewed, Err(rusttier_oidc::Error::TokenExchange)) {
-            let remaining = session.expires_at_ms().saturating_sub(now_ms());
-            if remaining == 0 {
+        } else if session.renewal_pending()
+            || matches!(renewed, Err(rusttier_oidc::Error::TokenUnavailable))
+        {
+            let deadline =
+                *retry_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(120));
+            if Instant::now() >= deadline {
                 return;
             }
-            delay = Duration::from_millis(remaining.min(5_000));
+            delay = Duration::from_secs(5).min(deadline.saturating_duration_since(Instant::now()));
         } else {
             return;
         }

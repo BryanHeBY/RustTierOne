@@ -50,9 +50,12 @@ pub enum Error {
     /// The browser returned an invalid state value or an empty authorization code.
     #[error("the OIDC callback does not match this login attempt")]
     Callback,
-    /// The provider token endpoint was unavailable or rejected the request.
+    /// The provider rejected the token request.
     #[error("the OpenID provider rejected the token request")]
     TokenExchange,
+    /// The provider token endpoint may respond successfully after recovery.
+    #[error("the OpenID provider token endpoint is temporarily unavailable")]
+    TokenUnavailable,
     /// The provider's ID token failed a claim or signature check.
     #[error("could not verify the OpenID provider's ID token")]
     InvalidToken,
@@ -199,11 +202,23 @@ impl PendingLogin {
     /// After verifying the provider's ID token, this submits it to the network
     /// authorization service and returns a session on acceptance.
     pub async fn exchange(self, state: &str, code: String) -> Result<Session, Error> {
+        self.exchange_if(state, code, || std::future::ready(true))
+            .await
+    }
+
+    /// Exchange the code and confirm that the challenge still applies before
+    /// each authorization attempt, including after temporary controller errors.
+    pub async fn exchange_if<F: std::future::Future<Output = bool>>(
+        self,
+        state: &str,
+        code: String,
+        still_current: impl Fn() -> F,
+    ) -> Result<Session, Error> {
         if !self.matches_state(state) || code.is_empty() {
             return Err(Error::Callback);
         }
         self.exchange
-            .complete_login(code, self.verifier, &self.controller_state)
+            .complete_login(code, self.verifier, &self.controller_state, still_current)
             .await
     }
 }

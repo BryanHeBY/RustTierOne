@@ -161,6 +161,9 @@ class Handler(BaseHTTPRequestHandler):
             self.server.first_expiry = expiry
         elif (grant == "refresh_token" and fields.get("refresh_token") == "fixture-refresh-token"
               and self.server.refreshed_expiry is None):
+            if self.server.token_requests.count("refresh_token") == 1:
+                self.send_json(429, {"error": "temporarily_unavailable"})
+                return
             self.server.jwks_requests_at_refresh = self.server.jwks_requests
             self.server.stale_jwks = self.server.signing[1]
             self.server.signing = self.server.rotated
@@ -194,6 +197,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(self.server.refresh_submissions) == 1:
                 self.send_json(503, {"errorMessage": "authorization temporarily unavailable"})
                 return
+        elif self.server.central_requests.count("fixture-state") == 1:
+            self.send_json(503, {"errorMessage": "authorization temporarily unavailable"})
+            return
         Path(self.server.authorization).touch()
         self.send_json(200, {})
 

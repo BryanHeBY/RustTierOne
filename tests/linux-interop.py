@@ -5100,12 +5100,12 @@ def test_oidc_login(directory, args, cleanup, root, rust, moon, root_address):
         return (config.get("status") == "OK" and config.get("portDeviceName") != "-"
                 and provider.refreshed_expiry and config.get("authenticationExpiryTime") == provider.refreshed_expiry * 1000)
 
-    until("refreshed SSO lease and TAP configuration", renewed, seconds=42)
+    until("refreshed SSO lease and TAP configuration", renewed, seconds=52)
     if provider.jwks_requests < provider.jwks_requests_at_refresh + 5:
         raise RuntimeError("renewal did not continue checking JWKS after the old lease expired")
-    if (provider.central_requests != ["fixture-state", "refresh", "refresh"]
+    if (provider.central_requests != ["fixture-state", "fixture-state", "refresh", "refresh"]
         or len(set(provider.refresh_submissions)) != 1 or provider.token_requests != [
-        "authorization_code", "authorization_code", "authorization_code", "refresh_token"
+        "authorization_code", "authorization_code", "authorization_code", "refresh_token", "refresh_token"
     ]):
         raise RuntimeError("the client did not perform the expected token exchange and refresh")
     rust.command("leave", network)

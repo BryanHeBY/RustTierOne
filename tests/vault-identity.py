@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -32,6 +33,7 @@ class Vault(HTTPServer):
     reject_read = False
     reject_write = False
     discard_write = False
+    hold_read = None
 
 
 class VaultHandler(BaseHTTPRequestHandler):
@@ -58,6 +60,10 @@ class VaultHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.permitted():
             return
+        if self.server.hold_read is not None:
+            entered, release = self.server.hold_read
+            entered.set()
+            release.wait(5)
         if self.server.reject_read:
             self.reply(503)
         elif self.server.record is None:
@@ -156,6 +162,30 @@ def assert_identity(home, identity):
 
 
 def test(root, vault):
+    cancelled = root / "cancelled-startup"
+    cancelled.mkdir()
+    configure(cancelled, vault.server_port, vault_path=PATH.removeprefix("/v1/"), token=TOKEN)
+    entered, release = threading.Event(), threading.Event()
+    vault.hold_read = (entered, release)
+    env = {**os.environ, "VAULT_TOKEN": "", "VAULT_ADDR": "", "VAULT_PATH": "",
+           "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+    with subprocess.Popen([DAEMON, "-d", "--headless", "--bind", "127.0.0.1", "-p0", cancelled],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as launcher:
+        try:
+            if not entered.wait(5):
+                raise RuntimeError("the detached daemon did not reach the Vault read")
+            children = Path(f"/proc/{launcher.pid}/task/{launcher.pid}/children").read_text().split()
+            child, = map(int, children)
+            os.kill(child, signal.SIGTERM)
+            _, error = launcher.communicate(timeout=3)
+            if (launcher.returncode == 0 or b"startup cancelled" not in error
+                or vault.writes or (cancelled / "zerotier-one.port").exists()
+                or (cancelled / "zerotier-one.pid").exists()):
+                raise RuntimeError("cancelled startup reported readiness or registered an identity")
+        finally:
+            release.set()
+            vault.hold_read = None
+
     home = root / "migrating"
     home.mkdir()
     configure(home, vault.server_port)
@@ -296,9 +326,23 @@ def test(root, vault):
     (new / "authtoken.secret").write_text(management_token)
     (new / "authtoken.secret").chmod(0o600)
     (new / "metricstoken.secret").write_text("preprovisioned-metrics-token")
+    vault.reject_write = True
+    with daemon(new, failure="Vault identity write returned"):
+        pass
+    registration = new / "identity.vault.registration"
+    candidate = json.loads(registration.read_bytes())[1]
+    if (new / "identity.secret").exists():
+        raise RuntimeError("pending registration exposed an offline startup identity")
+    vault.reject_write = False
+    vault.reject_read = True
+    with daemon(new, failure="Vault identity read returned"):
+        pass
+    vault.reject_read = False
     with daemon(new):
         if vault.record is None or vault.writes != 2:
             raise RuntimeError("first startup did not create a complete Vault identity")
+        if vault.record["secret"] != candidate or registration.exists():
+            raise RuntimeError("first startup did not finish its original registration")
         assert_identity(new, vault.record)
         if (new / "authtoken.secret").read_text() != management_token:
             raise RuntimeError("Vault initialization replaced the preprovisioned management token")
@@ -326,6 +370,12 @@ def test(root, vault):
     vault.record = original
     with daemon(new):
         assert_identity(new, original)
+    (new / "local.conf").unlink()
+    (new / "identity.secret").write_text(original["secret"])
+    with daemon(new, token=""):
+        assert_identity(new, original)
+        if pin.exists() or not (new / "identity.local").is_file():
+            raise RuntimeError("returning to local storage did not retire the Vault pin")
 
     # The old daemon could remove the private key before it wrote either token.
     interrupted = root / "legacy-before-readiness"
