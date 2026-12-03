@@ -46,7 +46,7 @@ def interop_cases(upstream, relay, user, controller):
     for family in ("4", "6"):
         underlay = [*base, "--underlay-family", family]
         suffix = "" if family == "4" else "-6"
-        for option in ("sso-controller", "private-controller", "managed-route-updates",
+        for option in ("sso-controller", "private-controller", "managed-route-updates", "dns-controller",
                        "bridge-controller", "oidc-controller"):
             yield f"{option}{suffix}", [*underlay, f"--{option}", controller]
 

@@ -1113,6 +1113,141 @@ def test_managed_route_updates(args, cleanup, root, rust, stock, stock_namespace
     print("The same TAP recovered missing routes and replaced assigned addresses while preserving manual state", flush=True)
 
 
+def test_managed_dns(args, cleanup, root, rust, stock, moon_id, root_address):
+    network = f"{moon_id}000006"
+    (root.home / "serve-managed-dns").touch()
+    with (root.home / "daemon.log").open("w") as output:
+        root.process = subprocess.Popen([args.dns_controller, root.home, root_address, moon_id],
+                                        stdout=output, stderr=subprocess.STDOUT)
+    cleanup.callback(stop, root.process)
+
+    with (rust.home / "resolver.log").open("w") as output:
+        resolver = subprocess.Popen([*rust.prefix, "sh", "tests/linux-dns.sh", "--serve"],
+                                    stdout=subprocess.PIPE, stderr=output, text=True)
+    cleanup.callback(stop, resolver)
+    if bond_server_line(resolver, "isolated resolver") != "ready":
+        raise RuntimeError("could not start the isolated resolver")
+    rust.prefix = ("nsenter", f"--target={resolver.pid}", "--net", "--mount", "--")
+    bus_address = "unix:path=/run/dbus/rusttier-test"
+    rust.start(cleanup, args.rusttierd, env={**os.environ, "DBUS_SYSTEM_BUS_ADDRESS": bus_address})
+    stock.start(cleanup, args.upstream)
+    until("stock DNS peer management API", lambda: stock.request("info"))
+    stock.join(network)
+    until("Rust DNS client management API", lambda: rust.request("info"))
+    device = rust.join(network)["portDeviceName"]
+    index = json.loads(run(*rust.prefix, "ip", "-j", "link", "show", "dev", device).stdout)[0]["ifindex"]
+
+    dns_server = r"""
+import socket
+import struct
+import sys
+
+address, domain, answer = sys.argv[1:]
+family = socket.AF_INET6 if ':' in address else socket.AF_INET
+with socket.socket(family, socket.SOCK_DGRAM) as server:
+    server.bind((address, 53))
+    print('ready', flush=True)
+    while True:
+        query, remote = server.recvfrom(1232)
+        cursor = 12
+        labels = []
+        while cursor < len(query) and 0 < query[cursor] <= 63:
+            end = cursor + query[cursor] + 1
+            labels.append(query[cursor + 1:end])
+            cursor = end
+        question_end = cursor + 5
+        if (question_end > len(query) or query[cursor:question_end] != b'\x00\x00\x01\x00\x01'
+            or b'.'.join(labels).lower() != domain.encode()):
+            continue
+        response = query[:2] + struct.pack('!5H', 0x8180, 1, 1, 0, 0) + query[12:question_end]
+        response += struct.pack('!HHHIH', 0xc00c, 1, 1, 0, 4) + socket.inet_aton(answer)
+        server.sendto(response, remote)
+"""
+    first = ("172.27.6.1", "first.rusttier.example", "192.0.2.10")
+    second = ("fd27:6::1", "second.rusttier.example", "192.0.2.20")
+    for address, domain, answer in (first, second):
+        until(f"DNS server {address} reachable over the TAP", lambda: ping(rust, address))
+        server = subprocess.Popen([*stock.prefix, sys.executable, "-c", dns_server, address, f"build.{domain}", answer],
+                                  stdout=subprocess.PIPE, text=True)
+        cleanup.callback(stop, server)
+        if bond_server_line(server, f"stock DNS server {address}") != "ready":
+            raise RuntimeError(f"could not start stock DNS server {address}")
+
+    service = "org.freedesktop.resolve1"
+    manager = "/org/freedesktop/resolve1"
+
+    def bus(*command, check=True):
+        return run(*rust.prefix, "busctl", f"--address={bus_address}", "--json=short", "--timeout=5",
+                   *command, check=check)
+
+    def get_link():
+        return bus("call", service, manager, f"{service}.Manager", "GetLink", "i", str(index), check=False)
+
+    link_path = json.loads(until("resolver to discover the TAP",
+                                 lambda: result.stdout if (result := get_link()).returncode == 0 else None))["data"][0]
+
+    def prop(name):
+        response = bus("get-property", service, link_path, f"{service}.Link", name)
+        return json.loads(response.stdout)["data"]
+
+    def wait_policy(expected=None):
+        if expected is None:
+            until("split DNS cleared on the TAP", lambda: prop("DNS") == [] and prop("Domains") == [])
+        else:
+            address, domain, _ = expected
+            ip = ipaddress.ip_address(address)
+            servers = [[socket.AF_INET6 if ip.version == 6 else socket.AF_INET, list(ip.packed)]]
+            until(f"split DNS for {domain}",
+                  lambda: prop("DNS") == servers and prop("Domains") == [[domain, True]]
+                  and prop("DefaultRoute") is False)
+
+    def query(expected):
+        _, domain, answer = expected
+        result = bus("call", service, manager, f"{service}.Manager", "ResolveHostname",
+                     "isit", "0", f"build.{domain}", str(socket.AF_INET), "1")
+        addresses, _, _ = json.loads(result.stdout)["data"]
+        if addresses != [[index, socket.AF_INET, list(ipaddress.ip_address(answer).packed)]]:
+            raise RuntimeError(f"resolver did not obtain the stock peer's answer for {domain}: {addresses}")
+
+    def revision(number, expected=None):
+        dns = {"domain": "", "servers": []} if expected is None else {"domain": expected[1], "servers": [expected[0]]}
+
+        def applied():
+            status = rust.request(f"/network/{network}") or {}
+            return (status.get("netconfRevision") == number and status.get("dns") == dns
+                    and status.get("portDeviceName") == device)
+
+        until(f"signed DNS configuration revision {number}", applied)
+
+    revision(1, first)
+    wait_policy()
+    rust.command("set", network, "allowDNS=true")
+    wait_policy(first)
+    query(first)
+    rust.command("set", network, "allowDNS=false")
+    wait_policy()
+    rust.command("set", network, "allowDNS=true")
+    wait_policy(first)
+
+    (root.home / "route-revision").write_text("2\n", encoding="ascii")
+    revision(2, second)
+    wait_policy(second)
+    query(second)
+    (root.home / "route-revision").write_text("3\n", encoding="ascii")
+    revision(3)
+    wait_policy()
+    (root.home / "route-revision").write_text("4\n", encoding="ascii")
+    revision(4, second)
+    wait_policy(second)
+    rust.command("leave", network)
+    until("resolver to remove the TAP after leaving", lambda: get_link().returncode != 0
+          and run(*rust.prefix, "ip", "link", "show", "dev", device, check=False).returncode != 0)
+    if resolver.poll() is not None:
+        raise RuntimeError("the resolver stopped during the DNS scenario")
+    print("Signed split DNS reached stock IPv4 and IPv6 overlay servers and cleared on withdrawal and leave",
+          flush=True)
+
+
 def test_exit_node(cleanup, rust, stock, stock_namespace, network):
     destination = connect_exit_network(cleanup, stock, stock_namespace)
     stock.join(network)
@@ -4848,6 +4983,9 @@ def test(directory, args, cleanup, nodes):
     if args.managed_route_updates:
         test_managed_route_updates(args, cleanup, root, rust, stock, stock_namespace, moon_id, root_address)
         return
+    if args.dns_controller:
+        test_managed_dns(args, cleanup, root, rust, stock, moon_id, root_address)
+        return
     if args.bridge_controller:
         test_ethernet_bridge(args, cleanup, root, rust, stock, moon_id, root_address)
         return
@@ -5079,6 +5217,8 @@ def main():
                           help="test signed private membership, live flow rules, and reauthorization")
     scenario.add_argument("--managed-route-updates", type=Path,
                           help="test signed live changes to IPv4 and IPv6 managed routes")
+    scenario.add_argument("--dns-controller", type=Path,
+                          help="test signed live split DNS configuration against systemd-resolved")
     scenario.add_argument("--bridge-controller", type=Path,
                           help="test authenticated Ethernet bridging to a separate Linux LAN")
     scenario.add_argument("--sso-template", action="store_true",
@@ -5157,6 +5297,8 @@ def main():
         parser.error("--private-controller runs a separate test")
     if args.managed_route_updates and args.exit_node:
         parser.error("--managed-route-updates runs a separate test")
+    if args.dns_controller and args.exit_node:
+        parser.error("--dns-controller runs a separate test")
     if args.bridge_controller and args.exit_node:
         parser.error("--bridge-controller runs a separate test")
     if args.sso_template and args.exit_node:
@@ -5165,7 +5307,7 @@ def main():
         parser.error("--oidc-controller runs a separate test")
     if not args.isolated:
         isolation = ["-Urn"]
-        if args.daemon_user:
+        if args.daemon_user or args.dns_controller:
             isolation = ["--net"]
             if os.geteuid() != 0:
                 caller = pwd.getpwuid(os.getuid()).pw_name
@@ -5192,6 +5334,8 @@ def main():
         args.private_controller = args.private_controller.resolve(strict=True)
     if args.managed_route_updates:
         args.managed_route_updates = args.managed_route_updates.resolve(strict=True)
+    if args.dns_controller:
+        args.dns_controller = args.dns_controller.resolve(strict=True)
     if args.bridge_controller:
         args.bridge_controller = args.bridge_controller.resolve(strict=True)
     if args.oidc_controller:
@@ -5208,6 +5352,9 @@ def main():
                 log = node.home / "daemon.log"
                 if log.exists():
                     print(f"{node.home.name} daemon log:\n{log.read_text()}", file=sys.stderr)
+            resolver_log = Path(directory) / "rust" / "resolver.log"
+            if resolver_log.exists():
+                print(f"Resolver fixture log:\n{resolver_log.read_text()}", file=sys.stderr)
             relay_log = Path(directory) / "relay.log"
             if relay_log.exists():
                 print(f"TCP proxy log:\n{relay_log.read_text()}", file=sys.stderr)

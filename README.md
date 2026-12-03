@@ -262,6 +262,8 @@ Run `unshare -Urn cargo test -p rusttier-daemon kernel_ -- --ignored --test-thre
 
 After building the workspace, run `sh tests/linux-dns.sh` to test a DNS lookup, DNS policy recovery, and TAP cleanup with an isolated `systemd-resolved`. The test also needs `dbus-daemon`, `busctl`, `ip`, and `getsubids` with subordinate UID/GID mappings when run as an unprivileged user.
 
+Run `tests/linux-interop.py` with `--dns-controller /path/to/test-controller` to verify signed DNS configurations end to end. It resolves names through IPv4 and IPv6 DNS servers on the original peer, checks `allowDNS` and the routing-only domain, and verifies that signed withdrawal and leaving clear the resolver state. The acceptance suite runs this on both underlay families.
+
 ### Interoperability test
 
 Run the full Linux client suite with the SSO-enabled ZeroTier One 1.16.2 executable, its pinned source archive, and the upstream TCP proxy. Extract the archive and run `make -C /path/to/extracted-source/tcp-proxy` to build the proxy executable. [Pinned source archive](vendor/zerotier-one/UPSTREAM.md)

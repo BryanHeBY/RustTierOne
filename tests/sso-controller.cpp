@@ -288,6 +288,13 @@ class FixtureController : public NetworkController {
 			config.routes[1].target = InetAddress("2001:db8:717::/64");
 			config.routes[1].via = InetAddress(route_revision == 2 ? "fd27:6::11" : "fd27:6::1");
 		}
+		if (host != 1 && route_revision != 3 && std::filesystem::is_regular_file(home / "serve-managed-dns")) {
+			const bool second = route_revision != 1;
+			std::snprintf(config.dns.domain, sizeof(config.dns.domain), "%s",
+						  second ? "second.rusttier.example" : "first.rusttier.example");
+			config.dns.server_addr[0] = InetAddress(second ? "fd27:6::1" : "172.27.6.1");
+			config.dnsCount = 1;
+		}
 		config.ruleCount = 1;
 		config.rules[0].t = ZT_NETWORK_RULE_ACTION_ACCEPT;
 		sender->ncSendConfig(route_network, request, peer, config, false);

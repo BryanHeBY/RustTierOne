@@ -8,7 +8,13 @@ if [ ! -x "$resolve" ]; then
 fi
 cd "$(dirname "$0")/.."
 
-if [ "$(id -u)" -eq 0 ]; then
+mode=test
+if [ "${1:-}" = "--serve" ]; then
+    # The interoperability harness has already isolated the network and
+    # assigned subordinate IDs to this process.
+    mode=serve
+    set --
+elif [ "$(id -u)" -eq 0 ]; then
     set --
 else
     user=$(id -un)
@@ -18,8 +24,11 @@ else
     : "${groups:?missing subordinate GID range}"
     set -- --map-root-user "--map-users=$users" "--map-groups=$groups"
 fi
+if [ "$mode" = test ]; then
+    set -- --net "$@"
+fi
 
-exec unshare --net --mount --propagation private "$@" sh -ceu '
+exec unshare --mount --propagation private "$@" sh -ceu '
     mount -t tmpfs -o mode=755 tmpfs /run
     mkdir -p /run/dbus /run/systemd
     ip link set lo up
@@ -70,8 +79,11 @@ BUS
         sleep .05
     done
 
-    cargo test --offline -p rusttier-daemon system_resolver_applies_and_removes_tap_configuration -- --ignored --nocapture || {
+    if [ "$2" = serve ]; then
+        printf "%s\n" ready
+        wait "$resolver"
+    elif ! cargo test --offline -p rusttier-daemon system_resolver_applies_and_removes_tap_configuration -- --ignored --nocapture; then
         cat /run/resolver.log >&2
         exit 1
-    }
-' sh "$resolve"
+    fi
+' sh "$resolve" "$mode"
