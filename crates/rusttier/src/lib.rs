@@ -30,7 +30,8 @@ pub use net::{
 };
 pub use node::{Error, Node, NodeId, NodeOptions, NodeStatus, TopologyStatus};
 pub use runtime::{
-    FramePort, FrameSender, NodeHandle, NodeRuntime, OwnedFrame, RuntimeError, RuntimeEvent,
+    FramePort, FrameSender, NodeHandle, NodeRuntime, OwnedFrame, ReceivedFrame, RuntimeError,
+    RuntimeEvent,
 };
 pub use state::{DirectoryStateStore, StateKey, StateStore};
 pub use transport::{IncomingPacket, OutgoingPacket, UdpTransport, WireTransport};

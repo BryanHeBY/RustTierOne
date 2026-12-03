@@ -3,7 +3,7 @@ use std::io::{self, IoSlice};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
-use rusttier::{FrameSender, OwnedFrame};
+use rusttier::{FrameSender, OwnedFrame, ReceivedFrame};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tun_rs::AsyncDevice;
@@ -14,7 +14,7 @@ const WRITE_CAPACITY: usize = 64;
 
 pub(super) struct TapQueues {
     workers: JoinSet<io::Result<()>>,
-    outgoing: Vec<mpsc::Sender<OwnedFrame>>,
+    outgoing: Vec<mpsc::Sender<ReceivedFrame>>,
     mtu: Arc<AtomicU16>,
 }
 
@@ -51,8 +51,8 @@ impl TapQueues {
         self.mtu.store(mtu, Ordering::Relaxed);
     }
 
-    pub(super) fn deliver(&self, frame: OwnedFrame) {
-        let slot = (flow_hash(&frame) % self.outgoing.len() as u64) as usize;
+    pub(super) fn deliver(&self, frame: ReceivedFrame) {
+        let slot = (flow_hash(frame.frame()) % self.outgoing.len() as u64) as usize;
         // Backpressure on one kernel queue must not delay other flows or the control loop.
         let _ = self.outgoing[slot].try_send(frame);
     }
@@ -69,7 +69,7 @@ impl TapQueues {
 async fn serve_queue(
     device: Arc<AsyncDevice>,
     sender: FrameSender,
-    mut outgoing: mpsc::Receiver<OwnedFrame>,
+    mut outgoing: mpsc::Receiver<ReceivedFrame>,
     mtu: Arc<AtomicU16>,
 ) -> io::Result<()> {
     let mut buffer = vec![0; 65_536];
@@ -88,7 +88,7 @@ async fn serve_queue(
             }
             frame = outgoing.recv() => {
                 let Some(frame) = frame else { return Ok(()) };
-                if frame.payload.len() <= usize::from(mtu.load(Ordering::Relaxed)) {
+                if frame.frame().payload.len() <= usize::from(mtu.load(Ordering::Relaxed)) {
                     write_frame(&device, &frame).await?;
                 }
             }
@@ -96,11 +96,22 @@ async fn serve_queue(
     }
 }
 
-pub(super) async fn write_frame(device: &AsyncDevice, frame: &OwnedFrame) -> io::Result<()> {
+pub(super) async fn write_frame(device: &AsyncDevice, received: &ReceivedFrame) -> io::Result<()> {
+    let frame = received.frame();
     let header = ethernet_header(frame);
     let buffers = [IoSlice::new(&header), IoSlice::new(&frame.payload)];
-    if device.send_vectored(&buffers).await? != header.len() + frame.payload.len() {
-        return Err(io::ErrorKind::WriteZero.into());
+    while received.is_authorized() {
+        match device.try_send_vectored(&buffers) {
+            Ok(written) if written == header.len() + frame.payload.len() => return Ok(()),
+            Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                tokio::select! {
+                    () = received.authorization_lost() => return Ok(()),
+                    ready = device.writable() => ready?,
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }

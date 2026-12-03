@@ -341,22 +341,10 @@ impl NodeHandle {
     }
 
     pub async fn frame_port(&self, network: u64) -> Result<FramePort, RuntimeError> {
-        let PortChannels {
-            token,
-            frames,
-            configuration,
-        } = self
+        let channels = self
             .request(|reply| Command::OpenPort(network, reply))
             .await?;
-        Ok(FramePort {
-            sender: FrameSender {
-                node: self.clone(),
-                network,
-                token,
-            },
-            frames,
-            configuration,
-        })
+        Ok(channels.bind(self.clone(), network))
     }
 
     /// Open an IP port for a caller-owned L3 device or userspace stack.
@@ -401,6 +389,17 @@ impl FramePort {
     /// Receive an Ethernet frame from the current authorized session.
     pub async fn receive(&mut self) -> Option<OwnedFrame> {
         self.receive_authorized().await.map(|packet| packet.payload)
+    }
+
+    /// Receive a frame whose authorization can be checked again after queuing
+    /// it or waiting for a host device to become writable.
+    pub async fn receive_guarded(&mut self) -> Option<ReceivedFrame> {
+        let packet = self.receive_authorized().await?;
+        Some(ReceivedFrame {
+            packet,
+            token: self.sender.token.clone(),
+            configuration: self.configuration.clone(),
+        })
     }
 
     pub async fn send(&self, frame: OwnedFrame) -> Result<(), RuntimeError> {
@@ -455,6 +454,32 @@ impl FramePort {
                 )
             })
             .await
+    }
+}
+
+/// An Ethernet frame tagged with the authorization that allowed its delivery.
+pub struct ReceivedFrame {
+    packet: AuthorizedPacket<OwnedFrame>,
+    token: Arc<PortToken>,
+    configuration: watch::Receiver<Option<NetworkConfig>>,
+}
+
+impl ReceivedFrame {
+    pub fn frame(&self) -> &OwnedFrame {
+        &self.packet.payload
+    }
+
+    /// Check just before submitting the frame to a host device. A subsequent
+    /// grant cannot make a frame valid again after its authorization expires.
+    pub fn is_authorized(&self) -> bool {
+        self.configuration.has_changed().is_ok()
+            && self.token.authorization() == Some(self.packet.authorization)
+    }
+
+    /// Wait for this frame to expire or its runtime port to close.
+    pub async fn authorization_lost(&self) {
+        let mut configuration = self.configuration.clone();
+        while self.is_authorized() && configuration.changed().await.is_ok() {}
     }
 }
 
@@ -564,6 +589,20 @@ struct PortChannels {
     token: Arc<PortToken>,
     frames: FrameQueue,
     configuration: watch::Receiver<Option<NetworkConfig>>,
+}
+
+impl PortChannels {
+    fn bind(self, node: NodeHandle, network: u64) -> FramePort {
+        FramePort {
+            sender: FrameSender {
+                node,
+                network,
+                token: self.token,
+            },
+            frames: self.frames,
+            configuration: self.configuration,
+        }
+    }
 }
 
 struct PortBinding {
@@ -1274,6 +1313,70 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn guarded_frames_expire_even_if_authorization_is_restored_before_delivery() {
+        let network = 0x123456789a000007;
+        let config = network_config(network);
+        let mut host = host();
+        let channels = open_port(
+            network,
+            &mut host.ports.borrow_mut(),
+            Some(config.clone()),
+            Arc::new(Notify::new()),
+        )
+        .unwrap();
+        let (_memberships, memberships) = watch::channel(BTreeSet::from([network]));
+        let (commands, _requests) = mpsc::channel(1);
+        let mut port = channels.bind(
+            NodeHandle {
+                id: NodeId(0x123456789a),
+                memberships,
+                commands,
+                events: Arc::new(host.events.subscribe()),
+            },
+            network,
+        );
+        let frame = |payload| EthernetFrame {
+            source: [2, 0, 0, 0, 0, 2],
+            destination: config.mac,
+            ether_type: 0x800,
+            vlan_id: 0,
+            payload,
+        };
+        host.deliver_frame(network, frame(b"queued before revocation"));
+        let before = port.receive_guarded().await.unwrap();
+        let wait = before.authorization_lost();
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            () = &mut wait => panic!("active frame expired"),
+            () = std::future::ready(()) => {}
+        }
+        let mut denied = config.clone();
+        denied.status = NetworkStatus::AccessDenied;
+        host.configure_port(PortOperation::Update, denied).unwrap();
+        assert!(!before.is_authorized());
+        host.configure_port(PortOperation::Update, config.clone())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), &mut wait)
+            .await
+            .unwrap();
+        assert!(!before.is_authorized());
+
+        host.deliver_frame(network, frame(b"queued after grant"));
+        let after = port.receive_guarded().await.unwrap();
+        let mut updated = config;
+        updated.mtu -= 100;
+        host.configure_port(PortOperation::Update, updated).unwrap();
+        assert!(after.is_authorized());
+        assert_eq!(after.frame().payload, b"queued after grant");
+
+        // Closing the runtime drops the configuration publisher.
+        host.ports.borrow_mut().clear();
+        assert!(!after.is_authorized());
+        assert!(port.receive_guarded().await.is_none());
     }
 
     #[tokio::test]

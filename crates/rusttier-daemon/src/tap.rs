@@ -267,11 +267,11 @@ async fn bridge(
                         forward_frame(&sender, frame).await?;
                     }
                 }
-                frame = port.receive() => {
+                frame = port.receive_guarded() => {
                     let Some(frame) = frame else { return Ok(()) };
                     if let Some(queues) = queues.as_ref() {
                         queues.deliver(frame);
-                    } else if frame.payload.len() <= usize::from(tap.mtu) {
+                    } else if frame.frame().payload.len() <= usize::from(tap.mtu) {
                         write_frame(&tap.device, &frame).await?;
                     }
                 }
