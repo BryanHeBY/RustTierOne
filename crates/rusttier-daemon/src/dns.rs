@@ -1,4 +1,7 @@
 //! Apply and reconcile per-link split DNS in the local systemd-resolved instance.
+//!
+//! This RustTier Linux extension applies the controller's DNS settings after
+//! the user enables the network's `allowDNS` policy.
 
 use std::fs;
 use std::io;

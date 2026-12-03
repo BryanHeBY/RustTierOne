@@ -237,7 +237,9 @@ In peer JSON, `isBonded` is a boolean. Established bonds include link counts and
 
 Bond commands use the ZeroTier text tables and acknowledgements. A rejected bond API request returns exit status `1`. An MTU diagnostic includes the server's reason, such as a missing path or a value outside the supported range. Pass `--json` for a structured successful response.
 
-`rusttier-cli set <network-id> allowDNS=true` enables split DNS for the network's configured domain and servers. The daemon uses `systemd-resolved` on the local system bus and registers the domain for routing only. It periodically verifies the TAP's DNS servers, routing domain, and DNS default-route setting, then restores them if the resolver loses them. The resolver must be in the same network namespace, and the daemon needs permission to inspect its `/proc/<pid>/ns/net` and configure the link. The setting defaults to off. [systemd-resolved D-Bus API](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)
+Linux split DNS is a RustTier extension. The per-network `allowDNS` setting defaults to `false`. Run `rusttier-cli set <network-id> allowDNS=true` to apply the controller's DNS servers and routing-only domain through `systemd-resolved`. The daemon periodically verifies and restores these per-link settings. The resolver must be in the same network namespace, and the daemon needs permission to inspect its `/proc/<pid>/ns/net` and configure the link. [systemd-resolved D-Bus API](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)
+
+Stock ZeroTier One 1.16.2 on Linux accepts the same `allowDNS` setting and exposes the controller configuration through its API. Its Linux TAP logs a warning when asked to configure DNS, leaving the host responsible for resolver settings. Applications on either client can reach peers by their overlay IPs and query a DNS server directly over the overlay, including with `allowDNS=false`. [ZeroTier One 1.16.2 Linux TAP](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/osdep/LinuxEthernetTap.hpp#L55-L58)
 
 In another terminal, use the Rust CLI with the same state directory.
 
@@ -304,7 +306,7 @@ Run `unshare -Urn cargo test -p rusttier-daemon kernel_ -- --ignored --test-thre
 
 After building the workspace, run `sh tests/linux-dns.sh` to test a DNS lookup, DNS policy recovery, and TAP cleanup with an isolated `systemd-resolved`. The test also needs `dbus-daemon`, `busctl`, `ip`, and `getsubids` with subordinate UID/GID mappings when run as an unprivileged user.
 
-Run `tests/linux-interop.py` with `--dns-controller /path/to/test-controller` to verify signed DNS configurations end to end. It resolves names through IPv4 and IPv6 DNS servers on the original peer, checks `allowDNS` and the routing-only domain, and verifies that signed withdrawal and leaving clear the resolver state. The acceptance suite runs this on both underlay families.
+Run `tests/linux-interop.py` with `--dns-controller /path/to/test-controller` to verify DNS over the overlay and signed split DNS configuration. The test queries the original peer's IPv4 and IPv6 DNS servers directly with `allowDNS=false`, then verifies the RustTier resolver's routing-only domain and clears it on signed withdrawal and leave. It also probes IPv6 UDP across a live MTU change and reports socket errors with local routing information. The acceptance suite runs this on both underlay families.
 
 ### Interoperability test
 

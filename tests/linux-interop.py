@@ -1148,42 +1148,21 @@ def test_managed_dns(args, cleanup, root, rust, stock, moon_id, root_address):
     device = rust.join(network)["portDeviceName"]
     index = json.loads(run(*rust.prefix, "ip", "-j", "link", "show", "dev", device).stdout)[0]["ifindex"]
 
-    dns_server = r"""
-import socket
-import struct
-import sys
+    fixture = Path(__file__).with_name("dns-udp-fixture.py").resolve()
 
-address, device, domain, answer = sys.argv[1:]
-family = socket.AF_INET6 if ':' in address else socket.AF_INET
-with socket.socket(family, socket.SOCK_DGRAM) as server:
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode() + b'\x00')
-    server.bind((address, 53))
-    print('ready', flush=True)
-    while True:
-        query, remote = server.recvfrom(1232)
-        cursor = 12
-        labels = []
-        while cursor < len(query) and 0 < query[cursor] <= 63:
-            end = cursor + query[cursor] + 1
-            labels.append(query[cursor + 1:end])
-            cursor = end
-        question_end = cursor + 5
-        if (question_end > len(query) or query[cursor:question_end] != b'\x00\x00\x01\x00\x01'
-            or b'.'.join(labels).lower() != domain.encode()):
-            continue
-        response = query[:2] + struct.pack('!5H', 0x8180, 1, 1, 0, 0) + query[12:question_end]
-        response += struct.pack('!HHHIH', 0xc00c, 1, 1, 0, 4) + socket.inet_aton(answer)
-        server.sendto(response, remote)
-"""
+    def dns_command(node, mode, tap, endpoint):
+        address, domain, answer = endpoint
+        return (*node.prefix, sys.executable, fixture, mode, address, tap, f"build.{domain}", answer)
+
     first = ("172.27.6.1", "first.rusttier.example", "192.0.2.10")
     second = ("fd27:6::1", "second.rusttier.example", "192.0.2.20")
-    for address, domain, answer in (first, second):
+    for endpoint in (first, second):
+        address = endpoint[0]
         until(f"DNS server {address} reachable over the TAP", lambda: ping(rust, address))
         [route] = json.loads(run(*rust.prefix, "ip", "-j", "route", "get", address).stdout)
         if route.get("dev") != device:
             raise RuntimeError(f"DNS server {address} routed outside {device}: {route}")
-        server = subprocess.Popen([*stock.prefix, sys.executable, "-c", dns_server,
-                                   address, stock_device, f"build.{domain}", answer],
+        server = subprocess.Popen(dns_command(stock, "serve", stock_device, endpoint),
                                   stdout=subprocess.PIPE, text=True)
         cleanup.callback(stop, server)
         if bond_server_line(server, f"stock DNS server {address}") != "ready":
@@ -1240,6 +1219,12 @@ with socket.socket(family, socket.SOCK_DGRAM) as server:
 
     revision(1, first)
     wait_policy()
+    if (rust.request(f"/network/{network}") or {}).get("allowDNS") is not False:
+        raise RuntimeError("Linux split DNS was enabled without opting in")
+    for endpoint in (first, second):
+        run(*dns_command(rust, "query", device, endpoint))
+    print("Direct IPv4 and IPv6 UDP DNS reached the stock peer with allowDNS disabled", flush=True)
+
     rust.command("set", network, "allowDNS=true")
     wait_policy(first)
     query(first)
@@ -1247,6 +1232,12 @@ with socket.socket(family, socket.SOCK_DGRAM) as server:
     wait_policy()
     rust.command("set", network, "allowDNS=true")
     wait_policy(first)
+
+    probe = subprocess.Popen(dns_command(rust, "watch", device, second),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    cleanup.callback(stop, probe)
+    if bond_server_line(probe, "IPv6 DNS probe") != "ready":
+        raise RuntimeError("could not start direct IPv6 DNS probes before the revision change")
 
     (root.home / "route-revision").write_text("2\n", encoding="ascii")
     revision(2, second)
@@ -1263,6 +1254,11 @@ with socket.socket(family, socket.SOCK_DGRAM) as server:
 
     until("both DNS TAPs to apply the revision 2 MTU", updated_tap_mtu)
     until("IPv6 DNS server to respond on the updated TAPs", lambda: ping(rust, second[0]))
+    probe_log, _ = probe.communicate(timeout=5)
+    if probe.returncode != 0:
+        raise RuntimeError(f"direct IPv6 DNS probe failed: {probe_log.strip()}")
+    print(probe_log, end="", flush=True)
+    run(*dns_command(rust, "query", device, second))
     query(second)
     (root.home / "route-revision").write_text("3\n", encoding="ascii")
     revision(3)
