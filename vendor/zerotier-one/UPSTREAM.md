@@ -18,7 +18,7 @@ Inbound trusted paths require a matching nonzero trust ID. An MTU-only physical 
 
 A controller denial, authentication challenge, or network-not-found response replaces the last authorized configuration with a remembered-membership marker. On restart the core restores the blocked status and requests a fresh configuration or challenge. Other cached network configurations continue to support offline startup.
 
-Locally originated network frames retain their authorization epoch through multicast and transmit queues. Revocation, configuration replacement, and leave invalidate the old epoch without dropping queued node control packets. Network port callbacks run after releasing the network and membership table locks. Port callbacks for each membership are dispatched in order, and state is retired before a concurrent join can publish a replacement. A network configuration is serialized before replacing the active configuration. Rejected updates can be retried without acknowledging the failed update.
+Locally originated network frames retain their authorization epoch through multicast and transmit queues. Revocation, configuration replacement, and leave invalidate the old epoch without dropping queued node control packets. Network port callbacks run after releasing the network and membership table locks. Membership operations for separate network IDs also release the table lock before invoking host storage callbacks. Port callbacks for each membership are dispatched in order, and state is retired before a concurrent join can publish a replacement. A network configuration is serialized before replacing the active configuration. Rejected updates can be retried without acknowledging the failed update. A temporary host port error can retry the same configuration without rewriting it.
 
 Node startup requires a private key in `identity.secret` and returns `ZT_RUSTTIER_RESULT_FATAL_ERROR_INVALID_IDENTITY` for an invalid saved identity. The native constructor reports invalid state without C++ exception unwinding, and the C entry point destroys any partially initialized node before returning the error. Validation derives both public key components from the private key when present. The core repairs a missing or mismatched public identity record from the validated private identity, comparing the complete record length and contents.
 
@@ -54,7 +54,7 @@ Local Ethernet loopback and synthesized IPv6 neighbor replies are delivered on t
 
 `ZT_RustTier_exportMetrics` serializes the existing process-wide client metric registry in the Prometheus text format and uses byte counts supplied by the host that owns the underlay sockets.
 
-Peer path expiry uses the same per-peer receive time and timeout as direct route selection. Path count metrics identify the local node as well as its remote peer.
+Peer path expiry uses the same freshness rule as direct path selection. The exported last receive time tracks packets independently of path redirects and reprobes. Path count metrics identify the local node as well as its remote peer.
 
 The protocol core leaves metrics file output to the host. It omits the native `SaveToFile` instance, which would otherwise start a thread during static initialization before the Rust daemon switches to its service credentials.
 

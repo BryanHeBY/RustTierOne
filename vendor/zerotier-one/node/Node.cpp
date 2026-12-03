@@ -497,13 +497,14 @@ Node::MembershipOperation::~MembershipOperation()
 ZT_ResultCode Node::join(uint64_t nwid, void* uptr, void* tptr)
 {
 	MembershipOperation lifecycle(*this, nwid);
-	SharedPtr<Network> network;
+	if (this->network(nwid)) {
+		return ZT_RESULT_OK;
+	}
+	// The per-ID gate protects construction without holding the table lock
+	// across the host's storage callbacks.
+	SharedPtr<Network> network(new Network(RR, tptr, nwid, uptr));
 	{
 		Mutex::Lock lock(_networks_m);
-		if (_networks.get(nwid)) {
-			return ZT_RESULT_OK;
-		}
-		network = SharedPtr<Network>(new Network(RR, tptr, nwid, uptr));
 		_networks[nwid] = network;
 	}
 	network->start(tptr);
