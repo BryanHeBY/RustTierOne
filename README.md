@@ -78,6 +78,8 @@ The core defaults to the NDK's static libc++ and libc++abi, matching MeowZ's sin
 
 An Android host should protect its underlay UDP sockets with `VpnService.protect` before handing them to `UdpTransport` or its own `WireTransport`. Use `IpPort` with the app's existing TUN read and write paths.
 
+On Linux, use `python3 tests/android-bionic.py /path/to/unpacked-runtime` to run the Android SDK tests with Bionic in a loopback-only network namespace. Set `ANDROID_NDK_HOME` and the Cargo linker for the selected Rust target. The argument points to the extracted AOSP Runtime APEX payload with the target's Bionic linker and libraries. The default target is `x86_64-linux-android`. For example, use the ARM64 payload with `--target aarch64-linux-android --runner qemu-aarch64` to test on an x86-64 host. Android app integration, including `VpnService.protect`, requires an Android environment. [AOSP Runtime APEX prebuilts](https://android.googlesource.com/platform/prebuilts/runtime/+/refs/heads/main/mainline/runtime/apex/)
+
 ## Rust host interfaces
 
 The `rusttier` crate provides a single-owner native node and an async `NodeRuntime`. The caller supplies a `WireTransport` and a state store. A `FramePort` delivers Ethernet frames and network configuration updates for a joined network.
