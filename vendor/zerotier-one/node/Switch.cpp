@@ -263,16 +263,18 @@ void Switch::onRemotePacket(void* tPtr, const int64_t localSocket, const InetAdd
 	}	// sanity check, should be caught elsewhere
 }
 
-void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, const MAC& from, const MAC& to, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, LocalFrameReply& reply)
+void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, const MAC& from, const MAC& to, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, const FrameAuthorization& authorization, LocalFrameReply& reply)
 {
-	if (! network->permitsFrames()) {
+	if (! authorization.valid()) {
 		return;
 	}
+
+	const auto config = network->config();
 
 	// Check if this packet is from someone other than the tap -- i.e. bridged in
 	bool fromBridged;
 	if ((fromBridged = (from != network->mac()))) {
-		if (! network->config().permitsBridging(RR->identity.address())) {
+		if (! config->permitsBridging(RR->identity.address())) {
 			RR->t->outgoingNetworkFrameDropped(tPtr, network, from, to, etherType, vlanId, len, "not a bridge");
 			return;
 		}
@@ -365,7 +367,7 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 				 * system to implement a kind of extended/distributed ARP table. */
 				multicastGroup = MulticastGroup::deriveMulticastGroupForAddressResolution(InetAddress(((const unsigned char*)data) + 24, 4, 0));
 			}
-			else if (! network->config().enableBroadcast()) {
+			else if (! config->enableBroadcast()) {
 				// Don't transmit broadcasts if this network doesn't want them
 				RR->t->outgoingNetworkFrameDropped(tPtr, network, from, to, etherType, vlanId, len, "broadcast disabled");
 				return;
@@ -373,7 +375,7 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 		}
 		else if ((etherType == ZT_ETHERTYPE_IPV6) && (len >= (40 + 8 + 16))) {
 			// IPv6 NDP emulation for certain very special patterns of private IPv6 addresses -- if enabled
-			if ((network->config().ndpEmulation()) && (reinterpret_cast<const uint8_t*>(data)[6] == 0x3a) && (reinterpret_cast<const uint8_t*>(data)[40] == 0x87)) {   // ICMPv6 neighbor solicitation
+			if ((config->ndpEmulation()) && (reinterpret_cast<const uint8_t*>(data)[6] == 0x3a) && (reinterpret_cast<const uint8_t*>(data)[40] == 0x87)) {   // ICMPv6 neighbor solicitation
 				Address v6EmbeddedAddress;
 				const uint8_t* const pkt6 = reinterpret_cast<const uint8_t*>(data) + 40 + 8;
 				const uint8_t* my6 = (const uint8_t*)0;
@@ -385,8 +387,8 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 
 				// For these to work, we must have a ZT-managed address assigned in one of the
 				// above formats, and the query must match its prefix.
-				for (unsigned int sipk = 0; sipk < network->config().staticIpCount; ++sipk) {
-					const InetAddress* const sip = &(network->config().staticIps[sipk]);
+				for (unsigned int sipk = 0; sipk < config->staticIpCount; ++sipk) {
+					const InetAddress* const sip = &(config->staticIps[sipk]);
 					if (sip->ss_family == AF_INET6) {
 						my6 = reinterpret_cast<const uint8_t*>(reinterpret_cast<const struct sockaddr_in6*>(&(*sip))->sin6_addr.s6_addr);
 						const unsigned int sipNetmaskBits = Utils::ntoh((uint16_t)reinterpret_cast<const struct sockaddr_in6*>(&(*sip))->sin6_port);
@@ -495,7 +497,7 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 		}
 
 		// Check this after NDP emulation, since that has to be allowed in exactly this case
-		if (network->config().multicastLimit == 0) {
+		if (config->multicastLimit == 0) {
 			RR->t->outgoingNetworkFrameDropped(tPtr, network, from, to, etherType, vlanId, len, "multicast disabled");
 			return;
 		}
@@ -509,12 +511,12 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 		}
 
 		// First pass sets noTee to false, but noTee is set to true in OutboundMulticast to prevent duplicates.
-		if (! network->filterOutgoingPacket(tPtr, false, RR->identity.address(), Address(), from, to, (const uint8_t*)data, len, etherType, vlanId, qosBucket)) {
+		if (! network->filterOutgoingPacket(tPtr, false, RR->identity.address(), Address(), from, to, (const uint8_t*)data, len, etherType, vlanId, qosBucket, authorization)) {
 			RR->t->outgoingNetworkFrameDropped(tPtr, network, from, to, etherType, vlanId, len, "filter blocked");
 			return;
 		}
 
-		RR->mc->send(tPtr, RR->node->now(), network, Address(), multicastGroup, (fromBridged) ? from : MAC(), etherType, data, len);
+		RR->mc->send(tPtr, RR->node->now(), network, Address(), multicastGroup, (fromBridged) ? from : MAC(), etherType, data, len, authorization);
 	}
 	else if (to == network->mac()) {
 		// Deliver to the local host after leaving the switch.
@@ -526,7 +528,7 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 		Address toZT(to.toAddress(network->id()));	 // since in-network MACs are derived from addresses and network IDs, we can reverse this
 		SharedPtr<Peer> toPeer(RR->topology->getPeer(tPtr, toZT));
 
-		if (! network->filterOutgoingPacket(tPtr, false, RR->identity.address(), toZT, from, to, (const uint8_t*)data, len, etherType, vlanId, qosBucket)) {
+		if (! network->filterOutgoingPacket(tPtr, false, RR->identity.address(), toZT, from, to, (const uint8_t*)data, len, etherType, vlanId, qosBucket, authorization)) {
 			RR->t->outgoingNetworkFrameDropped(tPtr, network, from, to, etherType, vlanId, len, "filter blocked");
 			return;
 		}
@@ -538,7 +540,7 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 			outp.append(network->id());
 			outp.append((uint16_t)etherType);
 			outp.append(data, len);
-			aqm_enqueue(tPtr, network, outp, true, qosBucket, network->id(), flowId);
+			aqm_enqueue(tPtr, network, outp, true, qosBucket, network->id(), flowId, authorization);
 		}
 		else {
 			Packet outp(toZT, RR->identity.address(), Packet::VERB_EXT_FRAME);
@@ -548,7 +550,7 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 			from.appendTo(outp);
 			outp.append((uint16_t)etherType);
 			outp.append(data, len);
-			aqm_enqueue(tPtr, network, outp, true, qosBucket, network->id(), flowId);
+			aqm_enqueue(tPtr, network, outp, true, qosBucket, network->id(), flowId, authorization);
 		}
 	}
 	else {
@@ -557,7 +559,7 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 		// We filter with a NULL destination ZeroTier address first. Filtrations
 		// for each ZT destination are also done below. This is the same rationale
 		// and design as for multicast.
-		if (! network->filterOutgoingPacket(tPtr, false, RR->identity.address(), Address(), from, to, (const uint8_t*)data, len, etherType, vlanId, qosBucket)) {
+		if (! network->filterOutgoingPacket(tPtr, false, RR->identity.address(), Address(), from, to, (const uint8_t*)data, len, etherType, vlanId, qosBucket, authorization)) {
 			RR->t->outgoingNetworkFrameDropped(tPtr, network, from, to, etherType, vlanId, len, "filter blocked");
 			return;
 		}
@@ -567,8 +569,8 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 
 		/* Create an array of up to ZT_MAX_BRIDGE_SPAM recipients for this bridged frame. */
 		bridges[0] = network->findBridgeTo(to);
-		std::vector<Address> activeBridges(network->config().activeBridges());
-		if ((bridges[0]) && (bridges[0] != RR->identity.address()) && (network->config().permitsBridging(bridges[0]))) {
+		std::vector<Address> activeBridges(config->activeBridges());
+		if ((bridges[0]) && (bridges[0] != RR->identity.address()) && (config->permitsBridging(bridges[0]))) {
 			/* We have a known bridge route for this MAC, send it there. */
 			++numBridges;
 		}
@@ -601,7 +603,7 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 		}
 
 		for (unsigned int b = 0; b < numBridges; ++b) {
-			if (network->filterOutgoingPacket(tPtr, true, RR->identity.address(), bridges[b], from, to, (const uint8_t*)data, len, etherType, vlanId, qosBucket)) {
+			if (network->filterOutgoingPacket(tPtr, true, RR->identity.address(), bridges[b], from, to, (const uint8_t*)data, len, etherType, vlanId, qosBucket, authorization)) {
 				Packet outp(bridges[b], RR->identity.address(), Packet::VERB_EXT_FRAME);
 				outp.append(network->id());
 				outp.append((uint8_t)0x00);
@@ -609,7 +611,7 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 				from.appendTo(outp);
 				outp.append((uint16_t)etherType);
 				outp.append(data, len);
-				aqm_enqueue(tPtr, network, outp, true, qosBucket, network->id(), flowId);
+				aqm_enqueue(tPtr, network, outp, true, qosBucket, network->id(), flowId, authorization);
 			}
 			else {
 				RR->t->outgoingNetworkFrameDropped(tPtr, network, from, to, etherType, vlanId, len, "filter blocked (bridge replication)");
@@ -618,9 +620,11 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 	}
 }
 
-void Switch::aqm_enqueue(void* tPtr, const SharedPtr<Network>& network, Packet& packet, const bool encrypt, const int qosBucket, const uint64_t nwid, const int32_t flowId)
+void Switch::aqm_enqueue(void* tPtr, const SharedPtr<Network>& network, Packet& packet, const bool encrypt, const int qosBucket, const uint64_t nwid, const int32_t flowId, const FrameAuthorization& authorization)
 {
-	const auto authorization = network->frameAuthorization();
+	if (! authorization.valid()) {
+		return;
+	}
 	if (! network->qosEnabled()) {
 		send(tPtr, packet, encrypt, nwid, flowId, authorization);
 		return;
@@ -893,7 +897,7 @@ void Switch::send(void* tPtr, Packet& packet, bool encrypt, uint64_t nwid, int32
 		return;
 	}
 	_recordOutgoingPacketMetrics(packet);
-	if (! _trySend(tPtr, packet, encrypt, nwid, flowId)) {
+	if (! _trySend(tPtr, packet, encrypt, nwid, flowId, authorization)) {
 		{
 			Mutex::Lock _l(_txQueue_m);
 			if (_txQueue.size() >= ZT_TX_QUEUE_SIZE) {
@@ -955,7 +959,7 @@ void Switch::doAnythingWaitingForPeer(void* tPtr, const SharedPtr<Peer>& peer)
 		Mutex::Lock _l(_txQueue_m);
 		for (auto txi = _txQueue.begin(); txi != _txQueue.end();) {
 			if (! txi->isAuthorized() || (now - txi->creationTime) > ZT_TRANSMIT_QUEUE_TIMEOUT
-				|| (txi->dest == peer->address() && _trySend(tPtr, txi->packet, txi->encrypt, txi->nwid, txi->flowId))) {
+				|| (txi->dest == peer->address() && _trySend(tPtr, txi->packet, txi->encrypt, txi->nwid, txi->flowId, txi->authorization))) {
 				txi = _txQueue.erase(txi);
 			}
 			else {
@@ -979,7 +983,7 @@ unsigned long Switch::doTimerTasks(void* tPtr, int64_t now)
 
 		for (std::list<TXQueueEntry>::iterator txi(_txQueue.begin()); txi != _txQueue.end();) {
 			if (! txi->isAuthorized() || (now - txi->creationTime) > ZT_TRANSMIT_QUEUE_TIMEOUT
-				|| _trySend(tPtr, txi->packet, txi->encrypt, txi->nwid, txi->flowId)) {
+				|| _trySend(tPtr, txi->packet, txi->encrypt, txi->nwid, txi->flowId, txi->authorization)) {
 				_txQueue.erase(txi++);
 			}
 			else {
@@ -1048,7 +1052,7 @@ bool Switch::_shouldUnite(const int64_t now, const Address& source, const Addres
 	return false;
 }
 
-bool Switch::_trySend(void* tPtr, Packet& packet, bool encrypt, const uint64_t nwid, const int32_t flowId)
+bool Switch::_trySend(void* tPtr, Packet& packet, bool encrypt, const uint64_t nwid, const int32_t flowId, const FrameAuthorization& authorization)
 {
 	SharedPtr<Path> viaPath;
 	const int64_t now = RR->node->now();
@@ -1064,7 +1068,7 @@ bool Switch::_trySend(void* tPtr, Packet& packet, bool encrypt, const uint64_t n
 				if (peer->_paths[i].p && peer->_paths[i].p->alive(now) && peer->_bond && peer->_bond->allowsPath(peer->_paths[i].p)) {
 					uint16_t userSpecifiedMtu = peer->_paths[i].p->mtu();
 					Packet outbound(packet);
-					_sendViaSpecificPath(tPtr, peer, peer->_paths[i].p, userSpecifiedMtu, now, outbound, encrypt, flowId);
+					_sendViaSpecificPath(tPtr, peer, peer->_paths[i].p, userSpecifiedMtu, now, outbound, encrypt, flowId, authorization);
 					usedPath = true;
 				}
 			}
@@ -1083,13 +1087,13 @@ bool Switch::_trySend(void* tPtr, Packet& packet, bool encrypt, const uint64_t n
 			}
 		}
 		uint16_t userSpecifiedMtu = viaPath->mtu();
-		_sendViaSpecificPath(tPtr, peer, viaPath, userSpecifiedMtu, now, packet, encrypt, flowId);
+		_sendViaSpecificPath(tPtr, peer, viaPath, userSpecifiedMtu, now, packet, encrypt, flowId, authorization);
 		return true;
 	}
 	return false;
 }
 
-void Switch::_sendViaSpecificPath(void* tPtr, SharedPtr<Peer> peer, SharedPtr<Path> viaPath, uint16_t userSpecifiedMtu, int64_t now, Packet& packet, bool encrypt, int32_t flowId)
+void Switch::_sendViaSpecificPath(void* tPtr, SharedPtr<Peer> peer, SharedPtr<Path> viaPath, uint16_t userSpecifiedMtu, int64_t now, Packet& packet, bool encrypt, int32_t flowId, const FrameAuthorization& authorization)
 {
 	unsigned int mtu = ZT_DEFAULT_PHYSMTU;
 	uint64_t trustedPathId = 0;
@@ -1097,6 +1101,13 @@ void Switch::_sendViaSpecificPath(void* tPtr, SharedPtr<Peer> peer, SharedPtr<Pa
 
 	if (userSpecifiedMtu > 0) {
 		mtu = userSpecifiedMtu;
+	}
+	mtu = std::max<unsigned int>(ZT_MIN_PHYSMTU, std::min<unsigned int>(mtu, ZT_MAX_PHYSMTU));
+	const unsigned int fragmentPayload = mtu - ZT_PROTO_MIN_FRAGMENT_LENGTH;
+	if (packet.size() > mtu + (ZT_MAX_PACKET_FRAGMENTS - 1) * fragmentPayload) {
+		// A receiver cannot reassemble more than ZT_MAX_PACKET_FRAGMENTS.
+		// Discard before sending any fragment or recording a reply expectation.
+		return;
 	}
 	unsigned int chunkSize = std::min(packet.size(), mtu);
 	packet.setFragmented(chunkSize < packet.size());
@@ -1111,6 +1122,9 @@ void Switch::_sendViaSpecificPath(void* tPtr, SharedPtr<Peer> peer, SharedPtr<Pa
 		RR->node->expectReplyTo(packet.packetId());
 	}
 
+	if (authorization.current && ! authorization.valid()) {
+		return;
+	}
 	peer->recordOutgoingPacket(viaPath, packet.packetId(), packet.payloadLength(), packet.verb(), flowId, now);
 
 	if (viaPath->send(RR, tPtr, packet.data(), chunkSize, now)) {
@@ -1118,14 +1132,10 @@ void Switch::_sendViaSpecificPath(void* tPtr, SharedPtr<Peer> peer, SharedPtr<Pa
 			// Too big for one packet, fragment the rest
 			unsigned int fragStart = chunkSize;
 			unsigned int remaining = packet.size() - chunkSize;
-			unsigned int fragsRemaining = (remaining / (mtu - ZT_PROTO_MIN_FRAGMENT_LENGTH));
-			if ((fragsRemaining * (mtu - ZT_PROTO_MIN_FRAGMENT_LENGTH)) < remaining) {
-				++fragsRemaining;
-			}
-			const unsigned int totalFragments = fragsRemaining + 1;
+			const unsigned int totalFragments = 1 + (remaining + fragmentPayload - 1) / fragmentPayload;
 
 			for (unsigned int fno = 1; fno < totalFragments; ++fno) {
-				chunkSize = std::min(remaining, (unsigned int)(mtu - ZT_PROTO_MIN_FRAGMENT_LENGTH));
+				chunkSize = std::min(remaining, fragmentPayload);
 				Packet::Fragment frag(packet, fragStart, chunkSize, fno, totalFragments);
 				viaPath->send(RR, tPtr, frag.data(), frag.size(), now);
 				fragStart += chunkSize;

@@ -28,6 +28,8 @@ struct Host {
 	int nextPortError = 0;
 	bool portUpEntered = false;
 	bool leaveStarted = false;
+	bool holdFrame = false;
+	bool frameEntered = false;
 	std::mutex portMutex;
 	std::condition_variable portChanged;
 	std::vector<ZT_VirtualNetworkConfigOperation> portEvents;
@@ -87,9 +89,19 @@ struct Host {
 		host.nextPortError = 0;
 		return error;
 	}
-	static void frame(ZT_Node*, void* user, void*, uint64_t, void**, uint64_t, uint64_t, unsigned int, unsigned int, const void*, unsigned int)
+	static void frame(ZT_Node* node, void* user, void*, uint64_t id, void**, uint64_t, uint64_t, unsigned int, unsigned int, const void*, unsigned int)
 	{
-		++static_cast<Host*>(user)->frames;
+		auto& host = *static_cast<Host*>(user);
+		std::unique_lock<std::mutex> lock(host.portMutex);
+		++host.frames;
+		if (host.holdFrame) {
+			auto* current = ZT_Node_networkConfig(node, id);
+			assert(current && current->status == ZT_NETWORK_STATUS_OK);
+			ZT_Node_freeQueryResult(node, current);
+			host.frameEntered = true;
+			host.portChanged.notify_all();
+			host.portChanged.wait(lock, [&] { return ! host.holdFrame; });
+		}
 	}
 
 	ZT_ResultCode start(ZT_Node** node)
@@ -238,7 +250,7 @@ void blockedNetworksStopSynchronousFrames()
 		assert(! queued.valid());
 		assert(ZT_RustTier_networkSnapshotRevision(raw, id) != snapshot);
 		assert(network->hasConfig() && ! network->gate(nullptr, peer));
-		assert(network->filterIncomingPacket(nullptr, peer, config.issuedTo, mac, mac, data, sizeof(data), 0x88b5, 0) == 0);
+		assert(network->filterIncomingPacket(nullptr, peer, config.issuedTo, mac, mac, data, sizeof(data), 0x88b5, 0, queued) == 0);
 		submit();
 		assert(host.frames == 1);
 		assert(network->setConfiguration(nullptr, config, false) == 2);
@@ -331,6 +343,69 @@ void retriesPortErrorWithoutResavingConfiguration()
 		assert(network->setConfiguration(nullptr, config, true) == 2);
 		assert(network->status() == ZT_NETWORK_STATUS_OK && network->frameAuthorization().valid());
 		assert(host.networkWrites == writes && host.portEvents.size() == 3);
+		host.nextPortError = EAGAIN;
+		network->setAccessDenied(nullptr);
+		ZT_VirtualNetworkConfig denied;
+		network->externalConfig(&denied);
+		assert(denied.status == ZT_NETWORK_STATUS_ACCESS_DENIED && denied.portError == EAGAIN);
+		const auto deniedWrites = host.networkWrites;
+		volatile int64_t deadline = 0;
+		assert(ZT_Node_processBackgroundTasks(raw, nullptr, 10000, &deadline) == ZT_RESULT_OK);
+		network->externalConfig(&denied);
+		assert(denied.status == ZT_NETWORK_STATUS_ACCESS_DENIED && ! denied.portError);
+		assert(host.networkWrites == deniedWrites && ! network->frameAuthorization().valid());
+	}
+	ZT_Node_delete(raw);
+}
+
+void leaveWaitsForAFrameAtTheAdvertisedMtu()
+{
+	constexpr uint64_t id = 0x123456789a000005;
+	Host host;
+	ZT_Node* raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	assert(node->join(id, nullptr, nullptr) == ZT_RESULT_OK);
+	{
+		const auto network = node->network(id);
+		ZeroTier::NetworkConfig config;
+		config.networkId = id;
+		config.issuedTo = node->RR->identity.address();
+		config.type = ZT_NETWORK_TYPE_PUBLIC;
+		config.mtu = ZT_MAX_MTU;
+		assert(network->setConfiguration(nullptr, config, false) == 2);
+		ZT_VirtualNetworkConfig visible;
+		network->externalConfig(&visible);
+		assert(visible.mtu == ZT_MAX_VIRTUAL_FRAME_PAYLOAD);
+		std::vector<uint8_t> data(visible.mtu, 0);
+		host.holdFrame = true;
+		std::thread frame([&] {
+			volatile int64_t next = 0;
+			const auto mac = network->mac().toInt();
+			assert(ZT_Node_processVirtualNetworkFrame(raw, nullptr, 1000, id, mac, mac, 0x88b5, 0, data.data(), data.size(), &next) == ZT_RESULT_OK);
+		});
+		{
+			std::unique_lock<std::mutex> lock(host.portMutex);
+			assert(host.portChanged.wait_for(lock, std::chrono::seconds(2), [&] { return host.frameEntered; }));
+		}
+		std::thread leave([&] {
+			{
+				std::lock_guard<std::mutex> lock(host.portMutex);
+				host.leaveStarted = true;
+				host.portChanged.notify_all();
+			}
+			assert(ZT_Node_leave(raw, id, nullptr, nullptr) == ZT_RESULT_OK);
+		});
+		{
+			std::unique_lock<std::mutex> lock(host.portMutex);
+			assert(host.portChanged.wait_for(lock, std::chrono::seconds(2), [&] { return host.leaveStarted; }));
+			assert(! host.portChanged.wait_for(lock, std::chrono::milliseconds(100), [&] { return host.portEvents.size() > 2; }));
+			host.holdFrame = false;
+			host.portChanged.notify_all();
+		}
+		frame.join();
+		leave.join();
+		assert(host.frames == 1 && host.portEvents.back() == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY);
 	}
 	ZT_Node_delete(raw);
 }
@@ -435,6 +510,7 @@ int main()
 	leaveWaitsForThePortUpCallback();
 	configurationFailureKeepsAuthorizationAndCanBeRetried();
 	retriesPortErrorWithoutResavingConfiguration();
+	leaveWaitsForAFrameAtTheAdvertisedMtu();
 	redirectAndReprobePreserveReceiveHistory();
 	networkMetricsFollowTheLastActiveMember();
 }

@@ -383,13 +383,13 @@ class Node : public NetworkController::Sender {
 	Address _remoteTraceTarget;
 	enum Trace::Level _remoteTraceLevel;
 
-	volatile int64_t _now;
+	std::atomic<int64_t> _now;
 	int64_t _lastPingCheck;
 	int64_t _lastGratuitousPingCheck;
 	int64_t _lastHousekeepingRun;
 	int64_t _lastMemoizedTraceSettings;
 	volatile int64_t _prngState[2];
-	bool _online;
+	std::atomic<bool> _online;
 };
 
 }	// namespace ZeroTier

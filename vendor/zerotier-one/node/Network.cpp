@@ -785,6 +785,16 @@ Network::~Network()
 	}
 }
 
+void Network::deliverFrame(void* tPtr, const FrameAuthorization& authorization, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len)
+{
+	// Serialize entry into host frame and port callbacks, and recheck the
+	// decision after waiting for any intervening port reconfiguration.
+	Mutex::Lock dispatch(_portDispatch);
+	if (authorization.current == _frameEpoch && authorization.valid()) {
+		RR->node->putFrame(tPtr, _id, &_uPtr, source, dest, etherType, vlanId, data, len);
+	}
+}
+
 bool Network::filterOutgoingPacket(
 	void* tPtr,
 	const bool noTee,
@@ -796,7 +806,7 @@ bool Network::filterOutgoingPacket(
 	const unsigned int frameLen,
 	const unsigned int etherType,
 	const unsigned int vlanId,
-	uint8_t& qosBucket)
+	uint8_t& qosBucket, const FrameAuthorization& authorization)
 {
 	Address ztFinalDest(ztDest);
 	int localCapabilityIndex = -1;
@@ -808,14 +818,14 @@ bool Network::filterOutgoingPacket(
 
 	Mutex::Lock _l(_lock);
 
-	if (! _permitsFrames()) {
+	if (authorization.current != _frameEpoch || ! authorization.valid()) {
 		return false;
 	}
 	Membership* const membership = (ztDest) ? _memberships.get(ztDest) : (Membership*)0;
 
-	switch (_doZtFilter(RR, rrl, _config, membership, false, ztSource, ztFinalDest, macSource, macDest, frameData, frameLen, etherType, vlanId, _config.rules, _config.ruleCount, cc, ccLength, ccWatch, qosBucket)) {
+	switch (_doZtFilter(RR, rrl, *_config, membership, false, ztSource, ztFinalDest, macSource, macDest, frameData, frameLen, etherType, vlanId, _config->rules, _config->ruleCount, cc, ccLength, ccWatch, qosBucket)) {
 		case DOZTFILTER_NO_MATCH: {
-			for (unsigned int c = 0; c < _config.capabilityCount; ++c) {
+			for (unsigned int c = 0; c < _config->capabilityCount; ++c) {
 				ztFinalDest = ztDest;	// sanity check, shouldn't be possible if there was no match
 				Address cc2;
 				unsigned int ccLength2 = 0;
@@ -823,7 +833,7 @@ bool Network::filterOutgoingPacket(
 				switch (_doZtFilter(
 					RR,
 					crrl,
-					_config,
+					*_config,
 					membership,
 					false,
 					ztSource,
@@ -834,8 +844,8 @@ bool Network::filterOutgoingPacket(
 					frameLen,
 					etherType,
 					vlanId,
-					_config.capabilities[c].rules(),
-					_config.capabilities[c].ruleCount(),
+					_config->capabilities[c].rules(),
+					_config->capabilities[c].ruleCount(),
 					cc2,
 					ccLength2,
 					ccWatch2,
@@ -858,7 +868,7 @@ bool Network::filterOutgoingPacket(
 							macSource.appendTo(outp);
 							outp.append((uint16_t)etherType);
 							outp.append(frameData, ccLength2);
-							RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, frameAuthorization());
+							RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, authorization);
 						}
 
 						break;
@@ -870,7 +880,7 @@ bool Network::filterOutgoingPacket(
 		} break;
 
 		case DOZTFILTER_DROP:
-			if (_config.remoteTraceTarget) {
+			if (_config->remoteTraceTarget) {
 				RR->t->networkFilter(tPtr, *this, rrl, (Trace::RuleResultLog*)0, (Capability*)0, ztSource, ztDest, macSource, macDest, frameData, frameLen, etherType, vlanId, noTee, false, 0);
 			}
 			return false;
@@ -895,7 +905,7 @@ bool Network::filterOutgoingPacket(
 			macSource.appendTo(outp);
 			outp.append((uint16_t)etherType);
 			outp.append(frameData, ccLength);
-			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, frameAuthorization());
+			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, authorization);
 		}
 
 		if ((ztDest != ztFinalDest) && (ztFinalDest)) {
@@ -906,15 +916,15 @@ bool Network::filterOutgoingPacket(
 			macSource.appendTo(outp);
 			outp.append((uint16_t)etherType);
 			outp.append(frameData, frameLen);
-			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, frameAuthorization());
+			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, authorization);
 
-			if (_config.remoteTraceTarget) {
+			if (_config->remoteTraceTarget) {
 				RR->t->networkFilter(
 					tPtr,
 					*this,
 					rrl,
 					(localCapabilityIndex >= 0) ? &crrl : (Trace::RuleResultLog*)0,
-					(localCapabilityIndex >= 0) ? &(_config.capabilities[localCapabilityIndex]) : (Capability*)0,
+					(localCapabilityIndex >= 0) ? &(_config->capabilities[localCapabilityIndex]) : (Capability*)0,
 					ztSource,
 					ztDest,
 					macSource,
@@ -930,13 +940,13 @@ bool Network::filterOutgoingPacket(
 			return false;	// DROP locally, since we redirected
 		}
 		else {
-			if (_config.remoteTraceTarget) {
+			if (_config->remoteTraceTarget) {
 				RR->t->networkFilter(
 					tPtr,
 					*this,
 					rrl,
 					(localCapabilityIndex >= 0) ? &crrl : (Trace::RuleResultLog*)0,
-					(localCapabilityIndex >= 0) ? &(_config.capabilities[localCapabilityIndex]) : (Capability*)0,
+					(localCapabilityIndex >= 0) ? &(_config->capabilities[localCapabilityIndex]) : (Capability*)0,
 					ztSource,
 					ztDest,
 					macSource,
@@ -954,13 +964,13 @@ bool Network::filterOutgoingPacket(
 	}
 	else {
 		_outgoing_packets_dropped++;
-		if (_config.remoteTraceTarget) {
+		if (_config->remoteTraceTarget) {
 			RR->t->networkFilter(
 				tPtr,
 				*this,
 				rrl,
 				(localCapabilityIndex >= 0) ? &crrl : (Trace::RuleResultLog*)0,
-				(localCapabilityIndex >= 0) ? &(_config.capabilities[localCapabilityIndex]) : (Capability*)0,
+				(localCapabilityIndex >= 0) ? &(_config->capabilities[localCapabilityIndex]) : (Capability*)0,
 				ztSource,
 				ztDest,
 				macSource,
@@ -986,7 +996,7 @@ int Network::filterIncomingPacket(
 	const uint8_t* frameData,
 	const unsigned int frameLen,
 	const unsigned int etherType,
-	const unsigned int vlanId)
+	const unsigned int vlanId, const FrameAuthorization& authorization)
 {
 	Address ztFinalDest(ztDest);
 	Trace::RuleResultLog rrl, crrl;
@@ -1000,20 +1010,20 @@ int Network::filterIncomingPacket(
 
 	Mutex::Lock _l(_lock);
 
-	if (! _permitsFrames()) {
+	if (authorization.current != _frameEpoch || ! authorization.valid() || frameLen > ZT_MAX_VIRTUAL_FRAME_PAYLOAD) {
 		return 0;
 	}
 	Membership& membership = _membership(sourcePeer->address());
 
-	switch (_doZtFilter(RR, rrl, _config, &membership, true, sourcePeer->address(), ztFinalDest, macSource, macDest, frameData, frameLen, etherType, vlanId, _config.rules, _config.ruleCount, cc, ccLength, ccWatch, qosBucket)) {
+	switch (_doZtFilter(RR, rrl, *_config, &membership, true, sourcePeer->address(), ztFinalDest, macSource, macDest, frameData, frameLen, etherType, vlanId, _config->rules, _config->ruleCount, cc, ccLength, ccWatch, qosBucket)) {
 		case DOZTFILTER_NO_MATCH: {
-			Membership::CapabilityIterator mci(membership, _config);
+			Membership::CapabilityIterator mci(membership, *_config);
 			while ((c = mci.next())) {
 				ztFinalDest = ztDest;	// sanity check, should be unmodified if there was no match
 				Address cc2;
 				unsigned int ccLength2 = 0;
 				bool ccWatch2 = false;
-				switch (_doZtFilter(RR, crrl, _config, &membership, true, sourcePeer->address(), ztFinalDest, macSource, macDest, frameData, frameLen, etherType, vlanId, c->rules(), c->ruleCount(), cc2, ccLength2, ccWatch2, qosBucket)) {
+				switch (_doZtFilter(RR, crrl, *_config, &membership, true, sourcePeer->address(), ztFinalDest, macSource, macDest, frameData, frameLen, etherType, vlanId, c->rules(), c->ruleCount(), cc2, ccLength2, ccWatch2, qosBucket)) {
 					case DOZTFILTER_NO_MATCH:
 					case DOZTFILTER_DROP:	// explicit DROP in a capability just terminates its evaluation and is an anti-pattern
 						break;
@@ -1035,7 +1045,7 @@ int Network::filterIncomingPacket(
 						macSource.appendTo(outp);
 						outp.append((uint16_t)etherType);
 						outp.append(frameData, ccLength2);
-						RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, frameAuthorization());
+						RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, authorization);
 					}
 					break;
 				}
@@ -1043,7 +1053,7 @@ int Network::filterIncomingPacket(
 		} break;
 
 		case DOZTFILTER_DROP:
-			if (_config.remoteTraceTarget) {
+			if (_config->remoteTraceTarget) {
 				RR->t->networkFilter(tPtr, *this, rrl, (Trace::RuleResultLog*)0, (Capability*)0, sourcePeer->address(), ztDest, macSource, macDest, frameData, frameLen, etherType, vlanId, false, true, 0);
 			}
 			return 0;	// DROP
@@ -1067,7 +1077,7 @@ int Network::filterIncomingPacket(
 			macSource.appendTo(outp);
 			outp.append((uint16_t)etherType);
 			outp.append(frameData, ccLength);
-			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, frameAuthorization());
+			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, authorization);
 		}
 
 		if ((ztDest != ztFinalDest) && (ztFinalDest)) {
@@ -1078,9 +1088,9 @@ int Network::filterIncomingPacket(
 			macSource.appendTo(outp);
 			outp.append((uint16_t)etherType);
 			outp.append(frameData, frameLen);
-			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, frameAuthorization());
+			RR->sw->send(tPtr, outp, true, _id, ZT_QOS_NO_FLOW, authorization);
 
-			if (_config.remoteTraceTarget) {
+			if (_config->remoteTraceTarget) {
 				RR->t->networkFilter(tPtr, *this, rrl, (c) ? &crrl : (Trace::RuleResultLog*)0, c, sourcePeer->address(), ztDest, macSource, macDest, frameData, frameLen, etherType, vlanId, false, true, 0);
 			}
 			return 0;	// DROP locally, since we redirected
@@ -1090,7 +1100,7 @@ int Network::filterIncomingPacket(
 		_incoming_packets_dropped++;
 	}
 
-	if (_config.remoteTraceTarget) {
+	if (_config->remoteTraceTarget) {
 		RR->t->networkFilter(tPtr, *this, rrl, (c) ? &crrl : (Trace::RuleResultLog*)0, c, sourcePeer->address(), ztDest, macSource, macDest, frameData, frameLen, etherType, vlanId, false, true, accept);
 	}
 	return accept;
@@ -1351,9 +1361,11 @@ void Network::setAuthenticationRequired(void* tPtr, const char* url)
 		Mutex::Lock _l(_lock);
 		_setNetconfFailure(tPtr, NETCONF_FAILURE_AUTHENTICATION_REQUIRED);
 		_authenticationURL = (url) ? url : "";
-		_config.ssoEnabled = true;
-		_config.ssoVersion = 0;
-		_config.authenticationExpiryTime = 0;
+		auto config = std::make_shared<NetworkConfig>(*_config);
+		config->ssoEnabled = true;
+		config->ssoVersion = 0;
+		config->authenticationExpiryTime = 0;
+		std::atomic_store(&_config, std::shared_ptr<const NetworkConfig>(std::move(config)));
 	}
 	_sendUpdateEvent(tPtr);
 }
@@ -1376,14 +1388,14 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 				return 0;
 			}
 			const bool canDeduplicate = _netconfFailure == NETCONF_FAILURE_NONE;
-			bool sameConfig = canDeduplicate && _config == nconf;
+			bool sameConfig = canDeduplicate && *_config == nconf;
 			std::unique_ptr<Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>> serialized;
-			if (! sameConfig && canDeduplicate && saveToDisk && _config && _config.revision == nconf.revision && _config.timestamp == nconf.timestamp) {
+			if (! sameConfig && canDeduplicate && saveToDisk && (*_config) && _config->revision == nconf.revision && _config->timestamp == nconf.timestamp) {
 				// The object comparison can differ on padding after assigning
 				// an otherwise identical decoded configuration.
 				serialized = std::make_unique<Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>>();
 				auto previous = std::make_unique<Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>>();
-				if (! nconf.toDictionary(*serialized, false) || ! _config.toDictionary(*previous, false)) {
+				if (! nconf.toDictionary(*serialized, false) || ! _config->toDictionary(*previous, false)) {
 					return 0;
 				}
 				sameConfig = std::string_view(serialized->data(), serialized->sizeBytes()) == std::string_view(previous->data(), previous->sizeBytes());
@@ -1397,6 +1409,7 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 				}
 			}
 			else {
+				auto next = std::make_shared<const NetworkConfig>(nconf);
 				std::string authenticationURL(nconf.ssoEnabled ? nconf.authenticationURL : "");
 				if (saveToDisk) {
 					if (! serialized) {
@@ -1409,9 +1422,9 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 					RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, serialized->data(), serialized->sizeBytes());
 				}
 
-				_config = nconf;
-				++_snapshotRevision;
 				_newFrameEpoch(false);
+				std::atomic_store(&_config, std::move(next));
+				++_snapshotRevision;
 				_authenticationURL.swap(authenticationURL);
 				_lastConfigUpdate = RR->node->now();
 				_netconfFailure = NETCONF_FAILURE_NONE;
@@ -1609,9 +1622,10 @@ void Network::requestConfiguration(void* tPtr)
 	const unsigned int rmdSize = rmd.sizeBytes();
 	outp.append((uint16_t)rmdSize);
 	outp.append((const void*)rmd.data(), rmdSize);
-	if (_config) {
-		outp.append((uint64_t)_config.revision);
-		outp.append((uint64_t)_config.timestamp);
+	const auto config = this->config();
+	if (*config) {
+		outp.append((uint64_t)config->revision);
+		outp.append((uint64_t)config->timestamp);
 	}
 	else {
 		outp.append((unsigned char)0, 16);
@@ -1634,7 +1648,7 @@ bool Network::gate(void* tPtr, const SharedPtr<Peer>& peer)
 			//	comTimestamp = m->comTimestamp();
 			//	comRevocationThreshold = m->comRevocationThreshold();
 			// }
-			if ((_config.isPublic()) || ((m) && (m->isAllowedOnNetwork(_config, peer->identity())))) {
+			if ((_config->isPublic()) || ((m) && (m->isAllowedOnNetwork(*_config, peer->identity())))) {
 				if (! m) {
 					m = &(_membership(peer->address()));
 				}
@@ -1688,7 +1702,7 @@ void Network::clean()
 				_memberships.erase(*a);
 			}
 			else {
-				m->clean(now, _config);
+				m->clean(now, *_config);
 			}
 		}
 	}
@@ -1748,7 +1762,7 @@ Membership::AddCredentialResult Network::addCredential(void* tPtr, const Certifi
 		return Membership::ADD_REJECTED;
 	}
 	Mutex::Lock _l(_lock);
-	return _membership(com.issuedTo()).addCredential(RR, tPtr, _config, com);
+	return _membership(com.issuedTo()).addCredential(RR, tPtr, *_config, com);
 }
 
 Membership::AddCredentialResult Network::addCredential(void* tPtr, const Address& sentFrom, const Revocation& rev)
@@ -1760,7 +1774,7 @@ Membership::AddCredentialResult Network::addCredential(void* tPtr, const Address
 	Mutex::Lock _l(_lock);
 	Membership& m = _membership(rev.target());
 
-	const Membership::AddCredentialResult result = m.addCredential(RR, tPtr, _config, rev);
+	const Membership::AddCredentialResult result = m.addCredential(RR, tPtr, *_config, rev);
 
 	if ((result == Membership::ADD_ACCEPTED_NEW) && (rev.fastPropagate())) {
 		Address* a = (Address*)0;
@@ -1793,16 +1807,16 @@ void Network::destroy()
 ZT_VirtualNetworkStatus Network::_status(bool applyingPort) const
 {
 	// assumes _lock is locked
-	if (_portError && ! applyingPort) {
-		return ZT_NETWORK_STATUS_PORT_ERROR;
-	}
 	switch (_netconfFailure) {
 		case NETCONF_FAILURE_ACCESS_DENIED:
 			return ZT_NETWORK_STATUS_ACCESS_DENIED;
 		case NETCONF_FAILURE_NOT_FOUND:
 			return ZT_NETWORK_STATUS_NOT_FOUND;
 		case NETCONF_FAILURE_NONE:
-			return ((_config) ? ZT_NETWORK_STATUS_OK : ZT_NETWORK_STATUS_REQUESTING_CONFIGURATION);
+			if (_portError && ! applyingPort) {
+				return ZT_NETWORK_STATUS_PORT_ERROR;
+			}
+			return ((*_config) ? ZT_NETWORK_STATUS_OK : ZT_NETWORK_STATUS_REQUESTING_CONFIGURATION);
 		case NETCONF_FAILURE_AUTHENTICATION_REQUIRED:
 			return ZT_NETWORK_STATUS_AUTHENTICATION_REQUIRED;
 		default:
@@ -1817,25 +1831,25 @@ void Network::_externalConfig(ZT_VirtualNetworkConfig* ec, bool applyingPort) co
 	memset(ec, 0, sizeof(*ec));
 	ec->nwid = _id;
 	ec->mac = _mac.toInt();
-	if (_config) {
-		Utils::scopy(ec->name, sizeof(ec->name), _config.name);
+	if (*_config) {
+		Utils::scopy(ec->name, sizeof(ec->name), _config->name);
 	}
 	else {
 		ec->name[0] = (char)0;
 	}
 	ec->status = _status(applyingPort);
-	ec->type = (_config) ? (_config.isPrivate() ? ZT_NETWORK_TYPE_PRIVATE : ZT_NETWORK_TYPE_PUBLIC) : ZT_NETWORK_TYPE_PRIVATE;
-	ec->mtu = (_config) ? _config.mtu : ZT_DEFAULT_MTU;
+	ec->type = (*_config) ? (_config->isPrivate() ? ZT_NETWORK_TYPE_PRIVATE : ZT_NETWORK_TYPE_PUBLIC) : ZT_NETWORK_TYPE_PRIVATE;
+	ec->mtu = (*_config) ? std::min<unsigned int>(_config->mtu, ZT_MAX_VIRTUAL_FRAME_PAYLOAD) : ZT_DEFAULT_MTU;
 	ec->dhcp = 0;
-	ec->bridge = _config.isActiveBridge(RR->identity.address()) ? 1 : 0;
-	ec->broadcastEnabled = (_config) ? (_config.enableBroadcast() ? 1 : 0) : 0;
+	ec->bridge = _config->isActiveBridge(RR->identity.address()) ? 1 : 0;
+	ec->broadcastEnabled = (*_config) ? (_config->enableBroadcast() ? 1 : 0) : 0;
 	ec->portError = applyingPort ? 0 : _portError;
-	ec->netconfRevision = (_config) ? (unsigned long)_config.revision : 0;
+	ec->netconfRevision = (*_config) ? (unsigned long)_config->revision : 0;
 
 	ec->assignedAddressCount = 0;
 	for (unsigned int i = 0; i < ZT_MAX_ZT_ASSIGNED_ADDRESSES; ++i) {
-		if (i < _config.staticIpCount) {
-			memcpy(&(ec->assignedAddresses[i]), &(_config.staticIps[i]), sizeof(struct sockaddr_storage));
+		if (i < _config->staticIpCount) {
+			memcpy(&(ec->assignedAddresses[i]), &(_config->staticIps[i]), sizeof(struct sockaddr_storage));
 			++ec->assignedAddressCount;
 		}
 		else {
@@ -1845,8 +1859,8 @@ void Network::_externalConfig(ZT_VirtualNetworkConfig* ec, bool applyingPort) co
 
 	ec->routeCount = 0;
 	for (unsigned int i = 0; i < ZT_MAX_NETWORK_ROUTES; ++i) {
-		if (i < _config.routeCount) {
-			memcpy(&(ec->routes[i]), &(_config.routes[i]), sizeof(ZT_VirtualNetworkRoute));
+		if (i < _config->routeCount) {
+			memcpy(&(ec->routes[i]), &(_config->routes[i]), sizeof(ZT_VirtualNetworkRoute));
 			++ec->routeCount;
 		}
 		else {
@@ -1860,18 +1874,18 @@ void Network::_externalConfig(ZT_VirtualNetworkConfig* ec, bool applyingPort) co
 		ec->multicastSubscriptions[i].adi = _myMulticastGroups[i].adi();
 	}
 
-	memcpy(&ec->dns, &_config.dns, sizeof(ZT_VirtualNetworkDNS));
+	memcpy(&ec->dns, &_config->dns, sizeof(ZT_VirtualNetworkDNS));
 
 	Utils::scopy(ec->authenticationURL, sizeof(ec->authenticationURL), _authenticationURL.c_str());
-	ec->ssoVersion = _config.ssoVersion;
-	ec->authenticationExpiryTime = _config.authenticationExpiryTime;
-	ec->ssoEnabled = _config.ssoEnabled;
-	Utils::scopy(ec->centralAuthURL, sizeof(ec->centralAuthURL), _config.centralAuthURL);
-	Utils::scopy(ec->issuerURL, sizeof(ec->issuerURL), _config.issuerURL);
-	Utils::scopy(ec->ssoNonce, sizeof(ec->ssoNonce), _config.ssoNonce);
-	Utils::scopy(ec->ssoState, sizeof(ec->ssoState), _config.ssoState);
-	Utils::scopy(ec->ssoClientID, sizeof(ec->ssoClientID), _config.ssoClientID);
-	Utils::scopy(ec->ssoProvider, sizeof(ec->ssoProvider), _config.ssoProvider);
+	ec->ssoVersion = _config->ssoVersion;
+	ec->authenticationExpiryTime = _config->authenticationExpiryTime;
+	ec->ssoEnabled = _config->ssoEnabled;
+	Utils::scopy(ec->centralAuthURL, sizeof(ec->centralAuthURL), _config->centralAuthURL);
+	Utils::scopy(ec->issuerURL, sizeof(ec->issuerURL), _config->issuerURL);
+	Utils::scopy(ec->ssoNonce, sizeof(ec->ssoNonce), _config->ssoNonce);
+	Utils::scopy(ec->ssoState, sizeof(ec->ssoState), _config->ssoState);
+	Utils::scopy(ec->ssoClientID, sizeof(ec->ssoClientID), _config->ssoClientID);
+	Utils::scopy(ec->ssoProvider, sizeof(ec->ssoProvider), _config->ssoProvider);
 }
 
 void Network::_sendUpdatesToMembers(void* tPtr, const MulticastGroup* const newMulticastGroup)
@@ -1894,7 +1908,7 @@ void Network::_sendUpdatesToMembers(void* tPtr, const MulticastGroup* const newM
 			_lastAnnouncedMulticastGroupsUpstream = now;
 		}
 
-		alwaysAnnounceTo = _config.alwaysContactAddresses();
+		alwaysAnnounceTo = _config->alwaysContactAddresses();
 		if (std::find(alwaysAnnounceTo.begin(), alwaysAnnounceTo.end(), controller()) == alwaysAnnounceTo.end()) {
 			alwaysAnnounceTo.push_back(controller());
 		}
@@ -1908,9 +1922,9 @@ void Network::_sendUpdatesToMembers(void* tPtr, const MulticastGroup* const newM
 
 		for (std::vector<Address>::const_iterator a(alwaysAnnounceTo.begin()); a != alwaysAnnounceTo.end(); ++a) {
 			// push COM to non-members so they can do multicast request auth
-			if ((_config.com) && (! _memberships.contains(*a)) && (*a != RR->identity.address())) {
+			if ((_config->com) && (! _memberships.contains(*a)) && (*a != RR->identity.address())) {
 				Packet outp(*a, RR->identity.address(), Packet::VERB_NETWORK_CREDENTIALS);
-				_config.com.serialize(outp);
+				_config->com.serialize(outp);
 				outp.append((uint8_t)0x00);
 				outp.append((uint16_t)0);	// no capabilities
 				outp.append((uint16_t)0);	// no tags
@@ -1929,7 +1943,7 @@ void Network::_sendUpdatesToMembers(void* tPtr, const MulticastGroup* const newM
 		while (i.next(a, m)) {
 			const Identity remoteIdentity(RR->topology->getIdentity(tPtr, *a));
 			if (remoteIdentity) {
-				if ((m->multicastLikeGate(now) || (newMulticastGroup)) && (m->isAllowedOnNetwork(_config, remoteIdentity)) && (! std::binary_search(alwaysAnnounceTo.begin(), alwaysAnnounceTo.end(), *a))) {
+				if ((m->multicastLikeGate(now) || (newMulticastGroup)) && (m->isAllowedOnNetwork(*_config, remoteIdentity)) && (! std::binary_search(alwaysAnnounceTo.begin(), alwaysAnnounceTo.end(), *a))) {
 					_announceMulticastGroupsTo(tPtr, *a, groups);
 				}
 			}
@@ -1970,7 +1984,7 @@ std::vector<MulticastGroup> Network::_allMulticastGroups() const
 	mgs.reserve(_myMulticastGroups.size() + _multicastGroupsBehindMe.size() + 1);
 	mgs.insert(mgs.end(), _myMulticastGroups.begin(), _myMulticastGroups.end());
 	_multicastGroupsBehindMe.appendKeys(mgs);
-	if ((_config) && (_config.enableBroadcast())) {
+	if ((*_config) && (_config->enableBroadcast())) {
 		mgs.push_back(Network::BROADCAST);
 	}
 	std::sort(mgs.begin(), mgs.end());
@@ -1990,17 +2004,19 @@ void Network::setAuthenticationRequired(void* tPtr, const char* issuerURL, const
 	{
 		Mutex::Lock _l(_lock);
 		_setNetconfFailure(tPtr, NETCONF_FAILURE_AUTHENTICATION_REQUIRED);
-		_config.ssoEnabled = true;
-		_config.ssoVersion = 1;
-		_config.authenticationExpiryTime = 0;
+		auto config = std::make_shared<NetworkConfig>(*_config);
+		config->ssoEnabled = true;
+		config->ssoVersion = 1;
+		config->authenticationExpiryTime = 0;
 		_authenticationURL.clear();
 
-		Utils::scopy(_config.issuerURL, sizeof(_config.issuerURL), issuerURL);
-		Utils::scopy(_config.centralAuthURL, sizeof(_config.centralAuthURL), centralEndpoint);
-		Utils::scopy(_config.ssoClientID, sizeof(_config.ssoClientID), clientID);
-		Utils::scopy(_config.ssoNonce, sizeof(_config.ssoNonce), nonce);
-		Utils::scopy(_config.ssoState, sizeof(_config.ssoState), state);
-		Utils::scopy(_config.ssoProvider, sizeof(_config.ssoProvider), ssoProvider);
+		Utils::scopy(config->issuerURL, sizeof(config->issuerURL), issuerURL);
+		Utils::scopy(config->centralAuthURL, sizeof(config->centralAuthURL), centralEndpoint);
+		Utils::scopy(config->ssoClientID, sizeof(config->ssoClientID), clientID);
+		Utils::scopy(config->ssoNonce, sizeof(config->ssoNonce), nonce);
+		Utils::scopy(config->ssoState, sizeof(config->ssoState), state);
+		Utils::scopy(config->ssoProvider, sizeof(config->ssoProvider), ssoProvider);
+		std::atomic_store(&_config, std::shared_ptr<const NetworkConfig>(std::move(config)));
 	}
 	_sendUpdateEvent(tPtr);
 }
@@ -2009,15 +2025,17 @@ void Network::_sendUpdateEvent(void* tPtr)
 {
 	// The caller holds _portDispatch across the status change and callback.
 	ZT_VirtualNetworkConfig config;
+	ZT_VirtualNetworkConfigOperation operation;
 	{
 		Mutex::Lock lock(_lock);
 		if (! _portInitialized || _destroyed) {
 			return;
 		}
 		++_snapshotRevision;
-		_externalConfig(&config);
+		operation = _portUpPending ? ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP : ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE;
+		_externalConfig(&config, true);
 	}
-	RR->node->configureVirtualNetworkPort(tPtr, _id, &_uPtr, ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE, &config);
+	_applyPort(tPtr, operation, config);
 }
 
 }	// namespace ZeroTier

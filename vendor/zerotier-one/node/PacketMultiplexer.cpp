@@ -22,15 +22,32 @@ PacketMultiplexer::PacketMultiplexer(const RuntimeEnvironment* renv)
 	RR = renv;
 };
 
-void PacketMultiplexer::putFrame(void* tPtr, uint64_t nwid, void** nuptr, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, unsigned int flowId)
+PacketMultiplexer::~PacketMultiplexer()
 {
-#if defined(__APPLE__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__WINDOWS__)
-	RR->node->putFrame(tPtr, nwid, nuptr, source, dest, etherType, vlanId, (const void*)data, len);
-	return;
-#endif
+	for (auto* queue : _rxPacketQueues) {
+		queue->stop();
+	}
+	for (auto& thread : _rxThreads) {
+		thread.join();
+	}
+	for (auto* queue : _rxPacketQueues) {
+		for (auto* packet : queue->drain()) {
+			delete packet;
+		}
+		delete queue;
+	}
+	for (auto* packet : _rxPacketVector) {
+		delete packet;
+	}
+}
 
+void PacketMultiplexer::putFrame(void* tPtr, const SharedPtr<Network>& network, const FrameAuthorization& authorization, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, unsigned int flowId)
+{
+	if (! authorization.valid() || len > ZT_MAX_MTU) {
+		return;
+	}
 	if (! _enabled) {
-		RR->node->putFrame(tPtr, nwid, nuptr, source, dest, etherType, vlanId, (const void*)data, len);
+		network->deliverFrame(tPtr, authorization, source, dest, etherType, vlanId, data, len);
 		return;
 	}
 
@@ -46,14 +63,13 @@ void PacketMultiplexer::putFrame(void* tPtr, uint64_t nwid, void** nuptr, const 
 	_rxPacketVector_m.unlock();
 
 	packet->tPtr = tPtr;
-	packet->nwid = nwid;
-	packet->nuptr = nuptr;
+	packet->network = network;
+	packet->authorization = authorization;
 	packet->source = source.toInt();
 	packet->dest = dest.toInt();
 	packet->etherType = etherType;
 	packet->vlanId = vlanId;
 	packet->len = len;
-	packet->flowId = flowId;
 	memcpy(packet->data, data, len);
 
 	int bucket = flowId % _concurrency;
@@ -65,6 +81,9 @@ void PacketMultiplexer::setUpPostDecodeReceiveThreads(unsigned int concurrency, 
 #if defined(__APPLE__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__WINDOWS__)
 	return;
 #endif
+	if (! concurrency || _enabled) {
+		return;
+	}
 	_enabled = true;
 	_concurrency = concurrency;
 
@@ -92,10 +111,9 @@ void PacketMultiplexer::setUpPostDecodeReceiveThreads(unsigned int concurrency, 
 				MAC sourceMac = MAC(packet->source);
 				MAC destMac = MAC(packet->dest);
 
-				const auto network = RR->node->network(packet->nwid);
-				if (network && network->userPtr() == packet->nuptr && network->permitsFrames()) {
-					RR->node->putFrame(packet->tPtr, packet->nwid, network->userPtr(), sourceMac, destMac, packet->etherType, 0, (const void*)packet->data, packet->len);
-				}
+				packet->network->deliverFrame(packet->tPtr, packet->authorization, sourceMac, destMac, packet->etherType, packet->vlanId, packet->data, packet->len);
+				packet->network = SharedPtr<Network>();
+				packet->authorization = {};
 				{
 					Mutex::Lock l(_rxPacketVector_m);
 					_rxPacketVector.push_back(packet);

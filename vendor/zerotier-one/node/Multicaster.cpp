@@ -140,15 +140,15 @@ std::vector<Address> Multicaster::getMembers(uint64_t nwid, const MulticastGroup
 	return ls;
 }
 
-void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& network, const Address& origin, const MulticastGroup& mg, const MAC& src, unsigned int etherType, const void* data, unsigned int len)
+void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& network, const Address& origin, const MulticastGroup& mg, const MAC& src, unsigned int etherType, const void* data, unsigned int len, const FrameAuthorization& authorization)
 {
 	unsigned long idxbuf[4096];
 	unsigned long* indexes = idxbuf;
-	const auto authorization = network->frameAuthorization();
 	if (! authorization.valid()) {
 		return;
 	}
 
+	const auto config = network->config();
 	// If we're in hub-and-spoke designated multicast replication mode, see if we
 	// have a multicast replicator active. If so, pick the best and send it
 	// there. If we are a multicast replicator or if none are alive, fall back
@@ -157,13 +157,12 @@ void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& networ
 	// the current protocol and could be fixed, but fixing it would add more
 	// complexity than the fix is probably worth. Bridges are generally high
 	// bandwidth nodes.
-	if (! network->config().isActiveBridge(RR->identity.address())) {
+	if (! config->isActiveBridge(RR->identity.address())) {
 		Address multicastReplicators[ZT_MAX_NETWORK_SPECIALISTS];
-		const unsigned int multicastReplicatorCount = network->config().multicastReplicators(multicastReplicators);
+		const unsigned int multicastReplicatorCount = config->multicastReplicators(multicastReplicators);
 		if (multicastReplicatorCount) {
 			if (std::find(multicastReplicators, multicastReplicators + multicastReplicatorCount, RR->identity.address()) == (multicastReplicators + multicastReplicatorCount)) {
 				SharedPtr<Peer> bestMulticastReplicator;
-				SharedPtr<Path> bestMulticastReplicatorPath;
 				unsigned int bestMulticastReplicatorLatency = 0xffff;
 				for (unsigned int i = 0; i < multicastReplicatorCount; ++i) {
 					const SharedPtr<Peer> p(RR->topology->getPeerNoCache(multicastReplicators[i]));
@@ -171,7 +170,6 @@ void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& networ
 						const SharedPtr<Path> pp(p->getAppropriatePath(now, false));
 						if ((pp) && (pp->latency() < bestMulticastReplicatorLatency)) {
 							bestMulticastReplicatorLatency = pp->latency();
-							bestMulticastReplicatorPath = pp;
 							bestMulticastReplicator = p;
 						}
 					}
@@ -186,11 +184,7 @@ void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& networ
 					outp.append((uint16_t)etherType);
 					outp.append(data, len);
 					outp.compress();
-					outp.armor(bestMulticastReplicator->key(), true, false, bestMulticastReplicator->aesKeysIfSupported(), bestMulticastReplicator->identity());
-					Metrics::pkt_multicast_frame_out++;
-					if (authorization.valid()) {
-						bestMulticastReplicatorPath->send(RR, tPtr, outp.data(), outp.size(), now);
-					}
+					RR->sw->send(tPtr, outp, true, network->id(), ZT_QOS_NO_FLOW, authorization);
 					return;
 				}
 			}
@@ -220,8 +214,8 @@ void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& networ
 		}
 
 		Address activeBridges[ZT_MAX_NETWORK_SPECIALISTS];
-		const unsigned int activeBridgeCount = network->config().activeBridges(activeBridges);
-		const unsigned int limit = network->config().multicastLimit;
+		const unsigned int activeBridgeCount = config->activeBridges(activeBridges);
+		const unsigned int limit = config->multicastLimit;
 
 		if (gs.members.size() >= limit) {
 			// Skip queue if we already have enough members to complete the send operation
@@ -280,7 +274,7 @@ void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& networ
 				explicitGatherPeers[numExplicitGatherPeers++] = network->controller();
 
 				Address ac[ZT_MAX_NETWORK_SPECIALISTS];
-				const unsigned int accnt = network->config().alwaysContactAddresses(ac);
+				const unsigned int accnt = config->alwaysContactAddresses(ac);
 				unsigned int shuffled[ZT_MAX_NETWORK_SPECIALISTS];
 				for (unsigned int i = 0; i < accnt; ++i) {
 					shuffled[i] = i;
@@ -301,7 +295,7 @@ void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& networ
 				}
 
 				for (unsigned int k = 0; k < numExplicitGatherPeers; ++k) {
-					const CertificateOfMembership* com = (network) ? ((network->config().com) ? &(network->config().com) : (const CertificateOfMembership*)0) : (const CertificateOfMembership*)0;
+					const CertificateOfMembership* com = config->com ? &config->com : nullptr;
 					Packet outp(explicitGatherPeers[k], RR->identity.address(), Packet::VERB_MULTICAST_GATHER);
 					outp.append(network->id());
 					outp.append((uint8_t)((com) ? 0x01 : 0x00));

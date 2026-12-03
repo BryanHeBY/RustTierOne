@@ -1545,6 +1545,10 @@ typedef int (*ZT_VirtualNetworkConfigFunction)(
 /**
  * Function to send a frame out to a virtual network port
  *
+ * Frame callbacks serialize with port reconfiguration and destruction for the
+ * same network. They can make read-only node queries. Defer operations that
+ * change the same port until after the callback returns.
+ *
  * Parameters: (1) node, (2) user ptr, (3) network ID, (4) source MAC,
  * (5) destination MAC, (6) ethertype, (7) VLAN ID, (8) frame data,
  * (9) frame length.

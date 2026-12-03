@@ -119,7 +119,7 @@ class Multicaster {
 	 * @param data Packet data
 	 * @param len Length of packet data
 	 */
-	void send(void* tPtr, int64_t now, const SharedPtr<Network>& network, const Address& origin, const MulticastGroup& mg, const MAC& src, unsigned int etherType, const void* data, unsigned int len);
+	void send(void* tPtr, int64_t now, const SharedPtr<Network>& network, const Address& origin, const MulticastGroup& mg, const MAC& src, unsigned int etherType, const void* data, unsigned int len, const FrameAuthorization& authorization);
 
 	/**
 	 * Clean database

@@ -90,15 +90,15 @@ class Network {
 	}
 	inline bool multicastEnabled() const
 	{
-		return (_config.multicastLimit > 0);
+		return config()->multicastLimit > 0;
 	}
 	inline bool hasConfig() const
 	{
-		return (_config);
+		return static_cast<bool>(*config());
 	}
 	inline uint64_t lastConfigUpdate() const
 	{
-		return _lastConfigUpdate;
+		return _lastConfigUpdate.load();
 	}
 	inline ZT_VirtualNetworkStatus status() const
 	{
@@ -112,10 +112,12 @@ class Network {
 	}
 
 	FrameAuthorization frameAuthorization() const { return { _frameEpoch, _frameEpoch->load() }; }
+	void deliverFrame(void* tPtr, const FrameAuthorization& authorization, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len);
 	uint64_t snapshotRevision() const { Mutex::Lock lock(_lock); return _snapshotRevision; }
-	inline const NetworkConfig& config() const
+	// Readers pin one complete configuration without blocking on host storage.
+	inline std::shared_ptr<const NetworkConfig> config() const
 	{
-		return _config;
+		return std::atomic_load(&_config);
 	}
 	inline const MAC& mac() const
 	{
@@ -153,7 +155,7 @@ class Network {
 		const unsigned int frameLen,
 		const unsigned int etherType,
 		const unsigned int vlanId,
-		uint8_t& qosBucket);
+		uint8_t& qosBucket, const FrameAuthorization& authorization);
 
 	/**
 	 * Apply filters to an incoming packet
@@ -183,7 +185,7 @@ class Network {
 		const uint8_t* frameData,
 		const unsigned int frameLen,
 		const unsigned int etherType,
-		const unsigned int vlanId);
+		const unsigned int vlanId, const FrameAuthorization& authorization);
 
 	/**
 	 * Check whether we are subscribed to a multicast group
@@ -352,7 +354,7 @@ class Network {
 			return Membership::ADD_REJECTED;
 		}
 		Mutex::Lock _l(_lock);
-		return _membership(cap.issuedTo()).addCredential(RR, tPtr, _config, cap);
+		return _membership(cap.issuedTo()).addCredential(RR, tPtr, *_config, cap);
 	}
 
 	/**
@@ -364,7 +366,7 @@ class Network {
 			return Membership::ADD_REJECTED;
 		}
 		Mutex::Lock _l(_lock);
-		return _membership(tag.issuedTo()).addCredential(RR, tPtr, _config, tag);
+		return _membership(tag.issuedTo()).addCredential(RR, tPtr, *_config, tag);
 	}
 
 	/**
@@ -381,7 +383,7 @@ class Network {
 			return Membership::ADD_REJECTED;
 		}
 		Mutex::Lock _l(_lock);
-		return _membership(coo.issuedTo()).addCredential(RR, tPtr, _config, coo);
+		return _membership(coo.issuedTo()).addCredential(RR, tPtr, *_config, coo);
 	}
 
 	/**
@@ -397,7 +399,7 @@ class Network {
 		Membership& m = _membership(to);
 		const int64_t lastPushed = m.lastPushedCredentials();
 		if ((lastPushed < _lastConfigUpdate) || ((now - lastPushed) > ZT_PEER_CREDENTIALS_REQUEST_RATE_LIMIT)) {
-			m.pushCredentials(RR, tPtr, now, to, _config);
+			m.pushCredentials(RR, tPtr, now, to, *_config);
 		}
 	}
 
@@ -414,7 +416,7 @@ class Network {
 		Membership& m = _membership(to);
 		const int64_t lastPushed = m.lastPushedCredentials();
 		if ((lastPushed < _lastConfigUpdate) || ((now - lastPushed) > ZT_PEER_ACTIVITY_TIMEOUT)) {
-			m.pushCredentials(RR, tPtr, now, to, _config);
+			m.pushCredentials(RR, tPtr, now, to, *_config);
 		}
 	}
 
@@ -478,8 +480,8 @@ class Network {
 	Hashtable<MulticastGroup, uint64_t> _multicastGroupsBehindMe;	// multicast groups that seem to be behind us and when we last saw them (if we are a bridge)
 	Hashtable<MAC, Address> _remoteBridgeRoutes;					// remote addresses where given MACs are reachable (for tracking devices behind remote bridges)
 
-	NetworkConfig _config;
-	int64_t _lastConfigUpdate;
+	std::shared_ptr<const NetworkConfig> _config = std::make_shared<const NetworkConfig>();
+	std::atomic<int64_t> _lastConfigUpdate;
 
 	struct _IncomingConfigChunk {
 		uint64_t ts = 0;

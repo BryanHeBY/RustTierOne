@@ -218,19 +218,23 @@ ZT_ResultCode Node::processVirtualNetworkFrame(
 	unsigned int frameLength,
 	volatile int64_t* nextBackgroundTaskDeadline)
 {
+	if (frameLength > ZT_MAX_VIRTUAL_FRAME_PAYLOAD || (frameLength && ! frameData)) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
 	_now = now;
 	SharedPtr<Network> nw(this->network(nwid));
 	if (nw) {
 		const MAC source(sourceMac), dest(destMac);
 		Switch::LocalFrameReply reply;
-		RR->sw->onLocalEthernet(tptr, nw, source, dest, etherType, vlanId, frameData, frameLength, reply);
+		const auto authorization = nw->frameAuthorization();
+		RR->sw->onLocalEthernet(tptr, nw, source, dest, etherType, vlanId, frameData, frameLength, authorization, reply);
 		// Deliver locally generated frames after switch processing, while the
 		// frame payload and the host's callback context are still valid.
 		if (reply.neighborSource) {
-			putFrame(tptr, nwid, nw->userPtr(), reply.neighborSource, source, ZT_ETHERTYPE_IPV6, 0, reply.neighborAdvertisement, sizeof(reply.neighborAdvertisement));
+			nw->deliverFrame(tptr, authorization, reply.neighborSource, source, ZT_ETHERTYPE_IPV6, 0, reply.neighborAdvertisement, sizeof(reply.neighborAdvertisement));
 		}
 		else if (reply.loopback) {
-			putFrame(tptr, nwid, nw->userPtr(), source, dest, etherType, vlanId, frameData, frameLength);
+			nw->deliverFrame(tptr, authorization, source, dest, etherType, vlanId, frameData, frameLength);
 		}
 		return ZT_RESULT_OK;
 	}
@@ -392,8 +396,9 @@ ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int
 				uint64_t* nwid = (uint64_t*)0;
 				SharedPtr<Network>* network = (SharedPtr<Network>*)0;
 				while (i.next(nwid, network)) {
-					(*network)->config().alwaysContactAddresses(alwaysContact);
-					networkConfigNeeded.push_back(std::pair<SharedPtr<Network>, bool>(*network, (((now - (*network)->lastConfigUpdate()) >= ZT_NETWORK_AUTOCONF_DELAY * timerScale) || (! (*network)->hasConfig()))));
+					const auto config = (*network)->config();
+					config->alwaysContactAddresses(alwaysContact);
+					networkConfigNeeded.emplace_back(*network, now - (*network)->lastConfigUpdate() >= ZT_NETWORK_AUTOCONF_DELAY * timerScale || ! *config);
 				}
 			}
 
@@ -689,13 +694,12 @@ void Node::_fillPeer(const SharedPtr<Peer>& peer, ZT_Peer* p) const
 
 ZT_VirtualNetworkConfig* Node::networkConfig(uint64_t nwid) const
 {
-	Mutex::Lock _l(_networks_m);
-	const SharedPtr<Network>* nw = _networks.get(nwid);
+	const auto nw = network(nwid);
 	if (nw) {
 		std::unique_ptr<ZT_VirtualNetworkConfig, decltype(&::free)> nc(
 			(ZT_VirtualNetworkConfig*)::malloc(sizeof(ZT_VirtualNetworkConfig)), &::free);
 		if (nc) {
-			(*nw)->externalConfig(nc.get());
+			nw->externalConfig(nc.get());
 		}
 		return nc.release();
 	}
@@ -704,9 +708,8 @@ ZT_VirtualNetworkConfig* Node::networkConfig(uint64_t nwid) const
 
 ZT_VirtualNetworkList* Node::networks() const
 {
-	Mutex::Lock _l(_networks_m);
-
-	std::unique_ptr<char, decltype(&::free)> buffer((char*)::malloc(sizeof(ZT_VirtualNetworkList) + (sizeof(ZT_VirtualNetworkConfig) * _networks.size())), &::free);
+	const auto networks = allNetworks();
+	std::unique_ptr<char, decltype(&::free)> buffer((char*)::malloc(sizeof(ZT_VirtualNetworkList) + (sizeof(ZT_VirtualNetworkConfig) * networks.size())), &::free);
 	char* buf = buffer.get();
 	if (! buf) {
 		return (ZT_VirtualNetworkList*)0;
@@ -715,11 +718,8 @@ ZT_VirtualNetworkList* Node::networks() const
 	nl->networks = (ZT_VirtualNetworkConfig*)(buf + sizeof(ZT_VirtualNetworkList));
 
 	nl->networkCount = 0;
-	Hashtable<uint64_t, SharedPtr<Network> >::Iterator i(*const_cast<Hashtable<uint64_t, SharedPtr<Network> >*>(&_networks));
-	uint64_t* k = (uint64_t*)0;
-	SharedPtr<Network>* v = (SharedPtr<Network>*)0;
-	while (i.next(k, v)) {
-		(*v)->externalConfig(&(nl->networks[nl->networkCount++]));
+	for (const auto& network : networks) {
+		network->externalConfig(&(nl->networks[nl->networkCount++]));
 	}
 
 	buffer.release();
@@ -822,9 +822,10 @@ bool Node::shouldUsePathForZeroTierTraffic(void* tPtr, const Address& ztaddr, co
 		uint64_t* k = (uint64_t*)0;
 		SharedPtr<Network>* v = (SharedPtr<Network>*)0;
 		while (i.next(k, v)) {
-			if ((*v)->hasConfig()) {
-				for (unsigned int k = 0; k < (*v)->config().staticIpCount; ++k) {
-					if ((*v)->config().staticIps[k].containsAddress(remoteAddress)) {
+			const auto config = (*v)->config();
+			if (*config) {
+				for (unsigned int k = 0; k < config->staticIpCount; ++k) {
+					if (config->staticIps[k].containsAddress(remoteAddress)) {
 						return false;
 					}
 				}

@@ -612,11 +612,12 @@ void Trace::updateMemoizedSettings()
 		Mutex::Lock l(_byNet_m);
 		_byNet.clear();
 		for (std::vector<SharedPtr<Network> >::const_iterator n(nws.begin()); n != nws.end(); ++n) {
-			const Address dest((*n)->config().remoteTraceTarget);
+			const auto config = (*n)->config();
+			const Address dest(config->remoteTraceTarget);
 			if (dest) {
 				std::pair<Address, Trace::Level>& m = _byNet[(*n)->id()];
 				m.first = dest;
-				m.second = (*n)->config().remoteTraceLevel;
+				m.second = config->remoteTraceLevel;
 			}
 		}
 	}

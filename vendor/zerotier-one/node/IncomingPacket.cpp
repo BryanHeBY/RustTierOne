@@ -217,7 +217,7 @@ bool IncomingPacket::_doERROR(const RuntimeEnvironment* RR, void* tPtr, const Sh
 			networkId = at<uint64_t>(ZT_PROTO_VERB_ERROR_IDX_PAYLOAD);
 			const SharedPtr<Network> network(RR->node->network(networkId));
 			const int64_t now = RR->node->now();
-			if ((network) && (network->config().com)) {
+			if ((network) && (network->config()->com)) {
 				network->peerRequestedCredentials(tPtr, peer->address(), now);
 			}
 			Metrics::pkt_error_need_membership_cert_in++;
@@ -837,6 +837,7 @@ bool IncomingPacket::_doFRAME(const RuntimeEnvironment* RR, void* tPtr, const Sh
 	const SharedPtr<Network> network(RR->node->network(nwid));
 	bool trustEstablished = false;
 	if (network) {
+		const auto authorization = network->frameAuthorization();
 		if (network->gate(tPtr, peer)) {
 			trustEstablished = true;
 			if (size() > ZT_PROTO_VERB_FRAME_IDX_PAYLOAD) {
@@ -844,8 +845,8 @@ bool IncomingPacket::_doFRAME(const RuntimeEnvironment* RR, void* tPtr, const Sh
 				const MAC sourceMac(peer->address(), nwid);
 				const unsigned int frameLen = size() - ZT_PROTO_VERB_FRAME_IDX_PAYLOAD;
 				const uint8_t* const frameData = reinterpret_cast<const uint8_t*>(data()) + ZT_PROTO_VERB_FRAME_IDX_PAYLOAD;
-				if (network->filterIncomingPacket(tPtr, peer, RR->identity.address(), sourceMac, network->mac(), frameData, frameLen, etherType, 0) > 0) {
-					RR->pm->putFrame(tPtr, nwid, network->userPtr(), sourceMac, network->mac(), etherType, 0, (const void*)frameData, frameLen, _flowId);
+				if (network->filterIncomingPacket(tPtr, peer, RR->identity.address(), sourceMac, network->mac(), frameData, frameLen, etherType, 0, authorization) > 0) {
+					RR->pm->putFrame(tPtr, network, authorization, sourceMac, network->mac(), etherType, 0, (const void*)frameData, frameLen, _flowId);
 				}
 			}
 		}
@@ -931,6 +932,7 @@ bool IncomingPacket::_doEXT_FRAME(const RuntimeEnvironment* RR, void* tPtr, cons
 	const uint64_t nwid = at<uint64_t>(ZT_PROTO_VERB_EXT_FRAME_IDX_NETWORK_ID);
 	const SharedPtr<Network> network(RR->node->network(nwid));
 	if (network) {
+		const auto authorization = network->frameAuthorization();
 		const unsigned int flags = (*this)[ZT_PROTO_VERB_EXT_FRAME_IDX_FLAGS];
 
 		unsigned int comLen = 0;
@@ -960,10 +962,11 @@ bool IncomingPacket::_doEXT_FRAME(const RuntimeEnvironment* RR, void* tPtr, cons
 				return true;
 			}
 
-			switch (network->filterIncomingPacket(tPtr, peer, RR->identity.address(), from, to, frameData, frameLen, etherType, 0)) {
+			const auto config = network->config();
+			switch (network->filterIncomingPacket(tPtr, peer, RR->identity.address(), from, to, frameData, frameLen, etherType, 0, authorization)) {
 				case 1:
 					if (from != MAC(peer->address(), nwid)) {
-						if (network->config().permitsBridging(peer->address())) {
+						if (config->permitsBridging(peer->address())) {
 							network->learnBridgeRoute(from, peer->address());
 						}
 						else {
@@ -974,13 +977,13 @@ bool IncomingPacket::_doEXT_FRAME(const RuntimeEnvironment* RR, void* tPtr, cons
 					}
 					else if (to != network->mac()) {
 						if (to.isMulticast()) {
-							if (network->config().multicastLimit == 0) {
+							if (config->multicastLimit == 0) {
 								RR->t->incomingNetworkFrameDropped(tPtr, network, _path, packetId(), size(), peer->address(), Packet::VERB_EXT_FRAME, from, to, "multicast disabled");
 								peer->received(tPtr, _path, hops(), packetId(), payloadLength(), Packet::VERB_EXT_FRAME, 0, Packet::VERB_NOP, true, nwid, _flowId);	  // trustEstablished because COM is okay
 								return true;
 							}
 						}
-						else if (! network->config().permitsBridging(RR->identity.address())) {
+						else if (! config->permitsBridging(RR->identity.address())) {
 							RR->t->incomingNetworkFrameDropped(tPtr, network, _path, packetId(), size(), peer->address(), Packet::VERB_EXT_FRAME, from, to, "bridging not allowed (local)");
 							peer->received(tPtr, _path, hops(), packetId(), payloadLength(), Packet::VERB_EXT_FRAME, 0, Packet::VERB_NOP, true, nwid, _flowId);	  // trustEstablished because COM is okay
 							return true;
@@ -988,7 +991,7 @@ bool IncomingPacket::_doEXT_FRAME(const RuntimeEnvironment* RR, void* tPtr, cons
 					}
 					// fall through -- 2 means accept regardless of bridging checks or other restrictions
 				case 2:
-					RR->pm->putFrame(tPtr, nwid, network->userPtr(), from, to, etherType, 0, (const void*)frameData, frameLen, _flowId);
+					RR->pm->putFrame(tPtr, network, authorization, from, to, etherType, 0, (const void*)frameData, frameLen, _flowId);
 					break;
 			}
 		}
@@ -1315,6 +1318,7 @@ bool IncomingPacket::_doMULTICAST_FRAME(const RuntimeEnvironment* RR, void* tPtr
 
 	const SharedPtr<Network> network(RR->node->network(nwid));
 	if (network) {
+		const auto authorization = network->frameAuthorization();
 		// Offset -- size of optional fields added to position of later fields
 		unsigned int offset = 0;
 
@@ -1351,7 +1355,8 @@ bool IncomingPacket::_doMULTICAST_FRAME(const RuntimeEnvironment* RR, void* tPtr
 		const unsigned int etherType = at<uint16_t>(offset + ZT_PROTO_VERB_MULTICAST_FRAME_IDX_ETHERTYPE);
 		const unsigned int frameLen = size() - (offset + ZT_PROTO_VERB_MULTICAST_FRAME_IDX_FRAME);
 
-		if (network->config().multicastLimit == 0) {
+		const auto config = network->config();
+		if (config->multicastLimit == 0) {
 			RR->t->incomingNetworkFrameDropped(tPtr, network, _path, packetId(), size(), peer->address(), Packet::VERB_MULTICAST_FRAME, from, to.mac(), "multicast disabled");
 			peer->received(tPtr, _path, hops(), packetId(), payloadLength(), Packet::VERB_MULTICAST_FRAME, 0, Packet::VERB_NOP, false, nwid, ZT_QOS_NO_FLOW);
 			return true;
@@ -1371,12 +1376,12 @@ bool IncomingPacket::_doMULTICAST_FRAME(const RuntimeEnvironment* RR, void* tPtr
 
 			const uint8_t* const frameData = (const uint8_t*)field(offset + ZT_PROTO_VERB_MULTICAST_FRAME_IDX_FRAME, frameLen);
 
-			if ((flags & 0x08) && (network->config().isMulticastReplicator(RR->identity.address()))) {
-				RR->mc->send(tPtr, RR->node->now(), network, peer->address(), to, from, etherType, frameData, frameLen);
+			if ((flags & 0x08) && (config->isMulticastReplicator(RR->identity.address()))) {
+				RR->mc->send(tPtr, RR->node->now(), network, peer->address(), to, from, etherType, frameData, frameLen, authorization);
 			}
 
 			if (from != MAC(peer->address(), nwid)) {
-				if (network->config().permitsBridging(peer->address())) {
+				if (config->permitsBridging(peer->address())) {
 					network->learnBridgeRoute(from, peer->address());
 				}
 				else {
@@ -1386,8 +1391,8 @@ bool IncomingPacket::_doMULTICAST_FRAME(const RuntimeEnvironment* RR, void* tPtr
 				}
 			}
 
-			if (network->filterIncomingPacket(tPtr, peer, RR->identity.address(), from, to.mac(), frameData, frameLen, etherType, 0) > 0) {
-				RR->node->putFrame(tPtr, nwid, network->userPtr(), from, to.mac(), etherType, 0, (const void*)frameData, frameLen);
+			if (network->filterIncomingPacket(tPtr, peer, RR->identity.address(), from, to.mac(), frameData, frameLen, etherType, 0, authorization) > 0) {
+				network->deliverFrame(tPtr, authorization, from, to.mac(), etherType, 0, (const void*)frameData, frameLen);
 			}
 		}
 

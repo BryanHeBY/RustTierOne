@@ -12,6 +12,7 @@
 #include "../osdep/BlockingQueue.hpp"
 #include "MAC.hpp"
 #include "Mutex.hpp"
+#include "Network.hpp"
 #include "RuntimeEnvironment.hpp"
 
 #include <thread>
@@ -21,15 +22,14 @@ namespace ZeroTier {
 
 struct PacketRecord {
 	void* tPtr;
-	uint64_t nwid;
-	void** nuptr;
+	SharedPtr<Network> network;
+	FrameAuthorization authorization;
 	uint64_t source;
 	uint64_t dest;
 	unsigned int etherType;
 	unsigned int vlanId;
 	uint8_t data[ZT_MAX_MTU];
 	unsigned int len;
-	unsigned int flowId;
 };
 
 class PacketMultiplexer {
@@ -37,10 +37,11 @@ class PacketMultiplexer {
 	const RuntimeEnvironment* RR;
 
 	PacketMultiplexer(const RuntimeEnvironment* renv);
+	~PacketMultiplexer();
 
 	void setUpPostDecodeReceiveThreads(unsigned int concurrency, bool cpuPinningEnabled);
 
-	void putFrame(void* tPtr, uint64_t nwid, void** nuptr, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, unsigned int flowId);
+	void putFrame(void* tPtr, const SharedPtr<Network>& network, const FrameAuthorization& authorization, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, unsigned int flowId);
 
 	std::vector<BlockingQueue<PacketRecord*>*> _rxPacketQueues;
 
