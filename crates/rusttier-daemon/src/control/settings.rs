@@ -86,7 +86,7 @@ async fn configuration(State(control): State<Control>) -> Json<Value> {
 }
 
 async fn update_settings(State(control): State<Control>, body: Bytes) -> Result {
-    let changes: Map<String, Value> =
+    let mut changes: Map<String, Value> =
         serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     // Keep the file and memory update together if the HTTP client disconnects.
     let mut current = control.local_config.lock_owned().await;
@@ -106,11 +106,21 @@ async fn update_settings(State(control): State<Control>, body: Bytes) -> Result 
                 .or_insert_with(|| Value::Object(Map::new()))
                 .as_object_mut()
                 .ok_or(StatusCode::BAD_REQUEST)?;
+            // GET /config omits this credential from the settings clients round-trip.
+            if let Some(vault) = changes.get_mut("vault").and_then(Value::as_object_mut)
+                && let Some(token) = settings
+                    .get("vault")
+                    .and_then(|vault| vault.get("vaultToken"))
+            {
+                vault.entry("vaultToken").or_insert_with(|| token.clone());
+            }
             settings.extend(changes);
         }
         let parsed =
             LocalConfig::from_source(config.clone()).map_err(|_| StatusCode::BAD_REQUEST)?;
         LiveSettings::parse(&parsed, &control.home_dir, control.bind_override)
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        crate::vault::Vault::configure(parsed.settings.vault.as_ref())
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         let bytes = serde_json::to_vec_pretty(&config).map_err(config_error)?;
         let path = control.home_dir.join("local.conf");

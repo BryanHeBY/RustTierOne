@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 
@@ -195,6 +195,37 @@ def test(root, vault):
         assert_identity(home, identity)
         if vault.writes != 1:
             raise RuntimeError("restart rewrote a complete Vault identity")
+
+    config = home / "local.conf"
+    configure(home, vault.server_port, token=TOKEN, vault_path=PATH.removeprefix("/v1/"))
+    with daemon(home, token="", vault_path=None):
+        port = (home / "zerotier-one.port").read_text().strip()
+        auth = (home / "authtoken.secret").read_text().strip()
+        opener = build_opener(ProxyHandler({}))
+
+        def update(settings):
+            request = Request(f"http://127.0.0.1:{port}/config/settings", method="PUT",
+                              headers={"X-ZT1-Auth": auth, "Content-Type": "application/json"},
+                              data=json.dumps(settings).encode())
+            try:
+                with opener.open(request, timeout=5) as response:
+                    return response.status
+            except HTTPError as error:
+                error.close()
+                return error.code
+
+        settings = cli(home, "/config")["settings"]
+        if "vaultToken" in settings["vault"] or update(settings) != 200:
+            raise RuntimeError("the redacted Vault settings could not round-trip through the management API")
+        written = config.read_bytes()
+        if json.loads(written)["settings"]["vault"].get("vaultToken") != TOKEN:
+            raise RuntimeError("the management API dropped the configured Vault token")
+        invalid = {"vault": {**settings["vault"], "vaultToken": ""}}
+        if update(invalid) != 400 or config.read_bytes() != written:
+            raise RuntimeError("the management API persisted incomplete Vault credentials")
+
+    with daemon(home, token="", vault_path=None):
+        assert_identity(home, identity)
     vault.reject_read = True
     with daemon(home, failure="Vault identity read returned"):
         pass
