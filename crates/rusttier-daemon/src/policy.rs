@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ipnet::IpNet;
 use rusttier::{AddressScope, address_scope};
-use serde::Deserialize;
+use serde_json::Value;
 use tokio::sync::watch;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -33,14 +33,27 @@ impl Default for NetworkPolicy {
     }
 }
 
-#[derive(Default, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Default, PartialEq)]
 pub struct PolicyUpdate {
     allow_managed: Option<bool>,
     allow_global: Option<bool>,
     allow_default: Option<bool>,
-    #[serde(rename = "allowDNS")]
     allow_dns: Option<bool>,
+}
+
+impl PolicyUpdate {
+    pub fn from_body(body: &[u8]) -> Self {
+        // ZeroTier accepts a network join regardless of the request body.
+        // Only recognized JSON booleans update the saved local policy.
+        let values: Value = serde_json::from_slice(body).unwrap_or_default();
+        let flag = |name| values.get(name).and_then(Value::as_bool);
+        Self {
+            allow_managed: flag("allowManaged"),
+            allow_global: flag("allowGlobal"),
+            allow_default: flag("allowDefault"),
+            allow_dns: flag("allowDNS"),
+        }
+    }
 }
 
 impl NetworkPolicy {

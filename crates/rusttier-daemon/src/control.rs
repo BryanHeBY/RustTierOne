@@ -83,7 +83,6 @@ pub fn router(
     local: LocalManagement,
 ) -> Router {
     let browser = local.sso.clone().map(Sso::router).unwrap_or_default();
-    let membership_limit = DefaultBodyLimit::max(4096);
     Router::new()
         .route("/status", get(status))
         .route("/config", get(configuration))
@@ -106,16 +105,12 @@ pub fn router(
                 .post(orbit)
                 .put(orbit)
                 .delete(deorbit)
-                .layer(membership_limit),
+                .layer(DefaultBodyLimit::max(4096)),
         )
         .route("/network", get(networks))
         .route(
             "/network/{id}",
-            get(network)
-                .post(join)
-                .put(join)
-                .delete(leave)
-                .layer(membership_limit),
+            get(network).post(join).put(join).delete(leave),
         )
         .layer(from_fn_with_state(
             Arc::<[u8]>::from(token.as_bytes()),
@@ -448,15 +443,7 @@ async fn network(State(control): State<Control>, Path(id): Path<String>) -> Resu
 
 async fn join(State(control): State<Control>, Path(id): Path<String>, body: Bytes) -> Result {
     let id = hex_id(&id, 16)?;
-    let update = if body.is_empty() {
-        PolicyUpdate::default()
-    } else {
-        let value: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-        if !value.is_object() {
-            return Err(StatusCode::BAD_REQUEST.into());
-        }
-        serde_json::from_value(value).map_err(|_| StatusCode::BAD_REQUEST)?
-    };
+    let update = PolicyUpdate::from_body(&body);
     let _mutation = control.mutations.lock().await;
     control.policies.update(id, update).map_err(policy_error)?;
     control.node.join(id).await.map_err(node_error)?;
@@ -815,12 +802,6 @@ mod tests {
                 .0,
             StatusCode::NOT_FOUND
         );
-        assert_eq!(
-            call(&app, "POST", NETWORK, "{\"allowDefault\":\"true\"}")
-                .await
-                .0,
-            StatusCode::BAD_REQUEST
-        );
         let (status, body) = call(&app, "GET", "/status", "").await;
         assert_eq!(status, StatusCode::OK);
         let body = body.unwrap();
@@ -828,9 +809,13 @@ mod tests {
         assert_eq!(body["version"], "1.16.2");
         assert_eq!(call(&app, "GET", "/peer", "").await.0, StatusCode::OK);
 
-        let (status, body) = call(&app, "POST", NETWORK, "{}").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body.unwrap()["nwid"], "123456789a000001");
+        for body in ["{", "[]", r#"{"allowDefault":"true"}"#] {
+            let (status, response) = call(&app, "POST", NETWORK, body).await;
+            assert_eq!(status, StatusCode::OK);
+            let response = response.unwrap();
+            assert_eq!(response["nwid"], "123456789a000001");
+            assert_eq!(response["allowDefault"], false);
+        }
         assert_eq!(call(&app, "GET", NETWORK, "").await.0, StatusCode::OK);
         assert_eq!(
             call(&app, "DELETE", NETWORK, "").await,

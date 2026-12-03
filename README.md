@@ -208,6 +208,8 @@ Use `rusttierctl --help` for peer queries and membership commands. `listpeers` p
 
 `GET /network` and `GET /network/<id>` include the current `multicastSubscriptions` array. Each entry reports a `mac` and numeric `adi`. For IPv4 ARP groups, the ADI distinguishes subscriptions that share the broadcast MAC. Embedded hosts can read the same snapshot through `NetworkConfig::multicast_subscriptions`.
 
+`POST /network/<id>` and `PUT /network/<id>` accept an edited network snapshot up to 2 MiB. The request joins the network and applies any Boolean values supplied for `allowManaged`, `allowGlobal`, `allowDefault`, and `allowDNS`. Other fields are ignored.
+
 Use `-H <ip>` to select an IPv4 or IPv6 management address, `-p <port>` to override the port, and `-T <token>` to override `authtoken.secret`. The switches also accept attached values such as `-H::1` and `-p9993`. A path such as `/config` or `/metrics` in place of a named command issues a GET and writes the response body directly to stdout. [ZeroTier CLI reference](https://docs.zerotier.com/cli/)
 
 If the daemon rejects `join`, `leave`, `set`, `orbit`, or `deorbit`, the CLI writes the HTTP status, command, and response body to stdout and exits with status `1`.

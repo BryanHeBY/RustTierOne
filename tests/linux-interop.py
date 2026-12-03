@@ -3021,6 +3021,29 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
         except RuntimeError as error:
             raise RuntimeError(f"{error}: expected {assigned}, assigned {interface_addresses(node, device)}") from error
 
+        # Some management clients send an edited network snapshot back in full.
+        path = f"/network/{network}"
+        for method, enabled in (("POST", True), ("PUT", False)):
+            snapshot = {
+                **port, "allowDNS": enabled, "allowManaged": "not a boolean",
+                "futureExtension": {"value": 1},
+            }
+            if method == "PUT":
+                snapshot["multicastSubscriptions"] = [
+                    {"mac": "ff:ff:ff:ff:ff:ff", "adi": index} for index in range(128)
+                ]
+            code, _, data = local_http(node, method, path, snapshot)
+            if code != 200:
+                raise RuntimeError(f"{node.label} rejected a network snapshot with {method}: {code} {data}")
+            updated = json.loads(data)
+            if (updated["allowDNS"] is not enabled or updated["allowManaged"] is not True
+                    or updated["nwid"] != network
+                    or updated["assignedAddresses"] != port["assignedAddresses"]):
+                raise RuntimeError(f"{node.label} applied the wrong settings from a {method} network snapshot")
+            code, _, data = local_http(node, "GET", path)
+            if code != 200 or json.loads(data)["allowDNS"] is not enabled:
+                raise RuntimeError(f"{node.label} did not publish the updated DNS policy")
+
     if peer_shapes[rust.label] != peer_shapes[stock.label]:
         raise RuntimeError(f"unbonded peer JSON differs: {peer_shapes!r}")
     for node in (rust, stock):
