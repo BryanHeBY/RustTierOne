@@ -727,13 +727,46 @@ void Network::start(void* tPtr)
 			return;
 		}
 		_portInitialized = true;
-		_externalConfig(&config);
+		_externalConfig(&config, true);
 	}
-	const int error = RR->node->configureVirtualNetworkPort(tPtr, _id, &_uPtr, ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP, &config);
+	_applyPort(tPtr, ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP, config);
+}
+
+void Network::_applyPort(void* tPtr, ZT_VirtualNetworkConfigOperation operation, const ZT_VirtualNetworkConfig& config)
+{
+	// _portDispatch is held by the caller. Only publish the result after the
+	// host has accepted the configuration.
+	const int error = RR->node->configureVirtualNetworkPort(tPtr, _id, &_uPtr, operation, &config);
 	Mutex::Lock lock(_lock);
+	_lastPortAttempt = RR->node->now();
 	_portError = error;
+	if (! error) {
+		_portUpPending = false;
+	}
 	++_snapshotRevision;
 	_newFrameEpoch(_permitsFrames());
+}
+
+void Network::_retryPort(void* tPtr, int64_t now)
+{
+	{
+		Mutex::Lock lock(_lock);
+		if (! _portError || now - _lastPortAttempt < 1000) {
+			return;
+		}
+	}
+	Mutex::Lock dispatch(_portDispatch);
+	ZT_VirtualNetworkConfig config;
+	ZT_VirtualNetworkConfigOperation operation;
+	{
+		Mutex::Lock lock(_lock);
+		if (_destroyed || ! _portInitialized || ! _portError || now - _lastPortAttempt < 1000) {
+			return;
+		}
+		operation = _portUpPending ? ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP : ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE;
+		_externalConfig(&config, true);
+	}
+	_applyPort(tPtr, operation, config);
 }
 
 Network::~Network()
@@ -1336,44 +1369,61 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 		Mutex::Lock dispatch(_portDispatch);
 		ZT_VirtualNetworkConfig ctmp;
 		bool notifyPort;
+		ZT_VirtualNetworkConfigOperation operation;
 		{
 			Mutex::Lock lock(_lock);
 			if (_destroyed) {
 				return 0;
 			}
-			if (_config == nconf && _netconfFailure == NETCONF_FAILURE_NONE) {
-				return 1;
-			}
-
-			std::string authenticationURL(nconf.ssoEnabled ? nconf.authenticationURL : "");
-			if (saveToDisk) {
-				auto dict = std::make_unique<Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>>();
-				if (! nconf.toDictionary(*dict, false)) {
+			const bool canDeduplicate = _netconfFailure == NETCONF_FAILURE_NONE;
+			bool sameConfig = canDeduplicate && _config == nconf;
+			std::unique_ptr<Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>> serialized;
+			if (! sameConfig && canDeduplicate && saveToDisk && _config && _config.revision == nconf.revision && _config.timestamp == nconf.timestamp) {
+				// The object comparison can differ on padding after assigning
+				// an otherwise identical decoded configuration.
+				serialized = std::make_unique<Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>>();
+				auto previous = std::make_unique<Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>>();
+				if (! nconf.toDictionary(*serialized, false) || ! _config.toDictionary(*previous, false)) {
 					return 0;
 				}
-				const uint64_t id[2] = { _id, 0 };
-				RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, dict->data(), dict->sizeBytes());
+				sameConfig = std::string_view(serialized->data(), serialized->sizeBytes()) == std::string_view(previous->data(), previous->sizeBytes());
+			}
+			notifyPort = notify && _portInitialized;
+			operation = _portUpPending ? ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP : ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE;
+
+			if (sameConfig) {
+				if (! notifyPort || ! _portError) {
+					return 1;
+				}
+			}
+			else {
+				std::string authenticationURL(nconf.ssoEnabled ? nconf.authenticationURL : "");
+				if (saveToDisk) {
+					if (! serialized) {
+						serialized = std::make_unique<Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>>();
+						if (! nconf.toDictionary(*serialized, false)) {
+							return 0;
+						}
+					}
+					const uint64_t id[2] = { _id, 0 };
+					RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, serialized->data(), serialized->sizeBytes());
+				}
+
+				_config = nconf;
+				++_snapshotRevision;
+				_newFrameEpoch(false);
+				_authenticationURL.swap(authenticationURL);
+				_lastConfigUpdate = RR->node->now();
+				_netconfFailure = NETCONF_FAILURE_NONE;
+				_netconfFailurePersisted = false;
 			}
 
-			_config = nconf;
-			++_snapshotRevision;
-			_newFrameEpoch(false);
-			_authenticationURL.swap(authenticationURL);
-			_lastConfigUpdate = RR->node->now();
-			_netconfFailure = NETCONF_FAILURE_NONE;
-			_netconfFailurePersisted = false;
-
-			notifyPort = notify && _portInitialized;
 			if (notifyPort) {
-				_externalConfig(&ctmp);
+				_externalConfig(&ctmp, true);
 			}
 		}
 		if (notifyPort) {
-			const int portError = RR->node->configureVirtualNetworkPort(tPtr, _id, &_uPtr, ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE, &ctmp);
-			Mutex::Lock lock(_lock);
-			_portError = portError;
-			++_snapshotRevision;
-			_newFrameEpoch(_permitsFrames());
+			_applyPort(tPtr, operation, ctmp);
 		}
 
 		return 2;	// OK and configuration has changed
@@ -1740,10 +1790,10 @@ void Network::destroy()
 	_newFrameEpoch(false);
 }
 
-ZT_VirtualNetworkStatus Network::_status() const
+ZT_VirtualNetworkStatus Network::_status(bool applyingPort) const
 {
 	// assumes _lock is locked
-	if (_portError) {
+	if (_portError && ! applyingPort) {
 		return ZT_NETWORK_STATUS_PORT_ERROR;
 	}
 	switch (_netconfFailure) {
@@ -1760,7 +1810,7 @@ ZT_VirtualNetworkStatus Network::_status() const
 	}
 }
 
-void Network::_externalConfig(ZT_VirtualNetworkConfig* ec) const
+void Network::_externalConfig(ZT_VirtualNetworkConfig* ec, bool applyingPort) const
 {
 	// assumes _lock is locked
 	// C ABI callers may read arrays and strings beyond their active entries.
@@ -1773,13 +1823,13 @@ void Network::_externalConfig(ZT_VirtualNetworkConfig* ec) const
 	else {
 		ec->name[0] = (char)0;
 	}
-	ec->status = _status();
+	ec->status = _status(applyingPort);
 	ec->type = (_config) ? (_config.isPrivate() ? ZT_NETWORK_TYPE_PRIVATE : ZT_NETWORK_TYPE_PUBLIC) : ZT_NETWORK_TYPE_PRIVATE;
 	ec->mtu = (_config) ? _config.mtu : ZT_DEFAULT_MTU;
 	ec->dhcp = 0;
 	ec->bridge = _config.isActiveBridge(RR->identity.address()) ? 1 : 0;
 	ec->broadcastEnabled = (_config) ? (_config.enableBroadcast() ? 1 : 0) : 0;
-	ec->portError = _portError;
+	ec->portError = applyingPort ? 0 : _portError;
 	ec->netconfRevision = (_config) ? (unsigned long)_config.revision : 0;
 
 	ec->assignedAddressCount = 0;

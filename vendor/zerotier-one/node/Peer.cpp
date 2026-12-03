@@ -118,6 +118,7 @@ void Peer::received(
 				if (_paths[i].p) {
 					if (_paths[i].p == path) {
 						_paths[i].lr = now;
+						_paths[i].received = now;
 						havePath = true;
 						break;
 					}
@@ -170,6 +171,7 @@ void Peer::received(
 				if (replacePath != ZT_MAX_PEER_NETWORK_PATHS) {
 					RR->t->peerLearnedNewPath(tPtr, networkId, *this, path, packetId);
 					_paths[replacePath].lr = now;
+					_paths[replacePath].received = now;
 					_paths[replacePath].p = path;
 					_paths[replacePath].priority = 1;
 					Mutex::Lock _l(_bond_m);
@@ -651,11 +653,14 @@ void Peer::clusterRedirect(void* tPtr, const SharedPtr<Path>& originatingPath, c
 
 		// New priority is higher than the priority of the originating path (if known)
 		long newPriority = 1;
+		int64_t lastReceive = 0;
 		for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 			if (_paths[i].p) {
 				if (_paths[i].p == originatingPath) {
 					newPriority = _paths[i].priority;
-					break;
+				}
+				if (_paths[i].p == np) {
+					lastReceive = _paths[i].received;
 				}
 			}
 			else {
@@ -679,11 +684,13 @@ void Peer::clusterRedirect(void* tPtr, const SharedPtr<Path>& originatingPath, c
 		}
 		if (j < ZT_MAX_PEER_NETWORK_PATHS) {
 			_paths[j].lr = now;
+			_paths[j].received = lastReceive;
 			_paths[j].p = np;
 			_paths[j].priority = newPriority;
 			++j;
 			while (j < ZT_MAX_PEER_NETWORK_PATHS) {
 				_paths[j].lr = 0;
+				_paths[j].received = 0;
 				_paths[j].p.zero();
 				_paths[j].priority = 1;
 				++j;

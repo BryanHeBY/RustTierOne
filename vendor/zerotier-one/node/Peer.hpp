@@ -277,15 +277,21 @@ class Peer {
 	/**
 	 * @return All known paths and their last receive times for this peer
 	 */
-	inline std::vector<std::pair<SharedPtr<Path>, int64_t>> paths() const
+	struct PathSnapshot {
+		SharedPtr<Path> path;
+		int64_t lastReceive;
+		int64_t selectionTime;
+	};
+
+	inline std::vector<PathSnapshot> paths() const
 	{
-		std::vector<std::pair<SharedPtr<Path>, int64_t>> pp;
+		std::vector<PathSnapshot> pp;
 		Mutex::Lock _l(_paths_m);
 		for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 			if (! _paths[i].p) {
 				break;
 			}
-			pp.emplace_back(_paths[i].p, _paths[i].lr);
+			pp.push_back({ _paths[i].p, _paths[i].received, _paths[i].lr });
 		}
 		return pp;
 	}
@@ -672,7 +678,8 @@ class Peer {
 		_PeerPath() : lr(0), p(), priority(1)
 		{
 		}
-		int64_t lr;	  // time of last valid ZeroTier packet
+		int64_t lr;	  // freshness for path selection, also updated by redirect or reprobe
+		int64_t received = 0;   // last packet from this peer on this path
 		SharedPtr<Path> p;
 		long priority;	 // >= 1, higher is better
 	};

@@ -22,8 +22,10 @@
 #include "RuntimeEnvironment.hpp"
 #include "SelfAwareness.hpp"
 
+#include <memory>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unordered_map>
 #include <vector>
 
 // Bit mask for "expecting reply" hash
@@ -314,8 +316,21 @@ class Node : public NetworkController::Sender {
   private:
 	void _destroyRuntimeComponents();
 	void _fillPeer(const SharedPtr<Peer>& peer, ZT_Peer* output) const;
-	// Serialize membership changes for the same ID, including port callbacks.
-	Mutex _networkLifecycle[64];
+	class MembershipOperation {
+	  public:
+		MembershipOperation(Node& node, uint64_t id);
+		~MembershipOperation();
+
+	  private:
+		MembershipOperation(const MembershipOperation&) = delete;
+		MembershipOperation& operator=(const MembershipOperation&) = delete;
+		Node& _node;
+		const uint64_t _id;
+		std::shared_ptr<Mutex> _gate;
+	};
+	std::shared_ptr<Mutex> _membershipGate(uint64_t id);
+	Mutex _membershipGatesLock;
+	std::unordered_map<uint64_t, std::shared_ptr<Mutex>> _membershipGates;
 
   public:
 	RuntimeEnvironment _RR;

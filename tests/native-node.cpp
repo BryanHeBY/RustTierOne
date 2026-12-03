@@ -5,6 +5,7 @@
 #include "node/Topology.hpp"
 
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -24,6 +25,7 @@ struct Host {
 	std::string peerState;
 	unsigned int frames = 0;
 	bool holdPortUp = false;
+	int nextPortError = 0;
 	bool portUpEntered = false;
 	bool leaveStarted = false;
 	std::mutex portMutex;
@@ -69,19 +71,21 @@ struct Host {
 	{
 		auto& host = *static_cast<Host*>(user);
 		std::unique_lock<std::mutex> lock(host.portMutex);
-		if (operation == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP && host.holdPortUp) {
+		if (operation == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP && host.holdPortUp && ! host.portUpEntered) {
 			host.portUpEntered = true;
 			host.portChanged.notify_all();
 			host.portChanged.wait(lock, [&] { return ! host.holdPortUp; });
 		}
 		if (operation == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP || operation == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE) {
 			auto* current = ZT_Node_networkConfig(node, id);
-			assert(current && current->status == config->status);
+			assert(current && (current->status == config->status || (current->portError && ! config->portError)));
 			ZT_Node_freeQueryResult(node, current);
 		}
 		host.portEvents.push_back(operation);
 		host.portChanged.notify_all();
-		return 0;
+		const int error = host.nextPortError;
+		host.nextPortError = 0;
+		return error;
 	}
 	static void frame(ZT_Node*, void* user, void*, uint64_t, void**, uint64_t, uint64_t, unsigned int, unsigned int, const void*, unsigned int)
 	{
@@ -95,6 +99,7 @@ struct Host {
 		callbacks.stateGetFunction = load;
 		callbacks.statePutFunction = save;
 		callbacks.eventCallback = event;
+		callbacks.wirePacketSendFunction = [](ZT_Node*, void*, void*, int64_t, const sockaddr_storage*, const void*, unsigned int, unsigned int) { return 0; };
 		callbacks.virtualNetworkConfigFunction = configurePort;
 		callbacks.virtualNetworkFrameFunction = frame;
 		return ZT_Node_new(node, &config, this, nullptr, &callbacks, 1000);
@@ -272,6 +277,13 @@ void leaveWaitsForThePortUpCallback()
 		std::unique_lock<std::mutex> lock(host.portMutex);
 		assert(host.portChanged.wait_for(lock, std::chrono::seconds(2), [&] { return host.portUpEntered; }));
 	}
+	// Both IDs collided with the earlier striped membership locks.
+	std::thread independent([&] { assert(ZT_Node_join(raw, id + 64, nullptr, nullptr) == ZT_RESULT_OK); });
+	{
+		std::unique_lock<std::mutex> lock(host.portMutex);
+		assert(host.portChanged.wait_for(lock, std::chrono::seconds(2), [&] { return host.portEvents.size() == 1; }));
+	}
+	independent.join();
 	std::thread leave([&] {
 		{
 			std::lock_guard<std::mutex> lock(host.portMutex);
@@ -283,16 +295,72 @@ void leaveWaitsForThePortUpCallback()
 	{
 		std::unique_lock<std::mutex> lock(host.portMutex);
 		assert(host.portChanged.wait_for(lock, std::chrono::seconds(2), [&] { return host.leaveStarted; }));
-		assert(! host.portChanged.wait_for(lock, std::chrono::milliseconds(100), [&] { return ! host.portEvents.empty(); }));
+		assert(! host.portChanged.wait_for(lock, std::chrono::milliseconds(100), [&] { return host.portEvents.size() != 1; }));
 		host.holdPortUp = false;
 		host.portChanged.notify_all();
 	}
 	join.join();
 	leave.join();
 	const std::vector<ZT_VirtualNetworkConfigOperation> events {
+		ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP,
 		ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP, ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY
 	};
 	assert(host.portEvents == events);
+	ZT_Node_delete(raw);
+}
+
+void retriesPortErrorWithoutResavingConfiguration()
+{
+	constexpr uint64_t id = 0x123456789a000005;
+	Host host;
+	ZT_Node* raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	assert(node->join(id, nullptr, nullptr) == ZT_RESULT_OK);
+	{
+		const auto network = node->network(id);
+		ZeroTier::NetworkConfig config;
+		config.networkId = id;
+		config.issuedTo = node->RR->identity.address();
+		config.type = ZT_NETWORK_TYPE_PUBLIC;
+		config.revision = 1;
+		host.nextPortError = EAGAIN;
+		assert(network->setConfiguration(nullptr, config, true) == 2);
+		assert(network->status() == ZT_NETWORK_STATUS_PORT_ERROR);
+		const auto writes = host.networkWrites;
+		assert(network->setConfiguration(nullptr, config, true) == 2);
+		assert(network->status() == ZT_NETWORK_STATUS_OK && network->frameAuthorization().valid());
+		assert(host.networkWrites == writes && host.portEvents.size() == 3);
+	}
+	ZT_Node_delete(raw);
+}
+
+void redirectAndReprobePreserveReceiveHistory()
+{
+	Host host;
+	ZT_Node* raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	{
+		auto* topology = node->RR->topology;
+		ZeroTier::Identity remote;
+		remote.generate();
+		auto peer = topology->addPeer(nullptr, ZeroTier::SharedPtr<ZeroTier::Peer>(new ZeroTier::Peer(node->RR, node->RR->identity, remote)));
+		const auto origin = topology->getPath(1, ZeroTier::InetAddress("192.0.2.8/9993"));
+		const ZeroTier::InetAddress address("192.0.2.9/9993");
+		const auto path = topology->getPath(1, address);
+		peer->clusterRedirect(nullptr, origin, address, node->now());
+		const auto lastReceive = [&] {
+			ZT_Peer snapshot{};
+			assert(ZT_RustTier_queryPeer(raw, remote.address().toInt(), &snapshot) == ZT_RESULT_OK && snapshot.pathCount == 1);
+			return snapshot.paths[0].lastReceive;
+		};
+		assert(lastReceive() == 0);
+		peer->received(nullptr, path, 0, 42, 0, ZeroTier::Packet::VERB_OK, 7, ZeroTier::Packet::VERB_HELLO, false, 0, ZT_QOS_NO_FLOW);
+		assert(lastReceive() == 1000);
+		peer->resetWithinScope(nullptr, address.ipScope(), AF_INET, 1600);
+		assert(lastReceive() == 1000);
+	}
 	ZT_Node_delete(raw);
 }
 
@@ -366,5 +434,7 @@ int main()
 	leaveReturnsHostPointer();
 	leaveWaitsForThePortUpCallback();
 	configurationFailureKeepsAuthorizationAndCanBeRetried();
+	retriesPortErrorWithoutResavingConfiguration();
+	redirectAndReprobePreserveReceiveHistory();
 	networkMetricsFollowTheLastActiveMember();
 }

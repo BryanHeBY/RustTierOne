@@ -449,8 +449,10 @@ class Network {
 	enum NetconfFailure { NETCONF_FAILURE_NONE, NETCONF_FAILURE_ACCESS_DENIED, NETCONF_FAILURE_NOT_FOUND, NETCONF_FAILURE_AUTHENTICATION_REQUIRED };
 	static std::string_view _failureMarker(NetconfFailure failure);
 	void _setNetconfFailure(void* tPtr, NetconfFailure failure);   // assumes _lock is locked
-	ZT_VirtualNetworkStatus _status() const;
-	void _externalConfig(ZT_VirtualNetworkConfig* ec) const;   // assumes _lock is locked
+	ZT_VirtualNetworkStatus _status(bool applyingPort = false) const;
+	void _externalConfig(ZT_VirtualNetworkConfig* ec, bool applyingPort = false) const;   // assumes _lock is locked
+	void _applyPort(void* tPtr, ZT_VirtualNetworkConfigOperation operation, const ZT_VirtualNetworkConfig& config);
+	void _retryPort(void* tPtr, int64_t now);
 	bool _permitsFrames() const { return ! _destroyed && _status() == ZT_NETWORK_STATUS_OK; }
 	void _newFrameEpoch(bool authorized) { _frameEpoch->store(((_frameEpoch->load() + 2) & ~uint64_t(1)) | (authorized ? 1 : 0)); }
 	void _sendUpdatesToMembers(void* tPtr, const MulticastGroup* const newMulticastGroup);
@@ -468,6 +470,8 @@ class Network {
 	uint64_t _lastAnnouncedMulticastGroupsUpstream;
 	MAC _mac;	// local MAC address
 	bool _portInitialized;
+	bool _portUpPending = true;
+	int64_t _lastPortAttempt = 0;
 	const std::shared_ptr<std::atomic<uint64_t>> _frameEpoch = std::make_shared<std::atomic<uint64_t>>(0);
 
 	std::vector<MulticastGroup> _myMulticastGroups;					// multicast groups that we belong to (according to tap)

@@ -413,6 +413,7 @@ ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int
 
 			// Refresh network config or broadcast network updates to members as needed
 			for (std::vector<std::pair<SharedPtr<Network>, bool> >::const_iterator n(networkConfigNeeded.begin()); n != networkConfigNeeded.end(); ++n) {
+				n->first->_retryPort(tptr, now);
 				if (n->second) {
 					n->first->requestConfiguration(tptr);
 				}
@@ -463,9 +464,39 @@ ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int
 	return ZT_RESULT_OK;
 }
 
+std::shared_ptr<Mutex> Node::_membershipGate(uint64_t id)
+{
+	Mutex::Lock lock(_membershipGatesLock);
+	const auto existing = _membershipGates.find(id);
+	if (existing != _membershipGates.end()) {
+		return existing->second;
+	}
+	auto gate = std::make_shared<Mutex>();
+	_membershipGates.emplace(id, gate);
+	return gate;
+}
+
+Node::MembershipOperation::MembershipOperation(Node& node, uint64_t id)
+	: _node(node), _id(id), _gate(node._membershipGate(id))
+{
+	_gate->lock();
+}
+
+Node::MembershipOperation::~MembershipOperation()
+{
+	// No caller can acquire or retire the map reference while this check
+	// runs. A waiting caller has its own strong reference to the same gate.
+	Mutex::Lock lock(_node._membershipGatesLock);
+	_gate->unlock();
+	if (_gate.use_count() == 2) {
+		_node._membershipGates.erase(_id);
+	}
+	_gate.reset();
+}
+
 ZT_ResultCode Node::join(uint64_t nwid, void* uptr, void* tptr)
 {
-	Mutex::Lock lifecycle(_networkLifecycle[nwid % 64]);
+	MembershipOperation lifecycle(*this, nwid);
 	SharedPtr<Network> network;
 	{
 		Mutex::Lock lock(_networks_m);
@@ -481,7 +512,7 @@ ZT_ResultCode Node::join(uint64_t nwid, void* uptr, void* tptr)
 
 ZT_ResultCode Node::leave(uint64_t nwid, void** uptr, void* tptr)
 {
-	Mutex::Lock lifecycle(_networkLifecycle[nwid % 64]);
+	MembershipOperation lifecycle(*this, nwid);
 	if (uptr) {
 		*uptr = nullptr;
 	}
@@ -619,7 +650,7 @@ void Node::_fillPeer(const SharedPtr<Peer>& peer, ZT_Peer* p) const
 	const auto paths = peer->paths();
 	SharedPtr<Path> bestp(peer->getAppropriatePath(_now, false, ZT_QOS_NO_FLOW, false));
 	p->pathCount = 0;
-	for (const auto& [path, lastReceive] : paths) {
+	for (const auto& [path, lastReceive, selectionTime] : paths) {
 		if (path->valid()) {
 			memcpy(&(p->paths[p->pathCount].address), &(path->address()), sizeof(struct sockaddr_storage));
 			p->paths[p->pathCount].localSocket = path->localSocket();
@@ -627,7 +658,7 @@ void Node::_fillPeer(const SharedPtr<Peer>& peer, ZT_Peer* p) const
 			p->paths[p->pathCount].lastSend = path->lastOut();
 			p->paths[p->pathCount].lastReceive = lastReceive;
 			p->paths[p->pathCount].trustedPathId = RR->topology->getOutboundPathTrust(path->address());
-			p->paths[p->pathCount].expired = (_now - lastReceive) >= ZT_PEER_PATH_EXPIRATION;
+			p->paths[p->pathCount].expired = (_now - selectionTime) >= ZT_PEER_PATH_EXPIRATION;
 			p->paths[p->pathCount].preferred = (path == bestp) ? 1 : 0;
 			p->paths[p->pathCount].scope = path->ipScope();
 			if (peer->bond()) {
