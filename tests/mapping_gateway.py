@@ -21,16 +21,21 @@ ACTIONS = {
     "GetGenericPortMappingEntry": ("NewPortMappingIndex",),
     "GetExternalIPAddress": (),
 }
-SCHEMA = "<scpd><actionList>" + "".join(
-    f"<action><name>{action}</name><argumentList>"
-    + "".join(f"<argument><name>{arg}</name><direction>in</direction></argument>" for arg in args)
-    + "</argumentList></action>"
-    for action, args in ACTIONS.items()
-) + "</actionList></scpd>"
+
+def schema(specific_lookup):
+    actions = dict(ACTIONS)
+    if specific_lookup:
+        actions["GetSpecificPortMappingEntry"] = ("NewRemoteHost", "NewExternalPort", "NewProtocol")
+    return "<scpd><actionList>" + "".join(
+        f"<action><name>{action}</name><argumentList>"
+        + "".join(f"<argument><name>{arg}</name><direction>in</direction></argument>" for arg in args)
+        + "</argumentList></action>"
+        for action, args in actions.items()
+    ) + "</actionList></scpd>"
 
 
 def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=None, commit_delays=(),
-          mappings=None, slow_queries=None, queried=None):
+          mappings=None, slow_queries=None, queried=None, specific_lookup=False, stall_specific=None):
     requests = []
     if protocol == "nat-pmp":
         receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -65,7 +70,7 @@ def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=N
                 self.wfile.write(payload)
 
             def do_GET(self):
-                files = {"/device": DEVICE, "/schema": SCHEMA}
+                files = {"/device": DEVICE, "/schema": schema(specific_lookup)}
                 if self.path in files:
                     self.reply(files[self.path])
                 else:
@@ -118,6 +123,20 @@ def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=N
                         return
                     response = "".join(f"<{key}>{entries[index][key] or ''}</{key}>"
                                        for key in ACTIONS["AddPortMapping"])
+                elif action == "GetSpecificPortMappingEntry" and specific_lookup:
+                    port = int(values["NewExternalPort"])
+                    requests.append(("lookup", port))
+                    if stall_specific is not None and stall_specific.is_set():
+                        Event().wait(1.5)
+                        self.close_connection = True
+                        return
+                    if port not in mappings:
+                        self.reply("<Envelope><Body><Fault><detail><UPnPError><errorCode>714</errorCode>"
+                                   "<errorDescription>NoSuchEntryInArray</errorDescription>"
+                                   "</UPnPError></detail></Fault></Body></Envelope>", 500)
+                        return
+                    response = "".join(f"<{key}>{mappings[port][key] or ''}</{key}>"
+                                       for key in ACTIONS["AddPortMapping"][3:])
                 elif action == "DeletePortMapping" and values.get("NewProtocol") == "UDP":
                     requests.append((None, None, int(values["NewExternalPort"]), 0))
                     mappings.pop(int(values["NewExternalPort"]), None)

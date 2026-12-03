@@ -8,19 +8,23 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use igd_next::PortMappingEntry;
 use igd_next::aio::Gateway;
 use igd_next::aio::tokio::{Tokio, search_gateway};
 use igd_next::{
     AddAnyPortError, AddPortError, GatewayIpVersion, PortMappingProtocol, SearchOptions,
 };
-use igd_next::{GetGenericPortMappingEntryError, PortMappingEntry};
 use rusttier::NodeId;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
+
+mod lookup;
+use lookup::find_ports;
 
 const REQUESTED_LEASE: u32 = 600;
 const RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -128,29 +132,38 @@ async fn run_target(
     let mut pending_permanent = None;
     let mut next_renewal = Instant::now();
     let mut next_recovery = next_renewal + RECOVERY_INTERVAL;
+    let mut recovery_cursor = 0;
     let mut recovery = JoinSet::new();
     loop {
-        let recover = lease.as_ref().is_some_and(|lease| {
-            matches!(lease.protocol, ProtocolLease::NatPmp(_)) && journal.has_requests()
-        });
+        let recover = lease.is_some() && journal.has_requests();
         tokio::select! {
             biased;
             _ = requested.changed() => break,
             _ = tokio::time::sleep_until(next_renewal) => {}
             _ = tokio::time::sleep_until(next_recovery), if recover => {
                 if recovery.is_empty() {
+                    let gateway = lease.as_ref().and_then(Lease::upnp_gateway).cloned();
                     let target = target.clone();
-                    recovery.spawn(async move { discover_upnp(&target).await });
+                    recovery.spawn(async move {
+                        match gateway {
+                            Some(gateway) => Some(gateway),
+                            None => discover_upnp(&target).await,
+                        }
+                    });
                 }
                 next_recovery = Instant::now() + RECOVERY_INTERVAL;
                 continue;
             }
             result = recovery.join_next(), if !recovery.is_empty() => {
                 if recover && let Some(Ok(Some(gateway))) = result {
+                    let active = lease.as_ref().and_then(|lease| {
+                        lease.upnp_gateway().filter(|current| *current == &gateway)
+                            .map(|_| lease.address.port())
+                    });
                     tokio::select! {
                         biased;
                         _ = requested.changed() => break,
-                        _ = recover_permanent(&gateway, journal) => {}
+                        _ = recover_permanent(&gateway, journal, active, &mut recovery_cursor) => {}
                     }
                 }
                 continue;
@@ -278,33 +291,6 @@ fn unix_seconds() -> u64 {
         .as_secs()
 }
 
-// Confirm absence only after reaching the end of the gateway's table. Entries
-// found before a timeout are usable without querying unrelated ports.
-async fn find_ports(
-    gateway: &Gateway<Tokio>,
-    ports: &HashSet<u16>,
-    found: &mut HashMap<u16, PortMappingEntry>,
-) -> bool {
-    for index in 0..1024 {
-        match gateway.get_generic_port_mapping_entry(index).await {
-            Ok(entry)
-                if entry.remote_host.is_empty()
-                    && entry.protocol == PortMappingProtocol::UDP
-                    && ports.contains(&entry.external_port) =>
-            {
-                found.insert(entry.external_port, entry);
-                if found.len() == ports.len() {
-                    return true;
-                }
-            }
-            Ok(_) => {}
-            Err(GetGenericPortMappingEntryError::SpecifiedArrayIndexInvalid) => return true,
-            Err(_) => return false,
-        }
-    }
-    false
-}
-
 #[derive(PartialEq, Eq)]
 enum Removal {
     Removed,
@@ -340,26 +326,52 @@ async fn remove_owned(
     }
 }
 
+#[derive(Default)]
+struct JournalEntries {
+    main: Vec<PermanentMapping>,
+    overflow: Vec<PermanentMapping>,
+}
+
 struct Journal {
     path: PathBuf,
-    pending: Option<Vec<PermanentMapping>>,
-    writer: Option<JoinHandle<io::Result<Vec<PermanentMapping>>>>,
+    overflow_directory: PathBuf,
+    selected: Option<PathBuf>,
+    entries: Option<JournalEntries>,
+    writer: Option<JoinHandle<io::Result<JournalEntries>>>,
+}
+
+fn gateway_filename(addr: SocketAddr, control: &str, service: &str) -> String {
+    // Hash an unambiguous tuple so router-supplied URLs never become path components.
+    let mut hash = Sha256::new();
+    let address = addr.to_string();
+    hash.update((address.len() as u64).to_le_bytes());
+    hash.update(address.as_bytes());
+    hash.update((control.len() as u64).to_le_bytes());
+    hash.update(control.as_bytes());
+    hash.update(service.as_bytes());
+    format!("{:x}.json", hash.finalize())
 }
 
 impl Journal {
     async fn load(path: PathBuf) -> Self {
         let input = path.clone();
-        let pending = tokio::task::spawn_blocking(move || read_journal(&input))
+        let entries = tokio::task::spawn_blocking(move || read_journal(&input))
             .await
             .map_err(io::Error::other)
             .and_then(|result| result)
             .inspect_err(|error| {
-                eprintln!("rusttier-one could not read the UPnP recovery journal: {error}")
+                eprintln!("rusttier-one could not read the UPnP recovery journal: {error}");
             })
-            .ok();
+            .ok()
+            .map(|main| JournalEntries {
+                main,
+                ..JournalEntries::default()
+            });
         Self {
+            overflow_directory: path.with_extension("d"),
             path,
-            pending,
+            selected: None,
+            entries,
             writer: None,
         }
     }
@@ -368,55 +380,139 @@ impl Journal {
         if let Some(writer) = &mut self.writer {
             let saved = writer.await.map_err(io::Error::other);
             self.writer = None;
-            self.pending = Some(saved??);
+            self.entries = Some(saved??);
         }
         Ok(())
     }
 
+    async fn select_gateway(&mut self, gateway: &Gateway<Tokio>) -> io::Result<bool> {
+        self.settle().await?;
+        let path = self.overflow_directory.join(gateway_filename(
+            gateway.addr,
+            &gateway.control_url,
+            &gateway.service_type,
+        ));
+        if self.selected.as_ref() == Some(&path) {
+            return Ok(false);
+        }
+        let input = path.clone();
+        let overflow = tokio::task::spawn_blocking(move || read_journal(&input))
+            .await
+            .map_err(io::Error::other)??;
+        if overflow.iter().any(|entry| !entry.matches_gateway(gateway)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "UPnP journal belongs to a different gateway",
+            ));
+        }
+        let state = self
+            .entries
+            .as_mut()
+            .ok_or_else(|| io::Error::other("invalid UPnP recovery journal"))?;
+        state.overflow = overflow;
+        self.selected = Some(path);
+        Ok(true)
+    }
+
     fn has_requests(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|pending| !pending.is_empty())
+        self.entries.as_ref().is_some_and(|entries| {
+            !entries.main.is_empty()
+                || !entries.overflow.is_empty()
+                || self.overflow_directory.is_dir()
+        })
+    }
+
+    fn pending(&self) -> impl Iterator<Item = &PermanentMapping> {
+        self.entries
+            .iter()
+            .flat_map(|entries| entries.main.iter().chain(&entries.overflow))
     }
 
     async fn change(&mut self, update: impl FnOnce(&mut Vec<PermanentMapping>)) -> io::Result<()> {
         self.settle().await?;
-        let mut pending = self
-            .pending
-            .clone()
+        let entries = self
+            .entries
+            .as_ref()
             .ok_or_else(|| io::Error::other("invalid UPnP recovery journal"))?;
+        let mut pending = entries.main.clone();
+        for overflow in &entries.overflow {
+            pending.retain(|entry| !entry.same_request(overflow));
+            pending.push(overflow.clone());
+        }
         update(&mut pending);
-        let mut per_gateway = HashMap::new();
-        if pending.len() > MAX_JOURNAL_REQUESTS
-            || pending.iter().any(|entry| {
-                let count = per_gateway
-                    .entry((
-                        entry.gateway,
-                        entry.control.as_str(),
-                        entry.service.as_str(),
-                    ))
-                    .or_insert(0);
-                *count += 1;
-                *count > MAX_GATEWAY_REQUESTS
+        let selected = self
+            .selected
+            .clone()
+            .ok_or_else(|| io::Error::other("UPnP journal gateway is not selected"))?;
+        let matches_gateway = |entry: &PermanentMapping| {
+            selected.file_name().is_some_and(|name| {
+                name == std::ffi::OsStr::new(&gateway_filename(
+                    entry.gateway,
+                    &entry.control,
+                    &entry.service,
+                ))
             })
+        };
+        if pending
+            .iter()
+            .filter(|entry| matches_gateway(entry))
+            .count()
+            > MAX_GATEWAY_REQUESTS
         {
             return Err(io::Error::other(
-                "too many unconfirmed permanent UPnP mappings",
+                "too many unconfirmed permanent UPnP mappings for this gateway",
             ));
         }
-        if self.pending.as_ref() == Some(&pending) {
+        let mut overflow = Vec::new();
+        // Keep the old journal format while it fits. When it is full, persist
+        // only this gateway's partition separately and keep all older records.
+        if !entries.overflow.is_empty()
+            || pending.len() > MAX_JOURNAL_REQUESTS
+            || serde_json::to_vec(&pending)
+                .map_err(io::Error::other)?
+                .len() as u64
+                > MAX_JOURNAL_BYTES
+        {
+            pending.retain(|entry| {
+                if matches_gateway(entry) {
+                    overflow.push(entry.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let write_main = pending != entries.main;
+        let write_overflow = overflow != entries.overflow;
+        if !write_main && !write_overflow {
             return Ok(());
         }
         let path = self.path.clone();
-        // Retain this job if discovery is canceled during the disk write.
-        // Subsequent mutations wait for it before preparing another record.
+        let directory = self.overflow_directory.clone();
+        // Retain this job across cancellation. Publish the partition before
+        // dropping its copies from the old file.
         self.writer = Some(tokio::task::spawn_blocking(move || {
-            let data = serde_json::to_vec(&pending).map_err(io::Error::other)?;
-            if data.len() as u64 > MAX_JOURNAL_BYTES {
-                return Err(io::Error::other("UPnP recovery journal exceeds 128 KiB"));
+            if write_overflow && !overflow.is_empty() {
+                crate::credentials::ensure_state_subdirectory(&directory)?;
+                write_journal(&selected, &overflow)?;
             }
-            crate::credentials::write_private(&path, &data)?;
-            Ok(pending)
+            if write_main {
+                write_journal(&path, &pending)?;
+            }
+            if write_overflow && overflow.is_empty() {
+                match std::fs::remove_file(&selected) {
+                    Ok(()) => std::fs::File::open(&directory)?.sync_all()?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                if std::fs::remove_dir(&directory).is_ok() {
+                    std::fs::File::open(directory.parent().unwrap())?.sync_all()?;
+                }
+            }
+            Ok(JournalEntries {
+                main: pending,
+                overflow,
+            })
         }));
         self.settle().await
     }
@@ -429,6 +525,14 @@ impl Journal {
             eprintln!("rusttier-one could not update the UPnP recovery journal: {error}");
         }
     }
+}
+
+fn write_journal(path: &Path, entries: &[PermanentMapping]) -> io::Result<()> {
+    let data = serde_json::to_vec(entries).map_err(io::Error::other)?;
+    if data.len() as u64 > MAX_JOURNAL_BYTES {
+        return Err(io::Error::other("UPnP recovery journal exceeds 128 KiB"));
+    }
+    crate::credentials::write_private(path, &data)
 }
 
 fn read_journal(path: &Path) -> io::Result<Vec<PermanentMapping>> {
@@ -459,11 +563,24 @@ fn read_journal(path: &Path) -> io::Result<Vec<PermanentMapping>> {
     serde_json::from_slice(&data).map_err(io::Error::other)
 }
 
-async fn recover_permanent(gateway: &Gateway<Tokio>, journal: &mut Journal) {
-    let saved = journal.pending.clone().unwrap_or_default();
-    let saved: Vec<_> = saved
-        .iter()
-        .filter(|mapping| mapping.matches_gateway(gateway))
+async fn recover_permanent(
+    gateway: &Gateway<Tokio>,
+    journal: &mut Journal,
+    active: Option<u16>,
+    cursor: &mut u32,
+) {
+    match journal.select_gateway(gateway).await {
+        Ok(true) => *cursor = 0,
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("rusttier-one could not load UPnP gateway history: {error}");
+            return;
+        }
+    }
+    let saved: Vec<_> = journal
+        .pending()
+        .filter(|mapping| mapping.matches_gateway(gateway) && Some(mapping.external) != active)
+        .cloned()
         .collect();
     if saved.is_empty() {
         return;
@@ -471,16 +588,20 @@ async fn recover_permanent(gateway: &Gateway<Tokio>, journal: &mut Journal) {
     let ports = saved.iter().map(|mapping| mapping.external).collect();
     let mut found = HashMap::new();
     let finished_search = matches!(
-        timeout(RELEASE_TIMEOUT, find_ports(gateway, &ports, &mut found)).await,
+        timeout(
+            RELEASE_TIMEOUT,
+            find_ports(gateway, &ports, &mut found, cursor)
+        )
+        .await,
         Ok(true)
     );
     let mut retired = Vec::new();
     let _ = timeout(RELEASE_TIMEOUT, async {
-        for mapping in saved {
+        for mapping in &saved {
             match remove_owned(
                 gateway,
-                found.get(&mapping.external),
-                finished_search,
+                found.get(&mapping.external).and_then(Option::as_ref),
+                finished_search || found.contains_key(&mapping.external),
                 mapping,
                 true,
             )
@@ -493,6 +614,9 @@ async fn recover_permanent(gateway: &Gateway<Tokio>, journal: &mut Journal) {
         }
     })
     .await;
+    if !retired.is_empty() {
+        *cursor = 0; // Deletions can shift the gateway's array indices.
+    }
     if !retired.is_empty()
         && let Err(error) = journal
             .change(|pending| pending.retain(|entry| !retired.contains(&entry)))
@@ -511,10 +635,10 @@ async fn cleanup_permanent(
     let removed = timeout(PERMANENT_CLEANUP_TIMEOUT, async {
         loop {
             let mut found = HashMap::new();
-            let complete = find_ports(gateway, &ports, &mut found).await;
+            let complete = find_ports(gateway, &ports, &mut found, &mut 0).await;
             match remove_owned(
                 gateway,
-                found.get(&mapping.external),
+                found.get(&mapping.external).and_then(Option::as_ref),
                 complete,
                 mapping,
                 true,
@@ -554,6 +678,10 @@ async fn add_permanent(
     journal: &mut Journal,
     in_flight: &mut Option<(Gateway<Tokio>, PermanentMapping)>,
 ) -> Option<PermanentMapping> {
+    if let Err(error) = journal.select_gateway(gateway).await {
+        eprintln!("rusttier-one could not load UPnP gateway history: {error}");
+        return None;
+    }
     for offset in 0..MAX_PORT_CANDIDATES {
         let external = target
             .local
@@ -648,6 +776,13 @@ async fn discover_pmp(target: &Target) -> Option<Lease> {
 }
 
 impl Lease {
+    fn upnp_gateway(&self) -> Option<&Gateway<Tokio>> {
+        match &self.protocol {
+            ProtocolLease::Upnp { gateway, .. } => Some(gateway),
+            ProtocolLease::NatPmp(_) => None,
+        }
+    }
+
     async fn discover(
         target: &Target,
         description: &str,
@@ -659,7 +794,7 @@ impl Lease {
             // the local DHCP address changed since the request was recorded.
             let (pmp, gateway) = tokio::join!(discover_pmp(target), discover_upnp(target));
             if let Some(gateway) = &gateway {
-                recover_permanent(gateway, journal).await;
+                recover_permanent(gateway, journal, None, &mut 0).await;
             }
             if pmp.is_some() {
                 return pmp;
@@ -781,11 +916,16 @@ impl Lease {
                     PermanentMapping::new(&gateway, target.local, self.address.port(), description)
                 });
                 let mut found = HashMap::new();
-                let complete =
-                    find_ports(&gateway, &HashSet::from([mapping.external]), &mut found).await;
+                let complete = find_ports(
+                    &gateway,
+                    &HashSet::from([mapping.external]),
+                    &mut found,
+                    &mut 0,
+                )
+                .await;
                 remove_owned(
                     &gateway,
-                    found.get(&mapping.external),
+                    found.get(&mapping.external).and_then(Option::as_ref),
                     complete,
                     &mapping,
                     lifetime == 0,

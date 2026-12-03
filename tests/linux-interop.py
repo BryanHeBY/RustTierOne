@@ -2116,11 +2116,12 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     }}
     """)
     hold_renewals = Event()
-    slow_queries, queried = Event(), Event()
+    slow_queries, queried, stall_specific = Event(), Event(), Event()
     igd_mappings = {}
     requests = mapping_gateway.start(cleanup, args.port_mapping, "10.249.20.1", external, public_port,
                                      hold_renewals=hold_renewals, commit_delays=(0, 0.8, 2.2), mappings=igd_mappings,
-                                     slow_queries=slow_queries, queried=queried)
+                                     slow_queries=slow_queries, queried=queried,
+                                     specific_lookup=args.port_mapping == "upnp", stall_specific=stall_specific)
     config = {"settings": {"secondaryPort": str(secondary), "tertiaryPort": str(tertiary),
                            "allowTcpFallbackRelay": False}}
     (rust.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
@@ -2171,6 +2172,9 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     run(*rust.prefix, "ip", "route", "add", "default", "via", "10.249.20.1")
     until("mapping restored after the gateway route returned", mapped)
 
+    if args.port_mapping == "upnp":
+        queried.clear()
+        stall_specific.set()
     code, _, _ = local_http(rust, "PUT", "/config/settings", {
         "portMappingEnabled": False, "allowSecondaryPort": False,
     })
@@ -2181,6 +2185,10 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
         and current["listeningOn"] == [f"{local}/{PORT}"]
     ))
     until("gateway received mapping removal on reload", lambda: requests.count(release) == 2)
+    if args.port_mapping == "upnp":
+        stall_specific.clear()
+        if not queried.is_set():
+            raise RuntimeError("a stalled specific mapping lookup did not fall back to enumeration")
     code, _, _ = local_http(rust, "PUT", "/config/settings", {
         "portMappingEnabled": True, "allowSecondaryPort": True, "secondaryPort": secondary + 2,
     })
@@ -2245,10 +2253,21 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
         if igd_mappings.get(public_port) != foreign or json.loads(journal_path.read_bytes()):
             raise RuntimeError("shutdown removed a mapping reassigned by the gateway administrator")
 
-        # The journal identifies the old target even when the host's address
-        # and the port mapping protocol both change on the next start.
         del igd_mappings[public_port]
         delayed = {**confirmed, "confirmed": False, "requested_at": int(time.time())}
+        old_port = public_port + 10
+        journal_path.write_text(json.dumps([{**delayed, "external": old_port}]))
+        queried.clear()
+        rust.start(cleanup, args.rusttier_one)
+        until("healthy UPnP mapping after the initial recovery check", lambda: queried.is_set() and mapped())
+        igd_mappings[old_port] = {**original, "NewExternalPort": str(old_port)}
+        until("late historical mapping removed alongside the healthy UPnP mapping",
+              lambda: old_port not in igd_mappings and public_port in igd_mappings and mapped(), seconds=30)
+        stop(rust.process)
+
+        # Recover a late mapping at the end of a slow table while NAT-PMP
+        # maintains the current endpoint after the DHCP address changes.
+        delayed["requested_at"] = int(time.time())
         journal_path.write_text(json.dumps([delayed]))
         run(*rust.prefix, "ip", "addr", "del", local + "/24", "dev", "node-rust")
         run(*rust.prefix, "ip", "addr", "add", "10.249.20.3/24", "dev", "node-rust")
@@ -2259,9 +2278,17 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
             rust.start(cleanup, args.rusttier_one)
             until("NAT-PMP and initial UPnP check after DHCP changed",
                   lambda: queried.is_set() and mapped())
+            foreign_entries = {port: {**foreign, "NewExternalPort": str(port)}
+                               for port in range(45000, 45008)}
+            igd_mappings.update(foreign_entries)
+            slow_queries.set()
             igd_mappings[public_port] = original
-            until("old UPnP mapping that appeared after the initial check",
-                  lambda: public_port not in igd_mappings and mapped(), seconds=30)
+            until("old UPnP mapping at the tail of the slow table",
+                  lambda: public_port not in igd_mappings and mapped(), seconds=45)
+            slow_queries.clear()
+            if igd_mappings != foreign_entries:
+                raise RuntimeError("historical recovery removed another owner's mapping")
+            igd_mappings.clear()
             if any(lifetime == 0 for _, _, lifetime in pmp_requests):
                 raise RuntimeError("recovering the old mapping interrupted NAT-PMP")
             stop(rust.process)
@@ -2276,13 +2303,18 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
             raise RuntimeError("absent history remained in the UPnP journal")
         stop(rust.process)
 
-        # A full journal for an unrelated gateway leaves quota for this one.
-        other_gateway = [{**legacy, "gateway": "10.249.21.1:12345", "external": 44000 + index,
+        # Four unrelated gateways can fill the legacy journal while the
+        # current gateway still has a separate recoverable partition.
+        other_gateway = [{**legacy, "gateway": f"10.249.21.{gateway}:12345", "external": 44000 + index,
                           "confirmed": False, "requested_at": 0}
-                         for index in range(64)]
+                         for gateway in range(1, 5) for index in range(64)]
         journal_path.write_text(json.dumps(other_gateway))
         rust.start(cleanup, args.rusttier_one)
         until("an UPnP allocation with a different gateway's journal full", mapped)
+        partition, = journal_path.with_suffix(".d").glob("*.json")
+        entry, = json.loads(partition.read_bytes())
+        if not entry["confirmed"] or entry["external"] != public_port:
+            raise RuntimeError("the current gateway has no durable mapping record")
         active = igd_mappings[public_port]
         foreign_entries = {
             port: {**foreign, "NewExternalPort": str(port)}
@@ -2297,6 +2329,10 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
             raise RuntimeError("shutdown failed to retire the early match in the slow gateway table")
         if json.loads(journal_path.read_bytes()) != other_gateway:
             raise RuntimeError("shutdown changed journal entries belonging to the other gateway")
+        if partition.exists():
+            raise RuntimeError("shutdown did not retire the overflow journal")
+    if args.port_mapping == "upnp" and ("lookup", public_port) not in requests:
+        raise RuntimeError("the daemon did not query the specific UDP mapping")
     print("The gateway received mapping removal after a live settings change and after shutdown", flush=True)
 
 
@@ -4308,6 +4344,8 @@ def test_local_reload(rust, stock, peer_id, local, alias, remote, overlay):
     verify_wire_mtu(rust, stock, "node-rust", remote, overlay, "880")
 
     busy_port = "12993"
+    patch({"bind": [local]})
+    until("only the old source bound before the disjoint change", lambda: listening() == {original})
     hold = subprocess.Popen([*rust.prefix, sys.executable, "-c", """
 import signal, socket, sys
 address, port = sys.argv[1:]

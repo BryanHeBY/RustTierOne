@@ -457,17 +457,20 @@ impl Interfaces {
                     .chain(bindings.keys())
                     .any(|binding| binding.port == port && candidates.contains(&binding.site))
             };
-            if strict {
-                for port in ports.all() {
-                    if !would_listen(port)
-                        && let Some(error) = failures.remove(&port)
-                    {
-                        return Err(error);
-                    }
-                }
-            }
-            bindings.retain(|binding, _| ports.all().any(|port| port == binding.port));
+            let failed = strict
+                .then(|| {
+                    ports
+                        .all()
+                        .find(|port| !would_listen(*port) && failures.contains_key(port))
+                })
+                .flatten()
+                .and_then(|port| failures.remove(&port));
+            let active_ports = if failed.is_some() { self.ports } else { ports };
+            bindings.retain(|binding, _| active_ports.all().any(|port| port == binding.port));
             for (binding, socket) in staged {
+                if !active_ports.all().any(|port| port == binding.port) {
+                    continue;
+                }
                 let socket = Arc::new(socket);
                 let id = self.next_socket;
                 self.next_socket += 1;
@@ -478,6 +481,9 @@ impl Interfaces {
                     self.traffic.clone(),
                 ));
                 bindings.insert(binding, BoundSocket { id, socket, reader });
+            }
+            if let Some(error) = failed {
+                return Err(error);
             }
             if !bindings.keys().any(|binding| binding.port == ports.primary)
                 && let Some(error) = failures.remove(&ports.primary)
