@@ -61,8 +61,9 @@ enum Command {
     #[command(skip)]
     ApiPath(PathAndQuery),
     /// Show the node address, protocol version, and connectivity.
-    #[command(visible_alias = "status")]
     Info,
+    /// Show the node address, protocol version, and connectivity.
+    Status,
     /// Export a diagnostic report with node, network, peer and interface data.
     Dump {
         /// Destination file. Defaults to rusttier_dump.txt for text reports.
@@ -144,8 +145,15 @@ enum Command {
 }
 
 impl Command {
-    fn mutation_name(&self) -> Option<&'static str> {
+    fn legacy_name(&self) -> Option<&'static str> {
         match self {
+            Self::Info => Some("info"),
+            Self::Status => Some("status"),
+            Self::ListPeers => Some("listpeers"),
+            Self::Peers => Some("peers"),
+            Self::ListNetworks => Some("listnetworks"),
+            Self::Get { .. } => Some("get"),
+            Self::ListMoons => Some("listmoons"),
             Self::Join { .. } => Some("join"),
             Self::Leave { .. } => Some("leave"),
             Self::Set { .. } => Some("set"),
@@ -325,13 +333,12 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             output.as_deref(),
             options.json,
         )
-        .await
-        .map(|()| ExitCode::SUCCESS);
+        .await;
     }
 
     let (method, endpoint) = match &command {
         Command::ApiPath(path) => (Method::GET, path.to_string()),
-        Command::Info => (Method::GET, "/status".into()),
+        Command::Info | Command::Status => (Method::GET, "/status".into()),
         Command::Dump { .. } => unreachable!(),
         Command::ListPeers | Command::Peers => (Method::GET, "/peer".into()),
         Command::Peer { id } => (Method::GET, format!("/peer/{id}")),
@@ -376,15 +383,20 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         Bytes::new()
     };
     let request = builder.method(method).body(Full::new(payload))?;
-    let mutation = command.mutation_name();
-    let response = match (&command, mutation) {
+    let legacy_name = command.legacy_name();
+    let response = match (&command, legacy_name) {
         (Command::ApiPath(path), _) => return raw_api(&client, request, path).await,
         (Command::Bond(_) | Command::ListBonds, _) | (_, Some(_)) => {
+            let read_only = request.method() == Method::GET;
             let (status, body) = request_output(&client, request).await;
             if status != StatusCode::OK.as_u16() {
                 let mut out = io::stdout().lock();
-                if let Some(name) = mutation {
-                    write_status_failure(&mut out, name, status, &body)?;
+                if let Some(name) = legacy_name {
+                    if status == 0 && read_only {
+                        write_connection_failure(&mut out, &body)?;
+                    } else {
+                        write_status_failure(&mut out, name, status, &body)?;
+                    }
                 } else {
                     bond::print_failure(&mut out, &command, status, &body)?;
                 }
@@ -506,11 +518,28 @@ fn write_status_failure(
     writeln!(out)
 }
 
+fn write_connection_failure(out: &mut impl Write, body: &[u8]) -> io::Result<()> {
+    out.write_all(b"Error connecting to the ZeroTier service: ")?;
+    out.write_all(body)?;
+    writeln!(
+        out,
+        "\n\nPlease check that the service is running and that TCP port 9993 can be contacted via 127.0.0.1."
+    )
+}
+
 async fn request_output(client: &HttpClient, request: Request<Full<Bytes>>) -> (u16, Bytes) {
     let response = tokio::time::timeout(Duration::from_secs(10), async {
         let response = client.request(request).await.map_err(|error| {
             if error.is_connect() {
-                "connection failed (2)".to_owned()
+                let refused = std::iter::successors(error.source(), |&cause| cause.source())
+                    .filter_map(|cause| cause.downcast_ref::<io::Error>())
+                    .any(|cause| cause.kind() == io::ErrorKind::ConnectionRefused);
+                if refused {
+                    "connection failed"
+                } else {
+                    "connection failed (2)"
+                }
+                .to_owned()
             } else {
                 error.to_string()
             }
@@ -527,15 +556,6 @@ async fn request_output(client: &HttpClient, request: Request<Full<Bytes>>) -> (
         Ok(Err(error)) => (0, Bytes::from(error)),
         Err(_) => (0, Bytes::from_static(b"timed out")),
     }
-}
-
-async fn query(
-    client: &HttpClient,
-    request: Request<Full<Bytes>>,
-) -> Result<Value, Box<dyn Error>> {
-    Ok(serde_json::from_slice(
-        &response_bytes(client, request).await?,
-    )?)
 }
 
 async fn response_bytes(
@@ -583,7 +603,7 @@ fn print_response(
     }
 
     match command {
-        Command::Info => {
+        Command::Info | Command::Status => {
             let connectivity = if response["tcpFallbackActive"].as_bool() == Some(true) {
                 "TUNNELED"
             } else if response["online"].as_bool() == Some(true) {
@@ -751,7 +771,7 @@ fn print_peers(out: &mut impl Write, response: &Value, pretty: bool) -> io::Resu
     if pretty && any_tunneled {
         writeln!(
             out,
-            "TCP relay active. Check whether outbound UDP is blocked."
+            "NOTE: Currently tunneling through a TCP relay. Ensure that UDP is not blocked."
         )?;
     }
     Ok(())
@@ -958,7 +978,7 @@ mod tests {
                 .unwrap()
                 .eq(["123456789b", "-", "LEAF", "-1", "RELAY"])
         );
-        assert!(text.contains("TCP relay active."));
+        assert!(text.contains("NOTE: Currently tunneling through a TCP relay."));
     }
 
     #[test]

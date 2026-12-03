@@ -1622,7 +1622,9 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
         raise RuntimeError("the peer API did not report the tunnel")
     peer_output = rust.command("peers").stdout.splitlines()
     moon = next((line.split() for line in peer_output if line.startswith(f"{moon_id} ")), [])
-    if moon[4:5] != ["RELAY"] or not any(line.startswith("TCP relay active.") for line in peer_output):
+    stock_peer_output = run(*rust.prefix, stock.cli, f"-D{rust.home}", "peers").stdout.splitlines()
+    if (moon[4:5] != ["RELAY"] or not stock_peer_output[-1].startswith("NOTE: Currently tunneling through a TCP relay.")
+        or peer_output[-1] != stock_peer_output[-1]):
         raise RuntimeError("the peer table did not report the TCP relay")
     if relay.poll() is not None:
         raise RuntimeError("the upstream relay exited unexpectedly")
@@ -2871,6 +2873,8 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
             raise RuntimeError(f"{node.label} CLI did not report that bonding is disabled")
         check_cli_auth_discovery(node, (stock_cli, rust.cli), run(*native, "info").stdout)
         for command in (
+            ("info",), ("status",), ("listpeers",), ("peers",), ("listnetworks",),
+            ("get", network, "mtu"), ("listmoons",), ("bond", "list"), ("listbonds",),
             ("join", network), ("leave", network), ("set", network, "allowManaged=false"),
             ("orbit", moon_id, moon_id), ("deorbit", moon_id),
         ):
@@ -2879,7 +2883,21 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
             result = run(*rust_cli, *cli_args, check=False)
             if (original.returncode != 1 or not original.stdout.startswith(f"401 {command[0]} ")
                 or (result.returncode, result.stdout, result.stderr) != (1, original.stdout, "")):
-                raise RuntimeError(f"{node.label} {command[0]} CLI did not report the original rejected operation")
+                raise RuntimeError(f"{node.label} {command[0]} CLI differed on an authentication failure: "
+                                   f"stock={original.stdout!r}, RustTier={result.stdout!r} {result.stderr!r}")
+
+        # The daemon listens on PORT in these private namespaces. Port 1 has no listener.
+        for args in (("-p1", "info"), ("-p1", "status"), ("-p1", "listpeers"),
+                     ("-p1", "bond", "list"), ("-p1", "listbonds"),
+                     ("-p1", "dump"), ("-Tinvalid-fixture-token", "dump")):
+            original = run(*native, *args, check=False, cwd=node.home)
+            result = run(*rust_cli, *args, check=False, cwd=node.home)
+            if (original.returncode != 1 or not original.stdout.startswith("Error connecting to the ZeroTier service:")
+                or (result.returncode, result.stdout, result.stderr) != (1, original.stdout, "")):
+                raise RuntimeError(f"{node.label} {args[-1]} CLI differed on a connection error: "
+                                   f"stock={original.stdout!r}, RustTier={result.stdout!r} {result.stderr!r}")
+        if any((node.home / name).exists() for name in ("zerotier_dump.txt", "rusttier_dump.txt")):
+            raise RuntimeError(f"{node.label} CLI wrote a report after a failed request")
 
         peer_id = info[remote]["address"]
         path = until(f"{node.label} direct peer path", lambda: preferred_path(node, peer_id))

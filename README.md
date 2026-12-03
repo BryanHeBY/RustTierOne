@@ -360,7 +360,7 @@ Run with `--sso-template` and use the SSO-enabled original package as `--upstrea
 
 Use the same fixture with `--oidc-controller` to run the Rust daemon through HTTPS provider discovery, browser login with PKCE, controller authorization and token refresh. This scenario requires OpenSSL to issue a temporary test certificate and sign test tokens.
 
-Run it with `--cli-compat` to compare status, peer, network, and membership text across both CLIs and daemons. It also compares unbonded peer JSON fields and types, checks address queries and copied home token discovery, and confirms that both setting forms update real TAP addresses.
+Run it with `--cli-compat` to compare status, peer, network, and membership text across both CLIs and daemons. It also compares unbonded peer JSON fields and types, checks address queries and copied home token discovery, compares authentication and connection errors, and confirms that both setting forms update real TAP addresses.
 
 Run with `--adhoc` to exercise the controllerless IPv6 ad-hoc network on both clients. The test checks each client's 6plane address and ICMP traffic, opens TCP connections at both ends of the configured port range, and verifies that listeners on the adjacent ports are unreachable. Use `--underlay-family 6` to repeat the scenario over IPv6 UDP.
 

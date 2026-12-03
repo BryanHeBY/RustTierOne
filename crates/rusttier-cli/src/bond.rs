@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use serde_json::Value;
 
-use crate::{BondCommand, Command, field, write_status_failure};
+use crate::{BondCommand, Command, field, write_connection_failure, write_status_failure};
 
 pub fn print_failure(
     out: &mut impl Write,
@@ -23,12 +23,7 @@ pub fn print_failure(
         Command::Bond(BondCommand::List | BondCommand::Show { .. }) | Command::ListBonds
             if status == 0 =>
         {
-            write!(out, "Error connecting to the ZeroTier service: ")?;
-            out.write_all(body)?;
-            return writeln!(
-                out,
-                "\n\nPlease check that the service is running and that TCP port 9993 can be contacted via 127.0.0.1."
-            );
+            return write_connection_failure(out, body);
         }
         _ => {
             let name = if matches!(command, Command::ListBonds) {

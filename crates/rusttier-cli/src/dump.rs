@@ -5,15 +5,15 @@ use std::net::{SocketAddr, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::time::Duration;
+use std::process::ExitCode;
 
 use getifaddrs::{AddressFamily, InterfaceFlags, Interfaces};
 use http_body_util::Full;
-use hyper::Request;
 use hyper::header::HeaderValue;
+use hyper::{Request, StatusCode};
 use serde_json::{Value, json};
 
-use crate::{HttpClient, query};
+use crate::{HttpClient, request_output, write_connection_failure};
 
 pub async fn export(
     client: &HttpClient,
@@ -22,17 +22,34 @@ pub async fn export(
     state_dir: &Path,
     output: Option<&Path>,
     json_output: bool,
-) -> Result<(), Box<dyn Error>> {
-    let get = |endpoint| async move {
-        let request = Request::get(format!("http://{address}{endpoint}"))
+) -> Result<ExitCode, Box<dyn Error>> {
+    let request = |endpoint| {
+        Request::get(format!("http://{address}{endpoint}"))
             .header("x-zt1-auth", auth)
-            .body(Full::default())?;
-        query(client, request).await
+            .body(Full::default())
     };
-    let (mut status, networks, peers) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::try_join!(get("/status"), get("/network"), get("/peer"))
-    })
-    .await??;
+    let get = |request| async move {
+        let (status, body) = request_output(client, request).await;
+        if status == StatusCode::OK.as_u16() {
+            Ok(body)
+        } else {
+            Err(body)
+        }
+    };
+    let (status, networks, peers) = match tokio::try_join!(
+        get(request("/status")?),
+        get(request("/network")?),
+        get(request("/peer")?),
+    ) {
+        Ok(responses) => responses,
+        Err(body) => {
+            write_connection_failure(&mut io::stdout().lock(), &body)?;
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let mut status: Value = serde_json::from_slice(&status)?;
+    let networks: Value = serde_json::from_slice(&networks)?;
+    let peers: Value = serde_json::from_slice(&peers)?;
     redact_vault_token(&mut status, "/config/settings/vault");
     let config_path = state_dir.join("local.conf");
     let config = match fs::read_to_string(&config_path) {
@@ -74,7 +91,7 @@ pub async fn export(
     } else {
         write_report(&mut io::stdout().lock(), &report, json_output)?;
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn redact_vault_token(value: &mut Value, path: &str) -> bool {
