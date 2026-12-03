@@ -102,10 +102,12 @@ def cli(home, *args):
 
 
 @contextmanager
-def daemon(home, *, failure=None, token=TOKEN, vault_path=PATH.removeprefix("/v1/")):
+def daemon(home, *, failure=None, token=TOKEN, vault_path=PATH.removeprefix("/v1/"), pin_address=True):
     env = {**os.environ, "VAULT_TOKEN": token}
     for name in ("VAULT_ADDR", "VAULT_PATH"):
         env.pop(name, None)
+    if token and pin_address:
+        env["VAULT_ADDR"] = json.loads((home / "local.conf").read_text())["settings"]["vault"]["vaultURL"]
     if vault_path is not None:
         env["VAULT_PATH"] = vault_path
     env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
@@ -253,6 +255,8 @@ def test(root, vault):
 
     with daemon(home, token="", vault_path=None):
         assert_identity(home, identity)
+    with daemon(home, token=CONFIG_TOKEN, vault_path=None, pin_address=False):
+        assert_identity(home, identity)
     vault.reject_read = True
     with daemon(home, failure="Vault identity read returned"):
         pass
@@ -277,6 +281,9 @@ def test(root, vault):
     configure(new, vault.server_port)
     (new / "identity.secret").touch()
     vault.record = None
+    with daemon(new, failure="invalid ZeroTier private identity"):
+        pass
+    (new / "identity.secret").unlink()
     with daemon(new):
         if vault.record is None or vault.writes != 2:
             raise RuntimeError("first startup did not create a complete Vault identity")
@@ -377,6 +384,16 @@ def test_openbao(root, binary):
             assert_identity(fresh, cubbyhole)
             if set(cubbyhole) != {"secret", "public"} or (fresh / "identity.secret").exists():
                 raise RuntimeError("first startup did not store the complete cubbyhole identity")
+        with daemon(fresh, vault_path=None):
+            assert_identity(fresh, cubbyhole)
+        api("/v1/sys/policies/acl/rusttier-cubbyhole", {
+            "policy": 'path "cubbyhole/*" { capabilities = ["create", "read", "update"] }',
+        })
+        rotated = api("/v1/auth/token/create", {
+            "policies": ["rusttier-cubbyhole"], "ttl": "5m",
+        })["auth"]["client_token"]
+        with daemon(fresh, token=rotated, vault_path=None, failure="Vault identity record is missing for an initialized node"):
+            pass
         with daemon(fresh, vault_path=None):
             assert_identity(fresh, cubbyhole)
     print("OpenBao KV v1 migration, read-only fallback and restart, and default cubbyhole startup passed")

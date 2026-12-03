@@ -1,6 +1,8 @@
 //! Store node identities in Vault and reconcile remote keys with the local state directory.
 
-use std::io;
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +15,7 @@ use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 const DEFAULT_PATH: &str = "cubbyhole/zerotier";
+const IDENTITY_PIN: &str = "identity.vault.public";
 const MAX_READ: usize = 16 * 1024;
 // Node.cpp reads the private identity into a 2048-byte buffer including its terminator.
 const MAX_LOCAL_IDENTITY_LEN: usize = 2047;
@@ -42,17 +45,19 @@ pub fn merge_token(previous: Option<&Value>, next: &mut Map<String, Value>) -> i
     let Some(previous) = previous else {
         return Ok(());
     };
-    let address = |url: Option<&Value>| {
-        let address = url.and_then(Value::as_str).unwrap_or_default();
-        let address = if address.is_empty() {
-            std::env::var("VAULT_ADDR").unwrap_or_default()
-        } else {
-            address.to_owned()
-        };
-        Url::parse(&address).ok().map(|url| url.origin())
+    let origin = |value: Option<&Value>| {
+        parse_address(value.and_then(Value::as_str).unwrap_or_default())
+            .ok()
+            .map(|url| url.origin())
     };
-    let previous_origin = address(previous.get("vaultURL"));
-    let same_origin = previous_origin.is_some() && previous_origin == address(next.get("vaultURL"));
+    let previous_origin = origin(previous.get("vaultURL"));
+    let next_origin = origin(next.get("vaultURL"));
+    let same_origin = previous_origin == next_origin
+        && (previous_origin.is_some()
+            || (!previous
+                .as_object()
+                .is_some_and(|vault| vault.contains_key("vaultURL"))
+                && !next.contains_key("vaultURL")));
     if !same_origin
         && next
             .get("vaultToken")
@@ -138,37 +143,42 @@ impl Credentials {
         let explicit = settings.is_some();
         let defaults = Settings::default();
         let settings = settings.unwrap_or(&defaults);
-        let select = |name: &str, value: &str| {
-            std::env::var(name)
-                .ok()
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| value.to_owned())
-        };
-        let address = select("VAULT_ADDR", &settings.address);
-        let token = Zeroizing::new(select("VAULT_TOKEN", &settings.token));
+        let environment = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let environment_address = environment("VAULT_ADDR");
+        let address = environment_address.as_deref().unwrap_or(&settings.address);
         if !explicit && address.is_empty() {
             return Ok(None);
         }
-        if address.is_empty() || token.is_empty() {
+        if address.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Vault address and token are required",
             ));
         }
-        let mut path = select("VAULT_PATH", &settings.path);
+        let mut endpoint = parse_address(address)?;
+        // Pair an environment token with its environment address. A file token
+        // is only transferable to an environment override of the same origin.
+        let token = Zeroizing::new(if environment_address.is_some() {
+            environment("VAULT_TOKEN")
+                .or_else(|| {
+                    parse_address(&settings.address)
+                        .ok()
+                        .filter(|url| url.origin() == endpoint.origin())
+                        .map(|_| settings.token.clone())
+                })
+                .unwrap_or_default()
+        } else {
+            settings.token.clone()
+        });
+        if token.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Vault address and token are required",
+            ));
+        }
+        let mut path = environment("VAULT_PATH").unwrap_or_else(|| settings.path.clone());
         if path.is_empty() {
             path = DEFAULT_PATH.into();
-        }
-        let bad_address = || io::Error::new(io::ErrorKind::InvalidInput, "invalid Vault address");
-        let mut endpoint = Url::parse(&address).map_err(|_| bad_address())?;
-        if !matches!(endpoint.scheme(), "http" | "https")
-            || endpoint.host().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-        {
-            return Err(bad_address());
         }
         let path = path.trim_matches('/');
         if path.is_empty() || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
@@ -179,7 +189,7 @@ impl Credentials {
         }
         endpoint
             .path_segments_mut()
-            .map_err(|_| bad_address())?
+            .map_err(|_| invalid_address())?
             .pop_if_empty()
             .push("v1")
             .extend(path.split('/'));
@@ -188,6 +198,73 @@ impl Credentials {
         token.set_sensitive(true);
         Ok(Some(Self { endpoint, token }))
     }
+}
+
+fn invalid_address() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "invalid Vault address")
+}
+
+fn parse_address(address: &str) -> io::Result<Url> {
+    let url = Url::parse(address).map_err(|_| invalid_address())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid_address());
+    }
+    Ok(url)
+}
+
+fn pinned_identity(home: &Path) -> io::Result<Option<String>> {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(home.join(IDENTITY_PIN))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut public = String::new();
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Vault identity pin",
+        ));
+    }
+    file.take(2048).read_to_string(&mut public)?;
+    let identity: Identity = public
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Vault identity pin"))?;
+    if identity.has_private_key() || identity.public_string().map_err(io::Error::other)? != public {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Vault identity pin",
+        ));
+    }
+    Ok(Some(public))
+}
+
+pub fn require_local_identity(home: &Path, disk: &mut DirectoryStateStore) -> io::Result<()> {
+    if let Some(expected) = pinned_identity(home)? {
+        let local = disk
+            .load_prefix(StateKey::IdentitySecret, MAX_LOCAL_IDENTITY_LEN + 1)?
+            .map(Zeroizing::new);
+        if !local
+            .as_deref()
+            .and_then(|secret| IdentityData::parse(secret).ok())
+            .is_some_and(|identity| identity.public == expected)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Vault-managed identity requires its configured Vault record or a matching local key",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate(settings: Option<&Settings>) -> io::Result<()> {
@@ -213,11 +290,12 @@ impl Vault {
 
     pub async fn prepare(
         &self,
+        home: &Path,
         disk: &mut DirectoryStateStore,
     ) -> io::Result<Option<Arc<IdentityData>>> {
+        let pinned = pinned_identity(home)?;
         let local = disk
             .load_prefix(StateKey::IdentitySecret, MAX_LOCAL_IDENTITY_LEN + 1)?
-            .filter(|bytes| !bytes.is_empty())
             .map(Zeroizing::new)
             .map(|bytes| {
                 if bytes.len() > MAX_LOCAL_IDENTITY_LEN {
@@ -230,6 +308,16 @@ impl Vault {
             })
             .transpose()?;
         let has_local = local.is_some();
+        if local
+            .as_ref()
+            .zip(pinned.as_ref())
+            .is_some_and(|(local, pinned)| &local.public != pinned)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "local identity differs from the Vault identity pin",
+            ));
+        }
         let record = match self.read().await {
             Ok(record) => record,
             Err(error) if error.kind() != io::ErrorKind::InvalidData && local.is_some() => {
@@ -274,11 +362,28 @@ impl Vault {
             None => (
                 match local {
                     Some(identity) => identity,
+                    None if pinned.is_some()
+                        || home.join(crate::credentials::TOKEN_FILE).exists() =>
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Vault identity record is missing for an initialized node",
+                        ));
+                    }
                     None => IdentityData::generate().await?,
                 },
                 true,
             ),
         };
+        if pinned
+            .as_ref()
+            .is_some_and(|pinned| pinned != &identity.public)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Vault record differs from the pinned identity",
+            ));
+        }
         if needs_write && let Err(error) = self.write_verified(&identity).await {
             if error.kind() != io::ErrorKind::InvalidData && has_local {
                 eprintln!(
@@ -288,7 +393,13 @@ impl Vault {
             }
             return Err(error);
         }
-        // Retire the local copies after the complete identity is confirmed in Vault.
+        if pinned.is_none() {
+            crate::credentials::write_private(
+                &home.join(IDENTITY_PIN),
+                identity.public.as_bytes(),
+            )?;
+        }
+        // Retire the local copies after the remote identity and its local pin are durable.
         disk.save(StateKey::IdentityPublic, None)?;
         disk.save(StateKey::IdentitySecret, None)?;
         Ok(Some(Arc::new(identity)))
@@ -310,7 +421,9 @@ impl Vault {
                 "Vault identity changed during collision recovery",
             ));
         }
-        self.write_verified(&IdentityData::generate().await?).await
+        let next = IdentityData::generate().await?;
+        self.write_verified(&next).await?;
+        crate::credentials::write_private(&home.join(IDENTITY_PIN), next.public.as_bytes())
     }
 
     fn request(&self, method: Method) -> reqwest::RequestBuilder {

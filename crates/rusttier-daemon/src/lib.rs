@@ -163,8 +163,11 @@ async fn run(
                 .map_err(|error| format!("could not read local.conf: {error}"))?;
             let vault = vault::Vault::configure(config.0.settings.vault.as_ref())?;
             let identity = match &vault {
-                Some(vault) => vault.prepare(&mut store).await?,
-                None => None,
+                Some(vault) => vault.prepare(home, &mut store).await?,
+                None => {
+                    vault::require_local_identity(home, &mut store)?;
+                    None
+                }
             };
             let session_store = vault::SessionStore {
                 disk: store.try_clone()?,
