@@ -184,6 +184,7 @@ fn byte_ranges(value: &str, length: u64) -> Option<Vec<(u64, u64)>> {
     }
     let mut ranges = Vec::new();
     let mut overlaps = 0;
+    let mut max_end = 0;
     for part in value.split(',') {
         let (first, last) = part.trim_start().split_once('-')?;
         if ranges.len() == MAX_RANGES
@@ -207,18 +208,26 @@ fn byte_ranges(value: &str, length: u64) -> Option<Vec<(u64, u64)>> {
         if start > end || end > final_byte {
             return None;
         }
-        if let Some(&(previous_start, previous_end)) = ranges.last() {
+        if let Some(&(previous_start, _)) = ranges.last() {
             if start <= previous_start {
                 return None;
             }
-            overlaps += usize::from(start <= previous_end);
+            overlaps += usize::from(start <= max_end);
             if overlaps > 2 {
                 return None;
             }
         }
+        max_end = max_end.max(end);
         ranges.push((start, end));
     }
     Some(ranges)
+}
+
+#[cfg(test)]
+#[test]
+fn ranges_count_overlaps_with_earlier_wider_intervals() {
+    assert!(byte_ranges("bytes=0-100,1-1,2-2,3-3", 101).is_none());
+    assert!(byte_ranges("bytes=0-100,1-1,2-2", 101).is_some());
 }
 
 fn file_response(asset: Asset, headers: &HeaderMap, head: bool) -> Response {

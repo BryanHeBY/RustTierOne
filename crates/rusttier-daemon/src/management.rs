@@ -3,7 +3,8 @@
 use std::future::pending;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::pin;
+use std::pin::{Pin, pin};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
@@ -18,14 +19,17 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ipnet::IpNet;
 use socket2::{Domain, Protocol, Socket, Type};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout};
 use tower::Service;
 
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const LISTENER_RETRY_DELAY: Duration = Duration::from_secs(1);
+const HTTP_CONNECTION_LIMIT: usize = 128;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct Access(watch::Sender<Vec<IpNet>>);
@@ -230,7 +234,7 @@ pub async fn serve(mut listeners: Listeners, app: Router, shutdown: impl Future<
             biased;
             _ = &mut shutdown => break,
             _ = connections.join_next(), if !connections.is_empty() => {},
-            (stream, remote) = listeners.accept() => {
+            (stream, remote) = listeners.accept(), if connections.len() < HTTP_CONNECTION_LIMIT => {
                 connections.spawn(serve_connection(stream, remote, app.clone(), draining.clone()));
             }
         }
@@ -258,7 +262,14 @@ async fn serve_connection(
     let mut connection = pin!(
         http1::Builder::new()
             .timer(TokioTimer::new())
-            .serve_connection(TokioIo::new(stream), service)
+            .serve_connection(
+                TokioIo::new(DeadlineStream {
+                    stream,
+                    read: None,
+                    write: None
+                }),
+                service
+            )
             .with_upgrades()
     );
     tokio::select! {
@@ -267,6 +278,69 @@ async fn serve_connection(
             connection.as_mut().graceful_shutdown();
             let _ = connection.await;
         }
+    }
+}
+
+struct DeadlineStream {
+    stream: TcpStream,
+    read: Option<Pin<Box<Sleep>>>,
+    write: Option<Pin<Box<Sleep>>>,
+}
+
+fn io_deadline<T>(
+    io: Poll<io::Result<T>>,
+    clock: &mut Option<Pin<Box<Sleep>>>,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<T>> {
+    match io {
+        Poll::Ready(result) => {
+            *clock = None;
+            Poll::Ready(result)
+        }
+        Poll::Pending => {
+            if clock
+                .get_or_insert_with(|| Box::pin(sleep(HTTP_IO_TIMEOUT)))
+                .as_mut()
+                .poll(cx)
+                .is_ready()
+            {
+                Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl AsyncRead for DeadlineStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let io = Pin::new(&mut self.stream).poll_read(cx, buf);
+        io_deadline(io, &mut self.read, cx)
+    }
+}
+
+impl AsyncWrite for DeadlineStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let io = Pin::new(&mut self.stream).poll_write(cx, data);
+        io_deadline(io, &mut self.write, cx)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let io = Pin::new(&mut self.stream).poll_flush(cx);
+        io_deadline(io, &mut self.write, cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let io = Pin::new(&mut self.stream).poll_shutdown(cx);
+        io_deadline(io, &mut self.write, cx)
     }
 }
 

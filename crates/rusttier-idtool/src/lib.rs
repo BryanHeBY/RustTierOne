@@ -15,7 +15,7 @@ use rusttier::Identity;
 mod files;
 mod world;
 
-use files::{check_destination, publish_new, stage};
+use files::{check_destination, publish_new, same_destination, stage};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -81,7 +81,9 @@ fn run(command: Command, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
                 check_destination(path)?;
             }
             if let Some(path) = &public {
-                if secret.as_ref() == Some(path) {
+                if let Some(secret) = &secret
+                    && same_destination(secret, path)?
+                {
                     return Err("public and private identity files need different paths".into());
                 }
                 check_destination(path)?;
@@ -100,7 +102,13 @@ fn run(command: Command, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
                 // Finish writing both temporary files before publishing either destination.
                 publish_new(staged_private, &secret_path)?;
                 if let Some((public_path, staged)) = public.as_ref().zip(staged_public) {
-                    publish_new(staged, public_path)?;
+                    publish_new(staged, public_path).map_err(|error| {
+                        format!(
+                            "private identity was saved at {}. Could not publish {}: {error}",
+                            secret_path.display(),
+                            public_path.display()
+                        )
+                    })?;
                 }
                 writeln!(out, "{} written", secret_path.display())?;
                 if let Some(public_path) = public {

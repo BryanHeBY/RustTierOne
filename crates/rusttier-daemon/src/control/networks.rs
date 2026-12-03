@@ -37,15 +37,22 @@ async fn network(State(control): State<Control>, Path(id): Path<String>) -> Resu
 async fn join(State(control): State<Control>, Path(id): Path<String>, body: Bytes) -> Result {
     let id = hex_id(&id, 16)?;
     let update = PolicyUpdate::from_body(&body);
-    let _mutation = control.mutations.lock().await;
-    control.policies.update(id, update).map_err(policy_error)?;
+    let mutation = control.mutations.clone().lock_owned().await;
+    let policies = control.policies.clone();
+    let _mutation = tokio::task::spawn_blocking(move || {
+        policies.update(id, update)?;
+        Ok::<_, std::io::Error>(mutation)
+    })
+    .await
+    .map_err(|error| policy_error(std::io::Error::other(error)))?
+    .map_err(policy_error)?;
     control.node.join(id).await.map_err(node_error)?;
     network_snapshot(&control, id).await
 }
 
 async fn leave(State(control): State<Control>, Path(id): Path<String>) -> Result {
     let id = hex_id(&id, 16)?;
-    let _mutation = control.mutations.lock().await;
+    let mutation = control.mutations.clone().lock_owned().await;
     let joined = control
         .node
         .network(id)
@@ -56,7 +63,14 @@ async fn leave(State(control): State<Control>, Path(id): Path<String>) -> Result
     if let Some(sso) = &control.sso {
         sso.forget(id);
     }
-    control.policies.remove(id).map_err(policy_error)?;
+    let policies = control.policies.clone();
+    tokio::task::spawn_blocking(move || {
+        let _mutation = mutation;
+        policies.remove(id)
+    })
+    .await
+    .map_err(|error| policy_error(std::io::Error::other(error)))?
+    .map_err(policy_error)?;
     Ok(Json(if joined {
         json!({"result": true})
     } else {

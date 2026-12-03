@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use tempfile::NamedTempFile;
@@ -16,6 +17,15 @@ pub(super) fn check_destination(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+pub(super) fn same_destination(first: &Path, second: &Path) -> io::Result<bool> {
+    if first.file_name() != second.file_name() {
+        return Ok(false);
+    }
+    let first = fs::metadata(parent(first))?;
+    let second = fs::metadata(parent(second))?;
+    Ok(first.dev() == second.dev() && first.ino() == second.ino())
 }
 
 pub(super) fn stage(path: &Path, data: &[u8]) -> io::Result<NamedTempFile> {

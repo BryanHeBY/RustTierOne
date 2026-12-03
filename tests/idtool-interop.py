@@ -130,6 +130,12 @@ def main():
         rejected = run(rust, "generate", secret, public, check=False)
         if rejected.returncode == 0 or secret.read_bytes() != private_before or public.read_bytes() != public_before:
             raise RuntimeError("Rust idtool replaced an existing identity")
+        alias = directory / "alias"
+        alias.symlink_to(directory, target_is_directory=True)
+        output = directory / "identical-output"
+        rejected = run(rust, "generate", output, alias / output.name, check=False)
+        if rejected.returncode == 0 or output.exists():
+            raise RuntimeError("Rust idtool published a partial identity to aliases of the same destination")
         rejected = run(rust, "generate", directory / "reserved.secret", directory / "reserved.public", "ff", check=False)
         if rejected.returncode == 0:
             raise RuntimeError("Rust idtool accepted a reserved address prefix")
