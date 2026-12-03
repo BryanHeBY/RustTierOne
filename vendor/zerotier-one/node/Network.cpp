@@ -1293,6 +1293,7 @@ void Network::_setNetconfFailure(void* tPtr, NetconfFailure failure)
 
 void Network::setAccessDenied(void* tPtr)
 {
+	Mutex::Lock dispatch(_portDispatch);
 	{
 		Mutex::Lock _l(_lock);
 		_setNetconfFailure(tPtr, NETCONF_FAILURE_ACCESS_DENIED);
@@ -1302,6 +1303,7 @@ void Network::setAccessDenied(void* tPtr)
 
 void Network::setNotFound(void* tPtr)
 {
+	Mutex::Lock dispatch(_portDispatch);
 	{
 		Mutex::Lock _l(_lock);
 		_setNetconfFailure(tPtr, NETCONF_FAILURE_NOT_FOUND);
@@ -1311,6 +1313,7 @@ void Network::setNotFound(void* tPtr)
 
 void Network::setAuthenticationRequired(void* tPtr, const char* url)
 {
+	Mutex::Lock dispatch(_portDispatch);
 	{
 		Mutex::Lock _l(_lock);
 		_setNetconfFailure(tPtr, NETCONF_FAILURE_AUTHENTICATION_REQUIRED);
@@ -1933,6 +1936,7 @@ Membership& Network::_membership(const Address& a)
 
 void Network::setAuthenticationRequired(void* tPtr, const char* issuerURL, const char* centralEndpoint, const char* clientID, const char* ssoProvider, const char* nonce, const char* state)
 {
+	Mutex::Lock dispatch(_portDispatch);
 	{
 		Mutex::Lock _l(_lock);
 		_setNetconfFailure(tPtr, NETCONF_FAILURE_AUTHENTICATION_REQUIRED);
@@ -1953,7 +1957,7 @@ void Network::setAuthenticationRequired(void* tPtr, const char* issuerURL, const
 
 void Network::_sendUpdateEvent(void* tPtr)
 {
-	Mutex::Lock dispatch(_portDispatch);
+	// The caller holds _portDispatch across the status change and callback.
 	ZT_VirtualNetworkConfig config;
 	{
 		Mutex::Lock lock(_lock);
