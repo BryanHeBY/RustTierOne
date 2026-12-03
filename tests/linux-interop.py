@@ -41,7 +41,8 @@ import sys
 
 address, count, phases = sys.argv[1:]
 count = int(count)
-with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+family = socket.AF_INET6 if ':' in address else socket.AF_INET
+with socket.socket(family, socket.SOCK_DGRAM) as server:
     server.bind((address, 0))
     server.settimeout(75)
     print(server.getsockname()[1], flush=True)
@@ -65,9 +66,11 @@ import time
 
 address, port, flows, per_flow, phase, base = sys.argv[1:]
 port, flows, per_flow, phase = map(int, (port, flows, per_flow, phase))
+family = socket.AF_INET6 if ':' in address else socket.AF_INET
+wildcard = '::' if family == socket.AF_INET6 else '0.0.0.0'
 for flow in range(flows):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-        sender.bind(('0.0.0.0', int(base) + flow))
+    with socket.socket(family, socket.SOCK_DGRAM) as sender:
+        sender.bind((wildcard, int(base) + flow))
         for seq in range(flow * per_flow, (flow + 1) * per_flow):
             sender.sendto(payload(phase, seq), (address, port))
             time.sleep(0.001)
@@ -81,11 +84,14 @@ import struct
 import sys
 import time
 
-peer, port, count, duplicate, paths_json = sys.argv[1:]
+peer, port, count, duplicate, paths_json, overlay = sys.argv[1:]
 peer = bytes.fromhex(peer)
 port, count, duplicate = int(port), int(count), bool(int(duplicate))
 paths = {interface: ipaddress.ip_address(ip) for interface, ip in json.loads(paths_json).items()}
 expected = count * (len(paths) if duplicate else 1)
+# Unfragmented FRAME overhead includes the ZeroTier packet header (28),
+# the network ID and EtherType (10), and the inner IP and UDP headers.
+frame_overhead = 28 + 10 + (40 if ':' in overlay else 20) + 8
 seen = set()
 observed = []
 with socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3)) as capture:
@@ -116,9 +122,8 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3)) as capt
             continue
         destination, length = struct.unpack_from('!HH', packet, udp + 2)
         zt = udp + 8
-        # Unfragmented encrypted FRAME overhead is 28 (header) + 10 (network and EtherType)
-        # + 20 (inner IPv4) + 8 (inner UDP). The test payloads have unique sizes.
-        seq = length - 8 - 66 - PAYLOAD_BASE
+        # The test payloads have unique sizes.
+        seq = length - 8 - frame_overhead - PAYLOAD_BASE
         if destination == port and packet[zt+8:zt+13] == peer and 0 <= seq < count:
             seen.add((interface, seq))
             observed.append((interface, seq, packet[zt:zt+8].hex()))
@@ -2639,7 +2644,7 @@ def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, fl
     count = flows * per_flow
     capture = subprocess.Popen(
         [*rust.prefix, sys.executable, "-c", BOND_WIRE_CAPTURE, stock_id, PORT, str(count),
-         str(int(policy == "broadcast")), json.dumps(paths)],
+         str(int(policy == "broadcast")), json.dumps(paths), overlay],
         stdout=subprocess.PIPE, text=True,
     )
     try:
@@ -2744,9 +2749,8 @@ def install_bond_quality_profile(rust, stock, loss):
         (node.home / "local.conf").write_text(json.dumps({"settings": settings}), encoding="utf-8")
 
 
-def test_bond_quality(rust, stock, stock_id, overlay, loss):
+def test_bond_quality(rust, stock, stock_id, overlay, paths, loss):
     primary, backup = "node-rust", "backup-rust"
-    paths = {primary: "192.168.194.3", backup: "192.168.195.3"}
     flows, per_flow, phases = 16, 10, 6
     metric, bad, recovered = ("packetLossRatio", 0.20, 0.18) if loss else ("latencyMean", 40, 30)
     impairment = "packet loss" if loss else "high latency"
@@ -4926,7 +4930,8 @@ def test(directory, args, cleanup, nodes):
                                 preference_local, preference_remote)
         return
     if args.bonding_quality or args.bonding_loss:
-        test_bond_quality(rust, stock, info[stock]["address"], addresses[stock][4], loss=args.bonding_loss)
+        test_bond_quality(rust, stock, info[stock]["address"], addresses[stock][args.underlay_family],
+                          bond_paths, loss=args.bonding_loss)
         return
     if args.bonding_reload:
         test_bond_reload(rust, stock, other, info, addresses[stock], network)
@@ -5068,14 +5073,14 @@ def main():
         parser.error("--ip-port-offload requires --ip-port")
     if args.ip_port_controller and (not args.ip_port or args.exit_node):
         parser.error("--ip-port-controller requires --ip-port without --exit-node")
-    if (args.tcp_relay or args.port_mapping or args.nat_rendezvous or args.bonding_custom or args.bonding_reload
-        or args.bonding_quality or args.bonding_loss) and (
+    if (args.tcp_relay or args.port_mapping or args.nat_rendezvous or args.bonding_custom or args.bonding_reload) and (
         args.underlay_family != 4 or args.exit_node
     ):
-        parser.error("relay, NAT, port mapping, and custom, reload, quality, and loss bonding scenarios "
+        parser.error("relay, NAT, port mapping, custom bonding, and bond reload "
                      "require an IPv4 underlay and run separately")
-    if (args.bonding or args.bonding_policy or args.bonding_ip_preference) and args.exit_node:
-        parser.error("standard bonding policies run separately from --exit-node")
+    if (args.bonding or args.bonding_policy or args.bonding_ip_preference
+        or args.bonding_quality or args.bonding_loss) and args.exit_node:
+        parser.error("bonding scenarios run separately from --exit-node")
     if args.path_policy and args.exit_node:
         parser.error("--path-policy runs a separate test")
     if args.diagnostics and args.exit_node:

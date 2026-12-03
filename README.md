@@ -332,6 +332,8 @@ Run it with `--bonding-quality` to test latency-based migration with both links 
 
 Run it with `--bonding-loss` for the equivalent check with injected packet loss. The `packetLossRatio` field for a `balance-aware` path represents the fraction of recent round-trip probes that timed out. The policy uses it for the configured `linkQuality.plr_max` threshold.
 
+Add `--underlay-family 6` to `--bonding-quality` or `--bonding-loss` to test the same migration and recovery over IPv6 physical links with IPv6 overlay flows.
+
 Run it with `--diagnostics` to check the original CLI's diagnostic export from the Rust daemon and the Rust CLI's export from the original daemon. It verifies configured and effective status, peer-observed UDP addresses, and the physical and virtual interfaces. Use `--underlay-family 6` for IPv6.
 
 Pass `--multicore` to check two real TAP queues, worker affinity on the CPUs granted by `taskset`, and queue cleanup after leaving the network. This case needs at least three available CPUs.

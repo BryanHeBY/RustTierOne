@@ -35,6 +35,8 @@ def interop_cases(upstream, relay, user, controller):
     yield "legacy-tun", ["sh", "tests/linux-legacy-tun.sh", "--upstream", upstream]
     yield "underlay-addresses", [*base, "--underlay-addresses", "--underlay-family", "6"]
     yield "bonding-6", [*base, "--bonding", "--underlay-family", "6"]
+    for option in ("bonding-quality", "bonding-loss"):
+        yield f"{option}-6", [*base, f"--{option}", "--underlay-family", "6"]
     for family in ("4", "6"):
         suffix = "" if family == "4" else "-6"
         for policy in ("broadcast", "balance-rr", "balance-xor", "balance-aware"):
