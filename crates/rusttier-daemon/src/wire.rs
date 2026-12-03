@@ -76,17 +76,22 @@ impl TransportOptions {
 
 struct SecondaryRecovery {
     next_attempt: Instant,
+    was_online: bool,
 }
 
 impl SecondaryRecovery {
     fn new(now: Instant) -> Self {
         Self {
             next_attempt: now + SECONDARY_OFFLINE_TIMEOUT,
+            was_online: false,
         }
     }
 
     fn poll(&mut self, now: Instant, online: bool, resumed: bool) -> bool {
-        if online {
+        // The core may have expired its root paths before the interface poll notices
+        // the pause. Peers can still be using the secondary port from before it.
+        let was_online = std::mem::replace(&mut self.was_online, online);
+        if online || (resumed && was_online) {
             self.defer(now);
         } else if resumed {
             self.next_attempt = now;
@@ -921,6 +926,18 @@ mod tests {
         let next_poll = start + INTERFACE_POLL_INTERVAL * 2;
         assert!(recovery.poll(next_poll, false, false));
         assert!(!recovery.poll(next_poll, true, false));
+    }
+
+    #[test]
+    fn resume_preserves_the_secondary_port_of_a_previously_online_node() {
+        let start = Instant::now();
+        let mut recovery = SecondaryRecovery::new(start);
+        assert!(!recovery.poll(start, true, false));
+
+        let resume = start + INTERFACE_POLL_INTERVAL;
+        assert!(!recovery.poll(resume, false, true));
+        assert!(!recovery.poll(resume + INTERFACE_POLL_INTERVAL, false, false));
+        assert!(recovery.poll(resume + SECONDARY_OFFLINE_TIMEOUT, false, false));
     }
 
     #[test]
