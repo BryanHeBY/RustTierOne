@@ -12,7 +12,7 @@ use tun_rs::AsyncDevice;
 
 use crate::dns::LinkDns;
 use crate::policy::NetworkPolicy;
-use crate::routes::ManagedRoutes;
+use crate::routes::{ManagedRoutes, RoutePlan, RouteWorker};
 
 use super::{MulticastGroup, TapStates, device};
 
@@ -38,7 +38,7 @@ pub(super) struct Tap {
     mac: [u8; 6],
     pub(super) mtu: u16,
     addresses: ManagedAddresses,
-    routes: ManagedRoutes,
+    routes: Option<ManagedRoutes>,
     interface: TapInterface,
 }
 
@@ -75,7 +75,7 @@ impl Tap {
             mac: config.mac,
             mtu,
             addresses: ManagedAddresses::default(),
-            routes,
+            routes: Some(routes),
             dns: LinkDns::start(index, config.id),
             interface: TapInterface {
                 index,
@@ -133,7 +133,7 @@ impl Tap {
             .await?;
         if changed {
             self.interface.states.invalidate_address_snapshot();
-            self.interface.states.route_snapshots.invalidate().await;
+            self.interface.states.route_snapshots.invalidate();
             self.interface
                 .states
                 .interfaces
@@ -144,12 +144,27 @@ impl Tap {
         Ok(changed)
     }
 
+    pub(super) fn route_worker(&mut self) -> RouteWorker {
+        RouteWorker::start(self.routes.take().unwrap())
+    }
+
+    #[cfg(test)]
     pub(super) async fn apply_routes(
         &mut self,
         config: &NetworkConfig,
         policy: &NetworkPolicy,
         online: bool,
     ) {
+        let plan = self.route_plan(config, policy, online);
+        self.routes.as_mut().unwrap().apply(&plan).await;
+    }
+
+    pub(super) fn route_plan(
+        &self,
+        config: &NetworkConfig,
+        policy: &NetworkPolicy,
+        online: bool,
+    ) -> RoutePlan {
         let addresses = self
             .addresses
             .actual()
@@ -163,9 +178,14 @@ impl Tap {
             .filter(|net| self.addresses.desired().contains(net))
             .copied()
             .collect();
-        self.routes
-            .apply(config, policy, &connected, &addresses, online)
-            .await;
+        RoutePlan::new(
+            config,
+            policy,
+            &connected,
+            &addresses,
+            self.interface.index,
+            online,
+        )
     }
 
     pub(super) fn groups(&self) -> BTreeSet<MulticastGroup> {

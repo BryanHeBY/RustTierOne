@@ -1,8 +1,9 @@
 //! Reconcile controller routes with Linux routing state and local network policy.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
@@ -13,7 +14,8 @@ use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use route_manager::Route;
 use rusttier::NetworkConfig;
 use rusttier_linux::netlink;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
 
 use crate::policy::NetworkPolicy;
 
@@ -28,17 +30,106 @@ pub struct ManagedRoutes {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct RouteSnapshots(Arc<Mutex<Option<RouteSnapshot>>>);
+pub(super) struct RouteSnapshots {
+    cache: Arc<Mutex<Option<RouteSnapshot>>>,
+    invalidation: Arc<AtomicU64>,
+}
+
+type InterfaceRoutes = HashMap<u32, Vec<RouteMessage>>;
 
 struct RouteSnapshot {
     read_at: Instant,
+    generation: u64,
     reconciled: HashSet<u32>,
-    routes: Vec<RouteMessage>,
+    routes: Arc<InterfaceRoutes>,
 }
 
 impl RouteSnapshots {
-    pub async fn invalidate(&self) {
-        *self.0.lock().await = None;
+    pub fn invalidate(&self) {
+        self.invalidation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    async fn read(&self, index: u32) -> std::io::Result<Arc<InterfaceRoutes>> {
+        let mut cache = self.cache.lock().await;
+        let generation = self.invalidation.load(Ordering::Relaxed);
+        if cache.as_ref().is_none_or(|snapshot| {
+            snapshot.read_at.elapsed() >= Duration::from_secs(1)
+                || snapshot.reconciled.contains(&index)
+                || snapshot.generation != generation
+        }) {
+            let mut routes: InterfaceRoutes = HashMap::new();
+            for route in netlink::dump_routes().await? {
+                if let Some(index) = route.attributes.iter().find_map(|attr| match attr {
+                    RouteAttribute::Oif(index) => Some(*index),
+                    _ => None,
+                }) {
+                    routes.entry(index).or_default().push(route);
+                }
+            }
+            *cache = Some(RouteSnapshot {
+                read_at: Instant::now(),
+                generation,
+                reconciled: HashSet::new(),
+                routes: Arc::new(routes),
+            });
+        }
+        let snapshot = cache.as_mut().unwrap();
+        snapshot.reconciled.insert(index);
+        Ok(snapshot.routes.clone())
+    }
+}
+
+pub(super) struct RoutePlan {
+    network: u64,
+    wanted: Vec<(Route, bool)>,
+}
+
+impl RoutePlan {
+    pub fn new(
+        config: &NetworkConfig,
+        policy: &NetworkPolicy,
+        managed: &BTreeSet<IpNet>,
+        addresses: &[IpAddr],
+        index: u32,
+        online: bool,
+    ) -> Self {
+        Self {
+            network: config.id,
+            wanted: desired_routes(config, policy, managed, addresses, index, online),
+        }
+    }
+}
+
+pub(super) struct RouteWorker {
+    plans: watch::Sender<Option<RoutePlan>>,
+    task: JoinHandle<()>,
+}
+
+impl RouteWorker {
+    pub fn start(mut routes: ManagedRoutes) -> Self {
+        let (plans, mut updates) = watch::channel::<Option<RoutePlan>>(None);
+        let task = tokio::spawn(async move {
+            while updates.changed().await.is_ok() {
+                let next = updates
+                    .borrow_and_update()
+                    .as_ref()
+                    .map(|plan| (plan.network, plan.wanted.clone()));
+                if let Some((network, wanted)) = next {
+                    routes.apply(&RoutePlan { network, wanted }).await;
+                }
+            }
+        });
+        Self { plans, task }
+    }
+
+    pub fn submit(&self, next: RoutePlan) {
+        self.plans.send_replace(Some(next));
+    }
+}
+
+impl Drop for RouteWorker {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -52,57 +143,31 @@ impl ManagedRoutes {
         }
     }
 
-    pub async fn apply(
-        &mut self,
-        config: &NetworkConfig,
-        policy: &NetworkPolicy,
-        managed: &BTreeSet<IpNet>,
-        addresses: &[IpAddr],
-        online: bool,
-    ) {
-        let wanted = desired_routes(config, policy, managed, addresses, self.index, online);
-        let error = self.reconcile(&wanted).await;
+    pub async fn apply(&mut self, plan: &RoutePlan) {
+        let error = self.reconcile(&plan.wanted).await;
         if error != self.last_error {
             if let Some(error) = &error {
-                eprintln!("rusttier-one routes for {:016x}: {error}", config.id);
+                eprintln!("rusttier-one routes for {:016x}: {error}", plan.network);
             }
             self.last_error = error;
         }
     }
 
     async fn reconcile(&mut self, wanted: &[(Route, bool)]) -> Option<String> {
-        // Linux removes interface-bound routes when the TAP closes. While it
-        // exists, only delete records this manager installed successfully.
+        // An incomplete dump cannot prove a route is gone.
         if wanted.is_empty() && self.installed.is_empty() {
             return None;
         }
-        let mut snapshot = self.snapshots.0.lock().await;
-        let mut failure = None;
-        if snapshot.as_ref().is_none_or(|snapshot| {
-            // Share a dump across links in the same round. A second pass on
-            // the same link must see route edits made since its first pass.
-            snapshot.read_at.elapsed() >= Duration::from_secs(1)
-                || snapshot.reconciled.contains(&self.index)
-        }) {
-            match netlink::dump_routes().await {
-                Ok(routes) => {
-                    *snapshot = Some(RouteSnapshot {
-                        read_at: Instant::now(),
-                        reconciled: HashSet::new(),
-                        routes,
-                    })
-                }
-                Err(error) => {
-                    *snapshot = None;
-                    failure = Some(format!("could not list routes: {error}"));
-                }
-            }
-        }
-        let mut actual = snapshot.as_mut().map(|snapshot| {
-            snapshot.reconciled.insert(self.index);
-            &mut snapshot.routes
-        });
-        if let Some(actual) = &actual {
+        let snapshot = self.snapshots.read(self.index).await;
+        let mut failure = snapshot
+            .as_ref()
+            .err()
+            .map(|error| format!("could not list routes: {error}"));
+        let actual = snapshot
+            .as_ref()
+            .ok()
+            .map(|routes| routes.get(&self.index).map_or(&[][..], Vec::as_slice));
+        if let Some(actual) = actual {
             self.installed.retain(|route| {
                 let expected = route_message(self.index, route);
                 actual.iter().any(|entry| same_route(entry, &expected))
@@ -113,15 +178,12 @@ impl ManagedRoutes {
             let route = &self.installed[index];
             if !wanted.iter().any(|(wanted, _)| wanted == route) {
                 let message = route_message(self.index, route);
-                match netlink::change(RouteNetlinkMessage::DelRoute(message.clone()), false).await {
+                match netlink::change(RouteNetlinkMessage::DelRoute(message), false).await {
                     Err(error) if error.raw_os_error() != Some(libc::ESRCH) => {
                         failure = Some(format!("could not delete {}: {error}", prefix(route)));
                     }
                     _ => {
                         self.installed.swap_remove(index);
-                        if let Some(actual) = &mut actual {
-                            actual.retain(|entry| !same_route(entry, &message));
-                        }
                         continue;
                     }
                 }
@@ -138,11 +200,8 @@ impl ManagedRoutes {
             {
                 continue;
             }
-            match netlink::change(RouteNetlinkMessage::NewRoute(message.clone()), true).await {
-                Ok(()) => {
-                    self.installed.push(route.clone());
-                    actual.push(message);
-                }
+            match netlink::change(RouteNetlinkMessage::NewRoute(message), true).await {
+                Ok(()) => self.installed.push(route.clone()),
                 Err(error) => failure = Some(format!("could not add {}: {error}", prefix(route))),
             }
         }
@@ -214,6 +273,7 @@ fn same_route(actual: &RouteMessage, expected: &RouteMessage) -> bool {
         )
     };
     actual.header.address_family == expected.header.address_family
+        && actual.header.tos == expected.header.tos
         && actual.header.destination_prefix_length == expected.header.destination_prefix_length
         && actual.header.source_prefix_length == expected.header.source_prefix_length
         && actual.header.kind == expected.header.kind

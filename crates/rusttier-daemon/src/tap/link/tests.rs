@@ -179,7 +179,39 @@ async fn kernel_managed_routes_are_reconciled() {
         .with_metric(1024)
         .with_table(libc::RT_TABLE_MAIN);
     manager.add(&source_route).await.unwrap();
+    ip(&[
+        "-4",
+        "route",
+        "add",
+        "192.168.229.0/24",
+        "tos",
+        "0x10",
+        "via",
+        "192.168.231.254",
+        "dev",
+        &tap.name,
+        "onlink",
+        "src",
+        "10.219.2.1",
+        "metric",
+        "5000",
+        "proto",
+        "boot",
+    ]);
     tap.apply_routes(&config, &policy, false).await;
+    assert!(ip(&["-4", "route", "get", "192.168.229.38"]).contains(&tap.name));
+    assert!(
+        ip(&[
+            "-4",
+            "route",
+            "show",
+            "exact",
+            "192.168.229.0/24",
+            "proto",
+            "boot"
+        ])
+        .contains("tos")
+    );
     let routes = manager.list().await.unwrap();
     let installed = |target: &str, routes: &[route_manager::Route]| {
         let target: IpAddr = target.parse().unwrap();
@@ -225,7 +257,30 @@ async fn kernel_managed_routes_are_reconciled() {
     config.routes.clear();
     tap.apply_routes(&config, &policy, false).await;
     let routes = manager.list().await.unwrap();
-    assert!(!installed("192.168.229.0", &routes));
+    assert!(
+        ip(&[
+            "-4",
+            "route",
+            "show",
+            "exact",
+            "192.168.229.0/24",
+            "proto",
+            "static"
+        ])
+        .is_empty()
+    );
+    assert!(
+        ip(&[
+            "-4",
+            "route",
+            "show",
+            "exact",
+            "192.168.229.0/24",
+            "proto",
+            "boot"
+        ])
+        .contains("tos")
+    );
     assert!(!installed("192.168.231.0", &routes));
     assert!(installed("192.168.230.0", &routes));
     assert!(source_route_present(&routes));

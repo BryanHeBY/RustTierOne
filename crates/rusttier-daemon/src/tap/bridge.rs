@@ -75,7 +75,7 @@ async fn bridge(
             continue;
         }
         if tap.is_none() {
-            let device = Tap::open(&config, states, queue_count > 1)?;
+            let mut device = Tap::open(&config, states, queue_count > 1)?;
             let queues = (queue_count > 1)
                 .then(|| {
                     TapQueues::attach(
@@ -87,19 +87,18 @@ async fn bridge(
                     )
                 })
                 .transpose()?;
-            tap = Some((queues, device));
+            tap = Some((device.route_worker(), queues, device));
         }
-        let (queues, tap) = tap.as_mut().unwrap();
+        let (routes, queues, tap) = tap.as_mut().unwrap();
         tap.apply(&config, &policy).await?;
         if let Some(queues) = queues.as_ref() {
             queues.set_mtu(tap.mtu);
         }
-        tap.apply_routes(
+        routes.submit(tap.route_plan(
             &config,
             &policy,
             default_route_available(node, &config, &policy).await?,
-        )
-        .await;
+        ));
         tap.dns.configure(&config.dns, policy.dns);
         sync_groups(port, subscriptions, tap.groups()).await?;
         states.set(network, TapState::Ready(tap.name.clone()));
@@ -135,12 +134,12 @@ async fn bridge(
                 }
                 _ = scan.tick() => {
                     if tap.reconcile_addresses().await? {
-                        tap.apply_routes(&config, &policy, default_route_available(node, &config, &policy).await?).await;
+                        routes.submit(tap.route_plan(&config, &policy, default_route_available(node, &config, &policy).await?));
                         sync_groups(port, subscriptions, tap.groups()).await?;
                     }
                 }
                 _ = route_retry.tick() => {
-                    tap.apply_routes(&config, &policy, default_route_available(node, &config, &policy).await?).await;
+                    routes.submit(tap.route_plan(&config, &policy, default_route_available(node, &config, &policy).await?));
                     sync_groups(port, subscriptions, tap.groups()).await?;
                 }
             }
