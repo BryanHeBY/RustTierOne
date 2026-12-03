@@ -20,6 +20,8 @@ A controller denial, authentication challenge, or network-not-found response rep
 
 Node startup requires a private key in `identity.secret` and returns `ZT_RUSTTIER_RESULT_FATAL_ERROR_INVALID_IDENTITY` for an invalid saved identity. The native constructor reports invalid state without C++ exception unwinding, and the C entry point destroys any partially initialized node before returning the error. Validation derives both public key components from the private key when present. The core repairs a missing or mismatched public identity record from the validated private identity, comparing the complete record length and contents.
 
+If a runtime component fails during startup, the core destroys the components already constructed in reverse order and frees the original allocation.
+
 User message submission validates the node address and packet capacity before appending the payload. An empty message requires no payload pointer.
 
 The core initializes the network SSO version and updates the authentication URL before notifying host callbacks. A fresh authentication challenge clears the previous expiration time and, for version 1, clears any earlier legacy URL.

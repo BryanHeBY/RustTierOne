@@ -106,7 +106,6 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 		}
 	}
 
-	char* m = (char*)0;
 	try {
 		const unsigned long ts = sizeof(Trace) + (((sizeof(Trace) & 0xf) != 0) ? (16 - (sizeof(Trace) & 0xf)) : 0);
 		const unsigned long sws = sizeof(Switch) + (((sizeof(Switch) & 0xf) != 0) ? (16 - (sizeof(Switch) & 0xf)) : 0);
@@ -116,7 +115,7 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 		const unsigned long bcs = sizeof(Bond) + (((sizeof(Bond) & 0xf) != 0) ? (16 - (sizeof(Bond) & 0xf)) : 0);
 		const unsigned long pms = sizeof(PacketMultiplexer) + (((sizeof(PacketMultiplexer) & 0xf) != 0) ? (16 - (sizeof(PacketMultiplexer) & 0xf)) : 0);
 
-		m = reinterpret_cast<char*>(::malloc(16 + ts + sws + mcs + topologys + sas + bcs + pms));
+		char* m = reinterpret_cast<char*>(::malloc(16 + ts + sws + mcs + topologys + sas + bcs + pms));
 		if (! m) {
 			throw std::bad_alloc();
 		}
@@ -138,34 +137,14 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 		RR->bc = new (m) Bond(RR);
 		m += bcs;
 		RR->pm = new (m) PacketMultiplexer(RR);
+
+		postEvent(tptr, ZT_EVENT_UP);
 	}
 	catch (...) {
-		if (RR->sa) {
-			RR->sa->~SelfAwareness();
-		}
-		if (RR->topology) {
-			RR->topology->~Topology();
-		}
-		if (RR->mc) {
-			RR->mc->~Multicaster();
-		}
-		if (RR->sw) {
-			RR->sw->~Switch();
-		}
-		if (RR->t) {
-			RR->t->~Trace();
-		}
-		if (RR->bc) {
-			RR->bc->~Bond();
-		}
-		if (RR->pm) {
-			RR->pm->~PacketMultiplexer();
-		}
-		::free(m);
+		_destroyRuntimeComponents();
 		throw;
 	}
 
-	postEvent(tptr, ZT_EVENT_UP);
 	result = ZT_RESULT_OK;
 }
 
@@ -178,7 +157,18 @@ Node::~Node()
 		Mutex::Lock _l(_networks_m);
 		_networks.clear();	 // destroy all networks before shutdown
 	}
-	// Explicitly call destructors then free memory for all other objects.
+	_destroyRuntimeComponents();
+}
+
+void Node::_destroyRuntimeComponents()
+{
+	// Only fully constructed objects have pointers. Release them in reverse order.
+	if (RR->pm) {
+		RR->pm->~PacketMultiplexer();
+	}
+	if (RR->bc) {
+		RR->bc->~Bond();
+	}
 	if (RR->sa) {
 		RR->sa->~SelfAwareness();
 	}
@@ -193,12 +183,6 @@ Node::~Node()
 	}
 	if (RR->t) {
 		RR->t->~Trace();
-	}
-	if (RR->bc) {
-		RR->bc->~Bond();
-	}
-	if (RR->pm) {
-		RR->pm->~PacketMultiplexer();
 	}
 	::free(RR->rtmem);
 }

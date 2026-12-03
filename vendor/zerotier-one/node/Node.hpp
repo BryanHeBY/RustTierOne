@@ -310,6 +310,9 @@ class Node : public NetworkController::Sender {
 
 	void initMultithreading(unsigned int concurrency, bool cpuPinningEnabled);
 
+  private:
+	void _destroyRuntimeComponents();
+
   public:
 	RuntimeEnvironment _RR;
 	RuntimeEnvironment* RR;
