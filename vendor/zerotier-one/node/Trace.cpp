@@ -55,8 +55,8 @@ void Trace::resettingPathsInScope(void* const tPtr, const Address& reporter, con
 	d.add(ZT_REMOTE_TRACE_FIELD__LOCAL_PHYADDR, myPhysicalAddress.toString(tmp));
 	d.add(ZT_REMOTE_TRACE_FIELD__IP_SCOPE, (uint64_t)scope);
 
-	if (_globalTarget) {
-		_send(tPtr, d, _globalTarget);
+	if (_global.first) {
+		_send(tPtr, d, _global.first);
 	}
 	_spamToAllNetworks(tPtr, d, Trace::LEVEL_NORMAL);
 }
@@ -76,7 +76,7 @@ void Trace::peerConfirmingUnknownPath(void* const tPtr, const uint64_t networkId
 		_byNet.get(networkId, byn);
 	}
 
-	if ((_globalTarget) || (byn.first)) {
+	if ((_global.first) || (byn.first)) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__PEER_CONFIRMING_UNKNOWN_PATH_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__PACKET_ID, packetId);
@@ -90,8 +90,8 @@ void Trace::peerConfirmingUnknownPath(void* const tPtr, const uint64_t networkId
 			d.add(ZT_REMOTE_TRACE_FIELD__LOCAL_SOCKET, path->localSocket());
 		}
 
-		if (_globalTarget) {
-			_send(tPtr, d, _globalTarget);
+		if (_global.first) {
+			_send(tPtr, d, _global.first);
 		}
 		if (byn.first) {
 			_send(tPtr, d, byn.first);
@@ -119,7 +119,7 @@ void Trace::peerLearnedNewPath(void* const tPtr, const uint64_t networkId, Peer&
 		_byNet.get(networkId, byn);
 	}
 
-	if ((_globalTarget) || (byn.first)) {
+	if ((_global.first) || (byn.first)) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__PEER_LEARNED_NEW_PATH_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__PACKET_ID, packetId);
@@ -130,8 +130,8 @@ void Trace::peerLearnedNewPath(void* const tPtr, const uint64_t networkId, Peer&
 		d.add(ZT_REMOTE_TRACE_FIELD__REMOTE_PHYADDR, newPath->address().toString(tmp));
 		d.add(ZT_REMOTE_TRACE_FIELD__LOCAL_SOCKET, newPath->localSocket());
 
-		if (_globalTarget) {
-			_send(tPtr, d, _globalTarget);
+		if (_global.first) {
+			_send(tPtr, d, _global.first);
 		}
 		if (byn.first) {
 			_send(tPtr, d, byn.first);
@@ -154,7 +154,7 @@ void Trace::peerRedirected(void* const tPtr, const uint64_t networkId, Peer& pee
 		_byNet.get(networkId, byn);
 	}
 
-	if ((_globalTarget) || (byn.first)) {
+	if ((_global.first) || (byn.first)) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__PEER_REDIRECTED_S);
 		if (networkId) {
@@ -164,8 +164,8 @@ void Trace::peerRedirected(void* const tPtr, const uint64_t networkId, Peer& pee
 		d.add(ZT_REMOTE_TRACE_FIELD__REMOTE_PHYADDR, newPath->address().toString(tmp));
 		d.add(ZT_REMOTE_TRACE_FIELD__LOCAL_SOCKET, newPath->localSocket());
 
-		if (_globalTarget) {
-			_send(tPtr, d, _globalTarget);
+		if (_global.first) {
+			_send(tPtr, d, _global.first);
 		}
 		if (byn.first) {
 			_send(tPtr, d, byn.first);
@@ -190,7 +190,7 @@ void Trace::outgoingNetworkFrameDropped(void* const tPtr, const SharedPtr<Networ
 		_byNet.get(network->id(), byn);
 	}
 
-	if (((_globalTarget) && ((int)_globalLevel >= (int)Trace::LEVEL_VERBOSE)) || ((byn.first) && ((int)byn.second >= (int)Trace::LEVEL_VERBOSE))) {
+	if (((_global.first) && ((int)_global.second >= (int)Trace::LEVEL_VERBOSE)) || ((byn.first) && ((int)byn.second >= (int)Trace::LEVEL_VERBOSE))) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__OUTGOING_NETWORK_FRAME_DROPPED_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__NETWORK_ID, network->id());
@@ -203,8 +203,8 @@ void Trace::outgoingNetworkFrameDropped(void* const tPtr, const SharedPtr<Networ
 			d.add(ZT_REMOTE_TRACE_FIELD__REASON, reason);
 		}
 
-		if ((_globalTarget) && ((int)_globalLevel >= (int)Trace::LEVEL_VERBOSE)) {
-			_send(tPtr, d, _globalTarget);
+		if ((_global.first) && ((int)_global.second >= (int)Trace::LEVEL_VERBOSE)) {
+			_send(tPtr, d, _global.first);
 		}
 		if ((byn.first) && ((int)byn.second >= (int)Trace::LEVEL_VERBOSE)) {
 			_send(tPtr, d, byn.first);
@@ -244,7 +244,7 @@ void Trace::incomingNetworkAccessDenied(
 		_byNet.get(network->id(), byn);
 	}
 
-	if (((_globalTarget) && ((int)_globalLevel >= (int)Trace::LEVEL_VERBOSE)) || ((byn.first) && ((int)byn.second >= (int)Trace::LEVEL_VERBOSE))) {
+	if (((_global.first) && ((int)_global.second >= (int)Trace::LEVEL_VERBOSE)) || ((byn.first) && ((int)byn.second >= (int)Trace::LEVEL_VERBOSE))) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__INCOMING_NETWORK_ACCESS_DENIED_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__PACKET_ID, packetId);
@@ -256,8 +256,8 @@ void Trace::incomingNetworkAccessDenied(
 		}
 		d.add(ZT_REMOTE_TRACE_FIELD__NETWORK_ID, network->id());
 
-		if ((_globalTarget) && ((int)_globalLevel >= (int)Trace::LEVEL_VERBOSE)) {
-			_send(tPtr, d, _globalTarget);
+		if ((_global.first) && ((int)_global.second >= (int)Trace::LEVEL_VERBOSE)) {
+			_send(tPtr, d, _global.first);
 		}
 		if ((byn.first) && ((int)byn.second >= (int)Trace::LEVEL_VERBOSE)) {
 			_send(tPtr, d, byn.first);
@@ -290,7 +290,7 @@ void Trace::incomingNetworkFrameDropped(
 		_byNet.get(network->id(), byn);
 	}
 
-	if (((_globalTarget) && ((int)_globalLevel >= (int)Trace::LEVEL_VERBOSE)) || ((byn.first) && ((int)byn.second >= (int)Trace::LEVEL_VERBOSE))) {
+	if (((_global.first) && ((int)_global.second >= (int)Trace::LEVEL_VERBOSE)) || ((byn.first) && ((int)byn.second >= (int)Trace::LEVEL_VERBOSE))) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__INCOMING_NETWORK_FRAME_DROPPED_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__PACKET_ID, packetId);
@@ -307,8 +307,8 @@ void Trace::incomingNetworkFrameDropped(
 			d.add(ZT_REMOTE_TRACE_FIELD__REASON, reason);
 		}
 
-		if ((_globalTarget) && ((int)_globalLevel >= (int)Trace::LEVEL_VERBOSE)) {
-			_send(tPtr, d, _globalTarget);
+		if ((_global.first) && ((int)_global.second >= (int)Trace::LEVEL_VERBOSE)) {
+			_send(tPtr, d, _global.first);
 		}
 		if ((byn.first) && ((int)byn.second >= (int)Trace::LEVEL_VERBOSE)) {
 			_send(tPtr, d, byn.first);
@@ -322,7 +322,7 @@ void Trace::incomingPacketMessageAuthenticationFailure(void* const tPtr, const S
 
 	ZT_LOCAL_TRACE(tPtr, RR, "MAC failed for packet %.16llx from %.10llx(%s)", packetId, source.toInt(), (path) ? path->address().toString(tmp) : "???");
 
-	if ((_globalTarget) && ((int)_globalLevel >= Trace::LEVEL_DEBUG)) {
+	if ((_global.first) && ((int)_global.second >= Trace::LEVEL_DEBUG)) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__PACKET_MAC_FAILURE_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__PACKET_ID, packetId);
@@ -336,7 +336,7 @@ void Trace::incomingPacketMessageAuthenticationFailure(void* const tPtr, const S
 			d.add(ZT_REMOTE_TRACE_FIELD__REASON, reason);
 		}
 
-		_send(tPtr, d, _globalTarget);
+		_send(tPtr, d, _global.first);
 	}
 }
 
@@ -346,7 +346,7 @@ void Trace::incomingPacketInvalid(void* const tPtr, const SharedPtr<Path>& path,
 
 	ZT_LOCAL_TRACE(tPtr, RR, "INVALID packet %.16llx from %.10llx(%s) (%s)", packetId, source.toInt(), (path) ? path->address().toString(tmp) : "???", (reason) ? reason : "unknown reason");
 
-	if ((_globalTarget) && ((int)_globalLevel >= Trace::LEVEL_DEBUG)) {
+	if ((_global.first) && ((int)_global.second >= Trace::LEVEL_DEBUG)) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__PACKET_INVALID_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__PACKET_ID, packetId);
@@ -361,7 +361,7 @@ void Trace::incomingPacketInvalid(void* const tPtr, const SharedPtr<Path>& path,
 			d.add(ZT_REMOTE_TRACE_FIELD__REASON, reason);
 		}
 
-		_send(tPtr, d, _globalTarget);
+		_send(tPtr, d, _global.first);
 	}
 }
 
@@ -371,7 +371,7 @@ void Trace::incomingPacketDroppedHELLO(void* const tPtr, const SharedPtr<Path>& 
 
 	ZT_LOCAL_TRACE(tPtr, RR, "DROPPED HELLO from %.10llx(%s) (%s)", source.toInt(), (path) ? path->address().toString(tmp) : "???", (reason) ? reason : "???");
 
-	if ((_globalTarget) && ((int)_globalLevel >= Trace::LEVEL_DEBUG)) {
+	if ((_global.first) && ((int)_global.second >= Trace::LEVEL_DEBUG)) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__PACKET_INVALID_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__PACKET_ID, packetId);
@@ -384,19 +384,19 @@ void Trace::incomingPacketDroppedHELLO(void* const tPtr, const SharedPtr<Path>& 
 			d.add(ZT_REMOTE_TRACE_FIELD__REASON, reason);
 		}
 
-		_send(tPtr, d, _globalTarget);
+		_send(tPtr, d, _global.first);
 	}
 }
 
 void Trace::networkConfigRequestSent(void* const tPtr, const Network& network, const Address& controller)
 {
 	ZT_LOCAL_TRACE(tPtr, RR, "requesting configuration for network %.16llx", network.id());
-	if ((_globalTarget) && ((int)_globalLevel >= Trace::LEVEL_DEBUG)) {
+	if ((_global.first) && ((int)_global.second >= Trace::LEVEL_DEBUG)) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__NETWORK_CONFIG_REQUEST_SENT_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__NETWORK_ID, network.id());
 		d.add(ZT_REMOTE_TRACE_FIELD__NETWORK_CONTROLLER_ID, controller);
-		_send(tPtr, d, _globalTarget);
+		_send(tPtr, d, _global.first);
 	}
 }
 
@@ -424,7 +424,7 @@ void Trace::networkFilter(
 		_byNet.get(network.id(), byn);
 	}
 
-	if (((_globalTarget) && ((int)_globalLevel >= (int)Trace::LEVEL_RULES)) || ((byn.first) && ((int)byn.second >= (int)Trace::LEVEL_RULES))) {
+	if (((_global.first) && ((int)_global.second >= (int)Trace::LEVEL_RULES)) || ((byn.first) && ((int)byn.second >= (int)Trace::LEVEL_RULES))) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__NETWORK_FILTER_TRACE_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__NETWORK_ID, network.id());
@@ -449,8 +449,8 @@ void Trace::networkFilter(
 			d.add(ZT_REMOTE_TRACE_FIELD__FRAME_DATA, (const char*)frameData, (frameLen > 256) ? (int)256 : (int)frameLen);
 		}
 
-		if ((_globalTarget) && ((int)_globalLevel >= (int)Trace::LEVEL_RULES)) {
-			_send(tPtr, d, _globalTarget);
+		if ((_global.first) && ((int)_global.second >= (int)Trace::LEVEL_RULES)) {
+			_send(tPtr, d, _global.first);
 		}
 		if ((byn.first) && ((int)byn.second >= (int)Trace::LEVEL_RULES)) {
 			_send(tPtr, d, byn.first);
@@ -466,7 +466,7 @@ void Trace::credentialRejected(void* const tPtr, const CertificateOfMembership& 
 		_byNet.get(c.networkId(), byn);
 	}
 
-	if ((_globalTarget) || (byn.first)) {
+	if ((_global.first) || (byn.first)) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__CREDENTIAL_REJECTED_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__NETWORK_ID, c.networkId());
@@ -478,8 +478,8 @@ void Trace::credentialRejected(void* const tPtr, const CertificateOfMembership& 
 			d.add(ZT_REMOTE_TRACE_FIELD__REASON, reason);
 		}
 
-		if (_globalTarget) {
-			_send(tPtr, d, _globalTarget);
+		if (_global.first) {
+			_send(tPtr, d, _global.first);
 		}
 		if (byn.first) {
 			_send(tPtr, d, byn.first);
@@ -495,7 +495,7 @@ void Trace::credentialRejected(void* const tPtr, const CertificateOfOwnership& c
 		_byNet.get(c.networkId(), byn);
 	}
 
-	if ((_globalTarget) || (byn.first)) {
+	if ((_global.first) || (byn.first)) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__CREDENTIAL_REJECTED_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__NETWORK_ID, c.networkId());
@@ -507,8 +507,8 @@ void Trace::credentialRejected(void* const tPtr, const CertificateOfOwnership& c
 			d.add(ZT_REMOTE_TRACE_FIELD__REASON, reason);
 		}
 
-		if (_globalTarget) {
-			_send(tPtr, d, _globalTarget);
+		if (_global.first) {
+			_send(tPtr, d, _global.first);
 		}
 		if (byn.first) {
 			_send(tPtr, d, byn.first);
@@ -524,7 +524,7 @@ void Trace::credentialRejected(void* const tPtr, const Capability& c, const char
 		_byNet.get(c.networkId(), byn);
 	}
 
-	if ((_globalTarget) || (byn.first)) {
+	if ((_global.first) || (byn.first)) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__CREDENTIAL_REJECTED_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__NETWORK_ID, c.networkId());
@@ -536,8 +536,8 @@ void Trace::credentialRejected(void* const tPtr, const Capability& c, const char
 			d.add(ZT_REMOTE_TRACE_FIELD__REASON, reason);
 		}
 
-		if (_globalTarget) {
-			_send(tPtr, d, _globalTarget);
+		if (_global.first) {
+			_send(tPtr, d, _global.first);
 		}
 		if (byn.first) {
 			_send(tPtr, d, byn.first);
@@ -553,7 +553,7 @@ void Trace::credentialRejected(void* const tPtr, const Tag& c, const char* reaso
 		_byNet.get(c.networkId(), byn);
 	}
 
-	if ((_globalTarget) || (byn.first)) {
+	if ((_global.first) || (byn.first)) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__CREDENTIAL_REJECTED_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__NETWORK_ID, c.networkId());
@@ -566,8 +566,8 @@ void Trace::credentialRejected(void* const tPtr, const Tag& c, const char* reaso
 			d.add(ZT_REMOTE_TRACE_FIELD__REASON, reason);
 		}
 
-		if (_globalTarget) {
-			_send(tPtr, d, _globalTarget);
+		if (_global.first) {
+			_send(tPtr, d, _global.first);
 		}
 		if (byn.first) {
 			_send(tPtr, d, byn.first);
@@ -583,7 +583,7 @@ void Trace::credentialRejected(void* const tPtr, const Revocation& c, const char
 		_byNet.get(c.networkId(), byn);
 	}
 
-	if ((_globalTarget) || (byn.first)) {
+	if ((_global.first) || (byn.first)) {
 		Dictionary<ZT_MAX_REMOTE_TRACE_SIZE> d;
 		d.add(ZT_REMOTE_TRACE_FIELD__EVENT, ZT_REMOTE_TRACE_EVENT__CREDENTIAL_REJECTED_S);
 		d.add(ZT_REMOTE_TRACE_FIELD__NETWORK_ID, c.networkId());
@@ -594,8 +594,8 @@ void Trace::credentialRejected(void* const tPtr, const Revocation& c, const char
 			d.add(ZT_REMOTE_TRACE_FIELD__REASON, reason);
 		}
 
-		if (_globalTarget) {
-			_send(tPtr, d, _globalTarget);
+		if (_global.first) {
+			_send(tPtr, d, _global.first);
 		}
 		if (byn.first) {
 			_send(tPtr, d, byn.first);
@@ -605,8 +605,6 @@ void Trace::credentialRejected(void* const tPtr, const Revocation& c, const char
 
 void Trace::updateMemoizedSettings()
 {
-	_globalTarget = RR->node->remoteTraceTarget();
-	_globalLevel = RR->node->remoteTraceLevel();
 	const std::vector<SharedPtr<Network> > nws(RR->node->allNetworks());
 	{
 		Mutex::Lock l(_byNet_m);

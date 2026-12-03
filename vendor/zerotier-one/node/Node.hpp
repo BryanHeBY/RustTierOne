@@ -264,14 +264,6 @@ class Node : public NetworkController::Sender {
 	virtual void ncSendRevocation(const Address& destination, const Revocation& rev);
 	virtual void ncSendError(uint64_t nwid, uint64_t requestPacketId, const Address& destination, NetworkController::ErrorCode errorCode, const void* errorData, unsigned int errorDataSize);
 
-	inline const Address& remoteTraceTarget() const
-	{
-		return _remoteTraceTarget;
-	}
-	inline Trace::Level remoteTraceLevel() const
-	{
-		return _remoteTraceLevel;
-	}
 
 	inline bool localControllerHasAuthorized(const int64_t now, const uint64_t nwid, const Address& addr) const
 	{
@@ -380,8 +372,6 @@ class Node : public NetworkController::Sender {
 
 	Mutex _backgroundTasksLock;
 
-	Address _remoteTraceTarget;
-	enum Trace::Level _remoteTraceLevel;
 
 	std::atomic<int64_t> _now;
 	int64_t _lastPingCheck;

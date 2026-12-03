@@ -1,6 +1,11 @@
 //! Multipath policy, profile, and link types with conversions for the native bonding API.
 
 use std::collections::BTreeMap;
+
+/// Smallest UDP payload limit supported by a bond link.
+pub const MIN_BOND_MTU: u16 = rusttier_sys::ZT_MIN_BOND_MTU as u16;
+/// Largest UDP payload limit supported by a bond link.
+pub const MAX_BOND_MTU: u16 = rusttier_sys::ZT_MAX_PHYSMTU as u16;
 use std::ffi::CString;
 use std::ptr;
 use std::str::FromStr;
@@ -127,7 +132,7 @@ impl BondConfig {
                     if name.is_empty()
                         || name.len() >= ffi::ZT_MAX_PHYSIFNAME as usize
                         || !matches!(link.ip_preference, 0 | 4 | 6 | 46 | 64)
-                        || (link.mtu != 0 && link.mtu < 68)
+                        || (link.mtu != 0 && !(MIN_BOND_MTU..=MAX_BOND_MTU).contains(&link.mtu))
                         || (link.spare && !link.failover_to.is_empty())
                         || (!link.failover_to.is_empty()
                             && (link.failover_to == *name

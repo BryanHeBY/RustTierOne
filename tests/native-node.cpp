@@ -2,6 +2,7 @@
 
 #include "node/Node.hpp"
 #include "node/Peer.hpp"
+#include "node/Revocation.hpp"
 #include "node/Topology.hpp"
 
 #include <cassert>
@@ -410,6 +411,48 @@ void leaveWaitsForAFrameAtTheAdvertisedMtu()
 	ZT_Node_delete(raw);
 }
 
+void controllerCredentialUpdatesInvalidateOlderFrameDecisions()
+{
+	Host host;
+	ZT_Node* raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	const auto& controller = node->RR->identity;
+	const uint64_t id = (controller.address().toInt() << 24) | 1;
+	assert(node->join(id, nullptr, nullptr) == ZT_RESULT_OK);
+	{
+		const auto network = node->network(id);
+		ZeroTier::Identity member;
+		member.generate();
+		ZeroTier::NetworkConfig config;
+		config.networkId = id;
+		config.issuedTo = controller.address();
+		config.type = ZT_NETWORK_TYPE_PRIVATE;
+		assert(network->setConfiguration(nullptr, config, false) == 2);
+
+		using ZeroTier::Credential;
+		using ZeroTier::Membership;
+		ZeroTier::Revocation membership(1, id, 0, 500, 0, member.address(), Credential::CREDENTIAL_TYPE_COM);
+		ZeroTier::Revocation tag(2, id, 1, 200, 0, member.address(), Credential::CREDENTIAL_TYPE_TAG);
+		assert(membership.sign(controller) && tag.sign(controller));
+		for (bool membershipFirst : { false, true }) {
+			Membership state;
+			assert(state.addCredential(node->RR, nullptr, config, membershipFirst ? membership : tag) == Membership::ADD_ACCEPTED_NEW);
+			assert(state.addCredential(node->RR, nullptr, config, membershipFirst ? tag : membership) == Membership::ADD_ACCEPTED_NEW);
+			assert(state.comRevocationThreshold() == 500);
+		}
+		const auto admitted = network->frameAuthorization();
+		assert(admitted.valid());
+		assert(network->addCredential(nullptr, controller.address(), membership) == Membership::ADD_ACCEPTED_NEW);
+		assert(! admitted.valid() && network->frameAuthorization().valid());
+		const auto updated = network->frameAuthorization();
+		network->clean();
+		assert(network->addCredential(nullptr, controller.address(), membership) == Membership::ADD_ACCEPTED_REDUNDANT);
+		assert(updated.valid());
+	}
+	ZT_Node_delete(raw);
+}
+
 void redirectAndReprobePreserveReceiveHistory()
 {
 	Host host;
@@ -511,6 +554,7 @@ int main()
 	configurationFailureKeepsAuthorizationAndCanBeRetried();
 	retriesPortErrorWithoutResavingConfiguration();
 	leaveWaitsForAFrameAtTheAdvertisedMtu();
+	controllerCredentialUpdatesInvalidateOlderFrameDecisions();
 	redirectAndReprobePreserveReceiveHistory();
 	networkMetricsFollowTheLastActiveMember();
 }

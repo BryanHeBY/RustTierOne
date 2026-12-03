@@ -1102,7 +1102,12 @@ void Switch::_sendViaSpecificPath(void* tPtr, SharedPtr<Peer> peer, SharedPtr<Pa
 	if (userSpecifiedMtu > 0) {
 		mtu = userSpecifiedMtu;
 	}
-	mtu = std::max<unsigned int>(ZT_MIN_PHYSMTU, std::min<unsigned int>(mtu, ZT_MAX_PHYSMTU));
+	// Physical prefixes are normalized by Topology. A bond's link override
+	// can be smaller and must be honored for both sending and fragmentation.
+	mtu = std::min<unsigned int>(mtu, ZT_MAX_PHYSMTU);
+	if (mtu <= ZT_PROTO_MIN_FRAGMENT_LENGTH) {
+		return;
+	}
 	const unsigned int fragmentPayload = mtu - ZT_PROTO_MIN_FRAGMENT_LENGTH;
 	if (packet.size() > mtu + (ZT_MAX_PACKET_FRAGMENTS - 1) * fragmentPayload) {
 		// A receiver cannot reassemble more than ZT_MAX_PACKET_FRAGMENTS.

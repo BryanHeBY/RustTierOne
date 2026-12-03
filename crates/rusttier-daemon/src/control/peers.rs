@@ -7,7 +7,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rusttier::{NodeHandle, PeerInfo, PeerRole};
+use rusttier::{MAX_BOND_MTU, MIN_BOND_MTU, NodeHandle, PeerInfo, PeerRole};
 use serde_json::{Value, json};
 
 use super::{ApiError, Control, Result, hex_id, node_error};
@@ -84,7 +84,7 @@ async fn bond_set_mtu(
     };
     let mtu = u16::try_from(mtu)
         .ok()
-        .filter(|&mtu| mtu >= 68)
+        .filter(|mtu| (MIN_BOND_MTU..=MAX_BOND_MTU).contains(mtu))
         .ok_or_else(|| reject("Specified MTU is not reasonable"))?;
     if interface.is_empty() || interface.as_bytes().contains(&0) {
         return Err(reject("Specified MTU is not reasonable"));

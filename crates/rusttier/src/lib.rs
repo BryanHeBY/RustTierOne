@@ -41,7 +41,7 @@ mod transport;
 
 pub use bond::{
     BondConfig, BondDetails, BondLink, BondLinkQuality, BondLinkSelection, BondPathMetrics,
-    BondPolicy, BondProfile, SocketInfo,
+    BondPolicy, BondProfile, MAX_BOND_MTU, MIN_BOND_MTU, SocketInfo,
 };
 pub use host::{
     AddressPrefix, EthernetFrame, Host, ManagedDns, ManagedRoute, MulticastSubscription,

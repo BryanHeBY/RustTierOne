@@ -65,6 +65,8 @@ class Membership {
 		return _comRevocationThreshold;
 	}
 
+	bool hasRevocations() const { return _comRevocationThreshold != 0 || _revocations.size() != 0; }
+
 	/**
 	 * Check whether we should push MULTICAST_LIKEs to this peer, and update last sent time if true
 	 *

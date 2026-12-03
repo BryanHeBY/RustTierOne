@@ -354,7 +354,7 @@ class Network {
 			return Membership::ADD_REJECTED;
 		}
 		Mutex::Lock _l(_lock);
-		return _membership(cap.issuedTo()).addCredential(RR, tPtr, *_config, cap);
+		return _credentialUpdated(_membership(cap.issuedTo()).addCredential(RR, tPtr, *_config, cap));
 	}
 
 	/**
@@ -366,7 +366,7 @@ class Network {
 			return Membership::ADD_REJECTED;
 		}
 		Mutex::Lock _l(_lock);
-		return _membership(tag.issuedTo()).addCredential(RR, tPtr, *_config, tag);
+		return _credentialUpdated(_membership(tag.issuedTo()).addCredential(RR, tPtr, *_config, tag));
 	}
 
 	/**
@@ -383,7 +383,7 @@ class Network {
 			return Membership::ADD_REJECTED;
 		}
 		Mutex::Lock _l(_lock);
-		return _membership(coo.issuedTo()).addCredential(RR, tPtr, *_config, coo);
+		return _credentialUpdated(_membership(coo.issuedTo()).addCredential(RR, tPtr, *_config, coo));
 	}
 
 	/**
@@ -457,6 +457,15 @@ class Network {
 	void _retryPort(void* tPtr, int64_t now);
 	bool _permitsFrames() const { return ! _destroyed && _status() == ZT_NETWORK_STATUS_OK; }
 	void _newFrameEpoch(bool authorized) { _frameEpoch->store(((_frameEpoch->load() + 2) & ~uint64_t(1)) | (authorized ? 1 : 0)); }
+	Membership::AddCredentialResult _credentialUpdated(Membership::AddCredentialResult result)
+	{
+		// The caller holds _lock. A relayed or replicated frame can depend on
+		// credentials from several peers, so invalidate all old decisions.
+		if (result == Membership::ADD_ACCEPTED_NEW) {
+			_newFrameEpoch(_permitsFrames());
+		}
+		return result;
+	}
 	void _sendUpdatesToMembers(void* tPtr, const MulticastGroup* const newMulticastGroup);
 	void _announceMulticastGroupsTo(void* tPtr, const Address& peer, const std::vector<MulticastGroup>& allMulticastGroups);
 	std::vector<MulticastGroup> _allMulticastGroups() const;

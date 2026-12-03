@@ -96,7 +96,7 @@ bool Bond::configure(const ZT_RustTier_BondConfig& config, void* user, ZT_RustTi
 		for (unsigned int j = 0; j < profile.linkCount; ++j) {
 			const auto& link = profile.links[j];
 			if (! link.name || ! *link.name || strlen(link.name) >= ZT_MAX_PHYSIFNAME || ! link.failoverTo
-				|| (link.mtu && link.mtu < 68)
+				|| (link.mtu && (link.mtu < ZT_MIN_BOND_MTU || link.mtu > ZT_MAX_PHYSMTU))
 				|| (link.ipvPreference != 0 && link.ipvPreference != 4 && link.ipvPreference != 6
 					&& link.ipvPreference != 46 && link.ipvPreference != 64)) {
 				return false;

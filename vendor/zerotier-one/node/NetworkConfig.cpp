@@ -11,6 +11,7 @@
 #include "DNS.hpp"
 
 #include <algorithm>
+#include <memory>
 #include <stdint.h>
 
 namespace ZeroTier {
@@ -65,64 +66,51 @@ NetworkConfig::NetworkConfig()
 
 bool NetworkConfig::toDictionary(Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>& d, bool includeLegacy) const
 {
-	Buffer<ZT_NETWORKCONFIG_DICT_CAPACITY>* tmp = new Buffer<ZT_NETWORKCONFIG_DICT_CAPACITY>();
+	auto tmp = std::make_unique<Buffer<ZT_NETWORKCONFIG_DICT_CAPACITY>>();
 	char tmp2[128] = { 0 };
 
-	try {
+	{
 		d.clear();
 
 		// Try to put the more human-readable fields first
 
 		if (! d.add(ZT_NETWORKCONFIG_DICT_KEY_VERSION, (uint64_t)ZT_NETWORKCONFIG_VERSION)) {
-			delete tmp;
 			return false;
 		}
 		if (! d.add(ZT_NETWORKCONFIG_DICT_KEY_NETWORK_ID, this->networkId)) {
-			delete tmp;
 			return false;
 		}
 		if (! d.add(ZT_NETWORKCONFIG_DICT_KEY_TIMESTAMP, this->timestamp)) {
-			delete tmp;
 			return false;
 		}
 		if (! d.add(ZT_NETWORKCONFIG_DICT_KEY_CREDENTIAL_TIME_MAX_DELTA, this->credentialTimeMaxDelta)) {
-			delete tmp;
 			return false;
 		}
 		if (! d.add(ZT_NETWORKCONFIG_DICT_KEY_REVISION, this->revision)) {
-			delete tmp;
 			return false;
 		}
 		if (! d.add(ZT_NETWORKCONFIG_DICT_KEY_ISSUED_TO, this->issuedTo.toString(tmp2))) {
-			delete tmp;
 			return false;
 		}
 		if (! d.add(ZT_NETWORKCONFIG_DICT_KEY_REMOTE_TRACE_TARGET, this->remoteTraceTarget.toString(tmp2))) {
-			delete tmp;
 			return false;
 		}
 		if (! d.add(ZT_NETWORKCONFIG_DICT_KEY_REMOTE_TRACE_LEVEL, (uint64_t)this->remoteTraceLevel)) {
-			delete tmp;
 			return false;
 		}
 		if (! d.add(ZT_NETWORKCONFIG_DICT_KEY_FLAGS, this->flags)) {
-			delete tmp;
 			return false;
 		}
 		if (! d.add(ZT_NETWORKCONFIG_DICT_KEY_MULTICAST_LIMIT, (uint64_t)this->multicastLimit)) {
-			delete tmp;
 			return false;
 		}
 		if (! d.add(ZT_NETWORKCONFIG_DICT_KEY_TYPE, (uint64_t)this->type)) {
-			delete tmp;
 			return false;
 		}
 		if (! d.add(ZT_NETWORKCONFIG_DICT_KEY_NAME, this->name)) {
-			delete tmp;
 			return false;
 		}
 		if (! d.add(ZT_NETWORKCONFIG_DICT_KEY_MTU, (uint64_t)this->mtu)) {
-			delete tmp;
 			return false;
 		}
 
@@ -360,12 +348,6 @@ bool NetworkConfig::toDictionary(Dictionary<ZT_NETWORKCONFIG_DICT_CAPACITY>& d, 
 				return false;
 			}
 		}
-
-		delete tmp;
-	}
-	catch (...) {
-		delete tmp;
-		throw;
 	}
 
 	return true;

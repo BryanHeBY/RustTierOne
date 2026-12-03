@@ -114,6 +114,11 @@ extern "C" {
 #define ZT_MAX_PHYSMTU (ZT_MAX_PHYSPAYLOAD + ZT_MAX_HEADROOM)
 
 /**
+ * Minimum physical UDP payload for a manually configured bond link
+ */
+#define ZT_MIN_BOND_MTU 68
+
+/**
  * Maximum size of a remote trace message's serialized Dictionary
  */
 #define ZT_MAX_REMOTE_TRACE_SIZE 10000

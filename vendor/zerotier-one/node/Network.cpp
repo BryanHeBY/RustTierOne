@@ -1698,8 +1698,9 @@ void Network::clean()
 		Membership* m = (Membership*)0;
 		Hashtable<Address, Membership>::Iterator i(_memberships);
 		while (i.next(a, m)) {
-			if (! RR->topology->getPeerNoCache(*a)) {
+			if (! m->hasRevocations() && ! RR->topology->getPeerNoCache(*a)) {
 				_memberships.erase(*a);
+				_newFrameEpoch(_permitsFrames());
 			}
 			else {
 				m->clean(now, *_config);
@@ -1762,7 +1763,7 @@ Membership::AddCredentialResult Network::addCredential(void* tPtr, const Certifi
 		return Membership::ADD_REJECTED;
 	}
 	Mutex::Lock _l(_lock);
-	return _membership(com.issuedTo()).addCredential(RR, tPtr, *_config, com);
+	return _credentialUpdated(_membership(com.issuedTo()).addCredential(RR, tPtr, *_config, com));
 }
 
 Membership::AddCredentialResult Network::addCredential(void* tPtr, const Address& sentFrom, const Revocation& rev)
@@ -1774,7 +1775,7 @@ Membership::AddCredentialResult Network::addCredential(void* tPtr, const Address
 	Mutex::Lock _l(_lock);
 	Membership& m = _membership(rev.target());
 
-	const Membership::AddCredentialResult result = m.addCredential(RR, tPtr, *_config, rev);
+	const Membership::AddCredentialResult result = _credentialUpdated(m.addCredential(RR, tPtr, *_config, rev));
 
 	if ((result == Membership::ADD_ACCEPTED_NEW) && (rev.fastPropagate())) {
 		Address* a = (Address*)0;

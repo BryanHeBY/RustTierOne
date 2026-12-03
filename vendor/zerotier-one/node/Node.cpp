@@ -1297,7 +1297,7 @@ enum ZT_ResultCode ZT_RustTier_rotateBond(ZT_Node* node, uint64_t peer)
 
 enum ZT_ResultCode ZT_RustTier_setBondMtu(ZT_Node* node, uint16_t mtu, const char* interfaceName, const struct sockaddr_storage* remote)
 {
-	if (! node || mtu < 68 || ! interfaceName || ! *interfaceName || ! remote || (remote->ss_family != AF_INET && remote->ss_family != AF_INET6)) {
+	if (! node || mtu < ZT_MIN_BOND_MTU || mtu > ZT_MAX_PHYSMTU || ! interfaceName || ! *interfaceName || ! remote || (remote->ss_family != AF_INET && remote->ss_family != AF_INET6)) {
 		return ZT_RESULT_ERROR_BAD_PARAMETER;
 	}
 	try {

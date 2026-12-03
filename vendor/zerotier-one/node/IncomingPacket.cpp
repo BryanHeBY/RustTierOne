@@ -932,7 +932,6 @@ bool IncomingPacket::_doEXT_FRAME(const RuntimeEnvironment* RR, void* tPtr, cons
 	const uint64_t nwid = at<uint64_t>(ZT_PROTO_VERB_EXT_FRAME_IDX_NETWORK_ID);
 	const SharedPtr<Network> network(RR->node->network(nwid));
 	if (network) {
-		const auto authorization = network->frameAuthorization();
 		const unsigned int flags = (*this)[ZT_PROTO_VERB_EXT_FRAME_IDX_FLAGS];
 
 		unsigned int comLen = 0;
@@ -944,6 +943,7 @@ bool IncomingPacket::_doEXT_FRAME(const RuntimeEnvironment* RR, void* tPtr, cons
 			}
 		}
 
+		const auto authorization = network->frameAuthorization();
 		if (! network->gate(tPtr, peer)) {
 			RR->t->incomingNetworkAccessDenied(tPtr, network, _path, packetId(), size(), peer->address(), Packet::VERB_EXT_FRAME, true);
 			_sendErrorNeedCredentials(RR, tPtr, peer, nwid);
@@ -1318,7 +1318,6 @@ bool IncomingPacket::_doMULTICAST_FRAME(const RuntimeEnvironment* RR, void* tPtr
 
 	const SharedPtr<Network> network(RR->node->network(nwid));
 	if (network) {
-		const auto authorization = network->frameAuthorization();
 		// Offset -- size of optional fields added to position of later fields
 		unsigned int offset = 0;
 
@@ -1331,6 +1330,7 @@ bool IncomingPacket::_doMULTICAST_FRAME(const RuntimeEnvironment* RR, void* tPtr
 			}
 		}
 
+		const auto authorization = network->frameAuthorization();
 		if (! network->gate(tPtr, peer)) {
 			_sendErrorNeedCredentials(RR, tPtr, peer, nwid);
 			return false;

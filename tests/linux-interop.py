@@ -2633,11 +2633,14 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
     if rust.command("bond", "setmtu", "900", first, remote).stdout != original_mtu:
         raise RuntimeError("bond setmtu text differs from the original CLI")
     verify_wire_mtu(rust, stock, first, remote, stock_addresses[4], "900")
+    rust.command("bond", "setmtu", "480", first, remote)
+    verify_wire_mtu(rust, stock, first, remote, stock_addresses[4], "480")
+    rust.command("bond", "setmtu", "900", first, remote)
     unknown = "192.0.2.99" if family == 4 else "2001:db8::99"
     missing = rust.command("bond", "setmtu", "900", first, unknown, check=False)
     if (missing.returncode, missing.stdout, missing.stderr) != (1, "400 Failed to set MTU: Unable to find specified link\n", ""):
         raise RuntimeError("bond setmtu did not report the unknown path")
-    for mtu in ("67", "65536"):
+    for mtu in ("67", "10325", "65536"):
         bad_mtu = rust.command("bond", "setmtu", mtu, first, remote, check=False)
         if (bad_mtu.returncode, bad_mtu.stdout, bad_mtu.stderr) != (1, "400 Failed to set MTU: Specified MTU is not reasonable\n", ""):
             raise RuntimeError(f"bond setmtu did not report the invalid MTU {mtu}")

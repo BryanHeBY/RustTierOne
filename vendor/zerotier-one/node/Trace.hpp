@@ -164,8 +164,9 @@ class Trace {
 	void _send(void* const tPtr, const Dictionary<ZT_MAX_REMOTE_TRACE_SIZE>& d, const Address& dest);
 	void _spamToAllNetworks(void* const tPtr, const Dictionary<ZT_MAX_REMOTE_TRACE_SIZE>& d, const Level level);
 
-	Address _globalTarget;
-	Trace::Level _globalLevel;
+	// The client has no global remote trace destination. Keep the disabled
+	// setting immutable while per-network settings are refreshed independently.
+	const std::pair<Address, Level> _global{Address(), LEVEL_NORMAL};
 	Hashtable<uint64_t, std::pair<Address, Trace::Level> > _byNet;
 	Mutex _byNet_m;
 };
