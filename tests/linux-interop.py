@@ -3700,6 +3700,7 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
         "allowSecondaryPort": False, "portMappingEnabled": False, "allowTcpFallbackRelay": False,
     }}), encoding="utf-8")
     saved_identity = public.read_text().split(":", 1)[0]
+    saved_public = public.read_bytes()
     # Only prepare the temporary RustTier fixture. Identities and the signed
     # Moon are already present when the account runs the client.
     directory.chmod(0o711)
@@ -3766,6 +3767,7 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
     peer_cache = rust.home / "peers.d" / f"{stock_id}.peer"
     for cache in (network_cache, peer_cache):
         cache.chmod(0)
+    public.chmod(0)
     peer_cache.parent.chmod(0o500)
 
     passwd = Path("/etc/passwd").read_text(encoding="utf-8")
@@ -3784,6 +3786,8 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
     finish, restarted_identity = launch(prefix=service_prefix("zerotier-one"))
     if restarted_identity != identity or overlay_addresses(until("restored service-account TAP", port)) != addresses:
         raise RuntimeError("the service-account daemon did not restore its identity and network membership")
+    if public.read_bytes() != saved_public or public.stat().st_mode & 0o777 != 0o600:
+        raise RuntimeError("the service-account daemon did not restore the inaccessible public identity")
     for family in (4, 6):
         try:
             until(f"stock reached the restarted service account over IPv{family}", lambda: ping(stock, addresses[family]))

@@ -144,6 +144,8 @@ At startup and once per hour, `rusttierd` removes regular peer cache files in `p
 
 RustTier reads saved network, peer, Moon, and Planet data only up to the native buffer size, matching the original daemon's cache reads. The native parsers still validate the data. An oversized private identity file stops startup and stays on disk for recovery.
 
+On startup, RustTier rebuilds a missing, truncated, or stale `identity.public` from the validated local private identity. An unreadable public copy is treated as a cache miss. The daemon logs an error if the public copy cannot be written and starts with the validated key. A public key mistakenly placed in `identity.secret` causes a startup error.
+
 The daemon logs unreadable caches and falls back to the core's normal recovery. It can request fresh network configuration even if the service account cannot read the old cache file. Failed peer or Planet cache writes are logged while the daemon continues to run with its in-memory state. State reads require regular files and can follow links to regular files.
 
 Set `settings.multicoreEnabled` to `true` in `local.conf` to run TAP I/O on a separate Rust thread pool. `settings.concurrency` sets the worker and per-interface queue count. It defaults to two when at least four CPUs are available, and one otherwise. With `settings.cpuPinningEnabled` set to `true`, the workers pin to distinct CPUs from the process's allowed CPU mask. The native node retains its dedicated owner thread. [Linux multiqueue TUN/TAP](https://docs.kernel.org/networking/tuntap.html#multiqueue-tuntap-interface)

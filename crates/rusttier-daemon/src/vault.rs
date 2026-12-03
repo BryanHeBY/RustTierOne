@@ -373,9 +373,7 @@ impl StateStore for SessionStore {
         {
             Some(bytes) => Ok(Some(bytes[..bytes.len().min(limit)].to_vec())),
             None => match self.disk.load_prefix(key, limit) {
-                Err(error)
-                    if !matches!(key, StateKey::IdentitySecret | StateKey::IdentityPublic) =>
-                {
+                Err(error) if key != StateKey::IdentitySecret => {
                     eprintln!("rusttierd could not read cached {key:?}: {error}");
                     Ok(None)
                 }
@@ -395,7 +393,12 @@ impl StateStore for SessionStore {
                 "the active Vault identity cannot be changed by the node",
             )),
             None => match self.disk.save(key, value) {
-                Err(error) if matches!(key, StateKey::Peer(_) | StateKey::Planet) => {
+                Err(error)
+                    if matches!(
+                        key,
+                        StateKey::IdentityPublic | StateKey::Peer(_) | StateKey::Planet
+                    ) =>
+                {
                     eprintln!("rusttierd could not save cached {key:?}: {error}");
                     Ok(())
                 }
@@ -425,6 +428,28 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn unavailable_public_identity_keeps_the_saved_private_key() {
+        let home = tempfile::tempdir().unwrap();
+        let mut disk = DirectoryStateStore::open(home.path()).unwrap();
+        let identity = IdentityData::from_identity(Identity::generate(None).unwrap()).unwrap();
+        disk.save(
+            StateKey::IdentitySecret,
+            identity.bytes(StateKey::IdentitySecret),
+        )
+        .unwrap();
+        let public = home.path().join("identity.public");
+        std::fs::create_dir(&public).unwrap();
+
+        let store = SessionStore {
+            disk,
+            identity: None,
+        };
+        let node = rusttier::Node::new(store, rusttier::NodeOptions::default(), 0).unwrap();
+        assert_eq!(node.status().public_identity, identity.public);
+        assert!(public.is_dir());
+    }
 
     #[test]
     fn unavailable_planet_cache_uses_the_builtin_world() {

@@ -78,17 +78,11 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 	int n = stateObjectGet(tptr, ZT_STATE_OBJECT_IDENTITY_SECRET, idtmp, tmp, sizeof(tmp) - 1);
 	if (n > 0) {
 		tmp[n] = (char)0;
-		if (RR->identity.fromString(tmp)) {
-			RR->identity.toString(false, RR->publicIdentityStr);
-			RR->identity.toString(true, RR->secretIdentityStr);
-		}
-		else {
+		if (! RR->identity.fromString(tmp) || ! RR->identity.hasPrivate() || ! RR->identity.locallyValidate()) {
 			throw ZT_EXCEPTION_INVALID_IDENTITY;
 		}
-
-		if (! RR->identity.locallyValidate()) {
-			throw ZT_EXCEPTION_INVALID_IDENTITY;
-		}
+		RR->identity.toString(false, RR->publicIdentityStr);
+		RR->identity.toString(true, RR->secretIdentityStr);
 	}
 
 	if (n <= 0) {
@@ -104,10 +98,9 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 		idtmp[0] = RR->identity.address().toInt();
 		idtmp[1] = 0;
 		n = stateObjectGet(tptr, ZT_STATE_OBJECT_IDENTITY_PUBLIC, idtmp, tmp, sizeof(tmp) - 1);
-		if ((n > 0) && (n < (int)sizeof(RR->publicIdentityStr)) && (n < (int)sizeof(tmp))) {
-			if (memcmp(tmp, RR->publicIdentityStr, n)) {
-				stateObjectPut(tptr, ZT_STATE_OBJECT_IDENTITY_PUBLIC, idtmp, RR->publicIdentityStr, (unsigned int)strlen(RR->publicIdentityStr));
-			}
+		const unsigned int publicIdentityLength = (unsigned int)strlen(RR->publicIdentityStr);
+		if (n != (int)publicIdentityLength || memcmp(tmp, RR->publicIdentityStr, publicIdentityLength) != 0) {
+			stateObjectPut(tptr, ZT_STATE_OBJECT_IDENTITY_PUBLIC, idtmp, RR->publicIdentityStr, publicIdentityLength);
 		}
 	}
 

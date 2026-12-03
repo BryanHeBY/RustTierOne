@@ -82,6 +82,53 @@ fn restores_identity_from_private_state_files() {
 }
 
 #[test]
+fn restores_the_public_identity_from_a_valid_private_key() {
+    let home = tempfile::tempdir().unwrap();
+    let store = DirectoryStateStore::open(home.path()).unwrap();
+    let first = Node::new(store, NodeOptions::default(), now_ms()).unwrap();
+    let status = first.status();
+    drop(first);
+    let secret = home.path().join("identity.secret");
+    let original = std::fs::read(&secret).unwrap();
+    let public = home.path().join("identity.public");
+    let canonical = status.public_identity.as_bytes();
+    let oversized = vec![b'x'; 4096];
+
+    for saved in [
+        None,
+        Some(&canonical[..10]),
+        Some(&oversized),
+        Some(b"stale"),
+    ] {
+        if let Some(bytes) = saved {
+            std::fs::write(&public, bytes).unwrap();
+        } else {
+            std::fs::remove_file(&public).unwrap();
+        }
+        let store = DirectoryStateStore::open(home.path()).unwrap();
+        let node = Node::new(store, NodeOptions::default(), now_ms()).unwrap();
+        assert_eq!(node.id(), status.id);
+        assert_eq!(std::fs::read(&public).unwrap(), canonical);
+        assert!(std::fs::read(&secret).unwrap() == original);
+    }
+}
+
+#[test]
+fn rejects_a_public_key_in_place_of_the_private_identity() {
+    let home = tempfile::tempdir().unwrap();
+    let store = DirectoryStateStore::open(home.path()).unwrap();
+    let first = Node::new(store, NodeOptions::default(), now_ms()).unwrap();
+    let public = first.status().public_identity;
+    drop(first);
+    let secret_file = home.path().join("identity.secret");
+    std::fs::write(&secret_file, public.as_bytes()).unwrap();
+
+    let store = DirectoryStateStore::open(home.path()).unwrap();
+    assert!(Node::new(store, NodeOptions::default(), now_ms()).is_err());
+    assert_eq!(std::fs::read(&secret_file).unwrap(), public.as_bytes());
+}
+
+#[test]
 fn directory_store_excludes_another_owner_and_persists_deletion() {
     let root = tempfile::tempdir().unwrap();
     let key = StateKey::Network(0xabc);
