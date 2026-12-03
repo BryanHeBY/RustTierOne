@@ -98,8 +98,9 @@ struct Record {
 
 impl Vault {
     pub fn configure(settings: Option<&Settings>) -> io::Result<Option<Self>> {
-        let configured = Settings::default();
-        let settings = settings.unwrap_or(&configured);
+        let explicit = settings.is_some();
+        let defaults = Settings::default();
+        let settings = settings.unwrap_or(&defaults);
         let select = |name: &str, value: &str| {
             std::env::var(name)
                 .ok()
@@ -108,8 +109,14 @@ impl Vault {
         };
         let address = select("VAULT_ADDR", &settings.address);
         let token = Zeroizing::new(select("VAULT_TOKEN", &settings.token));
-        if address.is_empty() || token.is_empty() {
+        if !explicit && address.is_empty() {
             return Ok(None);
+        }
+        if address.is_empty() || token.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Vault address and token are required",
+            ));
         }
         let mut path = select("VAULT_PATH", &settings.path);
         if path.is_empty() {

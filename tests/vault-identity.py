@@ -88,10 +88,10 @@ def create_identity(home):
     return {name: (home / f"identity.{name}").read_text().strip() for name in ("public", "secret")}
 
 
-def configure(home, port, *, vault_path="unused/path"):
+def configure(home, port, *, vault_path="unused/path", token=CONFIG_TOKEN):
     (home / "local.conf").write_text(json.dumps({"settings": {"vault": {
         "vaultURL": f"http://127.0.0.1:{port}",
-        "vaultToken": CONFIG_TOKEN,
+        "vaultToken": token,
         "vaultPath": vault_path,
     }}}))
 
@@ -185,6 +185,12 @@ def test(root, vault):
             if TOKEN in serialized or CONFIG_TOKEN in serialized or identity["secret"] in serialized:
                 raise RuntimeError("management output disclosed Vault credentials")
 
+    configure(home, vault.server_port, token="")
+    with daemon(home, failure="Vault address and token are required", token=""):
+        pass
+    if any((home / f"identity.{name}").exists() for name in identity):
+        raise RuntimeError("missing Vault credentials recreated a local identity")
+    configure(home, vault.server_port)
     with daemon(home):
         assert_identity(home, identity)
         if vault.writes != 1:
