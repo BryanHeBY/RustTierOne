@@ -109,11 +109,7 @@ fn start(options: Options) -> Result<(), Box<dyn Error>> {
     }
     let mut startup = lifecycle::Startup::new(options.background_child);
     let result = (|| -> Result<(), Box<dyn Error>> {
-        if let Some(user) = &options.user {
-            privileges::switch_user(user).map_err(|error| {
-                io::Error::new(error.kind(), format!("could not start as {user}: {error}"))
-            })?;
-        }
+        privileges::configure(home, options.user.as_deref(), options.keep_user)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

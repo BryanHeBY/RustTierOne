@@ -124,7 +124,7 @@ For Ethernet bridging, the controller designates the RustTier member as an activ
 
 A root launcher can pass `--user <account>` to run `rusttierd` under an existing non-root Linux account. Use a state directory and files owned by that account. The daemon switches to its UID and primary GID before starting worker threads and retains only `CAP_NET_ADMIN`, `CAP_NET_RAW`, and `CAP_NET_BIND_SERVICE` available to the launcher. This also works with `-d`. [Linux capabilities](https://man7.org/linux/man-pages/man7/capabilities.7.html)
 
-Existing ZeroTier launch scripts can pass `-U` (`--keep-user`) to keep the launcher's user and group in both foreground and background mode. RustTier uses the launcher's credentials by default. `-U` and `--user` are mutually exclusive.
+A root launch automatically uses `rusttier-one` or `zerotier-one` when the account owns the existing state directory. This preserves the service account when taking over a ZeroTier installation. To enable automatic selection for a new installation, provision the directory under the dedicated account before startup. RustTier keeps the launcher's credentials for other directories, and `-U` (`--keep-user`) explicitly preserves them in both launch modes. `-U` and `--user` are mutually exclusive. [ZeroTier One 1.16.2 service account selection](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/one.cpp#L1762)
 
 The daemon uses ZeroTier's address scopes for `allowGlobal`. A comma-separated list of CIDRs in the per-network `allowManaged` file setting limits managed addresses and routes to prefixes contained in that list. Managed gateway routes use Linux metric 5000 so lower-metric physical routes with the same destination prefix retain priority. [ZeroTier One 1.16.2 managed network policy](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/service/OneService.cpp#L2997)
 
@@ -348,7 +348,7 @@ After building the workspace, run `python3 tests/vault-identity.py` to exercise 
 
 Add `--openbao /path/to/bao` to the full suite to also verify migration, read-only credentials, and restart recovery against a real OpenBao server. Run `python3 tests/vault-identity.py --openbao /path/to/bao` for this case alone. It starts an in-memory server on private loopback and exercises KV v1 and the default `cubbyhole/zerotier` path. [OpenBao dev server](https://openbao.org/docs/concepts/dev-server/)
 
-Pass `--daemon-user <account>` to verify the real process credentials, retained network capabilities, TAP traffic with the original client, and state across daemon restarts. Use an existing non-root account. An unprivileged test launcher needs `getsubids` and subordinate UID/GID ranges that can map the account's IDs in the test namespace.
+Pass `--daemon-user <account>` to verify explicit and automatic account selection, the `-U` override, retained network capabilities, TAP traffic with the original client, and state across daemon restarts. Use an existing non-root account. An unprivileged test launcher needs `getsubids` and subordinate UID/GID ranges that can map the account's IDs in the test namespace.
 
 Run it with `--config-api` to verify health, authenticated configuration updates, and network connectivity after restarting both daemons. The test saves a settings update with 512 peer bonding assignments. The Rust daemon also retries a live port update after the conflicting socket closes.
 

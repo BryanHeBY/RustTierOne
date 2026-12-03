@@ -3679,8 +3679,8 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
     allowed = sum(1 << capability for capability in (10, 12, 13))  # NET_BIND_SERVICE, NET_ADMIN, NET_RAW
     expected = int(credentials(os.getpid())["CapPrm"], 16) & allowed
 
-    def launch():
-        run(*rust.prefix, args.rusttierd, "-d", "--user", account.pw_name, f"-p{PORT}", rust.home)
+    def launch(*options, prefix=()):
+        run(*rust.prefix, *prefix, args.rusttierd, "-d", *options, f"-p{PORT}", rust.home)
         pid, finish = track_background_daemon(cleanup, rust)
         for thread in (Path(f"/proc/{pid}/task")).iterdir():
             status = credentials(thread.name)
@@ -3701,7 +3701,7 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
 
     for node in (root, stock):
         until(f"{node.label} management API", lambda: node.request("info"))
-    finish, identity = launch()
+    finish, identity = launch("--user", account.pw_name)
     if identity != saved_identity:
         raise RuntimeError("the service-account daemon did not load the existing identity")
     network = f"ff0a{moon}01"
@@ -3729,7 +3729,20 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
         cache.chmod(0)
     peer_cache.parent.chmod(0o500)
 
-    finish, restarted_identity = launch()
+    passwd = Path("/etc/passwd").read_text(encoding="utf-8")
+    account_file = directory / "service-passwd"
+
+    def service_prefix(name):
+        entries = [line for line in passwd.splitlines()
+                   if line.split(":", 1)[0] not in {"rusttier-one", "zerotier-one"}]
+        entries.append(f"{name}:x:{account.pw_uid}:{account.pw_gid}::/:/usr/bin/nologin")
+        account_file.write_text("\n".join(entries) + "\n", encoding="utf-8")
+        return (
+            "unshare", "--mount", "--propagation", "private", "sh", "-c",
+            'mount --bind "$1" /etc/passwd && shift && exec "$@"', "service-account", account_file,
+        )
+
+    finish, restarted_identity = launch(prefix=service_prefix("zerotier-one"))
     if restarted_identity != identity or overlay_addresses(until("restored service-account TAP", port)) != addresses:
         raise RuntimeError("the service-account daemon did not restore its identity and network membership")
     for family in (4, 6):
@@ -3748,8 +3761,29 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
     if f"could not save cached Peer({int(stock_id, 16)})" not in log:
         raise RuntimeError("the read-only directory did not exercise a failed peer cache write")
     peer_cache.parent.chmod(0o700)
+
+    prefix = service_prefix("rusttier-one")
+    finish, restarted_identity = launch(prefix=prefix)
+    if restarted_identity != identity or finish() != 0:
+        raise RuntimeError("startup with the RustTier service account did not restore the identity")
+
+    run(*rust.prefix, *prefix, args.rusttierd, "-d", "-U", f"-p{PORT}", rust.home)
+    pid, finish = track_background_daemon(cleanup, rust)
+    if list(map(int, credentials(pid)["Uid"].split())) != [0] * 4 or finish() != 0:
+        raise RuntimeError("-U did not preserve the credentials of the root launcher")
+    if rust.home.stat().st_uid != account.pw_uid or secret.stat().st_uid != account.pw_uid:
+        raise RuntimeError("starting with -U changed ownership of existing service-account state")
+
+    root_owned = Node(directory / "root-owned", args.rusttierctl, rust.prefix, rust=True)
+    run(*root_owned.prefix, *prefix, args.rusttierd, "-d", "--headless", "-p0", root_owned.home)
+    pid, finish = track_background_daemon(cleanup, root_owned)
+    if list(map(int, credentials(pid)["Uid"].split())) != [0] * 4 or finish() != 0:
+        raise RuntimeError("an unrelated root-owned state directory was switched to the service account")
+    if root_owned.home.stat().st_uid != 0:
+        raise RuntimeError("startup changed ownership of the root-owned state directory")
     print("A non-root RustTier service account recovered its membership and traffic from unreadable network and peer caches",
           flush=True)
+    print("Both dedicated account names selected non-root startup and -U kept the root launcher", flush=True)
 
 
 def test_web_app(args, cleanup, rust, stock, rust_address, stock_address, root_address):
