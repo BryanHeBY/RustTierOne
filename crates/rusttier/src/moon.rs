@@ -9,6 +9,21 @@ use zeroize::Zeroize;
 use crate::{Error, identity::collect_output, net};
 
 pub const WORLD_KEY_SIZE: usize = ffi::ZT_RUSTTIER_WORLD_KEY_SIZE as usize;
+pub(crate) const WORLD_MAX_SIZE: usize = ffi::ZT_RUSTTIER_WORLD_MAX_SIZE as usize;
+
+/// Read the ID of a binary `.moon` file after checking its format and public root identities.
+/// The caller establishes trust in an initial definition before installing it.
+pub fn moon_id(encoded: &[u8]) -> Result<u64, Error> {
+    let mut id = 0;
+    // SAFETY: The encoded slice stays live and `id` points to writable storage.
+    let result =
+        unsafe { ffi::ZT_RustTier_moonId(encoded.as_ptr().cast(), encoded.len(), &mut id) };
+    if result == ffi::ZT_RESULT_OK {
+        Ok(id)
+    } else {
+        Err(Error::Core(result))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorldType {

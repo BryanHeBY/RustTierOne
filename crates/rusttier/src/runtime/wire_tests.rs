@@ -48,6 +48,7 @@ struct NativeHost {
     rust_endpoint: SocketAddr,
     outbound: mpsc::Sender<Vec<u8>>,
     received: Vec<(u64, u64, Vec<u8>)>,
+    moon: Option<(u64, Vec<u8>)>,
 }
 
 unsafe extern "C" fn send_wire(
@@ -110,10 +111,11 @@ impl NativePeer {
             rust_endpoint,
             outbound,
             received: Vec::new(),
+            moon: None,
         });
         let callbacks = ffi::ZT_Node_Callbacks {
             version: 0,
-            stateGetFunction: Some(missing_state),
+            stateGetFunction: Some(load_native_state),
             statePutFunction: Some(discard_state),
             wirePacketSendFunction: Some(send_wire),
             virtualNetworkFrameFunction: None,
@@ -166,6 +168,13 @@ impl NativePeer {
         )
     }
 
+    fn orbit(&mut self, world: u64, definition: Vec<u8>) {
+        self.host.moon = Some((world, definition));
+        // SAFETY: The test owns the native node and its state callback context.
+        let result = unsafe { ffi::ZT_Node_orbit(self.raw, ptr::null_mut(), world, 0) };
+        assert_eq!(result, ffi::ZT_RESULT_OK);
+    }
+
     async fn run(&mut self, mut inbound: mpsc::Receiver<Vec<u8>>) {
         let remote = net::to_native(self.host.rust_endpoint);
         let mut clock = tokio::time::interval(Duration::from_millis(50));
@@ -212,16 +221,29 @@ impl Drop for NativePeer {
     }
 }
 
-unsafe extern "C" fn missing_state(
+unsafe extern "C" fn load_native_state(
     _: *mut ffi::ZT_Node,
+    user: *mut c_void,
     _: *mut c_void,
-    _: *mut c_void,
-    _: ffi::ZT_StateObjectType,
-    _: *const u64,
-    _: *mut c_void,
-    _: c_uint,
+    kind: ffi::ZT_StateObjectType,
+    id: *const u64,
+    output: *mut c_void,
+    limit: c_uint,
 ) -> c_int {
-    -1
+    if kind != ffi::ZT_STATE_OBJECT_MOON {
+        return -1;
+    }
+    // SAFETY: The test's context and the core's state key live for this callback.
+    let host = unsafe { &*user.cast::<NativeHost>() };
+    let Some((world, bytes)) = &host.moon else {
+        return -1;
+    };
+    if *world != unsafe { *id } || bytes.len() > limit as usize {
+        return -1;
+    }
+    // SAFETY: The output holds `limit` bytes and does not alias the host's buffer.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output.cast(), bytes.len()) };
+    bytes.len() as c_int
 }
 
 unsafe extern "C" fn discard_state(
@@ -244,18 +266,30 @@ async fn exchanges_user_messages_with_the_native_client_without_joining_a_networ
     let mut peer = NativePeer::start(rust_endpoint, to_rust);
     let (peer_id, root) = peer.root(native_endpoint);
     let dir = tempfile::tempdir().unwrap();
-    let mut store = DirectoryStateStore::open(dir.path()).unwrap();
+    let store = DirectoryStateStore::open(dir.path()).unwrap();
     let signer = WorldSigningKey::generate().unwrap();
+    let next = WorldSigningKey::generate().unwrap();
+    let timestamp = unix_ms().unwrap() as u64;
+    let roots = [root];
     let moon = sign_world(
         WorldType::Moon,
         peer_id,
-        unix_ms().unwrap() as u64,
+        timestamp,
         &signer,
-        signer.public_key(),
-        &[root],
+        next.public_key(),
+        &roots,
     )
     .unwrap();
-    store.save(StateKey::Moon(peer_id), Some(&moon)).unwrap();
+    let updated = sign_world(
+        WorldType::Moon,
+        peer_id,
+        timestamp + 1,
+        &next,
+        next.public_key(),
+        &roots,
+    )
+    .unwrap();
+    peer.orbit(peer_id, updated.clone());
     let runtime = NodeRuntime::start(
         store,
         TestWire {
@@ -268,16 +302,25 @@ async fn exchanges_user_messages_with_the_native_client_without_joining_a_networ
     .await
     .unwrap();
     let node = runtime.handle();
+    node.install_moon(peer_id, moon.clone()).await.unwrap();
+    node.orbit(peer_id, None).await.unwrap();
     let mut events = node.events();
     let exchange = async {
         loop {
             if node.peers().await.unwrap().iter().any(|peer| {
                 peer.id.as_u64() == peer_id && peer.paths.iter().any(|path| path.preferred)
-            }) {
+            }) && node.moons().await.unwrap()[0].timestamp == timestamp + 1
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        node.install_moon(peer_id, moon).await.unwrap();
+        let cache = dir
+            .path()
+            .join("moons.d")
+            .join(format!("{peer_id:016x}.moon"));
+        assert_eq!(std::fs::read(cache).unwrap(), updated);
         for id in [0, 0x00ff_0000_0001, peer_id | (1 << 40), node.id().as_u64()] {
             assert!(matches!(
                 node.send_user_message(id, 1, vec![]).await,

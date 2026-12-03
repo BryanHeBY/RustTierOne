@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 
 namespace {
 
@@ -16,6 +17,7 @@ static_assert(ZT_RUSTTIER_WORLD_KEY_SIZE == ZT_ECC_PUBLIC_KEY_SET_LEN);
 static_assert(ZT_RUSTTIER_WORLD_KEY_SIZE == ZT_ECC_PRIVATE_KEY_SET_LEN);
 static_assert(ZT_RUSTTIER_WORLD_PLANET == ZeroTier::World::TYPE_PLANET);
 static_assert(ZT_RUSTTIER_WORLD_MOON == ZeroTier::World::TYPE_MOON);
+static_assert(ZT_RUSTTIER_WORLD_MAX_SIZE == ZT_WORLD_MAX_SERIALIZED_LENGTH);
 
 struct TemporaryKeyPair {
 	ZeroTier::ECC::Pair keys;
@@ -27,6 +29,34 @@ struct TemporaryKeyPair {
 };
 
 }  // namespace
+
+ZT_ResultCode ZT_RustTier_moonId(const void* data, size_t length, uint64_t* id)
+{
+	using namespace ZeroTier;
+	if (! data || ! id || length == 0 || length > ZT_WORLD_MAX_SERIALIZED_LENGTH) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		const Buffer<ZT_WORLD_MAX_SERIALIZED_LENGTH> encoded(data, static_cast<unsigned int>(length));
+		World world;
+		if (world.deserialize(encoded) != length || world.type() != World::TYPE_MOON || ! world.id() || world.roots().empty()) {
+			return ZT_RESULT_ERROR_BAD_PARAMETER;
+		}
+		for (const auto& root : world.roots()) {
+			if (root.identity.hasPrivate() || ! root.identity.locallyValidate()) {
+				return ZT_RESULT_ERROR_BAD_PARAMETER;
+			}
+		}
+		*id = world.id();
+		return ZT_RESULT_OK;
+	}
+	catch (const std::bad_alloc&) {
+		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;
+	}
+	catch (...) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+}
 
 ZT_ResultCode ZT_RustTier_generateWorldKeyPair(ZT_RustTier_WorldKeyPair* output)
 {

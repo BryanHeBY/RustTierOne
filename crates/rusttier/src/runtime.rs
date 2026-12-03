@@ -327,6 +327,13 @@ impl NodeHandle {
         self.request(Command::Networks).await
     }
 
+    /// Save an approved `.moon` trust anchor for a subsequent call to [`Self::orbit`].
+    /// Keep an existing definition for the ID, including authenticated updates.
+    pub async fn install_moon(&self, world: u64, encoded: Vec<u8>) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::InstallMoon(world, encoded, reply))
+            .await
+    }
+
     pub async fn orbit(&self, world: u64, seed: Option<u64>) -> Result<(), RuntimeError> {
         self.request(|reply| Command::Orbit(world, seed, reply))
             .await
@@ -594,6 +601,7 @@ enum Command {
     Network(u64, Reply<Option<NetworkConfig>>),
     Networks(Reply<Vec<NetworkConfig>>),
     Moons(Reply<Vec<Moon>>),
+    InstallMoon(u64, Vec<u8>, Reply<()>),
     Orbit(u64, Option<u64>, Reply<()>),
     Deorbit(u64, Reply<()>),
     OpenPort(u64, Reply<PortChannels>),
@@ -997,6 +1005,9 @@ fn handle_command(
         Command::Networks(reply) => {
             let _ = reply.send(node.networks().map_err(Into::into));
         }
+        Command::InstallMoon(world, encoded, reply) => {
+            let _ = reply.send(node.install_moon(world, &encoded).map_err(Into::into));
+        }
         Command::Orbit(world, seed, reply) => {
             let _ = reply.send(node.orbit(world, seed).map_err(Into::into));
         }
@@ -1259,6 +1270,93 @@ mod tests {
         async fn send(&self, _: OutgoingPacket) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn imported_moon_preserves_cached_updates_and_can_be_retired_before_orbit() {
+        use crate::{
+            DirectoryStateStore, Identity, MoonRoot, WorldSigningKey, WorldType, moon_id,
+            sign_world,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = Identity::generate(None).unwrap();
+        let world = root.address().as_u64();
+        let roots = [MoonRoot {
+            public_identity: root.public_string().unwrap(),
+            stable_endpoints: vec!["192.0.2.9:9993".parse().unwrap()],
+        }];
+        let initial = WorldSigningKey::generate().unwrap();
+        let next = WorldSigningKey::generate().unwrap();
+        let original = sign_world(
+            WorldType::Moon,
+            world,
+            1,
+            &initial,
+            next.public_key(),
+            &roots,
+        )
+        .unwrap();
+        let updated =
+            sign_world(WorldType::Moon, world, 2, &next, next.public_key(), &roots).unwrap();
+        let planet = sign_world(
+            WorldType::Planet,
+            world,
+            2,
+            &next,
+            next.public_key(),
+            &roots,
+        )
+        .unwrap();
+        let mut trailing = original.clone();
+        trailing.push(0);
+        assert!(moon_id(&trailing).is_err());
+        assert!(moon_id(&original[..original.len() - 1]).is_err());
+        assert!(moon_id(&planet).is_err());
+        assert_eq!(moon_id(&original).unwrap(), world);
+
+        let runtime = NodeRuntime::start(
+            DirectoryStateStore::open(directory.path()).unwrap(),
+            NoWire,
+            NodeOptions::default(),
+        )
+        .await
+        .unwrap();
+        let node = runtime.handle();
+        assert!(
+            node.install_moon(world ^ 1, original.clone())
+                .await
+                .is_err()
+        );
+        node.install_moon(world, updated.clone()).await.unwrap();
+        node.install_moon(world, original.clone()).await.unwrap();
+        let cache = directory
+            .path()
+            .join("moons.d")
+            .join(format!("{world:016x}.moon"));
+        assert_eq!(std::fs::read(&cache).unwrap(), updated);
+        assert!(node.moons().await.unwrap().is_empty());
+        node.orbit(world, None).await.unwrap();
+        assert_eq!(node.moons().await.unwrap()[0].timestamp, 2);
+        node.install_moon(world, original.clone()).await.unwrap();
+        runtime.shutdown().await.unwrap();
+
+        let runtime = NodeRuntime::start(
+            DirectoryStateStore::open(directory.path()).unwrap(),
+            NoWire,
+            NodeOptions::default(),
+        )
+        .await
+        .unwrap();
+        let node = runtime.handle();
+        assert_eq!(node.moons().await.unwrap()[0].timestamp, 2);
+        node.deorbit(world).await.unwrap();
+        node.install_moon(world, original).await.unwrap();
+        assert!(cache.is_file());
+        assert!(node.moons().await.unwrap().is_empty());
+        node.deorbit(world).await.unwrap();
+        assert!(!cache.exists());
+        runtime.shutdown().await.unwrap();
     }
 
     fn network_config(network: u64) -> NetworkConfig {

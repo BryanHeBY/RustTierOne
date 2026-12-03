@@ -10,10 +10,11 @@ use std::slice;
 use rusttier_sys as ffi;
 
 use crate::host::{Detached, decode_mac, encode_mac};
+use crate::moon::{WORLD_MAX_SIZE, collect_moon, moon_id};
 use crate::{
     AddressPrefix, BondConfig, BondDetails, BondPolicy, EthernetFrame, Host, Moon, NetworkConfig,
     NodeEvent, PathFamily, PeerInfo, PhysicalPathConfig, PortOperation, RemoteTrace, StateKey,
-    StateStore, UserMessage, WirePacket, moon::collect_moon, net,
+    StateStore, UserMessage, WirePacket, net,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -331,6 +332,38 @@ impl<S: StateStore> Node<S> {
             // SAFETY: The node is exclusively owned and the core copies the prefix and configuration.
             unsafe { ffi::ZT_Node_setPhysicalPathConfiguration(node, &prefix, config) }
         })
+    }
+
+    /// Save an approved `.moon` trust anchor for a subsequent call to [`Self::orbit`].
+    /// Keep an existing definition for the ID, including authenticated updates.
+    /// To replace the trust anchor explicitly, call [`Self::deorbit`] first.
+    pub fn install_moon(&mut self, world: u64, encoded: &[u8]) -> Result<(), Error> {
+        if self.callbacks.halted {
+            return Err(Error::Halted);
+        }
+        if moon_id(encoded)? != world {
+            return Err(Error::Core(ffi::ZT_RESULT_ERROR_BAD_PARAMETER));
+        }
+        let key = StateKey::Moon(world);
+        let cached = self
+            .callbacks
+            .store
+            .load_prefix(key, WORLD_MAX_SIZE + 1)
+            .map_err(Error::State)?;
+        if let Some(cached) = cached {
+            match moon_id(&cached) {
+                Ok(id) if id == world => return Ok(()),
+                Ok(_) | Err(Error::Core(ffi::ZT_RESULT_ERROR_BAD_PARAMETER)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if self.moons()?.iter().any(|moon| moon.id == world) {
+            return Ok(());
+        }
+        self.callbacks
+            .store
+            .save(key, Some(encoded))
+            .map_err(Error::State)
     }
 
     pub fn orbit(&mut self, world: u64, seed: Option<u64>) -> Result<(), Error> {

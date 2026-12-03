@@ -2034,6 +2034,7 @@ ZT_SDK_API enum ZT_ResultCode ZT_RustTier_signWithIdentity(const ZT_RustTier_Ide
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_verifyIdentitySignature(const ZT_RustTier_Identity* identity, const void* data, size_t length, const void* signature, size_t signatureLength);
 
 #define ZT_RUSTTIER_WORLD_KEY_SIZE 64
+#define ZT_RUSTTIER_WORLD_MAX_SIZE 8480
 #define ZT_RUSTTIER_WORLD_PLANET 1
 #define ZT_RUSTTIER_WORLD_MOON 127
 
@@ -2060,6 +2061,8 @@ typedef struct {
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_generateWorldKeyPair(ZT_RustTier_WorldKeyPair* output);
 /** Signs the definition using the supplied key pair and visits the serialized result. */
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_signWorld(const ZT_RustTier_WorldDefinition* definition, const ZT_RustTier_WorldKeyPair* keys, void* user, ZT_RustTier_BytesFunction visitor);
+/** Validates the format and public root identities of a Moon trust anchor. */
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_moonId(const void* data, size_t length, uint64_t* id);
 
 /** Underlay bytes counted by the caller that owns the UDP and TCP sockets. */
 typedef struct {

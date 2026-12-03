@@ -24,7 +24,7 @@ pub use host::{
 pub use identity::Identity;
 pub use ip::{IpPort, IpSender, ReceivedIpPacket};
 pub use metrics::{TransportMetrics, export_metrics};
-pub use moon::{Moon, MoonRoot, WORLD_KEY_SIZE, WorldSigningKey, WorldType, sign_world};
+pub use moon::{Moon, MoonRoot, WORLD_KEY_SIZE, WorldSigningKey, WorldType, moon_id, sign_world};
 pub use net::{
     AddressScope, MAX_PHYSICAL_PATHS, PhysicalPathConfig, address_scope, is_global_underlay_address,
 };

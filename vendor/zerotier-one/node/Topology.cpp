@@ -401,14 +401,12 @@ void Topology::removeMoon(void* tPtr, const uint64_t id)
 		if (m->id() != id) {
 			nm.push_back(*m);
 		}
-		else {
-			uint64_t idtmp[2];
-			idtmp[0] = id;
-			idtmp[1] = 0;
-			RR->node->stateObjectDelete(tPtr, ZT_STATE_OBJECT_MOON, idtmp);
-		}
 	}
 	_moons.swap(nm);
+	if (id != 0) {
+		const uint64_t idtmp[2] = { id, 0 };
+		RR->node->stateObjectDelete(tPtr, ZT_STATE_OBJECT_MOON, idtmp);
+	}
 
 	std::vector<std::pair<uint64_t, Address> > cm;
 	for (std::vector<std::pair<uint64_t, Address> >::const_iterator m(_moonSeeds.begin()); m != _moonSeeds.end(); ++m) {

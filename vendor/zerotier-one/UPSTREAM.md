@@ -22,6 +22,8 @@ The core initializes the network SSO version and updates the authentication URL 
 
 `ZT_RustTier_queryMoons` visits borrowed snapshots of the core's loaded Moon definitions. The existing world parser, signature verification, orbit, and deorbit logic supply the data.
 
+`ZT_RustTier_moonId` checks a complete binary Moon definition and its public root identities. An embedded host approves the initial trust anchor. Later revisions still pass the native signature checks. Deorbit deletes the saved definition even if the node has yet to load it.
+
 `ZT_RustTier_addressScope` exposes the core's address-scope classification for Rust managed network policies. `ZT_RustTier_isGlobalAddress` uses the same classification for the relay policy.
 
 `ZT_RustTier_queryTopology` provides the signed planet ID, timestamp, and the local UDP endpoints observed by peers. Rust copies the snapshot while the native callback is active.
