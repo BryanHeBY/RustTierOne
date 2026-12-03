@@ -1,5 +1,7 @@
 //! Token exchange, claim verification, and controller authorization for a browser login.
 
+use std::time::{Duration, Instant};
+
 use openidconnect::core::{
     CoreIdTokenVerifier, CoreJsonWebKeySet, CoreProviderMetadata, CoreTokenResponse,
 };
@@ -10,6 +12,8 @@ use openidconnect::{
 use reqwest::{StatusCode, Url};
 
 use super::{Error, ProviderClient};
+
+const KEY_PUBLICATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) struct Exchange {
     http: reqwest::Client,
@@ -87,7 +91,10 @@ impl Exchange {
                     .map_err(|_| Error::Discovery)?;
                 let token = self
                     .verify_with(response, refresh, &keys)
-                    .map_err(|_| Error::InvalidToken)?;
+                    .map_err(|failure| match failure {
+                        VerificationFailure::UnknownKey => Error::Discovery,
+                        VerificationFailure::Invalid => Error::InvalidToken,
+                    })?;
                 self.metadata = self.metadata.clone().set_jwks(keys);
                 Ok(token)
             }
@@ -197,7 +204,7 @@ pub struct Session {
     subject: String,
     expires_at_ms: u64,
     refresh_token: Option<RefreshToken>,
-    pending_refresh: Option<CoreTokenResponse>,
+    pending_refresh: Option<(Instant, CoreTokenResponse)>,
     exchange: Exchange,
 }
 
@@ -230,24 +237,22 @@ impl Session {
                 .request_async(&self.exchange.http)
                 .await
                 .map_err(|_| Error::TokenExchange)?;
-            self.pending_refresh = Some(response);
+            self.pending_refresh = Some((Instant::now(), response));
         }
         // A successful exchange can consume a one-time credential. Keep its
-        // response across discovery errors and canceled verification futures.
-        let token = match self
-            .exchange
-            .verify_token(self.pending_refresh.as_ref().unwrap(), true)
-            .await
-        {
-            Err(Error::Discovery) => return Err(Error::Discovery),
-            result => {
-                if result.is_err() {
-                    self.pending_refresh = None;
-                }
-                result?
-            }
-        };
-        let response = self.pending_refresh.take().unwrap();
+        // response while the provider publishes its new signing key.
+        let (received, response) = self.pending_refresh.as_ref().unwrap();
+        if received.elapsed() >= KEY_PUBLICATION_TIMEOUT {
+            self.pending_refresh = None;
+            self.refresh_token = None;
+            return Err(Error::Discovery);
+        }
+        let result = self.exchange.verify_token(response, true).await;
+        if matches!(result, Err(Error::Discovery)) {
+            return result.map(|_| ());
+        }
+        let (_, response) = self.pending_refresh.take().unwrap();
+        let token = result?;
         if token.subject != self.subject {
             return Err(Error::InvalidToken);
         }

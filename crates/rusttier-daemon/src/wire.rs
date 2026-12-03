@@ -133,6 +133,7 @@ impl Interfaces {
         mut self,
         node: NodeHandle,
         identity: NodeId,
+        mapping_journal: std::path::PathBuf,
         mut stop: oneshot::Receiver<()>,
     ) {
         let mut poll = tokio::time::interval(INTERFACE_POLL_INTERVAL);
@@ -143,7 +144,7 @@ impl Interfaces {
         let mut advertised_sockets = self.socket_ids();
         let mut last_error = None;
         let mut routes = None;
-        let (mapper, mut mapping) = nat::Mapper::new(identity);
+        let (mapper, mut mapping) = nat::Mapper::new(identity, mapping_journal);
         loop {
             let mut policy_changed = false;
             let change = tokio::select! {

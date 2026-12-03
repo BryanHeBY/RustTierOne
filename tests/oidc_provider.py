@@ -39,6 +39,7 @@ class Provider(ThreadingHTTPServer):
         self.jwks_requests = 0
         self.jwks_requests_at_refresh = None
         self.jwks_outage = False
+        self.stale_jwks = None
         self.certificate = directory / "ca.pem"
         self.key = directory / "server.key"
         cert = directory / "server.pem"
@@ -106,6 +107,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.jwks_outage:
                 self.server.jwks_outage = False
                 self.send_json(503, {"error": "temporarily_unavailable"})
+            elif self.server.stale_jwks is not None:
+                self.send_json(200, {"keys": [self.server.stale_jwks]})
+                self.server.stale_jwks = None
             else:
                 self.send_json(200, {"keys": [self.server.signing[1]]})
         elif path.path == "/authorize":
@@ -152,11 +156,12 @@ class Handler(BaseHTTPRequestHandler):
             self.server.codes[code] = None
             nonce = "unrelated-nonce" if code == "fixture-code-0" else "fixture-nonce"
             bad_signature = code == "fixture-code-1"
-            expiry = int(time.time()) + 12
+            expiry = int(time.time()) + 18
             self.server.first_expiry = expiry
         elif (grant == "refresh_token" and fields.get("refresh_token") == "fixture-refresh-token"
               and self.server.refreshed_expiry is None):
             self.server.jwks_requests_at_refresh = self.server.jwks_requests
+            self.server.stale_jwks = self.server.signing[1]
             self.server.signing = self.server.rotated
             self.server.jwks_outage = True
             nonce = None  # A compliant refreshed ID token may omit the nonce claim.

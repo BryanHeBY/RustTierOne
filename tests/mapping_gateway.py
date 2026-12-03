@@ -29,7 +29,7 @@ SCHEMA = "<scpd><actionList>" + "".join(
 ) + "</actionList></scpd>"
 
 
-def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=None):
+def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=None, commit_delays=()):
     requests = []
     if protocol == "nat-pmp":
         receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -48,6 +48,7 @@ def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=N
                 receiver.sendto(answer, source)
     else:
         mappings = {}
+        delays = iter(commit_delays)
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
@@ -84,9 +85,19 @@ def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=N
                                    "<errorDescription>OnlyPermanentLeasesSupported</errorDescription>"
                                    "</UPnPError></detail></Fault></Body></Envelope>", 500)
                         return
+                    if protocol == "upnp-permanent" and mapping[2] != public_port:
+                        requests.append(mapping)
+                        self.reply("<Envelope><Body><Fault><detail><UPnPError><errorCode>718</errorCode>"
+                                   "<errorDescription>ConflictInMappingEntry</errorDescription>"
+                                   "</UPnPError></detail></Fault></Body></Envelope>", 500)
+                        return
+                    withheld = protocol == "upnp-permanent" and hold_renewals is not None and hold_renewals.is_set()
+                    if withheld:
+                        requests.append(("pending", mapping[2]))
+                        Event().wait(next(delays, 0))
                     mappings[int(values["NewExternalPort"])] = values
                     requests.append(mapping)
-                    if protocol == "upnp-permanent" and hold_renewals is not None and hold_renewals.is_set():
+                    if withheld:
                         # Keep the committed mapping while the daemon waits for its response.
                         Event().wait(6)
                         return

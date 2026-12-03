@@ -1156,8 +1156,9 @@ def test_managed_dns(args, cleanup, root, rust, stock, moon_id, root_address):
         address, domain, answer = endpoint
         return (*node.prefix, sys.executable, fixture, mode, address, tap, f"build.{domain}", answer)
 
-    def selected_source(node, target, tap):
-        result = run(*node.prefix, "ip", "-j", "route", "get", target, "oif", tap, check=False)
+    def selected_source(node, target, tap, *, bind=True):
+        selector = ("oif", tap) if bind else ()
+        result = run(*node.prefix, "ip", "-j", "route", "get", target, *selector, check=False)
         if result.returncode != 0:
             return None
         [route] = json.loads(result.stdout)
@@ -1170,6 +1171,7 @@ def test_managed_dns(args, cleanup, root, rust, stock, moon_id, root_address):
         # DNS server cannot reply to through this TAP.
         until(f"DNS path with overlay sources {client} and {address}", lambda: (
             selected_source(rust, address, device) == client
+            and selected_source(rust, address, device, bind=False) == client
             and selected_source(stock, client, stock_device) == address
             and ping(rust, address)
         ))
@@ -2073,7 +2075,7 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
 
     local = "10.249.20.2"
     secondary, tertiary = 36046, 36047
-    public_port = 43123 if args.port_mapping == "nat-pmp" else tertiary
+    public_port = {"nat-pmp": 43123, "upnp-permanent": tertiary + 1}.get(args.port_mapping, tertiary)
     run("sysctl", "-w", "net.ipv4.ip_forward=1")
     run("nft", "-f", "-", input=f"""
     table ip rusttier_test {{
@@ -2090,7 +2092,7 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     """)
     hold_renewals = Event()
     requests = mapping_gateway.start(cleanup, args.port_mapping, "10.249.20.1", external, public_port,
-                                     hold_renewals=hold_renewals)
+                                     hold_renewals=hold_renewals, commit_delays=(0, 0.8, 2.2))
     config = {"settings": {"secondaryPort": str(secondary), "tertiaryPort": str(tertiary),
                            "allowTcpFallbackRelay": False}}
     (rust.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
@@ -2109,7 +2111,7 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
         raise RuntimeError("daemon did not bind the configured primary, secondary and tertiary ports")
     if args.port_mapping == "nat-pmp":
         until("NAT-PMP renewal", lambda: (tertiary, public_port, 600) in requests)
-    elif (local, tertiary, public_port, 600) not in requests:
+    elif (local, tertiary, tertiary, 600) not in requests:
         raise RuntimeError("the UPnP gateway did not receive the requested mapping")
     if args.port_mapping == "upnp-permanent" and (local, tertiary, public_port, 0) not in requests:
         raise RuntimeError("the UPnP gateway did not receive a permanent mapping after rejecting the finite lease")
@@ -2175,13 +2177,34 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     if args.port_mapping == "upnp-permanent":
         hold_renewals.set()
         permanent = (local, tertiary, public_port, 0)
-        count = requests.count(permanent)
+        pending = ("pending", public_port)
+
+        def stop_during_request(commit_first):
+            count = requests.count(pending)
+            committed = requests.count(permanent)
+            rust.start(cleanup, args.rusttier_one)
+            until("gateway to receive the permanent mapping request", lambda: requests.count(pending) > count)
+            if commit_first:
+                until("gateway to commit the request", lambda: requests.count(permanent) > committed)
+            rust.process.terminate()
+            if rust.process.wait(timeout=4.5) != 0:
+                raise RuntimeError("the daemon could not shut down during the pending permanent mapping")
+            until("gateway to commit the outstanding request", lambda: requests.count(permanent) > committed)
+
+        stop_during_request(commit_first=True)
+        until("gateway to remove the already committed permanent mapping", lambda: requests.count(release) == 4)
+        stop_during_request(commit_first=False)
+        until("gateway to remove the late permanent mapping", lambda: requests.count(release) == 5)
+        stop_during_request(commit_first=False)
+        journal = json.loads((rust.home / "upnp-mappings.json").read_text())
+        if requests.count(release) != 5 or len(journal) != 1 or journal[0]["external"] != public_port:
+            raise RuntimeError("the daemon lost the unconfirmed mapping before restart")
+        hold_renewals.clear()
         rust.start(cleanup, args.rusttier_one)
-        until("gateway committed a permanent mapping without replying", lambda: requests.count(permanent) > count)
-        rust.process.terminate()
-        if rust.process.wait(timeout=4.5) != 0:
-            raise RuntimeError("the daemon could not shut down during the pending permanent mapping")
-        until("gateway to remove the pending permanent mapping", lambda: requests.count(release) == 4)
+        until("recovery to delete the pending mapping and publish its replacement",
+              lambda: requests.count(release) == 6 and mapped())
+        if any(request == (None, None, tertiary, 0) for request in requests):
+            raise RuntimeError("the daemon deleted the gateway's conflicting port")
     print("The gateway received mapping removal after a live settings change and after shutdown", flush=True)
 
 
@@ -5041,8 +5064,8 @@ def test_oidc_login(directory, args, cleanup, root, rust, moon, root_address):
                 and provider.refreshed_expiry and config.get("authenticationExpiryTime") == provider.refreshed_expiry * 1000)
 
     until("refreshed SSO lease and TAP configuration", renewed)
-    if provider.jwks_requests != provider.jwks_requests_at_refresh + 2:
-        raise RuntimeError("renewal did not retry the one failed rotated-key fetch")
+    if provider.jwks_requests != provider.jwks_requests_at_refresh + 3:
+        raise RuntimeError("renewal did not retry the failed fetch and the stale JWKS response")
     if provider.central_requests != ["fixture-state", "refresh"] or provider.token_requests != [
         "authorization_code", "authorization_code", "authorization_code", "refresh_token"
     ]:

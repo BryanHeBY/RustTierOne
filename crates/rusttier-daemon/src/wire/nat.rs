@@ -1,13 +1,19 @@
 //! Acquire, refresh, and release external UDP port mappings through NAT-PMP or UPnP.
 
+use std::fs;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
 use std::time::Duration;
 
+use igd_next::GetGenericPortMappingEntryError;
 use igd_next::aio::Gateway;
 use igd_next::aio::tokio::{Tokio, search_gateway};
-use igd_next::{AddPortError, GatewayIpVersion, PortMappingProtocol, SearchOptions};
+use igd_next::{
+    AddAnyPortError, AddPortError, GatewayIpVersion, PortMappingProtocol, SearchOptions,
+};
 use rusttier::NodeId;
+use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
@@ -18,6 +24,8 @@ const REQUESTED_LEASE: u32 = 600;
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
+const PERMANENT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
+const MAX_PORT_CANDIDATES: u16 = 60;
 const NAT_PMP_PORT: u16 = 5351;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,10 +49,13 @@ pub(super) struct Mapper {
 }
 
 impl Mapper {
-    pub(super) fn new(identity: NodeId) -> (Self, watch::Receiver<Option<Published>>) {
+    pub(super) fn new(
+        identity: NodeId,
+        journal: PathBuf,
+    ) -> (Self, watch::Receiver<Option<Published>>) {
         let (published, endpoint) = watch::channel(None);
         let (targets, requested) = watch::channel(None);
-        let worker = tokio::spawn(run(requested, published, identity));
+        let worker = tokio::spawn(run(requested, published, identity, Journal::load(journal)));
         (Self { targets, worker }, endpoint)
     }
 
@@ -75,15 +86,26 @@ async fn run(
     mut requested: watch::Receiver<Option<Target>>,
     published: watch::Sender<Option<Published>>,
     identity: NodeId,
+    mut journal: Journal,
 ) {
     while requested.has_changed().is_ok() {
         let target = requested.borrow_and_update().clone();
         if let Some(target) = target {
             let description = format!("RustTier/{identity}@{}", target.local.port());
-            run_target(&mut requested, &published, &target, &description).await;
+            run_target(
+                &mut requested,
+                &published,
+                &target,
+                &description,
+                &mut journal,
+            )
+            .await;
         } else if requested.changed().await.is_err() {
             break;
         }
+    }
+    if let Err(error) = journal.settle().await {
+        eprintln!("rusttier-one could not finish the UPnP recovery journal: {error}");
     }
 }
 
@@ -92,6 +114,7 @@ async fn run_target(
     published: &watch::Sender<Option<Published>>,
     target: &Target,
     description: &str,
+    journal: &mut Journal,
 ) {
     let mut lease: Option<Lease> = None;
     let mut pending_permanent = None;
@@ -108,7 +131,7 @@ async fn run_target(
         {
             published.send_replace(None);
             if let Some(expired) = lease.take() {
-                let _ = timeout(RELEASE_TIMEOUT, expired.release(target)).await;
+                release(expired, target, journal).await;
             }
         }
         let updated = tokio::select! {
@@ -118,14 +141,14 @@ async fn run_target(
                 match &mut lease {
                     Some(lease) => lease.renew(target, description).await,
                     None => {
-                        lease = Lease::discover(target, description, &mut pending_permanent).await;
+                        lease = Lease::discover(target, description, journal, &mut pending_permanent).await;
                         lease.is_some()
                     }
                 }
             }) => updated,
         };
-        if let Some(gateway) = pending_permanent.take() {
-            cleanup_permanent(&gateway, target, description).await;
+        if let Some((gateway, mapping)) = pending_permanent.take() {
+            cleanup_permanent(&gateway, &mapping, journal).await;
         }
         if let Some(lease) = &lease {
             let remaining = lease.expiry.saturating_duration_since(Instant::now());
@@ -147,36 +170,219 @@ async fn run_target(
     }
     published.send_replace(None);
     if let Some(lease) = lease {
-        let _ = timeout(RELEASE_TIMEOUT, lease.release(target)).await;
+        release(lease, target, journal).await;
     }
-    if let Some(gateway) = pending_permanent {
-        cleanup_permanent(&gateway, target, description).await;
+    if let Some((gateway, mapping)) = pending_permanent {
+        cleanup_permanent(&gateway, &mapping, journal).await;
     }
 }
 
-async fn cleanup_permanent(gateway: &Gateway<Tokio>, target: &Target, description: &str) {
-    let _ = timeout(RELEASE_TIMEOUT, async {
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+struct PermanentMapping {
+    gateway: SocketAddr,
+    control: String,
+    service: String,
+    local: SocketAddrV4,
+    external: u16,
+    description: String,
+}
+
+impl PermanentMapping {
+    fn matches_gateway(&self, gateway: &Gateway<Tokio>) -> bool {
+        self.gateway == gateway.addr
+            && self.control == gateway.control_url
+            && self.service == gateway.service_type
+    }
+
+    async fn check(&self, gateway: &Gateway<Tokio>) -> Option<bool> {
         for index in 0..1024 {
-            let Ok(entry) = gateway.get_generic_port_mapping_entry(index).await else {
-                break;
-            };
-            if entry.remote_host.is_empty()
-                && entry.external_port == target.local.port()
-                && entry.protocol == PortMappingProtocol::UDP
-                && entry.internal_port == target.local.port()
-                && entry.internal_client.parse::<Ipv4Addr>().ok().as_ref()
-                    == Some(target.local.ip())
-                && entry.port_mapping_description == description
-                && entry.lease_duration == 0
-            {
-                let _ = gateway
-                    .remove_port(PortMappingProtocol::UDP, entry.external_port)
-                    .await;
-                break;
+            match gateway.get_generic_port_mapping_entry(index).await {
+                Ok(entry)
+                    if entry.remote_host.is_empty()
+                        && entry.external_port == self.external
+                        && entry.protocol == PortMappingProtocol::UDP =>
+                {
+                    if entry.internal_client.parse::<Ipv4Addr>().ok() == Some(*self.local.ip())
+                        && entry.internal_port == self.local.port()
+                        && entry.port_mapping_description == self.description
+                        && entry.lease_duration == 0
+                    {
+                        return Some(
+                            gateway
+                                .remove_port(PortMappingProtocol::UDP, self.external)
+                                .await
+                                .is_ok(),
+                        );
+                    }
+                    return Some(false);
+                }
+                Ok(_) => {}
+                // The gateway may still be applying the outstanding request.
+                Err(GetGenericPortMappingEntryError::SpecifiedArrayIndexInvalid) => {
+                    return Some(false);
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+struct Journal {
+    path: PathBuf,
+    pending: Option<Vec<PermanentMapping>>,
+    writer: Option<JoinHandle<io::Result<Vec<PermanentMapping>>>>,
+}
+
+impl Journal {
+    fn load(path: PathBuf) -> Self {
+        let pending = match fs::read(&path) {
+            Ok(bytes) if bytes.len() <= 128 * 1024 => serde_json::from_slice(&bytes).ok(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Vec::new()),
+            _ => None,
+        };
+        Self {
+            path,
+            pending,
+            writer: None,
+        }
+    }
+
+    async fn settle(&mut self) -> io::Result<()> {
+        if let Some(writer) = &mut self.writer {
+            let saved = writer.await.map_err(io::Error::other);
+            self.writer = None;
+            self.pending = Some(saved??);
+        }
+        Ok(())
+    }
+
+    async fn change(&mut self, update: impl FnOnce(&mut Vec<PermanentMapping>)) -> io::Result<()> {
+        self.settle().await?;
+        let mut pending = self
+            .pending
+            .clone()
+            .ok_or_else(|| io::Error::other("invalid UPnP recovery journal"))?;
+        update(&mut pending);
+        if pending.len() > 64 {
+            return Err(io::Error::other(
+                "too many unconfirmed permanent UPnP mappings",
+            ));
+        }
+        if self.pending.as_ref() == Some(&pending) {
+            return Ok(());
+        }
+        let path = self.path.clone();
+        // Retain this job if discovery is canceled during the disk write.
+        // Subsequent mutations wait for it before preparing another record.
+        self.writer = Some(tokio::task::spawn_blocking(move || {
+            let data = serde_json::to_vec(&pending).map_err(io::Error::other)?;
+            crate::credentials::write_private(&path, &data)?;
+            Ok(pending)
+        }));
+        self.settle().await
+    }
+
+    async fn clear(&mut self, mapping: &PermanentMapping) {
+        if let Err(error) = self
+            .change(|pending| pending.retain(|entry| entry != mapping))
+            .await
+        {
+            eprintln!("rusttier-one could not update the UPnP recovery journal: {error}");
+        }
+    }
+}
+
+async fn cleanup_permanent(
+    gateway: &Gateway<Tokio>,
+    mapping: &PermanentMapping,
+    journal: &mut Journal,
+) {
+    let removed = timeout(PERMANENT_CLEANUP_TIMEOUT, async {
+        loop {
+            match mapping.check(gateway).await {
+                Some(true) => break true,
+                Some(false) => sleep(Duration::from_millis(100)).await,
+                None => break false,
             }
         }
     })
     .await;
+    if matches!(removed, Ok(true)) {
+        journal.clear(mapping).await;
+    }
+}
+
+async fn release(lease: Lease, target: &Target, journal: &mut Journal) {
+    let mapping = lease.permanent.clone();
+    if matches!(
+        timeout(RELEASE_TIMEOUT, lease.release(target)).await,
+        Ok(true)
+    ) && let Some(mapping) = mapping
+    {
+        journal.clear(&mapping).await;
+    }
+}
+
+async fn add_permanent(
+    gateway: &Gateway<Tokio>,
+    target: &Target,
+    description: &str,
+    journal: &mut Journal,
+    in_flight: &mut Option<(Gateway<Tokio>, PermanentMapping)>,
+) -> Option<PermanentMapping> {
+    for offset in 0..MAX_PORT_CANDIDATES {
+        let external = target
+            .local
+            .port()
+            .checked_add(offset)
+            .unwrap_or(1024 + offset);
+        let mapping = PermanentMapping {
+            gateway: gateway.addr,
+            control: gateway.control_url.clone(),
+            service: gateway.service_type.clone(),
+            local: target.local,
+            external,
+            description: description.to_owned(),
+        };
+        if let Err(error) = journal
+            .change(|pending| {
+                if !pending.contains(&mapping) {
+                    pending.push(mapping.clone());
+                }
+            })
+            .await
+        {
+            eprintln!("rusttier-one could not record the permanent UPnP request: {error}");
+            return None;
+        }
+        // Persist before sending, including when the request future is canceled.
+        *in_flight = Some((gateway.clone(), mapping.clone()));
+        match gateway
+            .add_port(
+                PortMappingProtocol::UDP,
+                external,
+                target.local.into(),
+                0,
+                description,
+            )
+            .await
+        {
+            Ok(()) => {
+                *in_flight = None;
+                return Some(mapping);
+            }
+            Err(AddPortError::RequestError(_)) => return None,
+            Err(error) => {
+                *in_flight = None;
+                journal.clear(&mapping).await;
+                if !matches!(error, AddPortError::PortInUse) {
+                    return None;
+                }
+            }
+        }
+    }
+    None
 }
 
 enum ProtocolLease {
@@ -191,13 +397,15 @@ struct Lease {
     protocol: ProtocolLease,
     address: SocketAddrV4,
     expiry: Instant,
+    permanent: Option<PermanentMapping>,
 }
 
 impl Lease {
     async fn discover(
         target: &Target,
         description: &str,
-        pending_permanent: &mut Option<Gateway<Tokio>>,
+        journal: &mut Journal,
+        pending_permanent: &mut Option<(Gateway<Tokio>, PermanentMapping)>,
     ) -> Option<Self> {
         if let Ok(socket) = nat_pmp_socket(target).await
             && let Ok((address, lifetime)) =
@@ -211,6 +419,18 @@ impl Lease {
         options.timeout = Some(Duration::from_secs(4));
         options.gateway_ip_version = GatewayIpVersion::V4;
         let gateway = search_gateway(options).await.ok()?;
+        // Recover older attempts only through the same rediscovered gateway.
+        let saved = journal.pending.clone().unwrap_or_default();
+        let _ = timeout(RELEASE_TIMEOUT, async {
+            for mapping in saved.iter().filter(|entry| {
+                entry.matches_gateway(&gateway) && entry.local.ip() == target.local.ip()
+            }) {
+                if mapping.check(&gateway).await == Some(true) {
+                    journal.clear(mapping).await;
+                }
+            }
+        })
+        .await;
         let IpAddr::V4(ip) = gateway.get_external_ip().await.ok()? else {
             return None;
         };
@@ -220,36 +440,44 @@ impl Lease {
         let protocol = PortMappingProtocol::UDP;
         let local_port = target.local.port();
         let local = target.local.into();
-        let mut lease_seconds = REQUESTED_LEASE;
-        let port = match gateway
-            .add_port(protocol, local_port, local, lease_seconds, description)
+        let finite_port = match gateway
+            .add_port(protocol, local_port, local, REQUESTED_LEASE, description)
             .await
         {
-            Ok(()) => local_port,
-            Err(AddPortError::OnlyPermanentLeasesSupported) => {
-                lease_seconds = 0;
-                *pending_permanent = Some(gateway.clone());
-                gateway
-                    .add_port(protocol, local_port, local, lease_seconds, description)
-                    .await
-                    .ok()?;
-                *pending_permanent = None;
-                local_port
-            }
-            Err(AddPortError::PortInUse) => gateway
-                .add_any_port(protocol, local, lease_seconds, description)
+            Ok(()) => Some(local_port),
+            Err(AddPortError::OnlyPermanentLeasesSupported) => None,
+            Err(AddPortError::PortInUse) => match gateway
+                .add_any_port(protocol, local, REQUESTED_LEASE, description)
                 .await
-                .ok()?,
+            {
+                Ok(port) => Some(port),
+                Err(AddAnyPortError::OnlyPermanentLeasesSupported) => None,
+                Err(_) => return None,
+            },
             Err(_) => return None,
         };
-        Some(Self::new(
+        let permanent = match finite_port {
+            Some(_) => None,
+            None => Some(
+                add_permanent(&gateway, target, description, journal, pending_permanent).await?,
+            ),
+        };
+        let port = finite_port.or_else(|| permanent.as_ref().map(|mapping| mapping.external))?;
+        let lease_seconds = if permanent.is_some() {
+            0
+        } else {
+            REQUESTED_LEASE
+        };
+        let mut lease = Self::new(
             ProtocolLease::Upnp {
                 gateway: Box::new(gateway),
                 lifetime: lease_seconds,
             },
             SocketAddrV4::new(ip, port),
             REQUESTED_LEASE,
-        ))
+        );
+        lease.permanent = permanent;
+        Some(lease)
     }
 
     fn new(protocol: ProtocolLease, address: SocketAddrV4, lifetime: u32) -> Self {
@@ -257,6 +485,7 @@ impl Lease {
             protocol,
             address,
             expiry: Instant::now() + Duration::from_secs(lifetime.into()),
+            permanent: None,
         }
     }
 
@@ -296,22 +525,21 @@ impl Lease {
         true
     }
 
-    async fn release(self, target: &Target) {
+    async fn release(self, target: &Target) -> bool {
         // An expired finite lease can already belong to a new client.
         if self.expiry <= Instant::now()
             && !matches!(self.protocol, ProtocolLease::Upnp { lifetime: 0, .. })
         {
-            return;
+            return false;
         }
         match self.protocol {
-            ProtocolLease::NatPmp(socket) => {
-                let _ = nat_pmp_lease(&socket, target.local.port(), 0, 0).await;
-            }
-            ProtocolLease::Upnp { gateway, .. } => {
-                let _ = gateway
-                    .remove_port(PortMappingProtocol::UDP, self.address.port())
-                    .await;
-            }
+            ProtocolLease::NatPmp(socket) => nat_pmp_lease(&socket, target.local.port(), 0, 0)
+                .await
+                .is_ok(),
+            ProtocolLease::Upnp { gateway, .. } => gateway
+                .remove_port(PortMappingProtocol::UDP, self.address.port())
+                .await
+                .is_ok(),
         }
     }
 }

@@ -193,7 +193,12 @@ pub(super) async fn run(
     let (stop_reload, reload_shutdown) = oneshot::channel();
     let (stop_cache, cache_shutdown) = oneshot::channel();
     let reload_task = tokio::spawn(reload.run(reload_shutdown));
-    let wire_task = tokio::spawn(interfaces.run(runtime.handle(), identity, wire_shutdown));
+    let wire_task = tokio::spawn(interfaces.run(
+        runtime.handle(),
+        identity,
+        home.join("upnp-mappings.json"),
+        wire_shutdown,
+    ));
     let cache_task = tokio::spawn(lifecycle::maintain_peer_cache(peer_cache, cache_shutdown));
     let tap_task = tap_workers.as_ref().map(|workers| {
         workers
