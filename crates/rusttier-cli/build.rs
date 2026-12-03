@@ -1,3 +1,5 @@
+//! Exposes the vendored ZeroTier version to the CLI at compile time.
+
 use std::fs;
 
 fn main() {

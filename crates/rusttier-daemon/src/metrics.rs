@@ -1,3 +1,5 @@
+//! Publish transport counters and serve authenticated Prometheus snapshots.
+
 use std::error::Error;
 use std::fs;
 use std::io::{self, Read};
@@ -19,7 +21,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::control::request_token;
-use crate::write_private;
+use crate::credentials::write_private;
 
 #[derive(Default)]
 pub struct Traffic {

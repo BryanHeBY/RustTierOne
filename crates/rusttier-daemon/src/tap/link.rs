@@ -1,0 +1,204 @@
+//! Own a TAP's Linux link state, managed addresses and routes, and multicast group discovery.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use rusttier::NetworkConfig;
+use rusttier_linux::{IpNet, ManagedAddresses};
+use tun_rs::AsyncDevice;
+
+use crate::dns::LinkDns;
+use crate::policy::NetworkPolicy;
+use crate::routes::ManagedRoutes;
+
+use super::{MulticastGroup, TapStates, device};
+
+#[cfg(test)]
+mod tests;
+
+struct TapInterface {
+    index: u32,
+    states: TapStates,
+}
+
+impl Drop for TapInterface {
+    fn drop(&mut self) {
+        self.states.interfaces.write().unwrap().remove(&self.index);
+    }
+}
+
+pub(super) struct Tap {
+    pub(super) dns: LinkDns,
+    pub(super) device: Arc<AsyncDevice>,
+    pub(super) name: String,
+    mac: [u8; 6],
+    pub(super) mtu: u16,
+    addresses: ManagedAddresses,
+    routes: ManagedRoutes,
+    interface: TapInterface,
+}
+
+impl Tap {
+    pub(super) fn open(
+        config: &NetworkConfig,
+        states: &TapStates,
+        multi_queue: bool,
+    ) -> io::Result<Self> {
+        let mtu = validate_mtu(config.mtu)?;
+        let legacy = states.devicemap.as_deref().and_then(|path| {
+            device::legacy_name(path, config.id).unwrap_or_else(|error| {
+                eprintln!("rusttier-one could not read {}: {error}", path.display());
+                None
+            })
+        });
+        let (name, device) = device::create(config.id, legacy.as_deref(), multi_queue)?;
+        device.set_mtu(mtu)?;
+        device.set_mac_address(config.mac)?;
+        device.enabled(true)?;
+        let index = device.if_index()?;
+        // Preserve secondary addresses during a primary address change. Containers
+        // may mount this read-only, so reconciliation also handles a kernel cascade.
+        let _ = fs::write(
+            format!("/proc/sys/net/ipv4/conf/{name}/promote_secondaries"),
+            "1\n",
+        );
+        let routes = ManagedRoutes::new(index)?;
+        states.interfaces.write().unwrap().insert(index, Vec::new());
+        Ok(Self {
+            device: Arc::new(device),
+            name,
+            mac: config.mac,
+            mtu,
+            addresses: ManagedAddresses::default(),
+            routes,
+            dns: LinkDns::start(index, config.id),
+            interface: TapInterface {
+                index,
+                states: states.clone(),
+            },
+        })
+    }
+
+    pub(super) async fn apply(
+        &mut self,
+        config: &NetworkConfig,
+        policy: &NetworkPolicy,
+    ) -> io::Result<()> {
+        let mtu = validate_mtu(config.mtu)?;
+        if mtu != self.mtu {
+            self.device.set_mtu(mtu)?;
+            self.mtu = mtu;
+        }
+        if self.mac != config.mac {
+            self.device.enabled(false)?;
+            self.device.set_mac_address(config.mac)?;
+            self.device.enabled(true)?;
+            self.mac = config.mac;
+        }
+        self.addresses.set_desired(
+            config
+                .assigned_addresses
+                .iter()
+                .filter_map(|prefix| IpNet::new(prefix.address, prefix.prefix_len).ok())
+                .filter(|&net| net.prefix_len() != 0 && policy.allows(net))
+                .collect(),
+        );
+        self.reconcile_addresses().await?;
+        Ok(())
+    }
+
+    pub(super) async fn reconcile_addresses(&mut self) -> io::Result<bool> {
+        let changed = self
+            .addresses
+            .reconcile(self.interface.index, &self.name, |error| {
+                eprintln!("rusttier-one addresses for {}: {error}", self.name);
+            })
+            .await?;
+        if changed {
+            self.interface
+                .states
+                .interfaces
+                .write()
+                .unwrap()
+                .insert(self.interface.index, self.addresses.actual().to_vec());
+        }
+        Ok(changed)
+    }
+
+    pub(super) async fn apply_routes(
+        &mut self,
+        config: &NetworkConfig,
+        policy: &NetworkPolicy,
+        online: bool,
+    ) {
+        let addresses = self
+            .addresses
+            .actual()
+            .iter()
+            .map(|net| net.addr())
+            .collect::<Vec<_>>();
+        let connected = self
+            .addresses
+            .actual()
+            .iter()
+            .filter(|net| self.addresses.desired().contains(net))
+            .copied()
+            .collect();
+        self.routes
+            .apply(config, policy, &connected, &addresses, online)
+            .await;
+    }
+
+    pub(super) fn groups(&self) -> BTreeSet<MulticastGroup> {
+        let mut groups: BTreeSet<_> = self
+            .addresses
+            .actual()
+            .iter()
+            .map(|net| resolution_group(net.addr()))
+            .collect();
+        if let Ok(entries) = fs::read_to_string("/proc/net/dev_mcast") {
+            groups.extend(device_groups(&entries, &self.name));
+        }
+        groups
+    }
+}
+
+fn validate_mtu(mtu: u32) -> io::Result<u16> {
+    if !(1280..=10_000).contains(&mtu) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid ZeroTier MTU",
+        ));
+    }
+    Ok(mtu as u16)
+}
+
+// For IPv4 the address is the ADI of the Ethernet broadcast group. IPv6
+// neighbor discovery instead joins the solicited-node multicast MAC.
+fn resolution_group(address: IpAddr) -> MulticastGroup {
+    match address {
+        IpAddr::V4(ip) => ([0xff; 6], u32::from(ip)),
+        IpAddr::V6(ip) => {
+            let octets = ip.octets();
+            ([0x33, 0x33, 0xff, octets[13], octets[14], octets[15]], 0)
+        }
+    }
+}
+
+fn device_groups(entries: &str, name: &str) -> impl Iterator<Item = MulticastGroup> {
+    entries.lines().filter_map(move |line| {
+        let mut fields = line.split_whitespace();
+        if fields.nth(1)? != name {
+            return None;
+        }
+        let mac = fields.nth(2)?;
+        if mac.len() != 12 || !mac.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let raw = u64::from_str_radix(mac, 16).ok()?.to_be_bytes();
+        Some((raw[2..].try_into().unwrap(), 0))
+    })
+}

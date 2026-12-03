@@ -1,0 +1,478 @@
+//! Node owner loop, command dispatch, and native event and transport callbacks.
+//!
+//! Native calls run to completion on the owner thread. Inbound datagrams and
+//! queued transmit futures are polled independently so a blocked send cannot
+//! prevent membership changes or shutdown.
+
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::CStr;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
+
+use crate::{
+    AddressPrefix, BondConfig, BondPolicy, Error, EthernetFrame, Host, Moon, NetworkConfig, Node,
+    NodeEvent, NodeId, NodeOptions, NodeStatus, OutgoingPacket, PathFamily, PeerInfo,
+    PhysicalPathConfig, PortOperation, RemoteTrace, SocketInfo, StateStore, TopologyStatus,
+    UserMessage, WirePacket, WireTransport,
+};
+
+use super::port::{PortChannels, PortRegistry, PortToken};
+use super::{OwnedFrame, RuntimeError, RuntimeEvent, RuntimeReady};
+
+const DATAGRAM_BUFFER: usize = 65_536;
+const OUTGOING_PACKET_CAPACITY: usize = 256;
+
+pub(super) type Reply<T> = oneshot::Sender<Result<T, RuntimeError>>;
+
+pub(super) enum Command {
+    Online(Reply<bool>),
+    Status(Reply<NodeStatus>),
+    TopologyStatus(Reply<TopologyStatus>),
+    LocalEndpoints(Vec<SocketAddr>, Vec<i64>, Reply<()>),
+    BondingPolicy(BondPolicy, Reply<()>),
+    ConfigureBonding(BondConfig, Reply<()>),
+    RotateBond(u64, Reply<bool>),
+    BondMtu(u16, String, IpAddr, Reply<bool>),
+    Peers(Reply<Vec<PeerInfo>>),
+    Join(u64, Reply<()>),
+    Leave(u64, Reply<()>),
+    SendUserMessage(u64, u64, Vec<u8>, Reply<()>),
+    RequestConfiguration(u64, Reply<()>),
+    ConfigureLocal(
+        NodeOptions,
+        Vec<(AddressPrefix, PhysicalPathConfig)>,
+        Reply<()>,
+    ),
+    PhysicalPath(AddressPrefix, Option<PhysicalPathConfig>, Reply<()>),
+    Network(u64, Reply<Option<NetworkConfig>>),
+    Networks(Reply<Vec<NetworkConfig>>),
+    Moons(Reply<Vec<Moon>>),
+    InstallMoon(u64, Vec<u8>, Reply<()>),
+    Orbit(u64, Option<u64>, Reply<()>),
+    Deorbit(u64, Reply<()>),
+    OpenPort(u64, Reply<PortChannels>),
+    Multicast(u64, Option<Arc<PortToken>>, [u8; 6], u32, bool, Reply<()>),
+    Frame {
+        network: u64,
+        token: Arc<PortToken>,
+        authorization: Option<u64>,
+        frame: OwnedFrame,
+        limit_to_mtu: bool,
+        reply: Reply<()>,
+    },
+}
+
+type MulticastGroup = ([u8; 6], u32);
+
+#[derive(Default)]
+struct MulticastOwners {
+    application: BTreeSet<MulticastGroup>,
+    port: BTreeSet<MulticastGroup>,
+}
+
+impl MulticastOwners {
+    fn owned_mut(&mut self, port_scoped: bool) -> &mut BTreeSet<MulticastGroup> {
+        if port_scoped {
+            &mut self.port
+        } else {
+            &mut self.application
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.application.is_empty() && self.port.is_empty()
+    }
+}
+
+type MulticastOwnersByNetwork = HashMap<u64, MulticastOwners>;
+
+struct RuntimeHost<T> {
+    ports: PortRegistry,
+    outgoing: mpsc::Sender<OutgoingPacket>,
+    events: broadcast::Sender<RuntimeEvent>,
+    transport: Arc<T>,
+}
+
+impl<T: WireTransport> Host for RuntimeHost<T> {
+    fn send_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()> {
+        let slot = self.outgoing.try_reserve().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
+            mpsc::error::TrySendError::Closed(()) => io::ErrorKind::BrokenPipe,
+        })?;
+        slot.send(OutgoingPacket {
+            socket: packet.socket,
+            remote: packet.remote,
+            ttl: packet.ttl,
+            payload: packet.payload.to_vec(),
+        });
+        Ok(())
+    }
+
+    fn deliver_frame(&mut self, network: u64, frame: EthernetFrame<'_>) {
+        self.ports.deliver_frame(network, frame);
+    }
+
+    fn configure_port(
+        &mut self,
+        operation: PortOperation,
+        config: NetworkConfig,
+    ) -> io::Result<()> {
+        match operation {
+            PortOperation::Up | PortOperation::Update => self.ports.update(config),
+            PortOperation::Down | PortOperation::Destroy => self.ports.close(config.id),
+        }
+        Ok(())
+    }
+
+    fn on_event(&mut self, event: NodeEvent) {
+        let _ = self.events.send(RuntimeEvent::Node(event));
+    }
+
+    fn on_user_message(&mut self, message: UserMessage<'_>) {
+        let _ = self.events.send(RuntimeEvent::UserMessage {
+            origin: message.origin,
+            type_id: message.type_id,
+            payload: message.payload.to_vec(),
+        });
+    }
+
+    fn on_trace(&mut self, message: &CStr) {
+        let _ = self
+            .events
+            .send(RuntimeEvent::Trace(message.to_string_lossy().into_owned()));
+    }
+
+    fn on_remote_trace(&mut self, trace: RemoteTrace<'_>) {
+        let _ = self.events.send(RuntimeEvent::RemoteTrace {
+            origin: trace.origin,
+            payload: trace.payload.to_vec(),
+        });
+    }
+
+    fn allow_path(&mut self, peer: Option<NodeId>, socket: i64, remote: SocketAddr) -> bool {
+        self.transport.allow_path(peer, socket, remote)
+    }
+
+    fn path_hint(&mut self, peer: NodeId, family: PathFamily) -> Option<SocketAddr> {
+        self.transport.path_hint(peer, family)
+    }
+
+    fn socket_info(&mut self, socket: u64) -> Option<SocketInfo> {
+        self.transport.socket_info(socket)
+    }
+}
+
+pub(super) async fn run(
+    mut store: impl StateStore,
+    transport: impl WireTransport,
+    options: NodeOptions,
+    requests: mpsc::Receiver<Command>,
+    stopped: oneshot::Receiver<()>,
+    ready: oneshot::Sender<RuntimeReady>,
+    events: broadcast::Sender<RuntimeEvent>,
+) -> Result<(), RuntimeError> {
+    let ports = PortRegistry::default();
+    let transport = Arc::new(transport);
+    let (outgoing, packets) = mpsc::channel(OUTGOING_PACKET_CAPACITY);
+    let host = RuntimeHost {
+        ports: ports.clone(),
+        outgoing,
+        events: events.clone(),
+        transport: transport.clone(),
+    };
+    let networks = store.remembered_networks()?;
+    let moons = store.remembered_moons()?;
+    let mut node = Node::with_host(store, host, options, unix_ms()?)?;
+    for &network in &networks {
+        node.join(network)?;
+    }
+    for moon in moons {
+        node.orbit(moon, None)?;
+    }
+    let (memberships, current) = watch::channel(networks.into_iter().collect());
+    let retired_ports = Arc::new(Notify::new());
+    if ready
+        .send(RuntimeReady {
+            id: node.id(),
+            memberships: current,
+        })
+        .is_err()
+    {
+        return Ok(());
+    }
+    tokio::select! {
+        result = drive(node, transport.as_ref(), requests, ports, memberships, retired_ports) => result,
+        () = send_packets(transport.as_ref(), packets, events) => Ok(()),
+        _ = stopped => Ok(()),
+    }
+}
+
+async fn send_packets(
+    transport: &impl WireTransport,
+    mut packets: mpsc::Receiver<OutgoingPacket>,
+    events: broadcast::Sender<RuntimeEvent>,
+) {
+    while let Some(packet) = packets.recv().await {
+        let remote = packet.remote;
+        if let Err(error) = transport.send(packet).await {
+            let _ = events.send(RuntimeEvent::TransmitFailed {
+                remote,
+                kind: error.kind(),
+            });
+        }
+    }
+}
+
+async fn drive(
+    mut node: Node<impl StateStore>,
+    transport: &impl WireTransport,
+    mut requests: mpsc::Receiver<Command>,
+    ports: PortRegistry,
+    memberships: watch::Sender<BTreeSet<u64>>,
+    retired_ports: Arc<Notify>,
+) -> Result<(), RuntimeError> {
+    let mut deadline = unix_ms()?;
+    let mut buffer = vec![0; DATAGRAM_BUFFER];
+    let mut multicast = MulticastOwnersByNetwork::new();
+
+    loop {
+        let now = unix_ms()?;
+        if now >= deadline {
+            deadline = node.background_tasks(now)?;
+            // A controller can change status without a port config callback.
+            ports.refresh(|network| node.network(network));
+        }
+        let delay = Duration::from_millis(deadline.saturating_sub(now).max(0) as u64);
+        tokio::select! {
+            request = requests.recv() => {
+                let Some(request) = request else { return Ok(()) };
+                handle_command(request, &mut node, &ports, &memberships, &mut multicast, &retired_ports, &mut deadline)?;
+            }
+            packet = transport.receive(&mut buffer) => {
+                let packet = packet?;
+                let payload = buffer
+                    .get(..packet.length)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad wire packet length"))?;
+                node.receive_wire(unix_ms()?, packet.socket, packet.remote, payload, &mut deadline)?;
+            }
+            _ = retired_ports.notified() => reap_closed_ports(&mut node, &ports, &mut multicast)?,
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+fn handle_command(
+    request: Command,
+    node: &mut Node<impl StateStore>,
+    ports: &PortRegistry,
+    memberships: &watch::Sender<BTreeSet<u64>>,
+    multicast: &mut MulticastOwnersByNetwork,
+    retired_ports: &Arc<Notify>,
+    deadline: &mut i64,
+) -> Result<(), RuntimeError> {
+    match request {
+        Command::Online(reply) => {
+            let _ = reply.send(Ok(node.is_online()));
+        }
+        Command::Status(reply) => {
+            let _ = reply.send(Ok(node.status()));
+        }
+        Command::TopologyStatus(reply) => {
+            let _ = reply.send(node.topology_status().map_err(Into::into));
+        }
+        Command::LocalEndpoints(endpoints, retired, reply) => {
+            let now = unix_ms()?;
+            let result = node
+                .set_local_endpoints(&endpoints)
+                .and_then(|()| node.refresh_wire_paths(&retired, &endpoints, now));
+            let _ = reply.send(result.map_err(Into::into));
+        }
+        Command::BondingPolicy(policy, reply) => {
+            let _ = reply.send(node.set_bonding_policy(policy).map_err(Into::into));
+        }
+        Command::ConfigureBonding(config, reply) => {
+            let _ = reply.send(node.configure_bonding(&config).map_err(Into::into));
+        }
+        Command::RotateBond(peer, reply) => {
+            let _ = reply.send(node.rotate_bond(peer).map_err(Into::into));
+        }
+        Command::BondMtu(mtu, interface, remote, reply) => {
+            let _ = reply.send(
+                node.set_bond_mtu(mtu, &interface, remote)
+                    .map_err(Into::into),
+            );
+        }
+        Command::Peers(reply) => {
+            let _ = reply.send(node.peers().map_err(Into::into));
+        }
+        Command::Join(network, reply) => {
+            let result = node.join(network);
+            if result.is_ok() {
+                memberships.send_if_modified(|members| members.insert(network));
+            }
+            let _ = reply.send(result.map_err(Into::into));
+        }
+        Command::Leave(network, reply) => {
+            let result = node.leave(network);
+            if result.is_ok() {
+                // There may be a host port even when the native node had no
+                // membership and left without issuing a destroy callback.
+                ports.close(network);
+                memberships.send_if_modified(|members| members.remove(&network));
+                multicast.remove(&network);
+            }
+            let _ = reply.send(result.map_err(Into::into));
+        }
+        Command::SendUserMessage(destination, type_id, payload, reply) => {
+            let _ = reply.send(
+                node.send_user_message(destination, type_id, &payload)
+                    .map_err(Into::into),
+            );
+        }
+        Command::Network(network, reply) => {
+            let _ = reply.send(Ok(node.network(network)));
+        }
+        Command::RequestConfiguration(network, reply) => {
+            let _ = reply.send(
+                node.request_network_configuration(network)
+                    .map_err(Into::into),
+            );
+        }
+        Command::ConfigureLocal(options, paths, reply) => {
+            let _ = reply.send(node.configure_local(options, &paths).map_err(Into::into));
+        }
+        Command::PhysicalPath(prefix, config, reply) => {
+            let _ = reply.send(node.set_physical_path(prefix, config).map_err(Into::into));
+        }
+        Command::Networks(reply) => {
+            let _ = reply.send(node.networks().map_err(Into::into));
+        }
+        Command::InstallMoon(world, encoded, reply) => {
+            let _ = reply.send(node.install_moon(world, &encoded).map_err(Into::into));
+        }
+        Command::Orbit(world, seed, reply) => {
+            let _ = reply.send(node.orbit(world, seed).map_err(Into::into));
+        }
+        Command::Moons(reply) => {
+            let _ = reply.send(node.moons().map_err(Into::into));
+        }
+        Command::Deorbit(world, reply) => {
+            let _ = reply.send(node.deorbit(world).map_err(Into::into));
+        }
+        Command::OpenPort(network, reply) => {
+            reap_closed_ports(node, ports, multicast)?;
+            let _ = reply.send(ports.open(network, node.network(network), retired_ports.clone()));
+        }
+        Command::Multicast(network, token, mac, adi, subscribe, reply) => {
+            let result = if token
+                .as_ref()
+                .is_some_and(|token| !ports.owns(network, token))
+            {
+                Err(RuntimeError::PortClosed(network))
+            } else {
+                update_multicast(
+                    node,
+                    multicast,
+                    network,
+                    token.is_some(),
+                    (mac, adi),
+                    subscribe,
+                )
+                .map_err(Into::into)
+            };
+            let _ = reply.send(result);
+        }
+        Command::Frame {
+            network,
+            token,
+            authorization,
+            frame,
+            limit_to_mtu,
+            reply,
+        } => {
+            let result = ports
+                .validate_sender(
+                    network,
+                    &token,
+                    authorization,
+                    limit_to_mtu.then_some(frame.payload.len()),
+                )
+                .and_then(|()| {
+                    node.send_frame(unix_ms()?, network, frame.as_borrowed(), deadline)
+                        .map_err(Into::into)
+                });
+            let _ = reply.send(result);
+        }
+    }
+    if node.halted() {
+        return Err(Error::Halted.into());
+    }
+    Ok(())
+}
+
+fn update_multicast(
+    node: &mut Node<impl StateStore>,
+    multicast: &mut MulticastOwnersByNetwork,
+    network: u64,
+    port_scoped: bool,
+    group @ (mac, adi): MulticastGroup,
+    subscribe: bool,
+) -> Result<(), Error> {
+    // The native core stores one subscription per group. Keep it active while
+    // either the application or the current packet port owns that group.
+    let group_is_shared = multicast
+        .get_mut(&network)
+        .is_some_and(|groups| groups.owned_mut(!port_scoped).contains(&group));
+    if !group_is_shared {
+        if subscribe {
+            node.subscribe_multicast(network, mac, adi)?;
+        } else {
+            node.unsubscribe_multicast(network, mac, adi)?;
+        }
+    }
+    if subscribe {
+        multicast
+            .entry(network)
+            .or_default()
+            .owned_mut(port_scoped)
+            .insert(group);
+    } else if let Some(groups) = multicast.get_mut(&network) {
+        groups.owned_mut(port_scoped).remove(&group);
+        if groups.is_empty() {
+            multicast.remove(&network);
+        }
+    }
+    Ok(())
+}
+
+fn reap_closed_ports(
+    node: &mut Node<impl StateStore>,
+    ports: &PortRegistry,
+    multicast: &mut MulticastOwnersByNetwork,
+) -> Result<(), Error> {
+    for network in ports.reap_closed() {
+        if let Some(groups) = multicast.get_mut(&network) {
+            for &(mac, adi) in groups.port.difference(&groups.application) {
+                node.unsubscribe_multicast(network, mac, adi)?;
+            }
+            groups.port.clear();
+            if groups.is_empty() {
+                multicast.remove(&network);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn unix_ms() -> io::Result<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_millis()
+        .try_into()
+        .map_err(io::Error::other)
+}

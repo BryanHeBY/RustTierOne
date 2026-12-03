@@ -1,3 +1,5 @@
+//! Select the Linux daemon account and retain capabilities needed by the service.
+
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::{fs, io};

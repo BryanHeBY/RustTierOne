@@ -1,3 +1,5 @@
+//! Manage TCP fallback readiness and exchange datagrams with a ZeroTier relay.
+
 use std::future::pending;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};

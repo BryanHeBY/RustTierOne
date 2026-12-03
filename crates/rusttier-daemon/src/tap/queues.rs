@@ -1,3 +1,5 @@
+//! Read and write guarded Ethernet frames across TAP queues with flow affinity.
+
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, IoSlice};
 use std::sync::Arc;
@@ -8,7 +10,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tun_rs::AsyncDevice;
 
-use super::{HEADER_LEN, decode_frame, device, ethernet_header, forward_frame};
+use super::device;
+use super::frames::{HEADER_LEN, decode_frame, ethernet_header, forward_frame};
 
 const WRITE_CAPACITY: usize = 64;
 

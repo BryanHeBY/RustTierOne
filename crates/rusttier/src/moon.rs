@@ -1,3 +1,5 @@
+//! Read and sign native Moon and Planet definitions and copy Moon snapshots.
+
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -8,6 +10,7 @@ use zeroize::Zeroize;
 
 use crate::{Error, identity::collect_output, net};
 
+/// Byte length of a native world public or private key.
 pub const WORLD_KEY_SIZE: usize = ffi::ZT_RUSTTIER_WORLD_KEY_SIZE as usize;
 pub(crate) const WORLD_MAX_SIZE: usize = ffi::ZT_RUSTTIER_WORLD_MAX_SIZE as usize;
 
@@ -25,9 +28,12 @@ pub fn moon_id(encoded: &[u8]) -> Result<u64, Error> {
     }
 }
 
+/// The kind of topology definition to serialize and sign.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorldType {
+    /// The node's base root world.
     Planet,
+    /// An additional root world.
     Moon,
 }
 
@@ -35,6 +41,7 @@ pub enum WorldType {
 pub struct WorldSigningKey(ffi::ZT_RustTier_WorldKeyPair);
 
 impl WorldSigningKey {
+    /// Generate a new signing key pair through the native core.
     pub fn generate() -> Result<Self, Error> {
         let mut key = Self::from_bytes([0; WORLD_KEY_SIZE], [0; WORLD_KEY_SIZE]);
         // SAFETY: The output points to a writable key pair.
@@ -45,6 +52,7 @@ impl WorldSigningKey {
         Ok(key)
     }
 
+    /// Load an existing native signing key pair from its raw bytes.
     pub fn from_bytes(public: [u8; WORLD_KEY_SIZE], private: [u8; WORLD_KEY_SIZE]) -> Self {
         Self(ffi::ZT_RustTier_WorldKeyPair {
             publicKey: public,
@@ -52,10 +60,12 @@ impl WorldSigningKey {
         })
     }
 
+    /// Borrow the public key that can authorize future signed definitions.
     pub fn public_key(&self) -> &[u8; WORLD_KEY_SIZE] {
         &self.0.publicKey
     }
 
+    /// Borrow the secret signing key. Keep these bytes confidential.
     pub fn private_key(&self) -> &[u8; WORLD_KEY_SIZE] {
         &self.0.privateKey
     }
@@ -118,18 +128,27 @@ pub fn sign_world(
     })
 }
 
+/// An owned snapshot of a signed Moon definition.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Moon {
+    /// The world identifier.
     pub id: u64,
+    /// The signed definition's timestamp in Unix milliseconds.
     pub timestamp: u64,
+    /// The signature bytes supplied by the native engine.
     pub signature: Vec<u8>,
+    /// The public key authorized to sign the next definition.
     pub updates_must_be_signed_by: Vec<u8>,
+    /// The root identities supplied by the definition.
     pub roots: Vec<MoonRoot>,
 }
 
+/// A public root identity and its configured underlay endpoints.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MoonRoot {
+    /// The root's serialized public identity.
     pub public_identity: String,
+    /// Underlay endpoints where the root can be contacted.
     pub stable_endpoints: Vec<SocketAddr>,
 }
 

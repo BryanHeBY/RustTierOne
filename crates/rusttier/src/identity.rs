@@ -1,3 +1,5 @@
+//! Manage native node identities, including parsing, signing, and secure serialization.
+
 use std::ffi::{CString, c_void};
 use std::ptr::{self, NonNull};
 use std::slice;
@@ -36,11 +38,13 @@ impl Identity {
         Self::from_result(identity, result)
     }
 
+    /// Return the ZeroTier address derived from the public key.
     pub fn address(&self) -> NodeId {
         // SAFETY: The identity remains valid throughout the call.
         NodeId(unsafe { ffi::ZT_RustTier_identityAddress(self.0.as_ptr()) })
     }
 
+    /// Check whether this identity contains private key material.
     pub fn has_private_key(&self) -> bool {
         // SAFETY: The identity remains valid throughout the call.
         unsafe { ffi::ZT_RustTier_identityHasPrivate(self.0.as_ptr()) }
@@ -53,6 +57,7 @@ impl Identity {
         check(result)
     }
 
+    /// Serialize the address and public key in the native text format.
     pub fn public_string(&self) -> Result<String, Error> {
         self.serialize(false)
     }
@@ -62,6 +67,7 @@ impl Identity {
         self.serialize(true)
     }
 
+    /// Sign application bytes using the identity's private key.
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
         collect_output(|user, visitor| {
             // SAFETY: The message and identity live for the call. The visitor copies the signature.
@@ -77,6 +83,7 @@ impl Identity {
         })
     }
 
+    /// Verify an application signature using the identity's public key.
     pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<bool, Error> {
         // SAFETY: Both slices and the identity are valid throughout the call.
         let result = unsafe {

@@ -1,3 +1,5 @@
+//! Reconciles overlay addresses on a Linux interface and tracks which addresses it owns.
+
 use std::collections::BTreeSet;
 use std::io;
 
@@ -18,20 +20,27 @@ pub struct ManagedAddresses {
 }
 
 impl ManagedAddresses {
+    /// Replace the desired address and prefix set for the next reconciliation.
     pub fn set_desired(&mut self, addresses: BTreeSet<IpNet>) {
         self.desired = addresses;
     }
 
+    /// Return the addresses observed during the last successful reconciliation.
     pub fn actual(&self) -> &[IpNet] {
         &self.actual
     }
 
+    /// Return the address and prefix set requested by the caller.
     pub fn desired(&self) -> &BTreeSet<IpNet> {
         &self.desired
     }
 
     /// Apply the desired set. Report newly observed mutation errors and retry
     /// pending changes when called again. Return whether observed addresses changed.
+    ///
+    /// Use a separate reconciler for each interface so address ownership stays
+    /// tied to that interface. A snapshot error is returned to the caller.
+    /// Individual address changes that fail are retried on the next call.
     pub async fn reconcile(
         &mut self,
         index: u32,
@@ -39,6 +48,7 @@ impl ManagedAddresses {
         on_error: impl FnOnce(&str),
     ) -> io::Result<bool> {
         let mut actual = interface_addresses(index, name)?;
+        // Addresses removed outside this reconciler no longer count as owned.
         self.owned.retain(|net| actual.contains(net));
         let mut failure = None;
         let mut removed = false;

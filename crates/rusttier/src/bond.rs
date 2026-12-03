@@ -1,3 +1,5 @@
+//! Multipath policy, profile, and link types with conversions for the native bonding API.
+
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::ptr;
@@ -11,12 +13,18 @@ use crate::Error;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
 pub enum BondPolicy {
+    /// Keep multipath bonding disabled.
     #[default]
     None = 0,
+    /// Send through one link at a time and fail over when that link is unavailable.
     ActiveBackup = 1,
+    /// Replicate outgoing packets across all bonded links.
     Broadcast = 2,
+    /// Rotate across links after sending a configured number of packets.
     BalanceRr = 3,
+    /// Assign flows to links using a hash.
     BalanceXor = 4,
+    /// Distribute flows according to link capacity and measured quality.
     BalanceAware = 5,
 }
 
@@ -30,6 +38,7 @@ const POLICIES: [(BondPolicy, &str); 6] = [
 ];
 
 impl BondPolicy {
+    /// Return the canonical configuration string for this policy.
     pub fn name(self) -> &'static str {
         POLICIES[self as usize].1
     }
@@ -57,11 +66,14 @@ impl FromStr for BondPolicy {
 pub struct BondConfig {
     /// A standard policy name or a key in `profiles`. Empty and `none` disable the default.
     pub default_policy: String,
+    /// Named variants of standard bonding policies.
     pub profiles: BTreeMap<String, BondProfile>,
+    /// Per-peer policy names keyed by 40-bit ZeroTier address.
     pub peers: BTreeMap<u64, String>,
 }
 
 impl BondConfig {
+    /// Check whether the configuration has a default, a custom profile, or an enabled peer override.
     pub fn is_enabled(&self) -> bool {
         !matches!(self.default_policy.as_str(), "" | "none")
             || !self.profiles.is_empty()
@@ -183,13 +195,21 @@ fn invalid_config() -> Error {
 /// Overrides for a standard bonding policy.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BondProfile {
+    /// The standard policy this profile extends.
     pub base_policy: BondPolicy,
+    /// Override for the link failure detection interval in milliseconds.
     pub failover_interval_ms: Option<u32>,
+    /// Delay before admitting a newly discovered path, in milliseconds.
     pub up_delay_ms: u16,
+    /// Delay before removing a failed path, in milliseconds.
     pub down_delay_ms: u16,
+    /// Optional packet count per link for round-robin striping.
     pub packets_per_link: Option<u16>,
+    /// Active-backup link reselection strategy.
     pub link_select_method: BondLinkSelection,
+    /// Optional limits and weights for evaluating link quality.
     pub quality: Option<BondLinkQuality>,
+    /// Overrides keyed by physical interface name.
     pub links: BTreeMap<String, BondLink>,
 }
 
@@ -197,22 +217,31 @@ pub struct BondProfile {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
 pub enum BondLinkSelection {
+    /// Return to the primary link whenever it recovers.
     #[default]
     Always = 0,
+    /// Return to the recovered primary when it is better than the active link.
     Better = 1,
+    /// Stay on the active link until it fails.
     Failure = 2,
+    /// Allow a superior path to become the primary link.
     Optimize = 3,
 }
 
 /// Policy settings for one physical interface.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BondLink {
+    /// Preferred backup interface, or an empty name to leave selection to the core.
     pub failover_to: String,
+    /// The interface capacity supplied to the bonding engine for load distribution.
     pub capacity: u32,
+    /// The physical datagram payload MTU override, or zero to use the default.
     pub mtu: u16,
     /// 0 uses either family, 4 or 6 restricts the family, and 46 or 64 prefers the first.
     pub ip_preference: u8,
+    /// Whether the policy may use this interface.
     pub enabled: bool,
+    /// Whether this interface is reserved as a spare.
     pub spare: bool,
 }
 
@@ -232,7 +261,9 @@ impl Default for BondLink {
 /// Limits and weights for latency, delay variance, packet loss, and packet errors, in that order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BondLinkQuality {
+    /// Positive upper bounds for the four quality measurements.
     pub limits: [f32; 4],
+    /// Relative weights for the four measurements. Their sum must be one.
     pub weights: [f32; 4],
 }
 
@@ -270,29 +301,43 @@ impl BondLinkQuality {
 /// Timing and path selection settings for a peer's current bond.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BondDetails {
+    /// The selected failover interval in milliseconds.
     pub failover_interval_ms: u32,
+    /// Delay before admitting a newly discovered path, in milliseconds.
     pub up_delay_ms: u16,
+    /// Delay before removing a failed path, in milliseconds.
     pub down_delay_ms: u16,
+    /// The native stripe size used by round-robin mode.
     pub packets_per_link: i32,
+    /// The native code for the bond's link selection strategy.
     pub link_select_method: u8,
 }
 
 /// Link metrics reported by the native bonding engine.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BondPathMetrics {
+    /// The mean sampled latency.
     pub latency_mean: f32,
+    /// The sampled latency variance.
     pub latency_variance: f32,
+    /// The fraction of packets lost.
     pub packet_loss_ratio: f32,
+    /// The fraction of packets that reported errors.
     pub packet_error_ratio: f32,
+    /// Number of flows assigned to this path.
     pub assigned_flow_count: u16,
+    /// The link capacity supplied to the bonding engine.
     pub link_speed: u32,
+    /// The native quality score relative to other paths in the bond.
     pub relative_quality: f32,
 }
 
 /// Information about a local wire socket used by native multipath bonding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SocketInfo {
+    /// Name of the physical interface carrying the socket.
     pub interface: String,
+    /// Local UDP port of the socket.
     pub local_port: u16,
 }
 

@@ -1,3 +1,5 @@
+//! Serve the opt-in web application from the daemon's local asset directory.
+
 use std::borrow::Cow;
 use std::fs::File;
 use std::io;

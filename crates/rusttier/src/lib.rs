@@ -1,4 +1,31 @@
-//! Safe host interfaces for the vendored ZeroTier One core.
+//! Embed the ZeroTier One protocol core in a Rust application.
+//!
+//! Start with [`NodeRuntime`] to run the node on its own thread. The caller
+//! supplies a [`StateStore`] and a [`WireTransport`]. Use [`NodeHandle`] for
+//! membership and status and open a [`FramePort`] for Ethernet frames or an
+//! [`IpPort`] for bare IP packets on an existing TUN device.
+//!
+//! Use [`Node`] with a synchronous [`Host`] if the application already owns
+//! the event loop and drives the protocol timers and underlay itself.
+//!
+//! # Start an asynchronous node
+//!
+//! ```no_run
+//! use rusttier::{DirectoryStateStore, NodeOptions, NodeRuntime, UdpTransport};
+//! use tokio::net::UdpSocket;
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let store = DirectoryStateStore::open("./node-state")?;
+//! let udp = UdpSocket::bind("0.0.0.0:0").await?;
+//! let runtime = NodeRuntime::start(store, UdpTransport(udp), NodeOptions::default()).await?;
+//! println!("ZeroTier address: {}", runtime.handle().id());
+//! runtime.shutdown().await?;
+//! # Ok(())
+//! # }
+//! ```
+
+#![warn(missing_docs)]
 
 mod bond;
 mod host;

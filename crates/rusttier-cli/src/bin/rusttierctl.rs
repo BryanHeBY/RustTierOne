@@ -1,2 +1,5 @@
-// Keep the former executable name as an alias for existing scripts.
-include!("../main.rs");
+//! Starts the management CLI under its former executable name for existing scripts.
+
+fn main() -> std::process::ExitCode {
+    rusttier_cli::run_from(std::env::args_os())
+}

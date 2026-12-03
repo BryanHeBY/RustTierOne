@@ -1,0 +1,296 @@
+//! Parses connection options, commands, and legacy ZeroTier argument forms.
+
+use std::ffi::OsString;
+use std::net::IpAddr;
+use std::num::NonZeroU16;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use clap::{Parser, Subcommand};
+use hyper::http::uri::PathAndQuery;
+
+#[derive(Parser)]
+#[command(version, about, arg_required_else_help = true)]
+pub(super) struct Options {
+    /// Print the pinned ZeroTier One version.
+    #[arg(short = 'v', global = true)]
+    pub(super) upstream_version: bool,
+    /// Directory containing the daemon's port and authentication files.
+    #[arg(
+        short = 'D',
+        long,
+        global = true,
+        default_value = "/var/lib/rusttier-one"
+    )]
+    pub(super) state_dir: PathBuf,
+    /// Override the port published by the daemon.
+    #[arg(short, long, global = true)]
+    pub(super) port: Option<NonZeroU16>,
+    /// IPv4 or IPv6 address of the daemon's HTTP API.
+    #[arg(short = 'H', long, global = true, default_value = "127.0.0.1")]
+    pub(super) host: IpAddr,
+    /// Override the token from the state directory.
+    #[arg(short = 'T', long, global = true)]
+    pub(super) token: Option<String>,
+    /// Use ZeroTier One's JSON mode for commands that support it.
+    #[arg(short = 'j', global = true)]
+    pub(super) upstream_json: bool,
+    /// Print JSON, including typed properties, Moon state and diagnostics.
+    #[arg(long, global = true)]
+    pub(super) json: bool,
+    /// GET an absolute API path and write the response body unchanged.
+    #[arg(value_name = "PATH", value_parser = api_path)]
+    pub(super) path: Option<PathAndQuery>,
+    #[command(subcommand)]
+    pub(super) command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+pub(super) enum Command {
+    #[command(skip)]
+    ApiPath(PathAndQuery),
+    /// Show the node address, protocol version, and connectivity.
+    Info,
+    /// Show the node address, protocol version, and connectivity.
+    Status,
+    /// Export a diagnostic report with node, network, peer and interface data.
+    Dump {
+        /// Destination file. Defaults to zerotier_dump.txt for text reports.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// List known peers in the legacy script-readable format.
+    #[command(name = "listpeers")]
+    ListPeers,
+    /// Show peer links, send and receive ages, and TCP relay status.
+    Peers,
+    /// Show the JSON snapshot for a peer.
+    Peer {
+        #[arg(value_parser = hex_id::<10>)]
+        id: String,
+    },
+    /// Inspect and manage multipath bonds.
+    #[command(
+        subcommand,
+        after_help = "Also accepts bond <node-id> show and bond <node-id> rotate."
+    )]
+    Bond(BondCommand),
+    /// List established bonds.
+    #[command(name = "listbonds")]
+    ListBonds,
+    /// List joined virtual networks.
+    #[command(name = "listnetworks", visible_alias = "networks")]
+    ListNetworks,
+    /// Show the JSON snapshot for a joined network.
+    Network {
+        #[arg(value_parser = hex_id::<16>)]
+        id: String,
+    },
+    /// Read a network property or an address selection (ip, ip4, ip6, ip6plane, ip6prefix).
+    Get {
+        #[arg(value_parser = hex_id::<16>)]
+        id: String,
+        property: String,
+    },
+    /// Set allowManaged, allowGlobal, allowDefault, or allowDNS for a network.
+    Set {
+        #[arg(value_parser = hex_id::<16>)]
+        id: String,
+        #[arg(value_name = "PROPERTY[=VALUE]")]
+        setting: NetworkSetting,
+        #[arg(value_parser = parse_setting_value)]
+        value: Option<bool>,
+    },
+    /// Request membership in a virtual network.
+    Join {
+        #[arg(default_value = "")]
+        id: String,
+    },
+    /// Release membership in a virtual network.
+    Leave {
+        #[arg(default_value = "")]
+        id: String,
+    },
+    /// List loaded Moon definitions and their stable endpoints.
+    #[command(name = "listmoons", visible_alias = "moons")]
+    ListMoons,
+    /// Show the JSON definition for a Moon.
+    Moon {
+        #[arg(value_parser = moon_id)]
+        id: String,
+    },
+    /// Load a cached Moon or request its definition from a seed.
+    Orbit {
+        #[arg(value_parser = moon_id)]
+        id: String,
+        #[arg(value_parser = hex_id::<10>)]
+        seed: Option<String>,
+    },
+    /// Remove a Moon from this node.
+    Deorbit {
+        #[arg(value_parser = moon_id)]
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum BondCommand {
+    /// List established bonds.
+    List,
+    /// Show the policy, path state, and link metrics for a peer.
+    Show {
+        #[arg(value_parser = hex_id::<10>)]
+        id: String,
+    },
+    /// Switch an active-backup bond to the next available link.
+    Rotate {
+        #[arg(value_parser = hex_id::<10>)]
+        id: String,
+    },
+    /// Set the wire MTU for bonded paths to an IP through a local interface.
+    #[command(name = "setmtu")]
+    SetMtu {
+        #[arg(value_parser = clap::value_parser!(u32).range(..=999_999))]
+        mtu: u32,
+        #[arg(value_parser = interface_name)]
+        interface: String,
+        address: IpAddr,
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct NetworkSetting {
+    property: &'static str,
+    value: Option<bool>,
+}
+
+impl FromStr for NetworkSetting {
+    type Err = &'static str;
+
+    fn from_str(setting: &str) -> Result<Self, Self::Err> {
+        let (property, value) = setting
+            .split_once('=')
+            .map_or((setting, None), |(property, value)| (property, Some(value)));
+        let property = ["allowManaged", "allowGlobal", "allowDefault", "allowDNS"]
+            .into_iter()
+            .find(|&name| name == property)
+            .ok_or("unknown network setting")?;
+        let value = value.map(parse_setting_value).transpose()?;
+        Ok(Self { property, value })
+    }
+}
+
+impl NetworkSetting {
+    pub(super) fn resolve(
+        &self,
+        value: Option<bool>,
+    ) -> Result<(&'static str, bool), &'static str> {
+        match (self.value, value) {
+            (Some(value), None) | (None, Some(value)) => Ok((self.property, value)),
+            (None, None) => Err("expected PROPERTY=VALUE or PROPERTY VALUE"),
+            (Some(_), Some(_)) => Err("network setting value supplied twice"),
+        }
+    }
+}
+
+fn parse_setting_value(value: &str) -> Result<bool, &'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "t" => Ok(true),
+        "0" | "false" | "f" => Ok(false),
+        _ => Err("expected true, false, 1, or 0"),
+    }
+}
+
+pub(super) fn hex_id<const DIGITS: usize>(id: &str) -> Result<String, String> {
+    if id.len() != DIGITS || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!("expected a {DIGITS}-digit hexadecimal ID"));
+    }
+    Ok(id.to_ascii_lowercase())
+}
+
+fn moon_id(id: &str) -> Result<String, String> {
+    if id.bytes().all(|byte| byte == b'0') {
+        return Err("Moon ID must be nonzero".into());
+    }
+    match id.len() {
+        10 => hex_id::<10>(id),
+        16 => hex_id::<16>(id),
+        _ => Err("expected a 10- or 16-digit hexadecimal Moon ID".into()),
+    }
+}
+
+fn interface_name(name: &str) -> Result<String, &'static str> {
+    if name.is_empty()
+        || matches!(name, "." | "..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err("expected a physical interface name");
+    }
+    Ok(name.to_owned())
+}
+
+fn api_path(value: &str) -> Result<PathAndQuery, &'static str> {
+    if !value.starts_with('/') || value.starts_with("//") || value.contains('#') {
+        return Err("expected an API path beginning with a single slash, without a URL fragment");
+    }
+    value.parse().map_err(|_| "invalid API path or query")
+}
+
+pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Options {
+    let mut args: Vec<_> = args.into_iter().collect();
+    // The upstream peer-first bond syntax and the named subcommands share one parser.
+    if let Some((bond, _)) = args.windows(3).enumerate().skip(1).find(|(_, words)| {
+        words[0] == "bond"
+            && words[1].to_str().is_some_and(|id| hex_id::<10>(id).is_ok())
+            && matches!(words[2].to_str(), Some("show" | "rotate"))
+    }) {
+        args.swap(bond + 1, bond + 2);
+    }
+    Options::parse_from(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ids_and_rejects_invalid_path_segments() {
+        let options =
+            Options::try_parse_from(["rusttier-cli", "network", "123456789A000001", "-j"]).unwrap();
+        assert!(options.upstream_json);
+        assert!(
+            matches!(options.command, Some(Command::Network { id }) if id == "123456789a000001")
+        );
+        assert!(Options::try_parse_from(["rusttier-cli", "network", "123456789/000001"]).is_err());
+        assert!(Options::try_parse_from(["rusttier-cli", "-p", "0", "info"]).is_err());
+    }
+
+    #[test]
+    fn parses_legacy_connection_switches_and_origin_form_paths() {
+        let options = Options::try_parse_from([
+            "rusttier-cli",
+            "-H2001:db8::9",
+            "-p9993",
+            "-Tfixture",
+            "/config?key=a%2Fb",
+            "-j",
+        ])
+        .unwrap();
+        assert_eq!(options.host, "2001:db8::9".parse::<IpAddr>().unwrap());
+        assert_eq!(options.port.unwrap().get(), 9993);
+        assert_eq!(options.token.as_deref(), Some("fixture"));
+        assert_eq!(options.path.unwrap().as_str(), "/config?key=a%2Fb");
+        assert!(options.command.is_none());
+        assert!(options.upstream_json);
+        for path in [
+            "http://192.0.2.9/status",
+            "//192.0.2.9/status",
+            "/status#fragment",
+            "/status admin",
+        ] {
+            assert!(Options::try_parse_from(["rusttier-cli", path]).is_err());
+        }
+    }
+}

@@ -1,51 +1,14 @@
+//! Builds the vendored ZeroTier core and generates Rust bindings for its C ABI.
+
 use std::env;
-use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-struct AndroidNdk {
-    tools: PathBuf,
-    clang_target: String,
-}
+#[path = "build_support/toolchain.rs"]
+mod toolchain;
 
-impl AndroidNdk {
-    fn new(host: &str, target: &str) -> Self {
-        println!("cargo::rerun-if-env-changed=ANDROID_NDK_HOME");
-        let root = PathBuf::from(env::var_os("ANDROID_NDK_HOME").expect("set ANDROID_NDK_HOME"));
-        let host_tag = if host.starts_with("aarch64-") {
-            "linux-arm64"
-        } else {
-            "linux-x86_64"
-        };
-        let tools = root.join("toolchains/llvm/prebuilt").join(host_tag);
-        assert!(
-            tools.is_dir(),
-            "Android NDK toolchain missing at {}",
-            tools.display()
-        );
-        let compiler = if target == "armv7-linux-androideabi" {
-            "armv7a-linux-androideabi"
-        } else {
-            target
-        };
-        Self {
-            tools,
-            clang_target: format!("{compiler}24"),
-        }
-    }
-
-    fn tool(&self, name: &str) -> OsString {
-        let binary = match name {
-            "CC" => format!("{}-clang", self.clang_target),
-            "CXX" => format!("{}-clang++", self.clang_target),
-            "AR" => "llvm-ar".into(),
-            "RANLIB" => "llvm-ranlib".into(),
-            _ => unreachable!("unknown build tool {name}"),
-        };
-        self.tools.join("bin").join(binary).into_os_string()
-    }
-}
+use toolchain::{AndroidNdk, configure_tools, target_env};
 
 fn run(command: &mut Command) {
     let output = command
@@ -58,64 +21,6 @@ fn run(command: &mut Command) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-}
-
-fn target_env(name: &str, target: &str, cross: bool) -> Option<OsString> {
-    let kind = if cross { "TARGET" } else { "HOST" };
-    let names = [
-        format!("{name}_{target}"),
-        format!("{name}_{}", target.replace(['-', '.'], "_")),
-        format!("{kind}_{name}"),
-        name.to_owned(),
-    ];
-    for name in &names {
-        println!("cargo::rerun-if-env-changed={name}");
-    }
-    names.iter().find_map(env::var_os)
-}
-
-fn configure_tools(make: &mut Command, target: &str, cross: bool, android: Option<&AndroidNdk>) {
-    println!("cargo::rerun-if-env-changed=CROSS_COMPILE");
-    let prefix = (cross && android.is_none()).then(|| {
-        env::var_os("CROSS_COMPILE").unwrap_or_else(|| {
-            // GNU tool prefixes omit the ISA baselines in these Rust target names.
-            let tool_target = target
-                .replacen("riscv64gc-", "riscv64-", 1)
-                .replacen("armv7-", "arm-", 1);
-            format!("{}-", tool_target.replace("-unknown-", "-")).into()
-        })
-    });
-    for (name, tool) in [
-        ("CC", "gcc"),
-        ("CXX", "g++"),
-        ("AR", "ar"),
-        ("RANLIB", "ranlib"),
-    ] {
-        let selected = target_env(name, target, cross).or_else(|| {
-            if let Some(ndk) = android {
-                return Some(ndk.tool(name));
-            }
-            let mut executable = prefix.clone()?;
-            executable.push(tool);
-            Some(executable)
-        });
-        if let Some(selected) = selected {
-            make.env(name, selected);
-        }
-    }
-    for name in ["CFLAGS", "CXXFLAGS", "CPPFLAGS"] {
-        if let Some(flags) = target_env(name, target, cross) {
-            make.env(name, flags);
-        }
-    }
-    // These names match the Makefile's architecture table. This also works
-    // when a Clang wrapper selects the target through CFLAGS.
-    let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("target architecture");
-    if target.starts_with("armv7-") {
-        make.args(["CC_MACH=armv7", "ZT_CORE_ARMV7=1"]);
-    } else if cross && matches!(arch.as_str(), "aarch64" | "riscv64" | "x86_64") {
-        make.arg(format!("CC_MACH={arch}"));
-    }
 }
 
 fn main() {
@@ -167,9 +72,9 @@ fn main() {
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .prepend_enum_name(false);
     if let Some(ndk) = &android {
-        let sysroot = ndk.tools.join("sysroot");
+        let sysroot = ndk.sysroot();
         bindings = bindings
-            .clang_arg(format!("--target={}", ndk.clang_target))
+            .clang_arg(format!("--target={}", ndk.clang_target()))
             .clang_arg(format!("--sysroot={}", sysroot.display()));
     }
     let cpp = target_env("CXXSTDLIB", &target, cross).unwrap_or_else(|| {

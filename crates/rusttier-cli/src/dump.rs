@@ -1,35 +1,29 @@
+//! Exports diagnostics from the management API and local interfaces with secrets redacted.
+
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::UdpSocket;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::ExitCode;
 
 use getifaddrs::{AddressFamily, InterfaceFlags, Interfaces};
-use http_body_util::Full;
-use hyper::header::HeaderValue;
-use hyper::{Request, StatusCode};
+use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use crate::{HttpClient, request_output, write_connection_failure};
+use crate::{client::ManagementClient, output::write_connection_failure};
 
-pub async fn export(
-    client: &HttpClient,
-    address: SocketAddr,
-    auth: &HeaderValue,
+pub(super) async fn export(
+    client: &ManagementClient,
     state_dir: &Path,
     output: Option<&Path>,
     json_output: bool,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    let request = |endpoint| {
-        Request::get(format!("http://{address}{endpoint}"))
-            .header("x-zt1-auth", auth)
-            .body(Full::default())
-    };
+    let request = |endpoint| client.request(Method::GET, endpoint, None);
     let get = |request| async move {
-        let (status, body) = request_output(client, request).await;
+        let (status, body) = client.request_legacy(request).await;
         if status == StatusCode::OK.as_u16() {
             Ok(body)
         } else {
@@ -50,6 +44,7 @@ pub async fn export(
     let mut status: Value = serde_json::from_slice(&status)?;
     let networks: Value = serde_json::from_slice(&networks)?;
     let peers: Value = serde_json::from_slice(&peers)?;
+    // The daemon snapshot and the file on disk can each contain Vault credentials.
     redact_vault_token(&mut status, "/config/settings/vault");
     let config_path = state_dir.join("local.conf");
     let config = match fs::read_to_string(&config_path) {
@@ -82,6 +77,7 @@ pub async fn export(
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
+        // Publish the complete report atomically with NamedTempFile's private permissions.
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         write_report(&mut file, &report, json_output)?;
         file.persist(path)?;

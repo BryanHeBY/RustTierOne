@@ -1,3 +1,5 @@
+//! Open Linux TAP devices and allocate compatible names and multiqueue handles.
+
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, IntoRawFd};

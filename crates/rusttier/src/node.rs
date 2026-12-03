@@ -1,26 +1,36 @@
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+//! Own the native node and expose its synchronous, thread-affine operations.
+
+mod bonding;
+mod callbacks;
+
+#[cfg(test)]
+mod tests;
+
+use std::ffi::{CStr, c_int, c_uint, c_void};
 use std::fmt;
 use std::io;
 use std::mem::MaybeUninit;
-use std::net::{IpAddr, SocketAddr};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::net::SocketAddr;
 use std::ptr::{self, NonNull};
 use std::slice;
 
 use rusttier_sys as ffi;
 
-use crate::host::{Detached, decode_mac, encode_mac};
+use callbacks::Callbacks;
+
+use crate::host::{Detached, encode_mac};
 use crate::moon::{WORLD_MAX_SIZE, collect_moon, moon_id};
 use crate::{
-    AddressPrefix, BondConfig, BondDetails, BondPolicy, EthernetFrame, Host, Moon, NetworkConfig,
-    NodeEvent, PathFamily, PeerInfo, PhysicalPathConfig, PortOperation, RemoteTrace, StateKey,
-    StateStore, UserMessage, WirePacket, net,
+    AddressPrefix, EthernetFrame, Host, Moon, NetworkConfig, PeerInfo, PhysicalPathConfig,
+    StateKey, StateStore, net,
 };
 
+/// A 40-bit ZeroTier node address.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct NodeId(pub(crate) u64);
 
 impl NodeId {
+    /// Return the address as a numeric value.
     pub fn as_u64(self) -> u64 {
         self.0
     }
@@ -32,9 +42,12 @@ impl fmt::Display for NodeId {
     }
 }
 
+/// Host-selected options for the native protocol core.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NodeOptions {
+    /// Enable native encryption for the initial HELLO handshake.
     pub encrypted_hello: bool,
+    /// Enable the core's low-bandwidth mode.
     pub low_bandwidth_mode: bool,
 }
 
@@ -47,30 +60,48 @@ impl NodeOptions {
     }
 }
 
+/// An owned snapshot of the local node's identity and connectivity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeStatus {
+    /// The local ZeroTier address.
     pub id: NodeId,
+    /// Whether the core considers the node online.
     pub online: bool,
+    /// The serialized public identity without private key material.
     pub public_identity: String,
 }
 
+/// The active Planet definition and observed surface addresses.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TopologyStatus {
+    /// The ID of the active Planet world.
     pub planet_world_id: u64,
+    /// The active Planet definition's timestamp in Unix milliseconds.
     pub planet_world_timestamp: u64,
+    /// Underlay socket addresses observed by other nodes.
     pub surface_addresses: Vec<SocketAddr>,
 }
 
+/// A failed native node operation or host callback.
 #[derive(Debug)]
 pub enum Error {
+    /// A raw result code from the linked protocol core.
     Core(ffi::ZT_ResultCode),
+    /// The constructor returned success without a native node handle.
     NullNode,
+    /// A failure loading or persisting host state.
     State(io::Error),
+    /// A host callback panicked. The panic was caught before crossing the C ABI.
     HostPanicked,
+    /// The stored native identity could not be validated.
     InvalidIdentity,
+    /// The core detected a collision with the current node identity.
     IdentityCollision,
+    /// A fatal error stopped this node from accepting further operations.
     Halted,
+    /// The packet length exceeds the native length field.
     PacketTooLarge,
+    /// The native core could not produce the requested snapshot.
     QueryFailed,
 }
 
@@ -119,23 +150,8 @@ impl<S: StateStore> Node<S> {
         options: NodeOptions,
         now_ms: i64,
     ) -> Result<Self, Error> {
-        let mut state = Box::new(Callbacks {
-            store,
-            host: Box::new(host),
-            error: None,
-            halted: false,
-        });
-        let callbacks = ffi::ZT_Node_Callbacks {
-            version: 0,
-            statePutFunction: Some(state_put::<S>),
-            stateGetFunction: Some(state_get::<S>),
-            wirePacketSendFunction: Some(send_wire::<S>),
-            virtualNetworkFrameFunction: Some(deliver_frame::<S>),
-            virtualNetworkConfigFunction: Some(configure_port::<S>),
-            eventCallback: Some(report_event::<S>),
-            pathCheckFunction: Some(check_path::<S>),
-            pathLookupFunction: Some(lookup_path::<S>),
-        };
+        let mut state = Box::new(Callbacks::new(store, host));
+        let callbacks = Callbacks::<S>::vtable();
         let config = options.native();
         let mut raw = ptr::null_mut();
         // SAFETY: The native constructor copies config and callbacks. The
@@ -173,6 +189,7 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    /// Return the local ZeroTier address.
     pub fn id(&self) -> NodeId {
         // SAFETY: The node remains live and this call does not retain a pointer.
         NodeId(unsafe { ffi::ZT_Node_address(self.raw.as_ptr()) })
@@ -182,10 +199,12 @@ impl<S: StateStore> Node<S> {
         self.callbacks.halted
     }
 
+    /// Report whether the native engine considers this node online.
     pub fn is_online(&self) -> bool {
         self.raw_status().online != 0
     }
 
+    /// Copy the current node status, including its public identity.
     pub fn status(&self) -> NodeStatus {
         let status = self.raw_status();
         let public_identity = if status.publicIdentity.is_null() {
@@ -242,6 +261,7 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    /// Leave the network and retire its persisted membership.
     pub fn leave(&mut self, network: u64) -> Result<(), Error> {
         self.call(|node| {
             // SAFETY: The node is exclusively owned for this call.
@@ -366,6 +386,7 @@ impl<S: StateStore> Node<S> {
             .map_err(Error::State)
     }
 
+    /// Load a remembered Moon or request its definition through the supplied seed node.
     pub fn orbit(&mut self, world: u64, seed: Option<u64>) -> Result<(), Error> {
         self.call(|node| {
             // SAFETY: The node is exclusively owned for this call.
@@ -373,6 +394,7 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    /// Remove a Moon and its persisted definition.
     pub fn deorbit(&mut self, world: u64) -> Result<(), Error> {
         self.call(|node| {
             // SAFETY: The node is exclusively owned for this call.
@@ -446,84 +468,7 @@ impl<S: StateStore> Node<S> {
         })
     }
 
-    /// Replace the bonding configuration with a single default policy.
-    pub fn set_bonding_policy(&mut self, policy: BondPolicy) -> Result<(), Error> {
-        self.call(|node| {
-            // SAFETY: The core stores the callback alongside the node's live host context.
-            unsafe { ffi::ZT_RustTier_setBondingPolicy(node, policy as u8, Some(socket_info::<S>)) }
-        })
-    }
-
-    /// Replace named profiles and peer selections, retaining unaffected bonds.
-    pub fn configure_bonding(&mut self, config: &BondConfig) -> Result<(), Error> {
-        config.with_native(|config| {
-            self.call(|node| {
-                // SAFETY: The native call copies the configuration. The callback
-                // stays associated with this node's live host context.
-                unsafe { ffi::ZT_RustTier_configureBonding(node, config, Some(socket_info::<S>)) }
-            })
-        })
-    }
-
-    /// Read the policy settings of an established bond.
-    pub fn bond_details(&self, peer: u64) -> Result<Option<BondDetails>, Error> {
-        let mut details = MaybeUninit::uninit();
-        // SAFETY: The node is live and the call only writes to the details buffer.
-        let result =
-            unsafe { ffi::ZT_RustTier_bondDetails(self.raw.as_ptr(), peer, details.as_mut_ptr()) };
-        match result {
-            ffi::ZT_RESULT_OK => {}
-            ffi::ZT_RESULT_OK_IGNORED => return Ok(None),
-            code => return Err(Error::Core(code)),
-        }
-        // SAFETY: The native call initialized all fields on success.
-        let details = unsafe { details.assume_init() };
-        Ok(Some(BondDetails {
-            failover_interval_ms: details.failoverInterval,
-            up_delay_ms: details.upDelay,
-            down_delay_ms: details.downDelay,
-            packets_per_link: details.packetsPerLink,
-            link_select_method: details.linkSelectMethod,
-        }))
-    }
-
-    /// Request rotation of a peer's active-backup bond.
-    pub fn rotate_bond(&mut self, peer: u64) -> Result<bool, Error> {
-        self.apply_bond_operation(|node| {
-            // SAFETY: The node is live and exclusively accessed by its owner.
-            unsafe { ffi::ZT_RustTier_rotateBond(node, peer) }
-        })
-    }
-
-    /// Update the wire MTU of all current bonded paths matching the interface and remote IP.
-    pub fn set_bond_mtu(
-        &mut self,
-        mtu: u16,
-        interface: &str,
-        remote: IpAddr,
-    ) -> Result<bool, Error> {
-        let interface =
-            CString::new(interface).map_err(|_| Error::Core(ffi::ZT_RESULT_ERROR_BAD_PARAMETER))?;
-        let remote = net::to_native(SocketAddr::new(remote, 0));
-        self.apply_bond_operation(|node| {
-            // SAFETY: The strings and address remain live throughout the call.
-            unsafe { ffi::ZT_RustTier_setBondMtu(node, mtu, interface.as_ptr(), &remote) }
-        })
-    }
-
-    fn apply_bond_operation(
-        &mut self,
-        operation: impl FnOnce(*mut ffi::ZT_Node) -> u32,
-    ) -> Result<bool, Error> {
-        let mut applied = false;
-        self.call(|node| {
-            let result = operation(node);
-            applied = result == ffi::ZT_RESULT_OK;
-            result
-        })?;
-        Ok(applied)
-    }
-
+    /// Copy the current configuration for one joined network, if known.
     pub fn network(&self, network: u64) -> Option<NetworkConfig> {
         // SAFETY: The query returns either null or an owned native allocation
         // valid until freeQueryResult. Conversion copies everything retained.
@@ -535,6 +480,7 @@ impl<S: StateStore> Node<S> {
         }
     }
 
+    /// Copy the native snapshots of all current networks.
     pub fn networks(&self) -> Result<Vec<NetworkConfig>, Error> {
         // SAFETY: A successful C query owns a list and its initialized
         // contiguous entries until freeQueryResult.
@@ -549,6 +495,7 @@ impl<S: StateStore> Node<S> {
         }
     }
 
+    /// Copy the node's current peer and path snapshots.
     pub fn peers(&self) -> Result<Vec<PeerInfo>, Error> {
         // SAFETY: A successful C query owns a list and its initialized
         // contiguous entries until freeQueryResult.
@@ -570,6 +517,7 @@ impl<S: StateStore> Node<S> {
         Ok(peers)
     }
 
+    /// Subscribe to an Ethernet multicast group on a joined network.
     pub fn subscribe_multicast(
         &mut self,
         network: u64,
@@ -590,6 +538,7 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    /// Remove an Ethernet multicast subscription from a joined network.
     pub fn unsubscribe_multicast(
         &mut self,
         network: u64,
@@ -616,6 +565,8 @@ impl<S: StateStore> Node<S> {
         Ok(deadline)
     }
 
+    /// Process an incoming underlay datagram and let the core update the next task deadline.
+    /// The clock and deadline use Unix milliseconds.
     pub fn receive_wire(
         &mut self,
         now_ms: i64,
@@ -644,6 +595,8 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    /// Submit a host Ethernet frame to a virtual network.
+    /// The clock and deadline use Unix milliseconds.
     pub fn send_frame(
         &mut self,
         now_ms: i64,
@@ -723,410 +676,5 @@ impl<S: StateStore> Drop for Node<S> {
     fn drop(&mut self) {
         // SAFETY: This is the sole owner. Callbacks stay live through deletion.
         unsafe { ffi::ZT_Node_delete(self.raw.as_ptr()) };
-    }
-}
-
-struct Callbacks<S> {
-    store: S,
-    host: Box<dyn Host>,
-    error: Option<Error>,
-    halted: bool,
-}
-
-impl<S: StateStore> Callbacks<S> {
-    /// Run a storage callback and remember the first failure for the caller.
-    /// A failed identity load must not lead to replacing the stored identity.
-    fn state<T>(&mut self, operation: impl FnOnce(&mut S) -> io::Result<T>) -> Option<T> {
-        let result = self.guard(|callbacks| operation(&mut callbacks.store))?;
-        match result {
-            Ok(value) => Some(value),
-            Err(error) => {
-                self.fail(Error::State(error));
-                None
-            }
-        }
-    }
-
-    fn guard<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> Option<T> {
-        if self.halted {
-            return None;
-        }
-        match catch_unwind(AssertUnwindSafe(|| operation(self))) {
-            Ok(value) => Some(value),
-            Err(payload) => {
-                self.fail(Error::HostPanicked);
-                // An exotic panic payload can itself panic on drop. The
-                // callback ABI cannot unwind, so retain it on this path.
-                std::mem::forget(payload);
-                None
-            }
-        }
-    }
-
-    fn fail(&mut self, error: Error) {
-        self.halted = true;
-        self.error = Some(error);
-    }
-}
-
-unsafe extern "C" fn state_get<S: StateStore>(
-    _node: *mut ffi::ZT_Node,
-    user: *mut c_void,
-    _thread: *mut c_void,
-    kind: ffi::ZT_StateObjectType,
-    ids: *const u64,
-    output: *mut c_void,
-    capacity: c_uint,
-) -> c_int {
-    // SAFETY: The ABI supplies a live user context and two object IDs. The
-    // caller serializes node operations and callbacks.
-    let (state, id) = unsafe { (&mut *user.cast::<Callbacks<S>>(), ids.read()) };
-    let Some(key) = StateKey::from_native(kind, id) else {
-        return -1;
-    };
-    let capacity = capacity as usize;
-    // The original host reads cache objects up to the native buffer size.
-    // Read one extra byte for the private identity so a truncated key fails.
-    let limit = capacity.saturating_add(usize::from(key == StateKey::IdentitySecret));
-    state
-        .state(|store| {
-            let Some(bytes) = store.load_prefix(key, limit)? else {
-                return Ok(-1);
-            };
-            if bytes.len() > capacity {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("saved {key:?} exceeds the native buffer"),
-                ));
-            }
-            let size = c_int::try_from(bytes.len()).map_err(io::Error::other)?;
-            if !bytes.is_empty() {
-                // SAFETY: The callback's output has capacity bytes. The
-                // Vec is separately owned by the host for this invocation.
-                unsafe {
-                    ptr::copy_nonoverlapping(bytes.as_ptr(), output.cast::<u8>(), bytes.len())
-                };
-            }
-            Ok(size)
-        })
-        .unwrap_or(-1)
-}
-
-unsafe extern "C" fn state_put<S: StateStore>(
-    _node: *mut ffi::ZT_Node,
-    user: *mut c_void,
-    _thread: *mut c_void,
-    kind: ffi::ZT_StateObjectType,
-    ids: *const u64,
-    input: *const c_void,
-    len: c_int,
-) {
-    // SAFETY: The callback ABI has the same user context and ID lifetime as
-    // state_get. Any input buffer is live for this call.
-    let (state, id) = unsafe { (&mut *user.cast::<Callbacks<S>>(), ids.read()) };
-    let Some(key) = StateKey::from_native(kind, id) else {
-        return;
-    };
-    state.state(|store| {
-        let value = match len {
-            -1 => None,
-            0 => Some(&[][..]),
-            1.. => {
-                // SAFETY: The native caller provides len readable bytes.
-                Some(unsafe { slice::from_raw_parts(input.cast::<u8>(), len as usize) })
-            }
-            _ => return Err(io::Error::other("invalid native state length")),
-        };
-        store.save(key, value)
-    });
-}
-
-unsafe extern "C" fn send_wire<S: StateStore>(
-    _: *mut ffi::ZT_Node,
-    user: *mut c_void,
-    _: *mut c_void,
-    socket: i64,
-    remote: *const ffi::sockaddr_storage,
-    data: *const c_void,
-    length: c_uint,
-    ttl: c_uint,
-) -> c_int {
-    // SAFETY: The native callback supplies the live context and an address.
-    let (callbacks, remote) = unsafe { (&mut *user.cast::<Callbacks<S>>(), &*remote) };
-    let Some(remote) = net::from_native(remote) else {
-        return -libc::EAFNOSUPPORT;
-    };
-    callbacks
-        .guard(|callbacks| {
-            // SAFETY: The callback payload is readable until it returns.
-            let payload = unsafe { payload(data, length) };
-            callbacks.host.send_wire(WirePacket {
-                socket,
-                remote,
-                ttl,
-                payload,
-            })
-        })
-        .map_or(-libc::EIO, native_result)
-}
-
-unsafe extern "C" fn check_path<S: StateStore>(
-    _: *mut ffi::ZT_Node,
-    user: *mut c_void,
-    _: *mut c_void,
-    peer: u64,
-    socket: i64,
-    remote: *const ffi::sockaddr_storage,
-) -> c_int {
-    // SAFETY: The core passes the node's live context and a readable address.
-    let (callbacks, remote) = unsafe { (&mut *user.cast::<Callbacks<S>>(), &*remote) };
-    let Some(remote) = net::from_native(remote) else {
-        return 0;
-    };
-    let peer = (peer != 0).then_some(NodeId(peer));
-    callbacks
-        .guard(|callbacks| callbacks.host.allow_path(peer, socket, remote))
-        .map_or(0, c_int::from)
-}
-
-unsafe extern "C" fn lookup_path<S: StateStore>(
-    _: *mut ffi::ZT_Node,
-    user: *mut c_void,
-    _: *mut c_void,
-    peer: u64,
-    family: c_int,
-    output: *mut ffi::sockaddr_storage,
-) -> c_int {
-    let family = match family {
-        -1 => PathFamily::Any,
-        libc::AF_INET => PathFamily::Ipv4,
-        libc::AF_INET6 => PathFamily::Ipv6,
-        _ => return 0,
-    };
-    // SAFETY: The core passes the node's live context and writable storage.
-    let callbacks = unsafe { &mut *user.cast::<Callbacks<S>>() };
-    let address = callbacks
-        .guard(|callbacks| callbacks.host.path_hint(NodeId(peer), family))
-        .flatten();
-    let Some(address) = address.filter(|&address| family.accepts(address)) else {
-        return 0;
-    };
-    unsafe { output.write(net::to_native(address)) };
-    1
-}
-
-unsafe extern "C" fn socket_info<S: StateStore>(
-    user: *mut c_void,
-    socket: u64,
-    name: *mut c_char,
-    port: *mut u16,
-) -> c_int {
-    // SAFETY: The native callback supplies the live context and writable output.
-    let callbacks = unsafe { &mut *user.cast::<Callbacks<S>>() };
-    let Some(info) = callbacks
-        .guard(|callbacks| callbacks.host.socket_info(socket))
-        .flatten()
-    else {
-        return 0;
-    };
-    let name_bytes = info.interface.as_bytes();
-    if name_bytes.is_empty()
-        || name_bytes.len() >= ffi::ZT_MAX_PHYSIFNAME as usize
-        || name_bytes.contains(&0)
-    {
-        return 0;
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(name_bytes.as_ptr(), name.cast::<u8>(), name_bytes.len());
-        name.add(name_bytes.len()).write(0);
-        port.write(info.local_port);
-    }
-    1
-}
-
-unsafe extern "C" fn configure_port<S: StateStore>(
-    _: *mut ffi::ZT_Node,
-    user: *mut c_void,
-    _: *mut c_void,
-    _: u64,
-    _: *mut *mut c_void,
-    operation: ffi::ZT_VirtualNetworkConfigOperation,
-    config: *const ffi::ZT_VirtualNetworkConfig,
-) -> c_int {
-    let operation = match operation {
-        ffi::ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP => PortOperation::Up,
-        ffi::ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE => PortOperation::Update,
-        ffi::ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DOWN => PortOperation::Down,
-        ffi::ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY => PortOperation::Destroy,
-        _ => return -libc::EINVAL,
-    };
-    // SAFETY: All port operations supply a configuration valid until return.
-    let (callbacks, config) = unsafe { (&mut *user.cast::<Callbacks<S>>(), &*config) };
-    callbacks
-        .guard(|callbacks| {
-            callbacks
-                .host
-                .configure_port(operation, NetworkConfig::from_native(config))
-        })
-        .map_or(-libc::EIO, native_result)
-}
-
-unsafe extern "C" fn deliver_frame<S: StateStore>(
-    _: *mut ffi::ZT_Node,
-    user: *mut c_void,
-    _: *mut c_void,
-    network: u64,
-    _: *mut *mut c_void,
-    source: u64,
-    destination: u64,
-    ether_type: c_uint,
-    vlan_id: c_uint,
-    data: *const c_void,
-    length: c_uint,
-) {
-    // SAFETY: The callback is synchronous with a live, exclusive context.
-    let callbacks = unsafe { &mut *user.cast::<Callbacks<S>>() };
-    callbacks.guard(|callbacks| {
-        // SAFETY: Ethernet bytes are readable for the callback duration.
-        let payload = unsafe { payload(data, length) };
-        callbacks.host.deliver_frame(
-            network,
-            EthernetFrame {
-                source: decode_mac(source),
-                destination: decode_mac(destination),
-                ether_type: ether_type as u16,
-                vlan_id: vlan_id as u16,
-                payload,
-            },
-        )
-    });
-}
-
-unsafe extern "C" fn report_event<S: StateStore>(
-    _: *mut ffi::ZT_Node,
-    user: *mut c_void,
-    _: *mut c_void,
-    event: ffi::ZT_Event,
-    metadata: *const c_void,
-) {
-    // SAFETY: The user pointer owns the callback context until node deletion.
-    let callbacks = unsafe { &mut *user.cast::<Callbacks<S>>() };
-    callbacks.guard(|callbacks| match event {
-        ffi::ZT_EVENT_USER_MESSAGE if !metadata.is_null() => {
-            // SAFETY: This event carries a ZT_UserMessage and readable bytes for this callback.
-            unsafe {
-                let message = &*metadata.cast::<ffi::ZT_UserMessage>();
-                callbacks.host.on_user_message(UserMessage {
-                    origin: NodeId(message.origin),
-                    type_id: message.typeId,
-                    payload: payload(message.data, message.length),
-                });
-            }
-        }
-        ffi::ZT_EVENT_TRACE if !metadata.is_null() => {
-            // SAFETY: The native trace supplies a NUL-terminated message for this call.
-            callbacks
-                .host
-                .on_trace(unsafe { CStr::from_ptr(metadata.cast()) });
-        }
-        ffi::ZT_EVENT_REMOTE_TRACE if !metadata.is_null() => {
-            // SAFETY: This event carries a ZT_RemoteTrace whose payload lives through the callback.
-            let trace = unsafe { &*metadata.cast::<ffi::ZT_RemoteTrace>() };
-            if !trace.data.is_null() && (1..=ffi::ZT_MAX_REMOTE_TRACE_SIZE).contains(&trace.len) {
-                callbacks.host.on_remote_trace(RemoteTrace {
-                    origin: NodeId(trace.origin),
-                    payload: unsafe { payload(trace.data.cast(), trace.len) },
-                });
-            }
-        }
-        code => {
-            let event = match code {
-                ffi::ZT_EVENT_UP => NodeEvent::Up,
-                ffi::ZT_EVENT_ONLINE => NodeEvent::Online,
-                ffi::ZT_EVENT_OFFLINE => NodeEvent::Offline,
-                ffi::ZT_EVENT_DOWN => NodeEvent::Down,
-                ffi::ZT_EVENT_FATAL_ERROR_IDENTITY_COLLISION => NodeEvent::IdentityCollision,
-                _ => return,
-            };
-            callbacks.host.on_event(event);
-            if matches!(event, NodeEvent::IdentityCollision) {
-                callbacks.fail(Error::IdentityCollision);
-            }
-        }
-    });
-}
-
-fn native_result(result: io::Result<()>) -> c_int {
-    match result {
-        Ok(()) => 0,
-        Err(error) => -error
-            .raw_os_error()
-            .filter(|&code| code > 0)
-            .unwrap_or(libc::EIO),
-    }
-}
-
-unsafe fn payload<'a>(data: *const c_void, length: c_uint) -> &'a [u8] {
-    if length == 0 {
-        return &[];
-    }
-    // SAFETY: The caller guarantees length bytes for the returned lifetime.
-    unsafe { slice::from_raw_parts(data.cast(), length as usize) }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::mpsc;
-
-    use super::*;
-    use crate::DirectoryStateStore;
-
-    struct Events(mpsc::Sender<NodeEvent>);
-
-    impl Host for Events {
-        fn send_wire(&mut self, _: WirePacket<'_>) -> io::Result<()> {
-            Ok(())
-        }
-
-        fn deliver_frame(&mut self, _: u64, _: EthernetFrame<'_>) {}
-
-        fn configure_port(&mut self, _: PortOperation, _: NetworkConfig) -> io::Result<()> {
-            Ok(())
-        }
-
-        fn on_event(&mut self, event: NodeEvent) {
-            self.0.send(event).unwrap();
-        }
-    }
-
-    #[test]
-    fn native_identity_collision_halts_the_node_and_notifies_the_host() {
-        let home = tempfile::tempdir().unwrap();
-        let store = DirectoryStateStore::open(home.path()).unwrap();
-        let (events, received) = mpsc::channel();
-        let mut node =
-            Node::with_host(store, Events(events), NodeOptions::default(), 1000).unwrap();
-        let user = ptr::from_mut(node.callbacks.as_mut()).cast();
-
-        let result = node.call(|raw| {
-            // SAFETY: This is the live, boxed callback context on the node's owner thread.
-            unsafe {
-                report_event::<DirectoryStateStore>(
-                    raw,
-                    user,
-                    ptr::null_mut(),
-                    ffi::ZT_EVENT_FATAL_ERROR_IDENTITY_COLLISION,
-                    ptr::null(),
-                );
-            }
-            ffi::ZT_RESULT_OK
-        });
-        assert!(matches!(result, Err(Error::IdentityCollision)));
-        assert!(
-            received
-                .try_iter()
-                .any(|event| event == NodeEvent::IdentityCollision)
-        );
-        assert!(matches!(node.background_tasks(1001), Err(Error::Halted)));
     }
 }

@@ -1,3 +1,5 @@
+//! Validate and apply live local configuration updates to the active session.
+
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};

@@ -1,0 +1,251 @@
+//! Start and stop one node session, including its transport, TAP, and management tasks.
+
+use std::error::Error;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
+use rusttier::{Error as NodeError, NodeRuntime, RuntimeError};
+use tokio::sync::{Mutex, oneshot, watch};
+
+use crate::credentials::{METRICS_TOKEN_FILE, TOKEN_FILE, load_or_create_token};
+use crate::{
+    Options, config, control, lifecycle, management, metrics, policy, reload, sso, tap, vault, web,
+    wire,
+};
+
+const AUTOMATIC_PORT_ATTEMPTS: usize = 256;
+
+struct BoundService {
+    interfaces: wire::Interfaces,
+    transport: wire::LinuxTransport,
+    transport_status: wire::TransportStatus,
+    http: management::Listeners,
+}
+
+fn bind_service(
+    underlay: wire::Underlay,
+    requested_port: u16,
+    transport_options: wire::TransportOptions,
+    management: &management::Access,
+) -> io::Result<BoundService> {
+    let mut attempts = if requested_port == 0 {
+        AUTOMATIC_PORT_ATTEMPTS
+    } else {
+        1
+    };
+    loop {
+        let result = (|| {
+            // Keep the TCP listeners open while reserving the same port for UDP.
+            let http =
+                management::Listeners::bind(requested_port, management).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("could not bind management TCP port {requested_port}: {error}"),
+                    )
+                })?;
+            let port = http.port();
+            let auxiliary = [
+                transport_options.ports.secondary,
+                transport_options.ports.mapped,
+            ];
+            if requested_port == 0 && auxiliary.contains(&Some(port)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "automatic primary port {port} conflicts with a configured auxiliary port"
+                    ),
+                ));
+            }
+            let (interfaces, transport, transport_status) =
+                wire::Interfaces::bind(underlay.clone(), port, transport_options)?;
+            Ok(BoundService {
+                interfaces,
+                transport,
+                transport_status,
+                http,
+            })
+        })();
+        attempts -= 1;
+        match result {
+            Err(error) if attempts > 0 && error.kind() == io::ErrorKind::AddrInUse => continue,
+            result => return result,
+        }
+    }
+}
+
+pub(super) async fn run(
+    options: &Options,
+    home: &Path,
+    store: vault::SessionStore,
+    (local_config, source_config): (
+        config::LocalConfig,
+        serde_json::Map<String, serde_json::Value>,
+    ),
+    discovery: lifecycle::RuntimeFiles<'_>,
+    startup: &mut lifecycle::Startup,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), Box<dyn Error>> {
+    let policies = policy::NetworkPolicies::open(home)?;
+    let live = reload::LiveSettings::parse(&local_config, home, options.bind)?;
+    let source = Arc::new(Mutex::new(source_config));
+    let settings = &local_config.settings;
+    let web_app = if settings.enable_web_server {
+        web::router(home)
+            .inspect_err(|error| {
+                eprintln!("rusttier-one could not open the app directory: {error}")
+            })
+            .unwrap_or_default()
+    } else {
+        axum::Router::new()
+    };
+    let tap_workers = (!options.headless)
+        .then(|| tap::TapWorkers::start(settings.tap()))
+        .transpose()?;
+    let management = management::Access::new(live.management_sources);
+    let bonding_enabled = live.bonding.is_enabled();
+    let taps = if options.headless {
+        tap::TapStates::default()
+    } else {
+        tap::TapStates::new(home)
+    };
+    let BoundService {
+        interfaces,
+        transport,
+        transport_status,
+        http,
+    } = bind_service(
+        wire::Underlay::new(live.underlay, taps.clone()),
+        options.port.or(settings.primary_port).unwrap_or(9993),
+        live.transport.with_bonding(bonding_enabled),
+        &management,
+    )?;
+    let port = http.port();
+    let token = load_or_create_token(&home.join(TOKEN_FILE))?;
+    let metrics_token = load_or_create_token(&home.join(METRICS_TOKEN_FILE))?;
+    let peer_cache = store.disk.try_clone()?;
+    lifecycle::prune_old_peers(&peer_cache).await;
+    let runtime = NodeRuntime::start(store, transport, live.options)
+        .await
+        .map_err(|error| match error {
+            RuntimeError::Node(NodeError::InvalidIdentity) => io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{error} in {}", home.join("identity.secret").display()),
+            )
+            .into(),
+            error => Box::<dyn Error>::from(error),
+        })?;
+    #[cfg(feature = "trace")]
+    let trace_task = tokio::spawn(log_native_trace(runtime.handle().events()));
+    runtime
+        .handle()
+        .configure_local(live.options, live.paths.clone())
+        .await?;
+    if bonding_enabled {
+        runtime
+            .handle()
+            .configure_bonding(live.bonding.clone())
+            .await?;
+    }
+    let node = runtime.handle();
+    let identity = node.id();
+    let metrics_path = home.join("metrics.prom");
+    let (metrics_enabled, metrics_options) = watch::channel(live.metrics);
+    let (stop_metrics, metrics_task) = metrics::start(
+        metrics_path.clone(),
+        metrics_options,
+        transport_status.traffic.clone(),
+    );
+    let reload = reload::Reload {
+        home: home.to_owned(),
+        bind: options.bind,
+        source: source.clone(),
+        node: runtime.handle(),
+        transport: transport_status.clone(),
+        options: live.options,
+        paths: live.paths,
+        metrics: metrics_enabled,
+        bonding: live.bonding,
+        management: management.clone(),
+    };
+    let sso = sso::Sso::new(runtime.handle(), port, home)
+        .inspect_err(|error| eprintln!("rusttier-one could not initialize OIDC: {error}"))
+        .ok();
+    let app = control::router(
+        runtime.handle(),
+        &token,
+        taps.clone(),
+        policies.clone(),
+        transport_status,
+        control::LocalManagement {
+            home_dir: home.to_owned(),
+            config: source,
+            bind_override: options.bind,
+            sso,
+        },
+    )
+    .merge(metrics::router(metrics_path, &token, &metrics_token))
+    .merge(web_app);
+    // Publish discovery only after the node has accepted its initial configuration.
+    discovery.publish(port)?;
+    let (stop_wire, wire_shutdown) = oneshot::channel();
+    let (stop_reload, reload_shutdown) = oneshot::channel();
+    let (stop_cache, cache_shutdown) = oneshot::channel();
+    let reload_task = tokio::spawn(reload.run(reload_shutdown));
+    let wire_task = tokio::spawn(interfaces.run(runtime.handle(), identity, wire_shutdown));
+    let cache_task = tokio::spawn(lifecycle::maintain_peer_cache(peer_cache, cache_shutdown));
+    let tap_task = tap_workers.as_ref().map(|workers| {
+        workers
+            .handle()
+            .spawn(tap::run(runtime.handle(), taps, policies, workers.queues))
+    });
+
+    let app = management::restrict(app, management);
+    let server = management::serve(http, app, async move {
+        tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => {},
+            _ = node.wait_for_stop() => {},
+        }
+    });
+    startup.ready();
+    server.await;
+    let _ = stop_cache.send(());
+    let _ = stop_reload.send(());
+    let _ = reload_task.await;
+    let _ = stop_metrics.send(());
+    let _ = metrics_task.await;
+    if let Some(task) = tap_task {
+        task.abort();
+        let _ = task.await;
+    }
+    // Release TAPs while the node still owns its frame ports, then stop the
+    // underlay and let the node finish persisting its state.
+    let tap_shutdown = match tap_workers {
+        Some(workers) => workers.shutdown().await,
+        None => Ok(()),
+    };
+    let _ = stop_wire.send(());
+    let _ = wire_task.await;
+    let _ = cache_task.await;
+    let node_shutdown = runtime.shutdown().await;
+    #[cfg(feature = "trace")]
+    let _ = trace_task.await;
+    let discovery_cleanup = discovery.remove();
+    tap_shutdown?;
+    discovery_cleanup?;
+    node_shutdown?;
+    Ok(())
+}
+
+#[cfg(feature = "trace")]
+async fn log_native_trace(mut events: tokio::sync::broadcast::Receiver<rusttier::RuntimeEvent>) {
+    use tokio::sync::broadcast::error::RecvError;
+
+    loop {
+        match events.recv().await {
+            Ok(rusttier::RuntimeEvent::Trace(message)) => eprintln!("{message}"),
+            Ok(_) | Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => break,
+        }
+    }
+}

@@ -1,3 +1,5 @@
+//! Acquire, refresh, and release external UDP port mappings through NAT-PMP or UPnP.
+
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::time::Duration;

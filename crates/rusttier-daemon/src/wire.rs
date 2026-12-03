@@ -1,36 +1,39 @@
+//! Manage the standalone node's UDP underlay, TCP fallback, and published transport state.
+
+mod datagram;
 mod interfaces;
 mod nat;
+mod ports;
 mod relay;
+mod status;
 mod underlay;
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::pending;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::num::NonZeroU32;
-use std::sync::atomic::Ordering;
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use route_manager::{AsyncRouteManager, RouteKind};
-use rusttier::{
-    IncomingPacket, NodeHandle, NodeId, OutgoingPacket, PathFamily, SocketInfo, WireTransport,
-};
-use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::UdpSocket;
+use rusttier::{NodeHandle, NodeId};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
-use tokio::{task::JoinHandle, time::Instant};
+use tokio::time::Instant;
 
 use crate::metrics::Traffic;
-#[cfg(test)]
-use crate::tap::TapStates;
+use datagram::{Bindings, BoundSocket, Datagram, SocketBinding, bind_socket, read_socket};
+use ports::{Ports, SecondaryRecovery};
+use status::PublishedTransport;
+
+pub use datagram::LinuxTransport;
+pub use ports::{PortOptions, TransportOptions};
 pub use relay::RelaySettings;
+pub use status::TransportStatus;
 pub(crate) use underlay::Underlay;
 pub use underlay::{PeerPaths, UnderlayPolicy};
 
 const INCOMING_CAPACITY: usize = 256;
 const INTERFACE_POLL_INTERVAL: Duration = Duration::from_secs(5);
-const SECONDARY_OFFLINE_TIMEOUT: Duration = Duration::from_secs(120);
 const RESUME_DELAY: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -40,284 +43,7 @@ struct Binding {
     address: IpAddr,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct SocketBinding {
-    site: Binding,
-    port: u16,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PortOptions {
-    pub secondary: Option<u16>,
-    pub mapped: Option<u16>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TransportOptions {
-    pub ports: PortOptions,
-    pub relay: RelaySettings,
-    pub bonding_enabled: bool,
-}
-
-impl TransportOptions {
-    pub fn with_bonding(mut self, enabled: bool) -> Self {
-        self.bonding_enabled = enabled;
-        if enabled {
-            self.relay.allowed = false;
-            self.relay.forced = false;
-        }
-        self
-    }
-
-    fn automatic_secondary(self) -> bool {
-        !self.relay.forced && self.ports.secondary == Some(0)
-    }
-}
-
-struct SecondaryRecovery {
-    next_attempt: Instant,
-    was_online: bool,
-}
-
-impl SecondaryRecovery {
-    fn new(now: Instant) -> Self {
-        Self {
-            next_attempt: now + SECONDARY_OFFLINE_TIMEOUT,
-            was_online: false,
-        }
-    }
-
-    fn poll(&mut self, now: Instant, online: bool, resumed: bool) -> bool {
-        // The core may have expired its root paths before the interface poll notices
-        // the pause. Peers can still be using the secondary port from before it.
-        let was_online = std::mem::replace(&mut self.was_online, online);
-        if online || (resumed && was_online) {
-            self.defer(now);
-        } else if resumed {
-            self.next_attempt = now;
-        }
-        now >= self.next_attempt
-    }
-
-    fn defer(&mut self, now: Instant) {
-        self.next_attempt = now + SECONDARY_OFFLINE_TIMEOUT;
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Ports {
-    primary: u16,
-    secondary: Option<u16>,
-    mapped: Option<u16>,
-}
-
-impl Ports {
-    fn select(primary: u16, options: PortOptions) -> io::Result<Self> {
-        let primary = select_port(primary, &[options.secondary, options.mapped])?;
-        Self {
-            primary,
-            secondary: None,
-            mapped: None,
-        }
-        .reconfigure(options)
-    }
-
-    fn reconfigure(self, options: PortOptions) -> io::Result<Self> {
-        let primary = self.primary;
-        let secondary = options
-            .secondary
-            .map(|port| select_auxiliary(port, self.secondary, &[Some(primary), options.mapped]))
-            .transpose()?;
-        let mapped = options
-            .mapped
-            .map(|port| select_auxiliary(port, self.mapped, &[Some(primary), secondary]))
-            .transpose()?;
-        Ok(Self {
-            primary,
-            secondary,
-            mapped,
-        })
-    }
-
-    fn active(self, forced: bool) -> Self {
-        if forced {
-            Self {
-                secondary: None,
-                mapped: None,
-                ..self
-            }
-        } else {
-            self
-        }
-    }
-
-    fn all(self) -> impl Iterator<Item = u16> {
-        [Some(self.primary), self.secondary, self.mapped]
-            .into_iter()
-            .flatten()
-    }
-}
-
-fn select_auxiliary(
-    configured: u16,
-    current: Option<u16>,
-    excluded: &[Option<u16>],
-) -> io::Result<u16> {
-    if configured == 0
-        && let Some(port) = current
-        && !excluded.contains(&Some(port))
-    {
-        return Ok(port);
-    }
-    select_port(configured, excluded)
-}
-
-fn select_port(configured: u16, excluded: &[Option<u16>]) -> io::Result<u16> {
-    if configured != 0 {
-        return Ok(configured);
-    }
-    for _ in 0..16 {
-        let port = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?
-            .local_addr()?
-            .port();
-        if !excluded.contains(&Some(port)) {
-            return Ok(port);
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AddrInUse,
-        "could not allocate a distinct UDP port",
-    ))
-}
-
-struct BoundSocket {
-    id: i64,
-    socket: Arc<UdpSocket>,
-    reader: JoinHandle<()>,
-}
-
-impl Drop for BoundSocket {
-    fn drop(&mut self) {
-        self.reader.abort();
-    }
-}
-
-struct Datagram {
-    id: i64,
-    remote: SocketAddr,
-    data: Vec<u8>,
-}
-
-type Bindings = Arc<RwLock<HashMap<SocketBinding, BoundSocket>>>;
 type SharedRelay = Arc<RwLock<relay::Relay>>;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PublishedTransport {
-    ports: Ports,
-    relay: RelaySettings,
-    listening: Vec<SocketAddr>,
-    mapped: Option<SocketAddrV4>,
-}
-
-#[derive(Clone)]
-pub struct TransportStatus {
-    relay: SharedRelay,
-    pub traffic: Arc<Traffic>,
-    published: watch::Receiver<PublishedTransport>,
-    underlay: Underlay,
-    desired: watch::Sender<TransportOptions>,
-}
-
-impl TransportStatus {
-    pub fn set_policy(&self, policy: UnderlayPolicy) {
-        self.underlay.update(policy);
-    }
-
-    pub fn set_transport(&self, options: TransportOptions) {
-        self.desired.send_if_modified(|current| {
-            if *current == options {
-                return false;
-            }
-            *current = options;
-            true
-        });
-    }
-
-    pub fn relay_active(&self) -> bool {
-        self.relay.read().unwrap().active()
-    }
-
-    pub fn bonding_enabled(&self) -> bool {
-        self.desired.borrow().bonding_enabled
-    }
-
-    pub fn config(&self) -> serde_json::Value {
-        let published = self.published.borrow();
-        let listening: Vec<_> = published
-            .listening
-            .iter()
-            .map(|addr| format!("{}/{}", addr.ip(), addr.port()))
-            .collect();
-        let mapped = published
-            .mapped
-            .map(|addr| format!("{}/{}", addr.ip(), addr.port()));
-        serde_json::json!({
-            "primaryPort": published.ports.primary,
-            "secondaryPort": published.ports.secondary.unwrap_or(0),
-            "tertiaryPort": published.ports.mapped.unwrap_or(0),
-            "portMappingEnabled": published.ports.mapped.is_some(),
-            "listeningOn": listening,
-            "portMappedAddress": mapped,
-            "allowTcpFallbackRelay": published.relay.allowed,
-            "forceTcpRelay": published.relay.forced,
-            "tcpFallbackRelay": published.relay.option_value()
-        })
-    }
-}
-
-#[cfg(test)]
-impl TransportStatus {
-    pub fn test_fixture(port: u16) -> Self {
-        let underlay = Underlay::new(UnderlayPolicy::default(), TapStates::default());
-        let traffic = Arc::default();
-        let relay = RelaySettings {
-            allowed: false,
-            ..RelaySettings::default()
-        };
-        Self {
-            relay: Arc::new(RwLock::new(relay::Relay::start(
-                relay,
-                -1,
-                mpsc::channel(1).0,
-                underlay.clone(),
-                Arc::clone(&traffic),
-                None,
-            ))),
-            traffic,
-            published: watch::channel(PublishedTransport {
-                ports: Ports {
-                    primary: port,
-                    secondary: None,
-                    mapped: None,
-                },
-                relay,
-                listening: Vec::new(),
-                mapped: None,
-            })
-            .1,
-            underlay,
-            desired: watch::channel(TransportOptions::default()).0,
-        }
-    }
-}
-
-pub struct LinuxTransport {
-    incoming: Mutex<mpsc::Receiver<Datagram>>,
-    bindings: Bindings,
-    relay: SharedRelay,
-    underlay: Underlay,
-    traffic: Arc<Traffic>,
-}
 
 pub struct Interfaces {
     ports: Ports,
@@ -556,15 +282,7 @@ impl Interfaces {
     }
 
     fn rotate_secondary(&mut self) -> io::Result<()> {
-        let previous = self.ports;
-        let secondary = select_port(
-            0,
-            &[Some(previous.primary), previous.secondary, previous.mapped],
-        )?;
-        let next = Ports {
-            secondary: Some(secondary),
-            ..previous
-        };
+        let next = self.ports.reallocate_secondary()?;
         self.refresh(next, false, true)?;
         self.ports = next;
         Ok(())
@@ -668,6 +386,8 @@ impl Interfaces {
         let candidates = self.underlay.bindings()?;
         let mut bindings = self.bindings.write().unwrap();
         bindings.retain(|_, socket| !socket.reader.is_finished());
+        // Stage replacements before retiring any usable sockets. A failed strict
+        // rebind must leave the previous bindings available to the node.
         let mut staged = HashMap::new();
         let mut failures = HashMap::new();
         for binding in candidates.iter().flat_map(|site| {
@@ -734,221 +454,5 @@ impl Interfaces {
             return Err(error);
         }
         Ok(())
-    }
-}
-
-fn bind_socket(binding: &Binding, port: u16) -> io::Result<UdpSocket> {
-    let addr = SocketAddr::new(binding.address, port);
-    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
-    if addr.is_ipv6() {
-        socket.set_only_v6(true)?;
-    }
-    let index = NonZeroU32::new(binding.index).ok_or(io::ErrorKind::AddrNotAvailable)?;
-    let bound = if addr.is_ipv4() {
-        socket.bind_device_by_index_v4(Some(index))
-    } else {
-        socket.bind_device_by_index_v6(Some(index))
-    };
-    match bound {
-        Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => {
-            socket.bind_device(Some(binding.name.as_bytes()))?;
-            if getifaddrs::if_nametoindex(&binding.name)? != binding.index {
-                return Err(io::ErrorKind::AddrNotAvailable.into());
-            }
-        }
-        result => result?,
-    }
-    socket.bind(&addr.into())?;
-    socket.set_nonblocking(true)?;
-    UdpSocket::from_std(socket.into())
-}
-
-async fn read_socket(
-    socket: Arc<UdpSocket>,
-    id: i64,
-    incoming: mpsc::Sender<Datagram>,
-    traffic: Arc<Traffic>,
-) {
-    let mut buffer = vec![0; 65_536];
-    loop {
-        match socket.recv_from(&mut buffer).await {
-            Ok((length, remote)) => {
-                traffic
-                    .udp_received
-                    .fetch_add(length as u64, Ordering::Relaxed);
-                if let Ok(slot) = incoming.try_reserve() {
-                    slot.send(Datagram {
-                        id,
-                        remote,
-                        data: buffer[..length].to_vec(),
-                    });
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::Interrupted
-                ) => {}
-            Err(_) => break,
-        }
-    }
-}
-
-impl WireTransport for LinuxTransport {
-    async fn receive(&self, buffer: &mut [u8]) -> io::Result<IncomingPacket> {
-        let mut incoming = self.incoming.lock().await;
-        while let Some(Datagram { id, remote, data }) = incoming.recv().await {
-            if !self.underlay.policy().allows_address(remote.ip()) {
-                continue;
-            }
-            let socket = {
-                let relay = self.relay.read().unwrap();
-                if id < 0 {
-                    if !relay.settings.allowed || id != relay.id {
-                        continue;
-                    }
-                    relay::SOCKET_ID
-                } else {
-                    if relay.forced()
-                        || !self
-                            .bindings
-                            .read()
-                            .unwrap()
-                            .values()
-                            .any(|binding| binding.id == id)
-                    {
-                        continue;
-                    }
-                    relay.record_direct(remote, data.len());
-                    id
-                }
-            };
-            let dest = buffer
-                .get_mut(..data.len())
-                .ok_or(io::ErrorKind::InvalidData)?;
-            dest.copy_from_slice(&data);
-            return Ok(IncomingPacket {
-                socket,
-                remote,
-                length: data.len(),
-            });
-        }
-        Err(io::ErrorKind::BrokenPipe.into())
-    }
-
-    async fn send(&self, packet: OutgoingPacket) -> io::Result<()> {
-        if !self.underlay.policy().allows_address(packet.remote.ip()) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let (relayed, sockets) = {
-            let relay = self.relay.read().unwrap();
-            let relayed = relay.enqueue(&packet);
-            if relay.forced() {
-                return Ok(());
-            }
-            let sockets: Vec<_> = self
-                .bindings
-                .read()
-                .unwrap()
-                .iter()
-                .filter(|(binding, socket)| {
-                    binding.site.address.is_ipv4() == packet.remote.is_ipv4()
-                        && (packet.socket == -1 || socket.id == packet.socket)
-                })
-                .map(|(_, socket)| socket.socket.clone())
-                .collect();
-            (relayed, sockets)
-        };
-        let mut result = Err(io::ErrorKind::NotConnected.into());
-        for socket in sockets {
-            let next = packet.send_udp(&socket).await;
-            if next.is_ok() {
-                self.traffic
-                    .udp_sent
-                    .fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
-            }
-            if result.is_err() {
-                result = next;
-            }
-        }
-        if relayed { Ok(()) } else { result }
-    }
-
-    fn allow_path(&self, peer: Option<NodeId>, _socket: i64, remote: SocketAddr) -> bool {
-        self.underlay.allows_peer(peer, remote.ip())
-    }
-
-    fn path_hint(&self, peer: NodeId, family: PathFamily) -> Option<SocketAddr> {
-        self.underlay.policy().path_hint(peer, family)
-    }
-
-    fn socket_info(&self, socket: u64) -> Option<SocketInfo> {
-        let socket = i64::try_from(socket).ok()?;
-        let bindings = self.bindings.read().unwrap();
-        let (binding, _) = bindings.iter().find(|(_, bound)| bound.id == socket)?;
-        Some(SocketInfo {
-            interface: binding.site.name.clone(),
-            local_port: binding.port,
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn secondary_retry_waits_two_minutes_after_online_or_a_replacement_attempt() {
-        let start = Instant::now();
-        let mut recovery = SecondaryRecovery::new(start);
-        let mut elapsed = Duration::ZERO;
-        while elapsed < SECONDARY_OFFLINE_TIMEOUT {
-            assert!(!recovery.poll(start + elapsed, false, false));
-            elapsed += INTERFACE_POLL_INTERVAL;
-        }
-        assert!(recovery.poll(start + elapsed, false, false));
-        recovery.defer(start + elapsed);
-        elapsed += INTERFACE_POLL_INTERVAL;
-        assert!(!recovery.poll(start + elapsed, false, false));
-        elapsed += INTERFACE_POLL_INTERVAL;
-        assert!(!recovery.poll(start + elapsed, true, false));
-        assert_eq!(
-            recovery.next_attempt,
-            start + elapsed + SECONDARY_OFFLINE_TIMEOUT
-        );
-    }
-
-    #[test]
-    fn offline_resume_stays_due_until_a_socket_can_be_replaced() {
-        let start = Instant::now();
-        let mut recovery = SecondaryRecovery::new(start);
-        assert!(recovery.poll(start + INTERFACE_POLL_INTERVAL, false, true));
-        let next_poll = start + INTERFACE_POLL_INTERVAL * 2;
-        assert!(recovery.poll(next_poll, false, false));
-        assert!(!recovery.poll(next_poll, true, false));
-    }
-
-    #[test]
-    fn resume_preserves_the_secondary_port_of_a_previously_online_node() {
-        let start = Instant::now();
-        let mut recovery = SecondaryRecovery::new(start);
-        assert!(!recovery.poll(start, true, false));
-
-        let resume = start + INTERFACE_POLL_INTERVAL;
-        assert!(!recovery.poll(resume, false, true));
-        assert!(!recovery.poll(resume + INTERFACE_POLL_INTERVAL, false, false));
-        assert!(recovery.poll(resume + SECONDARY_OFFLINE_TIMEOUT, false, false));
-    }
-
-    #[test]
-    fn fixed_disabled_and_relay_only_ports_do_not_rotate() {
-        let mut options = TransportOptions::default();
-        assert!(!options.automatic_secondary());
-        options.ports.secondary = Some(9994);
-        assert!(!options.automatic_secondary());
-        options.ports.secondary = Some(0);
-        assert!(options.automatic_secondary());
-        options.relay.forced = true;
-        assert!(!options.automatic_secondary());
     }
 }

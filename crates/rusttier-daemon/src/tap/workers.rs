@@ -1,3 +1,5 @@
+//! Configure the TAP worker runtime, queue count, and optional CPU affinity.
+
 use std::io;
 use std::mem::size_of_val;
 use std::sync::atomic::{AtomicUsize, Ordering};

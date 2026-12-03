@@ -1,3 +1,5 @@
+//! Serve the local HTTP interface and apply live management address restrictions.
+
 use std::future::pending;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};

@@ -1,3 +1,5 @@
+//! Reads Moon and Planet signing templates and writes the resulting world definitions.
+
 use std::error::Error;
 use std::fs;
 use std::io::Write;
@@ -92,8 +94,7 @@ pub(super) fn generate(template: &Path, out: &mut impl Write) -> Result<(), Box<
     let world = sign_world(kind, id, timestamp, &signing_key, &next_key, &roots)?;
     let filename = format!("{id:016x}.moon");
     let path = Path::new(&filename);
-    super::stage(path, &world)?.persist(path)?;
-    fs::File::open(super::parent(path))?.sync_all()?;
+    super::files::replace(path, &world)?;
     writeln!(
         out,
         "wrote {filename} (signed world with timestamp {timestamp})"

@@ -1,3 +1,5 @@
+//! Observe Linux underlay address and interface changes through netlink.
+
 use std::collections::BTreeSet;
 use std::io;
 use std::net::IpAddr;

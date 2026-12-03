@@ -1,3 +1,5 @@
+//! Sends routing netlink mutations and waits for kernel acknowledgements.
+
 use std::io;
 use std::time::Duration;
 
@@ -9,6 +11,9 @@ use netlink_sys::{Socket, SocketAddr, constants::NETLINK_ROUTE};
 use tokio::io::{Interest, unix::AsyncFd};
 
 /// Send an interface or route change and wait for the kernel acknowledgement.
+///
+/// Set `add` when creating an address or route. The request then uses exclusive
+/// creation, and the kernel reports `EEXIST` if the entry already exists.
 pub async fn change(message: RouteNetlinkMessage, add: bool) -> io::Result<()> {
     let mut request = NetlinkMessage::from(message);
     request.header.flags = NLM_F_REQUEST | NLM_F_ACK;

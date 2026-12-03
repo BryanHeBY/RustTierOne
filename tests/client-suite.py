@@ -119,6 +119,8 @@ def main():
     checks = [
         ("format", ["cargo", "fmt", "--all", "--", "--check"]),
         ("rust-tests", ["cargo", "test", "--workspace", "--all-features", "--locked"]),
+        ("rustdoc", ["env", "RUSTDOCFLAGS=-D warnings", "cargo", "doc", "--workspace",
+                     "--all-features", "--no-deps", "--locked"]),
         ("rust-privileged", loopback(
             "cargo", "test", "--workspace", "--all-features", "--locked", "--",
             "--ignored", "--skip", "system_resolver_applies_and_removes_tap_configuration", "--test-threads=1",

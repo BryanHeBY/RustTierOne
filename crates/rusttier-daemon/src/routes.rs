@@ -1,3 +1,5 @@
+//! Reconcile controller routes with Linux routing state and local network policy.
+
 use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

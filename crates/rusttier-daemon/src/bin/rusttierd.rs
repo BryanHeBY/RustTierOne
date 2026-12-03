@@ -1,2 +1,5 @@
-// Keep the former executable name as an alias for existing scripts.
-include!("../main.rs");
+//! Compatibility entry point for scripts using the former rusttierd executable name.
+
+fn main() -> std::process::ExitCode {
+    rusttier_daemon::run_from_env()
+}

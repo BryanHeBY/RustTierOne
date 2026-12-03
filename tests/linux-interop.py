@@ -1251,6 +1251,18 @@ with socket.socket(family, socket.SOCK_DGRAM) as server:
     (root.home / "route-revision").write_text("2\n", encoding="ascii")
     revision(2, second)
     wait_policy(second)
+
+    # The resolver can expose the new DNS policy while either peer is still
+    # applying the same revision's TAP MTU. Wait for the link state and then
+    # prove the new DNS server is reachable in both directions with a ping.
+    def updated_tap_mtu():
+        return all(
+            json.loads(run(*node.prefix, "ip", "-j", "link", "show", "dev", tap).stdout)[0]["mtu"] == 1280
+            for node, tap in ((rust, device), (stock, stock_device))
+        )
+
+    until("both DNS TAPs to apply the revision 2 MTU", updated_tap_mtu)
+    until("IPv6 DNS server to respond on the updated TAPs", lambda: ping(rust, second[0]))
     query(second)
     (root.home / "route-revision").write_text("3\n", encoding="ascii")
     revision(3)

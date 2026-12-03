@@ -1451,7 +1451,7 @@ enum ZT_StateObjectType {
 	 * Public address and public key
 	 *
 	 * Object ID: this node's address if known, or 0 if unknown (first query)
-	 * Canonical path: <HOME>/identity.public
+	 * Canonical path: `<HOME>/identity.public`
 	 * Persistence: required
 	 */
 	ZT_STATE_OBJECT_IDENTITY_PUBLIC = 1,
@@ -1460,7 +1460,7 @@ enum ZT_StateObjectType {
 	 * Full identity with secret key
 	 *
 	 * Object ID: this node's address if known, or 0 if unknown (first query)
-	 * Canonical path: <HOME>/identity.secret
+	 * Canonical path: `<HOME>/identity.secret`
 	 * Persistence: required, should be stored with restricted permissions e.g. mode 0600 on *nix
 	 */
 	ZT_STATE_OBJECT_IDENTITY_SECRET = 2,
@@ -1469,7 +1469,7 @@ enum ZT_StateObjectType {
 	 * The planet (there is only one per... well... planet!)
 	 *
 	 * Object ID: world ID of planet, or 0 if unknown (first query)
-	 * Canonical path: <HOME>/planet
+	 * Canonical path: `<HOME>/planet`
 	 * Persistence: recommended
 	 */
 	ZT_STATE_OBJECT_PLANET = 3,
@@ -1478,7 +1478,7 @@ enum ZT_StateObjectType {
 	 * A moon (federated root set)
 	 *
 	 * Object ID: world ID of moon
-	 * Canonical path: <HOME>/moons.d/<ID>.moon (16-digit hex ID)
+	 * Canonical path: `<HOME>/moons.d/<ID>.moon` (16-digit hex ID)
 	 * Persistence: required if moon memberships should persist
 	 */
 	ZT_STATE_OBJECT_MOON = 4,
@@ -1487,7 +1487,7 @@ enum ZT_StateObjectType {
 	 * Peer and related state
 	 *
 	 * Object ID: peer address
-	 * Canonical path: <HOME>/peers.d/<ID> (10-digit address
+	 * Canonical path: `<HOME>/peers.d/<ID>` (10-digit address)
 	 * Persistence: optional, can be cleared at any time
 	 */
 	ZT_STATE_OBJECT_PEER = 5,
@@ -1496,7 +1496,7 @@ enum ZT_StateObjectType {
 	 * Network configuration
 	 *
 	 * Object ID: peer address
-	 * Canonical path: <HOME>/networks.d/<NETWORKID>.conf (16-digit hex ID)
+	 * Canonical path: `<HOME>/networks.d/<NETWORKID>.conf` (16-digit hex ID)
 	 * Persistence: required if network memberships should persist
 	 */
 	ZT_STATE_OBJECT_NETWORK_CONFIG = 6

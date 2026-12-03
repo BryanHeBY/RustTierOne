@@ -1,3 +1,5 @@
+//! Manage daemonization, discovery files, signals, and on-disk recovery across sessions.
+
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -13,7 +15,7 @@ use rusttier::{DirectoryStateStore, Error as NodeError, RuntimeError, StateKey, 
 use tokio::sync::oneshot;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
-use crate::{Options, write_private};
+use crate::{Options, credentials::write_private};
 
 const PID_FILE: &str = "zerotier-one.pid";
 const PORT_FILE: &str = "zerotier-one.port";

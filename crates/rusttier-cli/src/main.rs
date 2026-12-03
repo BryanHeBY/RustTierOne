@@ -1,3 +1,5 @@
+//! Starts the RustTier management CLI with the process's arguments.
+
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

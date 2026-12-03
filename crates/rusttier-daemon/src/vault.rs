@@ -1,3 +1,5 @@
+//! Store node identities in Vault and reconcile remote keys with the local state directory.
+
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -240,7 +242,7 @@ impl Vault {
         home: &Path,
         active: &IdentityData,
     ) -> io::Result<()> {
-        crate::write_private(
+        crate::credentials::write_private(
             &home.join("identity.secret.saved_after_collision"),
             active.secret.as_bytes(),
         )?;

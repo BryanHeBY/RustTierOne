@@ -1,3 +1,5 @@
+//! Exercise asynchronous node membership, port lifetimes, and command scheduling.
+
 use std::collections::BTreeSet;
 use std::future::pending;
 use std::io;

@@ -1,0 +1,494 @@
+//! Ethernet packet ports and the authorization state shared with the owner loop.
+//!
+//! A binding represents one host port for one network. The generation token
+//! lets consumers discard packets if authorization changes while they wait.
+
+#[cfg(test)]
+mod tests;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::sync::{Notify, mpsc, watch};
+
+use crate::{EthernetFrame, NetworkConfig, NetworkStatus};
+
+use super::{Command, NodeHandle, RuntimeError};
+
+const FRAME_QUEUE_CAPACITY: usize = 256;
+
+/// An owned Ethernet frame with the header represented as separate fields.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnedFrame {
+    /// Source MAC address.
+    pub source: [u8; 6],
+    /// Destination MAC address.
+    pub destination: [u8; 6],
+    /// Ethernet protocol type in host byte order.
+    pub ether_type: u16,
+    /// Virtual LAN identifier. Zero denotes an untagged frame.
+    pub vlan_id: u16,
+    /// The data after the Ethernet header.
+    pub payload: Vec<u8>,
+}
+
+impl OwnedFrame {
+    fn from_borrowed(frame: EthernetFrame<'_>) -> Self {
+        Self {
+            source: frame.source,
+            destination: frame.destination,
+            ether_type: frame.ether_type,
+            vlan_id: frame.vlan_id,
+            payload: frame.payload.to_vec(),
+        }
+    }
+
+    pub(super) fn as_borrowed(&self) -> EthernetFrame<'_> {
+        EthernetFrame {
+            source: self.source,
+            destination: self.destination,
+            ether_type: self.ether_type,
+            vlan_id: self.vlan_id,
+            payload: &self.payload,
+        }
+    }
+}
+
+/// The host's Ethernet endpoint for one virtual network.
+///
+/// Dropping this port invalidates queued frames and retires its cloneable
+/// senders. The owner thread then releases any port-scoped subscriptions.
+pub struct FramePort {
+    sender: FrameSender,
+    frames: FrameQueue,
+    configuration: watch::Receiver<Option<NetworkConfig>>,
+}
+
+impl FramePort {
+    /// Subscribe to the current network configuration and authorization changes.
+    pub fn configuration(&self) -> watch::Receiver<Option<NetworkConfig>> {
+        self.configuration.clone()
+    }
+
+    /// Receive an Ethernet frame from the current authorized session.
+    pub async fn receive(&mut self) -> Option<OwnedFrame> {
+        self.receive_authorized().await.map(|packet| packet.payload)
+    }
+
+    /// Receive a frame whose authorization can be checked again after queuing
+    /// it or waiting for a host device to become writable.
+    pub async fn receive_guarded(&mut self) -> Option<ReceivedFrame> {
+        let packet = self.receive_authorized().await?;
+        Some(ReceivedFrame {
+            frame: packet.payload,
+            delivery: PacketDelivery::new(
+                packet.authorization,
+                &self.sender.token,
+                &self.configuration,
+            ),
+        })
+    }
+
+    /// Send a frame through this port, subject to the current network authorization.
+    pub async fn send(&self, frame: OwnedFrame) -> Result<(), RuntimeError> {
+        self.sender.send(frame).await
+    }
+
+    pub(crate) fn token(&self) -> Arc<PortToken> {
+        self.sender.token.clone()
+    }
+
+    pub(crate) fn authorization(&self) -> Option<u64> {
+        self.sender.token.authorization()
+    }
+
+    pub(crate) async fn receive_authorized(&mut self) -> Option<AuthorizedPacket<OwnedFrame>> {
+        receive_authorized(&mut self.frames.receiver, &self.sender.token).await
+    }
+
+    pub(crate) async fn send_ip_frame(
+        &self,
+        frame: OwnedFrame,
+        authorization: Option<u64>,
+    ) -> Result<(), RuntimeError> {
+        self.sender
+            .send_authorized(frame, authorization, true)
+            .await
+    }
+
+    /// Create an independent send handle for this port's existing binding.
+    pub fn sender(&self) -> FrameSender {
+        self.sender.clone()
+    }
+
+    /// Update a subscription owned by this port. Dropping it releases its
+    /// subscriptions while preserving groups requested through [`NodeHandle::multicast`].
+    pub async fn multicast(
+        &self,
+        mac: [u8; 6],
+        adi: u32,
+        subscribe: bool,
+    ) -> Result<(), RuntimeError> {
+        self.sender
+            .node
+            .request(|reply| {
+                Command::Multicast(
+                    self.sender.network,
+                    Some(self.sender.token.clone()),
+                    mac,
+                    adi,
+                    subscribe,
+                    reply,
+                )
+            })
+            .await
+    }
+}
+
+/// An Ethernet frame tagged with the authorization that allowed its delivery.
+pub struct ReceivedFrame {
+    frame: OwnedFrame,
+    delivery: PacketDelivery,
+}
+
+impl ReceivedFrame {
+    /// Borrow the received frame before checking its delivery authorization.
+    pub fn frame(&self) -> &OwnedFrame {
+        &self.frame
+    }
+
+    /// Check just before submitting the frame to a host device. A subsequent
+    /// grant cannot make a frame valid again after its authorization expires.
+    pub fn is_authorized(&self) -> bool {
+        self.delivery.is_valid(None)
+    }
+
+    /// Wait for this frame to expire or its runtime port to close.
+    pub async fn authorization_lost(&self) {
+        self.delivery.invalidated(None).await;
+    }
+}
+
+pub(crate) struct PacketDelivery {
+    generation: u64,
+    token: Arc<PortToken>,
+    configuration: watch::Receiver<Option<NetworkConfig>>,
+}
+
+impl PacketDelivery {
+    pub(crate) fn new(
+        generation: u64,
+        token: &Arc<PortToken>,
+        configuration: &watch::Receiver<Option<NetworkConfig>>,
+    ) -> Self {
+        Self {
+            generation,
+            token: token.clone(),
+            configuration: configuration.clone(),
+        }
+    }
+
+    pub(crate) fn is_valid(&self, ip_length: Option<usize>) -> bool {
+        self.configuration.has_changed().is_ok()
+            && ip_length
+                .is_none_or(|length| ip_mtu_allows(self.configuration.borrow().as_ref(), length))
+            && self.token.authorization() == Some(self.generation)
+    }
+
+    pub(crate) async fn invalidated(&self, ip_length: Option<usize>) {
+        let mut configuration = self.configuration.clone();
+        tokio::select! {
+            () = self.token.retired.notified() => {},
+            () = async {
+                while self.is_valid(ip_length) && configuration.changed().await.is_ok() {}
+            } => {},
+        }
+    }
+}
+
+struct FrameQueue {
+    receiver: mpsc::Receiver<AuthorizedPacket<OwnedFrame>>,
+    token: Arc<PortToken>,
+    retired_ports: Arc<Notify>,
+}
+
+impl Drop for FrameQueue {
+    fn drop(&mut self) {
+        self.receiver.close();
+        self.token.retire();
+        self.retired_ports.notify_one();
+    }
+}
+
+/// A cloneable Ethernet frame sender tied to the lifetime of its frame port.
+#[derive(Clone)]
+pub struct FrameSender {
+    node: NodeHandle,
+    network: u64,
+    token: Arc<PortToken>,
+}
+
+impl FrameSender {
+    /// Send a frame while the network is authorized. A frame queued before a
+    /// change to authorization is discarded if that authorization has expired.
+    pub async fn send(&self, frame: OwnedFrame) -> Result<(), RuntimeError> {
+        self.send_authorized(frame, self.token.authorization(), false)
+            .await
+    }
+
+    async fn send_authorized(
+        &self,
+        frame: OwnedFrame,
+        authorization: Option<u64>,
+        limit_to_mtu: bool,
+    ) -> Result<(), RuntimeError> {
+        self.node
+            .request(|reply| Command::Frame {
+                network: self.network,
+                token: self.token.clone(),
+                authorization,
+                frame,
+                limit_to_mtu,
+                reply,
+            })
+            .await
+    }
+}
+
+pub(crate) struct PortToken {
+    // Odd generations authorize delivery. Incrementing across a revoke and
+    // grant produces a new token value for every queued packet to check.
+    generation: AtomicU64,
+    retired: Notify,
+}
+
+impl PortToken {
+    // This even generation permanently retires the port without authorizing delivery.
+    const RETIRED: u64 = u64::MAX - 1;
+
+    fn new(authorized: bool) -> Self {
+        Self {
+            generation: AtomicU64::new(u64::from(authorized)),
+            retired: Notify::new(),
+        }
+    }
+
+    pub(crate) fn authorization(&self) -> Option<u64> {
+        // Odd generations authorize delivery. A revoke and subsequent grant
+        // advance the generation so frames queued before the revoke expire.
+        let generation = self.generation.load(Ordering::Acquire);
+        (generation & 1 != 0).then_some(generation)
+    }
+
+    fn advance_authorization(&self) {
+        let generation = self.generation.load(Ordering::Relaxed);
+        if generation != Self::RETIRED {
+            // Only the runtime advances this value. A concurrent retirement
+            // can win the exchange and must remain permanent.
+            let _ = self.generation.compare_exchange(
+                generation,
+                generation + 1,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    pub(crate) fn retire(&self) {
+        if self.generation.swap(Self::RETIRED, Ordering::AcqRel) != Self::RETIRED {
+            self.retired.notify_waiters();
+        }
+    }
+}
+
+pub(crate) struct AuthorizedPacket<T> {
+    pub(crate) authorization: u64,
+    pub(crate) payload: T,
+}
+
+pub(super) struct PortChannels {
+    token: Arc<PortToken>,
+    frames: FrameQueue,
+    configuration: watch::Receiver<Option<NetworkConfig>>,
+}
+
+impl PortChannels {
+    pub(super) fn bind(self, node: NodeHandle, network: u64) -> FramePort {
+        FramePort {
+            sender: FrameSender {
+                node,
+                network,
+                token: self.token,
+            },
+            frames: self.frames,
+            configuration: self.configuration,
+        }
+    }
+}
+
+struct PortBinding {
+    token: Arc<PortToken>,
+    frames: mpsc::Sender<AuthorizedPacket<OwnedFrame>>,
+    configuration: watch::Sender<Option<NetworkConfig>>,
+}
+
+impl PortBinding {
+    fn is_owned_by(&self, token: &Arc<PortToken>) -> bool {
+        !self.frames.is_closed() && Arc::ptr_eq(token, &self.token)
+    }
+}
+
+async fn receive_authorized<T>(
+    frames: &mut mpsc::Receiver<AuthorizedPacket<T>>,
+    token: &PortToken,
+) -> Option<AuthorizedPacket<T>> {
+    while let Some(frame) = frames.recv().await {
+        if token.authorization() == Some(frame.authorization) {
+            return Some(frame);
+        }
+    }
+    None
+}
+
+/// Owner-thread bindings shared by the driver and synchronous native callbacks.
+#[derive(Clone, Default)]
+pub(super) struct PortRegistry(Rc<RefCell<HashMap<u64, PortBinding>>>);
+
+impl PortRegistry {
+    pub(super) fn deliver_frame(&self, network: u64, frame: EthernetFrame<'_>) {
+        if let Some(port) = self.0.borrow().get(&network)
+            && let Some(authorization) = port.token.authorization()
+            && let Ok(slot) = port.frames.try_reserve()
+        {
+            slot.send(AuthorizedPacket {
+                authorization,
+                payload: OwnedFrame::from_borrowed(frame),
+            });
+        }
+    }
+
+    pub(super) fn update(&self, config: NetworkConfig) {
+        if let Some(port) = self.0.borrow().get(&config.id) {
+            update_configuration(port, Some(config));
+        }
+    }
+
+    pub(super) fn refresh(&self, config: impl Fn(u64) -> Option<NetworkConfig>) {
+        for (&network, port) in self.0.borrow().iter() {
+            update_configuration(port, config(network));
+        }
+    }
+
+    pub(super) fn close(&self, network: u64) {
+        if let Some(port) = self.0.borrow_mut().remove(&network) {
+            update_configuration(&port, None);
+        }
+    }
+
+    pub(super) fn owns(&self, network: u64, token: &Arc<PortToken>) -> bool {
+        self.0
+            .borrow()
+            .get(&network)
+            .is_some_and(|port| port.is_owned_by(token))
+    }
+
+    pub(super) fn reap_closed(&self) -> Vec<u64> {
+        let mut closed = Vec::new();
+        self.0.borrow_mut().retain(|&network, port| {
+            let retired = port.frames.is_closed();
+            if retired {
+                closed.push(network);
+            }
+            !retired
+        });
+        closed
+    }
+
+    pub(super) fn open(
+        &self,
+        network: u64,
+        config: Option<NetworkConfig>,
+        retired_ports: Arc<Notify>,
+    ) -> Result<PortChannels, RuntimeError> {
+        let mut ports = self.0.borrow_mut();
+        // Closed ports are reaped before opening another, including their groups.
+        if ports.contains_key(&network) {
+            return Err(RuntimeError::PortInUse(network));
+        }
+        let token = Arc::new(PortToken::new(is_authorized(config.as_ref())));
+        let (frames_tx, frames) = mpsc::channel(FRAME_QUEUE_CAPACITY);
+        let (config_tx, configuration) = watch::channel(config);
+        ports.insert(
+            network,
+            PortBinding {
+                token: token.clone(),
+                frames: frames_tx,
+                configuration: config_tx,
+            },
+        );
+        Ok(PortChannels {
+            token: token.clone(),
+            frames: FrameQueue {
+                receiver: frames,
+                token,
+                retired_ports,
+            },
+            configuration,
+        })
+    }
+
+    pub(super) fn validate_sender(
+        &self,
+        network: u64,
+        token: &Arc<PortToken>,
+        authorization: Option<u64>,
+        ip_packet_length: Option<usize>,
+    ) -> Result<(), RuntimeError> {
+        let ports = self.0.borrow();
+        let Some(port) = ports.get(&network).filter(|port| port.is_owned_by(token)) else {
+            return Err(RuntimeError::PortClosed(network));
+        };
+        if authorization.is_none() || token.authorization() != authorization {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "frame authorization is unavailable",
+            )
+            .into());
+        }
+        if let Some(length) = ip_packet_length
+            && !ip_mtu_allows(port.configuration.borrow().as_ref(), length)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "packet exceeds the current IP MTU",
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+fn is_authorized(config: Option<&NetworkConfig>) -> bool {
+    config.is_some_and(|config| config.status == NetworkStatus::Ok)
+}
+
+fn update_configuration(port: &PortBinding, next: Option<NetworkConfig>) {
+    port.configuration.send_if_modified(|current| {
+        if *current == next {
+            return false;
+        }
+        if is_authorized(current.as_ref()) != is_authorized(next.as_ref()) {
+            port.token.advance_authorization();
+        }
+        *current = next;
+        true
+    });
+}
+
+pub(crate) fn ip_mtu_allows(config: Option<&NetworkConfig>, length: usize) -> bool {
+    config.is_some_and(|config| config.status == NetworkStatus::Ok && length <= config.mtu as usize)
+}

@@ -6,6 +6,14 @@ RustTier is a ZeroTier-compatible client with a Rust host and the upstream ZeroT
 
 Building on Linux requires a Rust toolchain, a C++17 compiler, GNU make, and libclang. Run `cargo test --workspace` to build the core, generate its C bindings, and check the linked version.
 
+Build and validate the Rust API reference with Rustdoc warnings treated as errors.
+
+```sh
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+```
+
+The SDK reference starts at `target/doc/rusttier/index.html`. The Linux acceptance suite also runs this documentation check. `cargo test --workspace` runs any Rust documentation examples alongside the other tests.
+
 To cross-compile for ARM64 GNU Linux from an x86-64 Linux host, install the `aarch64-linux-gnu-` toolchain and its target C library headers. Adjust the sysroot path for your toolchain.
 
 ```sh
@@ -310,7 +318,7 @@ python3 tests/client-suite.py \
   --daemon-user nobody
 ```
 
-The suite builds the Rust binaries, TUN example, and signed controller fixture. It runs the Rust and upstream tests, Vault and split DNS fixtures, and the interoperability scenarios below. It runs the signed membership, route update, bridging, SSO, and live TUN scenarios on both IPv4 and IPv6 underlays. Each invocation writes command output and a tab-separated result summary under `target/client-suite`. Use `--jobs` to set test concurrency, `--offline` to use a populated Cargo cache, and `--logs` to select a log directory.
+The suite builds the Rust binaries, TUN example, and signed controller fixture. It checks the Rust API docs and runs the Rust and upstream tests, Vault and split DNS fixtures, and the interoperability scenarios below. It runs the signed membership, route update, bridging, SSO, and live TUN scenarios on both IPv4 and IPv6 underlays. Each invocation writes command output and a tab-separated result summary under `target/client-suite`. Use `--jobs` to set test concurrency, `--offline` to use a populated Cargo cache, and `--logs` to select a log directory.
 
 The full suite needs the Rust and C++ build tools, Linux user, network, and mount namespaces, `/dev/net/tun`, Python 3, `ip`, `tc` with `netem`, `ping`, `nft`, `ss`, `sysctl`, `taskset`, `mount`, `umount`, `mountpoint`, OpenSSL, and the split DNS tools above. Select an existing non-root account for `--daemon-user`. An unprivileged launcher needs subordinate UID and GID mappings for that account.
 

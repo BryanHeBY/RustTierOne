@@ -1,18 +1,27 @@
 //! OpenID Connect authorization for a ZeroTier controller's version 1 challenge.
+//!
+//! Start with [`Client::begin`], send the browser to the URL in [`PendingLogin`],
+//! then exchange the callback for an authorized [`Session`]. The host owns
+//! browser navigation, the callback endpoint, and the node's configuration refresh.
+
+#![warn(missing_docs)]
+
+mod session;
+
+pub use session::Session;
 
 use std::time::Duration;
 
-use openidconnect::core::{
-    CoreAuthenticationFlow, CoreClient, CoreProviderMetadata, CoreTokenResponse,
-};
+use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata};
 use openidconnect::{
-    AccessTokenHash, AuthType, AuthorizationCode, ClientId, CsrfToken, EndpointMaybeSet,
-    EndpointNotSet, EndpointSet, IssuerUrl, Nonce, NonceVerifier, OAuth2TokenResponse,
-    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken, Scope, TokenResponse,
+    AuthType, ClientId, CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, IssuerUrl, Nonce,
+    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
 };
-use reqwest::{StatusCode, Url};
+use reqwest::Url;
 use rusttier::OidcChallenge;
 use subtle::ConstantTimeEq;
+
+use session::Exchange;
 
 type ProviderClient = CoreClient<
     EndpointSet,
@@ -23,36 +32,49 @@ type ProviderClient = CoreClient<
     EndpointMaybeSet,
 >;
 
+/// A failure during provider discovery, token exchange, or network authorization.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The HTTPS client failed to initialize.
     #[error("could not initialize OIDC HTTP client")]
     HttpClient,
+    /// The controller challenge contains missing or invalid data.
     #[error("invalid OIDC challenge from the network controller")]
     Challenge,
+    /// The login callback URL could not be parsed.
     #[error("invalid OIDC callback URL")]
     Redirect,
+    /// Provider discovery failed or returned an invalid authorization endpoint.
     #[error("could not load OpenID provider metadata")]
     Discovery,
+    /// The browser returned an invalid state value or an empty authorization code.
     #[error("the OIDC callback does not match this login attempt")]
     Callback,
+    /// The provider token endpoint was unavailable or rejected the request.
     #[error("the OpenID provider rejected the token request")]
     TokenExchange,
+    /// The provider's ID token failed a claim or signature check.
     #[error("could not verify the OpenID provider's ID token")]
     InvalidToken,
+    /// The network authorization service failed to confirm authorization.
     #[error("the network authorization service rejected the login")]
     Authorization,
+    /// The network authorization service reported an unavailable seat.
     #[error("the network authorization service requires an available seat")]
     Capacity,
+    /// The provider did not return a token that can renew the session.
     #[error("the OpenID provider did not supply a refresh token")]
     MissingRefreshToken,
 }
 
+/// Starts browser login attempts using a reusable HTTPS client.
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
 }
 
 impl Client {
+    /// Create an HTTPS client for provider discovery and authorization requests.
     pub fn new() -> Result<Self, Error> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -64,6 +86,9 @@ impl Client {
     }
 
     /// Discover the issuer and create a PKCE authorization URL for this attempt.
+    ///
+    /// `network` must match the network ID embedded in the controller challenge.
+    /// `redirect` is the browser callback URL registered with the provider.
     pub async fn begin(
         &self,
         network: u64,
@@ -113,12 +138,7 @@ impl Client {
             state,
             verifier,
             controller_state: controller_state.to_owned(),
-            session: Exchange {
-                http: self.http.clone(),
-                client,
-                authorization_service,
-                nonce,
-            },
+            exchange: Exchange::new(self.http.clone(), client, authorization_service, nonce),
         })
     }
 }
@@ -145,180 +165,36 @@ fn provider_scopes(provider: &str) -> &'static [&'static str] {
     }
 }
 
+/// A single browser attempt with its own callback state and PKCE verifier.
 pub struct PendingLogin {
     authorization_url: Url,
     state: CsrfToken,
     verifier: PkceCodeVerifier,
     controller_state: String,
-    session: Exchange,
+    exchange: Exchange,
 }
 
 impl PendingLogin {
+    /// Return the provider URL the host should open in the browser.
     pub fn authorization_url(&self) -> &Url {
         &self.authorization_url
     }
 
+    /// Check whether a browser callback belongs to this attempt.
     pub fn matches_state(&self, state: &str) -> bool {
         bool::from(self.state.secret().as_bytes().ct_eq(state.as_bytes()))
     }
 
-    /// Consume the browser login and submit a verified ID token to the controller.
+    /// Consume the login using the browser callback's state and authorization code.
+    ///
+    /// After verifying the provider's ID token, this submits it to the network
+    /// authorization service and returns a session on acceptance.
     pub async fn exchange(self, state: &str, code: String) -> Result<Session, Error> {
         if !self.matches_state(state) || code.is_empty() {
             return Err(Error::Callback);
         }
-        let response = self
-            .session
-            .client
-            .exchange_code(AuthorizationCode::new(code))
-            .map_err(|_| Error::TokenExchange)?
-            .set_pkce_verifier(self.verifier)
-            .request_async(&self.session.http)
+        self.exchange
+            .complete_login(code, self.verifier, &self.controller_state)
             .await
-            .map_err(|_| Error::TokenExchange)?;
-        let token = self.session.verify_token(&response, &self.session.nonce)?;
-        self.session
-            .authorize(&token, &self.controller_state, false)
-            .await?;
-        Ok(Session {
-            subject: token.subject,
-            expires_at_ms: token.expires_at_ms,
-            refresh_token: response.refresh_token().cloned(),
-            exchange: self.session,
-        })
-    }
-}
-
-struct Exchange {
-    http: reqwest::Client,
-    client: ProviderClient,
-    authorization_service: Url,
-    nonce: Nonce,
-}
-
-struct VerifiedToken {
-    id_token: String,
-    subject: String,
-    expires_at_ms: u64,
-}
-
-impl Exchange {
-    fn verify_token(
-        &self,
-        response: &CoreTokenResponse,
-        nonce: impl NonceVerifier,
-    ) -> Result<VerifiedToken, Error> {
-        let id_token = response.id_token().ok_or(Error::InvalidToken)?;
-        let verifier = self.client.id_token_verifier();
-        let claims = id_token
-            .claims(&verifier, nonce)
-            .map_err(|_| Error::InvalidToken)?;
-        if let Some(expected) = claims.access_token_hash() {
-            let algorithm = id_token.signing_alg().map_err(|_| Error::InvalidToken)?;
-            let key = id_token
-                .signing_key(&verifier)
-                .map_err(|_| Error::InvalidToken)?;
-            let actual = AccessTokenHash::from_token(response.access_token(), algorithm, key)
-                .map_err(|_| Error::InvalidToken)?;
-            if actual != *expected {
-                return Err(Error::InvalidToken);
-            }
-        }
-        Ok(VerifiedToken {
-            id_token: id_token.to_string(),
-            subject: claims.subject().as_str().to_owned(),
-            expires_at_ms: claims
-                .expiration()
-                .timestamp_millis()
-                .try_into()
-                .map_err(|_| Error::InvalidToken)?,
-        })
-    }
-
-    async fn authorize(
-        &self,
-        token: &VerifiedToken,
-        state: &str,
-        refresh: bool,
-    ) -> Result<(), Error> {
-        let mut fields = vec![("id_token", token.id_token.as_str()), ("state", state)];
-        if refresh {
-            fields.push(("extra_nonce", self.nonce.secret()));
-        }
-        let mut response = self
-            .http
-            .post(self.authorization_service.clone())
-            .form(&fields)
-            .send()
-            .await
-            .map_err(|_| Error::Authorization)?;
-        if response.status() == StatusCode::PAYMENT_REQUIRED {
-            return Err(Error::Capacity);
-        }
-        if !response.status().is_success() {
-            return Err(Error::Authorization);
-        }
-        if !refresh {
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| Error::Authorization)? {
-                if chunk.len() > 65_536 - body.len() {
-                    return Err(Error::Authorization);
-                }
-                body.extend_from_slice(&chunk);
-            }
-            let response: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_slice(&body).map_err(|_| Error::Authorization)?;
-            if response.contains_key("errorMessage") {
-                return Err(Error::Authorization);
-            }
-        }
-        Ok(())
-    }
-}
-
-pub struct Session {
-    subject: String,
-    expires_at_ms: u64,
-    refresh_token: Option<RefreshToken>,
-    exchange: Exchange,
-}
-
-impl Session {
-    pub fn expires_at_ms(&self) -> u64 {
-        self.expires_at_ms
-    }
-
-    pub fn can_refresh(&self) -> bool {
-        self.refresh_token.is_some()
-    }
-
-    /// Refresh the provider session and submit the replacement ID token to the controller.
-    pub async fn refresh(&mut self) -> Result<(), Error> {
-        let refresh_token = self
-            .refresh_token
-            .as_ref()
-            .ok_or(Error::MissingRefreshToken)?;
-        let response = self
-            .exchange
-            .client
-            .exchange_refresh_token(refresh_token)
-            .map_err(|_| Error::TokenExchange)?
-            .request_async(&self.exchange.http)
-            .await
-            .map_err(|_| Error::TokenExchange)?;
-        let token = self
-            .exchange
-            .verify_token(&response, |nonce: Option<&Nonce>| {
-                nonce.map_or(Ok(()), |nonce| (&self.exchange.nonce).verify(Some(nonce)))
-            })?;
-        if token.subject != self.subject {
-            return Err(Error::InvalidToken);
-        }
-        if let Some(replacement) = response.refresh_token() {
-            self.refresh_token = Some(replacement.clone());
-        }
-        self.exchange.authorize(&token, "refresh", true).await?;
-        self.expires_at_ms = token.expires_at_ms;
-        Ok(())
     }
 }

@@ -1,3 +1,5 @@
+//! Render legacy JSONP replies for management requests that opt into callbacks.
+
 use axum::Json;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;

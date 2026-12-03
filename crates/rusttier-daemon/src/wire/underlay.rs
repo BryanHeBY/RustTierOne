@@ -1,3 +1,5 @@
+//! Select eligible Linux underlay addresses and enforce physical and per-peer path policy.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;

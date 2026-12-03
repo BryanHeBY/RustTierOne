@@ -1,0 +1,229 @@
+//! Exercise authenticated management routes against a detached native node.
+
+use std::{fs, future, io};
+
+use axum::body::{Body, to_bytes};
+use rusttier::{
+    DirectoryStateStore, IncomingPacket, NodeOptions, NodeRuntime, OutgoingPacket, WireTransport,
+};
+use tower::ServiceExt;
+
+use super::*;
+
+const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaa";
+const NETWORK: &str = "/network/123456789a000001";
+
+struct Detached;
+
+impl WireTransport for Detached {
+    async fn receive(&self, _: &mut [u8]) -> io::Result<IncomingPacket> {
+        future::pending().await
+    }
+
+    async fn send(&self, _: OutgoingPacket) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn call(app: &Router, method: &str, path: &str, body: &str) -> (StatusCode, Option<Value>) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("x-zt1-auth", TOKEN)
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 8192).await.unwrap();
+    (status, serde_json::from_slice(&body).ok())
+}
+
+#[tokio::test]
+async fn control_authenticates_and_manages_native_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirectoryStateStore::open(dir.path()).unwrap();
+    let runtime = NodeRuntime::start(store, Detached, NodeOptions::default())
+        .await
+        .unwrap();
+    let node = runtime.handle();
+    let policies = NetworkPolicies::open(dir.path()).unwrap();
+    let app = router(
+        node.clone(),
+        TOKEN,
+        TapStates::default(),
+        policies,
+        TransportStatus::test_fixture(9993),
+        LocalManagement {
+            home_dir: dir.path().to_owned(),
+            config: Arc::default(),
+            bind_override: None,
+            sso: None,
+        },
+    );
+
+    for candidate in [None, Some("baaaaaaaaaaaaaaaaaaaaaaa")] {
+        let mut request = Request::builder().method("POST").uri(NETWORK);
+        if let Some(candidate) = candidate {
+            request = request.header("x-zt1-auth", candidate);
+        }
+        let denied = app
+            .clone()
+            .oneshot(request.body(Body::from("{}")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        call(&app, "GET", "/network", "").await,
+        (StatusCode::OK, Some(json!([])))
+    );
+    assert_eq!(
+        call(&app, "POST", "/network/+23456789a000001", "{}")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, body) = call(&app, "GET", "/status", "").await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body.unwrap();
+    assert_eq!(body["address"], node.id().to_string());
+    assert_eq!(body["version"], "1.16.2");
+    assert_eq!(call(&app, "GET", "/peer", "").await.0, StatusCode::OK);
+
+    for body in ["{", "[]", r#"{"allowDefault":"true"}"#] {
+        let (status, response) = call(&app, "POST", NETWORK, body).await;
+        assert_eq!(status, StatusCode::OK);
+        let response = response.unwrap();
+        assert_eq!(response["nwid"], "123456789a000001");
+        assert_eq!(response["allowDefault"], false);
+    }
+    assert_eq!(call(&app, "GET", NETWORK, "").await.0, StatusCode::OK);
+    assert_eq!(
+        call(&app, "DELETE", NETWORK, "").await,
+        (StatusCode::OK, Some(json!({"result": true})))
+    );
+    assert_eq!(
+        call(&app, "GET", NETWORK, "").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&app, "DELETE", NETWORK, "").await,
+        (StatusCode::OK, Some(json!({})))
+    );
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn control_serializes_settings_updates_and_reports_write_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirectoryStateStore::open(dir.path()).unwrap();
+    let runtime = NodeRuntime::start(store, Detached, NodeOptions::default())
+        .await
+        .unwrap();
+    let app = router(
+        runtime.handle(),
+        TOKEN,
+        TapStates::default(),
+        NetworkPolicies::open(dir.path()).unwrap(),
+        TransportStatus::test_fixture(9993),
+        LocalManagement {
+            home_dir: dir.path().to_owned(),
+            config: Arc::default(),
+            bind_override: None,
+            sso: None,
+        },
+    );
+    let path = "/config/settings";
+    let file = dir.path().join("local.conf");
+    for body in [
+        "[",
+        "[]",
+        r#"{"allowSecondaryPort":[]}"#,
+        r#"{"secondaryPort":"65536"}"#,
+        r#"{"tcpFallbackRelay":"invalid"}"#,
+    ] {
+        assert_eq!(
+            call(&app, "POST", path, body).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(!file.exists());
+
+    fs::create_dir(&file).unwrap();
+    let secondary = r#"{"allowSecondaryPort":"off"}"#;
+    assert_eq!(
+        call(&app, "POST", path, secondary).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(call(&app, "GET", "/config", "").await.1, Some(json!({})));
+    fs::remove_dir(&file).unwrap();
+
+    let (first, second) = tokio::join!(
+        call(&app, "POST", path, secondary),
+        call(&app, "PUT", path, r#"{"extension":{"value":1}}"#),
+    );
+    assert_eq!(first, (StatusCode::OK, Some(json!({}))));
+    assert_eq!(second, first);
+    let expected = json!({"settings": {"allowSecondaryPort": "off", "extension": {"value": 1}}});
+    assert_eq!(
+        call(&app, "GET", "/config", "").await.1,
+        Some(expected.clone())
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),
+        expected
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn moon_operations_report_pending_seed_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let policies = NetworkPolicies::open(dir.path()).unwrap();
+    let store = DirectoryStateStore::open(dir.path()).unwrap();
+    let runtime = NodeRuntime::start(store, Detached, NodeOptions::default())
+        .await
+        .unwrap();
+    let app = router(
+        runtime.handle(),
+        TOKEN,
+        TapStates::default(),
+        policies,
+        TransportStatus::test_fixture(9993),
+        LocalManagement {
+            home_dir: dir.path().to_owned(),
+            config: Arc::default(),
+            bind_override: None,
+            sso: None,
+        },
+    );
+    let path = "/moon/0123456789";
+
+    assert_eq!(
+        call(&app, "GET", "/moon", "").await,
+        (StatusCode::OK, Some(json!([])))
+    );
+    assert_eq!(
+        call(&app, "POST", path, "{\"seed\":7}").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&app, "POST", path, "{}").await,
+        (StatusCode::OK, Some(json!({})))
+    );
+    let (status, value) = call(&app, "POST", path, "{\"seed\":\"123456789a\"}").await;
+    assert_eq!(status, StatusCode::OK);
+    let value = value.unwrap();
+    assert_eq!(value["waiting"], true);
+    assert_eq!(value["id"], "0000000123456789");
+    assert_eq!(
+        call(&app, "DELETE", "/moon/0000000123456789", "").await,
+        (StatusCode::OK, Some(json!({"result": true})))
+    );
+    assert_eq!(
+        call(&app, "GET", path, "").await,
+        (StatusCode::OK, Some(json!({})))
+    );
+    runtime.shutdown().await.unwrap();
+}

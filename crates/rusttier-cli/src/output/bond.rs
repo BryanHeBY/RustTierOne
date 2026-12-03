@@ -1,12 +1,17 @@
+//! Formats multipath bond tables and the legacy bond command's error messages.
+
 use std::io::{self, Write};
 
 use serde_json::Value;
 
-use crate::{BondCommand, Command, field, write_connection_failure, write_status_failure};
+use crate::args::{BondCommand, Command};
 
-pub fn print_failure(
+use super::{field, write_connection_failure, write_status_failure};
+
+pub(super) fn print_failure(
     out: &mut impl Write,
     command: &Command,
+    name: &str,
     status: u16,
     body: &[u8],
 ) -> io::Result<()> {
@@ -25,19 +30,12 @@ pub fn print_failure(
         {
             return write_connection_failure(out, body);
         }
-        _ => {
-            let name = if matches!(command, Command::ListBonds) {
-                "listbonds"
-            } else {
-                "bond"
-            };
-            return write_status_failure(out, name, status, body);
-        }
+        _ => return write_status_failure(out, name, status, body),
     }
     writeln!(out)
 }
 
-pub fn print_list(out: &mut impl Write, peers: &[Value]) -> io::Result<()> {
+pub(super) fn print_list(out: &mut impl Write, peers: &[Value]) -> io::Result<()> {
     writeln!(
         out,
         "    <peer>                        <bondtype>     <links>"
@@ -63,7 +61,7 @@ pub fn print_list(out: &mut impl Write, peers: &[Value]) -> io::Result<()> {
     Ok(())
 }
 
-pub fn print_details(out: &mut impl Write, peer: &str, details: &Value) -> io::Result<()> {
+pub(super) fn print_details(out: &mut impl Write, peer: &str, details: &Value) -> io::Result<()> {
     writeln!(out, "Peer                   : {peer}")?;
     writeln!(
         out,

@@ -1,3 +1,5 @@
+//! Classify IP addresses and convert Rust address types to and from native socket storage.
+
 use std::mem::{self, MaybeUninit};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::ptr;
@@ -9,6 +11,7 @@ use crate::AddressPrefix;
 /// Number of physical path entries the ZeroTier core can store per node.
 pub const MAX_PHYSICAL_PATHS: usize = ffi::ZT_MAX_CONFIGURABLE_PATHS as usize;
 
+/// Native trust and MTU settings for an underlay prefix.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PhysicalPathConfig {
     /// A nonzero ID disables ZeroTier encryption and authentication on this physical path.
@@ -40,13 +43,21 @@ pub fn is_global_underlay_address(address: SocketAddr) -> bool {
 /// The address scopes used by the pinned ZeroTier protocol core.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AddressScope {
+    /// An address without a recognized usable scope.
     None,
+    /// An IP multicast address.
     Multicast,
+    /// An address on the loopback interface.
     Loopback,
+    /// An address classified by the native core as pseudo-private.
     PseudoPrivate,
+    /// A globally scoped address.
     Global,
+    /// An address with link-local scope.
     LinkLocal,
+    /// An address in the shared address space.
     Shared,
+    /// An address in private address space.
     Private,
 }
 

@@ -1,3 +1,5 @@
+//! Define persistent node state and its lock-protected, atomic directory implementation.
+
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -10,11 +12,17 @@ use rusttier_sys as ffi;
 /// State objects handled by the host, independent of their storage backend.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum StateKey {
+    /// The local public identity.
     IdentityPublic,
+    /// The local identity including its private key.
     IdentitySecret,
+    /// The current signed Planet definition.
     Planet,
+    /// A signed Moon definition, keyed by world ID.
     Moon(u64),
+    /// Cached path and identity state for a peer node address.
     Peer(u64),
+    /// A remembered network configuration, keyed by network ID.
     Network(u64),
 }
 
@@ -36,6 +44,7 @@ impl StateKey {
 /// thread. Values are opaque to the host. Implementations storing
 /// [`StateKey::IdentitySecret`] must restrict access to it.
 pub trait StateStore {
+    /// Load the bytes of a stored object, returning None for a missing object.
     fn load(&mut self, key: StateKey) -> io::Result<Option<Vec<u8>>>;
 
     /// Load up to `limit` bytes of an object. Storage backends can override
@@ -51,10 +60,12 @@ pub trait StateStore {
     /// Persist a value, or delete the object if `value` is `None`.
     fn save(&mut self, key: StateKey, value: Option<&[u8]>) -> io::Result<()>;
 
+    /// List network IDs the runtime should rejoin at startup.
     fn remembered_networks(&mut self) -> io::Result<Vec<u64>> {
         Ok(Vec::new())
     }
 
+    /// List Moon IDs the runtime should load at startup.
     fn remembered_moons(&mut self) -> io::Result<Vec<u64>> {
         Ok(Vec::new())
     }

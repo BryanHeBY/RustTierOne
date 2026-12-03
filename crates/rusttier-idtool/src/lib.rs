@@ -1,3 +1,7 @@
+//! Runs the ZeroTier-compatible commands for node identities, signatures, and signed worlds.
+
+#![warn(missing_docs)]
+
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -7,9 +11,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use rusttier::Identity;
-use tempfile::NamedTempFile;
 
+mod files;
 mod world;
+
+use files::{check_destination, publish_new, stage};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -50,6 +56,10 @@ enum Command {
 }
 
 /// Run the identity tool with an argument list that starts with the program name.
+///
+/// Commands write their results to stdout and report failures on stderr. The
+/// parser exits the process for requests such as `--help` and for malformed
+/// arguments.
 pub fn run_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match run(Options::parse_from(args).command, &mut io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -87,9 +97,10 @@ fn run(command: Command, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
                         Ok::<_, Box<dyn Error>>(stage(path, public.as_bytes())?)
                     })
                     .transpose()?;
-                publish(staged_private, &secret_path)?;
+                // Finish writing both temporary files before publishing either destination.
+                publish_new(staged_private, &secret_path)?;
                 if let Some((public_path, staged)) = public.as_ref().zip(staged_public) {
-                    publish(staged, public_path)?;
+                    publish_new(staged, public_path)?;
                 }
                 writeln!(out, "{} written", secret_path.display())?;
                 if let Some(public_path) = public {
@@ -156,33 +167,4 @@ fn load_signature(input: &OsStr) -> Result<Vec<u8>, Box<dyn Error>> {
         Err(error) => return Err(error.into()),
     };
     Ok(hex::decode(text.trim())?)
-}
-
-fn check_destination(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} already exists", path.display()),
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-fn parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-}
-
-fn stage(path: &Path, data: &[u8]) -> io::Result<NamedTempFile> {
-    let mut file = NamedTempFile::new_in(parent(path))?;
-    file.write_all(data)?;
-    file.as_file().sync_all()?;
-    Ok(file)
-}
-
-fn publish(file: NamedTempFile, path: &Path) -> io::Result<()> {
-    file.persist_noclobber(path)?;
-    fs::File::open(parent(path))?.sync_all()
 }

@@ -1,16 +1,21 @@
+//! Exercise the Rust runtime against a separate native ZeroTier node.
+
 use std::ffi::{CStr, c_int, c_uint, c_void};
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::slice;
+use std::time::Duration;
 
 use rusttier_sys as ffi;
 use tokio::sync::Mutex;
 
+use super::worker::unix_ms;
 use super::*;
 use crate::{
     DirectoryStateStore, Identity, IncomingPacket, MoonRoot, StateKey, WorldSigningKey, WorldType,
     net, sign_world,
 };
+use crate::{NetworkStatus, OutgoingPacket};
 
 struct TestWire {
     peer: SocketAddr,

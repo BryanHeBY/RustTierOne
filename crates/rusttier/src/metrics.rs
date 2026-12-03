@@ -1,3 +1,5 @@
+//! Export protocol and transport counters in the Prometheus exposition format.
+
 use std::ffi::c_void;
 use std::slice;
 
@@ -8,9 +10,13 @@ use crate::Error;
 /// Cumulative underlay bytes counted by the host that owns the sockets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransportMetrics {
+    /// Total bytes received through underlay UDP sockets.
     pub udp_received: u64,
+    /// Total bytes sent through underlay UDP sockets.
     pub udp_sent: u64,
+    /// Total bytes received through underlay TCP transports.
     pub tcp_received: u64,
+    /// Total bytes sent through underlay TCP transports.
     pub tcp_sent: u64,
 }
 

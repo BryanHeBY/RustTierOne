@@ -1,3 +1,5 @@
+//! Test native node identity lifecycle, persistent state, and synchronous host callbacks.
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;

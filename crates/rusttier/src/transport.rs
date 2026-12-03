@@ -1,3 +1,5 @@
+//! Define the asynchronous wire transport and adapt caller-owned Tokio UDP sockets.
+
 use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr};
@@ -9,19 +11,27 @@ use tokio::net::UdpSocket;
 
 use crate::{NodeId, PathFamily, SocketInfo};
 
+/// Metadata for a datagram written into the runtime's receive buffer.
 #[derive(Clone, Copy, Debug)]
 pub struct IncomingPacket {
+    /// The receiving socket's host-defined identifier.
     pub socket: i64,
+    /// The source underlay socket address.
     pub remote: SocketAddr,
+    /// The number of valid datagram bytes at the beginning of the receive buffer.
     pub length: usize,
 }
 
+/// A complete datagram queued by the native engine for asynchronous sending.
 #[derive(Debug)]
 pub struct OutgoingPacket {
+    /// The requested socket identifier. Minus one allows the transport to select a socket.
     pub socket: i64,
+    /// The destination underlay socket address.
     pub remote: SocketAddr,
     /// IPv4 TTL or IPv6 hop limit for this packet. Zero uses the socket's default.
     pub ttl: u32,
+    /// The complete underlay datagram bytes.
     pub payload: Vec<u8>,
 }
 
@@ -76,9 +86,11 @@ impl OutgoingPacket {
 /// run concurrently. The driver can cancel receive when a command or timer
 /// is ready, so a canceled receive must leave the next packet available.
 pub trait WireTransport: Send + Sync + 'static {
+    /// Fill the caller's buffer with one datagram and return its metadata.
     fn receive(&self, buffer: &mut [u8])
     -> impl Future<Output = io::Result<IncomingPacket>> + Send;
 
+    /// Send one native datagram through the host's transport.
     fn send(&self, packet: OutgoingPacket) -> impl Future<Output = io::Result<()>> + Send;
 
     /// Synchronously filter a physical path. Called on the native owner thread.

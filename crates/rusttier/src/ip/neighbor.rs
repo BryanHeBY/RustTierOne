@@ -1,3 +1,5 @@
+//! Parse IP, ARP, and NDP packets and encode Ethernet frames for neighbor discovery.
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::OwnedFrame;

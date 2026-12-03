@@ -1,3 +1,5 @@
+//! Persist per-network client settings and publish updates to TAP consumers.
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
@@ -294,7 +296,7 @@ impl NetworkPolicies {
                 .mode(0o700)
                 .recursive(true)
                 .create(self.directory.as_ref())?;
-            super::write_private(&path, next.serialize().as_bytes())?;
+            crate::credentials::write_private(&path, next.serialize().as_bytes())?;
         }
         if files.iter().any(|file| file != &path) {
             let alternates = files.into_iter().filter(|file| file != &path);
