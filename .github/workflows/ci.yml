@@ -21,9 +21,17 @@ env:
 
 jobs:
   linux:
-    name: Linux x64
-    runs-on: ubuntu-24.04
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,6 +44,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          key: linux-${{ matrix.arch }}
           save-if: ${{ github.event_name == 'push' }}
       - name: Check formatting and lints
         run: |
@@ -68,6 +77,77 @@ jobs:
             "https://codeload.github.com/zerotier/ZeroTierOne/tar.gz/$source_sha" -o "$archive"
           unshare -Urn sh -c 'ip link set lo up && exec sh tests/upstream-selftest.sh "$1"' \
             rusttier-test "$archive"
+
+  macos:
+    name: macOS ARM64
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Apple Silicon Rust and Xcode
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          xcodebuild -version
+          llvm="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          test -f "$llvm/libclang.dylib"
+          echo "LIBCLANG_PATH=$llvm" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-arm64
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Run SDK and real UDP tests
+        run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- --include-ignored --test-threads=1
+      - name: Lint the SDK
+        run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
+
+  ios:
+    name: iOS ARM64 and Simulator
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up the iOS SDKs and Rust targets
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install stable --profile minimal --component clippy \
+            --target aarch64-apple-ios --target aarch64-apple-ios-sim
+          rustup default stable
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphonesimulator --show-sdk-version
+          llvm="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          test -f "$llvm/libclang.dylib"
+          echo "LIBCLANG_PATH=$llvm" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ios-arm64
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Compile and link the device SDK tests
+        run: cargo test --locked -p rusttier --lib --tests --all-features --target aarch64-apple-ios --no-run
+      - name: Boot the ARM64 iOS Simulator
+        run: |
+          devices=$(xcrun simctl list devices available -j)
+          device=$(jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.isAvailable and (.name | startswith("iPhone")))][0].udid // empty' <<< "$devices")
+          test -n "$device"
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device" -b
+          echo "CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER=xcrun simctl spawn $device" >> "$GITHUB_ENV"
+      - name: Run SDK tests inside the Simulator
+        run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- --include-ignored --test-threads=1
+      - name: Lint the iOS SDK
+        run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- -D warnings
 
   android:
     name: Android ${{ matrix.arch }}

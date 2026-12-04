@@ -4,21 +4,23 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 use std::io::IoSlice;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 use std::net::IpAddr;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 use std::os::fd::AsRawFd;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrStorage, sendmsg};
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 use crate::{NodeId, PathFamily, SocketInfo};
 
+#[cfg(target_vendor = "apple")]
+mod apple;
 #[cfg(windows)]
 mod windows;
 
@@ -49,7 +51,11 @@ pub struct OutgoingPacket {
 impl OutgoingPacket {
     /// Send through a socket selected by the host, applying the requested TTL or hop
     /// limit to this datagram. The host is responsible for choosing the socket.
+    /// On Apple targets, use this method for all writes on the selected IPv4 socket.
     pub async fn send_udp(&self, socket: &UdpSocket) -> io::Result<()> {
+        #[cfg(target_vendor = "apple")]
+        let size = apple::send(socket, self.remote, &self.payload, self.ttl.min(255) as u8).await?;
+        #[cfg(not(target_vendor = "apple"))]
         let size = if self.ttl == 0 {
             socket.send_to(&self.payload, self.remote).await?
         } else {
@@ -72,7 +78,7 @@ impl OutgoingPacket {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 async fn send_with_ttl(
     socket: &UdpSocket,
     remote: SocketAddr,
@@ -176,16 +182,16 @@ impl WireTransport for UdpTransport {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     use std::io::IoSliceMut;
     use std::time::Duration;
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg, setsockopt, sockopt};
 
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     #[tokio::test]
     #[ignore = "requires permission to bind loopback UDP sockets"]
     async fn receives_again_after_an_icmp_port_error() {
@@ -239,7 +245,7 @@ mod tests {
         assert_eq!(&buffer[..packet.length], b"RustTier datagram");
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     #[tokio::test]
     #[ignore = "requires permission to bind IPv4 and IPv6 loopback UDP sockets"]
     async fn applies_packet_ttl_and_preserves_socket_defaults() {
