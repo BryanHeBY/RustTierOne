@@ -56,10 +56,11 @@ pub async fn serve_tun(mut port: IpPort, wintun_dll: &Path, allow_global: bool) 
             }
             received = adapter.device().recv(&mut buffer) => {
                 let packet = &buffer[..received?];
-                if let Err(error) = sender.enqueue(packet.to_vec(), plan.gateway(packet))
-                    && !matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::NotConnected)
-                {
-                    return Err(error);
+                match sender.enqueue(packet.to_vec(), plan.gateway(packet)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+                    Err(error) => return Err(error),
                 }
             }
             received = port.receive_guarded() => {

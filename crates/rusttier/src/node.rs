@@ -556,6 +556,8 @@ impl<S: StateStore> Node<S> {
         group: [u8; 6],
         adi: u32,
     ) -> Result<(), Error> {
+        #[cfg(all(target_pointer_width = "64", not(windows)))]
+        let adi = u64::from(adi);
         self.call(|node| {
             // SAFETY: The node is exclusively owned for this call.
             unsafe {
@@ -564,7 +566,7 @@ impl<S: StateStore> Node<S> {
                     ptr::null_mut(),
                     network,
                     encode_mac(group),
-                    adi.into(),
+                    adi,
                 )
             }
         })
@@ -577,11 +579,11 @@ impl<S: StateStore> Node<S> {
         group: [u8; 6],
         adi: u32,
     ) -> Result<(), Error> {
+        #[cfg(all(target_pointer_width = "64", not(windows)))]
+        let adi = u64::from(adi);
         self.call(|node| {
             // SAFETY: The node is exclusively owned for this call.
-            unsafe {
-                ffi::ZT_Node_multicastUnsubscribe(node, network, encode_mac(group), adi.into())
-            }
+            unsafe { ffi::ZT_Node_multicastUnsubscribe(node, network, encode_mac(group), adi) }
         })
     }
 

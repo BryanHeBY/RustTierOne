@@ -234,7 +234,7 @@ fn best_interface(target: IpAddr) -> io::Result<u32> {
     }
     let mut index = 0;
     // SAFETY: The sockaddr starts at the union address and the output is writable.
-    let status = unsafe { GetBestInterfaceEx((&raw mut remote).cast(), &raw mut index) };
+    let status = unsafe { GetBestInterfaceEx((&raw const remote).cast(), &raw mut index) };
     if status == ERROR_SUCCESS {
         Ok(index)
     } else {
