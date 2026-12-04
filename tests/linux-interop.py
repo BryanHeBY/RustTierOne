@@ -2376,10 +2376,32 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
             if any(igd_mappings.get(port) != entry for port, entry in {**foreign_entries, extra_port: extra}.items()):
                 raise RuntimeError("repeated recovery removed another owner's mapping")
             current_local = new_local
+        # Simulate a new ephemeral tertiary port with a disjoint candidate range.
+        # The gateway still has the same bounded journal and a slow generic table.
+        rust.process.kill()
+        rust.process.wait(timeout=5)
+        igd_mappings.pop(public_port, None)
+        local_config = rust.home / "local.conf"
+        original_config = local_config.read_text()
+        reselected = json.loads(original_config)
+        new_tertiary = 47000
+        reselected["settings"]["tertiaryPort"] = new_tertiary
+        local_config.write_text(json.dumps(reselected))
+        rust.start(cleanup, args.rusttier_one)
+        until("the full journal to recover with a disjoint tertiary port", mapped, seconds=20)
+        saved = json.loads(journal_path.read_bytes())
+        current = [entry for entry in saved if entry["external"] == public_port]
+        if len(saved) != 65 or len(current) != 1 or current[0]["local"] != f"{current_local}:{new_tertiary}":
+            raise RuntimeError("a new internal port did not reuse the present external slot")
+        if any(igd_mappings.get(port) != entry for port, entry in {**foreign_entries, extra_port: extra}.items()):
+            raise RuntimeError("using the new internal port removed another owner's mapping")
+        print("Full UPnP journal recovered with a disjoint tertiary port", flush=True)
         print("A full UPnP journal recovered three successive address changes without touching foreign mappings", flush=True)
         slow_queries.clear()
         stop(rust.process)
         igd_mappings.clear()
+
+        local_config.write_text(original_config)
 
         # Four unrelated gateways can fill the legacy journal while the
         # current gateway still has a separate recoverable partition.

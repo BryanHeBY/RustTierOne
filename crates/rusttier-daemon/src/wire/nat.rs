@@ -786,6 +786,34 @@ async fn release(lease: Lease, target: &Target, journal: &mut Journal, descripti
     }
 }
 
+fn permanent_port_candidates(
+    gateway: &Gateway<Tokio>,
+    local: SocketAddrV4,
+    journal: &Journal,
+) -> Vec<u16> {
+    let mut seen = HashSet::new();
+    let mut preferred: Vec<_> = (0..MAX_PORT_CANDIDATES)
+        .map(|offset| local.port().checked_add(offset).unwrap_or(1024 + offset))
+        .filter(|port| seen.insert(*port))
+        .collect();
+    let mut history: Vec<_> = journal
+        .pending()
+        .filter(|entry| entry.matches_gateway(gateway) && !entry.may_still_commit())
+        .collect();
+    // A confirmed lease remains useful even when the OS chooses a new local port.
+    // The gateway still has to accept the add. Recovery never deletes a conflict
+    // to make a candidate available.
+    history.sort_by_key(|entry| std::cmp::Reverse((entry.confirmed, entry.requested_at)));
+    preferred.extend(
+        history
+            .into_iter()
+            .map(|entry| entry.external)
+            .filter(|port| seen.insert(*port))
+            .take(MAX_GATEWAY_PORTS),
+    );
+    preferred
+}
+
 async fn add_permanent(
     gateway: &Gateway<Tokio>,
     target: &Target,
@@ -797,12 +825,7 @@ async fn add_permanent(
         eprintln!("rusttier-one could not load UPnP gateway history: {error}");
         return None;
     }
-    for offset in 0..MAX_PORT_CANDIDATES {
-        let external = target
-            .local
-            .port()
-            .checked_add(offset)
-            .unwrap_or(1024 + offset);
+    for external in permanent_port_candidates(gateway, target.local, journal) {
         let mut mapping = PermanentMapping::new(gateway, target.local, external, description);
         if let Err(error) = journal.record(&mapping).await {
             if error
@@ -1213,6 +1236,10 @@ mod tests {
                 if host == 2 { 1 } else { 2 }
             );
 
+            let new_socket = "10.0.0.8:23000".parse().unwrap();
+            let candidates = permanent_port_candidates(&gateway, new_socket, &journal);
+            assert_eq!(&candidates[..60], &(23000..23060).collect::<Vec<_>>());
+            assert_eq!(candidates.get(60), (host > 2).then_some(&9993));
             // The confirmed replacement must survive reopening the journal.
             mapping.confirmed = true;
             journal.confirm(&mapping).await.unwrap();
