@@ -460,7 +460,12 @@ ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int
 	}
 
 	try {
-		*nextBackgroundTaskDeadline = now + (int64_t)std::max(std::min(bondCheckInterval, std::min(timeUntilNextPingCheck, RR->sw->doTimerTasks(tptr, now))), (unsigned long)ZT_CORE_TIMER_TASK_GRANULARITY);
+		// Keep timer values by value. MSVC can generate an invalid reference
+		// when the switch call is nested in the min/max expression here.
+		const unsigned long switchInterval = RR->sw->doTimerTasks(tptr, now);
+		const unsigned long interval = std::min({ bondCheckInterval, timeUntilNextPingCheck, switchInterval });
+		const unsigned long delay = interval < ZT_CORE_TIMER_TASK_GRANULARITY ? ZT_CORE_TIMER_TASK_GRANULARITY : interval;
+		*nextBackgroundTaskDeadline = now + (int64_t)delay;
 	}
 	catch (...) {
 		return ZT_RESULT_FATAL_ERROR_INTERNAL;

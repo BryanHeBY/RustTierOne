@@ -28,7 +28,7 @@ try {
     Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
 
     $objects = (Get-Content (Join-Path $source 'objects.mk') -Raw) -split '\r?\n\r?\n', 2
-    $sources = [regex]::Matches($objects[0], '[\w/]+\.o\b') | ForEach-Object {
+    $sources = [regex]::Matches($objects[0], '[\w/]+\.o\b') | Where-Object { $_.Value -ne 'node/Node.o' } | ForEach-Object {
         Join-Path $source ($_.Value -replace '\.o$', '.cpp')
     }
     $prometheus = Join-Path $source 'ext/prometheus-cpp-lite-1.0'
@@ -38,8 +38,11 @@ try {
     $fixture = Join-Path $root 'tests/sso-controller.cpp'
     Push-Location $work
     try {
-        & cl.exe /nologo /EHsc /std:c++17 /O2 /MP /DNOMINMAX /DZT_EXPORT /DZT_BUILD_PLATFORM=2 /DZT_BUILD_ARCHITECTURE=2 `
-            @includes @sources $fixture "/Fe$Output" /link ws2_32.lib advapi32.lib iphlpapi.lib shell32.lib
+        $flags = @('/nologo', '/EHsc', '/std:c++17', '/DNOMINMAX', '/DZT_EXPORT', '/DZT_BUILD_PLATFORM=2', '/DZT_BUILD_ARCHITECTURE=2')
+        # Keep the upstream source intact and avoid the MSVC optimization of its nested timer expression.
+        & cl.exe @flags /Od /c @includes (Join-Path $source 'node/Node.cpp') /FoNode.obj
+        if ($LASTEXITCODE -ne 0) { throw "Failed to build the pristine ZeroTier node ($LASTEXITCODE)" }
+        & cl.exe @flags /O2 /MP @includes @sources $fixture Node.obj "/Fe$Output" /link ws2_32.lib advapi32.lib iphlpapi.lib shell32.lib
         if ($LASTEXITCODE -ne 0) { throw "Failed to build the pristine ZeroTier peer ($LASTEXITCODE)" }
     } finally {
         Pop-Location

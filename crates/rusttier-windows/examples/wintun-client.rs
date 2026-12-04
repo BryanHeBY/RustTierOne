@@ -29,7 +29,7 @@ mod windows {
     }
 
     #[tokio::main(flavor = "current_thread")]
-    pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let options = Options::parse();
         if options.network.len() != 16 {
             return Err("network ID must have 16 hexadecimal digits".into());

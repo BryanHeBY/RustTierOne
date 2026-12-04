@@ -12,7 +12,7 @@ For Cargo's ARMv7 target, the cross-toolchain selects the ABI and instruction ba
 
 For Android embedding, the core honors the NDK's instruction baseline and builds position-independent objects for the application's shared library.
 
-The Windows x64 MSVC build uses the same core object list. `ZT_RUSTTIER_STATIC` leaves the C ABI declarations undecorated so Cargo links the native archive directly.
+The Windows x64 MSVC build uses the same core object list. `ZT_RUSTTIER_STATIC` leaves the C ABI declarations undecorated so Cargo links the native archive directly. The background timer computes its minimum by value to avoid an invalid reference emitted by the MSVC optimizer for the nested upstream expression.
 
 The core initializes complete C ABI network and peer snapshots so Rust can safely convert fixed-size strings and arrays. Network snapshots respect the multicast array's capacity and return null on allocation failure.
 
