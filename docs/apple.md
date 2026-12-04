@@ -16,7 +16,7 @@ sudo ./target/aarch64-apple-darwin/release/examples/utun-client \
   --state-dir "$HOME/.rusttier/utun" your-16-hex-network-id
 ```
 
-For a private network, authorize the printed node address. The client creates a layer-three utun when it receives an authorized configuration. It applies assigned addresses, the MTU and managed non-default routes. Pass `--allow-global` to accept globally scoped addresses and routes. Set `--bind` to choose the physical UDP endpoint, which defaults to `0.0.0.0:9993`. Press **Ctrl+C** to release the interface and its routes.
+For a private network, authorize the printed node address. The client creates a layer-three utun when it receives an authorized configuration. It updates assigned addresses, the MTU and managed non-default routes on the same authorized interface. Neighbor discovery uses the addresses installed on utun. Pass `--allow-global` to accept globally scoped addresses and routes. Set `--bind` to choose the physical UDP endpoint, which defaults to `0.0.0.0:9993`. A wildcard bind advertises addresses from active underlay interfaces and refreshes them as the interfaces change. Press **Ctrl+C** to release the interface and its routes.
 
 The foreground client serves one network. An application that already owns an interface can use `rusttier::IpPort` with its existing packet writer and routing policy. [Embedding guide](embedding.md)
 

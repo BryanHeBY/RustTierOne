@@ -237,11 +237,13 @@ async fn ip_port_reloads_host_addresses_without_changing_controller_assignments(
     .unwrap();
     let node = runtime.handle();
     let network = 0xff0a000000000001;
-    let port = node.ip_port(network).await.unwrap();
-    let sender = port.sender();
-    sender.set_local_addresses(Some(Vec::new())).await.unwrap();
     node.join(network).await.unwrap();
     node.request_network_configuration(network).await.unwrap();
+    let port = node
+        .ip_port_with_local_addresses(network, Vec::new())
+        .await
+        .unwrap();
+    let sender = port.sender();
     let configuration = port.configuration();
     let controller_addresses = {
         let snapshot = configuration.borrow();

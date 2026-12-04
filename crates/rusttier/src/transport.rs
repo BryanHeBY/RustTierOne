@@ -1,5 +1,11 @@
 //! Define the asynchronous wire transport and adapt caller-owned Tokio UDP sockets.
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod endpoints;
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use endpoints::{udp_endpoint_candidates, watch_udp_endpoints};
+
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;

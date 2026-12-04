@@ -395,6 +395,20 @@ impl NodeHandle {
         Ok(IpPort::from_frame_port(self.frame_port(network).await?))
     }
 
+    /// Open an IP port with host-owned neighbor addresses from its first packet.
+    /// Pass an empty list until the host has installed its accepted addresses.
+    pub async fn ip_port_with_local_addresses(
+        &self,
+        network: u64,
+        addresses: Vec<AddressPrefix>,
+    ) -> Result<IpPort, RuntimeError> {
+        crate::ip::validate_local_addresses(&addresses).map_err(RuntimeError::Io)?;
+        Ok(IpPort::with_initial_addresses(
+            self.frame_port(network).await?,
+            Some(addresses),
+        ))
+    }
+
     /// Update an application subscription independent of the current packet port.
     /// It lasts until this method unsubscribes or the node leaves the network.
     pub async fn multicast(

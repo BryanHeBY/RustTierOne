@@ -51,12 +51,19 @@ impl IpPort {
 
     /// Take ownership of a network's frame port and start it on the current Tokio runtime.
     pub fn from_frame_port(port: FramePort) -> Self {
+        Self::with_initial_addresses(port, None)
+    }
+
+    pub(crate) fn with_initial_addresses(
+        port: FramePort,
+        local: Option<Vec<AddressPrefix>>,
+    ) -> Self {
         let configuration = port.configuration();
         let token = port.token();
         let (outgoing, requests) = mpsc::channel(QUEUE_CAPACITY);
         let (received, incoming) = mpsc::channel(QUEUE_CAPACITY);
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(adapter::run(port, requests, received, stopped));
+        let task = tokio::spawn(adapter::run(port, requests, received, stopped, local));
         Self {
             sender: IpSender { outgoing, token },
             incoming,
@@ -251,17 +258,7 @@ impl IpSender {
         &self,
         addresses: Option<Vec<AddressPrefix>>,
     ) -> io::Result<()> {
-        if addresses.iter().flatten().any(|prefix| {
-            let max_prefix = if prefix.address.is_ipv4() { 32 } else { 128 };
-            prefix.prefix_len > max_prefix
-                || prefix.address.is_unspecified()
-                || prefix.address.is_multicast()
-        }) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid local IP address or prefix",
-            ));
-        }
+        validate_local_addresses(addresses.as_deref().unwrap_or_default())?;
         self.request(|reply| Command::LocalAddresses(addresses, reply))
             .await
     }
@@ -274,6 +271,21 @@ impl IpSender {
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         result.await.map_err(|_| io::ErrorKind::BrokenPipe)?
     }
+}
+
+pub(crate) fn validate_local_addresses(addresses: &[AddressPrefix]) -> io::Result<()> {
+    if addresses.iter().any(|prefix| {
+        let max_prefix = if prefix.address.is_ipv4() { 32 } else { 128 };
+        prefix.prefix_len > max_prefix
+            || prefix.address.is_unspecified()
+            || prefix.address.is_multicast()
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid local IP address or prefix",
+        ));
+    }
+    Ok(())
 }
 
 enum Command {

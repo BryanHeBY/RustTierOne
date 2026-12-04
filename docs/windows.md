@@ -10,7 +10,7 @@ $state = Join-Path $env:LOCALAPPDATA 'RustTierOne\wintun'
 .\target\release\examples\wintun-client.exe --state-dir $state --wintun-dll C:\path\to\wintun.dll your-16-hex-network-id
 ```
 
-Authorize the printed node address in the controller for a private network. The client creates a Wintun interface when it receives an authorized configuration and applies the controller's assigned addresses, MTU, and managed routes. Use `--allow-global` to accept globally scoped assignments and routes. The client accepts a physical UDP endpoint through `--bind` and defaults to `0.0.0.0:9993`. Press **Ctrl+C** to close the adapter and withdraw the routes the client installed.
+Authorize the printed node address in the controller for a private network. The client creates a Wintun interface when it receives an authorized configuration and updates assigned addresses, the MTU, and managed routes on that interface. Neighbor discovery uses the addresses installed on Wintun. Use `--allow-global` to accept globally scoped assignments and routes. The client accepts a physical UDP endpoint through `--bind` and defaults to `0.0.0.0:9993`. A wildcard bind advertises addresses from active underlay interfaces and refreshes them as the interfaces change. Press **Ctrl+C** to close the adapter and withdraw the routes the client installed.
 
 The foreground client forwards IPv4 and IPv6 packets through a single network. Wintun exposes a layer-three interface. The system service, desktop UI, full-tunnel default routes, and host DNS configuration are outside this client. Applications that already manage their own TUN can use `rusttier::IpPort` directly. [Embedding guide](embedding.md)
 

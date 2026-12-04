@@ -293,11 +293,12 @@ class FixtureController : public NetworkController {
 		config.flags = ZT_NETWORKCONFIG_FLAG_ENABLE_BROADCAST;
 		config.multicastLimit = 64;
 		config.mtu = route_revision == 2 ? 1280 : 1500;
+		const bool desktop = std::filesystem::is_regular_file(home / "desktop-routes");
 		const auto assigned_host = route_revision == 4 && host != 1 ? host + 32 : host;
 		char ipv6[32];
-		std::snprintf(ipv6, sizeof(ipv6), "fd27:6::%x/64", assigned_host);
+		std::snprintf(ipv6, sizeof(ipv6), "fd27:6::%x/%d", assigned_host, desktop && host != 1 ? 128 : 64);
 		config.staticIpCount = 2;
-		config.staticIps[0] = InetAddress(("172.27.6." + std::to_string(assigned_host) + "/24").c_str());
+		config.staticIps[0] = InetAddress(("172.27.6." + std::to_string(assigned_host) + (desktop && host != 1 ? "/32" : "/24")).c_str());
 		config.staticIps[1] = InetAddress(ipv6);
 		if (host != 1 && route_revision != 3) {
 			config.routeCount = 2;
@@ -305,6 +306,28 @@ class FixtureController : public NetworkController {
 			config.routes[0].via = InetAddress(route_revision == 2 ? "172.27.6.11" : "172.27.6.1");
 			config.routes[1].target = InetAddress("2001:db8:717::/64");
 			config.routes[1].via = InetAddress(route_revision == 2 ? "fd27:6::11" : "fd27:6::1");
+		}
+		if (desktop && host != 1) {
+			// More specific gateway routes precede the links needed to reach them.
+			// At revision two, a second gateway for each destination wins by metric.
+			config.routeCount = route_revision == 2 ? 6 : 4;
+			config.routes[0].target = InetAddress("198.51.100.8/32");
+			config.routes[0].via = InetAddress("172.27.6.1");
+			config.routes[0].metric = 20;
+			config.routes[1].target = InetAddress("2001:db8:717::8/128");
+			config.routes[1].via = InetAddress("fd27:6::1");
+			config.routes[1].metric = 20;
+			config.routes[2].target = InetAddress("172.27.6.0/24");
+			config.routes[3].target = InetAddress("fd27:6::/64");
+			config.routes[2].via = config.routes[3].via = InetAddress();
+			if (route_revision == 2) {
+				config.routes[4] = config.routes[0];
+				config.routes[4].via = InetAddress("172.27.6.11");
+				config.routes[4].metric = 5;
+				config.routes[5] = config.routes[1];
+				config.routes[5].via = InetAddress("fd27:6::11");
+				config.routes[5].metric = 5;
+			}
 		}
 		if (host != 1 && route_revision != 3 && std::filesystem::is_regular_file(home / "serve-managed-dns")) {
 			const bool second = route_revision != 1;

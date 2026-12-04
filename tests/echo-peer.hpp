@@ -1,4 +1,4 @@
-// Build replies for the isolated ZeroTier peer used by the Wintun test.
+// Build replies for the isolated ZeroTier peer used by the desktop TUN tests.
 #pragma once
 
 #include "include/ZeroTierOne.h"
@@ -14,6 +14,8 @@ class EchoPeer {
 	// Managed-route fixture assigns these addresses to its first member.
 	const ZeroTier::InetAddress ipv4 { "172.27.6.1" };
 	const ZeroTier::InetAddress ipv6 { "fd27:6::1" };
+	const ZeroTier::InetAddress alternate4 { "172.27.6.11" };
+	const ZeroTier::InetAddress alternate6 { "fd27:6::11" };
 	uint64_t mac = 0;
 
 	struct Reply {
@@ -30,9 +32,15 @@ class EchoPeer {
 		}
 	}
 
+	static bool owns(const uint8_t* begin, const uint8_t* end, const ZeroTier::InetAddress& primary, const ZeroTier::InetAddress& alternate)
+	{
+		return std::equal(begin, end, static_cast<const uint8_t*>(primary.rawIpData()))
+			|| std::equal(begin, end, static_cast<const uint8_t*>(alternate.rawIpData()));
+	}
+
 	std::vector<uint8_t> arp_reply(const uint8_t* source, unsigned length) const
 	{
-		if (length != 28 || source[6] != 0 || source[7] != 1 || !std::equal(source + 24, source + 28, static_cast<const uint8_t*>(ipv4.rawIpData()))) {
+		if (length != 28 || source[6] != 0 || source[7] != 1 || !owns(source + 24, source + 28, ipv4, alternate4)) {
 			return {};
 		}
 		std::vector<uint8_t> reply(source, source + length);
@@ -45,7 +53,7 @@ class EchoPeer {
 
 	std::vector<uint8_t> neighbor_reply(const uint8_t* source, unsigned length) const
 	{
-		if (length < 64 || source[6] != 58 || source[40] != 135 || !std::equal(source + 48, source + 64, static_cast<const uint8_t*>(ipv6.rawIpData()))) {
+		if (length < 64 || source[6] != 58 || source[40] != 135 || !owns(source + 48, source + 64, ipv6, alternate6)) {
 			return {};
 		}
 		std::vector<uint8_t> reply(72, 0);
@@ -105,7 +113,7 @@ class EchoPeer {
 		}
 		if (mac != 0) {
 			using ZeroTier::MulticastGroup;
-			for (const auto& address : { ipv4, ipv6 }) {
+			for (const auto& address : { ipv4, ipv6, alternate4, alternate6 }) {
 				const auto group = MulticastGroup::deriveMulticastGroupForAddressResolution(address);
 				if (ZT_Node_multicastSubscribe(node, nullptr, network, group.mac().toInt(), group.adi()) != ZT_RESULT_OK) {
 					std::abort();

@@ -135,14 +135,14 @@ pub(super) async fn run(
     mut requests: mpsc::Receiver<Command>,
     received: mpsc::Sender<AuthorizedPacket<Vec<u8>>>,
     mut stop: oneshot::Receiver<()>,
+    mut local: Option<Vec<AddressPrefix>>,
 ) -> Result<(), RuntimeError> {
     let mut adapter = Adapter::default();
     let mut configuration = port.configuration();
-    let mut local: Option<Vec<AddressPrefix>> = None;
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let result = async {
-        let initial = Link::current(&mut configuration, None);
+        let initial = Link::current(&mut configuration, local.as_deref());
         adapter.configure(initial, &port).await?;
         loop {
             tokio::select! {

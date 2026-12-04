@@ -6,7 +6,9 @@ mod macos {
     use std::path::PathBuf;
 
     use clap::Parser;
-    use rusttier::{DirectoryStateStore, NodeOptions, NodeRuntime, UdpTransport};
+    use rusttier::{
+        DirectoryStateStore, NodeOptions, NodeRuntime, UdpTransport, watch_udp_endpoints,
+    };
     use tokio::net::UdpSocket;
 
     #[derive(Parser)]
@@ -39,15 +41,16 @@ mod macos {
             NodeRuntime::start(state, UdpTransport(socket), NodeOptions::default()).await?;
         let node = runtime.handle();
         let outcome = async {
-            node.update_wire_endpoints(vec![endpoint], Vec::new())
-                .await?;
             node.join(network).await?;
             println!(
                 "Node {} requested membership in {network:016x}. Press Ctrl+C to stop.",
                 node.id()
             );
-            let port = node.ip_port(network).await?;
+            let port = node
+                .ip_port_with_local_addresses(network, Vec::new())
+                .await?;
             tokio::select! {
+                result = watch_udp_endpoints(&node, endpoint) => result?,
                 stopped = tokio::signal::ctrl_c() => stopped?,
                 result = rusttier_macos::serve_tun(port, options.allow_global) => result?,
             }

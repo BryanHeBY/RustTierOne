@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusttier::{
     DirectoryStateStore, Identity, MoonRoot, NodeOptions, NodeRuntime, UdpTransport,
-    WorldSigningKey, WorldType, sign_world,
+    WorldSigningKey, WorldType, sign_world, udp_endpoint_candidates, watch_udp_endpoints,
 };
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout};
@@ -25,6 +25,7 @@ impl Drop for StockPeer {
 pub struct OverlayPeer {
     pub runtime: NodeRuntime,
     pub network: u64,
+    endpoint_updates: tokio::task::JoinHandle<()>,
     _peer: StockPeer,
     _work: tempfile::TempDir,
 }
@@ -37,6 +38,7 @@ impl OverlayPeer {
         let local = work.path().join("local");
         let underlay = physical_test_address().await;
         let (id, network) = prepare_worlds(&stock, &local, underlay);
+        fs::write(stock.join("desktop-routes"), "").unwrap();
         let mut peer = StockPeer(
             Command::new(executable)
                 .arg(&stock)
@@ -59,21 +61,59 @@ impl OverlayPeer {
         .expect("stock peer did not join its signed fixture network");
 
         let store = DirectoryStateStore::open(&local).unwrap();
-        let underlay_socket = UdpSocket::bind((underlay, 0)).await.unwrap();
+        let underlay_socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let endpoint = underlay_socket.local_addr().unwrap();
         let runtime =
             NodeRuntime::start(store, UdpTransport(underlay_socket), NodeOptions::default())
                 .await
                 .unwrap();
         let handle = runtime.handle();
-        handle.set_local_endpoints(vec![endpoint]).await.unwrap();
-        handle.join(network).await.unwrap();
+        assert!(
+            udp_endpoint_candidates(endpoint)
+                .unwrap()
+                .contains(&SocketAddr::new(underlay, endpoint.port()))
+        );
+        let endpoint_updates = tokio::spawn(async move {
+            watch_udp_endpoints(&handle, endpoint).await.unwrap();
+        });
+        runtime.handle().join(network).await.unwrap();
         Self {
             runtime,
             network,
+            endpoint_updates,
             _peer: peer,
             _work: work,
         }
+    }
+    pub async fn revise_routes(&self, revision: u64) {
+        let directory = self._work.path().join("stock");
+        fs::write(directory.join("next-revision"), revision.to_string()).unwrap();
+        fs::rename(
+            directory.join("next-revision"),
+            directory.join("route-revision"),
+        )
+        .unwrap();
+        let handle = self.runtime.handle();
+        timeout(Duration::from_secs(15), async {
+            loop {
+                if handle
+                    .network(self.network)
+                    .await
+                    .unwrap()
+                    .is_some_and(|config| config.revision == revision)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("controller did not deliver route revision {revision}"));
+    }
+
+    pub async fn shutdown(self) {
+        self.endpoint_updates.abort();
+        self.runtime.shutdown().await.unwrap();
     }
 }
 
@@ -165,7 +205,7 @@ pub async fn assigned_sockets() -> (UdpSocket, UdpSocket) {
     }
 }
 
-async fn echo(socket: &UdpSocket, target: SocketAddr) {
+pub async fn echo(socket: &UdpSocket, target: SocketAddr) {
     let payload = b"RustTier overlay echo";
     let mut buffer = [0; 256];
     timeout(Duration::from_secs(20), async {

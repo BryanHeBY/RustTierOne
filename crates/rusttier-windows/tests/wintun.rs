@@ -14,7 +14,8 @@ use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout};
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetBestInterfaceEx, GetIfEntry2, MIB_IF_ROW2,
+    GetBestInterfaceEx, GetBestRoute2, GetIfEntry2, GetIpInterfaceEntry, MIB_IF_ROW2,
+    MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
 
@@ -25,7 +26,10 @@ async fn exchanges_dual_stack_udp_and_withdraws_routes_on_leave() {
     let fixture = OverlayPeer::start().await;
     let network = fixture.network;
     let handle = fixture.runtime.handle();
-    let port = handle.ip_port(network).await.unwrap();
+    let port = handle
+        .ip_port_with_local_addresses(network, Vec::new())
+        .await
+        .unwrap();
     let mut tunnel =
         tokio::spawn(async move { rusttier_windows::serve_tun(port, &dll, true).await });
 
@@ -42,6 +46,35 @@ async fn exchanges_dual_stack_udp_and_withdraws_routes_on_leave() {
     let routed_v6 = "2001:db8:717::8".parse().unwrap();
     let index = best_interface(routed_v4).expect("IPv4 managed route");
     assert_eq!(best_interface(routed_v6).unwrap(), index);
+    for (revision, gateway4, gateway6, mtu) in [
+        (2, "172.27.6.11", "fd27:6::11", 1280),
+        (3, "172.27.6.1", "fd27:6::1", 1500),
+    ] {
+        fixture.revise_routes(revision).await;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if best_route(routed_v4).ok() == Some((index, gateway4.parse().unwrap()))
+                    && best_route(routed_v6).ok() == Some((index, gateway6.parse().unwrap()))
+                    && [AF_INET, AF_INET6]
+                        .into_iter()
+                        .all(|family| link_mtu(index, family) == Some(mtu))
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "revision {revision} did not update the original Wintun: {:?}, {:?}, {:?}",
+                best_route(routed_v4),
+                best_route(routed_v6),
+                [link_mtu(index, AF_INET), link_mtu(index, AF_INET6)]
+            )
+        });
+        probe_dual_stack(&ipv4, &ipv6).await;
+    }
     drop((ipv4, ipv6));
     handle.leave(network).await.unwrap();
     timeout(Duration::from_secs(15), tunnel)
@@ -66,10 +99,22 @@ async fn exchanges_dual_stack_udp_and_withdraws_routes_on_leave() {
     })
     .await
     .expect("leave did not withdraw Wintun addresses and routes");
-    fixture.runtime.shutdown().await.unwrap();
+    fixture.shutdown().await;
 }
 
 fn best_interface(target: IpAddr) -> io::Result<u32> {
+    let remote = sockaddr(target);
+    let mut index = 0;
+    // SAFETY: The sockaddr starts at the union address and the output is writable.
+    let status = unsafe { GetBestInterfaceEx((&raw const remote).cast(), &raw mut index) };
+    if status == ERROR_SUCCESS {
+        Ok(index)
+    } else {
+        Err(io::Error::from_raw_os_error(status as i32))
+    }
+}
+
+fn sockaddr(target: IpAddr) -> SOCKADDR_INET {
     let mut remote = SOCKADDR_INET::default();
     match target {
         IpAddr::V4(ip) => {
@@ -81,14 +126,48 @@ fn best_interface(target: IpAddr) -> io::Result<u32> {
             remote.Ipv6.sin6_addr.u.Byte = ip.octets();
         }
     }
-    let mut index = 0;
-    // SAFETY: The sockaddr starts at the union address and the output is writable.
-    let status = unsafe { GetBestInterfaceEx((&raw const remote).cast(), &raw mut index) };
-    if status == ERROR_SUCCESS {
-        Ok(index)
-    } else {
-        Err(io::Error::from_raw_os_error(status as i32))
+    remote
+}
+
+fn best_route(target: IpAddr) -> io::Result<(u32, IpAddr)> {
+    let index = best_interface(target)?;
+    let remote = sockaddr(target);
+    let mut row = MIB_IPFORWARD_ROW2::default();
+    let mut source = SOCKADDR_INET::default();
+    // SAFETY: The destination and two writable IP Helper output rows are initialized.
+    let status = unsafe {
+        GetBestRoute2(
+            std::ptr::null(),
+            index,
+            std::ptr::null(),
+            &raw const remote,
+            0,
+            &raw mut row,
+            &raw mut source,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
     }
+    // SAFETY: A successful lookup returns a next hop in the destination family.
+    let next_hop = unsafe {
+        if target.is_ipv4() {
+            IpAddr::from(row.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes())
+        } else {
+            IpAddr::from(row.NextHop.Ipv6.sin6_addr.u.Byte)
+        }
+    };
+    Ok((row.InterfaceIndex, next_hop))
+}
+
+fn link_mtu(index: u32, family: u16) -> Option<u32> {
+    let mut row = MIB_IPINTERFACE_ROW {
+        InterfaceIndex: index,
+        Family: family,
+        ..Default::default()
+    };
+    // SAFETY: IP Helper writes the row for the selected interface and family.
+    (unsafe { GetIpInterfaceEntry(&raw mut row) } == ERROR_SUCCESS).then_some(row.NlMtu)
 }
 
 fn interface_exists(index: u32) -> bool {

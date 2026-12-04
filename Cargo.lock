@@ -2443,6 +2443,7 @@ dependencies = [
 name = "rusttier"
 version = "0.1.0"
 dependencies = [
+ "getifaddrs",
  "ipnet",
  "libc",
  "nix 0.31.4",
@@ -2548,6 +2549,7 @@ name = "rusttier-macos"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "ipnet",
  "libc",
  "route_manager",
  "rusttier",

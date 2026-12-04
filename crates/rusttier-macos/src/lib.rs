@@ -16,57 +16,102 @@ use device::Adapter;
 ///
 /// The caller needs permission to configure utun and routes. The adapter
 /// and associated routes are retired on authorization loss, leave or shutdown.
-/// Controller default routes are excluded to preserve the underlay.
+/// Controller default routes are excluded to preserve the underlay. Open the
+/// port with `NodeHandle::ip_port_with_local_addresses` and an empty address list
+/// so it can start answering neighbors only after utun accepts the addresses.
 pub async fn serve_tun(mut port: IpPort, allow_global: bool) -> io::Result<()> {
+    port.set_local_addresses(Some(Vec::new())).await?;
     let mut config = port.configuration();
     let sender = port.sender();
-    let mut active = None;
+    let mut active: Option<Adapter> = None;
+    let mut previous = None;
+    let mut published = Vec::new();
     let mut buffer = vec![0; u16::MAX as usize];
     loop {
         let plan = config
             .borrow_and_update()
             .as_ref()
             .and_then(|config| ManagedIpPlan::from_config(config, allow_global));
-        if plan.as_ref() != active.as_ref().map(|(plan, _)| plan) {
-            drop(active.take());
-            if let Some(plan) = plan {
-                let adapter = Adapter::open(&plan)?;
-                active = Some((plan, adapter));
+        if plan != previous {
+            let desired_addresses = plan
+                .as_ref()
+                .map(ManagedIpPlan::neighbor_addresses)
+                .unwrap_or_default();
+            let retained: Vec<_> = published
+                .iter()
+                .filter(|address| desired_addresses.contains(address))
+                .copied()
+                .collect();
+            if retained != published {
+                if let Err(error) = sender.set_local_addresses(Some(retained.clone())).await {
+                    if error.kind() == io::ErrorKind::BrokenPipe {
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+                published = retained;
             }
-        }
-        if let Some((plan, adapter)) = &active {
-            loop {
-                select! {
-                    changed = config.changed() => {
-                        if changed.is_err() {
+            if let Some(plan) = &plan {
+                if active.is_none() {
+                    active = Some(Adapter::open(plan.mtu)?);
+                }
+                let adapter = active.as_mut().expect("authorized adapter");
+                adapter.apply(plan);
+                let installed: Vec<_> = adapter
+                    .applied
+                    .neighbor_addresses()
+                    .into_iter()
+                    .filter(|address| desired_addresses.contains(address))
+                    .collect();
+                if installed != published {
+                    if let Err(error) = sender.set_local_addresses(Some(installed.clone())).await {
+                        if error.kind() == io::ErrorKind::BrokenPipe {
                             return Ok(());
                         }
-                        break;
+                        return Err(error);
                     }
-                    received = adapter.device.recv(&mut buffer) => {
-                        let packet = &buffer[..received?];
-                        match sender.enqueue(packet.to_vec(), plan.gateway(packet)) {
-                            Ok(()) => {}
+                    published = installed;
+                }
+            } else {
+                drop(active.take());
+            }
+            previous = plan;
+        }
+        let Some(adapter) = &active else {
+            if config.changed().await.is_err() {
+                return Ok(());
+            }
+            continue;
+        };
+        loop {
+            select! {
+                changed = config.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    break;
+                }
+                received = adapter.device.recv(&mut buffer) => {
+                    let packet = &buffer[..received?];
+                    match sender.enqueue(packet.to_vec(), adapter.applied.gateway(packet)) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+                        Err(error) => return Err(error),
+                    }
+                }
+                received = port.receive_guarded() => {
+                    let Some(packet) = received else { return Ok(()) };
+                    if packet.is_deliverable() {
+                        match adapter.device.try_send(packet.packet()) {
+                            Ok(size) if size == packet.packet().len() => {}
+                            Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
                             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
                             Err(error) => return Err(error),
-                        }
-                    }
-                    received = port.receive_guarded() => {
-                        let Some(packet) = received else { return Ok(()) };
-                        if packet.is_deliverable() {
-                            match adapter.device.try_send(packet.packet()) {
-                                Ok(size) if size == packet.packet().len() => {}
-                                Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
-                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                                Err(error) => return Err(error),
-                            }
                         }
                     }
                 }
             }
-        } else if config.changed().await.is_err() {
-            return Ok(());
         }
     }
 }
