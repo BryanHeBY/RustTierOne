@@ -2359,8 +2359,8 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
             raise RuntimeError("the bounded registration lost records without proving absence")
         if any(igd_mappings.get(port) != entry for port, entry in {**foreign_entries, extra_port: extra}.items()):
             raise RuntimeError("a slow recovery scan removed another owner's mapping")
-        current_local = "10.249.20.3"
-        for new_local in ("10.249.20.4", "10.249.20.5", "10.249.20.3"):
+        current_local = local
+        for new_local in ("10.249.20.4", "10.249.20.5", local):
             rust.process.kill()
             rust.process.wait(timeout=5)
             igd_mappings.pop(public_port, None)  # The router lost the old lease.
