@@ -78,7 +78,7 @@ impl<S: StateStore> Node<S> {
 
     fn apply_bond_operation(
         &mut self,
-        operation: impl FnOnce(*mut ffi::ZT_Node) -> u32,
+        operation: impl FnOnce(*mut ffi::ZT_Node) -> ffi::ZT_ResultCode,
     ) -> Result<bool, Error> {
         let mut applied = false;
         self.call(|node| {
