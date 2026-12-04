@@ -145,24 +145,30 @@ pub(super) enum Command {
 impl Command {
     pub(super) fn requests_peer_names(&self) -> bool {
         #[cfg(feature = "peer-display-names")]
-        if matches!(
-            self,
-            Self::Peers {
-                no_names: false,
-                ..
-            } | Self::Peer { .. }
-        ) {
-            return true;
+        {
+            matches!(
+                self,
+                Self::Peers {
+                    no_names: false,
+                    ..
+                } | Self::Peer { .. }
+            )
         }
-        false
+        #[cfg(not(feature = "peer-display-names"))]
+        {
+            false
+        }
     }
 
     pub(super) fn forces_name_column(&self) -> bool {
         #[cfg(feature = "peer-display-names")]
-        if matches!(self, Self::Peers { names: true, .. }) {
-            return true;
+        {
+            matches!(self, Self::Peers { names: true, .. })
         }
-        false
+        #[cfg(not(feature = "peer-display-names"))]
+        {
+            false
+        }
     }
 }
 
