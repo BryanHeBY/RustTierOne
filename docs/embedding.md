@@ -1,0 +1,57 @@
+# Embedding RustTier
+
+Use the `rusttier` crate to host a ZeroTier node in your own process. See [architecture](architecture.md) for the responsibilities of the Rust host and the native core.
+
+## Node, transport, and state
+
+The `rusttier` crate provides a single-owner native node and an async `NodeRuntime`. The caller supplies a `WireTransport` and a state store. A `FramePort` delivers Ethernet frames and network configuration updates for a joined network.
+
+`UdpTransport` applies the core's IPv4 TTL and IPv6 hop limit to individual UDP datagrams. A host that selects among its own Tokio sockets can call `OutgoingPacket::send_udp` after selecting the socket.
+
+Use `NodeRuntime` with an async application that owns its sockets and storage. The synchronous `Node` and `Host` interfaces let an application drive the core directly when it owns the event loop. The [SDK crate docs](../crates/rusttier/src/lib.rs) show how to start and shut down a node.
+
+## Ethernet and existing TUN devices
+
+Hosts with an existing L3 TUN can open an `IpPort` with `NodeHandle::ip_port`. It resolves IPv4 neighbors with ARP and IPv6 neighbors with NDP. Clone its `IpSender` for the TUN read loop and call `enqueue` with each packet and its optional next hop. This keeps the read loop moving while the port resolves a neighbor. Use `IpPort::receive` to write packets back to the TUN. The caller still owns the device, routes, DNS, and physical UDP sockets. The [TUN host example](../crates/rusttier/examples/tun-client.rs) uses a caller-supplied Tokio UDP socket and a Linux TUN.
+
+The port recognizes IPv6 neighbor solicitations and advertisements after skippable extension options, and rejects identifiable neighbor discovery messages carrying a Fragment header. [IPv6 extension headers](https://www.rfc-editor.org/rfc/rfc8200.html), [Neighbor Discovery fragmentation rules](https://www.rfc-editor.org/rfc/rfc6980.html)
+
+A broadcast ARP announcement or an IPv6 all-nodes Neighbor Advertisement with the Override flag can invalidate a cached mapping when the announced MAC changes. The next packet triggers normal address resolution to confirm the new MAC. [IPv4 address announcements](https://www.rfc-editor.org/rfc/rfc5227.html#section-2.3), [IPv6 Neighbor Advertisements](https://www.rfc-editor.org/rfc/rfc4861.html#section-7.2.5)
+
+## Port lifecycle, authorization, and MTU
+
+`FramePort` and `IpPort` deliver traffic only while the network configuration reports `OK`. Losing authorization invalidates packets queued by either port, including those waiting for neighbor resolution. The same port can resume traffic when the controller authorizes the network again.
+
+An explicit `NodeHandle::leave` closes the network's packet port. The receive loop reaches EOF and `IpPort::shutdown` completes normally. A host can keep its TUN open and attach a new port after joining the network again.
+
+Dropping a host packet port immediately invalidates its guarded frames and packets. `IpPort::shutdown` also waits for the adapter to release its frame port before the host opens a replacement.
+
+`IpPort` checks buffered IP packets against the current overlay MTU before handing them to the TUN host or the native core. If the MTU decreases, packets that still fit can continue through the queue. Use `IpPort::receive_guarded` when the host queues a packet or waits for a shared TUN writer. Keep the returned `ReceivedIpPacket` in the queue and check `is_deliverable` immediately before submitting the write. The example also waits on `invalidated` when the device is busy so a revocation or MTU reduction can end the wait.
+
+## Sharing a TUN with MeowZ
+
+For MeowZ, dispatch ZeroTier-bound packets from the existing TUN receive loop and send received overlay packets through the existing device writer. Provide complete IP packets and use the existing virtio-net normalization path when offload is enabled. Observe `IpPort::configuration` so MeowZ can apply overlay addresses and the MTU according to its routing policy. `IpPort::default_local_addresses` includes the controller assignments and the IPv6 link-local address that the port uses for neighbor discovery.
+
+Run `tun-client` with `--offload` to exercise the same packet boundary on Linux. `tun-rs` splits outgoing GSO packets and completes transport checksums before each packet reaches `IpSender`. When writing packets from the overlay back to an offload TUN, the host prepends a zeroed virtio-net header.
+
+When the shared TUN uses host-selected addresses, give a clone of `IpSender` to the task that applies address changes. Call `IpSender::set_local_addresses` with the addresses and prefixes the host wants the overlay to resolve. Include the link-local IPv6 address when the host uses one. The port updates ARP and IPv6 neighbor discovery while the device writer can continue calling `IpPort::receive`. Pass `None` to return to the controller's assigned addresses and the port's derived link-local address.
+
+For multicast, call `IpSender::set_multicast_groups` with the current IPv4 and IPv6 group memberships for the overlay. The Linux example reads kernel socket memberships from `/proc/net/igmp` and `/proc/net/igmp6` for its TUN. An embedded host can also update memberships individually with `IpSender::multicast`. Applications can use `NodeHandle::multicast` for subscriptions that should survive port replacement. Closing a `FramePort` or `IpPort` releases the port's own groups and preserves application subscriptions to the same groups.
+
+When started with explicit gateways, the TUN example uses them for unicast beyond the interface's configured prefixes. It sends on-link traffic, broadcast, and multicast directly through the IP port.
+
+The example follows live controller updates to the MTU and to addresses it manages. With `--local-addresses`, it keeps the host-selected addresses and still applies MTU changes. Add `--follow-device-addresses` after `--local-addresses` to let the host take over address management after initial setup. The example reads the device's current addresses through `rusttier_linux::interface_addresses` and passes them to `IpSender`, allowing live replacement through the host's networking tools. The `rusttier-linux` address reconciler is also available to hosts that want to apply and track their own address prefixes.
+
+## User messages and diagnostics
+
+For direct application messages, call `NodeHandle::send_user_message` with a destination node ID, a 64-bit application type, and a byte payload. Subscribe through `NodeHandle::events` for `RuntimeEvent::UserMessage`. Synchronous hosts receive the same data through `Host::on_user_message`. The core authenticates the origin, and applications decide which nodes and message types to accept. Messages are best effort and use ZeroTier node addresses independently of virtual network membership.
+
+The `trace` Cargo feature enables local native diagnostics. Embedded hosts receive them through `Host::on_trace` or `RuntimeEvent::Trace`. Build `rusttier-one` with `cargo build -p rusttier-daemon --features trace` to log these diagnostics to stderr. Received remote traces are available in every build through `Host::on_remote_trace` and `RuntimeEvent::RemoteTrace`. The event carries the sender's node address and raw dictionary bytes. Treat the payload as untrusted input.
+
+## Controller SSO and Moon trust anchors
+
+Embedded hosts can use the `rusttier-oidc` crate with the version 1 challenge from `NetworkConfig::sso`. The host supplies its browser callback and can request updated network configuration through `NodeHandle::request_network_configuration` after a login or refresh.
+
+Embedded hosts can read the ID of a binary `.moon` with `rusttier::moon_id` and save an approved trust anchor through `NodeHandle::install_moon`. Then call `NodeHandle::orbit` with that ID and no seed to activate it. Reimporting an anchor keeps the existing definition and any updates authenticated by the core. Call `NodeHandle::deorbit` before replacing an approved anchor. It also removes definitions saved before orbiting.
+
+See [cross-compilation](cross-compilation.md) for Android and embedded Linux builds and [testing](testing.md) for socket and TUN scenarios.
