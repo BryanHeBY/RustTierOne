@@ -13,3 +13,4 @@ trace = []
 
 [build-dependencies]
 bindgen = "0.72.1"
+cc = { version = "1", features = ["parallel"] }

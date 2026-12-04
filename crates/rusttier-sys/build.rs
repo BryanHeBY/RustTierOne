@@ -7,6 +7,8 @@ use std::process::Command;
 
 #[path = "build_support/toolchain.rs"]
 mod toolchain;
+#[path = "build_support/windows.rs"]
+mod windows;
 
 use toolchain::{AndroidNdk, configure_tools, target_env};
 
@@ -28,10 +30,12 @@ fn main() {
     let target = env::var("TARGET").expect("TARGET");
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS");
     let cross = host != target;
+    let windows = target == "x86_64-pc-windows-msvc";
     assert!(
-        matches!(target_os.as_str(), "linux" | "android")
-            && host.split('-').any(|part| part == "linux"),
-        "the ZeroTier core build requires a Linux build host and a Linux or Android target"
+        windows
+            || (matches!(target_os.as_str(), "linux" | "android")
+                && host.split('-').any(|part| part == "linux")),
+        "the ZeroTier core supports Linux and Android from a Linux host, and Windows x64 MSVC"
     );
     let android = (target_os == "android").then(|| AndroidNdk::new(&host, &target));
 
@@ -41,24 +45,32 @@ fn main() {
     let build = out.join("zerotier-one");
     println!("cargo::rerun-if-changed={}", source.display());
 
-    // Upstream make writes objects beside the source. Isolate each Cargo
-    // target/profile and rebuild after header changes as well as source edits.
-    if build.exists() {
-        fs::remove_dir_all(&build).expect("remove previous native build");
+    if windows {
+        windows::build(&source);
+    } else {
+        // Upstream make writes objects beside the source. Isolate each Cargo
+        // target/profile and rebuild after header changes as well as source edits.
+        if build.exists() {
+            fs::remove_dir_all(&build).expect("remove previous native build");
+        }
+        run(Command::new("cp").arg("-R").arg(&source).arg(&build));
+        let jobs = env::var("NUM_JOBS").expect("NUM_JOBS");
+        let mut make = Command::new("make");
+        make.current_dir(&build)
+            .args(["-j", &jobs, "ZT_NONFREE=0", "ZT_CONTROLLER=0"]);
+        if cfg!(feature = "trace") {
+            make.arg("ZT_TRACE=1");
+        }
+        if android.is_some() {
+            make.arg("ZT_CORE_ANDROID=1");
+        }
+        configure_tools(&mut make, &target, cross, android.as_ref());
+        run(make.arg("core"));
+        println!("cargo::rustc-link-search=native={}", build.display());
+        if android.is_none() && env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
+            println!("cargo::rustc-link-lib=dylib=pthread");
+        }
     }
-    run(Command::new("cp").arg("-R").arg(&source).arg(&build));
-    let jobs = env::var("NUM_JOBS").expect("NUM_JOBS");
-    let mut make = Command::new("make");
-    make.current_dir(&build)
-        .args(["-j", &jobs, "ZT_NONFREE=0", "ZT_CONTROLLER=0"]);
-    if cfg!(feature = "trace") {
-        make.arg("ZT_TRACE=1");
-    }
-    if android.is_some() {
-        make.arg("ZT_CORE_ANDROID=1");
-    }
-    configure_tools(&mut make, &target, cross, android.as_ref());
-    run(make.arg("core"));
 
     let mut bindings = bindgen::Builder::default()
         .header_contents(
@@ -71,6 +83,9 @@ fn main() {
         .allowlist_var("ZT_.*")
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .prepend_enum_name(false);
+    if windows {
+        bindings = bindings.clang_args(["-DZT_RUSTTIER_STATIC", "-DNOMINMAX"]);
+    }
     if let Some(ndk) = &android {
         let sysroot = ndk.sysroot();
         bindings = bindings
@@ -78,14 +93,14 @@ fn main() {
             .clang_arg(format!("--sysroot={}", sysroot.display()));
     }
     let cpp = target_env("CXXSTDLIB", &target, cross).unwrap_or_else(|| {
-        if android.is_some() {
-            "c++_static"
-        } else {
-            "stdc++"
+        match (windows, android.is_some()) {
+            (true, _) => "",
+            (_, true) => "c++_static",
+            _ => "stdc++",
         }
         .into()
     });
-    if !cpp.is_empty() {
+    if !windows && !cpp.is_empty() {
         let cpp = cpp.to_str().expect("UTF-8 C++ library name");
         // Cargo omits crt-static from the build script's feature list. Let the
         // target crate select linkage and the final linker locate its C++ library.
@@ -108,9 +123,4 @@ unsafe extern "C" {{}}"#
         .expect("generate ZeroTier One C bindings")
         .write_to_file(out.join("bindings.rs"))
         .expect("write generated bindings");
-
-    println!("cargo::rustc-link-search=native={}", build.display());
-    if android.is_none() && env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
-        println!("cargo::rustc-link-lib=dylib=pthread");
-    }
 }

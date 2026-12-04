@@ -214,8 +214,8 @@ unsafe extern "C" fn lookup_path<S: StateStore>(
 ) -> c_int {
     let family = match family {
         -1 => PathFamily::Any,
-        libc::AF_INET => PathFamily::Ipv4,
-        libc::AF_INET6 => PathFamily::Ipv6,
+        family if family == i32::from(socket2::Domain::IPV4) => PathFamily::Ipv4,
+        family if family == i32::from(socket2::Domain::IPV6) => PathFamily::Ipv6,
         _ => return 0,
     };
     // SAFETY: The core passes the node's live context and writable storage.

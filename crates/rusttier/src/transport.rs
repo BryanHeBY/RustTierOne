@@ -1,15 +1,26 @@
 //! Define the asynchronous wire transport and adapt caller-owned Tokio UDP sockets.
 
 use std::future::Future;
-use std::io::{self, IoSlice};
-use std::net::{IpAddr, SocketAddr};
+use std::io;
+use std::net::SocketAddr;
+
+#[cfg(unix)]
+use std::io::IoSlice;
+#[cfg(unix)]
+use std::net::IpAddr;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 
+#[cfg(unix)]
 use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrStorage, sendmsg};
+#[cfg(unix)]
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 use crate::{NodeId, PathFamily, SocketInfo};
+
+#[cfg(windows)]
+mod windows;
 
 /// Metadata for a datagram written into the runtime's receive buffer.
 #[derive(Clone, Copy, Debug)]
@@ -42,34 +53,13 @@ impl OutgoingPacket {
         let size = if self.ttl == 0 {
             socket.send_to(&self.payload, self.remote).await?
         } else {
-            let ttl = self.ttl.min(255) as libc::c_int;
-            let control = match self.remote.ip() {
-                IpAddr::V6(ip) if ip.to_ipv4_mapped().is_none() => {
-                    ControlMessage::Ipv6HopLimit(&ttl)
-                }
-                _ => ControlMessage::Ipv4Ttl(&ttl),
-            };
-            let remote = SockaddrStorage::from(self.remote);
-            let result = socket
-                .async_io(Interest::WRITABLE, || {
-                    sendmsg(
-                        socket.as_raw_fd(),
-                        &[IoSlice::new(&self.payload)],
-                        std::slice::from_ref(&control),
-                        MsgFlags::empty(),
-                        Some(&remote),
-                    )
-                    .map_err(Into::into)
-                })
-                .await;
+            let ttl = self.ttl.min(255) as i32;
+            #[cfg(unix)]
+            let result = send_with_ttl(socket, self.remote, &self.payload, ttl).await;
+            #[cfg(windows)]
+            let result = windows::send_with_ttl(socket, self.remote, &self.payload, ttl).await;
             match result {
-                // The core permits regular UDP on kernels without the ancillary option.
-                Err(error)
-                    if matches!(
-                        error.raw_os_error(),
-                        Some(libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP)
-                    ) =>
-                {
+                Err(error) if ttl_is_unsupported(&error) => {
                     socket.send_to(&self.payload, self.remote).await?
                 }
                 result => result?,
@@ -81,6 +71,43 @@ impl OutgoingPacket {
         Ok(())
     }
 }
+
+#[cfg(unix)]
+async fn send_with_ttl(
+    socket: &UdpSocket,
+    remote: SocketAddr,
+    payload: &[u8],
+    ttl: i32,
+) -> io::Result<usize> {
+    let control = match remote.ip() {
+        IpAddr::V6(ip) if ip.to_ipv4_mapped().is_none() => ControlMessage::Ipv6HopLimit(&ttl),
+        _ => ControlMessage::Ipv4Ttl(&ttl),
+    };
+    let remote = SockaddrStorage::from(remote);
+    socket
+        .async_io(Interest::WRITABLE, || {
+            sendmsg(
+                socket.as_raw_fd(),
+                &[IoSlice::new(payload)],
+                std::slice::from_ref(&control),
+                MsgFlags::empty(),
+                Some(&remote),
+            )
+            .map_err(Into::into)
+        })
+        .await
+}
+
+#[cfg(unix)]
+fn ttl_is_unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP)
+    )
+}
+
+#[cfg(windows)]
+use windows::ttl_is_unsupported;
 
 /// The physical transport used by the node. One receive and one send can
 /// run concurrently. The driver can cancel receive when a command or timer
@@ -123,7 +150,7 @@ pub async fn receive_udp(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<(u
                 if matches!(
                     error.kind(),
                     io::ErrorKind::Interrupted | io::ErrorKind::ConnectionRefused
-                ) => {}
+                ) || (cfg!(windows) && error.kind() == io::ErrorKind::ConnectionReset) => {}
             result => return result,
         }
     }
@@ -149,13 +176,16 @@ impl WireTransport for UdpTransport {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::io::IoSliceMut;
     use std::time::Duration;
 
+    #[cfg(unix)]
     use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg, setsockopt, sockopt};
 
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires permission to bind loopback UDP sockets"]
     async fn receives_again_after_an_icmp_port_error() {
@@ -209,6 +239,7 @@ mod tests {
         assert_eq!(&buffer[..packet.length], b"RustTier datagram");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires permission to bind IPv4 and IPv6 loopback UDP sockets"]
     async fn applies_packet_ttl_and_preserves_socket_defaults() {

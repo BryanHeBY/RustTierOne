@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::rc::Rc;
 use std::thread::{self, ThreadId};
@@ -53,6 +54,7 @@ fn restores_node_id_after_reopening() {
     assert_eq!(second.id(), id);
 }
 
+#[cfg(unix)]
 #[test]
 fn restores_identity_from_private_state_files() {
     let root = tempfile::tempdir().unwrap();
@@ -184,6 +186,7 @@ fn directory_store_excludes_another_owner_and_persists_deletion() {
     assert!(store.load(key).unwrap().is_none());
 }
 
+#[cfg(unix)]
 #[test]
 fn directory_store_rejects_a_fifo_without_a_writer() {
     let home = tempfile::tempdir().unwrap();
@@ -198,6 +201,7 @@ fn directory_store_rejects_a_fifo_without_a_writer() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn directory_store_retires_alternate_network_and_moon_filenames() {
     let root = tempfile::tempdir().unwrap();
@@ -265,6 +269,7 @@ fn shares_the_upstream_peer_cache_and_migrates_older_rusttier_entries() {
     assert!(!legacy.exists() && !canonical.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn peer_cache_pruning_checks_age_name_and_type() {
     let home = tempfile::tempdir().unwrap();

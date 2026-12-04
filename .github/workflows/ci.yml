@@ -123,3 +123,32 @@ jobs:
             args+=(--runner "$QEMU")
           fi
           python3 tests/android-bionic.py "${args[@]}"
+
+  windows:
+    name: Windows x64 MSVC
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust and locate the runner's LLVM
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (!(Test-Path (Join-Path $llvm 'libclang.dll') -PathType Leaf)) {
+            throw "libclang.dll not found in $llvm"
+          }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-x64-msvc
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Build and lint the native SDK
+        run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
+      - name: Run SDK and real UDP tests
+        run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- --include-ignored --test-threads=1

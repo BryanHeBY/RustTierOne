@@ -1,0 +1,65 @@
+//! Provide POSIX permissions, file identity checks, and durability for node state.
+
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+pub(super) type DirectoryVersion = (u64, u64, i64, i64, i64, i64);
+
+pub(super) fn directory_version(metadata: &Metadata) -> DirectoryVersion {
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    )
+}
+
+pub(super) fn open_lock(path: &Path, new: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(new)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+pub(super) fn open_state(path: &Path, _secret: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+pub(super) fn restrict_identity(file: &File, metadata: &Metadata) -> io::Result<()> {
+    if metadata.mode() & 0o077 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+pub(super) fn temporary_state(parent: &Path, _secret: bool) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(".rusttier-")
+        .tempfile_in(parent)
+}
+
+pub(super) fn create_directory(path: &Path) -> io::Result<()> {
+    DirBuilder::new().mode(0o700).create(path)
+}
+
+pub(super) fn sync_directory(directory: &Path) -> io::Result<()> {
+    File::open(directory)?.sync_all()
+}
+
+pub(super) fn same_record(canonical: &Path, alternate: &Path) -> io::Result<bool> {
+    let kept = fs::symlink_metadata(canonical)?;
+    match fs::symlink_metadata(alternate) {
+        Ok(metadata) => Ok(metadata.dev() == kept.dev() && metadata.ino() == kept.ino()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}

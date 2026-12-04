@@ -1,9 +1,8 @@
 //! Define persistent node state and its lock-protected, atomic directory implementation.
 
 use std::collections::HashMap;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -12,6 +11,17 @@ use rusttier_sys as ffi;
 
 pub(crate) mod directory_watch;
 use directory_watch::{StateDirectoryWatch, is_state_alias};
+
+#[cfg(unix)]
+#[path = "state/unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "state/windows.rs"]
+mod platform;
+use platform::{
+    DirectoryVersion, create_directory, directory_version, open_lock, open_state,
+    restrict_identity, same_record, sync_directory, temporary_state,
+};
 
 /// State objects handled by the host, independent of their storage backend.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -85,7 +95,7 @@ pub struct DirectoryStateStore {
 }
 
 struct AliasIndex {
-    version: (u64, u64, i64, i64, i64, i64),
+    version: DirectoryVersion,
     paths: HashMap<String, Vec<PathBuf>>,
     watch: Option<StateDirectoryWatch>,
 }
@@ -104,17 +114,11 @@ impl DirectoryStateStore {
         let root = root.into();
         create_private_directory(&root)?;
         let lock_path = root.join(".rusttier.lock");
-        let options = |new| {
-            OpenOptions::new()
-                .write(true)
-                .create_new(new)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&lock_path)
-        };
-        let (lock, created) = match options(true) {
+        let (lock, created) = match open_lock(&lock_path, true) {
             Ok(lock) => (lock, true),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (options(false)?, false),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                (open_lock(&lock_path, false)?, false)
+            }
             Err(error) => return Err(error),
         };
         if !lock.metadata()?.is_file() {
@@ -186,7 +190,7 @@ impl DirectoryStateStore {
             }
         }
         if removed != 0 {
-            File::open(directory)?.sync_all()?;
+            sync_directory(&directory)?;
         }
         Ok(removed)
     }
@@ -216,26 +220,24 @@ impl DirectoryStateStore {
         let parent = path.parent().expect("state paths always have a parent");
         if let Some(value) = value {
             create_private_directory(parent)?;
-            let mut file = tempfile::Builder::new()
-                .prefix(".rusttier-")
-                .tempfile_in(parent)?;
+            let mut file = temporary_state(parent, key == StateKey::IdentitySecret)?;
             file.write_all(value)?;
             if durable {
                 file.as_file().sync_all()?;
             }
             file.persist(&path)?;
             if durable {
-                File::open(parent)?.sync_all()?;
+                sync_directory(parent)?;
             }
             // Retire the old name after publishing its replacement.
             if self.remove_alternates(key, &path, true)? && durable {
-                File::open(parent)?.sync_all()?;
+                sync_directory(parent)?;
             }
         } else {
             // Delete the fallback first so a failed deletion cannot expose stale state.
             let removed_alternates = self.remove_alternates(key, &path, false)?;
             if (remove_if_exists(&path)? || removed_alternates) && durable {
-                File::open(parent)?.sync_all()?;
+                sync_directory(parent)?;
             }
         }
         Ok(())
@@ -291,14 +293,7 @@ impl DirectoryStateStore {
             }
             Err(error) => return Err(error),
         };
-        let version = (
-            metadata.dev(),
-            metadata.ino(),
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        );
+        let version = directory_version(&metadata);
         let changed = aliases.get_mut(directory).is_none_or(|index| {
             if let Some(watch) = &mut index.watch {
                 !watch.watches(directory)
@@ -362,24 +357,12 @@ impl DirectoryStateStore {
         if paths.is_empty() {
             return Ok(false);
         }
-        let kept = keep_canonical
-            .then(|| fs::symlink_metadata(canonical))
-            .transpose()?;
         let mut removed = false;
         for path in paths {
-            if let Some(kept) = &kept {
-                match fs::symlink_metadata(&path) {
-                    // On a case-insensitive filesystem the alternate name can
-                    // refer to the actual record we just committed.
-                    Ok(metadata)
-                        if metadata.dev() == kept.dev() && metadata.ino() == kept.ino() =>
-                    {
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
-                }
+            // On a case-insensitive filesystem the alternate name may refer
+            // to the actual record we just committed.
+            if keep_canonical && same_record(canonical, &path)? {
+                continue;
             }
             removed |= remove_if_exists(&path)?;
         }
@@ -426,11 +409,8 @@ impl StateStore for DirectoryStateStore {
 }
 
 fn read_prefix(path: &Path, key: StateKey, limit: usize) -> io::Result<Option<Vec<u8>>> {
-    match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-    {
+    let secret = key == StateKey::IdentitySecret;
+    match open_state(path, secret) {
         Ok(file) => {
             let metadata = file.metadata()?;
             if !metadata.is_file() {
@@ -439,8 +419,8 @@ fn read_prefix(path: &Path, key: StateKey, limit: usize) -> io::Result<Option<Ve
                     format!("{} is not a regular state file", path.display()),
                 ));
             }
-            if key == StateKey::IdentitySecret && metadata.mode() & 0o077 != 0 {
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            if secret {
+                restrict_identity(&file, &metadata)?;
             }
             let mut value = Vec::new();
             file.take(limit as u64).read_to_end(&mut value)?;
@@ -489,13 +469,12 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     create_private_directory(parent)?;
-    match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => File::open(if parent.as_os_str().is_empty() {
+    match create_directory(path) {
+        Ok(()) => sync_directory(if parent.as_os_str().is_empty() {
             Path::new(".")
         } else {
             parent
-        })?
-        .sync_all(),
+        }),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
         Err(error) => Err(error),
     }

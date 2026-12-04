@@ -12,12 +12,19 @@ trace = ["rusttier-sys/trace"]
 
 [dependencies]
 libc = "0.2"
-nix = { version = "0.31", features = ["net", "uio"] }
 rusttier-sys = { path = "../rusttier-sys" }
+socket2 = "0.6"
 tempfile = "3.27"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 zeroize = "1"
 
-[dev-dependencies]
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", features = ["net", "uio"] }
+
+[target.'cfg(windows)'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 rusttier-linux = { path = "../rusttier-linux" }
 tun-rs = { version = "2.8", features = ["async_tokio"] }

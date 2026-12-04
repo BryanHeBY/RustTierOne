@@ -1,10 +1,11 @@
 //! Classify IP addresses and convert Rust address types to and from native socket storage.
 
-use std::mem::{self, MaybeUninit};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::mem;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ptr;
 
 use rusttier_sys as ffi;
+use socket2::{SockAddr, SockAddrStorage};
 
 use crate::AddressPrefix;
 
@@ -30,8 +31,8 @@ impl PhysicalPathConfig {
 }
 
 const _: () = {
-    assert!(mem::size_of::<ffi::sockaddr_storage>() == mem::size_of::<libc::sockaddr_storage>());
-    assert!(mem::align_of::<ffi::sockaddr_storage>() == mem::align_of::<libc::sockaddr_storage>());
+    assert!(mem::size_of::<ffi::sockaddr_storage>() == mem::size_of::<SockAddrStorage>());
+    assert!(mem::align_of::<ffi::sockaddr_storage>() == mem::align_of::<SockAddrStorage>());
 };
 
 /// Checks if the protocol core treats an underlay address as globally scoped.
@@ -95,76 +96,27 @@ pub(crate) fn prefix_to_native(prefix: AddressPrefix) -> Option<ffi::sockaddr_st
 }
 
 pub(crate) fn to_native(address: SocketAddr) -> ffi::sockaddr_storage {
-    let mut storage = MaybeUninit::<ffi::sockaddr_storage>::zeroed();
-    // SAFETY: sockaddr_storage has space and alignment for both IP sockaddr
-    // types. Zeroing it also initializes every byte outside the address.
-    unsafe {
-        match address {
-            SocketAddr::V4(address) => {
-                storage
-                    .as_mut_ptr()
-                    .cast::<libc::sockaddr_in>()
-                    .write(libc::sockaddr_in {
-                        sin_family: libc::AF_INET as _,
-                        sin_port: address.port().to_be(),
-                        sin_addr: libc::in_addr {
-                            s_addr: u32::from_ne_bytes(address.ip().octets()),
-                        },
-                        sin_zero: [0; 8],
-                    })
-            }
-            SocketAddr::V6(address) => {
-                storage
-                    .as_mut_ptr()
-                    .cast::<libc::sockaddr_in6>()
-                    .write(libc::sockaddr_in6 {
-                        sin6_family: libc::AF_INET6 as _,
-                        sin6_port: address.port().to_be(),
-                        sin6_flowinfo: address.flowinfo(),
-                        sin6_addr: libc::in6_addr {
-                            s6_addr: address.ip().octets(),
-                        },
-                        sin6_scope_id: address.scope_id(),
-                    })
-            }
-        }
-        storage.assume_init()
-    }
+    let address = SockAddr::from(address);
+    // SAFETY: Both storage types represent the platform C socket ABI and
+    // have identical size and alignment. SockAddr owns the source storage.
+    unsafe { address.as_ptr().cast::<ffi::sockaddr_storage>().read() }
 }
 
 pub(crate) fn from_native(storage: &ffi::sockaddr_storage) -> Option<SocketAddr> {
-    let address = ptr::from_ref(storage).cast::<libc::sockaddr_storage>();
-    // SAFETY: Both declarations describe the same C layout. Read only the
-    // family, which Bionic exposes through an anonymous union in bindgen.
-    let family = unsafe { (&raw const (*address).ss_family).read() };
-    match i32::from(family) {
-        libc::AF_INET => {
-            // SAFETY: The native family identifies a sockaddr_in in storage.
-            let address = unsafe { &*ptr::from_ref(storage).cast::<libc::sockaddr_in>() };
-            Some(SocketAddr::from((
-                Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()),
-                u16::from_be(address.sin_port),
-            )))
-        }
-        libc::AF_INET6 => {
-            // SAFETY: The native family identifies a sockaddr_in6 in storage.
-            let address = unsafe { &*ptr::from_ref(storage).cast::<libc::sockaddr_in6>() };
-            Some(
-                SocketAddrV6::new(
-                    Ipv6Addr::from(address.sin6_addr.s6_addr),
-                    u16::from_be(address.sin6_port),
-                    address.sin6_flowinfo,
-                    address.sin6_scope_id,
-                )
-                .into(),
-            )
-        }
-        _ => None,
-    }
+    // SAFETY: Both storage types have the same platform sockaddr layout.
+    // as_socket checks the family before interpreting the address fields.
+    let address = unsafe {
+        let raw = ptr::from_ref(storage).cast::<SockAddrStorage>().read();
+        let length = raw.size_of();
+        SockAddr::new(raw, length)
+    };
+    address.as_socket()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddrV6;
+
     use super::*;
 
     #[test]

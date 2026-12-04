@@ -31,7 +31,7 @@
 #include <sys/types.h>
 #endif /* Windows or not */
 
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(ZT_RUSTTIER_STATIC)
 #ifdef ZT_EXPORT
 #define ZT_SDK_API __declspec(dllexport)
 #else
