@@ -274,8 +274,10 @@ class Node:
             }}
             (home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
 
-    def start(self, cleanup, binary, *, env=None, cpus=()):
+    def start(self, cleanup, binary, *, env=None, cpus=(), headless=False):
         args = ["-D", self.home, "--port", PORT] if self.rust else ["-U", f"-p{PORT}", self.home]
+        if headless:
+            args = ["-U", "--headless", *args]
         affinity = ["taskset", "-c", ",".join(map(str, cpus))] if cpus else []
         log = self.home / "daemon.log"
         with log.open("w") as output:
@@ -5555,11 +5557,75 @@ def test_physical_paths(rust, stock, info, addresses, rust_address, stock_addres
     print(f"Both daemons used the configured trust ID and per-prefix MTUs on the IPv{family} underlay", flush=True)
 
 
+def test_moon_endpoints(directory, args, cleanup, nodes):
+    ip("link", "add", "underlay", "type", "bridge")
+    ip("link", "set", "underlay", "up")
+    for label, ipv4, ipv6 in (("mr", "198.18.0.10", "fd42:100::10"),
+                             ("mc", "198.18.0.20", "fd42:100::20")):
+        namespace = NetworkNamespace(cleanup, label, ipv4)
+        assign_underlay(namespace.prefix, f"node-{label}", ipv6)
+        nodes.append(Node(directory / label, args.rusttier_cli, namespace.prefix, rust=True))
+    root, client = nodes
+    # The only endpoint in the signed definition is intentionally unreachable.
+    world = int(install_moon(directory, args.rusttier_idtool, root, [client], "198.18.0.240"), 16)
+    root_id = (root.home / "identity.public").read_text().split(":", 1)[0]
+
+    def endpoints(*values):
+        return {f"{world:016x}": {root_id: list(values)}}
+
+    def update(node, method, settings):
+        code, _, body = local_http(node, method, "/config/settings", settings)
+        if code != 200:
+            raise RuntimeError(f"{node.label} rejected live settings with {code}: {body}")
+
+    common = {"allowSecondaryPort": False, "allowTcpFallbackRelay": False, "portMappingEnabled": False}
+    settings = (
+        {**common, "displayName": "Moon root", "moonTcpListen": ["198.18.0.10:18443", "[fd42:100::10]:18443"]},
+        {**common, "displayName": "Moon client", "moonEndpoints": endpoints("tcp://[fd42:100::10]:18443")},
+    )
+    for node, config in zip(nodes, settings, strict=True):
+        (node.home / "local.conf").write_text(json.dumps({"settings": config}), encoding="utf-8")
+        node.start(cleanup, args.rusttier_one, headless=True)
+
+    def preferred(address, tcp):
+        peer = client.request("peer", root_id) or {}
+        return any(path["address"] == address and path["preferred"] and path["active"]
+                   and (path["localSocket"] >= (1 << 62)) == tcp for path in peer.get("paths", []))
+
+    def has_name(node, peer_id, name, source):
+        peer = json.loads(node.command("peer", peer_id).stdout)
+        return peer.get("address") == peer_id and peer.get("displayName") == name and peer.get("displayNameSource") == source
+
+    client_id = until("client identity", lambda: (client.request("info") or {}).get("address"))
+    until("authenticated IPv6 TCP Moon path", lambda: preferred("fd42:100::10/18443", True))
+    until("root name reported over TCP", lambda: has_name(client, root_id, "Moon root", "peerReported"))
+    until("client name reported over TCP", lambda: has_name(root, client_id, "Moon client", "peerReported"))
+    for options, expected in (((), True), (("--names",), True), (("--no-names",), False)):
+        if ("Moon root" in client.command("peers", *options).stdout) != expected:
+            raise RuntimeError(f"peers {options} did not honor the display name mode")
+    if "Moon root" in client.command("listpeers").stdout:
+        raise RuntimeError("listpeers exposed the extended display name")
+
+    update(client, "POST", {"moonEndpoints": endpoints("tcp://198.18.0.10:18443")})
+    until("authenticated IPv4 TCP Moon path after reload", lambda: preferred("198.18.0.10/18443", True))
+    update(client, "PUT", {
+        "moonEndpoints": endpoints("tcp://198.18.0.10:18443", "udp://198.18.0.10:9993"),
+        "peerAliases": {root_id: "Local override"},
+    })
+    until("UDP preference while TCP remains configured", lambda: preferred("198.18.0.10/9993", False))
+    until("local alias after reload", lambda: has_name(client, root_id, "Local override", "localAlias"))
+    if not has_name(root, client_id, "Moon client", "peerReported"):
+        raise RuntimeError("client alias changed the name received by the root")
+    print("Moon TCP over IPv6 and IPv4, UDP preference, two-way display names, and local override passed", flush=True)
+
+
 def test(directory, args, cleanup, nodes):
     # Require a fresh parent namespace even if the private command-line flag was supplied manually.
     links = json.loads(run("ip", "-j", "link", "show").stdout)
     if [link["ifname"] for link in links] != ["lo"]:
         raise RuntimeError("interop requires a fresh Linux network namespace")
+    if args.moon_endpoints:
+        return test_moon_endpoints(directory, args, cleanup, nodes)
     if run(args.upstream, "-v").stdout.strip() != UPSTREAM_VERSION:
         raise RuntimeError(f"expected a ZeroTier One {UPSTREAM_VERSION} binary")
     stock_cli = directory / "zerotier-cli"
@@ -5884,7 +5950,7 @@ def test(directory, args, cleanup, nodes):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--upstream", required=True, type=Path, help="ZeroTier One 1.16.2 executable")
+    parser.add_argument("--upstream", type=Path, help="ZeroTier One 1.16.2 executable")
     parser.add_argument("--rusttier-one", "--rusttierd", default=Path("target/debug/rusttier-one"), type=Path)
     parser.add_argument("--rusttier-cli", "--rusttierctl", default=Path("target/debug/rusttier-cli"), type=Path)
     parser.add_argument("--rusttier-idtool", type=Path, help="generate both the Moon identity and signed world with this utility")
@@ -5899,6 +5965,8 @@ def main():
     parser.add_argument("--ip-port-controller", type=Path,
                         help="test signed live address and MTU changes with the isolated controller fixture")
     scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--moon-endpoints", action="store_true",
+                          help="test RustTier Moon TCP, UDP preference, and peer display names")
     scenario.add_argument("--tcp-relay", type=Path, help="test forced and automatic fallback using an upstream tcp-proxy executable")
     scenario.add_argument("--port-mapping", choices=("nat-pmp", "upnp", "upnp-permanent"),
                           help="test a port mapping protocol and direct packet delivery")
@@ -5971,6 +6039,11 @@ def main():
                           help="check balance-aware flow migration when one link develops packet loss")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.moon_endpoints:
+        if not args.rusttier_idtool or args.exit_node:
+            parser.error("--moon-endpoints requires --rusttier-idtool and runs separately from --exit-node")
+    elif not args.upstream:
+        parser.error("--upstream is required unless testing --moon-endpoints")
     if args.relay_resume and not args.tcp_relay:
         parser.error("--relay-resume requires --tcp-relay")
     if args.host_addresses and not args.ip_port:
@@ -6048,7 +6121,8 @@ def main():
                     isolation.append(f"{option}=1:{first}:{count}")
         return subprocess.call(["unshare", *isolation, sys.executable, __file__, "--isolated", *sys.argv[1:]])
 
-    args.upstream = args.upstream.resolve(strict=True)
+    if args.upstream:
+        args.upstream = args.upstream.resolve(strict=True)
     args.rusttier_one = args.rusttier_one.resolve(strict=True)
     args.rusttier_cli = args.rusttier_cli.resolve(strict=True)
     if args.rusttier_idtool:
