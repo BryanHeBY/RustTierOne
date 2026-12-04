@@ -29,6 +29,8 @@ impl AppleSdk {
         };
         super::native_build(source)
             .cpp_link_stdlib("c++")
+            // Callback implementations in the pinned core leave optional arguments unused.
+            .flag("-Wno-unused-parameter")
             .define("ZT_BUILD_PLATFORM", "3")
             .define("ZT_BUILD_ARCHITECTURE", architecture)
             .compile("zerotiercore");
