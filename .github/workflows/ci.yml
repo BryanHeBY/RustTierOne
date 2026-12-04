@@ -165,8 +165,9 @@ jobs:
             Where-Object { $_.executable -and $_.target.name -eq 'rusttier' } |
             Select-Object -ExpandProperty executable
           if (!$executable) { throw 'SDK test executable not found' }
-          & $cdb -c 'sxe av; g; .ecxr; kv; q' $executable --exact runtime::tests::imported_moon_preserves_cached_updates_and_can_be_retired_before_orbit --nocapture
+          & $cdb -c 'sxe av; g; .lastevent; .exr -1; r; u @rip L12; ln @rip; kv; q' $executable --exact runtime::tests::imported_moon_preserves_cached_updates_and_can_be_retired_before_orbit --nocapture
       - name: Build the foreground client
+        if: ${{ !cancelled() }}
         run: cargo build --locked -p rusttier-windows --example wintun-client
       - name: Prepare the signed Wintun driver and stock ZeroTier peer
         shell: pwsh
