@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -152,7 +152,20 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.event_name == 'push' }}
       - name: Run SDK and real UDP tests
+        id: windows-sdk
         run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- --include-ignored --test-threads=1
+      - name: Capture native Moon test backtrace
+        if: ${{ failure() && steps.windows-sdk.outcome == 'failure' }}
+        shell: pwsh
+        run: |
+          $cdb = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Debuggers\x64\cdb.exe'
+          if (!(Test-Path -LiteralPath $cdb)) { throw "cdb.exe not found in $cdb" }
+          $executable = cargo test --locked -p rusttier --lib --all-features --no-run --message-format=json |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.executable -and $_.target.name -eq 'rusttier' } |
+            Select-Object -ExpandProperty executable
+          if (!$executable) { throw 'SDK test executable not found' }
+          & $cdb -c 'sxe av; g; .ecxr; kv; q' $executable --exact runtime::tests::imported_moon_preserves_cached_updates_and_can_be_retired_before_orbit --nocapture
       - name: Build the foreground client
         run: cargo build --locked -p rusttier-windows --example wintun-client
       - name: Prepare the signed Wintun driver and stock ZeroTier peer
