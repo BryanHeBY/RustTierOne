@@ -25,7 +25,6 @@
 #include "SharedPtr.hpp"
 #include "Utils.hpp"
 
-#include <atomic>
 #include <list>
 #include <vector>
 
@@ -689,7 +688,16 @@ class Peer {
 	AES _aesKeys[2];
 
 	const RuntimeEnvironment* RR;
-	std::atomic<size_t> _nextHelloMoon{0};
+	struct HelloMoonCursor {
+		int64_t socket;
+		InetAddress endpoint;
+		int64_t lastUse;
+		size_t sweepStart;
+		size_t covered;
+	};
+	std::vector<HelloMoonCursor> _helloMoonCursors;
+	Mutex _helloMoonLock;
+	size_t _helloMoonStart(int64_t socket, const InetAddress& endpoint, int64_t now, size_t count, size_t total);
 
 	int64_t _lastReceive;			  // direct or indirect
 	int64_t _lastNontrivialReceive;	  // frames, things like netconf, etc.

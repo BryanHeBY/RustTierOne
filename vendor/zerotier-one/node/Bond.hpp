@@ -718,15 +718,6 @@ class Bond {
 	void receivedAck(int pathIdx, int64_t now, int32_t ackedBytes);
 
 	/**
-	 * Generate the contents of a VERB_QOS_MEASUREMENT packet.
-	 *
-	 * @param now Current time
-	 * @param qosBuffer destination buffer
-	 * @return Size of payload
-	 */
-	int32_t generateQoSPacket(int pathIdx, int64_t now, char* qosBuffer);
-
-	/**
 	 * Record statistics for an inbound packet.
 	 *
 	 * @param path Path over which packet was received
@@ -1250,7 +1241,6 @@ class Bond {
 			, relativeQuality(0)
 			, relativeLinkCapacity(1)
 			, failoverScore(0)
-			, packetsReceivedSinceLastQoS(0)
 			, packetsIn(0)
 			, packetsOut(0)
 			, localPort(0)
@@ -1319,7 +1309,7 @@ class Bond {
 		 */
 		inline bool needsToSendQoS(int64_t now, uint64_t qosSendInterval)
 		{
-			return ((packetsReceivedSinceLastQoS >= ZT_QOS_TABLE_SIZE) || ((now - lastQoSMeasurement) > qosSendInterval)) && packetsReceivedSinceLastQoS;
+			return ! qosStatsIn.empty() && (qosStatsIn.size() >= ZT_QOS_TABLE_SIZE || (now - lastQoSMeasurement) > qosSendInterval);
 		}
 
 		/**
@@ -1386,7 +1376,6 @@ class Bond {
 		float relativeLinkCapacity;	  // The relative capacity of the link.
 
 		uint32_t failoverScore;				   // Score that indicates to what degree this path is preferred over others that are available to the bonding policy. (specifically for active-backup)
-		int32_t packetsReceivedSinceLastQoS;   // Number of packets received since the last VERB_QOS_MEASUREMENT was sent to the remote peer.
 
 		/**
 		 * Counters used for tracking path load.

@@ -90,7 +90,6 @@ void Membership::pushCredentials(const RuntimeEnvironment* RR, void* tPtr, const
 
 		outp.compress();
 		RR->sw->send(tPtr, outp, true, nconf.networkId, ZT_QOS_NO_FLOW);
-		Metrics::pkt_network_credentials_out++;
 	}
 
 	_lastPushedCredentials = now;

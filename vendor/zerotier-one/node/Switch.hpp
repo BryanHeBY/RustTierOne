@@ -60,6 +60,9 @@ class Switch {
 	} dqr;
 
   public:
+	// Shared transmit and receive classification for inner Ethernet frames.
+	static int32_t flowIdForFrame(unsigned int etherType, const uint8_t* data, unsigned int size);
+
 	Switch(const RuntimeEnvironment* renv);
 
 	/**

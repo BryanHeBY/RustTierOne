@@ -741,104 +741,14 @@ bool IncomingPacket::_doRENDEZVOUS(const RuntimeEnvironment* RR, void* tPtr, con
 	return true;
 }
 
-// Returns true if packet appears valid; pos and proto will be set
-static bool _ipv6GetPayload(const uint8_t* frameData, unsigned int frameLen, unsigned int& pos, unsigned int& proto)
-{
-	if (frameLen < 40) {
-		return false;
-	}
-	pos = 40;
-	proto = frameData[6];
-	while (pos <= frameLen) {
-		switch (proto) {
-			case 0:		// hop-by-hop options
-			case 43:	// routing
-			case 60:	// destination options
-			case 135:	// mobility options
-				if ((pos + 8) > frameLen) {
-					return false;	// invalid!
-				}
-				proto = frameData[pos];
-				pos += ((unsigned int)frameData[pos + 1] * 8) + 8;
-				break;
-
-			// case 44: // fragment -- we currently can't parse these and they are deprecated in IPv6 anyway
-			// case 50:
-			// case 51: // IPSec ESP and AH -- we have to stop here since this is encrypted stuff
-			default:
-				return true;
-		}
-	}
-	return false;	// overflow == invalid
-}
-
 bool IncomingPacket::_doFRAME(const RuntimeEnvironment* RR, void* tPtr, const SharedPtr<Peer>& peer, int32_t flowId)
 {
 	Metrics::pkt_frame_in++;
 	int32_t _flowId = ZT_QOS_NO_FLOW;
-
-	if (peer->flowHashingSupported()) {
-		if (size() > ZT_PROTO_VERB_FRAME_IDX_PAYLOAD) {
-			const unsigned int etherType = at<uint16_t>(ZT_PROTO_VERB_FRAME_IDX_ETHERTYPE);
-			const unsigned int frameLen = size() - ZT_PROTO_VERB_FRAME_IDX_PAYLOAD;
-			const uint8_t* const frameData = reinterpret_cast<const uint8_t*>(data()) + ZT_PROTO_VERB_FRAME_IDX_PAYLOAD;
-
-			if (etherType == ZT_ETHERTYPE_IPV4 && (frameLen >= 20)) {
-				uint16_t srcPort = 0;
-				uint16_t dstPort = 0;
-				uint8_t proto = (reinterpret_cast<const uint8_t*>(frameData)[9]);
-				const unsigned int headerLen = 4 * (reinterpret_cast<const uint8_t*>(frameData)[0] & 0xf);
-				switch (proto) {
-					case 0x01:	 // ICMP
-						// flowId = 0x01;
-						break;
-					// All these start with 16-bit source and destination port in that order
-					case 0x06:	 // TCP
-					case 0x11:	 // UDP
-					case 0x84:	 // SCTP
-					case 0x88:	 // UDPLite
-						if (frameLen > (headerLen + 4)) {
-							unsigned int pos = headerLen + 0;
-							srcPort = (reinterpret_cast<const uint8_t*>(frameData)[pos++]) << 8;
-							srcPort |= (reinterpret_cast<const uint8_t*>(frameData)[pos]);
-							pos++;
-							dstPort = (reinterpret_cast<const uint8_t*>(frameData)[pos++]) << 8;
-							dstPort |= (reinterpret_cast<const uint8_t*>(frameData)[pos]);
-							_flowId = dstPort ^ srcPort ^ proto;
-						}
-						break;
-				}
-			}
-
-			if (etherType == ZT_ETHERTYPE_IPV6 && (frameLen >= 40)) {
-				uint16_t srcPort = 0;
-				uint16_t dstPort = 0;
-				unsigned int pos;
-				unsigned int proto;
-				_ipv6GetPayload((const uint8_t*)frameData, frameLen, pos, proto);
-				switch (proto) {
-					case 0x3A:	 // ICMPv6
-						// flowId = 0x3A;
-						break;
-					// All these start with 16-bit source and destination port in that order
-					case 0x06:	 // TCP
-					case 0x11:	 // UDP
-					case 0x84:	 // SCTP
-					case 0x88:	 // UDPLite
-						if (frameLen > (pos + 4)) {
-							srcPort = (reinterpret_cast<const uint8_t*>(frameData)[pos++]) << 8;
-							srcPort |= (reinterpret_cast<const uint8_t*>(frameData)[pos]);
-							pos++;
-							dstPort = (reinterpret_cast<const uint8_t*>(frameData)[pos++]) << 8;
-							dstPort |= (reinterpret_cast<const uint8_t*>(frameData)[pos]);
-							_flowId = dstPort ^ srcPort ^ proto;
-						}
-						break;
-					default:
-						break;
-				}
-			}
-		}
+	if (peer->flowHashingSupported() && size() > ZT_PROTO_VERB_FRAME_IDX_PAYLOAD) {
+		const auto etherType = at<uint16_t>(ZT_PROTO_VERB_FRAME_IDX_ETHERTYPE);
+		const auto frameData = reinterpret_cast<const uint8_t*>(data()) + ZT_PROTO_VERB_FRAME_IDX_PAYLOAD;
+		_flowId = Switch::flowIdForFrame(etherType, frameData, size() - ZT_PROTO_VERB_FRAME_IDX_PAYLOAD);
 	}
 
 	const uint64_t nwid = at<uint64_t>(ZT_PROTO_VERB_FRAME_IDX_NETWORK_ID);
@@ -873,69 +783,6 @@ bool IncomingPacket::_doEXT_FRAME(const RuntimeEnvironment* RR, void* tPtr, cons
 	Metrics::pkt_ext_frame_in++;
 
 	int32_t _flowId = ZT_QOS_NO_FLOW;
-	if (peer->flowHashingSupported()) {
-		if (size() > ZT_PROTO_VERB_EXT_FRAME_IDX_PAYLOAD) {
-			const unsigned int etherType = at<uint16_t>(ZT_PROTO_VERB_EXT_FRAME_IDX_ETHERTYPE);
-			const unsigned int frameLen = size() - ZT_PROTO_VERB_EXT_FRAME_IDX_PAYLOAD;
-			const uint8_t* const frameData = reinterpret_cast<const uint8_t*>(data()) + ZT_PROTO_VERB_EXT_FRAME_IDX_PAYLOAD;
-
-			if (etherType == ZT_ETHERTYPE_IPV4 && (frameLen >= 20)) {
-				uint16_t srcPort = 0;
-				uint16_t dstPort = 0;
-				uint8_t proto = (reinterpret_cast<const uint8_t*>(frameData)[9]);
-				const unsigned int headerLen = 4 * (reinterpret_cast<const uint8_t*>(frameData)[0] & 0xf);
-				switch (proto) {
-					case 0x01:	 // ICMP
-						// flowId = 0x01;
-						break;
-					// All these start with 16-bit source and destination port in that order
-					case 0x06:	 // TCP
-					case 0x11:	 // UDP
-					case 0x84:	 // SCTP
-					case 0x88:	 // UDPLite
-						if (frameLen > (headerLen + 4)) {
-							unsigned int pos = headerLen + 0;
-							srcPort = (reinterpret_cast<const uint8_t*>(frameData)[pos++]) << 8;
-							srcPort |= (reinterpret_cast<const uint8_t*>(frameData)[pos]);
-							pos++;
-							dstPort = (reinterpret_cast<const uint8_t*>(frameData)[pos++]) << 8;
-							dstPort |= (reinterpret_cast<const uint8_t*>(frameData)[pos]);
-							_flowId = dstPort ^ srcPort ^ proto;
-						}
-						break;
-				}
-			}
-
-			if (etherType == ZT_ETHERTYPE_IPV6 && (frameLen >= 40)) {
-				uint16_t srcPort = 0;
-				uint16_t dstPort = 0;
-				unsigned int pos;
-				unsigned int proto;
-				_ipv6GetPayload((const uint8_t*)frameData, frameLen, pos, proto);
-				switch (proto) {
-					case 0x3A:	 // ICMPv6
-						// flowId = 0x3A;
-						break;
-					// All these start with 16-bit source and destination port in that order
-					case 0x06:	 // TCP
-					case 0x11:	 // UDP
-					case 0x84:	 // SCTP
-					case 0x88:	 // UDPLite
-						if (frameLen > (pos + 4)) {
-							srcPort = (reinterpret_cast<const uint8_t*>(frameData)[pos++]) << 8;
-							srcPort |= (reinterpret_cast<const uint8_t*>(frameData)[pos]);
-							pos++;
-							dstPort = (reinterpret_cast<const uint8_t*>(frameData)[pos++]) << 8;
-							dstPort |= (reinterpret_cast<const uint8_t*>(frameData)[pos]);
-							_flowId = dstPort ^ srcPort ^ proto;
-						}
-						break;
-					default:
-						break;
-				}
-			}
-		}
-	}
 
 	const uint64_t nwid = at<uint64_t>(ZT_PROTO_VERB_EXT_FRAME_IDX_NETWORK_ID);
 	const SharedPtr<Network> network(RR->node->network(nwid));
@@ -958,12 +805,15 @@ bool IncomingPacket::_doEXT_FRAME(const RuntimeEnvironment* RR, void* tPtr, cons
 			return false;
 		}
 
-		if (size() > ZT_PROTO_VERB_EXT_FRAME_IDX_PAYLOAD) {
+		if (size() > comLen + ZT_PROTO_VERB_EXT_FRAME_IDX_PAYLOAD) {
 			const unsigned int etherType = at<uint16_t>(comLen + ZT_PROTO_VERB_EXT_FRAME_IDX_ETHERTYPE);
 			const MAC to(field(comLen + ZT_PROTO_VERB_EXT_FRAME_IDX_TO, ZT_PROTO_VERB_EXT_FRAME_LEN_TO), ZT_PROTO_VERB_EXT_FRAME_LEN_TO);
 			const MAC from(field(comLen + ZT_PROTO_VERB_EXT_FRAME_IDX_FROM, ZT_PROTO_VERB_EXT_FRAME_LEN_FROM), ZT_PROTO_VERB_EXT_FRAME_LEN_FROM);
 			const unsigned int frameLen = size() - (comLen + ZT_PROTO_VERB_EXT_FRAME_IDX_PAYLOAD);
 			const uint8_t* const frameData = (const uint8_t*)field(comLen + ZT_PROTO_VERB_EXT_FRAME_IDX_PAYLOAD, frameLen);
+			if (peer->flowHashingSupported()) {
+				_flowId = Switch::flowIdForFrame(etherType, frameData, frameLen);
+			}
 
 			if ((! from) || (from == network->mac())) {
 				peer->received(tPtr, _path, hops(), packetId(), payloadLength(), Packet::VERB_EXT_FRAME, 0, Packet::VERB_NOP, true, nwid, _flowId);	  // trustEstablished because COM is okay

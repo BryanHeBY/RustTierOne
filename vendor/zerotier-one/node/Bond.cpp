@@ -698,7 +698,6 @@ void Bond::recordIncomingPacket(const SharedPtr<Path>& path, uint64_t packetId, 
 				if (_paths[pathIdx].qosStatsIn.size() < ZT_QOS_MAX_PENDING_RECORDS) {
 					// debug("Recording QoS information (table size = %d)", _paths[pathIdx].qosStatsIn.size());
 					_paths[pathIdx].qosStatsIn[packetId] = now;
-					++(_paths[pathIdx].packetsReceivedSinceLastQoS);
 				}
 				else {
 					// debug("QoS buffer full, will not record information");
@@ -769,27 +768,6 @@ void Bond::receivedAck(int pathIdx, int64_t now, int32_t ackedBytes)
 	_paths[pathIdx].lastAckReceived = now;
 	_paths[pathIdx].unackedBytes = (ackedBytes > _paths[pathIdx].unackedBytes) ? 0 : _paths[pathIdx].unackedBytes - ackedBytes;
 	*/
-}
-
-int32_t Bond::generateQoSPacket(int pathIdx, int64_t now, char* qosBuffer)
-{
-	int32_t len = 0;
-	std::map<uint64_t, uint64_t>::iterator it = _paths[pathIdx].qosStatsIn.begin();
-	int i = 0;
-	int numRecords = std::min(_paths[pathIdx].packetsReceivedSinceLastQoS, ZT_QOS_TABLE_SIZE);
-	// debug("numRecords=%3d, packetsReceivedSinceLastQoS=%3d, _paths[pathIdx].qosStatsIn.size()=%3zu", numRecords, _paths[pathIdx].packetsReceivedSinceLastQoS, _paths[pathIdx].qosStatsIn.size());
-	while (i < numRecords && it != _paths[pathIdx].qosStatsIn.end()) {
-		uint64_t id = it->first;
-		memcpy(qosBuffer, &id, sizeof(uint64_t));
-		qosBuffer += sizeof(uint64_t);
-		uint16_t holdingTime = (uint16_t)(now - it->second);
-		memcpy(qosBuffer, &holdingTime, sizeof(uint16_t));
-		qosBuffer += sizeof(uint16_t);
-		len += sizeof(uint64_t) + sizeof(uint16_t);
-		_paths[pathIdx].qosStatsIn.erase(it++);
-		++i;
-	}
-	return len;
 }
 
 bool Bond::assignFlowToBondedPath(SharedPtr<Flow>& flow, int64_t now, bool avoidDegraded)
@@ -1050,23 +1028,37 @@ void Bond::sendACK(void* tPtr, int pathIdx, int64_t localSocket, const InetAddre
 
 void Bond::sendQOS_MEASUREMENT(void* tPtr, int pathIdx, int64_t localSocket, const InetAddress& atAddress, int64_t now)
 {
-	int64_t _now = RR->node->now();
-	Packet outp(_peer->_id.address(), RR->identity.address(), Packet::VERB_QOS_MEASUREMENT);
-	char qosData[ZT_QOS_MAX_PACKET_SIZE];
-	int16_t len = generateQoSPacket(pathIdx, _now, qosData);
-	if (len) {
-		// debug("sending QOS via link %s (len=%d)", pathToStr(_paths[pathIdx].p).c_str(), len);
-		outp.append(qosData, len);
+	auto& path = _paths[pathIdx];
+	auto& samples = path.qosStatsIn;
+	const auto budget = atAddress ? RR->topology->getOutboundPathMtu(atAddress, path.p ? path.p->mtu() : 0) : ZT_QOS_MAX_PACKET_SIZE;
+	constexpr auto sampleSize = sizeof(uint64_t) + sizeof(uint16_t);
+	while (! samples.empty()) {
+		Packet outp(_peer->_id.address(), RR->identity.address(), Packet::VERB_QOS_MEASUREMENT);
+		if (budget < outp.size() + sampleSize) {
+			return;
+		}
+
+		const auto count = std::min<size_t>(ZT_QOS_TABLE_SIZE, (budget - outp.size()) / sampleSize);
+		auto end = samples.begin();
+		for (size_t i = 0; i < count && end != samples.end(); ++i, ++end) {
+			// QoS records use the same native byte ordering as previous clients.
+			const uint16_t holdingTime = (uint16_t)(now - end->second);
+			outp.append(&end->first, sizeof(end->first));
+			outp.append(&holdingTime, sizeof(holdingTime));
+		}
 		if (atAddress) {
 			outp.armor(_peer->key(), true, false, _peer->aesKeysIfSupported(), _peer->identity());
-			RR->node->putPacket(tPtr, localSocket, atAddress, outp.data(), outp.size());
+			Metrics::pkt_qos_out++;
+			if (! RR->node->putPacket(tPtr, localSocket, atAddress, outp.data(), outp.size())) {
+				// Keep unsubmitted samples for the next background pass.
+				return;
+			}
 		}
 		else {
 			RR->sw->send(tPtr, outp, false, 0, ZT_QOS_NO_FLOW);
 		}
-		Metrics::pkt_qos_out++;
-		_paths[pathIdx].packetsReceivedSinceLastQoS = 0;
-		_paths[pathIdx].lastQoSMeasurement = now;
+		samples.erase(samples.begin(), end);
+		path.lastQoSMeasurement = now;
 		_overheadBytes += outp.size();
 	}
 }

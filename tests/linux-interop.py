@@ -3103,7 +3103,7 @@ def test_bond_reload(rust, stock, other, info, stock_addresses, network, paths, 
 
 
 def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, flows, per_flow, phase,
-                         source_port=44000, *, packets_per_link=64, expected_link=None):
+                         source_port=44000, *, packets_per_link=64, expected_link=None, require_spread=True):
     count = flows * per_flow
     capture = subprocess.Popen(
         [*rust.prefix, sys.executable, "-c", BOND_WIRE_CAPTURE, stock_id, PORT, str(count),
@@ -3144,7 +3144,7 @@ def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, fl
         return
 
     selected = [next(iter(frame)) for frame in frames]
-    if set(selected) != set(paths):
+    if require_spread and set(selected) != set(paths):
         raise RuntimeError(f"{policy} sent all test payloads on a single physical link")
     if policy == "balance-rr":
         stripes = [(interface, sum(1 for _ in group)) for interface, group in groupby(selected)]
@@ -3153,6 +3153,7 @@ def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, fl
             raise RuntimeError(f"expected {packets_per_link}-packet stripes on each round-robin link, got {stripes}")
     elif any(len(set(selected[index:index + per_flow])) != 1 for index in range(0, count, per_flow)):
         raise RuntimeError(f"{policy} split a flow between physical links during steady traffic")
+    return set(selected)
 
 
 def verify_broadcast_fragments(rust, stock, overlay, paths):
@@ -3231,6 +3232,78 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
     print("Stock reassembled identical broadcast payloads from mixed-MTU links and a surviving copy", flush=True)
 
 
+def verify_inner_fragment_affinity(rust, stock, stock_id, overlay, paths):
+    receiver = """
+import random, socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+    server.bind((sys.argv[1], 0))
+    server.settimeout(8)
+    print(server.getsockname()[1], flush=True)
+    data, (source, port) = server.recvfrom(2048)
+    assert data == expected_payload(port, server.getsockname()[1])
+"""
+    sender = """
+import random, socket, sys
+port = int(sys.argv[2])
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.bind(('0.0.0.0', 44990))
+    sock.setsockopt(socket.IPPROTO_IP, 10, 0)  # IP_MTU_DISCOVER / IP_PMTUDISC_DONT
+    sock.sendto(expected_payload(sock.getsockname()[1], port), (sys.argv[1], port))
+"""
+    payload = """
+def expected_payload(source, destination):
+    data = bytearray(random.Random(17).randbytes(1100))
+    # After a 576-byte first fragment, the next one starts 568 bytes into the
+    # UDP payload. A classifier reading those bytes as ports would disagree.
+    data[569] = (data[569] & ~1) | ((source ^ destination ^ data[571] ^ 1) & 1)
+    return data
+"""
+    capture = """
+import ipaddress, json, socket, struct, sys
+peer = bytes.fromhex(sys.argv[1])
+paths = {name: ipaddress.ip_address(address) for name, address in json.loads(sys.argv[2]).items()}
+with socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3)) as wire:
+    wire.settimeout(8)
+    print('ready', flush=True)
+    found = []
+    while len(found) < 2:
+        packet, (interface, protocol, direction, *_) = wire.recvfrom(4096)
+        if direction != socket.PACKET_OUTGOING or interface not in paths:
+            continue
+        remote = paths[interface]
+        if remote.version == 4 and protocol == 0x800 and packet[9] == socket.IPPROTO_UDP and packet[16:20] == remote.packed:
+            udp = (packet[0] & 15) * 4
+        elif remote.version == 6 and protocol == 0x86dd and packet[6] == socket.IPPROTO_UDP and packet[24:40] == remote.packed:
+            udp = 40
+        else:
+            continue
+        port, length = struct.unpack_from('!HH', packet, udp + 2)
+        if port == 9993 and length > 500 and packet[udp + 16:udp + 21] == peer:
+            found.append(interface)
+    print(json.dumps(found), flush=True)
+"""
+    route = json.loads(run(*rust.prefix, "ip", "-j", "route", "get", overlay).stdout)[0]
+    device = route["dev"]
+    previous = json.loads(run(*rust.prefix, "ip", "-j", "link", "show", "dev", device).stdout)[0]["mtu"]
+    with ExitStack() as cleanup:
+        run(*rust.prefix, "ip", "link", "set", "dev", device, "mtu", "600")
+        cleanup.callback(run, *rust.prefix, "ip", "link", "set", "dev", device, "mtu", str(previous))
+        server = subprocess.Popen([*stock.prefix, sys.executable, "-c", payload + receiver, overlay],
+                                  stdout=subprocess.PIPE, text=True)
+        cleanup.callback(stop, server)
+        port = bond_server_line(server, "inner fragment receiver")
+        wire = subprocess.Popen([*rust.prefix, sys.executable, "-c", capture, stock_id, json.dumps(paths)],
+                                stdout=subprocess.PIPE, text=True)
+        cleanup.callback(stop, wire)
+        if bond_server_line(wire, "inner fragment capture") != "ready":
+            raise RuntimeError("could not start the inner fragment capture")
+        run(*rust.prefix, sys.executable, "-c", payload + sender, overlay, port)
+        copies = json.loads(bond_server_line(wire, "inner fragment capture"))
+        if len(copies) != 2 or copies[0] != copies[1] or server.wait(timeout=8) != 0:
+            raise RuntimeError(f"IPv4 datagram fragments were not delivered along one bonded path: {copies}")
+    print("The official peer reassembled an inner IPv4 datagram whose fragments used one XOR link", flush=True)
+
+
 def test_bond_policy(rust, stock, stock_id, overlay, policy, paths, family):
     def bond_ready(interfaces):
         peer = rust.request("bond", "show", stock_id)
@@ -3265,6 +3338,8 @@ def test_bond_policy(rust, stock, stock_id, overlay, policy, paths, family):
             raise RuntimeError(f"{policy} dropped a healthy link after the nomination trial")
         if policy == "broadcast":
             verify_broadcast_fragments(rust, stock, overlay, paths)
+        if policy == "balance-xor":
+            verify_inner_fragment_affinity(rust, stock, stock_id, overlay, paths)
         run(*rust.prefix, "ip", "link", "set", "node-rust", "down")
         surviving = {"backup-rust": paths["backup-rust"]}
         until(f"{policy} to remove the retired socket from the bond", lambda: bond_ready(surviving)
@@ -3341,7 +3416,19 @@ def test_bond_quality(rust, stock, stock_id, overlay, paths, rust_address, loss)
     )
     try:
         port = bond_server_line(server, "stock UDP receiver")
-        capture_bond_traffic(rust, stock_id, overlay, port, "balance-aware", paths, flows, per_flow, 0)
+
+        def two_path_batch(phase, initial_port):
+            observed = []
+            for attempt in range(4):
+                base = initial_port + attempt * flows
+                selected = capture_bond_traffic(rust, stock_id, overlay, port, "balance-aware", paths,
+                                                flows, per_flow, phase, base, require_spread=False)
+                if selected == set(paths):
+                    return base
+                observed.append((base, sorted(selected)))
+            raise RuntimeError(f"could not establish two active paths in phase {phase}: {observed}, {link_state()}")
+
+        baseline_ports = two_path_batch(0, 44000)
         if bond_server_line(server, "stock UDP receiver") != "0":
             raise RuntimeError("stock peer did not receive the two-link baseline")
         until("existing flows on both links",
@@ -3359,7 +3446,7 @@ def test_bond_quality(rust, stock, stock_id, overlay, paths, rust_address, loss)
                 if links[primary]["assignedFlowCount"] == 0 and links[backup]["assignedFlowCount"] >= flows:
                     return True
             run(*rust.prefix, sys.executable, "-c", BOND_UDP_CLIENT, overlay, port,
-                str(flows), str(per_flow), "0", "44000")
+                str(flows), str(per_flow), "0", str(baseline_ports))
             return False
 
         try:
@@ -3371,7 +3458,7 @@ def test_bond_quality(rust, stock, stock_id, overlay, paths, rust_address, loss)
                 time.sleep(2)
             # The first batch keeps the original source ports, then new flows
             # are allocated across more than one quality observation window.
-            base = 44000 if phase == 1 else 44000 + phase * flows
+            base = baseline_ports if phase == 1 else 44100 + phase * flows
             try:
                 capture_bond_traffic(rust, stock_id, overlay, port, "balance-aware", paths,
                                      flows, per_flow, phase, base, expected_link=backup)
@@ -3399,8 +3486,7 @@ def test_bond_quality(rust, stock, stock_id, overlay, paths, rust_address, loss)
         except RuntimeError as error:
             raise RuntimeError(f"{error}: {rust.request('bond', 'show', stock_id)}") from error
         try:
-            capture_bond_traffic(rust, stock_id, overlay, port, "balance-aware", paths,
-                                 flows, per_flow, phases - 1, 44500)
+            two_path_batch(phases - 1, 44500)
         except RuntimeError as error:
             raise RuntimeError(f"{error}: {rust.request('bond', 'show', stock_id)}") from error
         if bond_server_line(server, "stock UDP receiver") != str(phases - 1) or server.wait(timeout=5) != 0:

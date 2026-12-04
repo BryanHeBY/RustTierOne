@@ -307,7 +307,6 @@ void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& networ
 					}
 					RR->node->expectReplyTo(outp.packetId());
 					RR->sw->send(tPtr, outp, true, network->id(), ZT_QOS_NO_FLOW);
-					Metrics::pkt_multicast_gather_out++;
 				}
 			}
 

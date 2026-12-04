@@ -61,6 +61,53 @@ static bool _ipv6GetPayload(const uint8_t* frameData, unsigned int frameLen, uns
 	return false;	// overflow == invalid
 }
 
+int32_t Switch::flowIdForFrame(unsigned int etherType, const uint8_t* data, unsigned int size)
+{
+	unsigned int offset = 0;
+	unsigned int protocol = 0;
+	if (etherType == ZT_ETHERTYPE_IPV4) {
+		if (size < 20 || (data[0] >> 4) != 4) {
+			return ZT_QOS_NO_FLOW;
+		}
+		offset = 4 * (data[0] & 0x0f);
+		if (offset < 20 || offset > size) {
+			return ZT_QOS_NO_FLOW;
+		}
+		protocol = data[9];
+		// MF or a nonzero offset identifies every piece of a fragmented
+		// datagram. The protocol, addresses and identification are common
+		// to all its pieces, including ones without the original ports.
+		if ((data[6] & 0x3f) || data[7]) {
+			uint32_t hash = 2166136261U;
+			const auto add = [&](unsigned int byte) { hash = (hash ^ byte) * 16777619U; };
+			add(protocol);
+			add(data[4]);
+			add(data[5]);
+			for (unsigned int i = 12; i < 20; ++i) {
+				add(data[i]);
+			}
+			return static_cast<int32_t>(hash & 0x7fffffffU);
+		}
+	}
+	else if (etherType != ZT_ETHERTYPE_IPV6 || ! _ipv6GetPayload(data, size, offset, protocol)) {
+		return ZT_QOS_NO_FLOW;
+	}
+
+	switch (protocol) {
+		case 0x06:   // TCP
+		case 0x11:   // UDP
+		case 0x84:   // SCTP
+		case 0x88:   // UDP-Lite
+			if (size - offset > 4) {
+				const unsigned int source = (data[offset] << 8) | data[offset + 1];
+				const unsigned int destination = (data[offset + 2] << 8) | data[offset + 3];
+				return source ^ destination ^ protocol;
+			}
+			break;
+	}
+	return ZT_QOS_NO_FLOW;
+}
+
 void Switch::onRemotePacket(void* tPtr, const int64_t localSocket, const InetAddress& fromAddr, const void* data, unsigned int len)
 {
 	int32_t flowId = ZT_QOS_NO_FLOW;
@@ -282,73 +329,7 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 
 	uint8_t qosBucket = ZT_AQM_DEFAULT_BUCKET;
 
-	/**
-	 * A pseudo-unique identifier used by balancing and bonding policies to
-	 * categorize individual flows/conversations for assignment to a specific
-	 * physical path. This identifier consists of the source port and
-	 * destination port of the encapsulated frame.
-	 *
-	 * A flowId of -1 will indicate that there is no preference for how this
-	 * packet shall be sent. An example of this would be an ICMP packet.
-	 */
-
-	int32_t flowId = ZT_QOS_NO_FLOW;
-
-	if (etherType == ZT_ETHERTYPE_IPV4 && (len >= 20)) {
-		uint16_t srcPort = 0;
-		uint16_t dstPort = 0;
-		uint8_t proto = (reinterpret_cast<const uint8_t*>(data)[9]);
-		const unsigned int headerLen = 4 * (reinterpret_cast<const uint8_t*>(data)[0] & 0xf);
-		switch (proto) {
-			case 0x01:	 // ICMP
-				// flowId = 0x01;
-				break;
-			// All these start with 16-bit source and destination port in that order
-			case 0x06:	 // TCP
-			case 0x11:	 // UDP
-			case 0x84:	 // SCTP
-			case 0x88:	 // UDPLite
-				if (len > (headerLen + 4)) {
-					unsigned int pos = headerLen + 0;
-					srcPort = (reinterpret_cast<const uint8_t*>(data)[pos++]) << 8;
-					srcPort |= (reinterpret_cast<const uint8_t*>(data)[pos]);
-					pos++;
-					dstPort = (reinterpret_cast<const uint8_t*>(data)[pos++]) << 8;
-					dstPort |= (reinterpret_cast<const uint8_t*>(data)[pos]);
-					flowId = dstPort ^ srcPort ^ proto;
-				}
-				break;
-		}
-	}
-
-	if (etherType == ZT_ETHERTYPE_IPV6 && (len >= 40)) {
-		uint16_t srcPort = 0;
-		uint16_t dstPort = 0;
-		unsigned int pos;
-		unsigned int proto;
-		_ipv6GetPayload((const uint8_t*)data, len, pos, proto);
-		switch (proto) {
-			case 0x3A:	 // ICMPv6
-				// flowId = 0x3A;
-				break;
-			// All these start with 16-bit source and destination port in that order
-			case 0x06:	 // TCP
-			case 0x11:	 // UDP
-			case 0x84:	 // SCTP
-			case 0x88:	 // UDPLite
-				if (len > (pos + 4)) {
-					srcPort = (reinterpret_cast<const uint8_t*>(data)[pos++]) << 8;
-					srcPort |= (reinterpret_cast<const uint8_t*>(data)[pos]);
-					pos++;
-					dstPort = (reinterpret_cast<const uint8_t*>(data)[pos++]) << 8;
-					dstPort |= (reinterpret_cast<const uint8_t*>(data)[pos]);
-					flowId = dstPort ^ srcPort ^ proto;
-				}
-				break;
-			default:
-				break;
-		}
-	}
+	const int32_t flowId = flowIdForFrame(etherType, static_cast<const uint8_t*>(data), len);
 
 	if (to.isMulticast()) {
 		MulticastGroup multicastGroup(to, 0);
@@ -1115,12 +1096,7 @@ bool Switch::_trySend(void* tPtr, Packet& packet, bool encrypt, const uint64_t n
 
 unsigned int Switch::_pathMtu(const SharedPtr<Path>& path, uint64_t& trustedPathId) const
 {
-	unsigned int mtu = 0;
-	RR->topology->getOutboundPathInfo(path->address(), mtu, trustedPathId);
-	if (const auto bondMtu = path->mtu()) {
-		mtu = mtu ? std::min<unsigned int>(mtu, bondMtu) : bondMtu;
-	}
-	return std::min<unsigned int>(mtu ? mtu : ZT_DEFAULT_PHYSMTU, ZT_MAX_PHYSMTU);
+	return RR->topology->getOutboundPathMtu(path->address(), path->mtu(), trustedPathId);
 }
 
 unsigned int Switch::_fragmentBudget(unsigned int mtu)
@@ -1188,6 +1164,8 @@ void Switch::_sendViaPaths(void* tPtr, const SharedPtr<Peer>& peer, const Shared
 
 void Switch::_recordOutgoingPacketMetrics(const Packet& p)
 {
+	// Count a logical submission once. Queued retries and broadcast copies
+	// use _trySend directly and do not enter this accounting point.
 	switch (p.verb()) {
 		case Packet::VERB_NOP:
 			Metrics::pkt_nop_out++;

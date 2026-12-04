@@ -3,6 +3,7 @@
 #include "node/Node.hpp"
 #include "node/Peer.hpp"
 #include "node/Revocation.hpp"
+#include "node/Switch.hpp"
 #include "node/Topology.hpp"
 
 #include <cassert>
@@ -544,6 +545,144 @@ void directHelloStaysWithinTheMtuAndRotatesMoonAnnouncements()
 	ZT_Node_delete(raw);
 }
 
+void helloPagingCoversEachPathAndUsesTheBondBudget()
+{
+	using namespace ZeroTier;
+	Host host;
+	host.captureWire = true;
+	ZT_Node* raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto* node = reinterpret_cast<Node*>(raw);
+	const InetAddress ipv4("192.0.2.9/9993");
+	const InetAddress ipv6("2001:db8::9/9993");
+	ZT_RustTier_PhysicalPath limits[2]{};
+	limits[0].network = InetAddress("192.0.2.9/32");
+	limits[1].network = InetAddress("2001:db8::9/128");
+	limits[0].configuration.mtu = limits[1].configuration.mtu = 510;
+	ZT_Node_Config options{};
+	assert(ZT_RustTier_configureLocal(raw, &options, limits, 2) == ZT_RESULT_OK);
+	Identity remote;
+	remote.generate();
+	for (uint64_t id = 1; id <= 42; ++id) {
+		assert(ZT_Node_orbit(raw, nullptr, id, remote.address().toInt()) == ZT_RESULT_OK);
+	}
+	assert(ZT_Node_orbit(raw, nullptr, 1, node->RR->identity.address().toInt()) == ZT_RESULT_OK);
+	const auto advertised = node->RR->topology->moonAdvertisements();
+	assert(advertised == node->RR->topology->moonAdvertisements());
+	assert(advertised->size() == 42 && advertised->front().id == 1 && advertised->back().id == 42);
+	{
+		SharedPtr<Peer> peer(new Peer(node->RR, node->RR->identity, remote));
+		const auto observe = [&](int64_t socket, const InetAddress& address, bool succeeds, unsigned int limit, std::set<uint64_t>& observed) {
+			host.wire.clear();
+			host.wireResult = succeeds ? 0 : -1;
+			peer->sendHELLO(nullptr, socket, address, node->now());
+			assert(host.wire.size() == 1 && host.wire[0].size() <= limit);
+			if (! succeeds) {
+				return;
+			}
+			Packet packet(host.wire[0].data(), host.wire[0].size());
+			assert(packet.dearmor(peer->key(), nullptr, remote));
+			Identity sender;
+			InetAddress surface;
+			unsigned int offset = ZT_PROTO_VERB_HELLO_IDX_IDENTITY;
+			offset += sender.deserialize(packet, offset);
+			offset += surface.deserialize(packet, offset);
+			offset += 2 * sizeof(uint64_t);
+			packet.cryptField(peer->key(), offset, packet.size() - offset);
+			const auto count = packet.at<uint16_t>(offset);
+			offset += sizeof(uint16_t);
+			for (unsigned int i = 0; i < count; ++i) {
+				assert(packet[offset++] == World::TYPE_MOON);
+				observed.insert(packet.at<uint64_t>(offset));
+				offset += 2 * sizeof(uint64_t);
+			}
+			assert(offset == packet.size());
+		};
+		std::set<uint64_t> v4, v6;
+		for (unsigned int i = 0; i < 12; ++i) {
+			observe(1, ipv4, true, 510, v4);
+			observe(2, ipv6, false, 510, v6);
+		}
+		assert(v4.size() == 42 && v6.empty());
+		for (unsigned int i = 0; i < 12; ++i) {
+			observe(1, ipv4, false, 510, v4);
+			observe(2, ipv6, true, 510, v6);
+		}
+		assert(v6.size() == 42);
+		v4.clear();
+		for (unsigned int i = 0; i < 90; ++i) {
+			observe(3, ipv4, (i % 2) == 0, 510, v4);
+		}
+		assert(v4.size() == 42);
+
+		const auto socketInfo = [](void*, uint64_t, char name[ZT_MAX_PHYSIFNAME], uint16_t* port) {
+			strcpy(name, "test-link");
+			*port = 9993;
+			return 1;
+		};
+		assert(ZT_RustTier_setBondingPolicy(raw, ZT_BOND_POLICY_BALANCE_AWARE, socketInfo) == ZT_RESULT_OK);
+		Bond bond(node->RR, ZT_BOND_POLICY_BALANCE_AWARE, peer);
+		const auto path = node->RR->topology->getPath(1, ipv4);
+		bond.nominatePathToBond(path, node->now());
+		assert(bond.setMtuByTuple(480, "test-link", ipv4));
+		v4.clear();
+		for (const int encrypted : { 0, 1 }) {
+			options.enableEncryptedHello = encrypted;
+			assert(ZT_RustTier_configureLocal(raw, &options, limits, 2) == ZT_RESULT_OK);
+			for (unsigned int i = 0; i < 8; ++i) {
+				observe(1, ipv4, true, 480, v4);
+			}
+			assert(v4.size() == 42);
+			v4.clear();
+		}
+		assert(ZT_RustTier_configureLocal(raw, &options, nullptr, 0) == ZT_RESULT_OK);
+		observe(1, ipv4, true, 480, v4);
+		for (unsigned int i = 0; i < 81; ++i) {
+			bond.recordIncomingPacket(path, uint64_t{1} + i * 8, 100, Packet::VERB_FRAME, ZT_QOS_NO_FLOW, node->now(), 0);
+		}
+		host.wire.clear();
+		host.wireResult = -1;
+		bond.sendQOS_MEASUREMENT(nullptr, 0, 1, ipv4, node->now());
+		assert(host.wire.size() == 1);
+		host.wire.clear();
+		host.wireResult = 0;
+		bond.sendQOS_MEASUREMENT(nullptr, 0, 1, ipv4, node->now());
+		unsigned int samples = 0;
+		assert(host.wire.size() > 1);
+		for (const auto& bytes : host.wire) {
+			assert(bytes.size() <= 480);
+			Packet packet(bytes.data(), bytes.size());
+			assert(packet.dearmor(peer->key(), nullptr, remote) && packet.verb() == Packet::VERB_QOS_MEASUREMENT);
+			assert(packet.payloadLength() % 10 == 0);
+			samples += packet.payloadLength() / 10;
+		}
+		assert(samples == 81);
+	}
+	ZT_Node_delete(raw);
+}
+
+void ipv4FragmentsShareAFlowWithoutReadingTransportPorts()
+{
+	using namespace ZeroTier;
+	uint8_t head[28] = { 0x45, 0, 0, 28, 0x12, 0x34, 0x20, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2, 0xab, 0xcd, 0x12, 0x34 };
+	uint8_t tail[32]{};
+	memcpy(tail, head, 20);
+	tail[0] = 0x46;   // valid header length with an option word
+	tail[3] = sizeof(tail);
+	tail[6] = 0;
+	tail[7] = 1;
+	memset(tail + 24, 0xfe, sizeof(tail) - 24);
+	const auto fragment = Switch::flowIdForFrame(ZT_ETHERTYPE_IPV4, tail, sizeof(tail));
+	assert(fragment != ZT_QOS_NO_FLOW);
+	assert(Switch::flowIdForFrame(ZT_ETHERTYPE_IPV4, head, sizeof(head)) == fragment);
+	tail[26] = 0xab;
+	assert(Switch::flowIdForFrame(ZT_ETHERTYPE_IPV4, tail, sizeof(tail)) == fragment);
+	tail[5] = 0x35;
+	assert(Switch::flowIdForFrame(ZT_ETHERTYPE_IPV4, tail, sizeof(tail)) != fragment);
+	head[6] = 0x40;   // DF alone retains the normal UDP flow key
+	assert(Switch::flowIdForFrame(ZT_ETHERTYPE_IPV4, head, sizeof(head)) == (0xabcd ^ 0x1234 ^ 17));
+}
+
 void pathPushMetricsCountOneAttemptPerWireCallback()
 {
 	using namespace ZeroTier;
@@ -557,6 +696,16 @@ void pathPushMetricsCountOneAttemptPerWireCallback()
 	assert(ZT_Node_processBackgroundTasks(raw, nullptr, now, &deadline) == ZT_RESULT_OK);
 	const InetAddress local("192.0.2.8/9993");
 	assert(ZT_Node_addLocalInterfaceAddress(raw, &local));
+	for (unsigned int index = 1; index <= 48; ++index) {
+		const auto text = std::string("2001:db8:1::") + std::to_string(index) + "/9993";
+		const InetAddress address(text.c_str());
+		assert(ZT_Node_addLocalInterfaceAddress(raw, &address));
+	}
+	ZT_RustTier_PhysicalPath limit{};
+	limit.network = InetAddress("192.0.2.9/32");
+	limit.configuration.mtu = 510;
+	ZT_Node_Config options{};
+	assert(ZT_RustTier_configureLocal(raw, &options, &limit, 1) == ZT_RESULT_OK);
 	Identity remote;
 	remote.generate();
 	{
@@ -569,16 +718,42 @@ void pathPushMetricsCountOneAttemptPerWireCallback()
 			const auto before = Metrics::pkt_push_direct_paths_out.value();
 			peer.received(nullptr, path, 1, 1, 0, Packet::VERB_ECHO, 0, Packet::VERB_NOP, true, 0, ZT_QOS_NO_FLOW);
 			unsigned int count = 0;
+			unsigned int advertised = 0;
 			for (const auto& bytes : host.wire) {
 				Packet packet(bytes.data(), bytes.size());
 				if (packet.dearmor(peer.key(), nullptr, remote) && packet.verb() == Packet::VERB_PUSH_DIRECT_PATHS) {
+					assert(bytes.size() <= 510 && packet.uncompress());
+					advertised += packet.at<uint16_t>(ZT_PACKET_IDX_PAYLOAD);
 					++count;
 				}
 			}
-			assert(count == 1);
+			assert(count > 1 && advertised == 49);
 			assert(Metrics::pkt_push_direct_paths_out.value() - before == count);
 		}
 	}
+	ZT_Node_delete(raw);
+}
+
+void credentialMetricsCountOnlyLogicalSubmissions()
+{
+	using namespace ZeroTier;
+	Host host;
+	ZT_Node* raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto* node = reinterpret_cast<Node*>(raw);
+	const auto& identity = node->RR->identity;
+	const uint64_t network = (identity.address().toInt() << 24) | 1;
+	NetworkConfig config;
+	config.networkId = network;
+	config.tagCount = 1;
+	config.tags[0] = Tag(network, node->now(), identity.address(), 1, 2);
+	assert(config.tags[0].sign(identity));
+	Identity remote;
+	remote.generate();
+	Membership member;
+	const auto before = Metrics::pkt_network_credentials_out.value();
+	member.pushCredentials(node->RR, nullptr, node->now(), remote.address(), config);
+	assert(Metrics::pkt_network_credentials_out.value() - before == 1);
 	ZT_Node_delete(raw);
 }
 
@@ -685,7 +860,10 @@ int main()
 	leaveWaitsForAFrameAtTheAdvertisedMtu();
 	controllerCredentialUpdatesInvalidateOlderFrameDecisions();
 	directHelloStaysWithinTheMtuAndRotatesMoonAnnouncements();
+	helloPagingCoversEachPathAndUsesTheBondBudget();
+	ipv4FragmentsShareAFlowWithoutReadingTransportPorts();
 	pathPushMetricsCountOneAttemptPerWireCallback();
+	credentialMetricsCountOnlyLogicalSubmissions();
 	redirectAndReprobePreserveReceiveHistory();
 	networkMetricsFollowTheLastActiveMember();
 }

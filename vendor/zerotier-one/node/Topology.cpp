@@ -15,6 +15,8 @@
 #include "Switch.hpp"
 #include "Trace.hpp"
 
+#include <unordered_set>
+
 namespace ZeroTier {
 
 #define ZT_DEFAULT_WORLD_LENGTH 570
@@ -358,6 +360,9 @@ bool Topology::addWorld(void* tPtr, const World& newWorld, bool alwaysAcceptNew)
 	catch (...) {
 	}
 
+	if (newWorld.type() == World::TYPE_MOON) {
+		_memoizeMoonAdvertisements();
+	}
 	_memoizeUpstreams(tPtr);
 
 	return true;
@@ -387,6 +392,7 @@ void Topology::addMoon(void* tPtr, const uint64_t id, const Address& seed)
 		Mutex::Lock _l(_upstreams_m);
 		if (std::find(_moonSeeds.begin(), _moonSeeds.end(), std::pair<uint64_t, Address>(id, seed)) == _moonSeeds.end()) {
 			_moonSeeds.push_back(std::pair<uint64_t, Address>(id, seed));
+			_memoizeMoonAdvertisements();
 		}
 	}
 }
@@ -416,7 +422,29 @@ void Topology::removeMoon(void* tPtr, const uint64_t id)
 	}
 	_moonSeeds.swap(cm);
 
+	_memoizeMoonAdvertisements();
 	_memoizeUpstreams(tPtr);
+}
+
+void Topology::_memoizeMoonAdvertisements()
+{
+	// The upstream lock is held by the caller. Preserve order and advertise
+	// the known revision once when a Moon also has one or more seed entries.
+	auto next = std::make_shared<std::vector<MoonAdvertisement>>();
+	next->reserve(_moons.size() + _moonSeeds.size());
+	std::unordered_set<uint64_t> included;
+	included.reserve(_moons.size() + _moonSeeds.size());
+	for (const auto& moon : _moons) {
+		if (included.insert(moon.id()).second) {
+			next->push_back({ moon.id(), moon.timestamp() });
+		}
+	}
+	for (const auto& seed : _moonSeeds) {
+		if (included.insert(seed.first).second) {
+			next->push_back({ seed.first, 0 });
+		}
+	}
+	_moonAdvertisements = std::move(next);
 }
 
 void Topology::doPeriodicTasks(void* tPtr, int64_t now)

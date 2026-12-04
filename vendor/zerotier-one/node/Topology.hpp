@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <stdio.h>
 #include <utility>
 #include <vector>
@@ -111,6 +112,13 @@ class Topology {
 		return p;
 	}
 
+	inline unsigned int knownPathMtu(int64_t localSocket, const InetAddress& remote)
+	{
+		Mutex::Lock lock(_paths_m);
+		const auto* path = _paths.get(Path::HashKey(localSocket, remote));
+		return path && *path ? (*path)->mtu() : 0;
+	}
+
 	/**
 	 * Get the current best upstream peer
 	 *
@@ -178,19 +186,15 @@ class Topology {
 		return _moons;
 	}
 
-	/**
-	 * @return Moon IDs we are waiting for from seeds
-	 */
-	inline std::vector<uint64_t> moonsWanted() const
+	struct MoonAdvertisement {
+		uint64_t id;
+		uint64_t timestamp;
+	};
+
+	inline std::shared_ptr<const std::vector<MoonAdvertisement>> moonAdvertisements() const
 	{
 		Mutex::Lock _l(_upstreams_m);
-		std::vector<uint64_t> mw;
-		for (std::vector<std::pair<uint64_t, Address> >::const_iterator s(_moonSeeds.begin()); s != _moonSeeds.end(); ++s) {
-			if (std::find(mw.begin(), mw.end(), s->first) == mw.end()) {
-				mw.push_back(s->first);
-			}
-		}
-		return mw;
+		return _moonAdvertisements;
 	}
 
 	/**
@@ -334,12 +338,20 @@ class Topology {
 	 * @param physicalAddress Physical endpoint address
 	 * @return MTU
 	 */
-	inline unsigned int getOutboundPathMtu(const InetAddress& physicalAddress)
+	inline unsigned int getOutboundPathMtu(const InetAddress& physicalAddress, unsigned int linkMtu, uint64_t& trustedPathId)
 	{
-		unsigned int mtu = ZT_DEFAULT_PHYSMTU;
+		unsigned int mtu = 0;
+		getOutboundPathInfo(physicalAddress, mtu, trustedPathId);
+		if (linkMtu) {
+			mtu = mtu ? std::min(mtu, linkMtu) : linkMtu;
+		}
+		return std::min<unsigned int>(mtu ? mtu : ZT_DEFAULT_PHYSMTU, ZT_MAX_PHYSMTU);
+	}
+
+	inline unsigned int getOutboundPathMtu(const InetAddress& physicalAddress, unsigned int linkMtu)
+	{
 		uint64_t unusedTrust = 0;
-		getOutboundPathInfo(physicalAddress, mtu, unusedTrust);
-		return mtu;
+		return getOutboundPathMtu(physicalAddress, linkMtu, unusedTrust);
 	}
 
 	/**
@@ -442,6 +454,7 @@ class Topology {
 
 	Identity _getIdentity(void* tPtr, const Address& zta);
 	void _memoizeUpstreams(void* tPtr);
+	void _memoizeMoonAdvertisements();
 	void _savePeer(void* tPtr, const SharedPtr<Peer>& peer);
 
 	const RuntimeEnvironment* const RR;
@@ -458,6 +471,7 @@ class Topology {
 	World _planet;
 	std::vector<World> _moons;
 	std::vector<std::pair<uint64_t, Address> > _moonSeeds;
+	std::shared_ptr<const std::vector<MoonAdvertisement>> _moonAdvertisements = std::make_shared<const std::vector<MoonAdvertisement>>();
 	std::vector<Address> _upstreamAddresses;
 	bool _amUpstream;
 	Mutex _upstreams_m;	  // locks worlds, upstream info, moon info, etc.

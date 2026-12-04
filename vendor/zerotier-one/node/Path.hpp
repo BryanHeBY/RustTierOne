@@ -18,6 +18,7 @@
 #include "Utils.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
 #include <stdint.h>
 #include <stdlib.h>
@@ -427,7 +428,7 @@ class Path {
 	 */
 	inline uint16_t mtu() const
 	{
-		return _mtu;
+		return _mtu.load(std::memory_order_relaxed);
 	}
 
 	/**
@@ -474,7 +475,7 @@ class Path {
 	volatile bool _valid;
 	volatile bool _eligible;
 	volatile bool _bonded;
-	volatile uint16_t _mtu;
+	std::atomic<uint16_t> _mtu;
 	uint16_t _bondMtuOverride = 0;
 	volatile uint32_t _givenLinkSpeed;
 	volatile float _relativeQuality;
