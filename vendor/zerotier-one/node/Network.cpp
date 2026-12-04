@@ -1327,7 +1327,7 @@ void Network::_setNetconfFailure(void* tPtr, NetconfFailure failure)
 	_netconfFailurePersisted = false;
 	const auto marker = _failureMarker(failure);
 	const uint64_t id[2] = { _id, 0 };
-	RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, marker.data(), marker.size());
+	RR->node->stateObjectPut(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, marker.data(), static_cast<unsigned int>(marker.size()));
 	// The legacy put callback has no result. Verify once before suppressing duplicate writes.
 	char saved[sizeof("authentication-required\n")];
 	int length = RR->node->stateObjectGet(tPtr, ZT_STATE_OBJECT_NETWORK_CONFIG, id, saved, sizeof(saved));

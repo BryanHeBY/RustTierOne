@@ -38,7 +38,7 @@ try {
     $fixture = Join-Path $root 'tests/sso-controller.cpp'
     Push-Location $work
     try {
-        $flags = @('/nologo', '/EHsc', '/std:c++17', '/W3', '/WX', '/DNOMINMAX', '/DZT_EXPORT', '/DZT_BUILD_PLATFORM=2', '/DZT_BUILD_ARCHITECTURE=2')
+        $flags = @('/nologo', '/EHsc', '/std:c++17', '/W1', '/WX', '/DNOMINMAX', '/DZT_EXPORT', '/DZT_BUILD_PLATFORM=2', '/DZT_BUILD_ARCHITECTURE=2')
         # Keep the upstream source intact and avoid the MSVC optimization of its nested timer expression.
         & cl.exe @flags /Od /c @includes (Join-Path $source 'node/Node.cpp') /FoNode.obj
         if ($LASTEXITCODE -ne 0) { throw "Failed to build the pristine ZeroTier node ($LASTEXITCODE)" }

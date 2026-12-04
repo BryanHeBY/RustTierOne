@@ -106,6 +106,7 @@ fn main() {
         // target crate select linkage and the final linker locate its C++ library.
         let declaration = if android.is_some() && cpp == "c++_static" {
             r#"#[link(name = "c++_static", kind = "static", modifiers = "-bundle")]
+unsafe extern "C" {}
 #[link(name = "c++abi", kind = "static", modifiers = "-bundle")]
 unsafe extern "C" {}"#
                 .to_owned()

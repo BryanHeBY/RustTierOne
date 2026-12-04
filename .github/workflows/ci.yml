@@ -133,7 +133,8 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     env:
-      CXXFLAGS_x86_64_pc_windows_msvc: /W3 /WX
+      # The pinned native baseline has signedness, narrowing and unused-label warnings at level 3.
+      CXXFLAGS_x86_64_pc_windows_msvc: /W3 /WX /wd4018 /wd4102 /wd4244
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
