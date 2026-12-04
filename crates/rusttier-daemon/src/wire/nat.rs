@@ -33,10 +33,10 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 const PERMANENT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
 const UNCONFIRMED_WINDOW: Duration = Duration::from_secs(60);
 const MAX_JOURNAL_BYTES: u64 = 128 * 1024;
-// Keep a registration slot even when the previous journal is full. A slow
-// gateway may take several scans to establish ownership, and a partial sweep
-// must never be used to discard records that were simply not seen.
-const MAX_GATEWAY_REQUESTS: usize = 64 + 1;
+// A full history can still register a new port. Re-registering a known port
+// after an address change shares its slot until the gateway confirms success.
+const MAX_GATEWAY_PORTS: usize = 64 + 1;
+const MAX_GATEWAY_REQUESTS: usize = MAX_GATEWAY_PORTS * 2;
 const MAX_JOURNAL_REQUESTS: usize = 256;
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_PORT_CANDIDATES: u16 = 60;
@@ -312,12 +312,14 @@ impl PermanentMapping {
     }
 
     fn same_request(&self, other: &Self) -> bool {
+        self.same_port(other) && self.local == other.local && self.description == other.description
+    }
+
+    fn same_port(&self, other: &Self) -> bool {
         self.gateway == other.gateway
             && self.control == other.control
             && self.service == other.service
-            && self.local == other.local
             && self.external == other.external
-            && self.description == other.description
     }
 
     fn may_still_commit(&self) -> bool {
@@ -503,12 +505,13 @@ impl Journal {
                 ))
             })
         };
-        if pending
-            .iter()
-            .filter(|entry| matches_gateway(entry))
-            .count()
-            > MAX_GATEWAY_REQUESTS
-        {
+        let mut ports = HashSet::new();
+        let mut count = 0;
+        for entry in pending.iter().filter(|entry| matches_gateway(entry)) {
+            ports.insert(entry.external);
+            count += 1;
+        }
+        if count > MAX_GATEWAY_REQUESTS || ports.len() > MAX_GATEWAY_PORTS {
             return Err(io::Error::other(
                 "too many unconfirmed permanent UPnP mappings for this gateway",
             ));
@@ -574,6 +577,24 @@ impl Journal {
         {
             eprintln!("rusttier-one could not update the UPnP recovery journal: {error}");
         }
+    }
+
+    async fn record(&mut self, mapping: &PermanentMapping) -> io::Result<()> {
+        self.change(|pending| {
+            pending.retain(|entry| !entry.same_request(mapping));
+            pending.push(mapping.clone());
+        })
+        .await
+    }
+
+    async fn confirm(&mut self, mapping: &PermanentMapping) -> io::Result<()> {
+        self.change(|pending| {
+            // One wildcard UDP mapping can occupy this IGD port.
+            // Success supersedes historical addresses for that port.
+            pending.retain(|entry| !entry.same_port(mapping));
+            pending.push(mapping.clone());
+        })
+        .await
     }
 }
 
@@ -771,13 +792,7 @@ async fn add_permanent(
             .checked_add(offset)
             .unwrap_or(1024 + offset);
         let mut mapping = PermanentMapping::new(gateway, target.local, external, description);
-        if let Err(error) = journal
-            .change(|pending| {
-                pending.retain(|entry| !entry.same_request(&mapping));
-                pending.push(mapping.clone());
-            })
-            .await
-        {
+        if let Err(error) = journal.record(&mapping).await {
             eprintln!("rusttier-one could not record the permanent UPnP request: {error}");
             return None;
         }
@@ -795,17 +810,7 @@ async fn add_permanent(
         {
             Ok(()) => {
                 mapping.confirmed = true;
-                if let Err(error) = journal
-                    .change(|pending| {
-                        if let Some(entry) = pending
-                            .iter_mut()
-                            .find(|entry| entry.same_request(&mapping))
-                        {
-                            *entry = mapping.clone();
-                        }
-                    })
-                    .await
-                {
+                if let Err(error) = journal.confirm(&mapping).await {
                     eprintln!(
                         "rusttier-one could not confirm the permanent mapping in its recovery journal: {error}"
                     );
@@ -1133,6 +1138,66 @@ mod tests {
         assert!(endpoint.valid());
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(!endpoint.valid());
+    }
+
+    #[tokio::test]
+    async fn a_full_journal_can_confirm_repeated_address_changes_on_the_same_port() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("upnp.json");
+        let gateway = Gateway {
+            addr: "192.0.2.1:80".parse().unwrap(),
+            root_url: String::new(),
+            control_url: "/control".into(),
+            control_schema_url: String::new(),
+            control_schema: Default::default(),
+            service_type: "urn:schemas-upnp-org:service:WANIPConnection:1".into(),
+            provider: Tokio,
+        };
+        let mut journal = Journal::load(path.clone()).await;
+        journal.select_gateway(&gateway).await.unwrap();
+        let stale: Vec<_> = (10000..10064)
+            .map(|port| {
+                PermanentMapping::new(&gateway, "10.0.0.1:9993".parse().unwrap(), port, "test")
+            })
+            .collect();
+        journal
+            .change(|pending| pending.extend(stale.clone()))
+            .await
+            .unwrap();
+        for host in 2..7 {
+            let mut journal = Journal::load(path.clone()).await;
+            journal.select_gateway(&gateway).await.unwrap();
+            let mut mapping = PermanentMapping::new(
+                &gateway,
+                SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, host), 9993),
+                9993,
+                "test",
+            );
+            journal.record(&mapping).await.unwrap();
+            assert_eq!(
+                journal
+                    .pending()
+                    .filter(|saved| saved.same_port(&mapping))
+                    .count(),
+                if host == 2 { 1 } else { 2 }
+            );
+
+            // The confirmed replacement must survive reopening the journal.
+            mapping.confirmed = true;
+            journal.confirm(&mapping).await.unwrap();
+            assert!(
+                stale
+                    .iter()
+                    .all(|entry| journal.pending().any(|saved| saved == entry))
+            );
+            assert_eq!(
+                journal
+                    .pending()
+                    .filter(|saved| saved.same_port(&mapping))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

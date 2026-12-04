@@ -52,6 +52,8 @@ impl OutgoingPacket {
     /// Send through a socket selected by the host, applying the requested TTL or hop
     /// limit to this datagram. The host is responsible for choosing the socket.
     /// On Apple targets, use this method for all writes on the selected IPv4 socket.
+    /// With an IPv4-mapped destination on Darwin, the socket default is used if
+    /// Darwin rejects IPv4 TTL options on the dual-stack socket.
     pub async fn send_udp(&self, socket: &UdpSocket) -> io::Result<()> {
         #[cfg(target_vendor = "apple")]
         let size = apple::send(socket, self.remote, &self.payload, self.ttl.min(255) as u8).await?;

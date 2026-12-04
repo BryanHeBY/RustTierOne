@@ -1030,9 +1030,16 @@ void Bond::sendQOS_MEASUREMENT(void* tPtr, int pathIdx, int64_t localSocket, con
 {
 	auto& path = _paths[pathIdx];
 	auto& samples = path.qosStatsIn;
+	path.qosBatchPending = ! samples.empty();
 	const auto budget = atAddress ? RR->topology->getOutboundPathMtu(atAddress, path.p ? path.p->mtu() : 0) : ZT_QOS_MAX_PACKET_SIZE;
 	constexpr auto sampleSize = sizeof(uint64_t) + sizeof(uint16_t);
-	while (! samples.empty()) {
+	const auto quietInterval = std::max<uint64_t>(_qosSendInterval, ZT_BOND_FAILOVER_DEFAULT_INTERVAL * 2) / ZT_MAX_PEER_NETWORK_PATHS + ZT_CORE_TIMER_TASK_GRANULARITY;
+	if ((uint64_t)now > _lastQoSPageSent && ((uint64_t)now - _lastQoSPageSent) > quietInterval) {
+		_qosPagesSent = 0;
+	}
+	// The receive gate is shared across this peer's paths. Give each link a
+	// small turn, and retain unsubmitted samples for future background passes.
+	for (unsigned int page = 0; page < 2 && _qosPagesSent < (ZT_MAX_PEER_NETWORK_PATHS * 2 - 1) && ! samples.empty(); ++page) {
 		Packet outp(_peer->_id.address(), RR->identity.address(), Packet::VERB_QOS_MEASUREMENT);
 		if (budget < outp.size() + sampleSize) {
 			return;
@@ -1046,6 +1053,8 @@ void Bond::sendQOS_MEASUREMENT(void* tPtr, int pathIdx, int64_t localSocket, con
 			outp.append(&end->first, sizeof(end->first));
 			outp.append(&holdingTime, sizeof(holdingTime));
 		}
+		++_qosPagesSent;
+		_lastQoSPageSent = now;
 		if (atAddress) {
 			outp.armor(_peer->key(), true, false, _peer->aesKeysIfSupported(), _peer->identity());
 			Metrics::pkt_qos_out++;
@@ -1061,6 +1070,7 @@ void Bond::sendQOS_MEASUREMENT(void* tPtr, int pathIdx, int64_t localSocket, con
 		path.lastQoSMeasurement = now;
 		_overheadBytes += outp.size();
 	}
+	path.qosBatchPending = ! samples.empty();
 }
 
 void Bond::processBackgroundBondTasks(void* tPtr, int64_t now)

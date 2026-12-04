@@ -214,14 +214,16 @@ void Peer::received(
 		const int64_t sinceLastPush = now - _lastDirectPathPushSent;
 		bool lowBandwidth = RR->node->lowBandwidthModeEnabled();
 		int timerScale = lowBandwidth ? 16 : 1;
-		if (sinceLastPush >= ((hops == 0) ? ZT_DIRECT_PATH_PUSH_INTERVAL_HAVEPATH * timerScale : ZT_DIRECT_PATH_PUSH_INTERVAL)) {
+		const int64_t interval = (hops == 0 && ! _nextDirectPathPushAddress) ? ZT_DIRECT_PATH_PUSH_INTERVAL_HAVEPATH * timerScale : ZT_DIRECT_PATH_PUSH_INTERVAL;
+		// The peer gates consecutive pages until it has observed a quiet interval.
+		if (sinceLastPush >= interval && sinceLastPush > ZT_PUSH_DIRECT_PATHS_CUTOFF_TIME) {
 			_lastDirectPathPushSent = now;
 			std::vector<InetAddress> pathsToPush(RR->node->directPaths());
 			std::vector<InetAddress> ma = RR->sa->whoami();
 			pathsToPush.insert(pathsToPush.end(), ma.begin(), ma.end());
 			const auto budget = std::min(1200U, RR->topology->getOutboundPathMtu(path->address(), path->mtu()));
-			auto address = pathsToPush.begin();
-			while (address != pathsToPush.end()) {
+			auto address = pathsToPush.begin() + (_nextDirectPathPushAddress < pathsToPush.size() ? _nextDirectPathPushAddress : 0);
+			for (unsigned int page = 1; page < ZT_PUSH_DIRECT_PATHS_CUTOFF_LIMIT && address != pathsToPush.end(); ++page) {
 				Packet outp(_id.address(), RR->identity.address(), Packet::VERB_PUSH_DIRECT_PATHS);
 				outp.addSize(sizeof(uint16_t));
 				uint16_t count = 0;
@@ -233,6 +235,11 @@ void Peer::received(
 					}
 					const unsigned int ipSize = ipv4 ? 4 : 16;
 					if (outp.size() + 7 + ipSize > budget) {
+						if (! count) {
+							// This address cannot fit even in an empty page on this path.
+							++address;
+							continue;
+						}
 						break;
 					}
 					outp.append((uint8_t)0);   // flags
@@ -253,6 +260,7 @@ void Peer::received(
 				Metrics::pkt_push_direct_paths_out++;   // attempt submitted to the path
 				path->send(RR, tPtr, outp.data(), outp.size(), now);
 			}
+			_nextDirectPathPushAddress = address == pathsToPush.end() ? 0 : (size_t)(address - pathsToPush.begin());
 		}
 	}
 }

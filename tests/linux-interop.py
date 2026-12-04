@@ -2359,6 +2359,23 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
             raise RuntimeError("the bounded registration lost records without proving absence")
         if any(igd_mappings.get(port) != entry for port, entry in {**foreign_entries, extra_port: extra}.items()):
             raise RuntimeError("a slow recovery scan removed another owner's mapping")
+        current_local = "10.249.20.3"
+        for new_local in ("10.249.20.4", "10.249.20.5", "10.249.20.3"):
+            rust.process.kill()
+            rust.process.wait(timeout=5)
+            igd_mappings.pop(public_port, None)  # The router lost the old lease.
+            run(*rust.prefix, "ip", "addr", "del", current_local + "/24", "dev", "node-rust")
+            run(*rust.prefix, "ip", "addr", "add", new_local + "/24", "dev", "node-rust")
+            run(*rust.prefix, "ip", "route", "replace", "default", "via", "10.249.20.1", "dev", "node-rust")
+            rust.start(cleanup, args.rusttier_one)
+            until(f"permanent mapping at {new_local} with 65 saved records", mapped, seconds=20)
+            saved = json.loads(journal_path.read_bytes())
+            current = [entry for entry in saved if entry["external"] == public_port]
+            if len(saved) != 65 or len(current) != 1 or current[0]["local"] != f"{new_local}:{tertiary}":
+                raise RuntimeError("the new lease did not supersede only the old address for its port")
+            if any(igd_mappings.get(port) != entry for port, entry in {**foreign_entries, extra_port: extra}.items()):
+                raise RuntimeError("repeated recovery removed another owner's mapping")
+            current_local = new_local
         slow_queries.clear()
         stop(rust.process)
         igd_mappings.clear()

@@ -703,6 +703,7 @@ class Peer {
 	int64_t _lastNontrivialReceive;	  // frames, things like netconf, etc.
 	int64_t _lastTriedMemorizedPath;
 	int64_t _lastDirectPathPushSent;
+	size_t _nextDirectPathPushAddress = 0;
 	int64_t _lastDirectPathPushReceive;
 	int64_t _lastCredentialRequestSent;
 	int64_t _lastWhoisRequestReceived;

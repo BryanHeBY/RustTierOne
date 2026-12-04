@@ -47,6 +47,7 @@ pub(super) async fn send(
 
     let address = SockAddr::from(remote);
     let socket_ref = SockRef::from(socket);
+    let mapped = remote.is_ipv6();
     socket
         .async_io(Interest::WRITABLE, || {
             let _send = IPV4_SEND
@@ -55,8 +56,18 @@ pub(super) async fn send(
             if ttl == 0 {
                 return socket_ref.send_to(payload, &address);
             }
-            let previous = socket_ref.ttl_v4()?;
-            socket_ref.set_ttl_v4(u32::from(ttl))?;
+            let previous = match socket_ref.ttl_v4().and_then(|previous| {
+                socket_ref.set_ttl_v4(u32::from(ttl))?;
+                Ok(previous)
+            }) {
+                Ok(previous) => previous,
+                // Some Darwin releases only expose IPv6 socket options on a
+                // dual-stack socket, even for an IPv4-mapped destination.
+                Err(error) if mapped && super::ttl_is_unsupported(&error) => {
+                    return socket_ref.send_to(payload, &address);
+                }
+                Err(error) => return Err(error),
+            };
             let result = socket_ref.send_to(payload, &address);
             socket_ref.set_ttl_v4(previous)?;
             result
@@ -76,8 +87,24 @@ mod tests {
 
     #[tokio::test]
     async fn applies_ipv4_ttl_and_ipv6_hop_limit_without_changing_defaults() {
-        for bind in ["127.0.0.1:0", "[::1]:0"] {
-            let sender = UdpTransport(UdpSocket::bind(bind).await.unwrap());
+        for (bind, mapped) in [
+            ("127.0.0.1:0", false),
+            ("[::1]:0", false),
+            ("127.0.0.1:0", true),
+        ] {
+            let sender = if mapped {
+                let socket =
+                    socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)
+                        .unwrap();
+                socket.set_only_v6(false).unwrap();
+                socket.set_nonblocking(true).unwrap();
+                socket
+                    .bind(&SockAddr::from("[::]:0".parse::<SocketAddr>().unwrap()))
+                    .unwrap();
+                UdpTransport(UdpSocket::from_std(socket.into()).unwrap())
+            } else {
+                UdpTransport(UdpSocket::bind(bind).await.unwrap())
+            };
             let receiver = UdpSocket::bind(bind).await.unwrap();
             let remote = receiver.local_addr().unwrap();
             let (level, option, message) = if remote.is_ipv4() {
@@ -101,6 +128,19 @@ mod tests {
                 )
             };
             assert_eq!(result, 0, "{}", io::Error::last_os_error());
+            let supports_override = !mapped || {
+                let socket = SockRef::from(&sender.0);
+                socket
+                    .ttl_v4()
+                    .and_then(|ttl| socket.set_ttl_v4(ttl))
+                    .is_ok()
+            };
+            let remote = match remote {
+                SocketAddr::V4(address) if mapped => {
+                    SocketAddr::new(address.ip().to_ipv6_mapped().into(), address.port())
+                }
+                address => address,
+            };
 
             let transmitted_limit = async |ttl| {
                 sender
@@ -149,9 +189,15 @@ mod tests {
             };
 
             let default = transmitted_limit(0).await;
-            assert_eq!(transmitted_limit(2).await, 2);
+            assert_eq!(
+                transmitted_limit(2).await,
+                if supports_override { 2 } else { default }
+            );
             assert_eq!(transmitted_limit(0).await, default);
-            assert_eq!(transmitted_limit(300).await, 255);
+            assert_eq!(
+                transmitted_limit(300).await,
+                if supports_override { 255 } else { default }
+            );
             assert_eq!(transmitted_limit(0).await, default);
         }
     }

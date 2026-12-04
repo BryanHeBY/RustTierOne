@@ -691,7 +691,7 @@ void pathPushMetricsCountOneAttemptPerWireCallback()
 	ZT_Node* raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
 	auto* node = reinterpret_cast<Node*>(raw);
-	const int64_t now = 2 * ZT_DIRECT_PATH_PUSH_INTERVAL;
+	const int64_t now = 2 * (ZT_PUSH_DIRECT_PATHS_CUTOFF_TIME + 1);
 	volatile int64_t deadline = 0;
 	assert(ZT_Node_processBackgroundTasks(raw, nullptr, now, &deadline) == ZT_RESULT_OK);
 	const InetAddress local("192.0.2.8/9993");
@@ -709,7 +709,8 @@ void pathPushMetricsCountOneAttemptPerWireCallback()
 	Identity remote;
 	remote.generate();
 	{
-		Peer peer(node->RR, node->RR->identity, remote);
+		SharedPtr<Peer> sender(new Peer(node->RR, node->RR->identity, remote));
+		Peer& peer = *sender;
 		const auto path = node->RR->topology->getPath(1, InetAddress("192.0.2.9/9993"));
 		for (int sendResult : { 0, -1 }) {
 			host.wireResult = sendResult;
@@ -730,6 +731,109 @@ void pathPushMetricsCountOneAttemptPerWireCallback()
 			assert(count > 1 && advertised == 49);
 			assert(Metrics::pkt_push_direct_paths_out.value() - before == count);
 		}
+		host.wireResult = 0;
+		const auto socketInfo = [](void*, uint64_t, char name[ZT_MAX_PHYSIFNAME], uint16_t* port) {
+			strcpy(name, "link-a");
+			*port = 9993;
+			return 1;
+		};
+		assert(ZT_RustTier_setBondingPolicy(raw, ZT_BOND_POLICY_BALANCE_AWARE, socketInfo) == ZT_RESULT_OK);
+		Bond link(node->RR, ZT_BOND_POLICY_BALANCE_AWARE, sender);
+		link.nominatePathToBond(path, node->now());
+		assert(link.setMtuByTuple(68, "link-a", path->address()));
+		Peer receiver(node->RR, node->RR->identity, remote);
+		std::set<uint16_t> ports;
+		// Give each candidate a distinct port so the receiver can check coverage.
+		ZT_Node_clearLocalInterfaceAddresses(raw);
+		for (unsigned int index = 0; index < 24; ++index) {
+			const auto text = std::string("2001:db8:2::") + std::to_string(index + 1) + "/" + std::to_string(6000 + index);
+			const InetAddress endpoint(text.c_str());
+			assert(ZT_Node_addLocalInterfaceAddress(raw, &endpoint));
+		}
+		for (unsigned int round = 0; round < 10 && ports.size() < 24; ++round) {
+			assert(ZT_Node_processBackgroundTasks(raw, nullptr, node->now() + ZT_PUSH_DIRECT_PATHS_CUTOFF_TIME + 1, &deadline) == ZT_RESULT_OK);
+			host.wire.clear();
+			peer.received(nullptr, path, 1, 1, 0, Packet::VERB_ECHO, 0, Packet::VERB_NOP, true, 0, ZT_QOS_NO_FLOW);
+			unsigned int page = 0;
+			for (const auto& bytes : host.wire) {
+				Packet packet(bytes.data(), bytes.size());
+				if (! packet.dearmor(peer.key(), nullptr, remote) || packet.verb() != Packet::VERB_PUSH_DIRECT_PATHS) {
+					continue;
+				}
+				assert(bytes.size() <= 68 && packet.uncompress());
+				assert(packet.at<uint16_t>(ZT_PACKET_IDX_PAYLOAD) == 1);
+				if (++page == 1 && round == 0) {
+					continue;   // The first page was lost on the link.
+				}
+				assert(receiver.rateGatePushDirectPaths(node->now()));
+				ports.insert(packet.at<uint16_t>(ZT_PACKET_IDX_PAYLOAD + 2 + 5 + 16));
+			}
+			assert(page && page < ZT_PUSH_DIRECT_PATHS_CUTOFF_LIMIT);
+		}
+		assert(ports.size() == 24);
+	}
+	ZT_Node_delete(raw);
+}
+
+void qosPagesShareThePeersReceiveBudget()
+{
+	using namespace ZeroTier;
+	Host host;
+	host.captureWire = true;
+	ZT_Node* raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto* node = reinterpret_cast<Node*>(raw);
+	const auto socketInfo = [](void*, uint64_t socket, char name[ZT_MAX_PHYSIFNAME], uint16_t* port) {
+		strcpy(name, socket == 1 ? "link-a" : "link-b");
+		*port = 9993;
+		return 1;
+	};
+	assert(ZT_RustTier_setBondingPolicy(raw, ZT_BOND_POLICY_BALANCE_AWARE, socketInfo) == ZT_RESULT_OK);
+	ZT_RustTier_PhysicalPath limits[2]{};
+	limits[0].network = InetAddress("192.0.2.9/32");
+	limits[1].network = InetAddress("192.0.2.10/32");
+	limits[0].configuration.mtu = limits[1].configuration.mtu = 68;
+	ZT_Node_Config options{};
+	assert(ZT_RustTier_configureLocal(raw, &options, limits, 2) == ZT_RESULT_OK);
+	Identity remote;
+	remote.generate();
+	{
+		SharedPtr<Peer> peer(new Peer(node->RR, node->RR->identity, remote));
+		Bond sender(node->RR, ZT_BOND_POLICY_BALANCE_AWARE, peer);
+		Bond receiver(node->RR, ZT_BOND_POLICY_BALANCE_AWARE, peer);
+		SharedPtr<Path> paths[2] = {
+			node->RR->topology->getPath(1, InetAddress("192.0.2.9/9993")),
+			node->RR->topology->getPath(2, InetAddress("192.0.2.10/9993")),
+		};
+		const auto start = int64_t{100000};
+		for (unsigned int i = 0; i < 2; ++i) {
+			sender.nominatePathToBond(paths[i], start);
+			assert(sender.setMtuByTuple(68, i == 0 ? "link-a" : "link-b", paths[i]->address()));
+			for (unsigned int n = 0; n < 420; ++n) {
+				sender.recordIncomingPacket(paths[i], 1 + uint64_t{i * 420 + n} * 8, 100, Packet::VERB_FRAME, ZT_QOS_NO_FLOW, start, 0);
+			}
+		}
+		std::set<uint64_t> received;
+		bool paused = false;
+		for (auto now = start; now < start + 15000 && received.size() < 840; now += 60) {
+			host.wire.clear();
+			for (unsigned int i = 0; i < 2; ++i) {
+				sender.sendQOS_MEASUREMENT(nullptr, i, paths[i]->localSocket(), paths[i]->address(), now);
+			}
+			paused |= host.wire.empty();
+			for (const auto& bytes : host.wire) {
+				assert(bytes.size() <= 68 && receiver.rateGateQoS(now, paths[0]));
+				Packet packet(bytes.data(), bytes.size());
+				assert(packet.dearmor(peer->key(), nullptr, remote) && packet.verb() == Packet::VERB_QOS_MEASUREMENT);
+				assert(packet.payloadLength() % 10 == 0);
+				for (unsigned int offset = 0; offset < packet.payloadLength(); offset += 10) {
+					uint64_t id = 0;
+					memcpy(&id, packet.field(ZT_PACKET_IDX_PAYLOAD + offset, sizeof(id)), sizeof(id));
+					assert(received.insert(id).second);
+				}
+			}
+		}
+		assert(paused && received.size() == 840);
 	}
 	ZT_Node_delete(raw);
 }
@@ -863,6 +967,7 @@ int main()
 	helloPagingCoversEachPathAndUsesTheBondBudget();
 	ipv4FragmentsShareAFlowWithoutReadingTransportPorts();
 	pathPushMetricsCountOneAttemptPerWireCallback();
+	qosPagesShareThePeersReceiveBudget();
 	credentialMetricsCountOnlyLogicalSubmissions();
 	redirectAndReprobePreserveReceiveHistory();
 	networkMetricsFollowTheLastActiveMember();

@@ -1309,7 +1309,7 @@ class Bond {
 		 */
 		inline bool needsToSendQoS(int64_t now, uint64_t qosSendInterval)
 		{
-			return ! qosStatsIn.empty() && (qosStatsIn.size() >= ZT_QOS_TABLE_SIZE || (now - lastQoSMeasurement) > qosSendInterval);
+			return ! qosStatsIn.empty() && (qosBatchPending || qosStatsIn.size() >= ZT_QOS_TABLE_SIZE || (now - lastQoSMeasurement) > qosSendInterval);
 		}
 
 		/**
@@ -1332,6 +1332,7 @@ class Bond {
 
 		std::map<uint64_t, uint64_t> qosStatsOut;	// id:egress_time
 		std::map<uint64_t, uint64_t> qosStatsIn;	// id:now
+		bool qosBatchPending = false;
 		std::map<uint64_t, uint64_t> ackStatsIn;	// id:now
 
 		RingBuffer<int, ZT_QOS_SHORTTERM_SAMPLE_WIN_SIZE> qosRecordSize;
@@ -1544,6 +1545,8 @@ class Bond {
 	uint16_t _qosCutoffCount;
 	uint16_t _ackCutoffCount;
 	uint64_t _lastQoSRateCheck;
+	uint64_t _lastQoSPageSent = 0;
+	unsigned int _qosPagesSent = 0;
 	uint64_t _lastAckRateCheck;
 	uint16_t _pathNegotiationCutoffCount;
 	uint64_t _lastPathNegotiationReceived;
