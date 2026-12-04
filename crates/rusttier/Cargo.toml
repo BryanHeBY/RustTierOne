@@ -8,6 +8,8 @@ repository.workspace = true
 publish = false
 
 [features]
+default = ["moon-endpoints"]
+moon-endpoints = []
 trace = ["rusttier-sys/trace"]
 
 [dependencies]

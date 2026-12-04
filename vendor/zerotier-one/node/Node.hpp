@@ -79,6 +79,8 @@ class Node : public NetworkController::Sender {
 	ZT_ResultCode multicastUnsubscribe(uint64_t nwid, uint64_t multicastGroup, unsigned long multicastAdi);
 	ZT_ResultCode orbit(void* tptr, uint64_t moonWorldId, uint64_t moonSeed);
 	ZT_ResultCode deorbit(void* tptr, uint64_t moonWorldId);
+	ZT_ResultCode replaceMoonEndpoints(const ZT_RustTier_MoonEndpoint* endpoints, size_t count);
+	ZT_ResultCode probeMoonEndpoint(const ZT_RustTier_MoonEndpoint& endpoint);
 	uint64_t address() const;
 	void status(ZT_NodeStatus* status) const;
 	ZT_PeerList* peers() const;

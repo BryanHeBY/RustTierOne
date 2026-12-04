@@ -508,7 +508,8 @@ void Peer::sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& a
 	if (atAddress) {
 		outp.armor(_key, false, extendedArmor, nullptr, _id);
 		RR->node->expectReplyTo(outp.packetId());
-		RR->node->putPacket(tPtr, (linkMtu || RR->node->lowBandwidthModeEnabled()) ? localSocket : -1, atAddress, outp.data(), outp.size());
+		const bool useSocket = localSocket >= ZT_RUSTTIER_FIRST_STREAM_SOCKET || linkMtu || RR->node->lowBandwidthModeEnabled();
+		RR->node->putPacket(tPtr, useSocket ? localSocket : -1, atAddress, outp.data(), outp.size());
 	}
 	else {
 		RR->node->expectReplyTo(outp.packetId());

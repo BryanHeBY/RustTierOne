@@ -162,6 +162,8 @@ pub(super) async fn run(
         metrics_options,
         transport_status.traffic.clone(),
     );
+    #[cfg(feature = "moon-endpoints")]
+    let (moon_endpoints, moon_changes) = watch::channel(live.moon_endpoints);
     let reload = reload::Reload {
         home: home.to_owned(),
         bind: options.bind,
@@ -173,6 +175,8 @@ pub(super) async fn run(
         metrics: metrics_enabled,
         bonding: live.bonding,
         management: management.clone(),
+        #[cfg(feature = "moon-endpoints")]
+        moon_endpoints,
     };
     let sso = sso::Sso::new(runtime.handle(), port, home)
         .inspect_err(|error| eprintln!("rusttier-one could not initialize OIDC: {error}"))
@@ -200,6 +204,8 @@ pub(super) async fn run(
     let (stop_reload, reload_shutdown) = oneshot::channel();
     let (stop_cache, cache_shutdown) = oneshot::channel();
     let reload_task = tokio::spawn(reload.run(reload_shutdown));
+    #[cfg(feature = "moon-endpoints")]
+    let moon_task = tokio::spawn(crate::moon_endpoints::run(runtime.handle(), moon_changes));
     let wire_task = tokio::spawn(interfaces.run(
         runtime.handle(),
         identity,
@@ -236,6 +242,11 @@ pub(super) async fn run(
     let _ = stop_cache.send(());
     let _ = stop_reload.send(());
     let _ = reload_task.await;
+    #[cfg(feature = "moon-endpoints")]
+    {
+        moon_task.abort();
+        let _ = moon_task.await;
+    }
     let _ = stop_metrics.send(());
     let _ = metrics_task.await;
     if let Some(task) = tap_task {

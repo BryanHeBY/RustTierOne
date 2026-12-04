@@ -19,6 +19,8 @@ test = false
 bench = false
 
 [features]
+default = ["moon-endpoints"]
+moon-endpoints = ["rusttier/moon-endpoints"]
 trace = ["rusttier/trace"]
 
 [dependencies]
@@ -45,7 +47,7 @@ regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 route_manager = { version = "0.2", features = ["async"] }
 rustix = { version = "1", features = ["fs", "thread"] }
-rusttier = { path = "../rusttier" }
+rusttier = { path = "../rusttier", default-features = false }
 rusttier-cli = { path = "../rusttier-cli" }
 rusttier-idtool = { path = "../rusttier-idtool" }
 rusttier-linux = { path = "../rusttier-linux" }

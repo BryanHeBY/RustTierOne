@@ -374,6 +374,71 @@ async fn exchanges_user_messages_with_the_native_client_without_joining_a_networ
     runtime.shutdown().await.unwrap();
 }
 
+#[cfg(feature = "moon-endpoints")]
+#[tokio::test]
+async fn probes_changed_moon_address_without_resigning_the_definition() {
+    use crate::ResolvedMoonEndpoint;
+
+    let rust_endpoint = "10.20.1.1:9993".parse().unwrap();
+    let previous = "10.20.1.2:9993".parse().unwrap();
+    let new = "10.20.1.3:19993".parse().unwrap();
+    let (to_native, native_inbound) = mpsc::channel(16);
+    let (to_rust, rust_inbound) = mpsc::channel(16);
+    let mut peer = NativePeer::start(rust_endpoint, to_rust);
+    let (root, definition) = peer.root(previous);
+    let world = root ^ (1 << 45);
+    let signer = WorldSigningKey::generate().unwrap();
+    let signed = sign_world(
+        WorldType::Moon,
+        world,
+        1,
+        &signer,
+        signer.public_key(),
+        &[definition],
+    )
+    .unwrap();
+    peer.orbit(world, signed.clone());
+
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = NodeRuntime::start(
+        DirectoryStateStore::open(directory.path()).unwrap(),
+        TestWire {
+            peer: new,
+            outbound: to_native,
+            inbound: Mutex::new(rust_inbound),
+        },
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let node = runtime.handle();
+    node.install_moon(world, signed).await.unwrap();
+    node.orbit(world, None).await.unwrap();
+    let updated = ResolvedMoonEndpoint::udp(world, root, new);
+    node.replace_moon_endpoints(vec![updated]).await.unwrap();
+    node.probe_moon_endpoint(updated).await.unwrap();
+
+    let verify = async {
+        loop {
+            if node.peer(root).await.unwrap().is_some_and(|peer| {
+                peer.paths
+                    .iter()
+                    .any(|path| path.remote == new && !path.expired)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let moon = node.moons().await.unwrap().pop().unwrap();
+        assert_eq!(moon.roots[0].stable_endpoints, [previous]);
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(5), verify) => result.unwrap(),
+        _ = peer.run(native_inbound) => panic!("native node stopped"),
+    }
+    runtime.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn delivers_native_rule_diagnostics_and_remote_traces() {
     let network = 0xabcde12345000006;

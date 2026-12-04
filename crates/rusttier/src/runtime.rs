@@ -371,6 +371,26 @@ impl NodeHandle {
             .await
     }
 
+    /// Replace endpoint candidates for installed Moons without changing their signed definitions.
+    #[cfg(feature = "moon-endpoints")]
+    pub async fn replace_moon_endpoints(
+        &self,
+        endpoints: Vec<crate::ResolvedMoonEndpoint>,
+    ) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::ReplaceMoonEndpoints(endpoints, reply))
+            .await
+    }
+
+    /// Request an authenticated probe on one of the installed Moon endpoint candidates.
+    #[cfg(feature = "moon-endpoints")]
+    pub async fn probe_moon_endpoint(
+        &self,
+        endpoint: crate::ResolvedMoonEndpoint,
+    ) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::ProbeMoonEndpoint(endpoint, reply))
+            .await
+    }
+
     /// Return the Moon definitions currently loaded by the core.
     pub async fn moons(&self) -> Result<Vec<Moon>, RuntimeError> {
         self.request(Command::Moons).await

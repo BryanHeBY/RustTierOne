@@ -34,6 +34,8 @@ mod ip;
 mod managed_ip;
 mod metrics;
 mod moon;
+#[cfg(feature = "moon-endpoints")]
+mod moon_endpoints;
 mod net;
 mod node;
 mod runtime;
@@ -56,6 +58,8 @@ pub use managed_ip::ManagedIpSchedule;
 pub use managed_ip::{ManagedIpPlan, ManagedIpRoute};
 pub use metrics::{TransportMetrics, export_metrics};
 pub use moon::{Moon, MoonRoot, WORLD_KEY_SIZE, WorldSigningKey, WorldType, moon_id, sign_world};
+#[cfg(feature = "moon-endpoints")]
+pub use moon_endpoints::{MoonEndpoint, MoonEndpointHost, MoonTransport, ResolvedMoonEndpoint};
 pub use net::{
     AddressScope, MAX_PHYSICAL_PATHS, PhysicalPathConfig, address_scope, is_global_underlay_address,
 };

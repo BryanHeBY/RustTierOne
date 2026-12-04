@@ -10,6 +10,8 @@ mod jsonp;
 mod lifecycle;
 mod management;
 mod metrics;
+#[cfg(feature = "moon-endpoints")]
+mod moon_endpoints;
 mod peer_cache;
 mod policy;
 mod privileges;

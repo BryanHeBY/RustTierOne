@@ -50,6 +50,8 @@ struct VirtualPeer {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
+    #[cfg(feature = "moon-endpoints")]
+    pub moon_endpoints: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     #[serde(deserialize_with = "deserialize_optional_number")]
     pub primary_port: Option<u16>,
     #[serde(deserialize_with = "deserialize_managed_route_protocol")]

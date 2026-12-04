@@ -1998,6 +1998,23 @@ typedef int (*ZT_MoonSnapshotFunction)(void* user, const ZT_MoonSnapshot* snapsh
 
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, ZT_MoonSnapshotFunction visitor);
 
+/** An additional endpoint for a root of a locally loaded Moon. */
+typedef struct {
+	uint64_t world;
+	uint64_t root;
+	int64_t socket; /* -1 selects UDP; other values identify a host-managed stream. */
+	struct sockaddr_storage address;
+} ZT_RustTier_MoonEndpoint;
+
+#define ZT_RUSTTIER_MAX_MOON_ENDPOINTS 256
+#define ZT_RUSTTIER_FIRST_STREAM_SOCKET INT64_C(4611686018427387904)
+
+/** Replace the host's resolved Moon endpoint candidates. */
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_replaceMoonEndpoints(ZT_Node* node, const ZT_RustTier_MoonEndpoint* endpoints, size_t count);
+
+/** Probe a locally configured Moon endpoint on its assigned transport. */
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_probeMoonEndpoint(ZT_Node* node, const ZT_RustTier_MoonEndpoint* endpoint);
+
 /** Discover the current planet and the public endpoints observed by peers. */
 typedef struct {
 	uint64_t planetWorldId;

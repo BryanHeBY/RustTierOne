@@ -394,6 +394,33 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    /// Replace the resolved endpoint candidates for locally installed Moons.
+    #[cfg(feature = "moon-endpoints")]
+    pub fn replace_moon_endpoints(
+        &mut self,
+        endpoints: &[crate::ResolvedMoonEndpoint],
+    ) -> Result<(), Error> {
+        let endpoints: Vec<_> = endpoints.iter().map(|endpoint| endpoint.native()).collect();
+        self.call(|node| {
+            // SAFETY: The native node and borrowed endpoints remain alive for the call.
+            unsafe {
+                ffi::ZT_RustTier_replaceMoonEndpoints(node, endpoints.as_ptr(), endpoints.len())
+            }
+        })
+    }
+
+    /// Probe a candidate on its configured transport using the existing Moon identity.
+    #[cfg(feature = "moon-endpoints")]
+    pub fn probe_moon_endpoint(
+        &mut self,
+        endpoint: crate::ResolvedMoonEndpoint,
+    ) -> Result<(), Error> {
+        self.call(|node| {
+            // SAFETY: Both the node and the C representation are live on this thread.
+            unsafe { ffi::ZT_RustTier_probeMoonEndpoint(node, &endpoint.native()) }
+        })
+    }
+
     /// Remove a Moon and its persisted definition.
     pub fn deorbit(&mut self, world: u64) -> Result<(), Error> {
         self.call(|node| {

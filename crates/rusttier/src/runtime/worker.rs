@@ -59,6 +59,10 @@ pub(super) enum Command {
     Moons(Reply<Vec<Moon>>),
     InstallMoon(u64, Vec<u8>, Reply<()>),
     Orbit(u64, Option<u64>, Reply<()>),
+    #[cfg(feature = "moon-endpoints")]
+    ReplaceMoonEndpoints(Vec<crate::ResolvedMoonEndpoint>, Reply<()>),
+    #[cfg(feature = "moon-endpoints")]
+    ProbeMoonEndpoint(crate::ResolvedMoonEndpoint, Reply<()>),
     Deorbit(u64, Reply<()>),
     OpenPort(u64, Reply<PortChannels>),
     Multicast(u64, Option<Arc<PortToken>>, [u8; 6], u32, bool, Reply<()>),
@@ -397,6 +401,14 @@ fn handle_command(
         }
         Command::Orbit(world, seed, reply) => {
             let _ = reply.send(node.orbit(world, seed).map_err(Into::into));
+        }
+        #[cfg(feature = "moon-endpoints")]
+        Command::ReplaceMoonEndpoints(endpoints, reply) => {
+            let _ = reply.send(node.replace_moon_endpoints(&endpoints).map_err(Into::into));
+        }
+        #[cfg(feature = "moon-endpoints")]
+        Command::ProbeMoonEndpoint(endpoint, reply) => {
+            let _ = reply.send(node.probe_moon_endpoint(endpoint).map_err(Into::into));
         }
         Command::Moons(reply) => {
             let _ = reply.send(node.moons().map_err(Into::into));

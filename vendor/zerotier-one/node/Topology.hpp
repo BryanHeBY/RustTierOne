@@ -159,7 +159,10 @@ class Topology {
 	 * @param ipaddr IP address
 	 * @return True if this ZT/IP pair should not be allowed to be used
 	 */
-	bool isProhibitedEndpoint(const Address& ztaddr, const InetAddress& ipaddr) const;
+	bool isProhibitedEndpoint(const Address& ztaddr, const InetAddress& ipaddr, int64_t socket) const;
+
+	void replaceMoonEndpoints(const ZT_RustTier_MoonEndpoint* endpoints, size_t count);
+	bool hasMoonEndpoint(uint64_t world, const Address& root, const InetAddress& address, int64_t socket) const;
 
 	/**
 	 * Gets upstreams to contact and their stable endpoints (if known)
@@ -456,6 +459,14 @@ class Topology {
 	void _memoizeUpstreams(void* tPtr);
 	void _memoizeMoonAdvertisements();
 	void _savePeer(void* tPtr, const SharedPtr<Peer>& peer);
+	bool _hasMoonRoot(uint64_t world, const Address& root) const;
+
+	struct MoonEndpoint {
+		uint64_t world;
+		Address root;
+		InetAddress address;
+		int64_t socket;
+	};
 
 	const RuntimeEnvironment* const RR;
 
@@ -470,6 +481,7 @@ class Topology {
 
 	World _planet;
 	std::vector<World> _moons;
+	std::vector<MoonEndpoint> _moonEndpoints;
 	std::vector<std::pair<uint64_t, Address> > _moonSeeds;
 	std::shared_ptr<const std::vector<MoonAdvertisement>> _moonAdvertisements = std::make_shared<const std::vector<MoonAdvertisement>>();
 	std::vector<Address> _upstreamAddresses;

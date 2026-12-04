@@ -214,13 +214,53 @@ ZT_PeerRole Topology::role(const Address& ztaddr) const
 	return ZT_PEER_ROLE_LEAF;
 }
 
-bool Topology::isProhibitedEndpoint(const Address& ztaddr, const InetAddress& ipaddr) const
+bool Topology::_hasMoonRoot(uint64_t world, const Address& root) const
+{
+	for (const World& moon : _moons) {
+		if (moon.id() == world) {
+			for (const World::Root& entry : moon.roots()) {
+				if (entry.identity.address() == root) {
+					return true;
+				}
+			}
+			return false;
+		}
+	}
+	return false;
+}
+
+void Topology::replaceMoonEndpoints(const ZT_RustTier_MoonEndpoint* endpoints, size_t count)
+{
+	std::vector<MoonEndpoint> next;
+	next.reserve(count);
+	for (size_t i = 0; i < count; ++i) {
+		const ZT_RustTier_MoonEndpoint& e = endpoints[i];
+		next.push_back({ e.world, Address(e.root), InetAddress(&e.address), e.socket });
+	}
+	Mutex::Lock lock(_upstreams_m);
+	_moonEndpoints.swap(next);
+}
+
+bool Topology::hasMoonEndpoint(uint64_t world, const Address& root, const InetAddress& address, int64_t socket) const
+{
+	Mutex::Lock lock(_upstreams_m);
+	return _hasMoonRoot(world, root) && std::any_of(_moonEndpoints.begin(), _moonEndpoints.end(), [&](const MoonEndpoint& e) {
+		return e.world == world && e.root == root && e.address == address && e.socket == socket;
+	});
+}
+
+bool Topology::isProhibitedEndpoint(const Address& ztaddr, const InetAddress& ipaddr, int64_t socket) const
 {
 	Mutex::Lock _l(_upstreams_m);
 
 	// For roots the only permitted addresses are those defined. This adds just a little
 	// bit of extra security against spoofing, replaying, etc.
 	if (std::find(_upstreamAddresses.begin(), _upstreamAddresses.end(), ztaddr) != _upstreamAddresses.end()) {
+		for (const MoonEndpoint& e : _moonEndpoints) {
+			if (e.root == ztaddr && e.address == ipaddr && (e.socket == -1 || e.socket == socket) && _hasMoonRoot(e.world, e.root)) {
+				return false;
+			}
+		}
 		for (std::vector<World::Root>::const_iterator r(_planet.roots().begin()); r != _planet.roots().end(); ++r) {
 			if (r->identity.address() == ztaddr) {
 				if (r->stableEndpoints.empty()) {
@@ -277,6 +317,14 @@ void Topology::getRootsToContact(Hashtable<Address, std::vector<InetAddress> >& 
 						ips.push_back(*j);
 					}
 				}
+			}
+		}
+	}
+	for (const MoonEndpoint& e : _moonEndpoints) {
+		if (e.socket == -1 && e.root != RR->identity.address() && _hasMoonRoot(e.world, e.root)) {
+			std::vector<InetAddress>& ips = eps[e.root];
+			if (std::find(ips.begin(), ips.end(), e.address) == ips.end()) {
+				ips.push_back(e.address);
 			}
 		}
 	}

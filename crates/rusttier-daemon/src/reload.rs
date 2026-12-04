@@ -24,6 +24,8 @@ pub struct LiveSettings {
     pub transport: TransportOptions,
     pub management_sources: Vec<IpNet>,
     pub bonding: BondConfig,
+    #[cfg(feature = "moon-endpoints")]
+    pub moon_endpoints: crate::moon_endpoints::Config,
 }
 
 impl LiveSettings {
@@ -37,6 +39,8 @@ impl LiveSettings {
             transport: config.settings.transport()?,
             management_sources: config.settings.management_sources()?,
             bonding: config.settings.bonding()?,
+            #[cfg(feature = "moon-endpoints")]
+            moon_endpoints: crate::moon_endpoints::Config::parse(&config.settings.moon_endpoints)?,
         })
     }
 }
@@ -52,6 +56,8 @@ pub struct Reload {
     pub metrics: watch::Sender<bool>,
     pub bonding: BondConfig,
     pub management: Access,
+    #[cfg(feature = "moon-endpoints")]
+    pub moon_endpoints: watch::Sender<crate::moon_endpoints::Config>,
 }
 
 impl Reload {
@@ -132,6 +138,14 @@ impl Reload {
         self.transport
             .set_transport(next.transport.with_bonding(self.bonding.is_enabled()));
         self.management.set_sources(next.management_sources);
+        #[cfg(feature = "moon-endpoints")]
+        self.moon_endpoints.send_if_modified(|active| {
+            if *active == next.moon_endpoints {
+                return false;
+            }
+            *active = next.moon_endpoints;
+            true
+        });
         self.metrics.send_if_modified(|enabled| {
             if *enabled == next.metrics {
                 return false;

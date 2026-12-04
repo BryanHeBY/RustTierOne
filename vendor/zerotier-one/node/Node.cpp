@@ -817,7 +817,7 @@ bool Node::shouldUsePathForZeroTierTraffic(void* tPtr, const Address& ztaddr, co
 		return false;
 	}
 
-	if (RR->topology->isProhibitedEndpoint(ztaddr, remoteAddress)) {
+	if (RR->topology->isProhibitedEndpoint(ztaddr, remoteAddress, localSocket)) {
 		return false;
 	}
 
@@ -890,6 +890,35 @@ void Node::refreshWirePaths(const int64_t* sockets, size_t count, bool hasIpv4, 
 	for (const auto& entry : RR->topology->allPeers()) {
 		entry.second->refreshWirePaths(sockets, count, hasIpv4, hasIpv6, now);
 	}
+}
+
+ZT_ResultCode Node::replaceMoonEndpoints(const ZT_RustTier_MoonEndpoint* endpoints, size_t count)
+{
+	for (size_t i = 0; i < count; ++i) {
+		const auto& e = endpoints[i];
+		const InetAddress address(e.address);
+		if (! e.world || ! e.root || e.root > UINT64_C(0xffffffffff) || ! address.port() ||
+			! Path::isAddressValidForPath(address) || (e.socket != -1 && e.socket < ZT_RUSTTIER_FIRST_STREAM_SOCKET)) {
+			return ZT_RESULT_ERROR_BAD_PARAMETER;
+		}
+	}
+	RR->topology->replaceMoonEndpoints(endpoints, count);
+	return ZT_RESULT_OK;
+}
+
+ZT_ResultCode Node::probeMoonEndpoint(const ZT_RustTier_MoonEndpoint& endpoint)
+{
+	const Address root(endpoint.root);
+	const InetAddress address(endpoint.address);
+	if (! RR->topology->hasMoonEndpoint(endpoint.world, root, address, endpoint.socket) ||
+		! shouldUsePathForZeroTierTraffic(nullptr, root, endpoint.socket, address)) {
+		return ZT_RESULT_OK_IGNORED;
+	}
+	const SharedPtr<Peer> peer = RR->topology->getPeer(nullptr, root);
+	if (peer) {
+		peer->sendHELLO(nullptr, endpoint.socket, address, now());
+	}
+	return ZT_RESULT_OK;
 }
 
 World Node::planet() const
@@ -1386,6 +1415,38 @@ enum ZT_ResultCode ZT_RustTier_refreshWirePaths(ZT_Node* node, const int64_t* so
 	try {
 		reinterpret_cast<ZeroTier::Node*>(node)->refreshWirePaths(sockets, count, hasIpv4 != 0, hasIpv6 != 0, now);
 		return ZT_RESULT_OK;
+	}
+	catch (const std::bad_alloc&) {
+		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
+enum ZT_ResultCode ZT_RustTier_replaceMoonEndpoints(ZT_Node* node, const ZT_RustTier_MoonEndpoint* endpoints, size_t count)
+{
+	if (! node || (! endpoints && count != 0) || count > ZT_RUSTTIER_MAX_MOON_ENDPOINTS) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		return reinterpret_cast<ZeroTier::Node*>(node)->replaceMoonEndpoints(endpoints, count);
+	}
+	catch (const std::bad_alloc&) {
+		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
+enum ZT_ResultCode ZT_RustTier_probeMoonEndpoint(ZT_Node* node, const ZT_RustTier_MoonEndpoint* endpoint)
+{
+	if (! node || ! endpoint || ! endpoint->root || endpoint->root > UINT64_C(0xffffffffff)) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		return reinterpret_cast<ZeroTier::Node*>(node)->probeMoonEndpoint(*endpoint);
 	}
 	catch (const std::bad_alloc&) {
 		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;
