@@ -2288,7 +2288,8 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
         delayed["requested_at"] = int(time.time())
         journal_path.write_text(json.dumps([delayed]))
         run(*rust.prefix, "ip", "addr", "del", local + "/24", "dev", "node-rust")
-        run(*rust.prefix, "ip", "addr", "add", "10.249.20.3/24", "dev", "node-rust")
+        current_local = "10.249.20.3"
+        assign_underlay(rust.prefix, "node-rust", current_local)
         run(*rust.prefix, "ip", "route", "replace", "default", "via", "10.249.20.1", "dev", "node-rust")
         with ExitStack() as pmp:
             pmp_requests = mapping_gateway.start(pmp, "nat-pmp", "10.249.20.1", external, public_port, pmp_lifetime=2)
@@ -2359,8 +2360,7 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
             raise RuntimeError("the bounded registration lost records without proving absence")
         if any(igd_mappings.get(port) != entry for port, entry in {**foreign_entries, extra_port: extra}.items()):
             raise RuntimeError("a slow recovery scan removed another owner's mapping")
-        current_local = local
-        for new_local in ("10.249.20.4", "10.249.20.5", local):
+        for new_local in ("10.249.20.4", "10.249.20.5", current_local):
             rust.process.kill()
             rust.process.wait(timeout=5)
             igd_mappings.pop(public_port, None)  # The router lost the old lease.
@@ -2376,6 +2376,7 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
             if any(igd_mappings.get(port) != entry for port, entry in {**foreign_entries, extra_port: extra}.items()):
                 raise RuntimeError("repeated recovery removed another owner's mapping")
             current_local = new_local
+        print("A full UPnP journal recovered three successive address changes without touching foreign mappings", flush=True)
         slow_queries.clear()
         stop(rust.process)
         igd_mappings.clear()

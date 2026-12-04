@@ -384,6 +384,17 @@ struct JournalEntries {
     overflow: Vec<PermanentMapping>,
 }
 
+#[derive(Debug)]
+struct JournalFull;
+
+impl std::fmt::Display for JournalFull {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("too many unconfirmed permanent UPnP mappings for this gateway")
+    }
+}
+
+impl std::error::Error for JournalFull {}
+
 struct Journal {
     path: PathBuf,
     overflow_directory: PathBuf,
@@ -512,9 +523,7 @@ impl Journal {
             count += 1;
         }
         if count > MAX_GATEWAY_REQUESTS || ports.len() > MAX_GATEWAY_PORTS {
-            return Err(io::Error::other(
-                "too many unconfirmed permanent UPnP mappings for this gateway",
-            ));
+            return Err(io::Error::other(JournalFull));
         }
         let mut overflow = Vec::new();
         // Keep the old journal format while it fits. When it is full, persist
@@ -590,8 +599,11 @@ impl Journal {
     async fn confirm(&mut self, mapping: &PermanentMapping) -> io::Result<()> {
         self.change(|pending| {
             // One wildcard UDP mapping can occupy this IGD port.
-            // Success supersedes historical addresses for that port.
-            pending.retain(|entry| !entry.same_port(mapping));
+            // Retain uncertain requests that the gateway could still process.
+            pending.retain(|entry| {
+                !entry.same_port(mapping)
+                    || (!entry.same_request(mapping) && entry.may_still_commit())
+            });
             pending.push(mapping.clone());
         })
         .await
@@ -793,6 +805,13 @@ async fn add_permanent(
             .unwrap_or(1024 + offset);
         let mut mapping = PermanentMapping::new(gateway, target.local, external, description);
         if let Err(error) = journal.record(&mapping).await {
+            if error
+                .get_ref()
+                .is_some_and(|source| source.is::<JournalFull>())
+            {
+                // Another candidate may already have a slot in the journal.
+                continue;
+            }
             eprintln!("rusttier-one could not record the permanent UPnP request: {error}");
             return None;
         }
@@ -1167,6 +1186,18 @@ mod tests {
         for host in 2..7 {
             let mut journal = Journal::load(path.clone()).await;
             journal.select_gateway(&gateway).await.unwrap();
+            if host > 2 {
+                let unused =
+                    PermanentMapping::new(&gateway, "10.0.0.1:9993".parse().unwrap(), 9992, "test");
+                assert!(
+                    journal
+                        .record(&unused)
+                        .await
+                        .unwrap_err()
+                        .get_ref()
+                        .is_some_and(|source| source.is::<JournalFull>())
+                );
+            }
             let mut mapping = PermanentMapping::new(
                 &gateway,
                 SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, host), 9993),
