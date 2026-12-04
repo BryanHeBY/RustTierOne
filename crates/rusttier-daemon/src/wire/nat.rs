@@ -121,6 +121,14 @@ async fn run(
     }
 }
 
+enum RecoveryResult {
+    Gateway(Option<Gateway<Tokio>>),
+    Scan {
+        cursor: u32,
+        retired: Vec<PermanentMapping>,
+    },
+}
+
 async fn run_target(
     requested: &mut watch::Receiver<Option<Target>>,
     published: &watch::Sender<Option<Published>>,
@@ -135,7 +143,7 @@ async fn run_target(
     let mut recovery_cursor = 0;
     let mut recovery = JoinSet::new();
     loop {
-        let recover = lease.is_some() && journal.has_requests();
+        let recover = journal.has_requests();
         tokio::select! {
             biased;
             _ = requested.changed() => break,
@@ -145,26 +153,35 @@ async fn run_target(
                     let gateway = lease.as_ref().and_then(Lease::upnp_gateway).cloned();
                     let target = target.clone();
                     recovery.spawn(async move {
-                        match gateway {
+                        RecoveryResult::Gateway(match gateway {
                             Some(gateway) => Some(gateway),
                             None => discover_upnp(&target).await,
-                        }
+                        })
                     });
                 }
                 next_recovery = Instant::now() + RECOVERY_INTERVAL;
                 continue;
             }
             result = recovery.join_next(), if !recovery.is_empty() => {
-                if recover && let Some(Ok(Some(gateway))) = result {
-                    let active = lease.as_ref().and_then(|lease| {
-                        lease.upnp_gateway().filter(|current| *current == &gateway)
-                            .map(|_| lease.address.port())
-                    });
-                    tokio::select! {
-                        biased;
-                        _ = requested.changed() => break,
-                        _ = recover_permanent(&gateway, journal, active, &mut recovery_cursor) => {}
+                match result {
+                    Some(Ok(RecoveryResult::Gateway(Some(gateway)))) if recover => {
+                        let active = lease.as_ref().map(|lease| (lease, target));
+                        let saved = recovery_requests(&gateway, journal, active, &mut recovery_cursor).await;
+                        if !saved.is_empty() {
+                            let mut cursor = recovery_cursor;
+                            recovery.spawn(async move {
+                                let retired = scan_permanent(&gateway, &saved, &mut cursor).await;
+                                RecoveryResult::Scan { cursor, retired }
+                            });
+                        }
                     }
+                    Some(Ok(RecoveryResult::Scan { cursor, retired })) => {
+                        recovery_cursor = cursor;
+                        if retire_permanent(journal, retired, &mut recovery_cursor).await && lease.is_none() {
+                            next_renewal = Instant::now();
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -178,6 +195,10 @@ async fn run_target(
                 release(expired, target, journal, description).await;
             }
         }
+        if lease.is_none() {
+            // An UPnP recovery scan must not race acquisition of a new mapping.
+            recovery.shutdown().await;
+        }
         let updated = tokio::select! {
             biased;
             _ = requested.changed() => break,
@@ -185,7 +206,7 @@ async fn run_target(
                 match &mut lease {
                     Some(lease) => lease.renew(target, description).await,
                     None => {
-                        lease = Lease::discover(target, description, journal, &mut pending_permanent).await;
+                        lease = Lease::discover(target, description, journal, &mut pending_permanent, &mut recovery_cursor).await;
                         lease.is_some()
                     }
                 }
@@ -213,6 +234,7 @@ async fn run_target(
             next_renewal = Instant::now() + RETRY_DELAY;
         }
     }
+    recovery.shutdown().await;
     published.send_replace(None);
     if let Some(lease) = lease {
         release(lease, target, journal, description).await;
@@ -563,27 +585,49 @@ fn read_journal(path: &Path) -> io::Result<Vec<PermanentMapping>> {
     serde_json::from_slice(&data).map_err(io::Error::other)
 }
 
-async fn recover_permanent(
+async fn recovery_requests(
     gateway: &Gateway<Tokio>,
     journal: &mut Journal,
-    active: Option<u16>,
+    active: Option<(&Lease, &Target)>,
     cursor: &mut u32,
-) {
+) -> Vec<PermanentMapping> {
     match journal.select_gateway(gateway).await {
         Ok(true) => *cursor = 0,
         Ok(false) => {}
         Err(error) => {
             eprintln!("rusttier-one could not load UPnP gateway history: {error}");
-            return;
+            return Vec::new();
         }
     }
-    let saved: Vec<_> = journal
+    journal
         .pending()
-        .filter(|mapping| mapping.matches_gateway(gateway) && Some(mapping.external) != active)
+        .filter(|mapping| {
+            mapping.matches_gateway(gateway)
+                && !active.is_some_and(|(lease, target)| {
+                    mapping.external == lease.address.port()
+                        && match &lease.protocol {
+                            ProtocolLease::Upnp {
+                                gateway: current, ..
+                            } => current.as_ref() == gateway,
+                            // Some gateways share one table between the two protocols.
+                            ProtocolLease::NatPmp(_) => {
+                                gateway.addr.ip() == IpAddr::V4(target.gateway)
+                                    && mapping.local == target.local
+                            }
+                        }
+                })
+        })
         .cloned()
-        .collect();
+        .collect()
+}
+
+async fn scan_permanent(
+    gateway: &Gateway<Tokio>,
+    saved: &[PermanentMapping],
+    cursor: &mut u32,
+) -> Vec<PermanentMapping> {
     if saved.is_empty() {
-        return;
+        return Vec::new();
     }
     let ports = saved.iter().map(|mapping| mapping.external).collect();
     let mut found = HashMap::new();
@@ -597,7 +641,7 @@ async fn recover_permanent(
     );
     let mut retired = Vec::new();
     let _ = timeout(RELEASE_TIMEOUT, async {
-        for mapping in &saved {
+        for mapping in saved {
             match remove_owned(
                 gateway,
                 found.get(&mapping.external).and_then(Option::as_ref),
@@ -607,23 +651,33 @@ async fn recover_permanent(
             )
             .await
             {
-                Removal::Removed | Removal::Foreign => retired.push(mapping),
-                Removal::Absent if !mapping.may_still_commit() => retired.push(mapping),
+                Removal::Removed | Removal::Foreign => retired.push(mapping.clone()),
+                Removal::Absent if !mapping.may_still_commit() => retired.push(mapping.clone()),
                 _ => {}
             }
         }
     })
     .await;
-    if !retired.is_empty() {
-        *cursor = 0; // Deletions can shift the gateway's array indices.
+    retired
+}
+
+async fn retire_permanent(
+    journal: &mut Journal,
+    retired: Vec<PermanentMapping>,
+    cursor: &mut u32,
+) -> bool {
+    if retired.is_empty() {
+        return false;
     }
-    if !retired.is_empty()
-        && let Err(error) = journal
-            .change(|pending| pending.retain(|entry| !retired.contains(&entry)))
-            .await
+    *cursor = 0; // Deletions can shift the gateway's array indices.
+    if let Err(error) = journal
+        .change(|pending| pending.retain(|entry| !retired.contains(entry)))
+        .await
     {
         eprintln!("rusttier-one could not retire old UPnP mappings: {error}");
+        return false;
     }
+    true
 }
 
 async fn cleanup_permanent(
@@ -788,24 +842,19 @@ impl Lease {
         description: &str,
         journal: &mut Journal,
         pending_permanent: &mut Option<(Gateway<Tokio>, PermanentMapping)>,
+        recovery_cursor: &mut u32,
     ) -> Option<Self> {
-        let gateway = if journal.has_requests() {
-            // Reconcile previous UPnP requests even when NAT-PMP now works or
-            // the local DHCP address changed since the request was recorded.
-            let (pmp, gateway) = tokio::join!(discover_pmp(target), discover_upnp(target));
-            if let Some(gateway) = &gateway {
-                recover_permanent(gateway, journal, None, &mut 0).await;
-            }
-            if pmp.is_some() {
-                return pmp;
-            }
-            gateway?
-        } else {
-            if let Some(pmp) = discover_pmp(target).await {
-                return Some(pmp);
-            }
-            discover_upnp(target).await?
-        };
+        if let Some(pmp) = discover_pmp(target).await {
+            return Some(pmp);
+        }
+        // Publishing NAT-PMP never waits for IGD discovery or history. Before
+        // acquiring UPnP, reconcile one slice to make room in a full journal.
+        let gateway = discover_upnp(target).await?;
+        if journal.has_requests() {
+            let saved = recovery_requests(&gateway, journal, None, recovery_cursor).await;
+            let retired = scan_permanent(&gateway, &saved, recovery_cursor).await;
+            retire_permanent(journal, retired, recovery_cursor).await;
+        }
         let IpAddr::V4(ip) = gateway.get_external_ip().await.ok()? else {
             return None;
         };

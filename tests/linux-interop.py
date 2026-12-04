@@ -2121,10 +2121,15 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     requests = mapping_gateway.start(cleanup, args.port_mapping, "10.249.20.1", external, public_port,
                                      hold_renewals=hold_renewals, commit_delays=(0, 0.8, 2.2), mappings=igd_mappings,
                                      slow_queries=slow_queries, queried=queried,
-                                     specific_lookup=args.port_mapping == "upnp", stall_specific=stall_specific)
+                                     specific_lookup=args.port_mapping == "upnp", stall_specific=stall_specific,
+                                     pmp_lifetime=2)
     config = {"settings": {"secondaryPort": str(secondary), "tertiaryPort": str(tertiary),
                            "allowTcpFallbackRelay": False}}
     (rust.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
+    if args.port_mapping == "nat-pmp":
+        historical = {"gateway": "10.249.21.1:80", "control": "/control", "service": mapping_gateway.SERVICE,
+                      "local": f"{local}:{tertiary}", "external": public_port, "description": "previous gateway"}
+        (rust.home / "upnp-mappings.json").write_text(json.dumps([historical]))
     rust.start(cleanup, args.rusttier_one)
 
     def runtime_config():
@@ -2134,7 +2139,8 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
         settings = runtime_config()
         return settings if settings.get("portMappedAddress") == f"{external}/{public_port}" else None
 
-    settings = until(f"{args.port_mapping} public UDP endpoint", mapped)
+    settings = until(f"{args.port_mapping} public UDP endpoint", mapped,
+                     seconds=4 if args.port_mapping == "nat-pmp" else 25)
     listening = {f"{local}/{port}" for port in (PORT, secondary, tertiary)}
     if set(settings["listeningOn"]) != listening:
         raise RuntimeError("daemon did not bind the configured primary, secondary and tertiary ports")
@@ -2273,11 +2279,13 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
         run(*rust.prefix, "ip", "addr", "add", "10.249.20.3/24", "dev", "node-rust")
         run(*rust.prefix, "ip", "route", "replace", "default", "via", "10.249.20.1", "dev", "node-rust")
         with ExitStack() as pmp:
-            pmp_requests = mapping_gateway.start(pmp, "nat-pmp", "10.249.20.1", external, public_port)
+            pmp_requests = mapping_gateway.start(pmp, "nat-pmp", "10.249.20.1", external, public_port, pmp_lifetime=2)
             queried.clear()
             rust.start(cleanup, args.rusttier_one)
-            until("NAT-PMP and initial UPnP check after DHCP changed",
-                  lambda: queried.is_set() and mapped())
+            until("short NAT-PMP lease after DHCP changed", mapped, seconds=4)
+            if queried.is_set():
+                raise RuntimeError("publication of the short NAT-PMP lease waited for UPnP recovery")
+            until("initial UPnP check after DHCP changed", queried.is_set)
             foreign_entries = {port: {**foreign, "NewExternalPort": str(port)}
                                for port in range(45000, 45008)}
             igd_mappings.update(foreign_entries)
@@ -2302,6 +2310,25 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
         if len(current) != 1 or current[0]["local"] != f"10.249.20.3:{tertiary}":
             raise RuntimeError("absent history remained in the UPnP journal")
         stop(rust.process)
+
+        # With no NAT-PMP or UPnP lease, a full journal for this gateway still
+        # has to reach its own entry at the tail before UPnP can allocate again.
+        history = [{**legacy, "external": 44000 + index} for index in range(64)]
+        tail = history[-1]["external"]
+        journal_path.write_text(json.dumps(history))
+        igd_mappings.update(foreign_entries)
+        igd_mappings[tail] = {**original, "NewExternalPort": str(tail)}
+        slow_queries.set()
+        rust.start(cleanup, args.rusttier_one)
+        until("no-lease recovery to reach the slow table tail and publish a mapping",
+              lambda: tail not in igd_mappings and mapped(), seconds=45)
+        slow_queries.clear()
+        if any(igd_mappings.get(port) != entry for port, entry in foreign_entries.items()):
+            raise RuntimeError("no-lease recovery deleted another owner's mapping")
+        if any(entry["external"] == tail for entry in json.loads(journal_path.read_bytes())):
+            raise RuntimeError("no-lease recovery left the deleted mapping in the journal")
+        stop(rust.process)
+        igd_mappings.clear()
 
         # Four unrelated gateways can fill the legacy journal while the
         # current gateway still has a separate recoverable partition.

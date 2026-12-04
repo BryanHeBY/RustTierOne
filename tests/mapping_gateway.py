@@ -35,7 +35,8 @@ def schema(specific_lookup):
 
 
 def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=None, commit_delays=(),
-          mappings=None, slow_queries=None, queried=None, specific_lookup=False, stall_specific=None):
+          mappings=None, slow_queries=None, queried=None, specific_lookup=False, stall_specific=None,
+          pmp_lifetime=6):
     requests = []
     if protocol == "nat-pmp":
         receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -50,7 +51,7 @@ def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=N
                 if hold_renewals is not None and hold_renewals.is_set() and lifetime and suggested == public_port:
                     return
                 answer = struct.pack("!BBHIHHI", 0, 129, 0, 42, local_port,
-                                     public_port if lifetime else 0, 6 if lifetime else 0)
+                                     public_port if lifetime else 0, pmp_lifetime if lifetime else 0)
                 receiver.sendto(answer, source)
     else:
         if mappings is None:
@@ -67,7 +68,10 @@ def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=N
                 self.send_header("Content-Type", "text/xml")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(payload)
+                try:
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The daemon can cancel a deliberately slow response.
 
             def do_GET(self):
                 files = {"/device": DEVICE, "/schema": schema(specific_lookup)}
