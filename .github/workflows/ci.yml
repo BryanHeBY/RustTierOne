@@ -66,7 +66,8 @@ jobs:
       - name: Test kernel TAP and managed routes
         run: |
           unshare -Urn sh -c 'ip link set lo up && exec "$@"' rusttier-test \
-            cargo test --locked -p rusttier-daemon kernel_ -- --ignored --test-threads=1
+            cargo test --locked -p rusttier-daemon -- --ignored --test-threads=1 \
+            kernel_ recovers_unconfirmed_route_ownership superseded_plan_stops ipv4_point_to_point_prefix
       - name: Run upstream and RustTier native self-tests
         env:
           MAKEFLAGS: -j2

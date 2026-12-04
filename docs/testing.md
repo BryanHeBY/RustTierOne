@@ -130,7 +130,7 @@ Pass `--daemon-lifecycle` to check both daemons' `-q` and `-i` entry points and 
 
 After building the workspace, run `python3 tests/vault-identity.py` to exercise identity migration and restart against a KV v1 fixture on private loopback. It also checks failed writes, conflicting identities, oversized local identity files, local fallback, and credential redaction.
 
-Add `--openbao /path/to/bao` to the full suite to also verify migration, read-only credentials, and restart recovery against a real OpenBao server. Run `python3 tests/vault-identity.py --openbao /path/to/bao` for this case alone. It starts an in-memory server on private loopback and exercises KV v1 and the default `cubbyhole/zerotier` path. [OpenBao dev server](https://openbao.org/docs/concepts/dev-server/)
+Add `--openbao /path/to/bao` to the full suite to also verify migration, read-only credentials, and restart recovery against a real OpenBao server. Run `python3 tests/vault-identity.py --openbao /path/to/bao` for this case alone. It starts an in-memory server on private loopback and exercises KV v1, the default `cubbyhole/zerotier` path, and two simultaneous initializers sharing a KV v2 mount that requires compare-and-set. The KV v2 fixture checks that the identity is recorded at version 1. [OpenBao dev server](https://openbao.org/docs/concepts/dev-server/)
 
 Pass `--daemon-user <account>` to verify explicit and automatic account selection, the `-U` override, retained network capabilities, TAP traffic with the original client, and state across daemon restarts. Use an existing non-root account. An unprivileged test launcher needs `getsubids` and subordinate UID/GID ranges that can map the account's IDs in the test namespace.
 
