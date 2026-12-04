@@ -4336,6 +4336,27 @@ def test_config_api(args, cleanup, rust, stock, info):
             return {endpoint.rsplit("/", 1)[-1] for endpoint in status["config"]["settings"]["listeningOn"]}
         return set()
 
+    policy_id = "1234567890abc123"
+    policy_endpoint = f"/network/{policy_id}"
+    for node in (rust, stock):
+        directory = node.home / "networks.d"
+        directory.mkdir(exist_ok=True)
+        (directory / f"{policy_id}.local.conf").write_text("allowDNS=1\nallowManaged=0:0:0:0:0:0:0:0/0\n")
+        status, settings = request(node, "POST", policy_endpoint, {})
+        if status != 200 or not settings["allowDNS"] or not settings["allowManaged"]:
+            raise RuntimeError(f"{node.label} ignored the policy installed before first join")
+    status, settings = request(rust, "POST", policy_endpoint, {"allowDNS": False})
+    if status != 200 or settings["allowDNS"] or not settings["allowManaged"]:
+        raise RuntimeError("the Rust update changed the effective IPv6 allowlist")
+    saved = (rust.home / "networks.d" / f"{policy_id}.local.conf").read_text()
+    request(stock, "DELETE", policy_endpoint)
+    (stock.home / "networks.d" / f"{policy_id}.local.conf").write_text(saved)
+    status, handed_off = request(stock, "POST", policy_endpoint, {})
+    if status != 200 or not handed_off["allowManaged"] or handed_off["allowDNS"]:
+        raise RuntimeError("the official client could not read the saved IPv6 allowlist")
+    for node in (rust, stock):
+        request(node, "DELETE", policy_endpoint)
+
     path = "/config/settings"
     for node, binary in ((stock, args.upstream), (rust, args.rusttier_one)):
         until(f"{node.label} second UDP port", lambda: listen_ports(node) == {PORT, "10993"})

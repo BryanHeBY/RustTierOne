@@ -206,7 +206,7 @@ By default the daemon opens an auxiliary UDP port for additional direct paths an
 
 Management writes merge into the current global or per-network settings file and return HTTP 409 if a file edit is detected before publishing the update. To guarantee ordering, coordinate direct file edits with management writes. The global settings API returns HTTP 413 if its serialized output would exceed the 4 MiB read limit.
 
-The per-network settings API also returns HTTP 413 if its serialized output would exceed the 256 KiB read limit. Keep the daemon state directory on a local filesystem. Discovery of legacy filename aliases relies on local directory notifications.
+The per-network settings API also returns HTTP 413 if its serialized output would exceed the 256 KiB read limit. Before handing a state directory back to ZeroTier One 1.16.2, check long per-network policies. Its reader can truncate values beyond 1,023 bytes and skip fields at the end of large files. Verify each policy on the stock daemon as part of the handover. Keep the daemon state directory on a local filesystem. Discovery of legacy filename aliases relies on local directory notifications.
 
 For UPnP gateways that only support permanent leases, RustTier tries another external port when the first is occupied. If shutdown interrupts a request, the daemon keeps its recovery record in `upnp-mappings.json` and checks the mapping's ownership when it rediscovers the same gateway. If that file is full, new gateway records go in separate files under `upnp-mappings.d`. Preserve both locations when migrating state. Delayed mappings are checked while either UPnP or NAT-PMP serves the active endpoint.
 

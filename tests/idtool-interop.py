@@ -116,6 +116,18 @@ def main():
                 signature_file.write_text(signature + "\n", encoding="ascii")
                 run(verifier, "verify", public, message, signature)
                 run(verifier, "verify", public, message, signature_file)
+                collision = directory / signature
+                wrong = "0" * len(signature)
+                collision.write_text(wrong, encoding="ascii")
+                run(verifier, "verify", public, message, signature, cwd=directory)
+                if run(verifier, "verify", public, message, f"./{signature}", cwd=directory, check=False).returncode == 0:
+                    raise RuntimeError(f"{verifier.name} ignored an explicit signature path")
+                fallback = directory / wrong
+                fallback.write_text(signature, encoding="ascii")
+                run(verifier, "verify", public, message, wrong, cwd=directory)
+                run(verifier, "verify", public, message, f"./{wrong}", cwd=directory)
+                fallback.unlink()
+                collision.unlink()
                 if run(verifier, "verify", public, tampered, signature, check=False).returncode == 0:
                     raise RuntimeError(f"{verifier.name} accepted a signature for different data")
             if run(rust, "sign", public, message, check=False).returncode == 0:

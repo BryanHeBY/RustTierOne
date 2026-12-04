@@ -39,6 +39,13 @@ impl Default for NetworkPolicy {
     }
 }
 
+pub(crate) struct PolicyFlags {
+    pub managed: bool,
+    pub global: bool,
+    pub default_route: bool,
+    pub dns: bool,
+}
+
 #[derive(Default, PartialEq)]
 pub struct PolicyUpdate {
     allow_managed: Option<bool>,
@@ -48,6 +55,10 @@ pub struct PolicyUpdate {
 }
 
 impl PolicyUpdate {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
     pub fn from_body(body: &[u8]) -> Self {
         // ZeroTier accepts a network join regardless of the request body.
         // Only recognized JSON booleans update the saved local policy.
@@ -63,6 +74,15 @@ impl PolicyUpdate {
 }
 
 impl NetworkPolicy {
+    fn flags(&self) -> PolicyFlags {
+        PolicyFlags {
+            managed: self.managed,
+            global: self.global,
+            default_route: self.default_route,
+            dns: self.dns,
+        }
+    }
+
     pub fn allows(&self, network: IpNet) -> bool {
         if !self.managed
             || (!self.whitelist.is_empty()
@@ -95,7 +115,9 @@ impl NetworkPolicy {
             match key.trim() {
                 "allowManaged" if value.is_empty() => {}
                 // ZeroTier One uses the first byte for legacy values up to five bytes.
-                "allowManaged" if value.len() <= 5 => policy.managed = enabled,
+                "allowManaged" if value.len() <= 5 && !value.contains('/') => {
+                    policy.managed = enabled
+                }
                 "allowManaged" => {
                     policy.whitelist = parse_whitelist(value)?;
                     policy.managed = true;
@@ -116,12 +138,24 @@ impl NetworkPolicy {
     }
 
     fn serialize(&self) -> String {
-        let whitelist = self
+        let mut whitelist = self
             .whitelist
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
+        // The stock reader interprets values up to five bytes as booleans.
+        // Write a single short IPv6 prefix (for example ::/0) in full form.
+        if whitelist.len() <= 5
+            && let [IpNet::V6(prefix)] = self.whitelist.as_slice()
+        {
+            let address = prefix
+                .addr()
+                .segments()
+                .map(|segment| format!("{segment:x}"))
+                .join(":");
+            whitelist = format!("{address}/{}", prefix.prefix_len());
+        }
         let managed = match (self.managed, whitelist.is_empty()) {
             (true, false) => whitelist.as_str(),
             (true, true) => "1",
@@ -148,6 +182,24 @@ fn read_policy(path: &Path) -> io::Result<NetworkPolicy> {
     let contents = std::str::from_utf8(&bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     NetworkPolicy::parse(contents)
+}
+
+fn load_policy_or_disable(path: &Path, id: u64) -> NetworkPolicy {
+    match read_policy(path) {
+        Ok(policy) => policy,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => NetworkPolicy::default(),
+        Err(error) => {
+            eprintln!(
+                "rusttier-one disabled managed settings for {id:016x}: {}: {error}",
+                path.display()
+            );
+            NetworkPolicy {
+                managed: false,
+                load_failed: true,
+                ..NetworkPolicy::default()
+            }
+        }
+    }
 }
 
 fn parse_whitelist(value: &str) -> io::Result<Vec<IpNet>> {
@@ -275,18 +327,7 @@ impl NetworkPolicies {
         let watch = StateDirectoryWatch::new(&directory).ok();
         let paths = saved_policy_paths(&directory)?;
         for (&id, paths) in &paths {
-            let path = &paths[0];
-            let policy = read_policy(path).unwrap_or_else(|error| {
-                eprintln!(
-                    "rusttier-one disabled managed settings for {id:016x}: {}: {error}",
-                    path.display()
-                );
-                NetworkPolicy {
-                    managed: false,
-                    load_failed: true,
-                    ..NetworkPolicy::default()
-                }
-            });
+            let policy = load_policy_or_disable(&paths[0], id);
             if policy != NetworkPolicy::default() {
                 policies.insert(id, watch::Sender::new(policy));
             }
@@ -322,13 +363,37 @@ impl NetworkPolicies {
         Ok(files.paths.get(&network).cloned().unwrap_or_default())
     }
 
-    pub fn get(&self, network: u64) -> NetworkPolicy {
+    #[cfg(test)]
+    fn get(&self, network: u64) -> NetworkPolicy {
         self.policies
             .lock()
             .unwrap()
             .get(&network)
             .map(|sender| sender.borrow().clone())
             .unwrap_or_default()
+    }
+
+    pub fn flags(&self, network: u64) -> PolicyFlags {
+        self.policies
+            .lock()
+            .unwrap()
+            .get(&network)
+            .map(|sender| sender.borrow().flags())
+            .unwrap_or_else(|| NetworkPolicy::default().flags())
+    }
+
+    // The management API serializes this read with updates and leave for the
+    // same network. Publish before joining so the first TAP uses these values.
+    pub fn load_for_join(&self, network: u64) -> io::Result<()> {
+        let canonical = policy_path(&self.directory, network);
+        let aliases = self.files_for(network, false)?;
+        let path = if FileVersion::read(&canonical)?.is_some() {
+            &canonical
+        } else {
+            aliases.first().unwrap_or(&canonical)
+        };
+        self.publish(network, load_policy_or_disable(path, network));
+        Ok(())
     }
 
     pub fn subscribe(&self, network: u64) -> PolicySubscription {
@@ -348,10 +413,9 @@ impl NetworkPolicies {
 
     // The management API serializes network operations, including file writes.
     pub fn update(&self, network: u64, update: PolicyUpdate) -> io::Result<()> {
-        if update == PolicyUpdate::default() {
+        if update.is_empty() {
             return Ok(());
         }
-        let previous = self.get(network);
         let path = policy_path(&self.directory, network);
         let files = self.files_for(network, false)?;
         let version = FileVersion::read(&path)?;
@@ -417,19 +481,30 @@ impl NetworkPolicies {
         if !files.is_empty() {
             remove_policy_files(&self.directory, files, Some(&path))?;
         }
-        if next != previous {
-            let mut policies = self.policies.lock().unwrap();
-            if next == NetworkPolicy::default()
-                && policies
-                    .get(&network)
-                    .is_none_or(|sender| sender.receiver_count() == 0)
-            {
-                policies.remove(&network);
-            } else {
-                policies.entry(network).or_default().send_replace(next);
-            }
-        }
+        self.publish(network, next);
         Ok(())
+    }
+
+    fn publish(&self, network: u64, next: NetworkPolicy) {
+        let mut policies = self.policies.lock().unwrap();
+        if next == NetworkPolicy::default()
+            && policies
+                .get(&network)
+                .is_none_or(|sender| sender.receiver_count() == 0)
+        {
+            policies.remove(&network);
+        } else {
+            policies
+                .entry(network)
+                .or_default()
+                .send_if_modified(|policy| {
+                    if *policy == next {
+                        return false;
+                    }
+                    *policy = next;
+                    true
+                });
+        }
     }
 
     pub fn remove(&self, network: u64) -> io::Result<()> {
@@ -476,6 +551,54 @@ fn aliases_only(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_ipv6_whitelists_round_trip_through_updates() {
+        for value in ["::/0", "::/1", "0:0:0:0:0:0:0:0/0", "::/1,8000::/1"] {
+            let home = tempfile::tempdir().unwrap();
+            let directory = home.path().join("networks.d");
+            fs::create_dir(&directory).unwrap();
+            let path = policy_path(&directory, 1);
+            fs::write(&path, format!("allowManaged={value}\n")).unwrap();
+            let expected = read_policy(&path).unwrap().whitelist;
+            for (managed, body) in [
+                (true, br#"{"allowDNS":true}"#.as_slice()),
+                (false, br#"{"allowManaged":false}"#),
+                (true, br#"{"allowManaged":true}"#),
+            ] {
+                let policies = NetworkPolicies::open(home.path()).unwrap();
+                policies.update(1, PolicyUpdate::from_body(body)).unwrap();
+                let saved = fs::read_to_string(&path).unwrap();
+                let managed_value = saved.lines().next().unwrap().split_once('=').unwrap().1;
+                assert!(!managed || managed_value.len() > 5);
+                let restored = NetworkPolicies::open(home.path()).unwrap().get(1);
+                assert_eq!(restored.whitelist, expected);
+                assert_eq!(restored.managed, managed);
+                assert!(restored.dns);
+            }
+        }
+    }
+
+    #[test]
+    fn first_join_uses_files_added_after_startup() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join("networks.d");
+        fs::create_dir(&directory).unwrap();
+        let policies = NetworkPolicies::open(home.path()).unwrap();
+        let id = 0x0123456789abcdef;
+        let alternate = directory.join("0123456789ABCDEF.local.conf");
+        fs::write(&alternate, "allowDNS=1\n").unwrap();
+        policies.load_for_join(id).unwrap();
+        assert!(policies.subscribe(id).borrow_and_update().dns);
+        assert!(policies.flags(id).dns);
+        policies
+            .update(id, PolicyUpdate::from_body(br#"{"allowDNS":false}"#))
+            .unwrap();
+        assert!(!policies.flags(id).dns);
+        policies.remove(id).unwrap();
+        policies.load_for_join(id).unwrap();
+        assert!(policies.flags(id).managed && !policies.flags(id).dns);
+    }
 
     #[test]
     fn notices_an_alternate_added_after_indexing_an_existing_directory() {

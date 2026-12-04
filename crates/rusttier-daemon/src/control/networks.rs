@@ -42,11 +42,24 @@ async fn join(State(control): State<Control>, Path(id): Path<String>, body: Byte
         .mutations
         .clone()
         .run(Key::Network(id), async move {
+            let first_join = update.is_empty()
+                && control
+                    .node
+                    .network(id)
+                    .await
+                    .map_err(node_error)?
+                    .is_none();
             let policies = control.policies.clone();
-            tokio::task::spawn_blocking(move || policies.update(id, update))
-                .await
-                .map_err(task_error)?
-                .map_err(policy_error)?;
+            tokio::task::spawn_blocking(move || {
+                if first_join {
+                    policies.load_for_join(id)
+                } else {
+                    policies.update(id, update)
+                }
+            })
+            .await
+            .map_err(task_error)?
+            .map_err(policy_error)?;
             control.node.join(id).await.map_err(node_error)?;
             network_snapshot(&control, id).await
         })
@@ -135,7 +148,7 @@ fn network_json(config: NetworkConfig, control: &Control) -> Value {
             None => {}
         }
     }
-    let policy = control.policies.get(config.id);
+    let policy = control.policies.flags(config.id);
     let mut value = json!({
         "id": format!("{:016x}", config.id),
         "nwid": format!("{:016x}", config.id),

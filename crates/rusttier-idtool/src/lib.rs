@@ -142,8 +142,8 @@ fn run(command: Command, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
             signature,
         } => {
             let identity = load_identity(&identity)?;
-            let signature = load_signature(&signature)?;
-            if !identity.verify(&fs::read(&file)?, &signature)? {
+            let message = fs::read(&file)?;
+            if !verify_signature(&identity, &message, &signature)? {
                 return Err("signature check failed".into());
             }
             writeln!(out, "{} signature valid", file.display())?;
@@ -165,14 +165,25 @@ fn load_identity(input: &OsStr) -> Result<Identity, Box<dyn Error>> {
     Ok(text.parse()?)
 }
 
-fn load_signature(input: &OsStr) -> Result<Vec<u8>, Box<dyn Error>> {
-    let text = match fs::read_to_string(Path::new(input)) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => input
-            .to_str()
-            .ok_or("invalid signature encoding")?
-            .to_owned(),
+fn verify_signature(
+    identity: &Identity,
+    message: &[u8],
+    input: &OsStr,
+) -> Result<bool, Box<dyn Error>> {
+    if let Some(signature) = input
+        .to_str()
+        .and_then(|value| hex::decode(value.trim()).ok())
+        && identity.verify(message, &signature)?
+    {
+        return Ok(true);
+    }
+    let signature = match fs::read_to_string(Path::new(input)) {
+        Ok(text) => hex::decode(text.trim()).ok(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    Ok(hex::decode(text.trim())?)
+    match signature {
+        Some(signature) => Ok(identity.verify(message, &signature)?),
+        None => Ok(false),
+    }
 }
