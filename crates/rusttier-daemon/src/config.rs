@@ -52,6 +52,8 @@ struct VirtualPeer {
 pub struct Settings {
     #[cfg(feature = "moon-endpoints")]
     pub moon_endpoints: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    #[cfg(feature = "moon-endpoints")]
+    pub moon_tcp_listen: Vec<SocketAddr>,
     #[serde(deserialize_with = "deserialize_optional_number")]
     pub primary_port: Option<u16>,
     #[serde(deserialize_with = "deserialize_managed_route_protocol")]

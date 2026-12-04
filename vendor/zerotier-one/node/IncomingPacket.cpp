@@ -40,6 +40,9 @@ bool IncomingPacket::tryDecode(const RuntimeEnvironment* RR, void* tPtr, int32_t
 	const Address sourceAddress(source());
 
 	try {
+		if (_path->isStream() && hops() == 0 && ! RR->node->hostAllowsPath(tPtr, sourceAddress, _path->localSocket(), _path->address())) {
+			return true;
+		}
 		// Check for trusted paths or unencrypted HELLOs (HELLO is the only packet sent in the clear)
 		const unsigned int c = cipher();
 		if (c == ZT_PROTO_CIPHER_SUITE__NO_CRYPTO_TRUSTED_PATH) {
@@ -47,7 +50,7 @@ bool IncomingPacket::tryDecode(const RuntimeEnvironment* RR, void* tPtr, int32_t
 			// Obviously if no trusted paths are configured this always returns false and such
 			// packets are dropped on the floor.
 			const uint64_t tpid = trustedPathId();
-			if (RR->topology->shouldInboundPathBeTrusted(_path->address(), tpid)) {
+			if (! _path->isStream() && RR->topology->shouldInboundPathBeTrusted(_path->address(), tpid)) {
 				_authenticated = true;
 			}
 			else {
@@ -608,7 +611,7 @@ bool IncomingPacket::_doOK(const RuntimeEnvironment* RR, void* tPtr, const Share
 
 			peer->setRemoteVersion(vProto, vMajor, vMinor, vRevision);
 
-			if ((externalSurfaceAddress) && (hops() == 0)) {
+			if (externalSurfaceAddress && hops() == 0 && ! _path->isStream()) {
 				RR->sa->iam(tPtr, peer->address(), _path->localSocket(), _path->address(), externalSurfaceAddress, RR->topology->isUpstream(peer->identity()), RR->node->now());
 			}
 		} break;
@@ -727,10 +730,11 @@ bool IncomingPacket::_doRENDEZVOUS(const RuntimeEnvironment* RR, void* tPtr, con
 			const unsigned int addrlen = (*this)[ZT_PROTO_VERB_RENDEZVOUS_IDX_ADDRLEN];
 			if ((port > 0) && ((addrlen == 4) || (addrlen == 16))) {
 				InetAddress atAddr(field(ZT_PROTO_VERB_RENDEZVOUS_IDX_ADDRESS, addrlen), addrlen, port);
-				if (RR->node->shouldUsePathForZeroTierTraffic(tPtr, with, _path->localSocket(), atAddr)) {
+				const int64_t socket = _path->isStream() ? -1 : _path->localSocket();
+				if (RR->node->shouldUsePathForZeroTierTraffic(tPtr, with, socket, atAddr)) {
 					const uint64_t junk = RR->node->prng();
-					RR->node->putPacket(tPtr, _path->localSocket(), atAddr, &junk, 4, 2);	// send low-TTL junk packet to 'open' local NAT(s) and stateful firewalls
-					rendezvousWith->attemptToContactAt(tPtr, _path->localSocket(), atAddr, RR->node->now(), false);
+					RR->node->putPacket(tPtr, socket, atAddr, &junk, 4, 2);	// send low-TTL junk packet to 'open' local NAT(s) and stateful firewalls
+					rendezvousWith->attemptToContactAt(tPtr, socket, atAddr, RR->node->now(), false);
 				}
 			}
 		}

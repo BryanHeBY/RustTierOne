@@ -1,0 +1,472 @@
+//! Carry native ZeroTier datagrams over authenticated Moon TCP paths.
+//!
+//! The stream preface selects a framing version. The ZeroTier engine still
+//! authenticates the peer and encrypts each native datagram.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
+
+use crate::{
+    IncomingPacket, NodeId, OutgoingPacket, PathFamily, ResolvedMoonEndpoint, SocketInfo,
+    WireTransport,
+};
+
+pub(crate) const FIRST_STREAM_SOCKET: i64 = 1 << 62;
+const PREFACE: [u8; 4] = *b"RTM\x01";
+const MAX_STREAMS: usize = 256;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+const MIN_DATAGRAM: usize = 16;
+
+struct Datagram {
+    socket: i64,
+    remote: SocketAddr,
+    data: Vec<u8>,
+}
+
+struct Connection {
+    expected: Option<u64>,
+    listener: Option<SocketAddr>,
+    remote: SocketAddr,
+    outgoing: mpsc::Sender<Vec<u8>>,
+}
+
+struct Shared {
+    ids: AtomicI64,
+    capacity: Arc<Semaphore>,
+    incoming: mpsc::Sender<Datagram>,
+    closed: broadcast::Sender<i64>,
+    connections: RwLock<HashMap<i64, Connection>>,
+}
+
+/// A wire transport that handles direct Moon TCP paths alongside a host's UDP transport.
+pub struct MoonTcpTransport<T> {
+    underlay: T,
+    incoming: Mutex<mpsc::Receiver<Datagram>>,
+    shared: Arc<Shared>,
+}
+
+/// Manage TCP streams attached to a [`MoonTcpTransport`].
+#[derive(Clone)]
+pub struct MoonTcpStreams(Arc<Shared>);
+
+impl<T> MoonTcpTransport<T> {
+    /// Wrap the existing underlay without changing how its normal packets are sent.
+    pub fn new(underlay: T) -> (Self, MoonTcpStreams) {
+        let (sender, receiver) = mpsc::channel(64);
+        let (closed, _) = broadcast::channel(MAX_STREAMS);
+        let shared = Arc::new(Shared {
+            ids: AtomicI64::new(FIRST_STREAM_SOCKET),
+            capacity: Arc::new(Semaphore::new(MAX_STREAMS)),
+            incoming: sender,
+            closed,
+            connections: RwLock::new(HashMap::new()),
+        });
+        let manager = MoonTcpStreams(shared.clone());
+        (
+            Self {
+                underlay,
+                incoming: Mutex::new(receiver),
+                shared,
+            },
+            manager,
+        )
+    }
+}
+
+impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
+    async fn receive(&self, buffer: &mut [u8]) -> io::Result<IncomingPacket> {
+        loop {
+            let frame = tokio::select! {
+                packet = self.underlay.receive(buffer) => return packet,
+                frame = async { self.incoming.lock().await.recv().await } => frame,
+            };
+            let Some(frame) = frame else {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            };
+            if !self.allow_path(None, frame.socket, frame.remote) {
+                continue;
+            }
+            let length = frame.data.len();
+            buffer
+                .get_mut(..length)
+                .ok_or(io::ErrorKind::InvalidData)?
+                .copy_from_slice(&frame.data);
+            return Ok(IncomingPacket {
+                socket: frame.socket,
+                remote: frame.remote,
+                length,
+            });
+        }
+    }
+
+    async fn send(&self, packet: OutgoingPacket) -> io::Result<()> {
+        if packet.socket < FIRST_STREAM_SOCKET {
+            return self.underlay.send(packet).await;
+        }
+        if !self.allow_path(None, packet.socket, packet.remote) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let connections = self.shared.connections.read().unwrap();
+        let session = connections
+            .get(&packet.socket)
+            .ok_or(io::ErrorKind::NotConnected)?;
+        session
+            .outgoing
+            .try_send(packet.payload)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                mpsc::error::TrySendError::Closed(_) => io::ErrorKind::NotConnected.into(),
+            })
+    }
+
+    fn allow_path(&self, peer: Option<NodeId>, socket: i64, remote: SocketAddr) -> bool {
+        if socket < FIRST_STREAM_SOCKET {
+            return self.underlay.allow_path(peer, socket, remote);
+        }
+        self.shared
+            .connections
+            .read()
+            .unwrap()
+            .get(&socket)
+            .is_some_and(|connection| {
+                connection.remote == remote
+                    && (peer.is_none()
+                        || connection.expected.is_none()
+                        || peer.map(NodeId::as_u64) == connection.expected)
+            })
+            && self.underlay.allow_path(peer, -1, remote)
+    }
+
+    fn path_hint(&self, peer: NodeId, family: PathFamily) -> Option<SocketAddr> {
+        self.underlay.path_hint(peer, family)
+    }
+
+    fn socket_info(&self, socket: u64) -> Option<SocketInfo> {
+        self.underlay.socket_info(socket)
+    }
+}
+
+impl<T> Drop for MoonTcpTransport<T> {
+    fn drop(&mut self) {
+        self.shared.capacity.close();
+        self.shared.connections.write().unwrap().clear();
+    }
+}
+
+impl MoonTcpStreams {
+    /// Attach an outbound connection supplied by the host and pin it to the expected Moon root.
+    pub async fn connect(
+        &self,
+        stream: TcpStream,
+        world: u64,
+        root: u64,
+    ) -> io::Result<ResolvedMoonEndpoint> {
+        let remote = stream.peer_addr()?;
+        let permit = self
+            .0
+            .capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(io::Error::other)?;
+        let socket = attach(self.0.clone(), stream, remote, Some(root), None, permit).await?;
+        Ok(ResolvedMoonEndpoint {
+            world,
+            root,
+            address: remote,
+            socket,
+        })
+    }
+
+    /// Accept connections from a pre-bound listener for as long as this future is polled.
+    pub async fn listen(&self, listener: TcpListener) -> io::Result<()> {
+        let local = listener.local_addr()?;
+        let mut sessions = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, remote) = accepted?;
+                    if let Ok(permit) = self.0.capacity.clone().try_acquire_owned() {
+                        let shared = self.0.clone();
+                        sessions.spawn(async move {
+                            let _ = attach(shared, stream, remote, None, Some(local), permit).await;
+                        });
+                    }
+                }
+                _ = sessions.join_next(), if !sessions.is_empty() => {}
+            }
+        }
+    }
+
+    /// Check whether the given socket is still attached to the transport.
+    pub fn is_connected(&self, socket: i64) -> bool {
+        self.0.connections.read().unwrap().contains_key(&socket)
+    }
+
+    /// Subscribe to streams detached by socket I/O, for retiring their native paths.
+    pub fn closed_streams(&self) -> broadcast::Receiver<i64> {
+        self.0.closed.subscribe()
+    }
+
+    /// Stop routing packets over a stream and close it.
+    pub fn close(&self, socket: i64) {
+        self.0.connections.write().unwrap().remove(&socket);
+    }
+
+    /// Close inbound sessions when their listener configuration is retired.
+    pub fn close_listener(&self, local: SocketAddr) -> Vec<i64> {
+        let mut connections = self.0.connections.write().unwrap();
+        let mut retired = Vec::new();
+        connections.retain(|socket, connection| {
+            if connection.listener == Some(local) {
+                retired.push(*socket);
+                false
+            } else {
+                true
+            }
+        });
+        retired
+    }
+}
+
+async fn attach(
+    shared: Arc<Shared>,
+    mut stream: TcpStream,
+    remote: SocketAddr,
+    expected: Option<u64>,
+    listener: Option<SocketAddr>,
+    permit: OwnedSemaphorePermit,
+) -> io::Result<i64> {
+    stream.set_nodelay(true)?;
+    tokio::time::timeout(PROBE_TIMEOUT, async {
+        stream.write_all(&PREFACE).await?;
+        let mut preface = [0; 4];
+        stream.read_exact(&mut preface).await?;
+        if preface != PREFACE {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await??;
+    let socket = shared.ids.fetch_add(1, Ordering::Relaxed);
+    let (outgoing, packets) = mpsc::channel(32);
+    shared.connections.write().unwrap().insert(
+        socket,
+        Connection {
+            remote,
+            expected,
+            listener,
+            outgoing,
+        },
+    );
+    let (reader, writer) = stream.into_split();
+    tokio::spawn(async move {
+        let _permit = permit;
+        tokio::select! {
+            _ = read_frames(reader, &shared.incoming, socket, remote) => {},
+            _ = write_frames(writer, packets) => {},
+        }
+        if shared
+            .connections
+            .write()
+            .unwrap()
+            .remove(&socket)
+            .is_some()
+        {
+            let _ = shared.closed.send(socket);
+        }
+    });
+    Ok(socket)
+}
+
+async fn read_frames(
+    mut reader: OwnedReadHalf,
+    incoming: &mpsc::Sender<Datagram>,
+    socket: i64,
+    remote: SocketAddr,
+) -> io::Result<()> {
+    loop {
+        let data = tokio::time::timeout(READ_TIMEOUT, async {
+            let length = usize::from(reader.read_u16().await?);
+            if length < MIN_DATAGRAM {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut data = vec![0; length];
+            reader.read_exact(&mut data).await?;
+            Ok::<_, io::Error>(data)
+        })
+        .await??;
+        incoming
+            .send(Datagram {
+                socket,
+                remote,
+                data,
+            })
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+    }
+}
+
+async fn write_frames(
+    mut writer: OwnedWriteHalf,
+    mut packets: mpsc::Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    while let Some(data) = packets.recv().await {
+        let size = u16::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+        tokio::time::timeout(PROBE_TIMEOUT, async {
+            writer.write_u16(size).await?;
+            writer.write_all(&data).await
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        DirectoryStateStore, MoonRoot, NodeOptions, NodeRuntime, RuntimeEvent, WorldSigningKey,
+        WorldType, sign_world,
+    };
+
+    struct NoUdp;
+
+    impl WireTransport for NoUdp {
+        async fn receive(&self, _: &mut [u8]) -> io::Result<IncomingPacket> {
+            std::future::pending().await
+        }
+
+        async fn send(&self, _: OutgoingPacket) -> io::Result<()> {
+            Err(io::ErrorKind::NotConnected.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticates_and_exchanges_moon_traffic_without_udp() {
+        let roots = tempfile::tempdir().unwrap();
+        let clients = tempfile::tempdir().unwrap();
+        let (root_wire, root_streams) = MoonTcpTransport::new(NoUdp);
+        let (client_wire, client_streams) = MoonTcpTransport::new(NoUdp);
+        let root = NodeRuntime::start(
+            DirectoryStateStore::open(roots.path()).unwrap(),
+            root_wire,
+            NodeOptions::default(),
+        )
+        .await
+        .unwrap();
+        let client = NodeRuntime::start(
+            DirectoryStateStore::open(clients.path()).unwrap(),
+            client_wire,
+            NodeOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (root_node, client_node) = (root.handle(), client.handle());
+        let id = root_node.id().as_u64();
+        let world = id ^ (1 << 45);
+        let signer = WorldSigningKey::generate().unwrap();
+        let definition = sign_world(
+            WorldType::Moon,
+            world,
+            1,
+            &signer,
+            signer.public_key(),
+            &[MoonRoot {
+                public_identity: root_node.status().await.unwrap().public_identity,
+                stable_endpoints: vec!["192.0.2.1:9993".parse().unwrap()],
+            }],
+        )
+        .unwrap();
+        for node in [&root_node, &client_node] {
+            node.install_moon(world, definition.clone()).await.unwrap();
+            node.orbit(world, None).await.unwrap();
+        }
+
+        // Use real loopback streams with synthetic underlay endpoints so the
+        // native core's prohibition on loopback candidates remains in force.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dialed = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        let root_address = "192.0.2.30:8443".parse().unwrap();
+        let client_address = "192.0.2.31:39001".parse().unwrap();
+        let (outbound, inbound) = tokio::join!(
+            attach(
+                client_streams.0.clone(),
+                dialed,
+                root_address,
+                Some(id),
+                None,
+                client_streams
+                    .0
+                    .capacity
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap()
+            ),
+            attach(
+                root_streams.0.clone(),
+                accepted,
+                client_address,
+                None,
+                None,
+                root_streams.0.capacity.clone().try_acquire_owned().unwrap()
+            ),
+        );
+        let endpoint = ResolvedMoonEndpoint {
+            world,
+            root: id,
+            address: root_address,
+            socket: outbound.unwrap(),
+        };
+        assert!(inbound.is_ok());
+        client_node
+            .replace_moon_endpoints(vec![endpoint])
+            .await
+            .unwrap();
+        client_node.probe_moon_endpoint(endpoint).await.unwrap();
+
+        let mut events = root_node.events();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if client_node.peer(id).await.unwrap().is_some_and(|peer| {
+                    peer.paths
+                        .iter()
+                        .any(|path| path.local_socket == endpoint.socket as u64 && !path.expired)
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            client_node
+                .send_user_message(id, 0x79_4513, b"moon-over-tcp".to_vec())
+                .await
+                .unwrap();
+            loop {
+                if let RuntimeEvent::UserMessage {
+                    origin, payload, ..
+                } = events.recv().await.unwrap()
+                {
+                    assert_eq!(origin, client_node.id());
+                    assert_eq!(payload, b"moon-over-tcp");
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        root.shutdown().await.unwrap();
+        client.shutdown().await.unwrap();
+    }
+}

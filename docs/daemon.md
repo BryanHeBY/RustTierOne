@@ -208,7 +208,28 @@ Use `rusttier-cli listmoons` to inspect loaded Moon definitions, `rusttier-cli o
 
 `moon`, `orbit`, and `deorbit` accept the zero-padded IDs printed by `listmoons` when managing an original ZeroTier daemon. After a seeded `orbit`, use `--json` to see whether the signed definition is still pending.
 
-With the default `moon-endpoints` feature, add UDP endpoints under `settings.moonEndpoints`, indexed by Moon World ID and then by root node ID. For example, `{"settings":{"moonEndpoints":{"0000000123456789":{"0123456789":["udp://moon.example.net:9993","udp://[2001:db8::2]:19993"]}}}}` adds two candidates for a single root. Install the signed `.moon` through the normal setup so the core can authenticate the root. The daemon re-resolves configured hostnames every 15 seconds using the system DNS resolver and probes new addresses. This uses the daemon's underlay connectivity at startup as well as after the overlay comes up. The signed Moon definition keeps its standard numeric endpoints for official clients.
+With the default `moon-endpoints` feature, add candidates under `settings.moonEndpoints`, indexed by Moon World ID and then by root node ID. Existing signed `.moon` files and saved orbit entries continue to work. Install the signed definition through the normal setup so the core can authenticate the configured root.
+
+```json
+{
+  "settings": {
+    "moonEndpoints": {
+      "0000000123456789": {
+        "0123456789": [
+          "udp://moon.example.net:9993",
+          "udp://[2001:db8::2]:19993",
+          "tcp://moon.example.net:443",
+          "tcp://192.0.2.2:8443"
+        ]
+      }
+    }
+  }
+}
+```
+
+On a RustTier Moon root, set `settings.moonTcpListen` to the local TCP addresses and ports, such as `["0.0.0.0:443", "[::]:8443"]`. The root must load the signed definition containing its own identity. The daemon probes UDP first and attempts configured TCP paths when UDP is unavailable. It verifies the root's ZeroTier identity over TCP and prefers UDP when it becomes available. `tcpFallbackRelay` continues to select the legacy TCP-to-UDP relay. Stock ZeroTier clients use the numeric UDP endpoints in the signed definition.
+
+The daemon re-resolves hostnames every 15 seconds through the operating system's resolver and probes new addresses. The resolver needs to be reachable before the overlay comes up. Numeric addresses and hostnames can be used together, and changes to the DNS answers apply to the matching hostname entries.
 
 Use `rusttier-idtool generate <secret-file> [public-file]` to create a ZeroTier identity. With both paths supplied, an optional third argument selects a hexadecimal node-address prefix. The tool creates private files and keeps any existing files at the requested paths intact. `validate` checks the key and address, `getpublic` exports the public identity, and `sign` and `verify` use ZeroTier-compatible signatures. `verify` accepts a hexadecimal signature directly or a path to a file containing it. Embedded hosts can use the same operations through `rusttier::Identity`. [ZeroTier identity format](https://docs.zerotier.com/protocol/#addressing)
 

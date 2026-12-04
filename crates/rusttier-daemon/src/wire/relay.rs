@@ -308,7 +308,7 @@ async fn wait_for_activity(
     }
 }
 
-async fn connect(
+pub(super) async fn connect(
     remote: SocketAddr,
     underlay: &Underlay,
 ) -> io::Result<(TcpStream, Option<Binding>)> {

@@ -9,7 +9,7 @@ publish = false
 
 [features]
 default = ["moon-endpoints"]
-moon-endpoints = []
+moon-endpoints = ["tokio/io-util"]
 trace = ["rusttier-sys/trace"]
 
 [dependencies]

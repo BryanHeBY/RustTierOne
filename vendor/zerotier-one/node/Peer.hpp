@@ -550,15 +550,19 @@ class Peer {
 			unsigned int pc = 0;
 			for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 				if (_paths[i].p) {
-					++pc;
+					if (! _paths[i].p->isStream()) {
+						++pc;
+					}
 				}
 				else {
 					break;
 				}
 			}
 			b.append((uint16_t)pc);
-			for (unsigned int i = 0; i < pc; ++i) {
-				_paths[i].p->address().serialize(b);
+			for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS && _paths[i].p; ++i) {
+				if (! _paths[i].p->isStream()) {
+					_paths[i].p->address().serialize(b);
+				}
 			}
 		}
 	}

@@ -1096,7 +1096,11 @@ bool Switch::_trySend(void* tPtr, Packet& packet, bool encrypt, const uint64_t n
 
 unsigned int Switch::_pathMtu(const SharedPtr<Path>& path, uint64_t& trustedPathId) const
 {
-	return RR->topology->getOutboundPathMtu(path->address(), path->mtu(), trustedPathId);
+	const auto mtu = RR->topology->getOutboundPathMtu(path->address(), path->mtu(), trustedPathId);
+	if (path->isStream()) {
+		trustedPathId = 0;
+	}
+	return mtu;
 }
 
 unsigned int Switch::_fragmentBudget(unsigned int mtu)

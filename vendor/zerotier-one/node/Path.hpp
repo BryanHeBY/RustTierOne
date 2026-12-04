@@ -197,6 +197,11 @@ class Path {
 		return _localSocket;
 	}
 
+	inline bool isStream() const
+	{
+		return _localSocket >= ZT_RUSTTIER_FIRST_STREAM_SOCKET;
+	}
+
 	/**
 	 * @return Local port corresponding to the localSocket
 	 */

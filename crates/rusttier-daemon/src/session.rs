@@ -109,13 +109,14 @@ pub(super) async fn run(
     } else {
         tap::TapStates::new(home, settings.managed_route_protocol)
     };
+    let underlay = wire::Underlay::new(live.underlay, taps.clone());
     let BoundService {
         interfaces,
         transport,
         transport_status,
         http,
     } = bind_service(
-        wire::Underlay::new(live.underlay, taps.clone()),
+        underlay.clone(),
         options.port.or(settings.primary_port).unwrap_or(9993),
         live.transport.with_bonding(bonding_enabled),
         &management,
@@ -126,6 +127,8 @@ pub(super) async fn run(
     let peer_cache = store.disk.try_clone()?;
     let peer_writes = store.peer_writes.clone();
     lifecycle::prune_old_peers(&peer_cache).await;
+    #[cfg(feature = "moon-endpoints")]
+    let (transport, moon_streams) = rusttier::MoonTcpTransport::new(transport);
     let runtime = NodeRuntime::start(store, transport, live.options)
         .await
         .map_err(|error| match error {
@@ -205,7 +208,12 @@ pub(super) async fn run(
     let (stop_cache, cache_shutdown) = oneshot::channel();
     let reload_task = tokio::spawn(reload.run(reload_shutdown));
     #[cfg(feature = "moon-endpoints")]
-    let moon_task = tokio::spawn(crate::moon_endpoints::run(runtime.handle(), moon_changes));
+    let moon_task = tokio::spawn(crate::moon_endpoints::run(
+        runtime.handle(),
+        moon_changes,
+        moon_streams,
+        underlay,
+    ));
     let wire_task = tokio::spawn(interfaces.run(
         runtime.handle(),
         identity,

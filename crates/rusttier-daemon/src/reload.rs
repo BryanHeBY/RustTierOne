@@ -40,7 +40,10 @@ impl LiveSettings {
             management_sources: config.settings.management_sources()?,
             bonding: config.settings.bonding()?,
             #[cfg(feature = "moon-endpoints")]
-            moon_endpoints: crate::moon_endpoints::Config::parse(&config.settings.moon_endpoints)?,
+            moon_endpoints: crate::moon_endpoints::Config::parse(
+                &config.settings.moon_endpoints,
+                &config.settings.moon_tcp_listen,
+            )?,
         })
     }
 }

@@ -63,6 +63,8 @@ pub(super) enum Command {
     ReplaceMoonEndpoints(Vec<crate::ResolvedMoonEndpoint>, Reply<()>),
     #[cfg(feature = "moon-endpoints")]
     ProbeMoonEndpoint(crate::ResolvedMoonEndpoint, Reply<()>),
+    #[cfg(feature = "moon-endpoints")]
+    RetireMoonStreams(Vec<i64>, Reply<()>),
     Deorbit(u64, Reply<()>),
     OpenPort(u64, Reply<PortChannels>),
     Multicast(u64, Option<Arc<PortToken>>, [u8; 6], u32, bool, Reply<()>),
@@ -409,6 +411,16 @@ fn handle_command(
         #[cfg(feature = "moon-endpoints")]
         Command::ProbeMoonEndpoint(endpoint, reply) => {
             let _ = reply.send(node.probe_moon_endpoint(endpoint).map_err(Into::into));
+        }
+        #[cfg(feature = "moon-endpoints")]
+        Command::RetireMoonStreams(sockets, reply) => {
+            let result = if sockets.is_empty() {
+                // A lagged close receiver has lost individual IDs; recheck the host policy.
+                node.refresh_wire_paths(&[], &[], now)
+            } else {
+                node.retire_local_sockets(&sockets, now)
+            };
+            let _ = reply.send(result.map_err(Into::into));
         }
         Command::Moons(reply) => {
             let _ = reply.send(node.moons().map_err(Into::into));

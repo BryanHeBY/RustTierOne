@@ -45,6 +45,29 @@ struct Binding {
 
 type SharedRelay = Arc<RwLock<relay::Relay>>;
 
+#[cfg(feature = "moon-endpoints")]
+pub(crate) struct MoonTcpBinding(Option<Binding>);
+
+#[cfg(feature = "moon-endpoints")]
+impl MoonTcpBinding {
+    pub(crate) fn allowed(&self, underlay: &Underlay, remote: SocketAddr) -> bool {
+        underlay.allows_peer(None, remote.ip())
+            && underlay.policy().allows_relay(remote, self.0.as_ref())
+    }
+}
+
+#[cfg(feature = "moon-endpoints")]
+pub(crate) async fn connect_moon_tcp(
+    remote: SocketAddr,
+    underlay: &Underlay,
+) -> io::Result<(tokio::net::TcpStream, MoonTcpBinding)> {
+    if !underlay.allows_peer(None, remote.ip()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let (stream, binding) = relay::connect(remote, underlay).await?;
+    Ok((stream, MoonTcpBinding(binding)))
+}
+
 pub struct Interfaces {
     ports: Ports,
     next_socket: i64,

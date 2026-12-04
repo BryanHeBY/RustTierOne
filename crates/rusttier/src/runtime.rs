@@ -391,6 +391,14 @@ impl NodeHandle {
             .await
     }
 
+    /// Retire paths that used detached TCP streams without changing advertised UDP endpoints.
+    /// An empty list rechecks path policy if individual stream IDs are unknown.
+    #[cfg(feature = "moon-endpoints")]
+    pub async fn retire_moon_streams(&self, sockets: Vec<i64>) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::RetireMoonStreams(sockets, reply))
+            .await
+    }
+
     /// Return the Moon definitions currently loaded by the core.
     pub async fn moons(&self) -> Result<Vec<Moon>, RuntimeError> {
         self.request(Command::Moons).await

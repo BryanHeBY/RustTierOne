@@ -36,6 +36,8 @@ mod metrics;
 mod moon;
 #[cfg(feature = "moon-endpoints")]
 mod moon_endpoints;
+#[cfg(feature = "moon-endpoints")]
+mod moon_tcp;
 mod net;
 mod node;
 mod runtime;
@@ -60,6 +62,8 @@ pub use metrics::{TransportMetrics, export_metrics};
 pub use moon::{Moon, MoonRoot, WORLD_KEY_SIZE, WorldSigningKey, WorldType, moon_id, sign_world};
 #[cfg(feature = "moon-endpoints")]
 pub use moon_endpoints::{MoonEndpoint, MoonEndpointHost, MoonTransport, ResolvedMoonEndpoint};
+#[cfg(feature = "moon-endpoints")]
+pub use moon_tcp::{MoonTcpStreams, MoonTcpTransport};
 pub use net::{
     AddressScope, MAX_PHYSICAL_PATHS, PhysicalPathConfig, address_scope, is_global_underlay_address,
 };

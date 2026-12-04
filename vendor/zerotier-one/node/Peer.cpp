@@ -175,7 +175,7 @@ void Peer::received(
 					_paths[replacePath].p = path;
 					_paths[replacePath].priority = 1;
 					Mutex::Lock _l(_bond_m);
-					if (_bond) {
+					if (_bond && ! path->isStream()) {
 						_bond->nominatePathToBond(_paths[replacePath].p, now);
 					}
 				}
@@ -270,7 +270,10 @@ SharedPtr<Path> Peer::getAppropriatePath(int64_t now, bool includeExpired, int32
 	Mutex::Lock _l(_paths_m);
 	Mutex::Lock _lb(_bond_m);
 	if (_bond && _bond->isReady()) {
-		return _bond->getAppropriatePath(now, flowId, advance);
+		const auto path = _bond->getAppropriatePath(now, flowId, advance);
+		if (path) {
+			return path;
+		}
 	}
 	unsigned int bestPath = ZT_MAX_PEER_NETWORK_PATHS;
 	/**
@@ -278,8 +281,21 @@ SharedPtr<Path> Peer::getAppropriatePath(int64_t now, bool includeExpired, int32
 	 * use the old path quality metric from protocol version 9.
 	 */
 	long bestPathQuality = 2147483647;
+	unsigned int bestStream = ZT_MAX_PEER_NETWORK_PATHS;
+	long bestStreamQuality = 2147483647;
 	for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 		if (_paths[i].p) {
+			if (_paths[i].p->isStream()) {
+				const long q = _paths[i].p->quality(now);
+				if ((now - _paths[i].lr) < ZT_PEER_PATH_EXPIRATION && q <= bestStreamQuality) {
+					bestStream = i;
+					bestStreamQuality = q;
+				}
+				continue;
+			}
+			if (_bond && _bond->isReady()) {
+				continue;
+			}
 			if ((! _bond || _bond->allowsPath(_paths[i].p)) && (includeExpired || (now - _paths[i].lr) < ZT_PEER_PATH_EXPIRATION)) {
 				const long q = _paths[i].p->quality(now) / _paths[i].priority;
 				if (q <= bestPathQuality) {
@@ -291,6 +307,9 @@ SharedPtr<Path> Peer::getAppropriatePath(int64_t now, bool includeExpired, int32
 		else {
 			break;
 		}
+	}
+	if (bestStream != ZT_MAX_PEER_NETWORK_PATHS && (bestPath == ZT_MAX_PEER_NETWORK_PATHS || (now - _paths[bestPath].lr) >= ZT_PEER_PATH_EXPIRATION)) {
+		return _paths[bestStream].p;
 	}
 	if (bestPath != ZT_MAX_PEER_NETWORK_PATHS) {
 		return _paths[bestPath].p;
@@ -323,6 +342,9 @@ void Peer::introduce(void* const tPtr, const int64_t now, const SharedPtr<Peer>&
 
 	for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 		if (_paths[i].p) {
+			if (_paths[i].p->isStream()) {
+				continue;
+			}
 			const long q = _paths[i].p->quality(now) / _paths[i].priority;
 			const unsigned int s = (unsigned int)_paths[i].p->ipScope();
 			switch (_paths[i].p->address().ss_family) {
@@ -349,6 +371,9 @@ void Peer::introduce(void* const tPtr, const int64_t now, const SharedPtr<Peer>&
 
 	for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 		if (other->_paths[i].p) {
+			if (other->_paths[i].p->isStream()) {
+				continue;
+			}
 			const long q = other->_paths[i].p->quality(now) / other->_paths[i].priority;
 			const unsigned int s = (unsigned int)other->_paths[i].p->ipScope();
 			switch (other->_paths[i].p->address().ss_family) {
@@ -572,6 +597,9 @@ void Peer::performMultipathStateCheck(void* tPtr, int64_t now)
 	bool atLeastOneNonExpired = false;
 	for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 		if (_paths[i].p) {
+			if (_paths[i].p->isStream()) {
+				continue;
+			}
 			if (_paths[i].p->alive(now)) {
 				numAlivePaths++;
 			}
@@ -596,7 +624,7 @@ void Peer::performMultipathStateCheck(void* tPtr, int64_t now)
 			 */
 			if (_bond) {
 				for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
-					if (_paths[i].p) {
+					if (_paths[i].p && ! _paths[i].p->isStream()) {
 						_bond->nominatePathToBond(_paths[i].p, now);
 					}
 				}
@@ -640,7 +668,9 @@ unsigned int Peer::doPingAndKeepalive(void* tPtr, int64_t now)
 					if ((sendFullHello) || (_paths[i].p->needsHeartbeat(now))) {
 						attemptToContactAt(tPtr, _paths[i].p->localSocket(), _paths[i].p->address(), now, sendFullHello);
 						_paths[i].p->sent(now);
-						sent |= (_paths[i].p->address().ss_family == AF_INET) ? 0x1 : 0x2;
+						if (! _paths[i].p->isStream()) {
+							sent |= (_paths[i].p->address().ss_family == AF_INET) ? 0x1 : 0x2;
+						}
 					}
 				}
 				else {
@@ -773,7 +803,7 @@ void Peer::refreshWirePaths(const int64_t* sockets, size_t count, bool hasIpv4, 
 				}
 				++kept;
 			}
-			else if (std::find(_retiredSocketEndpoints.begin(), _retiredSocketEndpoints.end(), path->address()) == _retiredSocketEndpoints.end()) {
+			else if (! path->isStream() && std::find(_retiredSocketEndpoints.begin(), _retiredSocketEndpoints.end(), path->address()) == _retiredSocketEndpoints.end()) {
 				if (_retiredSocketEndpoints.size() == ZT_MAX_PEER_NETWORK_PATHS) {
 					_retiredSocketEndpoints.erase(_retiredSocketEndpoints.begin());
 				}

@@ -147,6 +147,11 @@ impl ResolvedMoonEndpoint {
         }
     }
 
+    /// Return the host-assigned stream ID, or `None` for UDP.
+    pub fn stream_socket(self) -> Option<i64> {
+        (self.socket >= crate::moon_tcp::FIRST_STREAM_SOCKET).then_some(self.socket)
+    }
+
     pub(crate) fn native(self) -> ffi::ZT_RustTier_MoonEndpoint {
         ffi::ZT_RustTier_MoonEndpoint {
             world: self.world,
