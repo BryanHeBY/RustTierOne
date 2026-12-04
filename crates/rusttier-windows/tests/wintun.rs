@@ -9,13 +9,14 @@ use std::io;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use overlay_peer::{OverlayPeer, assigned_sockets, probe_dual_stack, required_path};
+use overlay_peer::{OverlayPeer, assigned_sockets, echo, probe_dual_stack, required_path};
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout};
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetBestInterfaceEx, GetBestRoute2, GetIfEntry2, GetIpInterfaceEntry, MIB_IF_ROW2,
-    MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
+    DeleteUnicastIpAddressEntry, GetBestInterfaceEx, GetBestRoute2, GetIfEntry2,
+    GetIpInterfaceEntry, GetUnicastIpAddressEntry, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+    MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
 
@@ -75,6 +76,48 @@ async fn exchanges_dual_stack_udp_and_withdraws_routes_on_leave() {
         });
         probe_dual_stack(&ipv4, &ipv6).await;
     }
+    drop((ipv4, ipv6));
+    fixture.revise_routes(4).await;
+    let assigned_v6 = "fd27:6::2".parse().unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if address_prefix(index, assigned_v6) == Some(64)
+                && best_route("172.27.6.1".parse().unwrap()).ok()
+                    == Some((index, "0.0.0.0".parse().unwrap()))
+                && best_route("fd27:6::1".parse().unwrap()).ok()
+                    == Some((index, "::".parse().unwrap()))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the assigned prefixes did not keep their connected routes");
+    let (ipv4, ipv6) = timeout(Duration::from_secs(10), assigned_sockets())
+        .await
+        .unwrap();
+    probe_dual_stack(&ipv4, &ipv6).await;
+    drop(ipv6);
+
+    let row = address_key(index, assigned_v6);
+    // SAFETY: The initialized key refers to our test adapter's IPv6 address.
+    assert_eq!(
+        unsafe { DeleteUnicastIpAddressEntry(&raw const row) },
+        ERROR_SUCCESS
+    );
+    assert_eq!(address_prefix(index, assigned_v6), None);
+    echo(&ipv4, "172.27.6.1:34001".parse().unwrap()).await;
+    timeout(Duration::from_secs(25), async {
+        while address_prefix(index, assigned_v6) != Some(64) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Wintun did not restore the missing address without a controller update");
+    let ipv6 = UdpSocket::bind("[fd27:6::2]:0").await.unwrap();
+    probe_dual_stack(&ipv4, &ipv6).await;
+
     drop((ipv4, ipv6));
     handle.leave(network).await.unwrap();
     timeout(Duration::from_secs(15), tunnel)
@@ -158,6 +201,21 @@ fn best_route(target: IpAddr) -> io::Result<(u32, IpAddr)> {
         }
     };
     Ok((row.InterfaceIndex, next_hop))
+}
+
+fn address_key(index: u32, address: IpAddr) -> MIB_UNICASTIPADDRESS_ROW {
+    MIB_UNICASTIPADDRESS_ROW {
+        InterfaceIndex: index,
+        Address: sockaddr(address),
+        ..Default::default()
+    }
+}
+
+fn address_prefix(index: u32, address: IpAddr) -> Option<u8> {
+    let mut row = address_key(index, address);
+    // SAFETY: The row has a valid key and is writable.
+    (unsafe { GetUnicastIpAddressEntry(&raw mut row) } == ERROR_SUCCESS)
+        .then_some(row.OnLinkPrefixLength)
 }
 
 fn link_mtu(index: u32, family: u16) -> Option<u32> {

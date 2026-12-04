@@ -77,6 +77,14 @@ pub async fn serve_tun(mut port: IpPort, allow_global: bool) -> io::Result<()> {
                     Ok(false) => {}
                 }
                 if matches!(result, Applied::Retire) {
+                    let replacement = match Adapter::open(plan.mtu) {
+                        Ok(replacement) => replacement,
+                        Err(error) => {
+                            eprintln!("could not prepare a replacement utun: {error}");
+                            schedule.finish(false);
+                            continue;
+                        }
+                    };
                     // The kernel can safely flush the unscoped routes only by
                     // closing utun, which owns the interface identity.
                     if let Err(error) = sender.set_local_addresses(Some(Vec::new())).await {
@@ -86,7 +94,7 @@ pub async fn serve_tun(mut port: IpPort, allow_global: bool) -> io::Result<()> {
                         return Err(error);
                     }
                     published.clear();
-                    drop(active.take());
+                    drop(active.replace(replacement));
                     schedule.retry_now();
                     continue;
                 }

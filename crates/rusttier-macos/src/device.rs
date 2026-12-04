@@ -60,10 +60,9 @@ impl Adapter {
     fn reconcile(&mut self, plan: &ManagedIpPlan) -> io::Result<Applied> {
         // One table snapshot covers the entire withdrawal batch. Even if it
         // becomes stale before close, the kernel retires routes by interface.
-        let before = self.manager.list()?;
+        let before = self.interface_routes()?;
         let prefixes = InterfaceRoutes::from_plan(plan, &plan.addresses).prefixes();
-        self.owned
-            .retain(|target| has_interface_route(&before, *target, self.index));
+        self.owned.retain(|target| before.contains(target));
         if self.owned.iter().any(|target| !prefixes.contains(target)) {
             return Ok(Applied::Retire);
         }
@@ -88,7 +87,7 @@ impl Adapter {
             need_readback |= self.install(*target, &before);
         }
         let after_direct = if need_readback {
-            self.manager.list()?
+            self.interface_routes()?
         } else {
             before
         };
@@ -100,7 +99,6 @@ impl Adapter {
                     &self.applied.addresses,
                     &confirmed.direct,
                     &after_direct,
-                    self.index,
                 ) {
                     continue;
                 }
@@ -111,7 +109,7 @@ impl Adapter {
             }
         }
         let actual = if need_readback {
-            self.manager.list()?
+            self.interface_routes()?
         } else {
             after_direct
         };
@@ -119,14 +117,13 @@ impl Adapter {
             .managed
             .into_iter()
             .filter(|route| {
-                has_interface_route(&actual, route.target, self.index)
+                actual.contains(&route.target)
                     && route.gateway.is_none_or(|gateway| {
                         gateway_is_on_link(
                             gateway,
                             &self.applied.addresses,
                             &confirmed.direct,
                             &actual,
-                            self.index,
                         )
                     })
             })
@@ -134,9 +131,7 @@ impl Adapter {
         self.applied
             .routes
             .sort_by_key(|route| std::cmp::Reverse(route.target.prefix_len()));
-        let all_routes = prefixes
-            .into_iter()
-            .all(|target| has_interface_route(&actual, target, self.index));
+        let all_routes = prefixes.into_iter().all(|target| actual.contains(&target));
         let complete = all_routes
             && self.applied.routes.len() == plan.installation_routes().len()
             && addresses_complete
@@ -148,8 +143,17 @@ impl Adapter {
         })
     }
 
-    fn install(&mut self, target: IpNet, current: &[Route]) -> bool {
-        if has_interface_route(current, target, self.index) {
+    fn interface_routes(&mut self) -> io::Result<BTreeSet<IpNet>> {
+        Ok(self
+            .manager
+            .list()?
+            .into_iter()
+            .filter_map(|row| on_link_prefix(&row, self.index))
+            .collect())
+    }
+
+    fn install(&mut self, target: IpNet, current: &BTreeSet<IpNet>) -> bool {
+        if current.contains(&target) {
             return false;
         }
         let row = Route::new(target.network(), target.prefix_len()).with_if_index(self.index);
@@ -264,25 +268,26 @@ impl InterfaceRoutes {
     }
 }
 
-fn has_interface_route(rows: &[Route], prefix: IpNet, index: u32) -> bool {
-    rows.iter().any(|row| {
-        row.destination() == prefix.network()
-            && row.prefix() == prefix.prefix_len()
-            && row.if_index() == Some(index)
-            && !row.if_scope()
-            && (row.gateway().is_none() || row.gateway().is_some_and(|ip| prefix.contains(&ip)))
-    })
+fn on_link_prefix(row: &Route, index: u32) -> Option<IpNet> {
+    if row.if_index() != Some(index) || row.if_scope() {
+        return None;
+    }
+    let prefix = IpNet::new(row.destination(), row.prefix()).ok()?.trunc();
+    // An address-created Darwin link route can report the interface's local
+    // address as its gateway. An explicitly installed utun row is AF_LINK.
+    row.gateway()
+        .is_none_or(|ip| prefix.contains(&ip))
+        .then_some(prefix)
 }
 
 fn gateway_is_on_link(
     gateway: IpAddr,
     addresses: &[IpNet],
     direct: &BTreeSet<IpNet>,
-    rows: &[Route],
-    index: u32,
+    rows: &BTreeSet<IpNet>,
 ) -> bool {
     (gateway.is_ipv6() && addresses.iter().any(|address| address.contains(&gateway)))
         || direct
             .iter()
-            .any(|prefix| prefix.contains(&gateway) && has_interface_route(rows, *prefix, index))
+            .any(|prefix| prefix.contains(&gateway) && rows.contains(prefix))
 }

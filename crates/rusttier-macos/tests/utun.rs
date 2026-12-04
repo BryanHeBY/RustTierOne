@@ -66,6 +66,35 @@ async fn exchanges_dual_stack_udp_and_withdraws_routes_on_leave() {
         "gateway and MTU updates must retain the utun"
     );
 
+    drop(ipv6);
+    let output = std::process::Command::new("/sbin/ifconfig")
+        .args([
+            device_name(index).unwrap().as_str(),
+            "inet6",
+            "fd27:6::2",
+            "delete",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "could not remove utun address: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(UdpSocket::bind("[fd27:6::2]:0").await.is_err());
+    echo(&ipv4, "172.27.6.1:34001".parse().unwrap()).await;
+    let ipv6 = timeout(Duration::from_secs(25), async {
+        loop {
+            if let Ok(socket) = UdpSocket::bind("[fd27:6::2]:0").await {
+                break socket;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("utun did not restore its IPv6 address without a controller update");
+    probe_dual_stack(&ipv4, &ipv6).await;
+
     // Simulate another service taking ownership before the next update and leave.
     let previous = route_to(&mut routes, prefixes[0]).unwrap();
     routes.delete(&previous).unwrap();
@@ -197,12 +226,7 @@ fn route_interfaces(manager: &mut RouteManager, prefixes: [(IpAddr, u8); 2]) -> 
 async fn wait_for_mtu(index: u32, mtu: u16) {
     timeout(Duration::from_secs(10), async {
         loop {
-            let mut name = [0; libc::IF_NAMESIZE];
-            // SAFETY: The array has the size required by if_indextoname.
-            let found = unsafe { libc::if_indextoname(index, name.as_mut_ptr()) };
-            if !found.is_null() {
-                // SAFETY: if_indextoname wrote a terminated name into the array.
-                let name = unsafe { std::ffi::CStr::from_ptr(found) }.to_str().unwrap();
+            if let Some(name) = device_name(index) {
                 let output = std::process::Command::new("/sbin/ifconfig")
                     .arg(name)
                     .output()
@@ -221,8 +245,21 @@ async fn wait_for_mtu(index: u32, mtu: u16) {
     .expect("utun did not adopt the new MTU");
 }
 
-fn interface_exists(index: u32) -> bool {
+fn device_name(index: u32) -> Option<String> {
     let mut name = [0; libc::IF_NAMESIZE];
     // SAFETY: The array has the size required by if_indextoname.
-    !unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null()
+    let found = unsafe { libc::if_indextoname(index, name.as_mut_ptr()) };
+    if found.is_null() {
+        return None;
+    }
+    // SAFETY: if_indextoname wrote a terminated name into the array.
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(found) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+fn interface_exists(index: u32) -> bool {
+    device_name(index).is_some()
 }

@@ -295,11 +295,12 @@ class FixtureController : public NetworkController {
 		config.multicastLimit = 64;
 		config.mtu = route_revision == 2 ? 1280 : 1500;
 		const bool desktop = std::filesystem::is_regular_file(home / "desktop-routes");
-		const auto assigned_host = route_revision == 4 && host != 1 ? host + 32 : host;
+		const auto assigned_host = route_revision == 4 && host != 1 && ! desktop ? host + 32 : host;
+		const bool host_prefixes = desktop && host != 1 && route_revision != 4;
 		char ipv6[32];
-		std::snprintf(ipv6, sizeof(ipv6), "fd27:6::%x/%d", assigned_host, desktop && host != 1 ? 128 : 64);
+		std::snprintf(ipv6, sizeof(ipv6), "fd27:6::%x/%d", assigned_host, host_prefixes ? 128 : 64);
 		config.staticIpCount = 2;
-		config.staticIps[0] = InetAddress(("172.27.6." + std::to_string(assigned_host) + (desktop && host != 1 ? "/32" : "/24")).c_str());
+		config.staticIps[0] = InetAddress(("172.27.6." + std::to_string(assigned_host) + (host_prefixes ? "/32" : "/24")).c_str());
 		config.staticIps[1] = InetAddress(ipv6);
 		if (host != 1 && route_revision != 3) {
 			config.routeCount = 2;
@@ -330,6 +331,14 @@ class FixtureController : public NetworkController {
 				config.routes[5].metric = 5;
 			}
 		}
+		if (desktop && host != 1 && route_revision == 4) {
+			// The controller suggests gateways for exactly the assigned link
+			// prefixes. The host's connected routes must still win.
+			config.routes[2].via = InetAddress("172.27.6.1");
+			config.routes[3].via = InetAddress("fd27:6::1");
+			config.routes[2].metric = config.routes[3].metric = 1;
+		}
+
 		if (desktop && host != 1 && route_revision == 5) {
 			config.routes[0] = config.routes[2];
 			config.routes[1] = config.routes[3];
