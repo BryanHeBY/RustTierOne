@@ -116,9 +116,12 @@ jobs:
           archive="$RUNNER_TEMP/zerotier-one.tar.gz"
           curl --fail --silent --show-error --location --retry 3 \
             "https://codeload.github.com/zerotier/ZeroTierOne/tar.gz/$revision" -o "$archive"
-          native=$(cargo build --locked -p rusttier-sys --message-format=json | jq -r \
-            'select(.reason == "build-script-executed") | .out_dir | select(test("/rusttier-sys-[^/]+/out$"))')
-          test -f "$native/libzerotiercore.a"
+          native=$(cargo build --locked -p rusttier-macos --example utun-client --message-format=json | jq -r \
+            'select(.reason == "build-script-executed" and (.package_id | contains("/rusttier-sys#"))) | .out_dir')
+          if [[ ! -f "$native/libzerotiercore.a" ]]; then
+            echo "could not locate the vendored core archive in '$native'" >&2
+            exit 1
+          fi
           peer="$RUNNER_TEMP/rusttier-stock-peer"
           bash tests/macos-native-tests.sh "$archive" "$native/libzerotiercore.a" "$peer"
           echo "RUSTTIER_TEST_ZT_PEER=$peer" >> "$GITHUB_ENV"
@@ -158,6 +161,10 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - name: Compile and link the device SDK tests
         run: cargo test --locked -p rusttier --lib --tests --all-features --target aarch64-apple-ios --no-run
+      - name: Compile and link the Simulator SDK tests
+        run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim --no-run
+      - name: Lint the iOS SDK
+        run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- -D warnings
       - name: Boot the ARM64 iOS Simulator
         run: |
           devices=$(xcrun simctl list devices available -j)
@@ -169,8 +176,6 @@ jobs:
       - name: Run SDK tests inside the Simulator
         timeout-minutes: 8
         run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- --include-ignored --nocapture --test-threads=1
-      - name: Lint the iOS SDK
-        run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- -D warnings
 
   android:
     name: Android ${{ matrix.arch }}

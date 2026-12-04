@@ -223,11 +223,21 @@ fn directory_store_retires_alternate_network_and_moon_filenames() {
         symlink(&backup, &upper).unwrap();
         assert_eq!(store.load(key).unwrap().unwrap(), b"old state");
 
-        let distinct_names = !canonical.exists();
-        if distinct_names {
-            std::fs::write(&canonical, b"preferred state").unwrap();
-            assert_eq!(store.load(key).unwrap().unwrap(), b"preferred state");
-        }
+        // A lookup can follow the symlink, while creating a new file must
+        // detect an existing directory entry with either spelling.
+        let distinct_names = match std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&canonical)
+        {
+            Ok(mut file) => {
+                std::io::Write::write_all(&mut file, b"preferred state").unwrap();
+                assert_eq!(store.load(key).unwrap().unwrap(), b"preferred state");
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(error) => panic!("could not create canonical state: {error}"),
+        };
         store.save(key, Some(b"updated state")).unwrap();
         assert_eq!(std::fs::read(&canonical).unwrap(), b"updated state");
         if distinct_names {
