@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <thread>
 
@@ -31,6 +32,9 @@ struct Host {
 	bool leaveStarted = false;
 	bool holdFrame = false;
 	bool frameEntered = false;
+	bool captureWire = false;
+	int wireResult = 0;
+	std::vector<std::vector<unsigned char>> wire;
 	std::mutex portMutex;
 	std::condition_variable portChanged;
 	std::vector<ZT_VirtualNetworkConfigOperation> portEvents;
@@ -112,7 +116,14 @@ struct Host {
 		callbacks.stateGetFunction = load;
 		callbacks.statePutFunction = save;
 		callbacks.eventCallback = event;
-		callbacks.wirePacketSendFunction = [](ZT_Node*, void*, void*, int64_t, const sockaddr_storage*, const void*, unsigned int, unsigned int) { return 0; };
+		callbacks.wirePacketSendFunction = [](ZT_Node*, void* user, void*, int64_t, const sockaddr_storage*, const void* data, unsigned int size, unsigned int) {
+			auto& host = *static_cast<Host*>(user);
+			if (host.captureWire) {
+				const auto* bytes = static_cast<const unsigned char*>(data);
+				host.wire.emplace_back(bytes, bytes + size);
+			}
+			return host.wireResult;
+		};
 		callbacks.virtualNetworkConfigFunction = configurePort;
 		callbacks.virtualNetworkFrameFunction = frame;
 		return ZT_Node_new(node, &config, this, nullptr, &callbacks, 1000);
@@ -437,8 +448,10 @@ void controllerCredentialUpdatesInvalidateOlderFrameDecisions()
 		assert(membership.sign(controller) && tag.sign(controller));
 		for (bool membershipFirst : { false, true }) {
 			Membership state;
-			assert(state.addCredential(node->RR, nullptr, config, membershipFirst ? membership : tag) == Membership::ADD_ACCEPTED_NEW);
-			assert(state.addCredential(node->RR, nullptr, config, membershipFirst ? tag : membership) == Membership::ADD_ACCEPTED_NEW);
+			Membership::RevocationThresholds thresholds;
+			state.setRevocationThresholds(&thresholds);
+			assert(thresholds.recordVerified(membershipFirst ? membership : tag) == Membership::ADD_ACCEPTED_NEW);
+			assert(thresholds.recordVerified(membershipFirst ? tag : membership) == Membership::ADD_ACCEPTED_NEW);
 			assert(state.comRevocationThreshold() == 500);
 		}
 		const auto admitted = network->frameAuthorization();
@@ -448,7 +461,110 @@ void controllerCredentialUpdatesInvalidateOlderFrameDecisions()
 		const auto updated = network->frameAuthorization();
 		network->clean();
 		assert(network->addCredential(nullptr, controller.address(), membership) == Membership::ADD_ACCEPTED_REDUNDANT);
-		assert(updated.valid());
+		assert(network->addCredential(nullptr, controller.address(), tag) == Membership::ADD_ACCEPTED_NEW);
+		ZeroTier::Tag oldTag(id, 199, member.address(), 1, 5);
+		assert(oldTag.sign(controller));
+		assert(network->addCredential(nullptr, oldTag) == Membership::ADD_REJECTED);
+		assert(! updated.valid());
+		network->clean();
+		const auto refreshed = network->frameAuthorization();
+		assert(network->addCredential(nullptr, oldTag) == Membership::ADD_REJECTED);
+		assert(network->addCredential(nullptr, controller.address(), tag) == Membership::ADD_ACCEPTED_REDUNDANT);
+		assert(refreshed.valid());
+	}
+	ZT_Node_delete(raw);
+}
+
+void directHelloStaysWithinTheMtuAndRotatesMoonAnnouncements()
+{
+	using namespace ZeroTier;
+	Host host;
+	host.captureWire = true;
+	ZT_Node* raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto* node = reinterpret_cast<Node*>(raw);
+	const InetAddress destination("192.0.2.9/9993");
+	ZT_RustTier_PhysicalPath limit{};
+	limit.network = InetAddress("192.0.2.9/32");
+	limit.configuration.mtu = 510;
+	Identity remote;
+	remote.generate();
+	{
+		Peer peer(node->RR, node->RR->identity, remote);
+		for (const int encrypted : { 0, 1 }) {
+			ZT_Node_Config options{};
+			options.enableEncryptedHello = encrypted;
+			assert(ZT_RustTier_configureLocal(raw, &options, &limit, 1) == ZT_RESULT_OK);
+			std::set<uint64_t> observed;
+			for (unsigned int hello = 0; hello < 4; ++hello) {
+				host.wire.clear();
+				peer.sendHELLO(nullptr, 1, destination, node->now());
+				assert(host.wire.size() == 1);
+				assert(host.wire[0].size() <= 510);
+				Packet packet(host.wire[0].data(), host.wire[0].size());
+				assert(packet.dearmor(peer.key(), nullptr, remote) && packet.verb() == Packet::VERB_HELLO);
+				Identity remoteLocal;
+				InetAddress surface;
+				unsigned int offset = ZT_PROTO_VERB_HELLO_IDX_IDENTITY;
+				offset += remoteLocal.deserialize(packet, offset);
+				offset += surface.deserialize(packet, offset);
+				offset += 2 * sizeof(uint64_t);
+				packet.cryptField(peer.key(), offset, packet.size() - offset);
+				const auto count = packet.at<uint16_t>(offset);
+				offset += sizeof(uint16_t);
+				for (unsigned int i = 0; i < count; ++i) {
+					assert(packet[offset++] == World::TYPE_MOON);
+					observed.insert(packet.at<uint64_t>(offset));
+					offset += 2 * sizeof(uint64_t);
+				}
+				assert(offset == packet.size());
+				if (! encrypted && hello == 0) {
+					assert(count == 0);
+					for (uint64_t moon = 1; moon <= 24; ++moon) {
+						assert(ZT_Node_orbit(raw, nullptr, moon, remote.address().toInt()) == ZT_RESULT_OK);
+					}
+				}
+			}
+			assert(observed.size() == 24);
+		}
+	}
+	ZT_Node_delete(raw);
+}
+
+void pathPushMetricsCountOneAttemptPerWireCallback()
+{
+	using namespace ZeroTier;
+	Host host;
+	host.captureWire = true;
+	ZT_Node* raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto* node = reinterpret_cast<Node*>(raw);
+	const int64_t now = 2 * ZT_DIRECT_PATH_PUSH_INTERVAL;
+	volatile int64_t deadline = 0;
+	assert(ZT_Node_processBackgroundTasks(raw, nullptr, now, &deadline) == ZT_RESULT_OK);
+	const InetAddress local("192.0.2.8/9993");
+	assert(ZT_Node_addLocalInterfaceAddress(raw, &local));
+	Identity remote;
+	remote.generate();
+	{
+		Peer peer(node->RR, node->RR->identity, remote);
+		const auto path = node->RR->topology->getPath(1, InetAddress("192.0.2.9/9993"));
+		for (int sendResult : { 0, -1 }) {
+			host.wireResult = sendResult;
+			assert(ZT_Node_processBackgroundTasks(raw, nullptr, node->now() + now, &deadline) == ZT_RESULT_OK);
+			host.wire.clear();
+			const auto before = Metrics::pkt_push_direct_paths_out.value();
+			peer.received(nullptr, path, 1, 1, 0, Packet::VERB_ECHO, 0, Packet::VERB_NOP, true, 0, ZT_QOS_NO_FLOW);
+			unsigned int count = 0;
+			for (const auto& bytes : host.wire) {
+				Packet packet(bytes.data(), bytes.size());
+				if (packet.dearmor(peer.key(), nullptr, remote) && packet.verb() == Packet::VERB_PUSH_DIRECT_PATHS) {
+					++count;
+				}
+			}
+			assert(count == 1);
+			assert(Metrics::pkt_push_direct_paths_out.value() - before == count);
+		}
 	}
 	ZT_Node_delete(raw);
 }
@@ -555,6 +671,8 @@ int main()
 	retriesPortErrorWithoutResavingConfiguration();
 	leaveWaitsForAFrameAtTheAdvertisedMtu();
 	controllerCredentialUpdatesInvalidateOlderFrameDecisions();
+	directHelloStaysWithinTheMtuAndRotatesMoonAnnouncements();
+	pathPushMetricsCountOneAttemptPerWireCallback();
 	redirectAndReprobePreserveReceiveHistory();
 	networkMetricsFollowTheLastActiveMember();
 }

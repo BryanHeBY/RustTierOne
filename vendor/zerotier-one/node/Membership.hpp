@@ -19,6 +19,7 @@
 #include "Revocation.hpp"
 #include "Tag.hpp"
 
+#include <map>
 #include <stdint.h>
 
 #define ZT_MEMBERSHIP_CRED_ID_UNUSED 0xffffffffffffffffULL
@@ -38,6 +39,14 @@ class Network;
 class Membership {
   public:
 	enum AddCredentialResult { ADD_REJECTED, ADD_ACCEPTED_NEW, ADD_ACCEPTED_REDUNDANT, ADD_DEFERRED_FOR_WHOIS };
+
+	// Owned by Network and kept after the active peer membership is gone.
+	struct RevocationThresholds {
+		int64_t com = 0;
+		std::map<uint64_t, int64_t> byCredential;
+		AddCredentialResult recordVerified(const Revocation& rev);
+		const int64_t* threshold(Credential::Type type, uint32_t id) const;
+	};
 
 	Membership();
 
@@ -60,12 +69,12 @@ class Membership {
 	{
 		return _com.timestamp();
 	}
-	inline int64_t comRevocationThreshold()
+	inline int64_t comRevocationThreshold() const
 	{
-		return _comRevocationThreshold;
+		return _thresholds ? _thresholds->com : 0;
 	}
 
-	bool hasRevocations() const { return _comRevocationThreshold != 0 || _revocations.size() != 0; }
+	void setRevocationThresholds(const RevocationThresholds* thresholds) { _thresholds = thresholds; }
 
 	/**
 	 * Check whether we should push MULTICAST_LIKEs to this peer, and update last sent time if true
@@ -91,7 +100,7 @@ class Membership {
 	 */
 	inline bool isAllowedOnNetwork(const NetworkConfig& thisNodeNetworkConfig, const Identity& otherNodeIdentity) const
 	{
-		return thisNodeNetworkConfig.isPublic() || (((_com.timestamp() > _comRevocationThreshold) && (thisNodeNetworkConfig.com.agreesWith(_com, otherNodeIdentity))));
+		return thisNodeNetworkConfig.isPublic() || (((_com.timestamp() > comRevocationThreshold()) && (thisNodeNetworkConfig.com.agreesWith(_com, otherNodeIdentity))));
 	}
 
 	inline bool recentlyAssociated(const int64_t now) const
@@ -152,11 +161,6 @@ class Membership {
 	 * Validate and add a credential if signature is okay and it's otherwise good
 	 */
 	AddCredentialResult addCredential(const RuntimeEnvironment* RR, void* tPtr, const NetworkConfig& nconf, const CertificateOfOwnership& coo);
-
-	/**
-	 * Validate and add a credential if signature is okay and it's otherwise good
-	 */
-	AddCredentialResult addCredential(const RuntimeEnvironment* RR, void* tPtr, const NetworkConfig& nconf, const Revocation& rev);
 
 	/**
 	 * Clean internal databases of stale entries
@@ -223,7 +227,7 @@ class Membership {
 	{
 		const int64_t ts = remoteCredential.timestamp();
 		if (((ts >= nconf.timestamp) ? (ts - nconf.timestamp) : (nconf.timestamp - ts)) <= nconf.credentialTimeMaxDelta) {
-			const int64_t* threshold = _revocations.get(credentialKey(C::credentialType(), remoteCredential.id()));
+			const int64_t* threshold = _thresholds ? _thresholds->threshold(C::credentialType(), remoteCredential.id()) : nullptr;
 			return ((! threshold) || (ts > *threshold));
 		}
 		return false;
@@ -244,17 +248,13 @@ class Membership {
 	// Last time we pushed MULTICAST_LIKE(s)
 	int64_t _lastUpdatedMulticast;
 
-	// Revocation threshold for COM or 0 if none
-	int64_t _comRevocationThreshold;
-
 	// Time we last pushed credentials
 	int64_t _lastPushedCredentials;
 
 	// Remote member's latest network COM
 	CertificateOfMembership _com;
 
-	// Revocations by credentialKey()
-	Hashtable<uint64_t, int64_t> _revocations;
+	const RevocationThresholds* _thresholds = nullptr;
 
 	// Remote credentials that we have received from this member (and that are valid)
 	Hashtable<uint32_t, Tag> _remoteTags;

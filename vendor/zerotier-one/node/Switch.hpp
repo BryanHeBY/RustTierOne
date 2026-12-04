@@ -48,6 +48,7 @@ class Peer;
  * wraps/unwraps accordingly. It also handles queues and timeouts and such.
  */
 class Switch {
+	friend class IncomingPacket;
 	struct ManagedQueue;
 	struct TXQueueEntry;
 
@@ -207,7 +208,11 @@ class Switch {
   private:
 	bool _shouldUnite(const int64_t now, const Address& source, const Address& destination);
 	bool _trySend(void* tPtr, Packet& packet, bool encrypt, const uint64_t nwid, const int32_t flowId, const FrameAuthorization& authorization);
-	void _sendViaSpecificPath(void* tPtr, SharedPtr<Peer> peer, SharedPtr<Path> viaPath, uint16_t userSpecifiedMtu, int64_t now, Packet& packet, bool encrypt, int32_t flowId, const FrameAuthorization& authorization);
+	unsigned int _pathMtu(const SharedPtr<Path>& path, uint64_t& trustedPathId) const;
+	static unsigned int _fragmentBudget(unsigned int mtu);
+	static bool _fitsFragmentBudget(unsigned int size, unsigned int mtu);
+	void _sendViaPaths(void* tPtr, const SharedPtr<Peer>& peer, const SharedPtr<Path>* paths, unsigned int count, unsigned int mtu, uint64_t trustedPathId, int64_t now, Packet& packet, bool encrypt, int32_t flowId, const FrameAuthorization& authorization, bool expectReply = true);
+	void _sendReply(void* tPtr, const SharedPtr<Peer>& peer, const SharedPtr<Path>& path, int64_t now, Packet& packet);
 	void _recordOutgoingPacketMetrics(const Packet& p);
 
 	const RuntimeEnvironment* const RR;

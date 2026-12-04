@@ -228,6 +228,8 @@ A `physical` entry may also set `mtu` to bound ZeroTier's UDP payload size for i
 
 Set `settings.defaultBondingPolicy` in `local.conf` to `active-backup`, `broadcast`, `balance-rr`, `balance-xor`, or `balance-aware` to enable the native multipath engine for direct peers. The default is `none`. Enabling bonding disables TCP fallback. Use `rusttier-cli peer <node-id>` to inspect the policy and link state. Embedded hosts can implement `WireTransport::socket_info` and call `NodeHandle::set_bonding_policy` to change the policy. [ZeroTier multipath](https://docs.zerotier.com/multipath/)
 
+Direct HELLOs keep their handshake in one UDP packet and rotate optional Moon announcements when space is limited. Broadcast bonds use the same fragment boundaries on every eligible link that can carry the packet within the protocol's fragment limit. This lets the receiver combine fragments from different links. A ZeroTier One 1.16.2 receiver can deliver a second complete UDP datagram when both full sets of fragments arrive separately.
+
 Define named profiles under `settings.policies`. Select one with `defaultBondingPolicy` or override it for a ten-digit node ID under `peerSpecificBonds`. Use `none` to opt a peer out of bonding. With only peer opt-outs configured, TCP fallback remains available. A profile can set `failoverInterval`, `upDelay`, `downDelay`, `linkSelectMethod`, `packetsPerLink`, and `linkQuality`. Use `links` to specify the participating interfaces and their primary or spare mode, failover order, capacity, IP family preference, and MTU. Embedded hosts use `NodeHandle::configure_bonding` for the same settings.
 
 ```json

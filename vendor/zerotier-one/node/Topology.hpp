@@ -320,7 +320,9 @@ class Topology {
 		for (unsigned int i = 0, j = _numConfiguredPhysicalPaths; i < j; ++i) {
 			if (_physicalPathConfig[i].first.containsAddress(physicalAddress)) {
 				trustedPathId = _physicalPathConfig[i].second.trustedPathId;
-				mtu = _physicalPathConfig[i].second.mtu;
+				if (_physicalPathConfig[i].second.mtu > 0) {
+					mtu = _physicalPathConfig[i].second.mtu;
+				}
 				return;
 			}
 		}
@@ -334,12 +336,10 @@ class Topology {
 	 */
 	inline unsigned int getOutboundPathMtu(const InetAddress& physicalAddress)
 	{
-		for (unsigned int i = 0, j = _numConfiguredPhysicalPaths; i < j; ++i) {
-			if (_physicalPathConfig[i].first.containsAddress(physicalAddress)) {
-				return _physicalPathConfig[i].second.mtu;
-			}
-		}
-		return ZT_DEFAULT_PHYSMTU;
+		unsigned int mtu = ZT_DEFAULT_PHYSMTU;
+		uint64_t unusedTrust = 0;
+		getOutboundPathInfo(physicalAddress, mtu, unusedTrust);
+		return mtu;
 	}
 
 	/**
@@ -417,7 +417,7 @@ class Topology {
 	static inline ZT_PhysicalPathConfiguration normalizedPhysicalPath(ZT_PhysicalPathConfiguration config)
 	{
 		if (config.mtu <= 0) {
-			config.mtu = ZT_DEFAULT_PHYSMTU;
+			config.mtu = 0;
 		}
 		else if (config.mtu < ZT_MIN_PHYSMTU) {
 			config.mtu = ZT_MIN_PHYSMTU;

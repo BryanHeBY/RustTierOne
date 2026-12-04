@@ -518,8 +518,18 @@ bool IncomingPacket::_doHELLO(const RuntimeEnvironment* RR, void* tPtr, const bo
 	_path->address().serialize(outp);
 	const unsigned int worldUpdateSizeAt = outp.size();
 	outp.addSize(2);   // make room for 16-bit size field
+	uint64_t unusedTrust = 0;
+	const auto mtu = RR->sw->_pathMtu(_path, unusedTrust);
+	const auto limit = std::min<unsigned int>(outp.capacity(), Switch::_fragmentBudget(mtu));
+	const auto appendWorld = [&](const World& world) {
+		Buffer<ZT_WORLD_MAX_SERIALIZED_LENGTH> update;
+		world.serialize(update, false);
+		if (outp.size() + update.size() <= limit) {
+			outp.append(update.data(), update.size());
+		}
+	};
 	if ((planetWorldId) && (RR->topology->planetWorldTimestamp() > planetWorldTimestamp) && (planetWorldId == RR->topology->planetWorldId())) {
-		RR->topology->planet().serialize(outp, false);
+		appendWorld(RR->topology->planet());
 	}
 	if (! moonIdsAndTimestamps.empty()) {
 		std::vector<World> moons(RR->topology->moons());
@@ -527,7 +537,7 @@ bool IncomingPacket::_doHELLO(const RuntimeEnvironment* RR, void* tPtr, const bo
 			for (std::vector<std::pair<uint64_t, uint64_t> >::const_iterator i(moonIdsAndTimestamps.begin()); i != moonIdsAndTimestamps.end(); ++i) {
 				if (i->first == m->id()) {
 					if (m->timestamp() > i->second) {
-						m->serialize(outp, false);
+						appendWorld(*m);
 					}
 					break;
 				}
@@ -536,10 +546,8 @@ bool IncomingPacket::_doHELLO(const RuntimeEnvironment* RR, void* tPtr, const bo
 	}
 	outp.setAt<uint16_t>(worldUpdateSizeAt, (uint16_t)(outp.size() - (worldUpdateSizeAt + 2)));
 
-	outp.armor(peer->key(), true, false, peer->aesKeysIfSupported(), peer->identity());
-	peer->recordOutgoingPacket(_path, outp.packetId(), outp.payloadLength(), outp.verb(), ZT_QOS_NO_FLOW, now);
 	Metrics::pkt_ok_out++;
-	_path->send(RR, tPtr, outp.data(), outp.size(), now);
+	RR->sw->_sendReply(tPtr, peer, _path, now, outp);
 
 	peer->setRemoteVersion(protoVersion, vMajor, vMinor, vRevision);   // important for this to go first so received() knows the version
 	peer->received(tPtr, _path, hops(), pid, payloadLength(), Packet::VERB_HELLO, 0, Packet::VERB_NOP, false, 0, ZT_QOS_NO_FLOW);
@@ -1002,10 +1010,8 @@ bool IncomingPacket::_doEXT_FRAME(const RuntimeEnvironment* RR, void* tPtr, cons
 			outp.append((uint64_t)packetId());
 			outp.append((uint64_t)nwid);
 			const int64_t now = RR->node->now();
-			outp.armor(peer->key(), true, false, peer->aesKeysIfSupported(), peer->identity());
-			peer->recordOutgoingPacket(_path, outp.packetId(), outp.payloadLength(), outp.verb(), ZT_QOS_NO_FLOW, now);
 			Metrics::pkt_ok_out++;
-			_path->send(RR, tPtr, outp.data(), outp.size(), RR->node->now());
+			RR->sw->_sendReply(tPtr, peer, _path, now, outp);
 		}
 
 		peer->received(tPtr, _path, hops(), packetId(), payloadLength(), Packet::VERB_EXT_FRAME, 0, Packet::VERB_NOP, true, nwid, _flowId);
@@ -1032,10 +1038,8 @@ bool IncomingPacket::_doECHO(const RuntimeEnvironment* RR, void* tPtr, const Sha
 	if (size() > ZT_PACKET_IDX_PAYLOAD) {
 		outp.append(reinterpret_cast<const unsigned char*>(data()) + ZT_PACKET_IDX_PAYLOAD, size() - ZT_PACKET_IDX_PAYLOAD);
 	}
-	outp.armor(peer->key(), true, false, peer->aesKeysIfSupported(), peer->identity());
-	peer->recordOutgoingPacket(_path, outp.packetId(), outp.payloadLength(), outp.verb(), ZT_QOS_NO_FLOW, now);
 	Metrics::pkt_ok_out++;
-	_path->send(RR, tPtr, outp.data(), outp.size(), RR->node->now());
+	RR->sw->_sendReply(tPtr, peer, _path, now, outp);
 
 	peer->received(tPtr, _path, hops(), pid, payloadLength(), Packet::VERB_ECHO, 0, Packet::VERB_NOP, false, 0, ZT_QOS_NO_FLOW);
 
@@ -1253,10 +1257,8 @@ bool IncomingPacket::_doNETWORK_CONFIG(const RuntimeEnvironment* RR, void* tPtr,
 			outp.append((uint64_t)network->id());
 			outp.append((uint64_t)configUpdateId);
 			const int64_t now = RR->node->now();
-			outp.armor(peer->key(), true, false, peer->aesKeysIfSupported(), peer->identity());
-			peer->recordOutgoingPacket(_path, outp.packetId(), outp.payloadLength(), outp.verb(), ZT_QOS_NO_FLOW, now);
 			Metrics::pkt_ok_out++;
-			_path->send(RR, tPtr, outp.data(), outp.size(), RR->node->now());
+			RR->sw->_sendReply(tPtr, peer, _path, now, outp);
 		}
 	}
 
@@ -1298,10 +1300,8 @@ bool IncomingPacket::_doMULTICAST_GATHER(const RuntimeEnvironment* RR, void* tPt
 		outp.append((uint32_t)mg.adi());
 		const unsigned int gatheredLocally = RR->mc->gather(peer->address(), nwid, mg, outp, gatherLimit);
 		if (gatheredLocally > 0) {
-			outp.armor(peer->key(), true, false, peer->aesKeysIfSupported(), peer->identity());
-			peer->recordOutgoingPacket(_path, outp.packetId(), outp.payloadLength(), outp.verb(), ZT_QOS_NO_FLOW, now);
 			Metrics::pkt_ok_out++;
-			_path->send(RR, tPtr, outp.data(), outp.size(), now);
+			RR->sw->_sendReply(tPtr, peer, _path, now, outp);
 		}
 	}
 
@@ -1406,10 +1406,8 @@ bool IncomingPacket::_doMULTICAST_FRAME(const RuntimeEnvironment* RR, void* tPtr
 			outp.append((unsigned char)0x02);	// flag 0x02 = contains gather results
 			if (RR->mc->gather(peer->address(), nwid, to, outp, gatherLimit)) {
 				const int64_t now = RR->node->now();
-				outp.armor(peer->key(), true, false, peer->aesKeysIfSupported(), peer->identity());
-				peer->recordOutgoingPacket(_path, outp.packetId(), outp.payloadLength(), outp.verb(), ZT_QOS_NO_FLOW, now);
 				Metrics::pkt_ok_out++;
-				_path->send(RR, tPtr, outp.data(), outp.size(), RR->node->now());
+				RR->sw->_sendReply(tPtr, peer, _path, now, outp);
 			}
 		}
 

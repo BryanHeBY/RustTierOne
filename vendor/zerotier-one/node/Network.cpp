@@ -1698,7 +1698,7 @@ void Network::clean()
 		Membership* m = (Membership*)0;
 		Hashtable<Address, Membership>::Iterator i(_memberships);
 		while (i.next(a, m)) {
-			if (! m->hasRevocations() && ! RR->topology->getPeerNoCache(*a)) {
+			if (! RR->topology->getPeerNoCache(*a)) {
 				_memberships.erase(*a);
 				_newFrameEpoch(_permitsFrames());
 			}
@@ -1773,9 +1773,27 @@ Membership::AddCredentialResult Network::addCredential(void* tPtr, const Address
 	}
 
 	Mutex::Lock _l(_lock);
-	Membership& m = _membership(rev.target());
-
-	const Membership::AddCredentialResult result = _credentialUpdated(m.addCredential(RR, tPtr, *_config, rev));
+	const int verified = rev.verify(RR, tPtr);
+	if (verified != 0) {
+		if (verified == 1) {
+			return Membership::ADD_DEFERRED_FOR_WHOIS;
+		}
+		RR->t->credentialRejected(tPtr, rev, "invalid");
+		return Membership::ADD_REJECTED;
+	}
+	auto [history, inserted] = _revocationHistory.try_emplace(rev.target());
+	const auto result = _credentialUpdated(history->second.recordVerified(rev));
+	if (result == Membership::ADD_ACCEPTED_NEW) {
+		if (auto* member = _memberships.get(rev.target())) {
+			member->setRevocationThresholds(&history->second);
+		}
+	}
+	else if (inserted) {
+		_revocationHistory.erase(history);
+	}
+	if (result == Membership::ADD_REJECTED) {
+		RR->t->credentialRejected(tPtr, rev, "invalid");
+	}
 
 	if ((result == Membership::ADD_ACCEPTED_NEW) && (rev.fastPropagate())) {
 		Address* a = (Address*)0;
@@ -1996,7 +2014,15 @@ std::vector<MulticastGroup> Network::_allMulticastGroups() const
 Membership& Network::_membership(const Address& a)
 {
 	// assumes _lock is locked
-	return _memberships[a];
+	if (auto* member = _memberships.get(a)) {
+		return *member;
+	}
+	auto& member = _memberships[a];
+	const auto history = _revocationHistory.find(a);
+	if (history != _revocationHistory.end()) {
+		member.setRevocationThresholds(&history->second);
+	}
+	return member;
 }
 
 void Network::setAuthenticationRequired(void* tPtr, const char* issuerURL, const char* centralEndpoint, const char* clientID, const char* ssoProvider, const char* nonce, const char* state)

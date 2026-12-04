@@ -1063,14 +1063,33 @@ bool Switch::_trySend(void* tPtr, Packet& packet, bool encrypt, const uint64_t n
 		if ((peer->bondingPolicy() == ZT_BOND_POLICY_BROADCAST) && (packet.verb() == Packet::VERB_FRAME || packet.verb() == Packet::VERB_EXT_FRAME)) {
 			Mutex::Lock _l(peer->_paths_m);
 			Mutex::Lock _lb(peer->_bond_m);
+			SharedPtr<Path> paths[ZT_MAX_PEER_NETWORK_PATHS];
+			unsigned int count = 0;
+			unsigned int mtu = ZT_MAX_PHYSMTU;
+			uint64_t trustedPathId = 0;
 			bool usedPath = false;
-			for (int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
-				if (peer->_paths[i].p && peer->_paths[i].p->alive(now) && peer->_bond && peer->_bond->allowsPath(peer->_paths[i].p)) {
-					uint16_t userSpecifiedMtu = peer->_paths[i].p->mtu();
-					Packet outbound(packet);
-					_sendViaSpecificPath(tPtr, peer, peer->_paths[i].p, userSpecifiedMtu, now, outbound, encrypt, flowId, authorization);
+			for (const auto& candidate : peer->_paths) {
+				if (candidate.p && candidate.p->alive(now) && peer->_bond && peer->_bond->allowsPath(candidate.p)) {
 					usedPath = true;
+					uint64_t pathTrust = 0;
+					const unsigned int pathMtu = _pathMtu(candidate.p, pathTrust);
+					if (! _fitsFragmentBudget(packet.size(), pathMtu)) {
+						continue;
+					}
+					// Reassembly uses packet ID and fragment number. Every
+					// copy must have identical bytes and fragment boundaries.
+					mtu = std::min(mtu, pathMtu);
+					if (! count) {
+						trustedPathId = pathTrust;
+					}
+					else if (trustedPathId != pathTrust) {
+						trustedPathId = 0;
+					}
+					paths[count++] = candidate.p;
 				}
+			}
+			if (count) {
+				_sendViaPaths(tPtr, peer, paths, count, mtu, trustedPathId, now, packet, encrypt, flowId, authorization);
 			}
 			if (usedPath) {
 				return true;
@@ -1086,36 +1105,52 @@ bool Switch::_trySend(void* tPtr, Packet& packet, bool encrypt, const uint64_t n
 				}
 			}
 		}
-		uint16_t userSpecifiedMtu = viaPath->mtu();
-		_sendViaSpecificPath(tPtr, peer, viaPath, userSpecifiedMtu, now, packet, encrypt, flowId, authorization);
+		uint64_t trustedPathId = 0;
+		const unsigned int mtu = _pathMtu(viaPath, trustedPathId);
+		_sendViaPaths(tPtr, peer, &viaPath, 1, mtu, trustedPathId, now, packet, encrypt, flowId, authorization);
 		return true;
 	}
 	return false;
 }
 
-void Switch::_sendViaSpecificPath(void* tPtr, SharedPtr<Peer> peer, SharedPtr<Path> viaPath, uint16_t userSpecifiedMtu, int64_t now, Packet& packet, bool encrypt, int32_t flowId, const FrameAuthorization& authorization)
+unsigned int Switch::_pathMtu(const SharedPtr<Path>& path, uint64_t& trustedPathId) const
 {
-	unsigned int mtu = ZT_DEFAULT_PHYSMTU;
-	uint64_t trustedPathId = 0;
-	RR->topology->getOutboundPathInfo(viaPath->address(), mtu, trustedPathId);
+	unsigned int mtu = 0;
+	RR->topology->getOutboundPathInfo(path->address(), mtu, trustedPathId);
+	if (const auto bondMtu = path->mtu()) {
+		mtu = mtu ? std::min<unsigned int>(mtu, bondMtu) : bondMtu;
+	}
+	return std::min<unsigned int>(mtu ? mtu : ZT_DEFAULT_PHYSMTU, ZT_MAX_PHYSMTU);
+}
 
-	if (userSpecifiedMtu > 0) {
-		mtu = userSpecifiedMtu;
-	}
-	// Physical prefixes are normalized by Topology. A bond's link override
-	// can be smaller and must be honored for both sending and fragmentation.
-	mtu = std::min<unsigned int>(mtu, ZT_MAX_PHYSMTU);
-	if (mtu <= ZT_PROTO_MIN_FRAGMENT_LENGTH) {
+unsigned int Switch::_fragmentBudget(unsigned int mtu)
+{
+	return mtu > ZT_PROTO_MIN_FRAGMENT_LENGTH ? mtu + (ZT_MAX_PACKET_FRAGMENTS - 1) * (mtu - ZT_PROTO_MIN_FRAGMENT_LENGTH) : 0;
+}
+
+bool Switch::_fitsFragmentBudget(unsigned int size, unsigned int mtu)
+{
+	return size <= _fragmentBudget(mtu);
+}
+
+void Switch::_sendReply(void* tPtr, const SharedPtr<Peer>& peer, const SharedPtr<Path>& path, int64_t now, Packet& packet)
+{
+	uint64_t unusedTrust = 0;
+	const unsigned int mtu = _pathMtu(path, unusedTrust);
+	_sendViaPaths(tPtr, peer, &path, 1, mtu, 0, now, packet, true, ZT_QOS_NO_FLOW, {}, false);
+}
+
+void Switch::_sendViaPaths(void* tPtr, const SharedPtr<Peer>& peer, const SharedPtr<Path>* paths, unsigned int count, unsigned int mtu, uint64_t trustedPathId, int64_t now, Packet& packet, bool encrypt, int32_t flowId, const FrameAuthorization& authorization, bool expectReply)
+{
+	if (! _fitsFragmentBudget(packet.size(), mtu)) {
 		return;
 	}
+	const auto verb = packet.verb();
+	const auto payloadLength = packet.payloadLength();
+	const unsigned int headSize = std::min(packet.size(), mtu);
 	const unsigned int fragmentPayload = mtu - ZT_PROTO_MIN_FRAGMENT_LENGTH;
-	if (packet.size() > mtu + (ZT_MAX_PACKET_FRAGMENTS - 1) * fragmentPayload) {
-		// A receiver cannot reassemble more than ZT_MAX_PACKET_FRAGMENTS.
-		// Discard before sending any fragment or recording a reply expectation.
-		return;
-	}
-	unsigned int chunkSize = std::min(packet.size(), mtu);
-	packet.setFragmented(chunkSize < packet.size());
+	const unsigned int totalFragments = 1 + (packet.size() - headSize + fragmentPayload - 1) / fragmentPayload;
+	packet.setFragmented(totalFragments > 1);
 
 	if (trustedPathId) {
 		packet.setTrusted(trustedPathId);
@@ -1124,29 +1159,30 @@ void Switch::_sendViaSpecificPath(void* tPtr, SharedPtr<Peer> peer, SharedPtr<Pa
 		if (! packet.isEncrypted()) {
 			packet.armor(peer->key(), encrypt, false, peer->aesKeysIfSupported(), peer->identity());
 		}
-		RR->node->expectReplyTo(packet.packetId());
+		if (expectReply) {
+			RR->node->expectReplyTo(packet.packetId());
+		}
 	}
 
-	if (authorization.current && ! authorization.valid()) {
-		return;
+	bool sentHead[ZT_MAX_PEER_NETWORK_PATHS] = {};
+	for (unsigned int i = 0; i < count; ++i) {
+		if (authorization.current && ! authorization.valid()) {
+			return;
+		}
+		const auto& path = paths[i];
+		peer->recordOutgoingPacket(path, packet.packetId(), payloadLength, verb, flowId, now);
+		sentHead[i] = path->send(RR, tPtr, packet.data(), headSize, now);
 	}
-	peer->recordOutgoingPacket(viaPath, packet.packetId(), packet.payloadLength(), packet.verb(), flowId, now);
-
-	if (viaPath->send(RR, tPtr, packet.data(), chunkSize, now)) {
-		if (chunkSize < packet.size()) {
-			// Too big for one packet, fragment the rest
-			unsigned int fragStart = chunkSize;
-			unsigned int remaining = packet.size() - chunkSize;
-			const unsigned int totalFragments = 1 + (remaining + fragmentPayload - 1) / fragmentPayload;
-
-			for (unsigned int fno = 1; fno < totalFragments; ++fno) {
-				chunkSize = std::min(remaining, fragmentPayload);
-				Packet::Fragment frag(packet, fragStart, chunkSize, fno, totalFragments);
-				viaPath->send(RR, tPtr, frag.data(), frag.size(), now);
-				fragStart += chunkSize;
-				remaining -= chunkSize;
+	unsigned int offset = headSize;
+	for (unsigned int fno = 1; fno < totalFragments; ++fno) {
+		const unsigned int size = std::min(packet.size() - offset, fragmentPayload);
+		const Packet::Fragment fragment(packet, offset, size, fno, totalFragments);
+		for (unsigned int i = 0; i < count; ++i) {
+			if (sentHead[i]) {
+				paths[i]->send(RR, tPtr, fragment.data(), fragment.size(), now);
 			}
 		}
+		offset += size;
 	}
 }
 

@@ -510,6 +510,7 @@ class Network {
 	int _portError;	  // return value from port config callback
 	std::string _authenticationURL;
 
+	std::map<Address, Membership::RevocationThresholds> _revocationHistory;
 	Hashtable<Address, Membership> _memberships;
 
 	Mutex _lock;

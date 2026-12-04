@@ -3095,6 +3095,82 @@ def capture_bond_traffic(rust, stock_id, overlay, server_port, policy, paths, fl
         raise RuntimeError(f"{policy} split a flow between physical links during steady traffic")
 
 
+def verify_broadcast_fragments(rust, stock, overlay, paths):
+    receiver = """
+import random, socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+    server.bind((sys.argv[1], 0))
+    print(server.getsockname()[1], flush=True)
+    for phase in range(4):
+        original = random.Random(phase).randbytes(1280)
+        server.settimeout(5)
+        assert server.recv(2048) == original, f'changed payload in phase {phase}'
+        server.settimeout(0.25)
+        try:
+            duplicate = server.recv(2048)
+        except TimeoutError:
+            pass
+        else:
+            # A stock receiver can deliver another full packet after freeing
+            # its first reassembly entry. Split and single-copy phases still
+            # admit exactly one complete set of fragments.
+            assert phase == 0 and duplicate == original, f'unexpected duplicate in phase {phase}'
+            print('stock delivered both complete copies', file=sys.stderr, flush=True)
+        print(phase, flush=True)
+"""
+    sender = """
+import random, socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.sendto(random.Random(int(sys.argv[3])).randbytes(1280), (sys.argv[1], int(sys.argv[2])))
+"""
+    for interface, mtu in [("node-rust", 480), ("backup-rust", 900)]:
+        rust.command("bond", "setmtu", str(mtu), interface, paths[interface])
+    filter_table = "broadcast_fragments"
+    server = subprocess.Popen([*stock.prefix, sys.executable, "-c", receiver, overlay],
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        port = bond_server_line(server, "broadcast fragment receiver")
+        for phase in range(4):
+            if phase == 3:
+                rust.command("bond", "setmtu", "480", "backup-rust", paths["backup-rust"])
+            if phase == 1:
+                run(*rust.prefix, "tc", "qdisc", "add", "dev", "node-rust", "root", "netem", "delay", "150ms")
+            if phase == 2:
+                run(*rust.prefix, "tc", "qdisc", "del", "dev", "node-rust", "root")
+            if phase:
+                run(*stock.prefix, "nft", "delete", "table", "inet", filter_table, check=False)
+            if phase in (1, 3):
+                # The UDP payload starts after 64 bits. Its thirteenth byte
+                # distinguishes continuation fragments from the head packet.
+                rules = '''iifname "node-stock" udp dport 9993 @th,168,8 0xff drop
+                    iifname "backup-stock" udp dport 9993 udp length > 450 @th,168,8 != 0xff drop'''
+            elif phase == 2:
+                rules = '''iifname "node-stock" udp dport 9993 @th,168,8 0xff drop
+                    iifname "node-stock" udp dport 9993 udp length > 450 drop'''
+            else:
+                rules = ""
+            if rules:
+                run(*stock.prefix, "nft", "-f", "-", input=f"""
+                    table inet {filter_table} {{
+                        chain receive {{ type filter hook input priority 0;
+                            {rules}
+                        }}
+                    }}
+                """)
+            run(*rust.prefix, sys.executable, "-c", sender, overlay, port, str(phase))
+            if bond_server_line(server, "broadcast fragment receiver") != str(phase):
+                raise RuntimeError("stock did not reassemble the original broadcast payload")
+        if server.wait(timeout=5) != 0:
+            raise RuntimeError("broadcast fragment receiver failed")
+    finally:
+        run(*rust.prefix, "tc", "qdisc", "del", "dev", "node-rust", "root", check=False)
+        run(*stock.prefix, "nft", "delete", "table", "inet", filter_table, check=False)
+        stop(server)
+    for interface, remote in paths.items():
+        rust.command("bond", "setmtu", "1200", interface, remote)
+    print("Stock reassembled identical broadcast payloads from mixed-MTU links and a surviving copy", flush=True)
+
+
 def test_bond_policy(rust, stock, stock_id, overlay, policy, paths, family):
     def bond_ready(interfaces):
         peer = rust.request("bond", "show", stock_id)
@@ -3127,6 +3203,8 @@ def test_bond_policy(rust, stock, stock_id, overlay, policy, paths, family):
         time.sleep(16)
         if not bond_ready(paths):
             raise RuntimeError(f"{policy} dropped a healthy link after the nomination trial")
+        if policy == "broadcast":
+            verify_broadcast_fragments(rust, stock, overlay, paths)
         run(*rust.prefix, "ip", "link", "set", "node-rust", "down")
         surviving = {"backup-rust": paths["backup-rust"]}
         until(f"{policy} to remove the retired socket from the bond", lambda: bond_ready(surviving)

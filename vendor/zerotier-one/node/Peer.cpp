@@ -249,11 +249,10 @@ void Peer::received(
 						++p;
 					}
 					if (count) {
-						Metrics::pkt_push_direct_paths_out++;
 						outp->setAt(ZT_PACKET_IDX_PAYLOAD, (uint16_t)count);
 						outp->compress();
 						outp->armor(_key, true, false, aesKeysIfSupported(), _id);
-						Metrics::pkt_push_direct_paths_out++;
+						Metrics::pkt_push_direct_paths_out++;   // one attempt submitted to the path
 						path->send(RR, tPtr, outp->data(), outp->size(), now);
 					}
 					delete outp;
@@ -448,18 +447,32 @@ void Peer::sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& a
 
 	const unsigned int startCryptedPortionAt = outp.size();
 
-	std::vector<World> moons(RR->topology->moons());
-	std::vector<uint64_t> moonsWanted(RR->topology->moonsWanted());
-	outp.append((uint16_t)(moons.size() + moonsWanted.size()));
-	for (std::vector<World>::const_iterator m(moons.begin()); m != moons.end(); ++m) {
-		outp.append((uint8_t)m->type());
-		outp.append((uint64_t)m->id());
-		outp.append((uint64_t)m->timestamp());
+	const bool extendedArmor = atAddress && RR->node->encryptedHelloEnabled();
+	const size_t budget = atAddress ? RR->topology->getOutboundPathMtu(atAddress) : ZT_PROTO_MAX_PACKET_LENGTH;
+	const size_t fixedSize = outp.size() + sizeof(uint16_t) + (extendedArmor ? ZT_ECC_EPHEMERAL_PUBLIC_KEY_LEN : 0);
+	if (fixedSize > budget) {
+		return;
 	}
-	for (std::vector<uint64_t>::const_iterator m(moonsWanted.begin()); m != moonsWanted.end(); ++m) {
-		outp.append((uint8_t)World::TYPE_MOON);
-		outp.append(*m);
-		outp.append((uint64_t)0);
+	const auto moons = RR->topology->moons();
+	const auto moonsWanted = RR->topology->moonsWanted();
+	const size_t available = moons.size() + moonsWanted.size();
+	const size_t entrySize = sizeof(uint8_t) + 2 * sizeof(uint64_t);
+	const size_t count = std::min(available, (budget - fixedSize) / entrySize);
+	const size_t first = (count && count < available) ? _nextHelloMoon.fetch_add(count, std::memory_order_relaxed) % available : 0;
+	outp.append((uint16_t)count);
+	for (size_t i = 0; i < count; ++i) {
+		const size_t index = (first + i) % available;
+		if (index < moons.size()) {
+			const auto& moon = moons[index];
+			outp.append((uint8_t)moon.type());
+			outp.append(moon.id());
+			outp.append(moon.timestamp());
+		}
+		else {
+			outp.append((uint8_t)World::TYPE_MOON);
+			outp.append(moonsWanted[index - moons.size()]);
+			outp.append((uint64_t)0);
+		}
 	}
 
 	outp.cryptField(_key, startCryptedPortionAt, outp.size() - startCryptedPortionAt);
@@ -467,7 +480,7 @@ void Peer::sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& a
 	Metrics::pkt_hello_out++;
 
 	if (atAddress) {
-		outp.armor(_key, false, RR->node->encryptedHelloEnabled(), nullptr, _id);
+		outp.armor(_key, false, extendedArmor, nullptr, _id);
 		RR->node->expectReplyTo(outp.packetId());
 		RR->node->putPacket(tPtr, RR->node->lowBandwidthModeEnabled() ? localSocket : -1, atAddress, outp.data(), outp.size());
 	}

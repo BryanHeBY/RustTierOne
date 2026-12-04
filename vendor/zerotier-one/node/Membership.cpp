@@ -21,7 +21,7 @@
 
 namespace ZeroTier {
 
-Membership::Membership() : _lastUpdatedMulticast(0), _comRevocationThreshold(0), _lastPushedCredentials(0), _revocations(4), _remoteTags(4), _remoteCaps(4), _remoteCoos(4)
+Membership::Membership() : _lastUpdatedMulticast(0), _lastPushedCredentials(0), _remoteTags(4), _remoteCaps(4), _remoteCoos(4)
 {
 }
 
@@ -99,7 +99,7 @@ void Membership::pushCredentials(const RuntimeEnvironment* RR, void* tPtr, const
 Membership::AddCredentialResult Membership::addCredential(const RuntimeEnvironment* RR, void* tPtr, const NetworkConfig& nconf, const CertificateOfMembership& com)
 {
 	const int64_t newts = com.timestamp();
-	if (newts <= _comRevocationThreshold) {
+	if (newts <= comRevocationThreshold()) {
 		RR->t->credentialRejected(tPtr, com, "revoked");
 		return ADD_REJECTED;
 	}
@@ -128,8 +128,14 @@ Membership::AddCredentialResult Membership::addCredential(const RuntimeEnvironme
 
 // Template out addCredential() for many cred types to avoid copypasta
 template <typename C>
-static Membership::AddCredentialResult _addCredImpl(Hashtable<uint32_t, C>& remoteCreds, const Hashtable<uint64_t, int64_t>& revocations, const RuntimeEnvironment* RR, void* tPtr, const NetworkConfig& nconf, const C& cred)
+static Membership::AddCredentialResult _addCredImpl(Hashtable<uint32_t, C>& remoteCreds, const Membership::RevocationThresholds* thresholds, const RuntimeEnvironment* RR, void* tPtr, const NetworkConfig& nconf, const C& cred)
 {
+	const int64_t* const rt = thresholds ? thresholds->threshold(C::credentialType(), cred.id()) : nullptr;
+	if ((rt) && (*rt >= cred.timestamp())) {
+		RR->t->credentialRejected(tPtr, cred, "revoked");
+		return Membership::ADD_REJECTED;
+	}
+
 	C* rc = remoteCreds.get(cred.id());
 	if (rc) {
 		if (rc->timestamp() > cred.timestamp()) {
@@ -139,12 +145,6 @@ static Membership::AddCredentialResult _addCredImpl(Hashtable<uint32_t, C>& remo
 		if (*rc == cred) {
 			return Membership::ADD_ACCEPTED_REDUNDANT;
 		}
-	}
-
-	const int64_t* const rt = revocations.get(Membership::credentialKey(C::credentialType(), cred.id()));
-	if ((rt) && (*rt >= cred.timestamp())) {
-		RR->t->credentialRejected(tPtr, cred, "revoked");
-		return Membership::ADD_REJECTED;
 	}
 
 	switch (cred.verify(RR, tPtr)) {
@@ -164,50 +164,46 @@ static Membership::AddCredentialResult _addCredImpl(Hashtable<uint32_t, C>& remo
 
 Membership::AddCredentialResult Membership::addCredential(const RuntimeEnvironment* RR, void* tPtr, const NetworkConfig& nconf, const Tag& tag)
 {
-	return _addCredImpl<Tag>(_remoteTags, _revocations, RR, tPtr, nconf, tag);
+	return _addCredImpl<Tag>(_remoteTags, _thresholds, RR, tPtr, nconf, tag);
 }
 Membership::AddCredentialResult Membership::addCredential(const RuntimeEnvironment* RR, void* tPtr, const NetworkConfig& nconf, const Capability& cap)
 {
-	return _addCredImpl<Capability>(_remoteCaps, _revocations, RR, tPtr, nconf, cap);
+	return _addCredImpl<Capability>(_remoteCaps, _thresholds, RR, tPtr, nconf, cap);
 }
 Membership::AddCredentialResult Membership::addCredential(const RuntimeEnvironment* RR, void* tPtr, const NetworkConfig& nconf, const CertificateOfOwnership& coo)
 {
-	return _addCredImpl<CertificateOfOwnership>(_remoteCoos, _revocations, RR, tPtr, nconf, coo);
+	return _addCredImpl<CertificateOfOwnership>(_remoteCoos, _thresholds, RR, tPtr, nconf, coo);
 }
 
-Membership::AddCredentialResult Membership::addCredential(const RuntimeEnvironment* RR, void* tPtr, const NetworkConfig& nconf, const Revocation& rev)
+const int64_t* Membership::RevocationThresholds::threshold(Credential::Type type, const uint32_t id) const
 {
-	int64_t* rt;
-	switch (rev.verify(RR, tPtr)) {
-		default:
-			RR->t->credentialRejected(tPtr, rev, "invalid");
-			return ADD_REJECTED;
-		case 0: {
-			const Credential::Type ct = rev.type();
-			switch (ct) {
-				case Credential::CREDENTIAL_TYPE_COM:
-					if (rev.threshold() > _comRevocationThreshold) {
-						_comRevocationThreshold = rev.threshold();
-						return ADD_ACCEPTED_NEW;
-					}
-					return ADD_ACCEPTED_REDUNDANT;
-				case Credential::CREDENTIAL_TYPE_CAPABILITY:
-				case Credential::CREDENTIAL_TYPE_TAG:
-				case Credential::CREDENTIAL_TYPE_COO:
-					rt = &(_revocations[credentialKey(ct, rev.credentialId())]);
-					if (*rt < rev.threshold()) {
-						*rt = rev.threshold();
-						return ADD_ACCEPTED_NEW;
-					}
-					return ADD_ACCEPTED_REDUNDANT;
-				default:
-					RR->t->credentialRejected(tPtr, rev, "invalid");
-					return ADD_REJECTED;
+	const auto found = byCredential.find(credentialKey(type, id));
+	return found == byCredential.end() ? nullptr : &found->second;
+}
+
+Membership::AddCredentialResult Membership::RevocationThresholds::recordVerified(const Revocation& rev)
+{
+	int64_t* value;
+	switch (rev.type()) {
+		case Credential::CREDENTIAL_TYPE_COM:
+			value = &com;
+			break;
+		case Credential::CREDENTIAL_TYPE_CAPABILITY:
+		case Credential::CREDENTIAL_TYPE_TAG:
+		case Credential::CREDENTIAL_TYPE_COO:
+			if (rev.threshold() <= 0) {
+				return ADD_ACCEPTED_REDUNDANT;
 			}
-		}
-		case 1:
-			return ADD_DEFERRED_FOR_WHOIS;
+			value = &byCredential[credentialKey(rev.type(), rev.credentialId())];
+			break;
+		default:
+			return ADD_REJECTED;
 	}
+	if (rev.threshold() <= *value) {
+		return ADD_ACCEPTED_REDUNDANT;
+	}
+	*value = rev.threshold();
+	return ADD_ACCEPTED_NEW;
 }
 
 void Membership::clean(const int64_t now, const NetworkConfig& nconf)
