@@ -466,6 +466,32 @@ mod tests {
         })
         .await
         .unwrap();
+        #[cfg(feature = "peer-display-names")]
+        {
+            let config =
+                crate::PeerDisplayNameConfig::new(Some("Home Moon".into()), Default::default())
+                    .unwrap();
+            root_node
+                .configure_peer_display_names(config)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let names = client_node
+                        .peer_display_names(vec![root_node.id()])
+                        .await
+                        .unwrap();
+                    if let Some(name) = names.get(&id) {
+                        assert_eq!(name.name, "Home Moon");
+                        assert_eq!(name.source, crate::PeerNameSource::PeerReported);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
         root.shutdown().await.unwrap();
         client.shutdown().await.unwrap();
     }

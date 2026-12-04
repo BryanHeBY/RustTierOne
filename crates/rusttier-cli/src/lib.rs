@@ -84,7 +84,9 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         return dump::export(&client, &options.state_dir, output.as_deref(), options.json).await;
     }
 
-    let request = management_request(&client, &command, network_update)?;
+    let names = command.requests_peer_names()
+        && (!options.upstream_json || options.json || command.forces_name_column());
+    let request = management_request(&client, &command, network_update, names)?;
     let response = if let Some(name) = output::legacy_name(&command) {
         let read_only = request.method() == Method::GET;
         let (status, body) = client.request_legacy(request).await;
@@ -118,13 +120,20 @@ fn management_request(
     client: &ManagementClient,
     command: &Command,
     network_update: Option<(&str, bool)>,
+    names: bool,
 ) -> Result<Request<Full<Bytes>>, Box<dyn Error>> {
     let (method, endpoint) = match command {
         Command::ApiPath(path) => (Method::GET, path.to_string()),
         Command::Info | Command::Status => (Method::GET, "/status".into()),
         Command::Dump { .. } => unreachable!(),
-        Command::ListPeers | Command::Peers => (Method::GET, "/peer".into()),
-        Command::Peer { id } => (Method::GET, format!("/peer/{id}")),
+        Command::ListPeers | Command::Peers { .. } => (
+            Method::GET,
+            if names { "/peer?names=true" } else { "/peer" }.into(),
+        ),
+        Command::Peer { id } => (
+            Method::GET,
+            format!("/peer/{id}{}", if names { "?names=true" } else { "" }),
+        ),
         Command::Bond(BondCommand::List) | Command::ListBonds => (Method::GET, "/peer".into()),
         Command::Bond(BondCommand::Show { id }) => (Method::GET, format!("/bond/show/{id}")),
         Command::Bond(BondCommand::Rotate { id }) => (Method::POST, format!("/bond/rotate/{id}")),

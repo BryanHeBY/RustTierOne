@@ -54,6 +54,12 @@ jobs:
         run: |
           cargo test --workspace --all-features --locked
           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+      - name: Test optional client feature combinations
+        if: matrix.arch == 'x64'
+        run: |
+          for features in '' rusttier-daemon/moon-endpoints rusttier-daemon/peer-display-names 'rusttier-daemon/moon-endpoints,rusttier-daemon/peer-display-names'; do
+            cargo test --locked -p rusttier -p rusttier-daemon -p rusttier-cli --lib --no-default-features --features "$features"
+          done
       - name: Prepare isolated network tests
         run: |
           if ! unshare -Urn true; then

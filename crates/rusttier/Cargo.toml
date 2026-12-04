@@ -8,8 +8,9 @@ repository.workspace = true
 publish = false
 
 [features]
-default = ["moon-endpoints"]
+default = ["moon-endpoints", "peer-display-names"]
 moon-endpoints = ["tokio/io-util"]
+peer-display-names = []
 trace = ["rusttier-sys/trace"]
 
 [dependencies]

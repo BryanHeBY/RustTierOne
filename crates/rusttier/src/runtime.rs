@@ -298,6 +298,26 @@ impl NodeHandle {
         self.request(|reply| Command::Peer(id, reply)).await
     }
 
+    /// Apply peer aliases and set the display name this node reports on request.
+    #[cfg(feature = "peer-display-names")]
+    pub async fn configure_peer_display_names(
+        &self,
+        config: crate::PeerDisplayNameConfig,
+    ) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::ConfigurePeerDisplayNames(config, reply))
+            .await
+    }
+
+    /// Look up cached display names and asynchronously query known peers for missing or stale records.
+    #[cfg(feature = "peer-display-names")]
+    pub async fn peer_display_names(
+        &self,
+        peers: Vec<NodeId>,
+    ) -> Result<std::collections::BTreeMap<u64, crate::DisplayedPeerName>, RuntimeError> {
+        self.request(|reply| Command::PeerDisplayNames(peers, reply))
+            .await
+    }
+
     /// Request a network membership. Authorization may still be pending.
     pub async fn join(&self, network: u64) -> Result<(), RuntimeError> {
         self.request(|reply| Command::Join(network, reply)).await

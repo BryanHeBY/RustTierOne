@@ -63,7 +63,16 @@ pub(super) enum Command {
     #[command(name = "listpeers")]
     ListPeers,
     /// Show peer links, send and receive ages, and TCP relay status.
-    Peers,
+    Peers {
+        /// Include a display-name column even before any names have been learned.
+        #[cfg(feature = "peer-display-names")]
+        #[arg(long, conflicts_with = "no_names")]
+        names: bool,
+        /// Hide peer display names and skip name discovery for this command.
+        #[cfg(feature = "peer-display-names")]
+        #[arg(long)]
+        no_names: bool,
+    },
     /// Show the JSON snapshot for a peer.
     Peer {
         #[arg(value_parser = hex_id::<10>)]
@@ -131,6 +140,30 @@ pub(super) enum Command {
         #[arg(value_parser = moon_id)]
         id: String,
     },
+}
+
+impl Command {
+    pub(super) fn requests_peer_names(&self) -> bool {
+        #[cfg(feature = "peer-display-names")]
+        if matches!(
+            self,
+            Self::Peers {
+                no_names: false,
+                ..
+            } | Self::Peer { .. }
+        ) {
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn forces_name_column(&self) -> bool {
+        #[cfg(feature = "peer-display-names")]
+        if matches!(self, Self::Peers { names: true, .. }) {
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Subcommand)]

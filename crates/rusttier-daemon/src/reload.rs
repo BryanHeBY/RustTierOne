@@ -24,6 +24,8 @@ pub struct LiveSettings {
     pub transport: TransportOptions,
     pub management_sources: Vec<IpNet>,
     pub bonding: BondConfig,
+    #[cfg(feature = "peer-display-names")]
+    pub peer_display_names: rusttier::PeerDisplayNameConfig,
     #[cfg(feature = "moon-endpoints")]
     pub moon_endpoints: crate::moon_endpoints::Config,
 }
@@ -39,6 +41,8 @@ impl LiveSettings {
             transport: config.settings.transport()?,
             management_sources: config.settings.management_sources()?,
             bonding: config.settings.bonding()?,
+            #[cfg(feature = "peer-display-names")]
+            peer_display_names: config.settings.peer_display_names()?,
             #[cfg(feature = "moon-endpoints")]
             moon_endpoints: crate::moon_endpoints::Config::parse(
                 &config.settings.moon_endpoints,
@@ -137,6 +141,11 @@ impl Reload {
             self.options = next.options;
             self.paths = next.paths;
         }
+        #[cfg(feature = "peer-display-names")]
+        self.node
+            .configure_peer_display_names(next.peer_display_names)
+            .await
+            .map_err(io::Error::other)?;
         self.transport.set_policy(next.underlay);
         self.transport
             .set_transport(next.transport.with_bonding(self.bonding.is_enabled()));

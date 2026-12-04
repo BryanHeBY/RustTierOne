@@ -40,6 +40,8 @@ mod moon_endpoints;
 mod moon_tcp;
 mod net;
 mod node;
+#[cfg(feature = "peer-display-names")]
+mod peer_display_names;
 mod runtime;
 mod state;
 mod transport;
@@ -68,6 +70,8 @@ pub use net::{
     AddressScope, MAX_PHYSICAL_PATHS, PhysicalPathConfig, address_scope, is_global_underlay_address,
 };
 pub use node::{Error, Node, NodeId, NodeOptions, NodeStatus, TopologyStatus};
+#[cfg(feature = "peer-display-names")]
+pub use peer_display_names::{DisplayedPeerName, PeerDisplayNameConfig, PeerNameSource};
 pub use runtime::{
     FramePort, FrameSender, NodeHandle, NodeRuntime, OwnedFrame, ReceivedFrame, RuntimeError,
     RuntimeEvent,

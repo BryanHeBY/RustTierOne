@@ -157,6 +157,9 @@ pub(super) async fn run(
         return Err(lifecycle::startup_cancelled().into());
     }
     let node = runtime.handle();
+    #[cfg(feature = "peer-display-names")]
+    node.configure_peer_display_names(live.peer_display_names)
+        .await?;
     let identity = node.id();
     let metrics_path = home.join("metrics.prom");
     let (metrics_enabled, metrics_options) = watch::channel(live.metrics);

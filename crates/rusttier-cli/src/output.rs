@@ -17,7 +17,7 @@ pub(super) fn legacy_name(command: &Command) -> Option<&str> {
         Command::Info => Some("info"),
         Command::Status => Some("status"),
         Command::ListPeers => Some("listpeers"),
-        Command::Peers => Some("peers"),
+        Command::Peers { .. } => Some("peers"),
         Command::ListNetworks => Some("listnetworks"),
         Command::Get { .. } => Some("get"),
         Command::ListMoons => Some("listmoons"),
@@ -146,8 +146,14 @@ fn print_response(
                 field(&response["version"])
             )?;
         }
-        Command::ListPeers | Command::Peers => {
-            print_peers(out, response, matches!(command, Command::Peers))?;
+        Command::ListPeers | Command::Peers { .. } => {
+            print_peers(
+                out,
+                response,
+                matches!(command, Command::Peers { .. }),
+                command.requests_peer_names(),
+                command.forces_name_column(),
+            )?;
         }
         Command::Bond(BondCommand::List) | Command::ListBonds => {
             bond::print_list(out, response.as_array().ok_or("expected a peer list")?)?;
@@ -173,15 +179,24 @@ fn print_response(
     Ok(())
 }
 
-fn print_peers(out: &mut impl Write, response: &Value, pretty: bool) -> io::Result<()> {
+fn print_peers(
+    out: &mut impl Write,
+    response: &Value,
+    pretty: bool,
+    names: bool,
+    force_column: bool,
+) -> io::Result<()> {
     let peers = response
         .as_array()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expected a peer list"))?;
+    let show_names =
+        names && (force_column || peers.iter().any(|peer| display_name(peer).is_some()));
     if pretty {
         writeln!(out, "200 peers")?;
         writeln!(
             out,
-            "<ztaddr>   <ver>  <role> <lat> <link>   <lastTX> <lastRX> <path>"
+            "<ztaddr>   <ver>  <role> <lat> <link>   <lastTX> <lastRX> <path>{}",
+            if show_names { " <name>" } else { "" }
         )?;
     } else {
         writeln!(
@@ -229,10 +244,14 @@ fn print_peers(out: &mut impl Write, response: &Value, pretty: bool) -> io::Resu
             match path {
                 Some((endpoint, sent, received)) => {
                     let link = if tunneled { "RELAY " } else { "DIRECT   " };
-                    writeln!(out, "{link}{sent:<8} {received:<8} {endpoint}")?;
+                    write!(out, "{link}{sent:<8} {received:<8} {endpoint}")?;
                 }
-                None => writeln!(out, "RELAY")?,
+                None => write!(out, "RELAY")?,
             }
+            if show_names {
+                write!(out, "  {}", display_name(peer).unwrap_or("-"))?;
+            }
+            writeln!(out)?;
         } else {
             let path = path.map_or_else(
                 || "-".into(),
@@ -251,6 +270,16 @@ fn print_peers(out: &mut impl Write, response: &Value, pretty: bool) -> io::Resu
         )?;
     }
     Ok(())
+}
+
+fn display_name(peer: &Value) -> Option<&str> {
+    peer["displayName"].as_str().filter(|name| {
+        !name.is_empty()
+            && !name.chars().any(|character| {
+                character.is_control()
+                    || matches!(character, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+    })
 }
 
 fn field(value: &Value) -> String {
@@ -306,7 +335,18 @@ mod tests {
         assert!(text.contains("200 listpeers 123456789b - -1 - LEAF\n"));
 
         let mut out = Vec::new();
-        print_response(&mut out, Command::Peers, false, &peers).unwrap();
+        print_response(
+            &mut out,
+            Command::Peers {
+                #[cfg(feature = "peer-display-names")]
+                names: false,
+                #[cfg(feature = "peer-display-names")]
+                no_names: false,
+            },
+            false,
+            &peers,
+        )
+        .unwrap();
         let text = String::from_utf8(out).unwrap();
         let mut rows = text.lines().skip(2).map(|row| row.split_whitespace());
         assert!(rows.next().unwrap().eq([
@@ -325,5 +365,58 @@ mod tests {
                 .eq(["123456789b", "-", "LEAF", "-1", "RELAY"])
         );
         assert!(text.contains("NOTE: Currently tunneling through a TCP relay."));
+    }
+
+    #[cfg(feature = "peer-display-names")]
+    #[test]
+    fn peer_name_modes_keep_both_ids_when_names_match() {
+        let peers = json!([
+            {"address":"123456789a","displayName":"家里 NAS"},
+            {"address":"123456789b","displayName":"家里 NAS"},
+            {"address":"123456789c","displayName":"bad\u{1b}name"}
+        ]);
+        let render = |command, response: &Value| {
+            let mut output = Vec::new();
+            print_response(&mut output, command, false, response).unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        let default = render(
+            Command::Peers {
+                names: false,
+                no_names: false,
+            },
+            &peers,
+        );
+        assert_eq!(default.matches("家里 NAS").count(), 2);
+        assert!(
+            default
+                .lines()
+                .any(|line| line.starts_with("123456789a ") && line.ends_with("家里 NAS"))
+        );
+        assert!(
+            default
+                .lines()
+                .any(|line| line.starts_with("123456789b ") && line.ends_with("家里 NAS"))
+        );
+        assert!(!default.contains('\u{1b}'));
+        let hidden = render(
+            Command::Peers {
+                names: false,
+                no_names: true,
+            },
+            &peers,
+        );
+        assert!(!hidden.contains("<name>") && !hidden.contains("家里 NAS"));
+        assert!(
+            render(
+                Command::Peers {
+                    names: true,
+                    no_names: false
+                },
+                &json!([])
+            )
+            .contains("<name>")
+        );
+        assert!(!render(Command::ListPeers, &peers).contains("家里 NAS"));
     }
 }

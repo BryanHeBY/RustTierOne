@@ -19,8 +19,9 @@ test = false
 bench = false
 
 [features]
-default = ["moon-endpoints"]
+default = ["moon-endpoints", "peer-display-names"]
 moon-endpoints = ["rusttier/moon-endpoints"]
+peer-display-names = ["rusttier/peer-display-names", "rusttier-cli/peer-display-names"]
 trace = ["rusttier/trace"]
 
 [dependencies]
@@ -48,7 +49,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 route_manager = { version = "0.2", features = ["async"] }
 rustix = { version = "1", features = ["fs", "thread"] }
 rusttier = { path = "../rusttier", default-features = false }
-rusttier-cli = { path = "../rusttier-cli" }
+rusttier-cli = { path = "../rusttier-cli", default-features = false }
 rusttier-idtool = { path = "../rusttier-idtool" }
 rusttier-linux = { path = "../rusttier-linux" }
 rusttier-oidc = { path = "../rusttier-oidc" }

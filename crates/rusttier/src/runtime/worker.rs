@@ -44,6 +44,13 @@ pub(super) enum Command {
     BondMtu(u16, String, IpAddr, Reply<bool>),
     Peers(Reply<Vec<PeerInfo>>),
     Peer(u64, Reply<Option<PeerInfo>>),
+    #[cfg(feature = "peer-display-names")]
+    ConfigurePeerDisplayNames(crate::PeerDisplayNameConfig, Reply<()>),
+    #[cfg(feature = "peer-display-names")]
+    PeerDisplayNames(
+        Vec<NodeId>,
+        Reply<std::collections::BTreeMap<u64, crate::DisplayedPeerName>>,
+    ),
     Join(u64, Reply<()>),
     Leave(u64, Reply<()>),
     SendUserMessage(u64, u64, Vec<u8>, Reply<()>),
@@ -102,11 +109,23 @@ impl MulticastOwners {
 
 type MulticastOwnersByNetwork = HashMap<u64, MulticastOwners>;
 
+#[derive(Default)]
+struct RuntimeState {
+    multicast: MulticastOwnersByNetwork,
+    #[cfg(feature = "peer-display-names")]
+    names: crate::peer_display_names::PeerNames,
+}
+
+#[cfg(feature = "peer-display-names")]
+type PeerNameMessage = (NodeId, Vec<u8>);
+
 struct RuntimeHost<T> {
     ports: PortRegistry,
     outgoing: mpsc::Sender<OutgoingPacket>,
     events: broadcast::Sender<RuntimeEvent>,
     transport: Arc<T>,
+    #[cfg(feature = "peer-display-names")]
+    names: mpsc::Sender<PeerNameMessage>,
 }
 
 impl<T: WireTransport> Host for RuntimeHost<T> {
@@ -145,6 +164,15 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
     }
 
     fn on_user_message(&mut self, message: UserMessage<'_>) {
+        #[cfg(feature = "peer-display-names")]
+        if message.type_id == crate::peer_display_names::TYPE_ID {
+            if message.payload.len() <= crate::peer_display_names::MAX_MESSAGE {
+                let _ = self
+                    .names
+                    .try_send((message.origin, message.payload.to_vec()));
+            }
+            return;
+        }
         let _ = self.events.send(RuntimeEvent::UserMessage {
             origin: message.origin,
             type_id: message.type_id,
@@ -190,11 +218,15 @@ pub(super) async fn run(
     let ports = PortRegistry::default();
     let transport = Arc::new(transport);
     let (outgoing, packets) = mpsc::channel(OUTGOING_PACKET_CAPACITY);
+    #[cfg(feature = "peer-display-names")]
+    let (names, name_messages) = mpsc::channel(64);
     let host = RuntimeHost {
         ports: ports.clone(),
         outgoing,
         events: events.clone(),
         transport: transport.clone(),
+        #[cfg(feature = "peer-display-names")]
+        names,
     };
     let networks = store.remembered_networks()?;
     let moons = store.remembered_moons()?;
@@ -217,7 +249,10 @@ pub(super) async fn run(
         return Ok(());
     }
     tokio::select! {
-        result = drive(node, transport.as_ref(), requests, ports, memberships, retired_ports) => result,
+        result = drive(node, transport.as_ref(), requests, ports, memberships, retired_ports,
+            #[cfg(feature = "peer-display-names")]
+            name_messages,
+        ) => result,
         () = send_packets(transport.as_ref(), packets, events) => Ok(()),
         _ = stopped => Ok(()),
     }
@@ -246,6 +281,7 @@ async fn drive(
     ports: PortRegistry,
     memberships: watch::Sender<BTreeSet<u64>>,
     retired_ports: Arc<Notify>,
+    #[cfg(feature = "peer-display-names")] mut name_messages: mpsc::Receiver<PeerNameMessage>,
 ) -> Result<(), RuntimeError> {
     let wall = unix_ms()?;
     let mut clock = CoreClock {
@@ -255,7 +291,7 @@ async fn drive(
     };
     let mut deadline = clock.wall;
     let mut buffer = vec![0; DATAGRAM_BUFFER];
-    let mut multicast = MulticastOwnersByNetwork::new();
+    let mut state = RuntimeState::default();
 
     loop {
         let now = clock.now()?;
@@ -267,12 +303,16 @@ async fn drive(
                 |network| node.network(network),
             );
         }
+        #[cfg(feature = "peer-display-names")]
+        while let Ok((origin, message)) = name_messages.try_recv() {
+            state.names.receive(&mut node, origin, &message)?;
+        }
         let delay = Duration::from_millis(deadline.saturating_sub(now).clamp(0, 1000) as u64);
         tokio::select! {
             request = requests.recv() => {
                 let Some(request) = request else { return Ok(()) };
                 let now = clock.now()?;
-                handle_command(request, &mut node, &ports, &memberships, &mut multicast, &retired_ports, (now, clock.realtime, &mut deadline))?;
+                handle_command(request, &mut node, &ports, &memberships, &mut state, &retired_ports, (now, clock.realtime, &mut deadline))?;
             }
             packet = transport.receive(&mut buffer) => {
                 let packet = packet?;
@@ -281,7 +321,7 @@ async fn drive(
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad wire packet length"))?;
                 node.receive_wire(clock.now()?, packet.socket, packet.remote, payload, &mut deadline)?;
             }
-            _ = retired_ports.notified() => reap_closed_ports(&mut node, &ports, &mut multicast)?,
+            _ = retired_ports.notified() => reap_closed_ports(&mut node, &ports, &mut state.multicast)?,
             _ = tokio::time::sleep(delay) => {}
         }
     }
@@ -292,11 +332,21 @@ fn handle_command(
     node: &mut Node<impl StateStore>,
     ports: &PortRegistry,
     memberships: &watch::Sender<BTreeSet<u64>>,
-    multicast: &mut MulticastOwnersByNetwork,
+    state: &mut RuntimeState,
     retired_ports: &Arc<Notify>,
     (now, realtime, deadline): (i64, i64, &mut i64),
 ) -> Result<(), RuntimeError> {
+    let multicast = &mut state.multicast;
     match request {
+        #[cfg(feature = "peer-display-names")]
+        Command::ConfigurePeerDisplayNames(config, reply) => {
+            state.names.configure(config);
+            let _ = reply.send(Ok(()));
+        }
+        #[cfg(feature = "peer-display-names")]
+        Command::PeerDisplayNames(peers, reply) => {
+            let _ = reply.send(state.names.lookup(node, peers).map_err(Into::into));
+        }
         Command::Online(reply) => {
             let _ = reply.send(Ok(node.is_online()));
         }

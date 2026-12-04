@@ -1,0 +1,216 @@
+//! Cache peer names by authenticated identity and exchange them through user messages.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::time::{Duration, Instant};
+
+use crate::{Error, Node, NodeId, PeerRole, StateStore};
+
+pub(crate) const TYPE_ID: u64 = 0x5254_4e41_4d45_8ac7;
+const QUERY: u8 = 0;
+const RESPONSE: u8 = 1;
+const VERSION: u8 = 1;
+const HEADER: usize = 10;
+const MAX_NAME_BYTES: usize = 128;
+pub(crate) const MAX_MESSAGE: usize = HEADER + MAX_NAME_BYTES;
+const RETRY: Duration = Duration::from_secs(30);
+const EXPIRE: Duration = Duration::from_secs(120);
+const MAX_QUERIES: usize = 16;
+const MAX_TRACKED: usize = 4096;
+
+/// Settings for local aliases and optional publication of this node's display name.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PeerDisplayNameConfig {
+    own: Option<String>,
+    aliases: BTreeMap<u64, String>,
+}
+
+impl PeerDisplayNameConfig {
+    /// Validate printable UTF-8 names. Different node IDs may share the same name.
+    pub fn new(own: Option<String>, aliases: BTreeMap<u64, String>) -> io::Result<Self> {
+        let own = own.map(validate).transpose()?;
+        let aliases = aliases
+            .into_iter()
+            .map(|(id, name)| {
+                if !(1..=0xff_ffff_ffff).contains(&id) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid peer alias node ID",
+                    ));
+                }
+                Ok((id, validate(name)?))
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self { own, aliases })
+    }
+}
+
+fn validate(name: String) -> io::Result<String> {
+    if valid(&name) {
+        Ok(name)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid peer display name",
+        ))
+    }
+}
+
+fn valid(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && !name.chars().any(|character| {
+            character.is_control()
+                || matches!(character, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+/// How this node learned the displayed name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerNameSource {
+    /// The local administrator configured an alias for this identity.
+    LocalAlias,
+    /// The peer reported a name over its authenticated ZeroTier connection.
+    PeerReported,
+}
+
+/// A human-readable label for a peer, with its source.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisplayedPeerName {
+    /// The label to display next to the peer's node ID.
+    pub name: String,
+    /// Whether a local configuration or the peer supplied the label.
+    pub source: PeerNameSource,
+}
+
+struct Query {
+    requested: Instant,
+    nonce: u64,
+    answered: bool,
+    reported: Option<(Instant, String)>,
+}
+
+#[derive(Default)]
+pub(crate) struct PeerNames {
+    config: PeerDisplayNameConfig,
+    queries: BTreeMap<u64, Query>,
+    last_nonce: u64,
+}
+
+impl PeerNames {
+    pub(crate) fn configure(&mut self, config: PeerDisplayNameConfig) {
+        self.config = config;
+    }
+
+    pub(crate) fn lookup(
+        &mut self,
+        node: &mut Node<impl StateStore>,
+        peers: Vec<NodeId>,
+    ) -> Result<BTreeMap<u64, DisplayedPeerName>, Error> {
+        let now = Instant::now();
+        self.queries.retain(|_, state| {
+            now.duration_since(state.requested) < EXPIRE
+                || state
+                    .reported
+                    .as_ref()
+                    .is_some_and(|(seen, _)| now.duration_since(*seen) < EXPIRE)
+        });
+        let mut names = BTreeMap::new();
+        let mut remaining = MAX_QUERIES;
+        for id in peers {
+            let id = id.as_u64();
+            if let Some(alias) = self.config.aliases.get(&id) {
+                names.insert(
+                    id,
+                    DisplayedPeerName {
+                        name: alias.clone(),
+                        source: PeerNameSource::LocalAlias,
+                    },
+                );
+                continue;
+            }
+            let previous = self.queries.get(&id);
+            if let Some((seen, name)) = previous.and_then(|state| state.reported.as_ref())
+                && now.duration_since(*seen) < EXPIRE
+            {
+                names.insert(
+                    id,
+                    DisplayedPeerName {
+                        name: name.clone(),
+                        source: PeerNameSource::PeerReported,
+                    },
+                );
+            }
+            if remaining == 0
+                || (self.queries.len() >= MAX_TRACKED && previous.is_none())
+                || previous.is_some_and(|state| now.duration_since(state.requested) < RETRY)
+                || id == node.id().as_u64()
+                || node
+                    .peer(id)?
+                    .is_none_or(|peer| peer.role == PeerRole::Planet)
+            {
+                continue;
+            }
+            self.last_nonce = self.last_nonce.wrapping_add(1);
+            node.send_user_message(id, TYPE_ID, &header(QUERY, self.last_nonce))?;
+            let reported = self.queries.remove(&id).and_then(|state| state.reported);
+            self.queries.insert(
+                id,
+                Query {
+                    requested: now,
+                    nonce: self.last_nonce,
+                    answered: false,
+                    reported,
+                },
+            );
+            remaining -= 1;
+        }
+        Ok(names)
+    }
+
+    pub(crate) fn receive(
+        &mut self,
+        node: &mut Node<impl StateStore>,
+        origin: NodeId,
+        message: &[u8],
+    ) -> Result<(), Error> {
+        let Some((&[version, operation, ref nonce @ ..], body)) =
+            message.split_first_chunk::<HEADER>()
+        else {
+            return Ok(());
+        };
+        if version != VERSION {
+            return Ok(());
+        }
+        let nonce = u64::from_be_bytes(*nonce);
+        let peer = origin.as_u64();
+        match operation {
+            QUERY if body.is_empty() => {
+                // Publication is explicit. An empty response allows a previous name to be cleared.
+                let mut reply = header(RESPONSE, nonce).to_vec();
+                reply.extend_from_slice(self.config.own.as_deref().unwrap_or_default().as_bytes());
+                node.send_user_message(peer, TYPE_ID, &reply)?;
+            }
+            RESPONSE
+                if let Some(query) = self.queries.get_mut(&peer)
+                    && query.nonce == nonce
+                    && !query.answered
+                    && let Ok(name) = std::str::from_utf8(body)
+                    && (name.is_empty() || valid(name)) =>
+            {
+                query.answered = true;
+                query.reported = (!name.is_empty()).then(|| (Instant::now(), name.to_owned()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn header(operation: u8, nonce: u64) -> [u8; HEADER] {
+    let mut header = [0; HEADER];
+    header[0] = VERSION;
+    header[1] = operation;
+    header[2..].copy_from_slice(&nonce.to_be_bytes());
+    header
+}

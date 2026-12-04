@@ -50,6 +50,10 @@ struct VirtualPeer {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
+    #[cfg(feature = "peer-display-names")]
+    display_name: Option<String>,
+    #[cfg(feature = "peer-display-names")]
+    peer_aliases: BTreeMap<String, String>,
     #[cfg(feature = "moon-endpoints")]
     pub moon_endpoints: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     #[cfg(feature = "moon-endpoints")]
@@ -327,6 +331,21 @@ fn deserialize_trusted_path_id<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Settings {
+    #[cfg(feature = "peer-display-names")]
+    pub fn peer_display_names(&self) -> io::Result<rusttier::PeerDisplayNameConfig> {
+        let mut aliases = BTreeMap::new();
+        for (id, name) in &self.peer_aliases {
+            if id.len() != 10 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(invalid("invalid peerAliases node ID"));
+            }
+            let id =
+                u64::from_str_radix(id, 16).map_err(|_| invalid("invalid peerAliases node ID"))?;
+            if aliases.insert(id, name.clone()).is_some() {
+                return Err(invalid("duplicate peerAliases node ID"));
+            }
+        }
+        rusttier::PeerDisplayNameConfig::new(self.display_name.clone(), aliases)
+    }
     pub fn management_sources(&self) -> io::Result<Vec<IpNet>> {
         self.allow_management_from
             .iter()

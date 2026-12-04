@@ -56,6 +56,123 @@ struct NativeHost {
     moon: Option<(u64, Vec<u8>)>,
 }
 
+#[cfg(feature = "peer-display-names")]
+#[tokio::test]
+async fn reports_an_authenticated_name_and_prefers_local_aliases() {
+    use crate::{PeerDisplayNameConfig, PeerNameSource};
+    use std::collections::BTreeMap;
+
+    let root_directory = tempfile::tempdir().unwrap();
+    let client_directory = tempfile::tempdir().unwrap();
+    let root_address = "10.20.2.2:9993".parse().unwrap();
+    let client_address = "10.20.2.3:9993".parse().unwrap();
+    let (to_root, root_rx) = mpsc::channel(16);
+    let (to_client, client_rx) = mpsc::channel(16);
+
+    let root = NodeRuntime::start(
+        DirectoryStateStore::open(root_directory.path()).unwrap(),
+        TestWire {
+            peer: client_address,
+            outbound: to_client,
+            inbound: Mutex::new(root_rx),
+        },
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let client = NodeRuntime::start(
+        DirectoryStateStore::open(client_directory.path()).unwrap(),
+        TestWire {
+            peer: root_address,
+            outbound: to_root,
+            inbound: Mutex::new(client_rx),
+        },
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let (root_node, client_node) = (root.handle(), client.handle());
+    let id = root_node.id();
+    let world = id.as_u64() ^ (1 << 45);
+    let signer = WorldSigningKey::generate().unwrap();
+    let moon = sign_world(
+        WorldType::Moon,
+        world,
+        1,
+        &signer,
+        signer.public_key(),
+        &[MoonRoot {
+            public_identity: root_node.status().await.unwrap().public_identity,
+            stable_endpoints: vec![root_address],
+        }],
+    )
+    .unwrap();
+    root_node
+        .configure_peer_display_names(
+            PeerDisplayNameConfig::new(Some("家里 NAS".into()), BTreeMap::new()).unwrap(),
+        )
+        .await
+        .unwrap();
+    for node in [&root_node, &client_node] {
+        node.install_moon(world, moon.clone()).await.unwrap();
+        node.orbit(world, None).await.unwrap();
+    }
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if client_node
+                .peer(id.as_u64())
+                .await
+                .unwrap()
+                .is_some_and(|peer| {
+                    peer.paths
+                        .iter()
+                        .any(|path| path.preferred && !path.expired)
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        loop {
+            if let Some(name) = client_node
+                .peer_display_names(vec![id])
+                .await
+                .unwrap()
+                .get(&id.as_u64())
+            {
+                assert_eq!(name.name, "家里 NAS");
+                assert_eq!(name.source, PeerNameSource::PeerReported);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let other = Identity::generate(None).unwrap().address();
+    let aliases = BTreeMap::from([
+        (id.as_u64(), "机房".into()),
+        (other.as_u64(), "机房".into()),
+    ]);
+    client_node
+        .configure_peer_display_names(PeerDisplayNameConfig::new(None, aliases).unwrap())
+        .await
+        .unwrap();
+    let names = client_node
+        .peer_display_names(vec![other, id])
+        .await
+        .unwrap();
+    assert_eq!(names.len(), 2);
+    for name in names.values() {
+        assert_eq!(name.name, "机房");
+        assert_eq!(name.source, PeerNameSource::LocalAlias);
+    }
+    client.shutdown().await.unwrap();
+    root.shutdown().await.unwrap();
+}
+
 unsafe extern "C" fn send_wire(
     _: *mut ffi::ZT_Node,
     user: *mut c_void,
@@ -295,17 +412,16 @@ async fn exchanges_user_messages_with_the_native_client_without_joining_a_networ
     )
     .unwrap();
     peer.orbit(peer_id, updated.clone());
-    let runtime = NodeRuntime::start(
-        store,
-        TestWire {
-            peer: native_endpoint,
-            outbound: to_native,
-            inbound: Mutex::new(rust_inbound),
-        },
-        NodeOptions::default(),
-    )
-    .await
-    .unwrap();
+    let transport = TestWire {
+        peer: native_endpoint,
+        outbound: to_native,
+        inbound: Mutex::new(rust_inbound),
+    };
+    #[cfg(feature = "moon-endpoints")]
+    let (transport, _streams) = crate::MoonTcpTransport::new(transport);
+    let runtime = NodeRuntime::start(store, transport, NodeOptions::default())
+        .await
+        .unwrap();
     let node = runtime.handle();
     node.install_moon(peer_id, moon.clone()).await.unwrap();
     node.orbit(peer_id, None).await.unwrap();
