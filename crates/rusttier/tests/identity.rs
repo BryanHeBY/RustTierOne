@@ -238,9 +238,18 @@ fn directory_store_retires_alternate_network_and_moon_filenames() {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
             Err(error) => panic!("could not create canonical state: {error}"),
         };
-        store.save(key, Some(b"updated state")).unwrap();
-        assert_eq!(std::fs::read(&canonical).unwrap(), b"updated state");
+        store
+            .save(key, Some(b"updated state"))
+            .unwrap_or_else(|error| {
+                let entries: Vec<_> = std::fs::read_dir(&directory)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                panic!("could not replace {key:?} among {entries:?}: {error}");
+            });
+        assert_eq!(store.load(key).unwrap().unwrap(), b"updated state");
         if distinct_names {
+            assert_eq!(std::fs::read(&canonical).unwrap(), b"updated state");
             assert!(!upper.is_symlink());
             symlink(&backup, &upper).unwrap();
             symlink("missing", &mixed).unwrap();

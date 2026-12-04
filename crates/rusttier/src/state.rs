@@ -225,22 +225,59 @@ impl DirectoryStateStore {
             if durable {
                 file.as_file().sync_all()?;
             }
-            file.persist(&path)?;
+            let alias: Option<PathBuf> = match file.persist(&path) {
+                Ok(_) => None,
+                #[cfg(target_vendor = "apple")]
+                Err(error)
+                    if error.error.kind() == io::ErrorKind::AlreadyExists
+                        && matches!(key, StateKey::Network(_) | StateKey::Moon(_)) =>
+                {
+                    Some(self.publish_case_alias(key, &path, error)?)
+                }
+                Err(error) => return Err(error.into()),
+            };
             if durable {
                 sync_directory(parent)?;
             }
             // Retire the old name after publishing its replacement.
-            if self.remove_alternates(key, &path, true)? && durable {
+            if self.remove_alternates(key, &path, Some(alias.as_deref().unwrap_or(&path)))?
+                && durable
+            {
                 sync_directory(parent)?;
             }
         } else {
             // Delete the fallback first so a failed deletion cannot expose stale state.
-            let removed_alternates = self.remove_alternates(key, &path, false)?;
+            let removed_alternates = self.remove_alternates(key, &path, None)?;
             if (remove_if_exists(&path)? || removed_alternates) && durable {
                 sync_directory(parent)?;
             }
         }
         Ok(())
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn publish_case_alias(
+        &self,
+        key: StateKey,
+        canonical: &Path,
+        error: tempfile::PersistError,
+    ) -> io::Result<PathBuf> {
+        // A case-folded alias can block rename to the requested spelling.
+        // Only retry if the directory contains one legacy name and no exact
+        // canonical entry. Keep the legacy entry readable until replacement.
+        let directory = canonical.parent().expect("state path has a parent");
+        for entry in fs::read_dir(directory)? {
+            if Some(entry?.file_name().as_os_str()) == canonical.file_name() {
+                return Err(error.into());
+            }
+        }
+        let mut aliases = self.alternate_paths(key, canonical, true)?;
+        if aliases.len() != 1 {
+            return Err(error.into());
+        }
+        let alias = aliases.pop().expect("one legacy name");
+        platform::persist_alias(error.file, &alias)?;
+        Ok(alias)
     }
 
     fn lock_peer_cache(&self) -> io::Result<MutexGuard<'_, ()>> {
@@ -349,11 +386,11 @@ impl DirectoryStateStore {
         &self,
         key: StateKey,
         canonical: &Path,
-        keep_canonical: bool,
+        keep: Option<&Path>,
     ) -> io::Result<bool> {
         // Deletion must also see newly added aliases on filesystems whose
         // directory timestamps have not advanced since the previous scan.
-        let paths = self.alternate_paths(key, canonical, !keep_canonical)?;
+        let paths = self.alternate_paths(key, canonical, keep.is_none())?;
         if paths.is_empty() {
             return Ok(false);
         }
@@ -361,7 +398,9 @@ impl DirectoryStateStore {
         for path in paths {
             // On a case-insensitive filesystem the alternate name may refer
             // to the actual record we just committed.
-            if keep_canonical && same_record(canonical, &path)? {
+            if let Some(keep) = keep
+                && same_record(keep, &path)?
+            {
                 continue;
             }
             removed |= remove_if_exists(&path)?;

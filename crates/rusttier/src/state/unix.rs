@@ -63,3 +63,29 @@ pub(super) fn same_record(canonical: &Path, alternate: &Path) -> io::Result<bool
         Err(error) => Err(error),
     }
 }
+
+#[cfg(target_vendor = "apple")]
+pub(super) fn persist_alias(file: tempfile::NamedTempFile, alias: &Path) -> io::Result<()> {
+    match file.persist(alias) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.error.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(alias)?.is_symlink() =>
+        {
+            use std::ffi::CString;
+
+            let source = CString::new(error.file.path().as_os_str().as_encoded_bytes())?;
+            let destination = CString::new(alias.as_os_str().as_encoded_bytes())?;
+            // SAFETY: Both paths are NUL terminated. After a swap, dropping the
+            // temporary path removes the old symlink and keeps the new record.
+            if unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_SWAP) }
+                == 0
+            {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
