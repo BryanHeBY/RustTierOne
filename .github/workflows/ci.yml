@@ -148,12 +148,8 @@ jobs:
         with:
           key: windows-x64-msvc
           save-if: ${{ github.event_name == 'push' }}
-      - name: Build and lint the native SDK
-        run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
       - name: Run SDK and real UDP tests
         run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- --include-ignored --test-threads=1
-      - name: Check the Wintun client
-        run: cargo clippy --locked -p rusttier-windows --all-targets -- -D warnings
       - name: Build the foreground client
         run: cargo build --locked -p rusttier-windows --example wintun-client
       - name: Prepare the signed Wintun driver and stock ZeroTier peer
@@ -174,3 +170,8 @@ jobs:
           "RUSTTIER_TEST_ZT_PEER=$peer" >> $env:GITHUB_ENV
       - name: Exchange dual-stack packets over a real Wintun adapter
         run: cargo test --locked -p rusttier-windows --test wintun -- --ignored --nocapture --test-threads=1
+      - name: Lint the SDK and Wintun client
+        run: |
+          cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -p rusttier-windows --all-targets -- -D warnings

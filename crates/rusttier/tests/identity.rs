@@ -8,7 +8,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::rc::Rc;
 use std::thread::{self, ThreadId};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusttier::{
     DirectoryStateStore, Error, EthernetFrame, Host, Identity, NetworkConfig, NetworkStatus, Node,
