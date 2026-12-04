@@ -152,3 +152,25 @@ jobs:
         run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
       - name: Run SDK and real UDP tests
         run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- --include-ignored --test-threads=1
+      - name: Check the Wintun client
+        run: cargo clippy --locked -p rusttier-windows --all-targets -- -D warnings
+      - name: Build the foreground client
+        run: cargo build --locked -p rusttier-windows --example wintun-client
+      - name: Prepare the signed Wintun driver and stock ZeroTier peer
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'wintun-0.14.1.zip'
+          Invoke-WebRequest -Uri 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $archive
+          $expected = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant() -ne $expected) {
+            throw 'Wintun archive digest mismatch'
+          }
+          $driverDir = Join-Path $env:RUNNER_TEMP 'wintun-driver'
+          Expand-Archive $archive -DestinationPath $driverDir
+          $dll = Join-Path $driverDir 'wintun/bin/amd64/wintun.dll'
+          $peer = Join-Path $env:RUNNER_TEMP 'rusttier-stock-peer.exe'
+          ./tests/build-windows-peer.ps1 -Output $peer
+          "RUSTTIER_TEST_WINTUN_DLL=$dll" >> $env:GITHUB_ENV
+          "RUSTTIER_TEST_ZT_PEER=$peer" >> $env:GITHUB_ENV
+      - name: Exchange dual-stack packets over a real Wintun adapter
+        run: cargo test --locked -p rusttier-windows --test wintun -- --ignored --nocapture --test-threads=1

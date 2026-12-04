@@ -46,6 +46,7 @@ sudo ./target/release/rusttier-cli -D "$RUSTTIER_STATE_DIR" listnetworks
 - **Rust 与原生核心的分工**覆盖数据平面、协议控制消息和本地管理面。托管网络的成员授权与配置由外部控制器负责。[架构](docs/architecture.md)
 - **嵌入式 SDK**提供异步 `NodeRuntime` 和同步 `Node`。用 `FramePort` 收发二层帧，或用 `IpPort` 接入宿主已持有的 TUN，例如 MeowZ 的设备。[嵌入指南](docs/embedding.md)
 - **Linux 与 Android 构建**覆盖 ARM64、ARMv7、RISC-V 等 Linux 目标，以及 Android SDK 和 QEMU/Bionic 验证。[交叉编译](docs/cross-compilation.md)
+- **Windows x64** 提供 MSVC 构建的 SDK 和使用 Wintun 的前台客户端。[Windows 使用指南](docs/windows.md)
 - **验证**包括 Cargo 测试、Rustdoc 严格检查、上游原生自测和与官方客户端的互操作验收。[构建与测试](docs/testing.md)
 
 ## 许可证

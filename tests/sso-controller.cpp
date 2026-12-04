@@ -1,5 +1,7 @@
+// Serve signed network configurations and browser challenges on an isolated test link.
 #include "include/ZeroTierOne.h"
 #include "node/NetworkController.hpp"
+#include "echo-peer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,9 +12,13 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
+#include <string_view>
+#if !defined(_WIN32)
 #include <netdb.h>
 #include <poll.h>
 #include <unistd.h>
+#endif
 
 using namespace ZeroTier;
 
@@ -312,10 +318,40 @@ class FixtureController : public NetworkController {
 	}
 };
 
+#ifdef _WIN32
+using Socket = SOCKET;
+using SocketLength = int;
+using PollFd = WSAPOLLFD;
+
+int wait_socket(PollFd& socket, int timeout)
+{
+	return WSAPoll(&socket, 1, timeout);
+}
+#else
+using Socket = int;
+using SocketLength = socklen_t;
+using PollFd = pollfd;
+
+int wait_socket(PollFd& socket, int timeout)
+{
+	const auto result = poll(&socket, 1, timeout);
+	return result < 0 && errno == EINTR ? 0 : result;
+}
+#endif
+
 struct Host {
-	int socket;
+	Socket socket;
 	std::filesystem::path home;
+	std::optional<EchoPeer> echo;
 };
+
+void receive_frame(ZT_Node*, void* user, void*, uint64_t, void**, uint64_t source, uint64_t, unsigned type, unsigned, const void* bytes, unsigned length)
+{
+	auto& echo = static_cast<Host*>(user)->echo;
+	if (echo) {
+		echo->receive(source, type, bytes, length);
+	}
+}
 
 int load_state(ZT_Node*, void* user, void*, ZT_StateObjectType type, const uint64_t id[2], void* buffer, unsigned int capacity)
 {
@@ -326,6 +362,9 @@ int load_state(ZT_Node*, void* user, void*, ZT_StateObjectType type, const uint6
 	}
 	else if (type == ZT_STATE_OBJECT_IDENTITY_PUBLIC) {
 		path = home / "identity.public";
+	}
+	else if (type == ZT_STATE_OBJECT_PLANET) {
+		path = home / "planet";
 	}
 	else if (type == ZT_STATE_OBJECT_MOON) {
 		char name[22];
@@ -345,7 +384,7 @@ int load_state(ZT_Node*, void* user, void*, ZT_StateObjectType type, const uint6
 
 int send_packet(ZT_Node*, void* user, void*, int64_t, const sockaddr_storage* remote, const void* bytes, unsigned int length, unsigned int)
 {
-	socklen_t address_size;
+	SocketLength address_size;
 	switch (remote->ss_family) {
 		case AF_INET:
 			address_size = sizeof(sockaddr_in);
@@ -356,7 +395,9 @@ int send_packet(ZT_Node*, void* user, void*, int64_t, const sockaddr_storage* re
 		default:
 			return -1;
 	}
-	return sendto(static_cast<Host*>(user)->socket, bytes, length, 0, reinterpret_cast<const sockaddr*>(remote), address_size) == length ? 0 : -1;
+	const auto sent = sendto(static_cast<Host*>(user)->socket, static_cast<const char*>(bytes),
+		static_cast<int>(length), 0, reinterpret_cast<const sockaddr*>(remote), address_size);
+	return sent >= 0 && static_cast<unsigned>(sent) == length ? 0 : -1;
 }
 
 } // namespace
@@ -364,9 +405,21 @@ int send_packet(ZT_Node*, void* user, void*, int64_t, const sockaddr_storage* re
 int main(int argc, char** argv)
 {
 	if (argc != 4 && argc != 5) {
-		std::fprintf(stderr, "usage: %s <state directory> <IP address> <moon ID> [test issuer URL]\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <state directory> <IP address> <moon ID> [test issuer URL|--echo]\n", argv[0]);
 		return 2;
 	}
+	const bool echo = argc == 5 && std::string_view(argv[4]) == "--echo";
+#ifdef _WIN32
+	WSADATA winsock {};
+	if (WSAStartup(MAKEWORD(2, 2), &winsock) != 0) {
+		return 1;
+	}
+	const int socket_type = SOCK_DGRAM;
+	const Socket invalid_socket = INVALID_SOCKET;
+#else
+	const int socket_type = SOCK_DGRAM | SOCK_CLOEXEC;
+	const Socket invalid_socket = -1;
+#endif
 	addrinfo hints {};
 	hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
 	hints.ai_socktype = SOCK_DGRAM;
@@ -376,8 +429,8 @@ int main(int argc, char** argv)
 		std::fprintf(stderr, "controller listen address %s: %s\n", argv[2], gai_strerror(error));
 		return 1;
 	}
-	Host host { socket(local->ai_family, SOCK_DGRAM | SOCK_CLOEXEC, 0), argv[1] };
-	const bool bound = host.socket >= 0 && bind(host.socket, local->ai_addr, local->ai_addrlen) == 0;
+	Host host { socket(local->ai_family, socket_type, 0), argv[1], std::nullopt };
+	const bool bound = host.socket != invalid_socket && bind(host.socket, local->ai_addr, static_cast<SocketLength>(local->ai_addrlen)) == 0;
 	if (! bound) {
 		std::perror("could not bind the controller UDP socket");
 		freeaddrinfo(local);
@@ -389,6 +442,12 @@ int main(int argc, char** argv)
 	callbacks.statePutFunction = [](ZT_Node*, void*, void*, ZT_StateObjectType, const uint64_t*, const void*, int) {};
 	callbacks.wirePacketSendFunction = send_packet;
 	callbacks.eventCallback = [](ZT_Node*, void*, void*, ZT_Event, const void*) {};
+	if (echo) {
+		host.echo.emplace();
+		callbacks.virtualNetworkFrameFunction = receive_frame;
+		callbacks.virtualNetworkConfigFunction = [](ZT_Node*, void*, void*, uint64_t, void**,
+			ZT_VirtualNetworkConfigOperation, const ZT_VirtualNetworkConfig*) { return 0; };
+	}
 	ZT_Node_Config config {};
 	ZT_Node* node = nullptr;
 	if (ZT_Node_new(&node, &config, &host, nullptr, &callbacks, now_ms()) != ZT_RESULT_OK) {
@@ -398,10 +457,15 @@ int main(int argc, char** argv)
 	if (ZT_Node_address(node) != moon || ZT_Node_orbit(node, nullptr, moon, moon) != ZT_RESULT_OK) {
 		return 1;
 	}
-	FixtureController controller(host.home, argc == 5 ? argv[4] : "");
+	FixtureController controller(host.home, argc == 5 && !echo ? argv[4] : "");
 	ZT_Node_setNetconfMaster(node, &controller);
+	const uint64_t test_network = (moon << 24) | 6;
+	if (echo && ZT_Node_join(node, test_network, nullptr, nullptr) != ZT_RESULT_OK) {
+		return 1;
+	}
+	bool ready_for_echo = false;
 	std::array<uint8_t, 65536> buffer;
-	pollfd listener { host.socket, POLLIN, 0 };
+	PollFd listener { host.socket, POLLIN, 0 };
 	int64_t deadline = 0;
 	for (;;) {
 		controller.push_tun_update();
@@ -411,16 +475,26 @@ int main(int argc, char** argv)
 		if (now >= deadline && ZT_Node_processBackgroundTasks(node, nullptr, now, &deadline) != ZT_RESULT_OK) {
 			return 1;
 		}
-		const int ready = poll(&listener, 1, std::clamp<int64_t>(deadline - now, 0, 1000));
-		if (ready < 0 && errno != EINTR) {
+		if (host.echo) {
+			if (!ready_for_echo && host.echo->configure(node, test_network)) {
+				ready_for_echo = true;
+				std::ofstream(host.home / "echo-ready").put('1');
+			}
+			if (ready_for_echo && !host.echo->flush(node, test_network, now, &deadline)) {
+				return 1;
+			}
+		}
+		const int ready = wait_socket(listener, static_cast<int>(std::clamp<int64_t>(deadline - now, 0, 1000)));
+		if (ready < 0) {
 			return 1;
 		}
 		if (ready <= 0) {
 			continue;
 		}
 		sockaddr_storage remote {};
-		socklen_t addr_size = sizeof(remote);
-		const auto length = recvfrom(host.socket, buffer.data(), buffer.size(), 0, reinterpret_cast<sockaddr*>(&remote), &addr_size);
+		SocketLength addr_size = sizeof(remote);
+		const auto length = recvfrom(host.socket, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0,
+			reinterpret_cast<sockaddr*>(&remote), &addr_size);
 		if (length > 0 && ZT_Node_processWirePacket(node, nullptr, now_ms(), -1, &remote, buffer.data(), length, &deadline) != ZT_RESULT_OK) {
 			return 1;
 		}

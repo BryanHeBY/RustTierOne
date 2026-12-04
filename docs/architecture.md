@@ -40,6 +40,7 @@ The repository builds the core with `ZT_NONFREE=0` and `ZT_CONTROLLER=0`. The [c
 | [`rusttier-sys`](../crates/rusttier-sys) | Builds the native archive and generates raw C bindings from the vendored header. |
 | [`rusttier`](../crates/rusttier) | Safe node wrapper, Tokio-facing runtime, transport and storage traits, Ethernet and IP ports, identities, and signed worlds. |
 | [`rusttier-linux`](../crates/rusttier-linux) | Linux interface address discovery and reconciliation. |
+| [`rusttier-windows`](../crates/rusttier-windows) | Wintun forwarding and managed interface configuration on Windows. |
 | [`rusttier-oidc`](../crates/rusttier-oidc) | OIDC client for version 1 network SSO challenges. |
 | [`rusttier-daemon`](../crates/rusttier-daemon) | Linux client host and HTTP management API. Builds `rusttier-one`. |
 | [`rusttier-cli`](../crates/rusttier-cli) | Commands and output for the local management API. Builds `rusttier-cli`. |
