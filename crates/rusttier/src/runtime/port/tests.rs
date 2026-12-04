@@ -344,3 +344,166 @@ async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn host_owned_ip_port_only_answers_and_subscribes_for_installed_addresses() {
+    use std::net::IpAddr;
+    use std::sync::Mutex;
+
+    use crate::{AddressPrefix, ManagedIpPlan, ip::test_neighbor_probe};
+
+    let network = 0x123456789a000008;
+    let mut config = network_config(network);
+    let addresses: Vec<IpAddr> = ["10.23.0.2", "fd23::2", "8.8.4.2", "2606:4700::1234"]
+        .into_iter()
+        .map(|address| address.parse().unwrap())
+        .collect();
+    config.assigned_addresses = addresses
+        .iter()
+        .map(|&address| AddressPrefix {
+            address,
+            prefix_len: if address.is_ipv4() { 24 } else { 64 },
+        })
+        .collect();
+    let ports = PortRegistry::default();
+    let PortChannels {
+        token,
+        frames,
+        configuration,
+    } = ports
+        .open(network, Some(config.clone()), Arc::new(Notify::new()))
+        .unwrap();
+    let (_, memberships) = watch::channel(BTreeSet::from([network]));
+    let (_, events) = broadcast::channel(1);
+    let (commands, mut requests) = mpsc::channel(COMMAND_CAPACITY);
+    let (answers, mut responses) = mpsc::unbounded_channel();
+    let groups = Arc::new(Mutex::new(BTreeSet::new()));
+    let subscriptions = groups.clone();
+    let responder = tokio::spawn(async move {
+        while let Some(request) = requests.recv().await {
+            match request {
+                Command::Multicast(_, _, mac, adi, subscribe, reply) => {
+                    if subscribe {
+                        subscriptions.lock().unwrap().insert((mac, adi));
+                    } else {
+                        subscriptions.lock().unwrap().remove(&(mac, adi));
+                    }
+                    let _ = reply.send(Ok(()));
+                }
+                Command::Frame { frame, reply, .. } => {
+                    answers.send(frame).unwrap();
+                    let _ = reply.send(Ok(()));
+                }
+                _ => panic!("unexpected request from the IP port"),
+            }
+        }
+    });
+    let node = NodeHandle {
+        id: NodeId(0x123456789a),
+        memberships,
+        commands,
+        events: Arc::new(events),
+    };
+    let port = IpPort::with_initial_addresses(
+        FramePort {
+            sender: FrameSender {
+                node,
+                network,
+                token,
+            },
+            frames,
+            configuration,
+        },
+        Some(Vec::new()),
+    );
+    let probe = |target| {
+        let probe = test_neighbor_probe(target);
+        ports.deliver_frame(
+            network,
+            EthernetFrame {
+                source: probe.source,
+                destination: probe.destination,
+                ether_type: probe.ether_type,
+                vlan_id: 0,
+                payload: &probe.payload,
+            },
+        );
+    };
+    let assert_quiet = |mut responses: mpsc::UnboundedReceiver<OwnedFrame>| async move {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), responses.recv())
+                .await
+                .is_err()
+        );
+        responses
+    };
+    for &target in &addresses {
+        probe(target);
+    }
+    responses = assert_quiet(responses).await;
+
+    let plan = ManagedIpPlan::from_config(&config, false).unwrap();
+    port.set_local_addresses(Some(plan.neighbor_addresses()))
+        .await
+        .unwrap();
+    let private_groups = [([0xff; 6], 0x0a170002), ([0x33, 0x33, 0xff, 0, 0, 2], 0)];
+    let filtered_groups = [
+        ([0xff; 6], 0x08080402),
+        ([0x33, 0x33, 0xff, 0, 0x12, 0x34], 0),
+    ];
+    {
+        let subscribed = groups.lock().unwrap();
+        assert!(
+            private_groups
+                .iter()
+                .all(|group| subscribed.contains(group))
+        );
+        assert!(
+            filtered_groups
+                .iter()
+                .all(|group| !subscribed.contains(group))
+        );
+    }
+    for &target in &addresses {
+        probe(target);
+    }
+    for (ether_type, target_offset, expected) in [
+        (0x0806, 14, &[10, 23, 0, 2][..]),
+        (
+            0x86dd,
+            48,
+            &"fd23::2".parse::<std::net::Ipv6Addr>().unwrap().octets()[..],
+        ),
+    ] {
+        let response = tokio::time::timeout(Duration::from_secs(1), responses.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.ether_type, ether_type);
+        assert_eq!(
+            &response.payload[target_offset..target_offset + expected.len()],
+            expected
+        );
+    }
+    responses = assert_quiet(responses).await;
+
+    let mut denied = config.clone();
+    denied.status = NetworkStatus::AccessDenied;
+    ports.update(denied);
+    port.set_local_addresses(Some(Vec::new())).await.unwrap();
+    assert!(groups.lock().unwrap().is_empty());
+    ports.update(config);
+    for target in addresses {
+        probe(target);
+    }
+    let _ = assert_quiet(responses).await;
+    assert!(
+        groups
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|group| !private_groups.contains(group) && !filtered_groups.contains(group))
+    );
+    port.shutdown().await.unwrap();
+    responder.await.unwrap();
+}

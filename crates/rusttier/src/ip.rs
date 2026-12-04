@@ -307,3 +307,19 @@ impl Packet {
         self.reply.as_ref().is_some_and(Reply::is_closed)
     }
 }
+
+#[cfg(test)]
+pub(crate) fn test_neighbor_probe(address: IpAddr) -> crate::OwnedFrame {
+    let mac = [2, 0, 0, 0, 0, 9];
+    match address {
+        IpAddr::V4(target) => neighbor::ArpMessage {
+            reply: false,
+            source_mac: mac,
+            source_ip: "10.23.0.9".parse().unwrap(),
+            target_mac: [0; 6],
+            target_ip: target,
+        }
+        .into_frame(),
+        IpAddr::V6(target) => neighbor::solicit(mac, "fd23::9".parse().unwrap(), target),
+    }
+}
