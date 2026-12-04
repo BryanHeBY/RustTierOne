@@ -775,7 +775,7 @@ void pathPushMetricsCountOneAttemptPerWireCallback()
 	ZT_Node_delete(raw);
 }
 
-void qosPagesShareThePeersReceiveBudget()
+void qosPagesShareThePeersReceiveBudget(uint32_t remoteInterval, uint16_t mtu)
 {
 	using namespace ZeroTier;
 	Host host;
@@ -792,7 +792,7 @@ void qosPagesShareThePeersReceiveBudget()
 	ZT_RustTier_PhysicalPath limits[2]{};
 	limits[0].network = InetAddress("192.0.2.9/32");
 	limits[1].network = InetAddress("192.0.2.10/32");
-	limits[0].configuration.mtu = limits[1].configuration.mtu = 68;
+	limits[0].configuration.mtu = limits[1].configuration.mtu = mtu;
 	ZT_Node_Config options{};
 	assert(ZT_RustTier_configureLocal(raw, &options, limits, 2) == ZT_RESULT_OK);
 	Identity remote;
@@ -800,7 +800,9 @@ void qosPagesShareThePeersReceiveBudget()
 	{
 		SharedPtr<Peer> peer(new Peer(node->RR, node->RR->identity, remote));
 		Bond sender(node->RR, ZT_BOND_POLICY_BALANCE_AWARE, peer);
-		Bond receiver(node->RR, ZT_BOND_POLICY_BALANCE_AWARE, peer);
+		SharedPtr<Bond> receiverProfile(new Bond(node->RR, ZT_BOND_POLICY_BALANCE_AWARE, peer));
+		receiverProfile->setFailoverInterval(remoteInterval);
+		Bond receiver(node->RR, receiverProfile, peer);
 		SharedPtr<Path> paths[2] = {
 			node->RR->topology->getPath(1, InetAddress("192.0.2.9/9993")),
 			node->RR->topology->getPath(2, InetAddress("192.0.2.10/9993")),
@@ -808,7 +810,7 @@ void qosPagesShareThePeersReceiveBudget()
 		const auto start = int64_t{100000};
 		for (unsigned int i = 0; i < 2; ++i) {
 			sender.nominatePathToBond(paths[i], start);
-			assert(sender.setMtuByTuple(68, i == 0 ? "link-a" : "link-b", paths[i]->address()));
+			assert(sender.setMtuByTuple(mtu, i == 0 ? "link-a" : "link-b", paths[i]->address()));
 			for (unsigned int n = 0; n < 420; ++n) {
 				sender.recordIncomingPacket(paths[i], 1 + uint64_t{i * 420 + n} * 8, 100, Packet::VERB_FRAME, ZT_QOS_NO_FLOW, start, 0);
 			}
@@ -820,9 +822,12 @@ void qosPagesShareThePeersReceiveBudget()
 			for (unsigned int i = 0; i < 2; ++i) {
 				sender.sendQOS_MEASUREMENT(nullptr, i, paths[i]->localSocket(), paths[i]->address(), now);
 			}
+			if (now == start) {
+				assert(! host.wire.empty());
+			}
 			paused |= host.wire.empty();
 			for (const auto& bytes : host.wire) {
-				assert(bytes.size() <= 68 && receiver.rateGateQoS(now, paths[0]));
+				assert(bytes.size() <= mtu && receiver.rateGateQoS(now, paths[0]));
 				Packet packet(bytes.data(), bytes.size());
 				assert(packet.dearmor(peer->key(), nullptr, remote) && packet.verb() == Packet::VERB_QOS_MEASUREMENT);
 				assert(packet.payloadLength() % 10 == 0);
@@ -833,7 +838,7 @@ void qosPagesShareThePeersReceiveBudget()
 				}
 			}
 		}
-		assert(paused && received.size() == 840);
+		assert((mtu > 68 || paused) && received.size() == 840);
 	}
 	ZT_Node_delete(raw);
 }
@@ -967,7 +972,10 @@ int main()
 	helloPagingCoversEachPathAndUsesTheBondBudget();
 	ipv4FragmentsShareAFlowWithoutReadingTransportPorts();
 	pathPushMetricsCountOneAttemptPerWireCallback();
-	qosPagesShareThePeersReceiveBudget();
+	qosPagesShareThePeersReceiveBudget(5000, 68);
+	qosPagesShareThePeersReceiveBudget(10000, 68);
+	qosPagesShareThePeersReceiveBudget(30000, 68);
+	qosPagesShareThePeersReceiveBudget(10000, 510);
 	credentialMetricsCountOnlyLogicalSubmissions();
 	redirectAndReprobePreserveReceiveHistory();
 	networkMetricsFollowTheLastActiveMember();

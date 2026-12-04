@@ -90,9 +90,11 @@ fn is_underlay(interface: &Interface) -> bool {
 }
 
 fn is_tunnel_name(name: &str) -> bool {
-    ["utun", "tun", "tap", "wintun", "rusttier", "zerotier"]
-        .into_iter()
-        .any(|prefix| name.starts_with(prefix))
+    [
+        "utun", "tun", "tap", "wintun", "rusttier", "zerotier", "zt", "feth",
+    ]
+    .into_iter()
+    .any(|prefix| name.starts_with(prefix))
 }
 
 #[cfg(test)]
@@ -123,17 +125,30 @@ mod tests {
         let first = interface("en0", "192.168.1.9".parse().unwrap(), ethernet);
         let replacement = interface("en1", "10.27.1.2".parse().unwrap(), ethernet);
         let overlay = interface("tun7", "172.27.6.2".parse().unwrap(), ethernet);
+        let other_overlay = interface("ztabcdef", "10.55.1.2".parse().unwrap(), ethernet);
+        let macos_overlay = interface("feth8", "10.55.1.3".parse().unwrap(), ethernet);
         let down = interface("en2", "172.27.8.9".parse().unwrap(), InterfaceFlags::UP);
         let link_local = interface("en3", "169.254.1.2".parse().unwrap(), ethernet);
         assert_eq!(
             collect_candidates(
                 wildcard,
-                [first.clone(), first, overlay.clone(), down, link_local]
+                [
+                    first.clone(),
+                    first,
+                    overlay.clone(),
+                    other_overlay.clone(),
+                    macos_overlay.clone(),
+                    down,
+                    link_local
+                ]
             ),
             [wildcard, "192.168.1.9:9993".parse().unwrap()],
         );
         assert_eq!(
-            collect_candidates(wildcard, [replacement, overlay]),
+            collect_candidates(
+                wildcard,
+                [replacement, overlay, other_overlay, macos_overlay]
+            ),
             [wildcard, "10.27.1.2:9993".parse().unwrap()],
         );
         assert_eq!(collect_candidates(wildcard, []), [wildcard]);

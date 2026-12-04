@@ -1033,7 +1033,11 @@ void Bond::sendQOS_MEASUREMENT(void* tPtr, int pathIdx, int64_t localSocket, con
 	path.qosBatchPending = ! samples.empty();
 	const auto budget = atAddress ? RR->topology->getOutboundPathMtu(atAddress, path.p ? path.p->mtu() : 0) : ZT_QOS_MAX_PACKET_SIZE;
 	constexpr auto sampleSize = sizeof(uint64_t) + sizeof(uint16_t);
-	const auto quietInterval = std::max<uint64_t>(_qosSendInterval, ZT_BOND_FAILOVER_DEFAULT_INTERVAL * 2) / ZT_MAX_PEER_NETWORK_PATHS + ZT_CORE_TIMER_TASK_GRANULARITY;
+	// Legacy peers use their own failover setting in the QoS gate. Space
+	// full bursts for a receive window covering the entire 16-bit
+	// measurement horizon, or longer if the local profile requires it.
+	constexpr uint64_t measurementHorizon = UINT16_MAX;
+	const auto quietInterval = std::max(_qosSendInterval, measurementHorizon) / ZT_MAX_PEER_NETWORK_PATHS + ZT_CORE_TIMER_TASK_GRANULARITY;
 	if ((uint64_t)now > _lastQoSPageSent && ((uint64_t)now - _lastQoSPageSent) > quietInterval) {
 		_qosPagesSent = 0;
 	}

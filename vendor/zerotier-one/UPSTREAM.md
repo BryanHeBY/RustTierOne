@@ -74,7 +74,7 @@ Round-robin counts the first packet after a link rotation and excludes peer stat
 
 Adaptive balancing keeps a degraded path out of flow selection while it exceeds its quality limits. It uses direct authenticated ECHO replies to refresh latency on idle paths, so a path can return to service once it recovers.
 
-Direct path advertisements and bond QoS measurements fit the active path MTU. The sender paces pages across the existing receive windows. Path announcements rotate through the local endpoint list, and pending QoS samples remain eligible until sent or expired.
+Direct path advertisements and bond QoS measurements fit the active path MTU. The sender paces pages across the existing receive windows. Path announcements rotate through the local endpoint list, and pending QoS samples remain eligible until sent or expired. The gap between full QoS bursts accounts for legacy peers with different failover settings, using the 16-bit measurement horizon as the compatibility floor.
 
 Adaptive paths sample ECHO round trips on both active and idle links. Successful replies and timeouts populate a bounded loss window for `packetLossRatio` and `plr_max`. The sample buffer uses its recorded entries for the mean and sample variance, including partial and wrapped windows.
 
