@@ -98,7 +98,10 @@ impl Identity {
         check(result)
     }
 
-    fn from_result(identity: *mut ffi::ZT_RustTier_Identity, result: u32) -> Result<Self, Error> {
+    fn from_result(
+        identity: *mut ffi::ZT_RustTier_Identity,
+        result: ffi::ZT_ResultCode,
+    ) -> Result<Self, Error> {
         if result != ffi::ZT_RESULT_OK {
             return Err(Error::Core(result));
         }
@@ -135,7 +138,7 @@ impl Drop for Identity {
     }
 }
 
-fn check(result: u32) -> Result<bool, Error> {
+fn check(result: ffi::ZT_ResultCode) -> Result<bool, Error> {
     match result {
         ffi::ZT_RESULT_OK => Ok(true),
         ffi::ZT_RESULT_OK_IGNORED => Ok(false),
@@ -148,7 +151,7 @@ fn bad_parameter() -> Error {
 }
 
 pub(crate) fn collect_output(
-    call: impl FnOnce(*mut c_void, ffi::ZT_RustTier_BytesFunction) -> u32,
+    call: impl FnOnce(*mut c_void, ffi::ZT_RustTier_BytesFunction) -> ffi::ZT_ResultCode,
 ) -> Result<Vec<u8>, Error> {
     let mut output = Vec::new();
     let result = call(ptr::from_mut(&mut output).cast(), Some(copy_bytes));

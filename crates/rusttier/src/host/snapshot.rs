@@ -94,7 +94,7 @@ impl PeerInfo {
                 ffi::ZT_PEER_ROLE_LEAF => PeerRole::Leaf,
                 ffi::ZT_PEER_ROLE_MOON => PeerRole::Moon,
                 ffi::ZT_PEER_ROLE_PLANET => PeerRole::Planet,
-                role => PeerRole::Unknown(role),
+                role => PeerRole::Unknown(u32::from_ne_bytes(role.to_ne_bytes())),
             },
             bonded: peer.isBonded,
             bond_policy: peer
@@ -166,7 +166,7 @@ impl From<ffi::ZT_VirtualNetworkStatus> for NetworkStatus {
             ffi::ZT_NETWORK_STATUS_PORT_ERROR => Self::PortError,
             ffi::ZT_NETWORK_STATUS_CLIENT_TOO_OLD => Self::ClientTooOld,
             ffi::ZT_NETWORK_STATUS_AUTHENTICATION_REQUIRED => Self::AuthenticationRequired,
-            value => Self::Unknown(value),
+            value => Self::Unknown(u32::from_ne_bytes(value.to_ne_bytes())),
         }
     }
 }

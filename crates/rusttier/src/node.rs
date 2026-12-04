@@ -661,7 +661,10 @@ impl<S: StateStore> Node<S> {
         })
     }
 
-    fn call(&mut self, operation: impl FnOnce(*mut ffi::ZT_Node) -> u32) -> Result<(), Error> {
+    fn call(
+        &mut self,
+        operation: impl FnOnce(*mut ffi::ZT_Node) -> ffi::ZT_ResultCode,
+    ) -> Result<(), Error> {
         if self.callbacks.halted {
             return Err(Error::Halted);
         }
