@@ -1,6 +1,7 @@
 //! Resolve configured Moon roots and manage their optional direct TCP paths.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -17,6 +18,7 @@ use tokio::time::Instant;
 use crate::wire::{MoonTcpBinding, Underlay, connect_moon_tcp};
 
 const DNS_REFRESH: Duration = Duration::from_secs(15);
+const DNS_STALE: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(5);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
 const STAGGER: Duration = Duration::from_millis(250);
@@ -26,9 +28,12 @@ const MAX_CONNECTING: usize = 4;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct Config {
-    endpoints: Vec<(u64, u64, MoonEndpoint)>,
+    endpoints: Vec<ConfiguredEndpoint>,
     listen: BTreeSet<SocketAddr>,
 }
+
+type ConfiguredEndpoint = (u64, u64, MoonEndpoint);
+type LastAnswers = BTreeMap<ConfiguredEndpoint, (Instant, Vec<SocketAddr>)>;
 
 impl Config {
     pub(super) fn parse(
@@ -63,32 +68,54 @@ impl Config {
         })
     }
 
-    async fn resolve(&self) -> Plan {
-        let endpoints = stream::iter(self.endpoints.clone())
-            .map(|(world, root, endpoint)| async move {
-                let addresses = endpoint.resolve().await.unwrap_or_default();
-                let ipv4 = addresses
-                    .iter()
-                    .copied()
-                    .filter(|address| address.is_ipv4());
-                let ipv6 = addresses
-                    .iter()
-                    .copied()
-                    .filter(|address| address.is_ipv6());
+    async fn resolve(&self, previous: &mut LastAnswers) -> Plan {
+        self.resolve_with(previous, |endpoint| async move { endpoint.resolve().await })
+            .await
+    }
+
+    async fn resolve_with<F: Future<Output = io::Result<Vec<SocketAddr>>>>(
+        &self,
+        previous: &mut LastAnswers,
+        lookup: impl Fn(MoonEndpoint) -> F,
+    ) -> Plan {
+        let answers: Vec<_> = stream::iter(self.endpoints.clone())
+            .map(|key| {
+                let result = lookup(key.2.clone());
+                async move { (key, result.await) }
+            })
+            .buffered(8)
+            .collect()
+            .await;
+
+        let mut cache = BTreeMap::new();
+        let mut endpoints = BTreeSet::new();
+        for (key, result) in answers {
+            let now = Instant::now();
+            let answer = match result {
+                Ok(addresses) => Some((now, addresses)),
+                Err(_) => previous
+                    .remove(&key)
+                    .filter(|(observed, _)| now - *observed < DNS_STALE),
+            };
+            let Some((observed, addresses)) = answer else {
+                continue;
+            };
+            let (world, root, endpoint) = &key;
+            let ipv4 = addresses.iter().copied().filter(SocketAddr::is_ipv4);
+            let ipv6 = addresses.iter().copied().filter(SocketAddr::is_ipv6);
+            endpoints.extend(
                 ipv4.take(ADDRESSES_PER_FAMILY)
                     .chain(ipv6.take(ADDRESSES_PER_FAMILY))
                     .map(|address| Candidate {
-                        world,
-                        root,
+                        world: *world,
+                        root: *root,
                         address,
                         transport: endpoint.transport(),
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .buffered(8)
-            .flat_map(stream::iter)
-            .collect()
-            .await;
+                    }),
+            );
+            cache.insert(key, (observed, addresses));
+        }
+        *previous = cache;
         Plan {
             endpoints,
             listen: self.listen.clone(),
@@ -159,10 +186,11 @@ pub(super) async fn run(
 }
 
 async fn resolve(mut config: watch::Receiver<Config>, resolved: watch::Sender<Plan>) {
+    let mut answers = LastAnswers::new();
     loop {
         let desired = config.borrow_and_update().clone();
         let next = tokio::select! {
-            plan = desired.resolve() => plan,
+            plan = desired.resolve(&mut answers) => plan,
             update = config.changed() => {
                 if update.is_err() { return; }
                 continue;
@@ -446,7 +474,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        let resolved = config.resolve().await;
+        let resolved = config.resolve(&mut LastAnswers::new()).await;
         assert_eq!(resolved.endpoints.len(), 4);
         assert!(resolved.endpoints.contains(&Candidate {
             world: 0x123,
@@ -454,5 +482,51 @@ mod tests {
             transport: MoonTransport::Tcp,
             address: "192.0.2.3:9993".parse().unwrap(),
         }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refreshes_moon_dns_without_discarding_fixed_or_recent_addresses() {
+        let config = Config::parse(
+            &BTreeMap::from([(
+                "0000000123456789".into(),
+                BTreeMap::from([(
+                    "0123456789".into(),
+                    vec![
+                        "tcp://moon.example.net:8443".into(),
+                        "udp://192.0.2.3:19993".into(),
+                    ],
+                )]),
+            )]),
+            &[],
+        )
+        .unwrap();
+        let lookup = |endpoint: MoonEndpoint, answer: Option<SocketAddr>| async move {
+            if matches!(endpoint.host(), rusttier::MoonEndpointHost::Ip(_)) {
+                endpoint.resolve().await
+            } else {
+                answer
+                    .map(|address| vec![address])
+                    .ok_or(io::ErrorKind::TimedOut.into())
+            }
+        };
+        let old = "192.0.2.5:8443".parse().unwrap();
+        let new = "[2001:db8::5]:8443".parse().unwrap();
+        let mut cache = LastAnswers::new();
+        let first = config
+            .resolve_with(&mut cache, |ep| lookup(ep, Some(old)))
+            .await;
+        assert_eq!(first.endpoints.len(), 2);
+        tokio::time::advance(DNS_REFRESH).await;
+        let temporarily_unavailable = config.resolve_with(&mut cache, |ep| lookup(ep, None)).await;
+        assert_eq!(first, temporarily_unavailable);
+        tokio::time::advance(DNS_STALE).await;
+        let expired = config.resolve_with(&mut cache, |ep| lookup(ep, None)).await;
+        assert_eq!(expired.endpoints.len(), 1);
+        let recovered = config
+            .resolve_with(&mut cache, |ep| lookup(ep, Some(new)))
+            .await;
+        assert_eq!(recovered.endpoints.len(), 2);
+        assert!(recovered.endpoints.iter().any(|ep| ep.address == new));
+        assert!(!recovered.endpoints.iter().any(|ep| ep.address == old));
     }
 }
