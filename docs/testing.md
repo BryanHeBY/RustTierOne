@@ -6,6 +6,8 @@ Run these commands from the repository root on Linux. Building requires a Rust t
 
 The [CI workflow](../.github/workflows/ci.yml) runs on pull requests, pushes to `main` or `dev`, and manual dispatch. Linux checks the Rust workspace and docs, creates TAPs in a private network namespace, and runs the pinned upstream self-test against the vendored core. Android builds with NDK r28c and executes the SDK tests with a pinned AOSP Bionic runtime on x86_64 and on ARM64 through QEMU. Windows tests the MSVC SDK and Wintun forwarding against a peer built from the pristine ZeroTier One source archive.
 
+All jobs treat Clippy warnings as errors for their platform's Rust targets. Windows also treats MSVC level 3 C++ warnings as errors when building the SDK and the stock peer fixture.
+
 For local Android runs, `sh tests/download-android-runtime.sh <x86_64|arm64> <new-directory>` fetches and verifies the same test runtime. See [Android embedding](cross-compilation.md#android-embedding) for the toolchain setup and Bionic runner command.
 
 ## Cargo and Rustdoc checks

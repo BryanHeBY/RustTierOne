@@ -152,7 +152,7 @@ class FixtureController : public NetworkController {
 			case 4: {
 				tun_network = network;
 				const auto peer = identity.address();
-				const auto member = tun_members.try_emplace(peer, tun_members.size() + 1).first;
+				const auto member = tun_members.try_emplace(peer, static_cast<unsigned int>(tun_members.size() + 1)).first;
 				serve_tun(request, peer, member->second);
 				return;
 			}
@@ -166,7 +166,7 @@ class FixtureController : public NetworkController {
 			case 6: {
 				route_network = network;
 				const auto peer = identity.address();
-				const auto member = route_members.try_emplace(peer, route_members.size() + 1).first;
+				const auto member = route_members.try_emplace(peer, static_cast<unsigned int>(route_members.size() + 1)).first;
 				serve_routes(request, peer, member->second);
 				return;
 			}
@@ -400,6 +400,15 @@ int send_packet(ZT_Node*, void* user, void*, int64_t, const sockaddr_storage* re
 	return sent >= 0 && static_cast<unsigned>(sent) == length ? 0 : -1;
 }
 
+bool check_result(const char* operation, ZT_ResultCode result)
+{
+	if (result == ZT_RESULT_OK) {
+		return true;
+	}
+	std::fprintf(stderr, "%s failed with ZeroTier result %d\n", operation, static_cast<int>(result));
+	return false;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -411,7 +420,9 @@ int main(int argc, char** argv)
 	const bool echo = argc == 5 && std::string_view(argv[4]) == "--echo";
 #ifdef _WIN32
 	WSADATA winsock {};
-	if (WSAStartup(MAKEWORD(2, 2), &winsock) != 0) {
+	const int winsock_error = WSAStartup(MAKEWORD(2, 2), &winsock);
+	if (winsock_error != 0) {
+		std::fprintf(stderr, "WSAStartup failed with error %d\n", winsock_error);
 		return 1;
 	}
 	const int socket_type = SOCK_DGRAM;
@@ -432,7 +443,11 @@ int main(int argc, char** argv)
 	Host host { socket(local->ai_family, socket_type, 0), argv[1], std::nullopt };
 	const bool bound = host.socket != invalid_socket && bind(host.socket, local->ai_addr, static_cast<SocketLength>(local->ai_addrlen)) == 0;
 	if (! bound) {
+#ifdef _WIN32
+		std::fprintf(stderr, "could not bind the controller UDP socket: Winsock error %d\n", WSAGetLastError());
+#else
 		std::perror("could not bind the controller UDP socket");
+#endif
 		freeaddrinfo(local);
 		return 1;
 	}
@@ -450,17 +465,21 @@ int main(int argc, char** argv)
 	}
 	ZT_Node_Config config {};
 	ZT_Node* node = nullptr;
-	if (ZT_Node_new(&node, &config, &host, nullptr, &callbacks, now_ms()) != ZT_RESULT_OK) {
+	if (!check_result("create controller node", ZT_Node_new(&node, &config, &host, nullptr, &callbacks, now_ms()))) {
 		return 1;
 	}
 	const auto moon = std::strtoull(argv[3], nullptr, 16);
-	if (ZT_Node_address(node) != moon || ZT_Node_orbit(node, nullptr, moon, moon) != ZT_RESULT_OK) {
+	if (ZT_Node_address(node) != moon) {
+		std::fprintf(stderr, "controller identity does not match the Moon root\n");
+		return 1;
+	}
+	if (!check_result("load controller Moon", ZT_Node_orbit(node, nullptr, moon, moon))) {
 		return 1;
 	}
 	FixtureController controller(host.home, argc == 5 && !echo ? argv[4] : "");
 	ZT_Node_setNetconfMaster(node, &controller);
 	const uint64_t test_network = (moon << 24) | 6;
-	if (echo && ZT_Node_join(node, test_network, nullptr, nullptr) != ZT_RESULT_OK) {
+	if (echo && !check_result("join echo network", ZT_Node_join(node, test_network, nullptr, nullptr))) {
 		return 1;
 	}
 	bool ready_for_echo = false;
@@ -472,7 +491,7 @@ int main(int argc, char** argv)
 		controller.push_private_update();
 		controller.push_route_update();
 		const auto now = now_ms();
-		if (now >= deadline && ZT_Node_processBackgroundTasks(node, nullptr, now, &deadline) != ZT_RESULT_OK) {
+		if (now >= deadline && !check_result("run controller timers", ZT_Node_processBackgroundTasks(node, nullptr, now, &deadline))) {
 			return 1;
 		}
 		if (host.echo) {
@@ -481,11 +500,17 @@ int main(int argc, char** argv)
 				std::ofstream(host.home / "echo-ready").put('1');
 			}
 			if (ready_for_echo && !host.echo->flush(node, test_network, now, &deadline)) {
+				std::fprintf(stderr, "send echo response failed\n");
 				return 1;
 			}
 		}
 		const int ready = wait_socket(listener, static_cast<int>(std::clamp<int64_t>(deadline - now, 0, 1000)));
 		if (ready < 0) {
+#ifdef _WIN32
+			std::fprintf(stderr, "WSAPoll failed with error %d\n", WSAGetLastError());
+#else
+			std::perror("poll failed");
+#endif
 			return 1;
 		}
 		if (ready <= 0) {
@@ -495,7 +520,7 @@ int main(int argc, char** argv)
 		SocketLength addr_size = sizeof(remote);
 		const auto length = recvfrom(host.socket, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0,
 			reinterpret_cast<sockaddr*>(&remote), &addr_size);
-		if (length > 0 && ZT_Node_processWirePacket(node, nullptr, now_ms(), -1, &remote, buffer.data(), length, &deadline) != ZT_RESULT_OK) {
+		if (length > 0 && !check_result("process controller datagram", ZT_Node_processWirePacket(node, nullptr, now_ms(), -1, &remote, buffer.data(), length, &deadline))) {
 			return 1;
 		}
 	}

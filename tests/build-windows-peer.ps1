@@ -38,11 +38,12 @@ try {
     $fixture = Join-Path $root 'tests/sso-controller.cpp'
     Push-Location $work
     try {
-        $flags = @('/nologo', '/EHsc', '/std:c++17', '/DNOMINMAX', '/DZT_EXPORT', '/DZT_BUILD_PLATFORM=2', '/DZT_BUILD_ARCHITECTURE=2')
+        $flags = @('/nologo', '/EHsc', '/std:c++17', '/W3', '/WX', '/DNOMINMAX', '/DZT_EXPORT', '/DZT_BUILD_PLATFORM=2', '/DZT_BUILD_ARCHITECTURE=2')
         # Keep the upstream source intact and avoid the MSVC optimization of its nested timer expression.
         & cl.exe @flags /Od /c @includes (Join-Path $source 'node/Node.cpp') /FoNode.obj
         if ($LASTEXITCODE -ne 0) { throw "Failed to build the pristine ZeroTier node ($LASTEXITCODE)" }
-        & cl.exe @flags /O2 /MP @includes @sources $fixture Node.obj "/Fe$Output" /link ws2_32.lib advapi32.lib iphlpapi.lib shell32.lib
+        # The controller and core can keep more than 1 MiB of configuration data on the stack.
+        & cl.exe @flags /O2 /MP @includes @sources $fixture Node.obj "/Fe$Output" /link /WX /STACK:8388608 ws2_32.lib advapi32.lib iphlpapi.lib shell32.lib
         if ($LASTEXITCODE -ne 0) { throw "Failed to build the pristine ZeroTier peer ($LASTEXITCODE)" }
     } finally {
         Pop-Location

@@ -99,7 +99,7 @@ jobs:
           if [[ -n "$QEMU" ]]; then
             sudo apt-get install -y qemu-user-static
           fi
-          rustup toolchain install stable --profile minimal --target "$RUST_TARGET"
+          rustup toolchain install stable --profile minimal --component clippy --target "$RUST_TARGET"
           rustup default stable
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" < <(yes)
           ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
@@ -110,6 +110,8 @@ jobs:
         with:
           key: android-ndk-28.2-${{ matrix.arch }}
           save-if: ${{ github.event_name == 'push' }}
+      - name: Lint the Android SDK
+        run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target "$RUST_TARGET" -- -D warnings
       - name: Run SDK tests with Android Bionic
         env:
           RUNTIME_ARCH: ${{ matrix.arch }}
@@ -130,6 +132,8 @@ jobs:
     name: Windows x64 MSVC
     runs-on: windows-2025
     timeout-minutes: 30
+    env:
+      CXXFLAGS_x86_64_pc_windows_msvc: /W3 /WX
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -152,22 +156,8 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.event_name == 'push' }}
       - name: Run SDK and real UDP tests
-        id: windows-sdk
         run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- --include-ignored --test-threads=1
-      - name: Capture native Moon test backtrace
-        if: ${{ failure() && steps.windows-sdk.outcome == 'failure' }}
-        shell: pwsh
-        run: |
-          $cdb = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Debuggers\x64\cdb.exe'
-          if (!(Test-Path -LiteralPath $cdb)) { throw "cdb.exe not found in $cdb" }
-          $executable = cargo test --locked -p rusttier --lib --all-features --no-run --message-format=json |
-            ForEach-Object { $_ | ConvertFrom-Json } |
-            Where-Object { $_.executable -and $_.target.name -eq 'rusttier' } |
-            Select-Object -ExpandProperty executable
-          if (!$executable) { throw 'SDK test executable not found' }
-          & $cdb -c 'sxe av; g; .lastevent; .exr -1; r; u @rip L12; ln @rip; kv; q' $executable --exact runtime::tests::imported_moon_preserves_cached_updates_and_can_be_retired_before_orbit --nocapture
       - name: Build the foreground client
-        if: ${{ !cancelled() }}
         run: cargo build --locked -p rusttier-windows --example wintun-client
       - name: Prepare the signed Wintun driver and stock ZeroTier peer
         shell: pwsh
@@ -188,6 +178,7 @@ jobs:
       - name: Exchange dual-stack packets over a real Wintun adapter
         run: cargo test --locked -p rusttier-windows --test wintun -- --ignored --nocapture --test-threads=1
       - name: Lint the SDK and Wintun client
+        if: ${{ !cancelled() }}
         run: |
           cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

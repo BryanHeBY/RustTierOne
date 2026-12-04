@@ -52,10 +52,9 @@ async fn exchanges_dual_stack_udp_and_withdraws_routes_on_leave() {
     );
     timeout(Duration::from_secs(20), async {
         while !stock.join("echo-ready").is_file() {
-            assert!(
-                peer.0.try_wait().unwrap().is_none(),
-                "stock peer exited before joining"
-            );
+            if let Some(status) = peer.0.try_wait().unwrap() {
+                panic!("stock peer exited before joining: {status}");
+            }
             sleep(Duration::from_millis(50)).await;
         }
     })
