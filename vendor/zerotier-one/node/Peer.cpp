@@ -448,7 +448,7 @@ void Peer::sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& a
 	const unsigned int startCryptedPortionAt = outp.size();
 
 	const bool extendedArmor = atAddress && RR->node->encryptedHelloEnabled();
-	const size_t budget = atAddress ? RR->topology->getOutboundPathMtu(atAddress) : ZT_PROTO_MAX_PACKET_LENGTH;
+	const size_t budget = atAddress ? std::min(outp.capacity(), RR->topology->getOutboundPathMtu(atAddress)) : outp.capacity();
 	const size_t fixedSize = outp.size() + sizeof(uint16_t) + (extendedArmor ? ZT_ECC_EPHEMERAL_PUBLIC_KEY_LEN : 0);
 	if (fixedSize > budget) {
 		return;

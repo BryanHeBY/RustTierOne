@@ -527,6 +527,19 @@ void directHelloStaysWithinTheMtuAndRotatesMoonAnnouncements()
 			}
 			assert(observed.size() == 24);
 		}
+		// The largest configured UDP MTU exceeds the protocol Packet buffer.
+		for (uint64_t moon = 25; moon <= 640; ++moon) {
+			assert(ZT_Node_orbit(raw, nullptr, moon, remote.address().toInt()) == ZT_RESULT_OK);
+		}
+		ZT_Node_Config options{};
+		options.enableEncryptedHello = 1;
+		limit.configuration.mtu = ZT_MAX_PHYSMTU;
+		assert(ZT_RustTier_configureLocal(raw, &options, &limit, 1) == ZT_RESULT_OK);
+		host.wire.clear();
+		peer.sendHELLO(nullptr, 1, destination, node->now());
+		assert(host.wire.size() == 1);
+		assert(host.wire[0].size() >= ZT_PROTO_MAX_PACKET_LENGTH - 16);
+		assert(host.wire[0].size() <= ZT_PROTO_MAX_PACKET_LENGTH);
 	}
 	ZT_Node_delete(raw);
 }
