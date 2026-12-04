@@ -14,6 +14,8 @@ use tokio::sync::watch;
 
 use crate::credentials::{FileVersion, ensure_state_subdirectory, read_config};
 
+const MAX_POLICY_BYTES: usize = 256 * 1024;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkPolicy {
     pub managed: bool,
@@ -142,7 +144,7 @@ impl NetworkPolicy {
 }
 
 fn read_policy(path: &Path) -> io::Result<NetworkPolicy> {
-    let bytes = read_config(path, 256 * 1024)?;
+    let bytes = read_config(path, MAX_POLICY_BYTES as u64)?;
     let contents = std::str::from_utf8(&bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     NetworkPolicy::parse(contents)
@@ -225,6 +227,40 @@ pub struct NetworkPolicies {
     policies: Arc<Mutex<HashMap<u64, watch::Sender<NetworkPolicy>>>>,
 }
 
+pub struct PolicySubscription {
+    policies: NetworkPolicies,
+    network: u64,
+    receiver: Option<watch::Receiver<NetworkPolicy>>,
+}
+
+impl PolicySubscription {
+    pub fn borrow_and_update(&mut self) -> watch::Ref<'_, NetworkPolicy> {
+        self.receiver.as_mut().unwrap().borrow_and_update()
+    }
+
+    pub async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.receiver.as_mut().unwrap().changed().await
+    }
+
+    #[cfg(test)]
+    fn has_changed(&self) -> bool {
+        self.receiver.as_ref().unwrap().has_changed().unwrap()
+    }
+}
+
+impl Drop for PolicySubscription {
+    fn drop(&mut self) {
+        let mut policies = self.policies.policies.lock().unwrap();
+        // Serialize dropping the receiver with a new subscription or another drop.
+        drop(self.receiver.take());
+        if policies.get(&self.network).is_some_and(|sender| {
+            sender.receiver_count() == 0 && *sender.borrow() == NetworkPolicy::default()
+        }) {
+            policies.remove(&self.network);
+        }
+    }
+}
+
 struct PolicyFiles {
     version: Option<FileVersion>,
     paths: HashMap<u64, Vec<PathBuf>>,
@@ -251,7 +287,9 @@ impl NetworkPolicies {
                     ..NetworkPolicy::default()
                 }
             });
-            policies.insert(id, watch::Sender::new(policy));
+            if policy != NetworkPolicy::default() {
+                policies.insert(id, watch::Sender::new(policy));
+            }
         }
         let paths = aliases_only(&directory, paths);
         Ok(Self {
@@ -293,12 +331,19 @@ impl NetworkPolicies {
             .unwrap_or_default()
     }
 
-    pub fn subscribe(&self, network: u64) -> watch::Receiver<NetworkPolicy> {
-        let mut policies = self.policies.lock().unwrap();
-        policies.retain(|_, sender| {
-            sender.receiver_count() != 0 || *sender.borrow() != NetworkPolicy::default()
-        });
-        policies.entry(network).or_default().subscribe()
+    pub fn subscribe(&self, network: u64) -> PolicySubscription {
+        let receiver = self
+            .policies
+            .lock()
+            .unwrap()
+            .entry(network)
+            .or_default()
+            .subscribe();
+        PolicySubscription {
+            policies: self.clone(),
+            network,
+            receiver: Some(receiver),
+        }
     }
 
     // The management API serializes network operations, including file writes.
@@ -334,10 +379,17 @@ impl NetworkPolicies {
         next.default_route = update.allow_default.unwrap_or(current.default_route);
         next.dns = update.allow_dns.unwrap_or(current.dns);
         let staging = if next != current || source != &path {
+            let contents = next.serialize();
+            if contents.len() > MAX_POLICY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "network policy exceeds the size limit",
+                ));
+            }
             ensure_state_subdirectory(&self.directory)?;
             Some(crate::credentials::stage_private(
                 &path,
-                next.serialize().as_bytes(),
+                contents.as_bytes(),
             )?)
         } else {
             None
@@ -366,12 +418,16 @@ impl NetworkPolicies {
             remove_policy_files(&self.directory, files, Some(&path))?;
         }
         if next != previous {
-            self.policies
-                .lock()
-                .unwrap()
-                .entry(network)
-                .or_default()
-                .send_replace(next);
+            let mut policies = self.policies.lock().unwrap();
+            if next == NetworkPolicy::default()
+                && policies
+                    .get(&network)
+                    .is_none_or(|sender| sender.receiver_count() == 0)
+            {
+                policies.remove(&network);
+            } else {
+                policies.entry(network).or_default().send_replace(next);
+            }
         }
         Ok(())
     }
@@ -462,7 +518,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(update.has_changed().unwrap());
+        assert!(update.has_changed());
         assert!(update.borrow_and_update().dns);
         assert!(read_policy(&path).unwrap().global);
         assert!(read_policy(&path).unwrap().dns);
@@ -483,13 +539,96 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(changed.has_changed().unwrap());
+        assert!(changed.has_changed());
         assert!(changed.borrow_and_update().dns);
-        assert!(!unchanged.has_changed().unwrap());
+        assert!(!unchanged.has_changed());
         policies.remove(1).unwrap();
-        assert!(changed.has_changed().unwrap());
+        assert!(changed.has_changed());
         assert!(!changed.borrow_and_update().dns);
-        assert!(!unchanged.has_changed().unwrap());
+        assert!(!unchanged.has_changed());
+    }
+
+    #[test]
+    fn retires_only_the_last_subscription_to_a_default_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let policies = NetworkPolicies::open(home.path()).unwrap();
+        let subscriptions: Vec<_> = (0..512).map(|id| policies.subscribe(id)).collect();
+        let second = policies.subscribe(1);
+        drop(second);
+        assert_eq!(policies.policies.lock().unwrap().len(), 512);
+        policies
+            .update(2, PolicyUpdate::from_body(br#"{"allowDNS":true}"#))
+            .unwrap();
+        drop(subscriptions);
+        assert_eq!(policies.policies.lock().unwrap().len(), 1);
+        assert!(policies.get(2).dns);
+        assert!(policies.subscribe(2).borrow_and_update().dns);
+        policies.remove(2).unwrap();
+        assert!(policies.policies.lock().unwrap().is_empty());
+        assert_eq!(
+            *policies.subscribe(1).borrow_and_update(),
+            NetworkPolicy::default()
+        );
+    }
+
+    #[test]
+    fn only_publishes_policies_that_fit_the_reader_limit() {
+        for desired in (MAX_POLICY_BYTES - 1)..=(MAX_POLICY_BYTES + 1) {
+            for managed in [true, false] {
+                let home = tempfile::tempdir().unwrap();
+                let directory = home.path().join("networks.d");
+                fs::create_dir(&directory).unwrap();
+                let id = 0x0123456789abcdef;
+                let canonical = policy_path(&directory, id);
+                let source = if managed {
+                    canonical.clone()
+                } else {
+                    directory.join("0123456789ABCDEF.local.conf")
+                };
+                let mut expected = NetworkPolicy {
+                    managed,
+                    dns: true,
+                    ..NetworkPolicy::default()
+                };
+                let base = expected.serialize().len();
+                let base = if managed {
+                    base - "1,".len()
+                } else {
+                    base + "allowManagedWhitelist=".len()
+                };
+                let count = (desired - base).div_ceil(19);
+                let shortened = base + count * 19 - desired;
+                for index in 0..count {
+                    let first = if index < shortened { 10 } else { 100 };
+                    let second = 100 + index / 10_000;
+                    let third = 100 + (index / 100) % 100;
+                    let fourth = 100 + index % 100;
+                    expected.whitelist.push(
+                        format!("{first}.{second}.{third}.{fourth}/32")
+                            .parse()
+                            .unwrap(),
+                    );
+                }
+                let serialized = expected.serialize();
+                assert_eq!(serialized.len(), desired);
+                let original = serialized.replace("allowDNS=1\n", "");
+                fs::write(&source, &original).unwrap();
+                let policies = NetworkPolicies::open(home.path()).unwrap();
+                let result = policies.update(id, PolicyUpdate::from_body(br#"{"allowDNS":true}"#));
+                if desired <= MAX_POLICY_BYTES {
+                    result.unwrap();
+                    assert_eq!(
+                        NetworkPolicies::open(home.path()).unwrap().get(id),
+                        expected
+                    );
+                    assert_eq!(fs::read_to_string(canonical).unwrap(), serialized);
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+                    assert!(!policies.get(id).dns);
+                    assert_eq!(fs::read_to_string(source).unwrap(), original);
+                }
+            }
+        }
     }
 
     #[test]

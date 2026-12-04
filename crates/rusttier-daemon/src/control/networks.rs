@@ -96,6 +96,9 @@ fn policy_error(error: std::io::Error) -> StatusCode {
     if error.kind() == std::io::ErrorKind::WouldBlock {
         return StatusCode::CONFLICT;
     }
+    if error.kind() == std::io::ErrorKind::FileTooLarge {
+        return StatusCode::PAYLOAD_TOO_LARGE;
+    }
     eprintln!("rusttier-one could not persist network settings: {error}");
     StatusCode::INTERNAL_SERVER_ERROR
 }

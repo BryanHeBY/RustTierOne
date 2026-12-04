@@ -304,8 +304,8 @@ fn may_initialize(home: &Path) -> io::Result<bool> {
 }
 
 fn legacy_registration(home: &Path) -> io::Result<bool> {
-    // Older Vault enrollment wrote identity.secret before sending the first
-    // write. A completed local startup had already written identity.local.
+    // Older releases could leave this marker both before a first Vault write
+    // and after interruption before writing the local ownership marker.
     Ok(may_initialize(home)? && !home.join(LOCAL_IDENTITY).try_exists()?)
 }
 
@@ -385,7 +385,7 @@ pub fn require_local_identity(home: &Path, disk: &mut DirectoryStateStore) -> io
     let pinned = pinned_identity(home)?;
     if local.is_some() && pinned.is_none() && legacy_registration(home)? {
         return Err(io::Error::other(
-            "pending Vault identity registration requires its configured Vault record",
+            "identity source is ambiguous after an interrupted first startup with an older release. Restore the configured Vault record for an enrollment, or for a known local node copy its independently verified original public identity to identity.vault.public",
         ));
     }
     if let Some(expected) = pinned

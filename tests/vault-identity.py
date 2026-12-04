@@ -422,6 +422,9 @@ def test(root, vault):
     (legacy / "identity.public").unlink()
     (legacy / ".rusttier.lock").touch()
     (legacy / "identity.initializing").write_text("initialize\n")
+    (legacy / "local.conf").write_text("{}")
+    with daemon(legacy, token="", failure="identity source is ambiguous"):
+        pass
     configure(legacy, vault.server_port)
     vault.record = None
     vault.reject_write = True
@@ -437,6 +440,32 @@ def test(root, vault):
         assert_identity(legacy, candidate)
         if vault.record != candidate or (legacy / "identity.vault.registration").exists():
             raise RuntimeError("the upgrade did not finish the same registration")
+
+    interrupted_local = root / "local-in-previous-release"
+    interrupted_local.mkdir()
+    original = create_identity(interrupted_local)
+    (interrupted_local / ".rusttier.lock").touch()
+    (interrupted_local / "identity.initializing").write_text("initialize\n")
+    config = interrupted_local / "local.conf"
+    config.write_text("{")
+    with daemon(interrupted_local, token="", failure="could not read local.conf"):
+        pass
+    config.write_text("{}")
+    with daemon(interrupted_local, token="", failure="identity source is ambiguous"):
+        pass
+    pin = interrupted_local / "identity.vault.public"
+    pin.write_text(candidate["public"])
+    with daemon(interrupted_local, token="", failure="matching local key"):
+        pass
+    if (interrupted_local / "identity.secret").read_text().strip() != original["secret"]:
+        raise RuntimeError("a failed local ownership check changed the original private identity")
+    pin.write_text(original["public"])
+    for _ in range(2):
+        with daemon(interrupted_local, token=""):
+            assert_identity(interrupted_local, original)
+            if pin.exists() or (interrupted_local / "identity.initializing").exists() or not (
+                    interrupted_local / "identity.local").exists():
+                raise RuntimeError("the verified local identity did not retain local ownership")
 
 
 @contextmanager
