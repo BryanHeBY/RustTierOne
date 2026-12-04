@@ -5387,6 +5387,10 @@ def test_oidc_login(directory, args, cleanup, root, rust, moon, root_address):
         "authorization_code", "authorization_code", "authorization_code", "refresh_token", "refresh_token"
     ]):
         raise RuntimeError("the client did not perform the expected token exchange and refresh")
+    for name, advised_at, delay in provider.backoffs:
+        subsequent = next((when for endpoint, when in provider.request_times if endpoint == name and when > advised_at), None)
+        if subsequent is None or subsequent - advised_at < delay - 0.025:
+            raise RuntimeError(f"{name} retried before the provider's {delay}s deadline")
     rust.command("leave", network)
     if local_http(rust, "GET", urlsplit(url).path, token=None)[0] != 400:
         raise RuntimeError("the old SSO browser login link still works after leaving")

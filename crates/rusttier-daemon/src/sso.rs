@@ -337,10 +337,13 @@ async fn renew(
         {
             let deadline =
                 *retry_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(120));
-            if Instant::now() >= deadline {
+            let Some(retry) = session.renewal_retry_delay(Duration::from_secs(5)) else {
+                return;
+            };
+            if retry >= deadline.saturating_duration_since(Instant::now()) {
                 return;
             }
-            delay = Duration::from_secs(5).min(deadline.saturating_duration_since(Instant::now()));
+            delay = retry;
         } else {
             return;
         }

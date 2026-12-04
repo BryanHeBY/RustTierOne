@@ -2533,6 +2533,7 @@ name = "rusttier-oidc"
 version = "0.1.0"
 dependencies = [
  "http",
+ "httpdate",
  "openidconnect",
  "reqwest",
  "rusttier",

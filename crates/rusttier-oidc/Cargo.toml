@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 http = "1"
+httpdate = "1"
 openidconnect = { version = "4.1", default-features = false, features = ["accept-rfc3339-timestamps"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 rusttier = { path = "../rusttier" }

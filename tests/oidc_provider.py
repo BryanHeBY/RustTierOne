@@ -42,6 +42,8 @@ class Provider(ThreadingHTTPServer):
         self.stale_jwks = None
         self.publish_keys_at = None
         self.refresh_submissions = []
+        self.request_times = []
+        self.backoffs = []
         self.certificate = directory / "ca.pem"
         self.key = directory / "server.key"
         cert = directory / "server.pem"
@@ -88,11 +90,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def send_json(self, status, body):
+    def send_json(self, status, body, *, retry=None):
         data = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        if retry is not None:
+            name, delay = retry
+            self.server.backoffs.append((name, time.monotonic(), delay))
+            self.send_header("Retry-After", str(delay))
         self.end_headers()
         self.wfile.write(data)
 
@@ -106,10 +112,11 @@ class Handler(BaseHTTPRequestHandler):
                                  "id_token_signing_alg_values_supported": ["RS256"],
                                  "token_endpoint_auth_methods_supported": ["none"]})
         elif path.path == "/jwks":
+            self.server.request_times.append(("jwks", time.monotonic()))
             self.server.jwks_requests += 1
             if self.server.jwks_outage:
                 self.server.jwks_outage = False
-                self.send_json(503, {"error": "temporarily_unavailable"})
+                self.send_json(429, {"error": "temporarily_unavailable"}, retry=("jwks", 1))
             elif self.server.publish_keys_at is not None and time.monotonic() < self.server.publish_keys_at:
                 self.send_json(200, {"keys": [self.server.stale_jwks]})
             else:
@@ -143,6 +150,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def token(self, fields):
         grant = fields.get("grant_type")
+        self.server.request_times.append((grant, time.monotonic()))
         bad_signature = False
         self.server.token_requests.append(grant)
         if fields.get("client_id") != "rusttier-test":
@@ -161,13 +169,14 @@ class Handler(BaseHTTPRequestHandler):
             if code == "fixture-code-2":
                 self.server.stale_jwks = self.server.signing[1]
                 self.server.signing = self.server.first_login_key
+                self.server.jwks_outage = True
                 self.server.publish_keys_at = time.monotonic() + 1.1
             expiry = int(time.time()) + 18
             self.server.first_expiry = expiry
         elif (grant == "refresh_token" and fields.get("refresh_token") == "fixture-refresh-token"
               and self.server.refreshed_expiry is None):
             if self.server.token_requests.count("refresh_token") == 1:
-                self.send_json(429, {"error": "temporarily_unavailable"})
+                self.send_json(429, {"error": "temporarily_unavailable"}, retry=(grant, 6))
                 return
             self.server.jwks_requests_at_refresh = self.server.jwks_requests
             self.server.stale_jwks = self.server.signing[1]
@@ -191,6 +200,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def authorize(self, fields):
         state = fields.get("state")
+        retry_name = f"central:{state}"
+        self.server.request_times.append((retry_name, time.monotonic()))
         self.server.central_requests.append(state)
         if not fields.get("id_token") or (state != "fixture-state" and not (
             state == "refresh" and fields.get("extra_nonce") == "fixture-nonce"
@@ -200,10 +211,10 @@ class Handler(BaseHTTPRequestHandler):
         if state == "refresh":
             self.server.refresh_submissions.append(fields["id_token"])
             if len(self.server.refresh_submissions) == 1:
-                self.send_json(503, {"errorMessage": "authorization temporarily unavailable"})
+                self.send_json(503, {"errorMessage": "authorization temporarily unavailable"}, retry=(retry_name, 6))
                 return
         elif self.server.central_requests.count("fixture-state") == 1:
-            self.send_json(503, {"errorMessage": "authorization temporarily unavailable"})
+            self.send_json(503, {"errorMessage": "authorization temporarily unavailable"}, retry=(retry_name, 1))
             return
         Path(self.server.authorization).touch()
         self.send_json(200, {})

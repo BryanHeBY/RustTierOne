@@ -2,13 +2,38 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use openidconnect::{AsyncHttpClient, HttpRequest, HttpResponse};
 use reqwest::StatusCode;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 
 pub(super) const METADATA_LIMIT: usize = 256 * 1024;
 pub(super) const TOKEN_LIMIT: usize = 128 * 1024;
+
+pub(super) fn temporary_status(status: StatusCode) -> bool {
+    status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+}
+
+pub(super) fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(date.duration_since(now).unwrap_or_default())
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ResponseHints {
+    pub(super) temporary: bool,
+    pub(super) retry_after: Option<Duration>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
@@ -23,7 +48,7 @@ pub(super) enum Error {
 pub(super) struct BoundedHttp<'a> {
     client: &'a reqwest::Client,
     limit: usize,
-    temporary_status: AtomicBool,
+    hints: Mutex<ResponseHints>,
 }
 
 impl<'a> BoundedHttp<'a> {
@@ -31,12 +56,12 @@ impl<'a> BoundedHttp<'a> {
         Self {
             client,
             limit,
-            temporary_status: AtomicBool::new(false),
+            hints: Mutex::default(),
         }
     }
 
-    pub(super) fn temporary_status(&self) -> bool {
-        self.temporary_status.load(Ordering::Relaxed)
+    pub(super) fn hints(&self) -> ResponseHints {
+        *self.hints.lock().unwrap()
     }
 }
 
@@ -48,14 +73,15 @@ impl<'c> AsyncHttpClient<'c> for BoundedHttp<'_> {
         Box::pin(async move {
             let mut response = self.client.execute(request.try_into()?).await?;
             let status = response.status();
-            self.temporary_status.store(
-                status.is_server_error()
-                    || matches!(
-                        status,
-                        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
-                    ),
-                Ordering::Relaxed,
-            );
+            let temporary = temporary_status(status);
+            *self.hints.lock().unwrap() = ResponseHints {
+                temporary,
+                retry_after: if temporary {
+                    retry_after(response.headers(), SystemTime::now())
+                } else {
+                    None
+                },
+            };
             if response
                 .content_length()
                 .is_some_and(|length| length > self.limit as u64)
@@ -83,6 +109,29 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn parses_delta_and_http_date_retry_hints() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut headers = HeaderMap::new();
+        assert_eq!(retry_after(&headers, now), None);
+        for (header, expected) in [
+            ("8".to_owned(), Some(Duration::from_secs(8))),
+            (
+                httpdate::fmt_http_date(now + Duration::from_secs(9)),
+                Some(Duration::from_secs(9)),
+            ),
+            (
+                httpdate::fmt_http_date(now - Duration::from_secs(9)),
+                Some(Duration::ZERO),
+            ),
+            ("-1".to_owned(), None),
+            ("bogus".to_owned(), None),
+        ] {
+            headers.insert(RETRY_AFTER, header.parse().unwrap());
+            assert_eq!(retry_after(&headers, now), expected);
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires a loopback TCP listener"]

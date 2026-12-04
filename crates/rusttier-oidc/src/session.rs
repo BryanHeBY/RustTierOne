@@ -1,7 +1,7 @@
 //! Token exchange, claim verification, and controller authorization for a browser login.
 
 use std::future::{Future, ready};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use openidconnect::core::{
     CoreIdTokenVerifier, CoreJsonWebKeySet, CoreProviderMetadata, CoreTokenResponse,
@@ -12,9 +12,12 @@ use openidconnect::{
     SignatureVerificationError, TokenResponse,
 };
 use reqwest::{StatusCode, Url};
+use tokio::time::{Instant, sleep, timeout_at};
 
 use super::{Error, ProviderClient};
-use crate::http_client::{BoundedHttp, Error as HttpError, METADATA_LIMIT, TOKEN_LIMIT};
+use crate::http_client::{
+    BoundedHttp, Error as HttpError, METADATA_LIMIT, TOKEN_LIMIT, retry_after, temporary_status,
+};
 
 const KEY_PUBLICATION_TIMEOUT: Duration = Duration::from_secs(60);
 const INITIAL_AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -25,6 +28,7 @@ pub(super) struct Exchange {
     metadata: CoreProviderMetadata,
     authorization_service: Url,
     nonce: Nonce,
+    retry: Option<(Instant, Duration)>,
 }
 
 struct VerifiedToken {
@@ -52,7 +56,18 @@ impl Exchange {
             metadata,
             authorization_service,
             nonce,
+            retry: None,
         }
+    }
+
+    fn record_retry(&mut self, delay: Option<Duration>) {
+        self.retry = delay.map(|delay| (Instant::now(), delay));
+    }
+
+    fn server_wait(&self) -> Duration {
+        self.retry
+            .map(|(received, delay)| delay.saturating_sub(received.elapsed()))
+            .unwrap_or_default()
     }
 
     pub(super) async fn complete_login<F: Future<Output = bool>>(
@@ -72,24 +87,31 @@ impl Exchange {
             .map_err(|_| Error::TokenExchange)?;
         // Keep the consumed code's response while the issuer publishes its key.
         // The caller can cancel this future on challenge replacement or leave.
-        let token = tokio::time::timeout(KEY_PUBLICATION_TIMEOUT, async {
+        let deadline = Instant::now() + KEY_PUBLICATION_TIMEOUT;
+        let token = timeout_at(deadline, async {
             loop {
                 if !still_current().await {
                     return Err(Error::Challenge);
                 }
                 match self.verify_token(&response, false).await {
-                    Err(Error::Discovery) => tokio::time::sleep(Duration::from_millis(500)).await,
+                    Err(Error::Discovery) => {
+                        let delay = self.server_wait().max(Duration::from_millis(500));
+                        if delay >= deadline.saturating_duration_since(Instant::now()) {
+                            return Err(Error::Discovery);
+                        }
+                        sleep(delay).await;
+                    }
                     result => break result,
                 }
             }
         })
         .await
         .map_err(|_| Error::Discovery)??;
-        let deadline = tokio::time::Instant::now()
+        let deadline = Instant::now()
             + INITIAL_AUTHORIZATION_TIMEOUT.min(Duration::from_millis(
                 token.expires_at_ms.saturating_sub(unix_ms()),
             ));
-        tokio::time::timeout_at(deadline, async {
+        timeout_at(deadline, async {
             let mut backoff = Duration::from_millis(250);
             loop {
                 if !still_current().await {
@@ -97,7 +119,11 @@ impl Exchange {
                 }
                 match self.authorize(&token, controller_state, false).await {
                     Err(Error::AuthorizationUnavailable) => {
-                        tokio::time::sleep(backoff).await;
+                        let delay = self.server_wait().max(backoff);
+                        if delay >= deadline.saturating_duration_since(Instant::now()) {
+                            return Err(Error::AuthorizationUnavailable);
+                        }
+                        sleep(delay).await;
                         backoff = (backoff * 2).min(Duration::from_secs(5));
                     }
                     result => return result,
@@ -121,17 +147,16 @@ impl Exchange {
         response: &CoreTokenResponse,
         refresh: bool,
     ) -> Result<VerifiedToken, Error> {
+        self.record_retry(None);
         match self.verify_with(response, refresh, self.metadata.jwks()) {
             Ok(token) => Ok(token),
             Err(VerificationFailure::Invalid) => Err(Error::InvalidToken),
             Err(VerificationFailure::UnknownKey) => {
                 // Fetch only from the issuer's discovered URI and verify the same response once.
-                let keys = CoreJsonWebKeySet::fetch_async(
-                    self.metadata.jwks_uri(),
-                    &BoundedHttp::new(&self.http, METADATA_LIMIT),
-                )
-                .await
-                .map_err(|_| Error::Discovery)?;
+                let http = BoundedHttp::new(&self.http, METADATA_LIMIT);
+                let keys = CoreJsonWebKeySet::fetch_async(self.metadata.jwks_uri(), &http).await;
+                self.record_retry(http.hints().retry_after);
+                let keys = keys.map_err(|_| Error::Discovery)?;
                 let token = self
                     .verify_with(response, refresh, &keys)
                     .map_err(|failure| match failure {
@@ -201,11 +226,12 @@ impl Exchange {
     }
 
     async fn authorize(
-        &self,
+        &mut self,
         token: &VerifiedToken,
         state: &str,
         refresh: bool,
     ) -> Result<(), Error> {
+        self.record_retry(None);
         let mut fields = vec![("id_token", token.id_token.as_str()), ("state", state)];
         if refresh {
             fields.push(("extra_nonce", self.nonce.secret()));
@@ -220,12 +246,8 @@ impl Exchange {
         if response.status() == StatusCode::PAYMENT_REQUIRED {
             return Err(Error::Capacity);
         }
-        if response.status().is_server_error()
-            || matches!(
-                response.status(),
-                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
-            )
-        {
+        if temporary_status(response.status()) {
+            self.record_retry(retry_after(response.headers(), SystemTime::now()));
             return Err(Error::AuthorizationUnavailable);
         }
         if !response.status().is_success() {
@@ -282,7 +304,24 @@ impl Session {
         self.pending_refresh
             .as_ref()
             .is_some_and(|(received, _)| received.elapsed() < KEY_PUBLICATION_TIMEOUT)
-            || self.pending_authorization.is_some()
+            || self
+                .pending_authorization
+                .as_ref()
+                .is_some_and(|token| token.expires_at_ms > unix_ms())
+    }
+
+    /// Combine provider retry guidance with the host's minimum backoff.
+    /// Returns `None` if the next attempt would run beyond the relevant expiry.
+    pub fn renewal_retry_delay(&self, minimum: Duration) -> Option<Duration> {
+        let remaining = if let Some(token) = &self.pending_authorization {
+            Duration::from_millis(token.expires_at_ms.saturating_sub(unix_ms()))
+        } else if let Some((received, _)) = &self.pending_refresh {
+            KEY_PUBLICATION_TIMEOUT.saturating_sub(received.elapsed())
+        } else {
+            Duration::from_millis(self.expires_at_ms.saturating_sub(unix_ms()))
+        };
+        let delay = self.exchange.server_wait().max(minimum);
+        (delay < remaining).then_some(delay)
     }
 
     /// Refresh the provider session and submit the replacement ID token to the controller.
@@ -298,6 +337,15 @@ impl Session {
         &mut self,
         still_current: impl FnOnce() -> F,
     ) -> Result<(), Error> {
+        if !self.exchange.server_wait().is_zero() {
+            if !still_current().await {
+                self.pending_refresh = None;
+                self.pending_authorization = None;
+                self.refresh_token = None;
+                return Err(Error::Challenge);
+            }
+            return Err(Error::TokenUnavailable);
+        }
         if self
             .pending_authorization
             .as_ref()
@@ -342,30 +390,30 @@ impl Session {
                 .exchange_refresh_token(refresh_token)
                 .map_err(|_| Error::TokenExchange)?
                 .request_async(&http)
-                .await
-                .map_err(|error| match error {
-                    RequestTokenError::ServerResponse(ref response)
-                        if response.error().as_ref() == "invalid_grant" =>
-                    {
-                        Error::TokenExchange
-                    }
-                    RequestTokenError::ServerResponse(ref response)
-                        if matches!(
-                            response.error().as_ref(),
-                            "temporarily_unavailable" | "server_error"
-                        ) =>
-                    {
-                        Error::TokenUnavailable
-                    }
-                    RequestTokenError::Request(HttpError::ResponseTooLarge)
-                        if !http.temporary_status() =>
-                    {
-                        Error::TokenExchange
-                    }
-                    RequestTokenError::Request(_) => Error::TokenUnavailable,
-                    _ if http.temporary_status() => Error::TokenUnavailable,
-                    _ => Error::TokenExchange,
-                })?;
+                .await;
+            let hints = http.hints();
+            self.exchange.record_retry(hints.retry_after);
+            let response = response.map_err(|error| match error {
+                RequestTokenError::ServerResponse(ref response)
+                    if response.error().as_ref() == "invalid_grant" =>
+                {
+                    Error::TokenExchange
+                }
+                RequestTokenError::ServerResponse(ref response)
+                    if matches!(
+                        response.error().as_ref(),
+                        "temporarily_unavailable" | "server_error"
+                    ) =>
+                {
+                    Error::TokenUnavailable
+                }
+                RequestTokenError::Request(HttpError::ResponseTooLarge) if !hints.temporary => {
+                    Error::TokenExchange
+                }
+                RequestTokenError::Request(_) => Error::TokenUnavailable,
+                _ if hints.temporary => Error::TokenUnavailable,
+                _ => Error::TokenExchange,
+            })?;
             self.pending_refresh = Some((Instant::now(), response));
         }
         // A successful exchange can consume a one-time credential. Keep its
