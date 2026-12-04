@@ -2443,6 +2443,7 @@ dependencies = [
 name = "rusttier"
 version = "0.1.0"
 dependencies = [
+ "ipnet",
  "libc",
  "nix 0.31.4",
  "rusttier-linux",
@@ -2540,6 +2541,19 @@ dependencies = [
  "netlink-packet-route",
  "netlink-sys 0.8.8",
  "tokio",
+]
+
+[[package]]
+name = "rusttier-macos"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "libc",
+ "route_manager",
+ "rusttier",
+ "tempfile",
+ "tokio",
+ "tun-rs",
 ]
 
 [[package]]

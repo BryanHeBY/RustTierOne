@@ -31,6 +31,7 @@ mod bond;
 mod host;
 mod identity;
 mod ip;
+mod managed_ip;
 mod metrics;
 mod moon;
 mod net;
@@ -50,6 +51,7 @@ pub use host::{
 };
 pub use identity::Identity;
 pub use ip::{IpPort, IpSender, ReceivedIpPacket};
+pub use managed_ip::{ManagedIpPlan, ManagedIpRoute};
 pub use metrics::{TransportMetrics, export_metrics};
 pub use moon::{Moon, MoonRoot, WORLD_KEY_SIZE, WorldSigningKey, WorldType, moon_id, sign_world};
 pub use net::{

@@ -15,6 +15,7 @@
 #include <optional>
 #include <string_view>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <unistd.h>
@@ -428,7 +429,11 @@ int main(int argc, char** argv)
 	const int socket_type = SOCK_DGRAM;
 	const Socket invalid_socket = INVALID_SOCKET;
 #else
+#ifdef SOCK_CLOEXEC
 	const int socket_type = SOCK_DGRAM | SOCK_CLOEXEC;
+#else
+	const int socket_type = SOCK_DGRAM;
+#endif
 	const Socket invalid_socket = -1;
 #endif
 	addrinfo hints {};
@@ -441,6 +446,13 @@ int main(int argc, char** argv)
 		return 1;
 	}
 	Host host { socket(local->ai_family, socket_type, 0), argv[1], std::nullopt };
+#if !defined(_WIN32) && !defined(SOCK_CLOEXEC)
+	if (host.socket != invalid_socket && fcntl(host.socket, F_SETFD, FD_CLOEXEC) < 0) {
+		std::perror("could not set close-on-exec on the controller socket");
+		freeaddrinfo(local);
+		return 1;
+	}
+#endif
 	const bool bound = host.socket != invalid_socket && bind(host.socket, local->ai_addr, static_cast<SocketLength>(local->ai_addrlen)) == 0;
 	if (! bound) {
 #ifdef _WIN32

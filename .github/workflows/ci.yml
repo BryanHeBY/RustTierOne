@@ -39,7 +39,7 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang libclang-dev
+          sudo apt-get install -y build-essential clang libclang-dev gdb
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -106,6 +106,28 @@ jobs:
         run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- --include-ignored --test-threads=1
       - name: Lint the SDK
         run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
+      - name: Lint and build the utun client
+        run: |
+          cargo clippy --locked -p rusttier-macos --all-targets -- -D warnings
+          cargo build --locked -p rusttier-macos --example utun-client
+      - name: Run native self-tests and build the pristine ZeroTier peer
+        run: |
+          revision=fc5c3ec22090b5b2a0f274e863651fe9ca489bf4
+          archive="$RUNNER_TEMP/zerotier-one.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://codeload.github.com/zerotier/ZeroTierOne/tar.gz/$revision" -o "$archive"
+          native=$(cargo build --locked -p rusttier-sys --message-format=json | jq -r \
+            'select(.reason == "build-script-executed") | .out_dir | select(test("/rusttier-sys-[^/]+/out$"))')
+          test -f "$native/libzerotiercore.a"
+          peer="$RUNNER_TEMP/rusttier-stock-peer"
+          bash tests/macos-native-tests.sh "$archive" "$native/libzerotiercore.a" "$peer"
+          echo "RUSTTIER_TEST_ZT_PEER=$peer" >> "$GITHUB_ENV"
+      - name: Exchange dual-stack packets over a real utun interface
+        run: |
+          test_binary=$(cargo test --locked -p rusttier-macos --test utun --no-run --message-format=json | jq -r \
+            'select(.reason == "compiler-artifact" and .target.name == "utun" and .executable != null) | .executable')
+          test -x "$test_binary"
+          sudo -n env "RUSTTIER_TEST_ZT_PEER=$RUSTTIER_TEST_ZT_PEER" "$test_binary" --ignored --nocapture --test-threads=1
 
   ios:
     name: iOS ARM64 and Simulator

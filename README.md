@@ -53,6 +53,7 @@ For a private network, authorize the node address printed by `info` in the netwo
 | --- | --- |
 | [Linux daemon and CLI](docs/daemon.md) | Configuration, CLI and HTTP API, routing, DNS, identity storage, and migration. |
 | [Windows Wintun client](docs/windows.md) | Windows x64 SDK and the foreground Wintun client. |
+| [Apple SDK and utun client](docs/apple.md) | macOS ARM64 foreground client and iOS device and Simulator SDK builds. |
 | [Architecture](docs/architecture.md) | Data plane, control plane, and the Rust/native split. |
 | [Embedding](docs/embedding.md) | Host-owned UDP and storage, frame and IP ports, and shared TUN integration. |
 | [Cross-compilation](docs/cross-compilation.md) | Linux cross targets, Android SDK builds, and QEMU/Bionic notes. |

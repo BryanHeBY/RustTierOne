@@ -4,16 +4,14 @@
 #![warn(missing_docs)]
 
 mod device;
-mod policy;
 
 use std::io;
 use std::path::Path;
 
-use rusttier::IpPort;
+use rusttier::{IpPort, ManagedIpPlan};
 use tokio::select;
 
 use device::Adapter;
-use policy::TunPlan;
 
 /// Forward packets through a Wintun adapter while the network is authorized.
 ///
@@ -31,7 +29,7 @@ pub async fn serve_tun(mut port: IpPort, wintun_dll: &Path, allow_global: bool) 
         let plan = config
             .borrow_and_update()
             .as_ref()
-            .and_then(|config| TunPlan::from_config(config, allow_global));
+            .and_then(|config| ManagedIpPlan::from_config(config, allow_global));
         if plan != active_plan {
             // Release old routes and the old device before applying the new plan.
             drop(adapter.take());

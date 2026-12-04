@@ -16,7 +16,7 @@ use windows_sys::Win32::Networking::WinSock::{
     ADDRESS_FAMILY, AF_INET, AF_INET6, IpDadStatePreferred, MIB_IPPROTO_NETMGMT, SOCKADDR_INET,
 };
 
-use crate::policy::{TunPlan, TunRoute};
+use rusttier::{ManagedIpPlan, ManagedIpRoute};
 
 pub(crate) struct Adapter {
     // Drop the route rows before closing the virtual interface.
@@ -25,7 +25,7 @@ pub(crate) struct Adapter {
 }
 
 impl Adapter {
-    pub(crate) fn open(wintun_dll: &Path, plan: &TunPlan) -> io::Result<Self> {
+    pub(crate) fn open(wintun_dll: &Path, plan: &ManagedIpPlan) -> io::Result<Self> {
         let dll = wintun_dll.canonicalize()?;
         let dll = dll.to_str().ok_or(io::ErrorKind::InvalidInput)?;
         // With no requested name tun-rs selects an unused Wintun adapter.
@@ -114,7 +114,7 @@ fn add_address(index: u32, network: IpNet) -> io::Result<()> {
 struct Routes(Vec<MIB_IPFORWARD_ROW2>);
 
 impl Routes {
-    fn add(&mut self, index: u32, route: TunRoute) -> io::Result<()> {
+    fn add(&mut self, index: u32, route: ManagedIpRoute) -> io::Result<()> {
         let mut row = MIB_IPFORWARD_ROW2::default();
         // SAFETY: IP Helper sets defaults in the writable route row.
         unsafe { InitializeIpForwardEntry(&raw mut row) };

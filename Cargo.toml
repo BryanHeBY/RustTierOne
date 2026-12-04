@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rusttier", "crates/rusttier-cli", "crates/rusttier-daemon", "crates/rusttier-idtool", "crates/rusttier-linux", "crates/rusttier-oidc", "crates/rusttier-sys", "crates/rusttier-windows"]
+members = ["crates/rusttier", "crates/rusttier-cli", "crates/rusttier-daemon", "crates/rusttier-idtool", "crates/rusttier-linux", "crates/rusttier-macos", "crates/rusttier-oidc", "crates/rusttier-sys", "crates/rusttier-windows"]
 resolver = "3"
 
 [workspace.package]

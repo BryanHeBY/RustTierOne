@@ -25,10 +25,28 @@ cp -R "$repo_root/vendor/zerotier-one/." "$build_dir"
 source_dir="ZeroTierOne-$commit"
 tar -xzf "$archive" -C "$build_dir" --strip-components=1 \
     "$source_dir/selftest.cpp" "$source_dir/osdep/PortMapper.hpp" "$source_dir/osdep/Thread.hpp"
-make -C "$build_dir" ZT_NONFREE=0 ZT_CONTROLLER=0 ZT_SSO_SUPPORTED=0 ONE_OBJS= core selftest
-"$build_dir/zerotier-selftest"
-"${CXX:-c++}" -std=c++17 -O2 -I"$build_dir" -isystem "$build_dir/ext" \
-    -isystem "$build_dir/ext/prometheus-cpp-lite-1.0/core/include" \
-    -isystem "$build_dir/ext/prometheus-cpp-lite-1.0/simpleapi/include" \
-    "$repo_root/tests/native-node.cpp" "$build_dir/libzerotiercore.a" -pthread -o "$build_dir/native-node"
-"$build_dir/native-node"
+cp "$repo_root/tests/native-node.cpp" "$build_dir/"
+# Build the internal C++ fixture with the core's C++ flags so types from
+# native headers have identical layouts, including CPU-specific fields.
+cat > "$build_dir/rusttier-native-test.mk" <<'MAKE'
+rusttier-native-node: native-node.cpp libzerotiercore.a
+	$(CXX) $(CXXFLAGS) -UNDEBUG -g1 $(LDFLAGS) -o $@ $< libzerotiercore.a $(LDLIBS)
+MAKE
+make -C "$build_dir" -f Makefile -f rusttier-native-test.mk \
+    ZT_NONFREE=0 ZT_CONTROLLER=0 ZT_SSO_SUPPORTED=0 ONE_OBJS= core selftest rusttier-native-node
+
+run_test() {
+    echo "Running $(basename -- "$1")"
+    if "$1"; then
+        return
+    else
+        status=$?
+    fi
+    if command -v gdb >/dev/null 2>&1; then
+        gdb -batch -ex run -ex 'thread apply all backtrace' --args "$1" || true
+    fi
+    return "$status"
+}
+
+run_test "$build_dir/zerotier-selftest"
+run_test "$build_dir/rusttier-native-node"

@@ -1,27 +1,39 @@
-//! Select Windows TUN addresses and L3 routes from the current controller configuration.
+//! Select managed addresses and routes for an authorized foreground IP tunnel.
 
 use std::cmp::Reverse;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::{AddressScope, NetworkConfig, NetworkStatus, address_scope};
 use ipnet::IpNet;
-use rusttier::{AddressScope, NetworkConfig, NetworkStatus, address_scope};
 
+/// Addresses and non-default routes for a foreground tunnel with its own interface.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct TunPlan {
-    pub(crate) mtu: u16,
-    pub(crate) addresses: Vec<IpNet>,
-    pub(crate) routes: Vec<TunRoute>,
+pub struct ManagedIpPlan {
+    /// Maximum IP packet size specified by the controller.
+    pub mtu: u16,
+    /// Selected interface addresses and their prefixes.
+    pub addresses: Vec<IpNet>,
+    /// Routes ordered by longest prefix and lowest metric.
+    pub routes: Vec<ManagedIpRoute>,
 }
 
+/// One explicit route from a managed foreground tunnel plan.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TunRoute {
-    pub(crate) target: IpNet,
-    pub(crate) gateway: Option<IpAddr>,
-    pub(crate) metric: u32,
+pub struct ManagedIpRoute {
+    /// Destination subnet in either address family.
+    pub target: IpNet,
+    /// Remote overlay address that forwards packets for this destination.
+    pub gateway: Option<IpAddr>,
+    /// Route preference among routes of equal prefix length.
+    pub metric: u32,
 }
 
-impl TunPlan {
-    pub(crate) fn from_config(config: &NetworkConfig, allow_global: bool) -> Option<Self> {
+impl ManagedIpPlan {
+    /// Select private addresses and routes from an authorized configuration.
+    ///
+    /// Setting `allow_global` admits globally scoped destinations. Default routes
+    /// are excluded so the physical sockets can keep using their normal network.
+    pub fn from_config(config: &NetworkConfig, allow_global: bool) -> Option<Self> {
         if config.status != NetworkStatus::Ok {
             return None;
         }
@@ -55,7 +67,7 @@ impl TunPlan {
                 {
                     return None;
                 }
-                Some(TunRoute {
+                Some(ManagedIpRoute {
                     target,
                     gateway: route.via,
                     metric: u32::from(route.metric).max(1),
@@ -70,7 +82,8 @@ impl TunPlan {
         })
     }
 
-    pub(crate) fn gateway(&self, packet: &[u8]) -> Option<IpAddr> {
+    /// Return the managed next hop for an IP packet when one applies.
+    pub fn gateway(&self, packet: &[u8]) -> Option<IpAddr> {
         let destination = match packet.first()? >> 4 {
             4 => IpAddr::from(Ipv4Addr::from(
                 <[u8; 4]>::try_from(packet.get(16..20)?).ok()?,

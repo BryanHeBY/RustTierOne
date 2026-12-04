@@ -1,6 +1,6 @@
 # Cross-compilation
 
-The vendored core builds on a Linux host for Linux and Android targets. Run the commands from the repository root. The [embedding guide](embedding.md) covers connecting the SDK to host sockets and an existing TUN.
+The vendored core builds on a Linux host for Linux and Android targets, and on macOS for Apple targets. Linux release targets are x86_64 and ARM64. The ARMv7 and RISC-V recipes below remain available for embedders. Run the commands from the repository root. See the [Apple build guide](apple.md) and [embedding guide](embedding.md).
 
 ## ARM64 GNU Linux
 
