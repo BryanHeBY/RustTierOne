@@ -25,17 +25,30 @@ impl Adapter {
         let mut routes = Routes::new()?;
         for address in &plan.addresses {
             let prefix = address.prefix_len();
-            match address.addr() {
+            let result = match address.addr() {
                 IpAddr::V4(addr) => device.add_address_v4(addr, prefix),
+                // Darwin installs the connected IPv6 prefix with the address.
                 IpAddr::V6(addr) => device.add_address_v6(addr, prefix),
+            };
+            result.map_err(|error| {
+                io::Error::new(error.kind(), format!("assign {address}: {error}"))
+            })?;
+            if address.addr().is_ipv4() {
+                routes.add(
+                    Route::new(address.network(), prefix).with_if_index(index),
+                    Some(address.addr()),
+                )?;
             }
-            .map_err(|error| io::Error::new(error.kind(), format!("assign {address}: {error}")))?;
-            routes.add(
-                Route::new(address.network(), prefix).with_if_index(index),
-                Some(address.addr()),
-            )?;
         }
         for route in &plan.routes {
+            if route.gateway.is_none()
+                && plan
+                    .addresses
+                    .iter()
+                    .any(|address| address.trunc() == route.target)
+            {
+                continue;
+            }
             let entry =
                 Route::new(route.target.network(), route.target.prefix_len()).with_if_index(index);
             let entry = match route.gateway {
