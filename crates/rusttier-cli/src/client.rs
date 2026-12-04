@@ -1,8 +1,8 @@
 //! Discovers daemon credentials and sends bounded management API requests.
 
 use std::error::Error;
-use std::fs;
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,8 @@ use tokio::time::{Instant, Sleep};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PORT_FILE_BYTES: u64 = 64;
+const MAX_TOKEN_FILE_BYTES: u64 = 4096;
 
 pub(super) struct ManagementClient {
     address: SocketAddr,
@@ -198,7 +200,7 @@ fn connection_credentials(
         Some(port) => port,
         None => {
             let path = state_dir.join("zerotier-one.port");
-            let contents = fs::read_to_string(&path)
+            let contents = read_text_file(&path, MAX_PORT_FILE_BYTES)
                 .map_err(|error| format!("could not read {}: {error}", path.display()))?;
             contents
                 .trim()
@@ -239,7 +241,7 @@ fn discover_auth_token(state_dir: &Path) -> Result<HeaderValue, Box<dyn Error>> 
 }
 
 fn read_auth_token(path: &Path) -> Result<Option<HeaderValue>, Box<dyn Error>> {
-    let contents = match fs::read_to_string(path) {
+    let contents = match read_text_file(path, MAX_TOKEN_FILE_BYTES) {
         Ok(contents) => contents,
         Err(error)
             if matches!(
@@ -261,6 +263,36 @@ fn read_auth_token(path: &Path) -> Result<Option<HeaderValue>, Box<dyn Error>> {
     Ok(Some(token))
 }
 
+pub(super) fn read_text_file(path: &Path, limit: u64) -> io::Result<String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file",
+        ));
+    }
+    let mut contents = Vec::new();
+    if metadata.len() <= limit {
+        file.take(limit + 1).read_to_end(&mut contents)?;
+        if contents.len() as u64 <= limit {
+            return String::from_utf8(contents)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::FileTooLarge,
+        "file exceeds the size limit",
+    ))
+}
+
 async fn read_body(response: Response<Incoming>) -> Result<Bytes, Box<dyn Error>> {
     let mut body = Limited::new(response.into_body(), MAX_RESPONSE_BYTES);
     let mut bytes = Vec::new();
@@ -276,6 +308,7 @@ async fn read_body(response: Response<Incoming>) -> Result<Bytes, Box<dyn Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     #[tokio::test(start_paused = true)]
@@ -335,5 +368,52 @@ mod tests {
 
         fs::write(&path, b"test\0-token").unwrap();
         assert!(read_auth_token(&path).is_err());
+    }
+
+    #[test]
+    fn bounds_daemon_port_and_token_discovery_files() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let port = dir.join("zerotier-one.port");
+        let token = dir.join("authtoken.secret");
+        fs::write(&port, format!("{:<64}", 9993)).unwrap();
+        fs::write(&token, vec![b' '; MAX_TOKEN_FILE_BYTES as usize]).unwrap();
+        assert!(read_auth_token(&token).unwrap().is_none());
+        fs::write(&token, format!("{:<4096}", "test-token")).unwrap();
+        assert_eq!(
+            connection_credentials(dir, None, None).unwrap().0.get(),
+            9993
+        );
+        fs::write(&port, format!("{:<65}", 9993)).unwrap();
+        assert!(
+            connection_credentials(dir, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("size limit")
+        );
+        fs::write(&token, vec![b't'; MAX_TOKEN_FILE_BYTES as usize + 1]).unwrap();
+        assert!(
+            read_auth_token(&token)
+                .unwrap_err()
+                .to_string()
+                .contains("size limit")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_discovery_fifo_without_waiting_for_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("authtoken.secret");
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(
+            read_auth_token(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("regular file")
+        );
     }
 }

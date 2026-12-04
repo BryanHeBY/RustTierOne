@@ -1,21 +1,20 @@
 //! Token exchange, claim verification, and controller authorization for a browser login.
 
 use std::future::{Future, ready};
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use openidconnect::core::{
     CoreIdTokenVerifier, CoreJsonWebKeySet, CoreProviderMetadata, CoreTokenResponse,
 };
 use openidconnect::{
-    AccessTokenHash, AsyncHttpClient, AuthorizationCode, ClaimsVerificationError, HttpClientError,
-    HttpRequest, HttpResponse, Nonce, NonceVerifier, OAuth2TokenResponse, PkceCodeVerifier,
-    RefreshToken, RequestTokenError, SignatureVerificationError, TokenResponse,
+    AccessTokenHash, AuthorizationCode, ClaimsVerificationError, Nonce, NonceVerifier,
+    OAuth2TokenResponse, PkceCodeVerifier, RefreshToken, RequestTokenError,
+    SignatureVerificationError, TokenResponse,
 };
 use reqwest::{StatusCode, Url};
 
 use super::{Error, ProviderClient};
+use crate::http_client::{BoundedHttp, Error as HttpError, METADATA_LIMIT, TOKEN_LIMIT};
 
 const KEY_PUBLICATION_TIMEOUT: Duration = Duration::from_secs(60);
 const INITIAL_AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -37,33 +36,6 @@ struct VerifiedToken {
 enum VerificationFailure {
     UnknownKey,
     Invalid,
-}
-
-// OAuth2's parsed error can omit the status of a non-JSON token response.
-struct TokenEndpoint {
-    client: reqwest::Client,
-    temporary_status: AtomicBool,
-}
-
-impl<'c> AsyncHttpClient<'c> for TokenEndpoint {
-    type Error = HttpClientError<reqwest::Error>;
-    type Future = Pin<Box<dyn Future<Output = Result<HttpResponse, Self::Error>> + Send + 'c>>;
-
-    fn call(&'c self, request: HttpRequest) -> Self::Future {
-        Box::pin(async move {
-            let result = self.client.call(request).await?;
-            let status = result.status();
-            self.temporary_status.store(
-                status.is_server_error()
-                    || matches!(
-                        status,
-                        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
-                    ),
-                Ordering::Relaxed,
-            );
-            Ok(result)
-        })
-    }
 }
 
 impl Exchange {
@@ -95,7 +67,7 @@ impl Exchange {
             .exchange_code(AuthorizationCode::new(code))
             .map_err(|_| Error::TokenExchange)?
             .set_pkce_verifier(verifier)
-            .request_async(&self.http)
+            .request_async(&BoundedHttp::new(&self.http, TOKEN_LIMIT))
             .await
             .map_err(|_| Error::TokenExchange)?;
         // Keep the consumed code's response while the issuer publishes its key.
@@ -154,9 +126,12 @@ impl Exchange {
             Err(VerificationFailure::Invalid) => Err(Error::InvalidToken),
             Err(VerificationFailure::UnknownKey) => {
                 // Fetch only from the issuer's discovered URI and verify the same response once.
-                let keys = CoreJsonWebKeySet::fetch_async(self.metadata.jwks_uri(), &self.http)
-                    .await
-                    .map_err(|_| Error::Discovery)?;
+                let keys = CoreJsonWebKeySet::fetch_async(
+                    self.metadata.jwks_uri(),
+                    &BoundedHttp::new(&self.http, METADATA_LIMIT),
+                )
+                .await
+                .map_err(|_| Error::Discovery)?;
                 let token = self
                     .verify_with(response, refresh, &keys)
                     .map_err(|failure| match failure {
@@ -359,10 +334,8 @@ impl Session {
                 .refresh_token
                 .as_ref()
                 .ok_or(Error::MissingRefreshToken)?;
-            let http = TokenEndpoint {
-                client: self.exchange.http.clone(),
-                temporary_status: AtomicBool::new(false),
-            };
+            // OAuth2's parsed error can omit the status of a non-JSON response.
+            let http = BoundedHttp::new(&self.exchange.http, TOKEN_LIMIT);
             let response = self
                 .exchange
                 .client
@@ -384,8 +357,13 @@ impl Session {
                     {
                         Error::TokenUnavailable
                     }
+                    RequestTokenError::Request(HttpError::ResponseTooLarge)
+                        if !http.temporary_status() =>
+                    {
+                        Error::TokenExchange
+                    }
                     RequestTokenError::Request(_) => Error::TokenUnavailable,
-                    _ if http.temporary_status.load(Ordering::Relaxed) => Error::TokenUnavailable,
+                    _ if http.temporary_status() => Error::TokenUnavailable,
                     _ => Error::TokenExchange,
                 })?;
             self.pending_refresh = Some((Instant::now(), response));

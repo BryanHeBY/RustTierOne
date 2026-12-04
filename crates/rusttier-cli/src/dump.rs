@@ -1,8 +1,7 @@
 //! Exports diagnostics from the management API and local interfaces with secrets redacted.
 
 use std::error::Error;
-use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::UdpSocket;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -13,7 +12,10 @@ use getifaddrs::{AddressFamily, InterfaceFlags, Interfaces};
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use crate::{client::ManagementClient, output::write_connection_failure};
+use crate::{
+    client::{ManagementClient, read_text_file},
+    output::write_connection_failure,
+};
 
 pub(super) async fn export(
     client: &ManagementClient,
@@ -52,7 +54,7 @@ pub(super) async fn export(
     // The daemon snapshot and the file on disk can each contain Vault credentials.
     redact_vault_token(&mut status, "/config/settings/vault");
     let config_path = state_dir.join("local.conf");
-    let config = match read_local_config(&config_path) {
+    let config = match read_text_file(&config_path, crate::MAX_LOCAL_CONFIG_BYTES) {
         Ok(config) => Some(match serde_json::from_str::<Value>(&config) {
             Ok(mut parsed) => {
                 redact_vault_token(&mut parsed, "/settings/vault");
@@ -88,33 +90,6 @@ pub(super) async fn export(
         write_report(&mut io::stdout().lock(), &report, json_output)?;
     }
     Ok(ExitCode::SUCCESS)
-}
-
-fn read_local_config(path: &Path) -> io::Result<String> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected a regular file",
-        ));
-    }
-    let mut config = String::new();
-    file.take(crate::MAX_LOCAL_CONFIG_BYTES + 1)
-        .read_to_string(&mut config)?;
-    if config.len() as u64 > crate::MAX_LOCAL_CONFIG_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "local.conf exceeds the size limit",
-        ));
-    }
-    Ok(config)
 }
 
 fn redact_vault_token(value: &mut Value, path: &str) {

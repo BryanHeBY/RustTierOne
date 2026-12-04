@@ -6,6 +6,7 @@
 
 #![warn(missing_docs)]
 
+mod http_client;
 mod session;
 
 pub use session::Session;
@@ -21,6 +22,7 @@ use reqwest::Url;
 use rusttier::OidcChallenge;
 use subtle::ConstantTimeEq;
 
+use http_client::{BoundedHttp, METADATA_LIMIT};
 use session::Exchange;
 
 type ProviderClient = CoreClient<
@@ -115,9 +117,12 @@ impl Client {
         https_url(&challenge.issuer_url)?;
         let issuer = IssuerUrl::new(challenge.issuer_url.clone()).map_err(|_| Error::Challenge)?;
         let redirect = RedirectUrl::new(redirect.to_owned()).map_err(|_| Error::Redirect)?;
-        let metadata = CoreProviderMetadata::discover_async(issuer, &self.http)
-            .await
-            .map_err(|_| Error::Discovery)?;
+        let metadata = CoreProviderMetadata::discover_async(
+            issuer,
+            &BoundedHttp::new(&self.http, METADATA_LIMIT),
+        )
+        .await
+        .map_err(|_| Error::Discovery)?;
         https_url(metadata.authorization_endpoint().as_str()).map_err(|_| Error::Discovery)?;
         let client = CoreClient::from_provider_metadata(
             metadata.clone(),

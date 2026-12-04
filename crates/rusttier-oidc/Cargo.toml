@@ -8,10 +8,14 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-openidconnect = { version = "4.1", default-features = false, features = ["reqwest", "accept-rfc3339-timestamps"] }
+http = "1"
+openidconnect = { version = "4.1", default-features = false, features = ["accept-rfc3339-timestamps"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 rusttier = { path = "../rusttier" }
 serde_json = "1"
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt"] }
