@@ -39,7 +39,7 @@ try {
     Push-Location $work
     try {
         & cl.exe /nologo /EHsc /std:c++17 /O2 /MP /DNOMINMAX /DZT_EXPORT /DZT_BUILD_PLATFORM=2 /DZT_BUILD_ARCHITECTURE=2 `
-            @includes @sources $fixture "/Fe$Output" /link ws2_32.lib advapi32.lib iphlpapi.lib
+            @includes @sources $fixture "/Fe$Output" /link ws2_32.lib advapi32.lib iphlpapi.lib shell32.lib
         if ($LASTEXITCODE -ne 0) { throw "Failed to build the pristine ZeroTier peer ($LASTEXITCODE)" }
     } finally {
         Pop-Location

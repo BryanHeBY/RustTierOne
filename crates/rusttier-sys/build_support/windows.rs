@@ -33,7 +33,7 @@ pub(super) fn build(source: &Path) {
         build.define("ZT_TRACE", None);
     }
     build.compile("zerotiercore");
-    for library in ["ws2_32", "advapi32", "iphlpapi"] {
+    for library in ["ws2_32", "advapi32", "iphlpapi", "shell32"] {
         println!("cargo::rustc-link-lib={library}");
     }
 }

@@ -59,6 +59,8 @@ jobs:
           unshare -Urn sh -c 'ip link set lo up && exec "$@"' rusttier-test \
             cargo test --locked -p rusttier-daemon kernel_ -- --ignored --test-threads=1
       - name: Run upstream and RustTier native self-tests
+        env:
+          MAKEFLAGS: -j2
         run: |
           source_sha=fc5c3ec22090b5b2a0f274e863651fe9ca489bf4
           archive="$RUNNER_TEMP/zerotier-one.tar.gz"
@@ -147,6 +149,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: windows-x64-msvc
+          cache-on-failure: true
           save-if: ${{ github.event_name == 'push' }}
       - name: Run SDK and real UDP tests
         run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- --include-ignored --test-threads=1
