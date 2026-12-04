@@ -2,6 +2,12 @@
 
 Run these commands from the repository root on Linux. Building requires a Rust toolchain, a C++17 compiler, GNU make, and libclang for bindgen. Cargo builds the vendored core from this checkout.
 
+## Development CI
+
+The [CI workflow](../.github/workflows/ci.yml) runs on pull requests, pushes to `main` or `dev`, and manual dispatch. Linux checks the Rust workspace and docs, creates TAPs in a private network namespace, and runs the pinned upstream self-test against the vendored core. Android builds with NDK r28c and executes the SDK tests with a pinned AOSP Bionic runtime on x86_64 and on ARM64 through QEMU.
+
+For local Android runs, `sh tests/download-android-runtime.sh <x86_64|arm64> <new-directory>` fetches and verifies the same test runtime. See [Android embedding](cross-compilation.md#android-embedding) for the toolchain setup and Bionic runner command.
+
 ## Cargo and Rustdoc checks
 
 ```sh
