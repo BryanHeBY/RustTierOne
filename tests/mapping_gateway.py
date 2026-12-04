@@ -3,6 +3,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socket
 import struct
+import time
 from threading import Event, Thread
 from xml.etree import ElementTree
 
@@ -36,7 +37,7 @@ def schema(specific_lookup):
 
 def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=None, commit_delays=(),
           mappings=None, slow_queries=None, queried=None, specific_lookup=False, stall_specific=None,
-          pmp_lifetime=6):
+          pmp_lifetime=6, stop_grants=None, pmp_grants=None):
     requests = []
     if protocol == "nat-pmp":
         receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -50,8 +51,12 @@ def start(cleanup, protocol, internal, external, public_port, *, hold_renewals=N
                 requests.append((local_port, suggested, lifetime))
                 if hold_renewals is not None and hold_renewals.is_set() and lifetime and suggested == public_port:
                     return
+                if lifetime and stop_grants is not None and stop_grants.is_set():
+                    return
                 answer = struct.pack("!BBHIHHI", 0, 129, 0, 42, local_port,
                                      public_port if lifetime else 0, pmp_lifetime if lifetime else 0)
+                if lifetime and pmp_grants is not None:
+                    pmp_grants.append(time.monotonic())
                 receiver.sendto(answer, source)
     else:
         if mappings is None:

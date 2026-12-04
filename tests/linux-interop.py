@@ -2116,13 +2116,15 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     }}
     """)
     hold_renewals = Event()
+    stop_grants = Event()
+    pmp_grants = []
     slow_queries, queried, stall_specific = Event(), Event(), Event()
     igd_mappings = {}
     requests = mapping_gateway.start(cleanup, args.port_mapping, "10.249.20.1", external, public_port,
                                      hold_renewals=hold_renewals, commit_delays=(0, 0.8, 2.2), mappings=igd_mappings,
                                      slow_queries=slow_queries, queried=queried,
                                      specific_lookup=args.port_mapping == "upnp", stall_specific=stall_specific,
-                                     pmp_lifetime=2)
+                                     pmp_lifetime=2, stop_grants=stop_grants, pmp_grants=pmp_grants)
     config = {"settings": {"secondaryPort": str(secondary), "tertiaryPort": str(tertiary),
                            "allowTcpFallbackRelay": False}}
     (rust.home / "local.conf").write_text(json.dumps(config), encoding="utf-8")
@@ -2216,6 +2218,16 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
     if rust.process.wait(timeout=4.5) != 0:
         raise RuntimeError("the daemon failed to finish port mapping cleanup during shutdown")
     until("gateway received explicit mapping removal on shutdown", lambda: requests.count(release) == 3)
+    if args.port_mapping == "nat-pmp":
+        hold_renewals.clear()
+        rust.start(cleanup, args.rusttier_one)
+        until("short mapping before withdrawal of grants", mapped, seconds=4)
+        stop_grants.set()
+        expiry = pmp_grants[-1] + 2
+        time.sleep(max(0, expiry + 0.25 - time.monotonic()))
+        if mapped():
+            raise RuntimeError("the API exposed a NAT-PMP endpoint after its hard expiry")
+        stop(rust.process)
     if args.port_mapping == "upnp-permanent":
         hold_renewals.set()
         permanent = (local, tertiary, public_port, 0)
@@ -2311,8 +2323,7 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
             raise RuntimeError("absent history remained in the UPnP journal")
         stop(rust.process)
 
-        # With no NAT-PMP or UPnP lease, a full journal for this gateway still
-        # has to reach its own entry at the tail before UPnP can allocate again.
+        # Recover an owned record at the tail even while a new lease is active.
         history = [{**legacy, "external": 44000 + index} for index in range(64)]
         tail = history[-1]["external"]
         journal_path.write_text(json.dumps(history))
@@ -2327,6 +2338,28 @@ def test_port_mapping(args, cleanup, rust, stock, root, moon_id, external):
             raise RuntimeError("no-lease recovery deleted another owner's mapping")
         if any(entry["external"] == tail for entry in json.loads(journal_path.read_bytes())):
             raise RuntimeError("no-lease recovery left the deleted mapping in the journal")
+        stop(rust.process)
+        igd_mappings.clear()
+
+        # A segmented sweep cannot prove that old records simply do not exist.
+        # One spare registration must still work without removing any of them.
+        journal_path.write_text(json.dumps(history))
+        igd_mappings.update(foreign_entries)
+        slow_queries.set()
+        queried.clear()
+        rust.start(cleanup, args.rusttier_one)
+        until("a mapping with a full journal and no historical matches", mapped, seconds=20)
+        extra_port = max(foreign_entries) + 1
+        extra = {**foreign, "NewExternalPort": str(extra_port)}
+        queried.clear()
+        until("a new slice of the slow table", queried.is_set, seconds=18)
+        igd_mappings[extra_port] = extra
+        saved = json.loads(journal_path.read_bytes())
+        if len(saved) != 65 or not all(entry["external"] in {item["external"] for item in saved} for entry in history):
+            raise RuntimeError("the bounded registration lost records without proving absence")
+        if any(igd_mappings.get(port) != entry for port, entry in {**foreign_entries, extra_port: extra}.items()):
+            raise RuntimeError("a slow recovery scan removed another owner's mapping")
+        slow_queries.clear()
         stop(rust.process)
         igd_mappings.clear()
 

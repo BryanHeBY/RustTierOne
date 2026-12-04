@@ -21,7 +21,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 mod lookup;
 use lookup::find_ports;
@@ -33,7 +33,10 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 const PERMANENT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
 const UNCONFIRMED_WINDOW: Duration = Duration::from_secs(60);
 const MAX_JOURNAL_BYTES: u64 = 128 * 1024;
-const MAX_GATEWAY_REQUESTS: usize = 64;
+// Keep a registration slot even when the previous journal is full. A slow
+// gateway may take several scans to establish ownership, and a partial sweep
+// must never be used to discard records that were simply not seen.
+const MAX_GATEWAY_REQUESTS: usize = 64 + 1;
 const MAX_JOURNAL_REQUESTS: usize = 256;
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_PORT_CANDIDATES: u16 = 60;
@@ -50,8 +53,19 @@ pub(super) struct Target {
 #[derive(Clone)]
 pub(super) struct Published {
     target: Target,
-    address: SocketAddrV4,
-    expiry: Instant,
+    endpoint: Endpoint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Endpoint {
+    pub(super) address: SocketAddrV4,
+    pub(super) expiry: Instant,
+}
+
+impl Endpoint {
+    pub(super) fn valid(self) -> bool {
+        self.expiry > Instant::now()
+    }
 }
 
 pub(super) struct Mapper {
@@ -80,11 +94,11 @@ impl Mapper {
         });
     }
 
-    pub(super) fn endpoint(&self, status: Option<&Published>) -> Option<SocketAddrV4> {
+    pub(super) fn endpoint(&self, status: Option<&Published>) -> Option<Endpoint> {
         let status = status?;
         let wanted = self.targets.borrow();
-        (wanted.as_ref() == Some(&status.target) && status.expiry > Instant::now())
-            .then_some(status.address)
+        (wanted.as_ref() == Some(&status.target) && status.endpoint.valid())
+            .then_some(status.endpoint)
     }
 
     pub(super) async fn stop(self) {
@@ -199,15 +213,19 @@ async fn run_target(
             // An UPnP recovery scan must not race acquisition of a new mapping.
             recovery.shutdown().await;
         }
+        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        let deadline = lease
+            .as_ref()
+            .map_or(deadline, |lease| deadline.min(lease.expiry));
         let updated = tokio::select! {
             biased;
             _ = requested.changed() => break,
-            updated = timeout(DISCOVERY_TIMEOUT, async {
+            updated = timeout_at(deadline, async {
                 match &mut lease {
                     Some(lease) => lease.renew(target, description).await,
                     None => {
                         lease = Lease::discover(target, description, journal, &mut pending_permanent, &mut recovery_cursor).await;
-                        lease.is_some()
+                        if lease.is_some() { Renewal::Refreshed } else { Renewal::Retry }
                     }
                 }
             }) => updated,
@@ -215,17 +233,27 @@ async fn run_target(
         if let Some((gateway, mapping)) = pending_permanent.take() {
             cleanup_permanent(&gateway, &mapping, journal).await;
         }
+        if matches!(updated, Ok(Renewal::Lost)) {
+            published.send_replace(None);
+            if let Some(mapping) = lease.take().and_then(|lease| lease.permanent) {
+                journal.clear(&mapping).await;
+            }
+            next_renewal = Instant::now();
+            continue;
+        }
         if let Some(lease) = &lease {
             let remaining = lease.expiry.saturating_duration_since(Instant::now());
             if !remaining.is_zero() {
                 published.send_replace(Some(Published {
                     target: target.clone(),
-                    address: lease.address,
-                    expiry: lease.expiry,
+                    endpoint: Endpoint {
+                        address: lease.address,
+                        expiry: lease.expiry,
+                    },
                 }));
             }
             next_renewal = Instant::now()
-                + if matches!(updated, Ok(true)) {
+                + if matches!(updated, Ok(Renewal::Refreshed)) {
                     remaining / 2
                 } else {
                     RETRY_DELAY.min(remaining)
@@ -806,11 +834,18 @@ enum ProtocolLease {
     },
 }
 
+enum Renewal {
+    Refreshed,
+    Retry,
+    Lost,
+}
+
 struct Lease {
     protocol: ProtocolLease,
     address: SocketAddrV4,
     expiry: Instant,
     permanent: Option<PermanentMapping>,
+    verification_cursor: u32,
 }
 
 async fn discover_upnp(target: &Target) -> Option<Gateway<Tokio>> {
@@ -910,43 +945,65 @@ impl Lease {
             address,
             expiry: Instant::now() + Duration::from_secs(lifetime.into()),
             permanent: None,
+            verification_cursor: 0,
         }
     }
 
-    async fn renew(&mut self, target: &Target, description: &str) -> bool {
+    async fn renew(&mut self, target: &Target, description: &str) -> Renewal {
         let (address, valid_for) = match &self.protocol {
             ProtocolLease::NatPmp(socket) => {
                 let Ok(mapping) =
                     nat_pmp_map(socket, target.local.port(), self.address.port()).await
                 else {
-                    return false;
+                    return Renewal::Retry;
                 };
                 mapping
             }
             ProtocolLease::Upnp { gateway, lifetime } => {
                 let Ok(IpAddr::V4(ip)) = gateway.get_external_ip().await else {
-                    return false;
+                    return Renewal::Retry;
                 };
-                if ip.is_unspecified()
-                    || gateway
-                        .add_port(
-                            PortMappingProtocol::UDP,
-                            self.address.port(),
-                            target.local.into(),
-                            *lifetime,
-                            description,
-                        )
-                        .await
-                        .is_err()
+                if ip.is_unspecified() {
+                    return Renewal::Retry;
+                }
+                if let Some(mapping) = &self.permanent {
+                    let mut found = HashMap::new();
+                    let complete = find_ports(
+                        gateway,
+                        &HashSet::from([mapping.external]),
+                        &mut found,
+                        &mut self.verification_cursor,
+                    )
+                    .await;
+                    match found.get(&mapping.external) {
+                        Some(Some(entry)) if !mapping.owns(entry, true) => return Renewal::Lost,
+                        Some(Some(entry)) if entry.enabled => {}
+                        Some(None) => return Renewal::Lost,
+                        None if complete => return Renewal::Lost,
+                        _ => return Renewal::Retry,
+                    }
+                } else if gateway
+                    .add_port(
+                        PortMappingProtocol::UDP,
+                        self.address.port(),
+                        target.local.into(),
+                        *lifetime,
+                        description,
+                    )
+                    .await
+                    .is_err()
                 {
-                    return false;
+                    return Renewal::Retry;
                 }
                 (SocketAddrV4::new(ip, self.address.port()), REQUESTED_LEASE)
             }
         };
+        if self.expiry <= Instant::now() {
+            return Renewal::Retry;
+        }
         self.address = address;
         self.expiry = Instant::now() + Duration::from_secs(valid_for.into());
-        true
+        Renewal::Refreshed
     }
 
     async fn release(self, target: &Target, description: &str) -> bool {
@@ -1058,4 +1115,109 @@ async fn nat_pmp_exchange<const N: usize>(
         }
     }
     Err(io::ErrorKind::TimedOut.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_published_endpoint_expires_at_its_deadline() {
+        let endpoint = Endpoint {
+            address: "192.0.2.1:9993".parse().unwrap(),
+            expiry: Instant::now() + Duration::from_secs(2),
+        };
+        tokio::time::advance(Duration::from_millis(1999)).await;
+        assert!(endpoint.valid());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!endpoint.valid());
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[ignore = "requires a loopback TCP listener"]
+    async fn permanent_renewal_checks_the_existing_mapping_without_adding_again() {
+        const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mode = Arc::new(AtomicUsize::new(0));
+        let adds = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new().fallback({
+            let mode = Arc::clone(&mode);
+            let adds = Arc::clone(&adds);
+            move |headers: axum::http::HeaderMap| {
+                let state = mode.load(Ordering::Relaxed);
+                if headers["soapaction"].to_str().unwrap().contains("AddPortMapping") {
+                    adds.fetch_add(1, Ordering::Relaxed);
+                }
+                async move {
+                    let action = headers["soapaction"].to_str().unwrap();
+                    let (status, body) = if action.contains("GetExternalIPAddress") {
+                        (axum::http::StatusCode::OK, "<GetExternalIPAddressResponse><NewExternalIPAddress>192.0.2.1</NewExternalIPAddress></GetExternalIPAddressResponse>".to_owned())
+                    } else if action.contains("GetSpecificPortMappingEntry") && state != 1 {
+                        let description = if state == 0 { "RustTier" } else { "another owner" };
+                        (axum::http::StatusCode::OK, format!("<GetSpecificPortMappingEntryResponse><NewInternalPort>9993</NewInternalPort><NewInternalClient>10.0.0.2</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{description}</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration></GetSpecificPortMappingEntryResponse>"))
+                    } else {
+                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "<Fault><detail><UPnPError><errorCode>714</errorCode></UPnPError></detail></Fault>".to_owned())
+                    };
+                    (status, format!("<Envelope><Body>{body}</Body></Envelope>"))
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let gateway = Gateway {
+            addr,
+            root_url: String::new(),
+            control_url: "/control".into(),
+            control_schema_url: String::new(),
+            control_schema: [
+                "GetExternalIPAddress",
+                "GetSpecificPortMappingEntry",
+                "AddPortMapping",
+            ]
+            .into_iter()
+            .map(|name| (name.to_owned(), Vec::new()))
+            .collect(),
+            service_type: SERVICE.into(),
+            provider: Tokio,
+        };
+        let target = Target {
+            gateway: Ipv4Addr::LOCALHOST,
+            local: "10.0.0.2:9993".parse().unwrap(),
+            device: "lo".into(),
+            socket_id: 1,
+        };
+        let mapping = PermanentMapping::new(&gateway, target.local, 9993, "RustTier");
+        let mut lease = Lease::new(
+            ProtocolLease::Upnp {
+                gateway: Box::new(gateway),
+                lifetime: 0,
+            },
+            "192.0.2.1:9993".parse().unwrap(),
+            REQUESTED_LEASE,
+        );
+        lease.permanent = Some(mapping);
+        for _ in 0..3 {
+            let old_expiry = lease.expiry;
+            tokio::time::advance(Duration::from_secs(300)).await;
+            tokio::time::resume();
+            assert!(matches!(
+                lease.renew(&target, "RustTier").await,
+                Renewal::Refreshed
+            ));
+            tokio::time::pause();
+            assert!(lease.expiry > old_expiry);
+        }
+        tokio::time::resume();
+        for state in [1, 2] {
+            mode.store(state, Ordering::Relaxed);
+            assert!(matches!(
+                lease.renew(&target, "RustTier").await,
+                Renewal::Lost
+            ));
+        }
+        assert_eq!(adds.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
 }

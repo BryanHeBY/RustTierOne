@@ -1,6 +1,6 @@
 //! Publish effective transport state for management and forward live settings to the supervisor.
 
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -13,6 +13,7 @@ use crate::metrics::Traffic;
 #[cfg(test)]
 use crate::tap::TapStates;
 
+use super::nat::Endpoint;
 use super::ports::Ports;
 #[cfg(test)]
 use super::relay;
@@ -23,7 +24,7 @@ pub(super) struct PublishedTransport {
     pub(super) ports: Ports,
     pub(super) relay: RelaySettings,
     pub(super) listening: Vec<SocketAddr>,
-    pub(super) mapped: Option<SocketAddrV4>,
+    pub(super) mapped: Option<Endpoint>,
 }
 
 #[derive(Clone)]
@@ -67,7 +68,8 @@ impl TransportStatus {
             .collect();
         let mapped = published
             .mapped
-            .map(|addr| format!("{}/{}", addr.ip(), addr.port()));
+            .filter(|endpoint| endpoint.valid())
+            .map(|endpoint| format!("{}/{}", endpoint.address.ip(), endpoint.address.port()));
         serde_json::json!({
             "primaryPort": published.ports.primary,
             "secondaryPort": published.ports.secondary.unwrap_or(0),

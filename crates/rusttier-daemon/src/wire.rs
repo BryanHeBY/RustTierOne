@@ -144,12 +144,19 @@ impl Interfaces {
         let mut previous_relay = None;
         let mut last_error = None;
         let mut routes = None;
+        let mut mapping_expiry = None;
         let (mapper, mut mapping) = nat::Mapper::new(identity, mapping_journal);
         loop {
             let mut policy_changed = false;
             let change = tokio::select! {
                 _ = &mut stop => break,
                 result = mapping.changed() => { if result.is_err() { break; } None },
+                _ = async {
+                    match mapping_expiry {
+                        Some(expiry) => tokio::time::sleep_until(expiry).await,
+                        None => pending().await,
+                    }
+                } => None,
                 _ = poll.tick() => Some((interfaces::Changes::default(), true)),
                 Ok(()) = policy.changed() => {
                     policy_changed = true;
@@ -219,6 +226,7 @@ impl Interfaces {
             }
             let listening = self.endpoints();
             let mapped = mapper.endpoint(mapping.borrow_and_update().as_ref());
+            mapping_expiry = mapped.map(|endpoint| endpoint.expiry);
             let status = PublishedTransport {
                 ports: self.ports.active(self.options.relay.forced),
                 relay: self.options.relay,
@@ -226,7 +234,7 @@ impl Interfaces {
                 mapped,
             };
             let current: Vec<_> = mapped
-                .map(Into::into)
+                .map(|endpoint| endpoint.address.into())
                 .into_iter()
                 .chain(status.listening.iter().copied())
                 .collect();
