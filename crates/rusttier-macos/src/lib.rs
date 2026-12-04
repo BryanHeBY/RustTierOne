@@ -7,10 +7,10 @@ mod device;
 
 use std::io;
 
-use rusttier::{IpPort, ManagedIpPlan};
+use rusttier::{IpPort, ManagedIpPlan, ManagedIpSchedule};
 use tokio::select;
 
-use device::Adapter;
+use device::{Adapter, Applied};
 
 /// Forward IP packets through utun while the network is authorized.
 ///
@@ -24,7 +24,7 @@ pub async fn serve_tun(mut port: IpPort, allow_global: bool) -> io::Result<()> {
     let mut config = port.configuration();
     let sender = port.sender();
     let mut active: Option<Adapter> = None;
-    let mut previous = None;
+    let mut schedule = ManagedIpSchedule::default();
     let mut published = Vec::new();
     let mut buffer = vec![0; u16::MAX as usize];
     loop {
@@ -32,7 +32,7 @@ pub async fn serve_tun(mut port: IpPort, allow_global: bool) -> io::Result<()> {
             .borrow_and_update()
             .as_ref()
             .and_then(|config| ManagedIpPlan::from_config(config, allow_global));
-        if plan != previous {
+        if schedule.should_apply(&plan) {
             let desired_addresses = plan
                 .as_ref()
                 .map(ManagedIpPlan::neighbor_addresses)
@@ -55,8 +55,43 @@ pub async fn serve_tun(mut port: IpPort, allow_global: bool) -> io::Result<()> {
                 if active.is_none() {
                     active = Some(Adapter::open(plan.mtu)?);
                 }
-                let adapter = active.as_mut().expect("authorized adapter");
-                adapter.apply(plan);
+                let mut adapter = active.take().expect("authorized adapter");
+                let (adapter, result) = tokio::task::spawn_blocking({
+                    let plan = plan.clone();
+                    move || {
+                        let result = adapter.apply(&plan);
+                        (adapter, result)
+                    }
+                })
+                .await
+                .map_err(io::Error::other)?;
+                active = Some(adapter);
+                // A superseding configuration gets the next pass. Never
+                // publish addresses produced for a revoked watch revision.
+                match config.has_changed() {
+                    Ok(true) => {
+                        schedule.retry_now();
+                        continue;
+                    }
+                    Err(_) => return Ok(()),
+                    Ok(false) => {}
+                }
+                if matches!(result, Applied::Retire) {
+                    // The kernel can safely flush the unscoped routes only by
+                    // closing utun, which owns the interface identity.
+                    if let Err(error) = sender.set_local_addresses(Some(Vec::new())).await {
+                        if error.kind() == io::ErrorKind::BrokenPipe {
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
+                    published.clear();
+                    drop(active.take());
+                    schedule.retry_now();
+                    continue;
+                }
+                schedule.finish(matches!(result, Applied::Complete));
+                let adapter = active.as_ref().expect("authorized adapter");
                 let installed: Vec<_> = adapter
                     .applied
                     .neighbor_addresses()
@@ -75,7 +110,6 @@ pub async fn serve_tun(mut port: IpPort, allow_global: bool) -> io::Result<()> {
             } else {
                 drop(active.take());
             }
-            previous = plan;
         }
         let Some(adapter) = &active else {
             if config.changed().await.is_err() {
@@ -85,6 +119,7 @@ pub async fn serve_tun(mut port: IpPort, allow_global: bool) -> io::Result<()> {
         };
         loop {
             select! {
+                () = schedule.due() => break,
                 changed = config.changed() => {
                     if changed.is_err() {
                         return Ok(());

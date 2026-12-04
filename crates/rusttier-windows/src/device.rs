@@ -1,22 +1,27 @@
 //! Own a Wintun device and the IP Helper rows installed for its lifetime.
 
+mod routes;
+
+use std::collections::BTreeSet;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::Path;
 
 use ipnet::IpNet;
 use tun_rs::{AsyncDevice, DeviceBuilder, Layer};
-use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, GetIpInterfaceEntry,
-    InitializeIpForwardEntry, InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2,
-    MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW, SetIpForwardEntry2, SetIpInterfaceEntry,
+    CreateUnicastIpAddressEntry, GetIpInterfaceEntry, GetUnicastIpAddressEntry,
+    InitializeUnicastIpAddressEntry, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
+    SetIpInterfaceEntry,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    ADDRESS_FAMILY, AF_INET, AF_INET6, IpDadStatePreferred, MIB_IPPROTO_NETMGMT, SOCKADDR_INET,
+    ADDRESS_FAMILY, AF_INET, AF_INET6, IpDadStatePreferred, SOCKADDR_INET,
 };
 
-use rusttier::{ManagedIpPlan, ManagedIpRoute};
+use rusttier::ManagedIpPlan;
+
+use routes::Routes;
 
 pub(crate) struct Adapter {
     // Withdraw exact IP Helper rows before closing the virtual interface.
@@ -24,6 +29,7 @@ pub(crate) struct Adapter {
     pub(crate) device: AsyncDevice,
     pub(crate) applied: ManagedIpPlan,
     index: u32,
+    address_keys: BTreeSet<IpAddr>,
 }
 
 impl Adapter {
@@ -37,9 +43,11 @@ impl Adapter {
             .layer(Layer::L3)
             .mtu(mtu)
             .build_async()?;
+        let index = device.if_index()?;
         Ok(Self {
-            index: device.if_index()?,
-            routes: Routes(Vec::new()),
+            index,
+            address_keys: BTreeSet::new(),
+            routes: Routes::new(index),
             device,
             applied: ManagedIpPlan {
                 mtu,
@@ -49,83 +57,94 @@ impl Adapter {
         })
     }
 
-    pub(crate) fn apply(&mut self, plan: &ManagedIpPlan) {
-        if self.applied.mtu != plan.mtu {
-            match self.device.set_mtu(plan.mtu).and_then(|()| {
-                if let Err(error) = self.device.set_mtu_v6(plan.mtu) {
-                    let _ = self.device.set_mtu(self.applied.mtu);
-                    return Err(error);
-                }
-                Ok(())
-            }) {
-                Ok(()) => self.applied.mtu = plan.mtu,
-                Err(error) => eprintln!("could not set Wintun MTU {}: {error}", plan.mtu),
-            }
-        }
-        self.applied.addresses.retain(|address| {
-            if plan.addresses.contains(address) {
-                return true;
-            }
-            if let Err(error) = self.device.remove_address(address.addr()) {
-                eprintln!("could not remove Wintun address {address}: {error}");
-                return true;
-            }
-            false
-        });
-        for family in [AF_INET, AF_INET6] {
-            let mut pending = plan
+    pub(crate) fn apply(&mut self, plan: &ManagedIpPlan) -> bool {
+        let mut complete = self.update_mtu(plan.mtu);
+        self.address_keys
+            .extend(plan.addresses.iter().map(IpNet::addr));
+        self.applied.addresses.clear();
+        for address in std::mem::take(&mut self.address_keys) {
+            let desired = plan
                 .addresses
                 .iter()
                 .copied()
-                .filter(|address| {
-                    family_of(address.addr()) == family && !self.applied.addresses.contains(address)
-                })
-                .peekable();
-            if pending.peek().is_none() {
-                continue;
+                .find(|prefix| prefix.addr() == address);
+            match reconcile_address(&self.device, self.index, address, desired) {
+                Ok(Some(confirmed)) => {
+                    self.address_keys.insert(address);
+                    self.applied.addresses.push(confirmed);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("could not reconcile Wintun address {address}: {error}");
+                    self.address_keys.insert(address);
+                    complete = false;
+                }
             }
-            if let Err(error) = prepare_family(self.index, family) {
-                eprintln!("could not prepare Wintun address family {family}: {error}");
-                continue;
-            }
-            let installed: Vec<_> = pending
-                .filter(|address| match add_address(self.index, *address) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        eprintln!("could not assign Wintun address {address}: {error}");
-                        false
-                    }
-                })
-                .collect();
-            self.applied.addresses.extend(installed);
         }
         self.applied.addresses.sort_unstable();
-
-        let desired: Vec<_> = plan
-            .installation_routes()
-            .into_iter()
-            .filter(|route| {
-                self.applied.addresses.iter().any(|address| {
-                    plan.addresses.contains(address)
-                        && address.addr().is_ipv4() == route.target.addr().is_ipv4()
-                })
-            })
-            .collect();
-        self.routes.reconcile(self.index, &desired);
-        // Preserve longest-prefix selection after installing link routes first.
-        self.applied.routes = plan
-            .routes
-            .iter()
-            .filter_map(|route| {
-                self.routes
-                    .0
-                    .iter()
-                    .find(|entry| entry.route.target == route.target)
-                    .map(|entry| entry.route)
-            })
-            .collect();
-        self.applied.routes.dedup();
+        let wanted = plan.installation_routes_for(&self.applied.addresses);
+        let (routes, routes_complete) = self.routes.reconcile(&wanted);
+        self.applied.routes = routes;
+        complete && routes_complete && self.applied.addresses == plan.addresses
     }
+
+    fn update_mtu(&mut self, desired: u16) -> bool {
+        let ipv4 = self.device.mtu().and_then(|mtu| {
+            if mtu == desired {
+                Ok(())
+            } else {
+                self.device.set_mtu(desired)
+            }
+        });
+        let ipv6 = self.device.mtu_v6().and_then(|mtu| {
+            if mtu == desired {
+                Ok(())
+            } else {
+                self.device.set_mtu_v6(desired)
+            }
+        });
+        if let Err(error) = ipv4.and(ipv6) {
+            eprintln!("could not set Wintun MTU {desired}: {error}");
+            return false;
+        }
+        self.applied.mtu = desired;
+        true
+    }
+}
+
+/// Read IP Helper before modifying a previously installed address. A failed
+/// query or transition keeps the key for a retry and withholds the neighbor.
+fn reconcile_address(
+    device: &AsyncDevice,
+    index: u32,
+    address: IpAddr,
+    desired: Option<IpNet>,
+) -> io::Result<Option<IpNet>> {
+    let mut row = MIB_UNICASTIPADDRESS_ROW {
+        Address: sockaddr(address),
+        InterfaceIndex: index,
+        ..Default::default()
+    };
+    // SAFETY: The initialized row contains an interface and address key.
+    let status = unsafe { GetUnicastIpAddressEntry(&raw mut row) };
+    let present = match status {
+        ERROR_SUCCESS => {
+            Some(IpNet::new(address, row.OnLinkPrefixLength).map_err(io::Error::other)?)
+        }
+        ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND => None,
+        _ => return Err(io::Error::from_raw_os_error(status as i32)),
+    };
+    if present == desired {
+        return Ok(present);
+    }
+    if present.is_some() {
+        device.remove_address(address)?;
+    }
+    if let Some(desired) = desired {
+        prepare_family(index, family_of(address))?;
+        add_address(index, desired)?;
+    }
+    Ok(desired)
 }
 
 fn family_of(address: IpAddr) -> ADDRESS_FAMILY {
@@ -174,117 +193,6 @@ fn add_address(index: u32, network: IpNet) -> io::Result<()> {
     row.PreferredLifetime = u32::MAX;
     // SAFETY: All input fields of the address row are initialized.
     check(unsafe { CreateUnicastIpAddressEntry(&raw const row) })
-}
-
-struct Routes(Vec<Entry>);
-
-struct Entry {
-    row: MIB_IPFORWARD_ROW2,
-    route: ManagedIpRoute,
-    owned: bool,
-}
-
-impl Routes {
-    fn reconcile(&mut self, index: u32, desired: &[ManagedIpRoute]) {
-        for entry in std::mem::take(&mut self.0).into_iter().rev() {
-            if desired
-                .iter()
-                .any(|route| route.target == entry.route.target)
-                || !withdraw(&entry)
-            {
-                self.0.push(entry);
-            }
-        }
-        self.0.reverse();
-        for &route in desired {
-            let previous = self
-                .0
-                .iter()
-                .position(|entry| entry.route.target == route.target);
-            let result = match previous {
-                Some(position) if self.0[position].route.gateway == route.gateway => {
-                    let entry = &mut self.0[position];
-                    if entry.route.metric == route.metric || !entry.owned {
-                        continue;
-                    }
-                    let mut row = entry.row;
-                    row.Metric = route.metric;
-                    // SAFETY: The input has the same route key and a new metric.
-                    check(unsafe { SetIpForwardEntry2(&raw const row) }).map(|()| {
-                        entry.row = row;
-                        entry.route = route;
-                    })
-                }
-                Some(position) => create_route(index, route).map(|entry| {
-                    // Windows keys route rows by interface, prefix and next hop,
-                    // so the replacement can be installed before removing the old row.
-                    if withdraw(&self.0[position]) {
-                        self.0[position] = entry;
-                    } else if !withdraw(&entry) {
-                        self.0.push(entry);
-                    }
-                }),
-                None => create_route(index, route).map(|entry| self.0.push(entry)),
-            };
-            if let Err(error) = result {
-                eprintln!(
-                    "could not install Wintun route {} via {:?}: {error}",
-                    route.target, route.gateway
-                );
-            }
-        }
-        self.0.sort_by_key(|entry| entry.route.gateway.is_some());
-    }
-}
-
-impl Drop for Routes {
-    fn drop(&mut self) {
-        for entry in self.0.iter().rev() {
-            withdraw(entry);
-        }
-    }
-}
-
-fn create_route(index: u32, route: ManagedIpRoute) -> io::Result<Entry> {
-    let mut row = MIB_IPFORWARD_ROW2::default();
-    // SAFETY: IP Helper sets defaults in the writable route row.
-    unsafe { InitializeIpForwardEntry(&raw mut row) };
-    row.InterfaceIndex = index;
-    row.DestinationPrefix.Prefix = sockaddr(route.target.network());
-    row.DestinationPrefix.PrefixLength = route.target.prefix_len();
-    row.NextHop = sockaddr(route.gateway.unwrap_or(match route.target.addr() {
-        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-    }));
-    row.Protocol = MIB_IPPROTO_NETMGMT;
-    row.Metric = route.metric;
-    // SAFETY: The row supplies the selected interface, prefix and next hop.
-    let status = unsafe { CreateIpForwardEntry2(&raw const row) };
-    if status != ERROR_OBJECT_ALREADY_EXISTS {
-        check(status)?;
-    }
-    Ok(Entry {
-        row,
-        route,
-        owned: status == ERROR_SUCCESS,
-    })
-}
-
-fn withdraw(entry: &Entry) -> bool {
-    if !entry.owned {
-        return true;
-    }
-    // SAFETY: This initialized row was successfully installed by this adapter.
-    let status = unsafe { DeleteIpForwardEntry2(&raw const entry.row) };
-    if matches!(status, ERROR_SUCCESS | ERROR_NOT_FOUND) {
-        return true;
-    }
-    eprintln!(
-        "could not withdraw Wintun route {}: {}",
-        entry.route.target,
-        io::Error::from_raw_os_error(status as i32)
-    );
-    false
 }
 
 fn check(status: u32) -> io::Result<()> {

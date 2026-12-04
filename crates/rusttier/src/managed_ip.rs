@@ -109,15 +109,26 @@ impl ManagedIpPlan {
     }
 
     /// Choose one route per prefix and install direct routes before gateway routes.
-    /// Metric zero is the lowest preference value. Equal metrics are resolved by
-    /// target and gateway so reordering a configuration does not move routes.
+    /// A connected prefix supersedes an equal-length suggested gateway route.
+    /// Equal metrics use the plan's stable target and gateway ordering.
     pub fn installation_routes(&self) -> Vec<ManagedIpRoute> {
+        self.installation_routes_for(&self.addresses)
+    }
+
+    /// Select routes against the addresses the operating system has accepted.
+    pub fn installation_routes_for(&self, addresses: &[IpNet]) -> Vec<ManagedIpRoute> {
         let mut selected = BTreeSet::new();
         let mut routes: Vec<_> = self
             .routes
             .iter()
             .copied()
-            .filter(|route| selected.insert(route.target))
+            .filter(|route| {
+                addresses
+                    .iter()
+                    .any(|addr| addr.addr().is_ipv4() == route.target.addr().is_ipv4())
+                    && !addresses.iter().any(|addr| addr.trunc() == route.target)
+                    && selected.insert(route.target)
+            })
             .collect();
         routes.sort_by_key(|route| route.gateway.is_some());
         routes
@@ -144,6 +155,53 @@ impl ManagedIpPlan {
             return None;
         }
         route.gateway
+    }
+}
+
+/// Schedules retries for foreground kernel configuration and periodic readback.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ManagedIpSchedule {
+    plan: Option<ManagedIpPlan>,
+    next: Option<tokio::time::Instant>,
+}
+
+impl ManagedIpSchedule {
+    /// Consume a new desired plan or start a due reconciliation.
+    pub fn should_apply(&mut self, plan: &Option<ManagedIpPlan>) -> bool {
+        self.should_apply_at(plan, tokio::time::Instant::now())
+    }
+
+    fn should_apply_at(&mut self, plan: &Option<ManagedIpPlan>, now: tokio::time::Instant) -> bool {
+        if self.plan != *plan {
+            self.plan.clone_from(plan);
+            self.next = None;
+            return true;
+        }
+        self.next.is_some_and(|next| now >= next)
+    }
+
+    /// Retry incomplete work promptly and audit steady state less often.
+    pub fn finish(&mut self, complete: bool) {
+        self.finish_at(complete, tokio::time::Instant::now());
+    }
+
+    fn finish_at(&mut self, complete: bool, now: tokio::time::Instant) {
+        let seconds = if complete { 15 } else { 1 };
+        self.next = Some(now + std::time::Duration::from_secs(seconds));
+    }
+
+    /// Reapply the desired plan after retiring the current interface.
+    pub fn retry_now(&mut self) {
+        self.next = Some(tokio::time::Instant::now());
+    }
+
+    /// Wait for the next timed pass without consuming configuration notifications.
+    pub async fn due(&self) {
+        match self.next {
+            Some(next) => tokio::time::sleep_until(next).await,
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -174,6 +232,86 @@ mod tests {
             via: gateway.map(|ip| ip.parse().unwrap()),
             flags: 0,
             metric,
+        }
+    }
+
+    #[test]
+    fn desktop_kernel_failure_retries_with_or_without_a_duplicate_configuration() {
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let now = Instant::now();
+        let desired = Some(ManagedIpPlan {
+            mtu: 1280,
+            addresses: vec![
+                "10.23.0.2/24".parse().unwrap(),
+                "fd23::2/64".parse().unwrap(),
+            ],
+            routes: Vec::new(),
+        });
+        let mut schedule = ManagedIpSchedule::default();
+        assert!(schedule.should_apply_at(&desired, now));
+        schedule.finish_at(false, now);
+        assert!(!schedule.should_apply_at(&desired, now + Duration::from_millis(999)));
+        assert!(schedule.should_apply_at(&desired, now + Duration::from_secs(1)));
+        schedule.finish_at(true, now + Duration::from_secs(1));
+        assert!(!schedule.should_apply_at(&desired, now + Duration::from_secs(2)));
+        assert!(schedule.should_apply_at(&desired, now + Duration::from_secs(16)));
+
+        schedule.finish_at(false, now + Duration::from_secs(16));
+        assert!(schedule.should_apply_at(&None, now + Duration::from_secs(16)));
+        assert!(!schedule.should_apply_at(&None, now + Duration::from_secs(17)));
+        assert!(schedule.should_apply_at(&desired, now + Duration::from_secs(18)));
+    }
+
+    #[test]
+    fn installed_gateway_routes_match_longest_prefix_lookup() {
+        for (address, broader, equal, longer, via, other, packet) in [
+            (
+                "10.23.0.2/24",
+                "10.23.0.0/16",
+                "10.23.0.0/24",
+                "10.23.0.128/25",
+                "10.23.0.1",
+                "10.23.0.9",
+                [0x45, 16, 20, 0],
+            ),
+            (
+                "fd23::2/64",
+                "fd23::/48",
+                "fd23::/64",
+                "fd23::8000:0:0:0/65",
+                "fd23::1",
+                "fd23::9",
+                [0x60, 24, 40, 0],
+            ),
+        ] {
+            let via = via.parse().unwrap();
+            let routes = [longer, equal, broader].map(|target| ManagedIpRoute {
+                target: target.parse::<IpNet>().unwrap().trunc(),
+                gateway: Some(via),
+                metric: 1,
+            });
+            let plan = ManagedIpPlan {
+                mtu: 1400,
+                addresses: vec![address.parse().unwrap()],
+                routes: routes.to_vec(),
+            };
+            assert_eq!(plan.installation_routes(), [routes[0], routes[2]]);
+            let [version, offset, end, _] = packet;
+            let mut data = [0; 40];
+            data[0] = version;
+            for (ip, expected) in [
+                (other.parse().unwrap(), None),
+                (routes[0].target.network(), Some(via)),
+            ] {
+                let bytes = match ip {
+                    IpAddr::V4(ip) => ip.octets().to_vec(),
+                    IpAddr::V6(ip) => ip.octets().to_vec(),
+                };
+                data[usize::from(offset)..usize::from(end)].copy_from_slice(&bytes);
+                assert_eq!(plan.gateway(&data), expected);
+            }
         }
     }
 

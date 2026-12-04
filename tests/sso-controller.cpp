@@ -102,7 +102,8 @@ class FixtureController : public NetworkController {
 		}
 		uint64_t revision = 0;
 		std::ifstream(home / "route-revision") >> revision;
-		if (revision <= route_revision || revision > 4) {
+		const auto limit = std::filesystem::is_regular_file(home / "desktop-routes") ? 5U : 4U;
+		if (revision <= route_revision || revision > limit) {
 			return;
 		}
 		route_revision = revision;
@@ -329,6 +330,12 @@ class FixtureController : public NetworkController {
 				config.routes[5].metric = 5;
 			}
 		}
+		if (desktop && host != 1 && route_revision == 5) {
+			config.routes[0] = config.routes[2];
+			config.routes[1] = config.routes[3];
+			config.routeCount = 2;
+		}
+
 		if (host != 1 && route_revision != 3 && std::filesystem::is_regular_file(home / "serve-managed-dns")) {
 			const bool second = route_revision != 1;
 			std::snprintf(config.dns.domain, sizeof(config.dns.domain), "%s",

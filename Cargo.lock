@@ -2549,6 +2549,7 @@ name = "rusttier-macos"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "getifaddrs",
  "ipnet",
  "libc",
  "route_manager",

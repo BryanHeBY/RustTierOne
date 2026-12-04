@@ -8,7 +8,7 @@ mod device;
 use std::io;
 use std::path::Path;
 
-use rusttier::{IpPort, ManagedIpPlan};
+use rusttier::{IpPort, ManagedIpPlan, ManagedIpSchedule};
 use tokio::select;
 
 use device::Adapter;
@@ -26,14 +26,14 @@ pub async fn serve_tun(mut port: IpPort, wintun_dll: &Path, allow_global: bool) 
     let mut config = port.configuration();
     let sender = port.sender();
     let mut active: Option<Adapter> = None;
-    let mut previous = None;
+    let mut schedule = ManagedIpSchedule::default();
     let mut published = Vec::new();
     loop {
         let plan = config
             .borrow_and_update()
             .as_ref()
             .and_then(|config| ManagedIpPlan::from_config(config, allow_global));
-        if plan != previous {
+        if schedule.should_apply(&plan) {
             let desired_addresses = plan
                 .as_ref()
                 .map(ManagedIpPlan::neighbor_addresses)
@@ -57,7 +57,8 @@ pub async fn serve_tun(mut port: IpPort, wintun_dll: &Path, allow_global: bool) 
                     active = Some(Adapter::open(wintun_dll, plan.mtu)?);
                 }
                 let adapter = active.as_mut().expect("authorized adapter");
-                adapter.apply(plan);
+                let complete = adapter.apply(plan);
+                schedule.finish(complete);
                 let installed: Vec<_> = adapter
                     .applied
                     .neighbor_addresses()
@@ -76,7 +77,6 @@ pub async fn serve_tun(mut port: IpPort, wintun_dll: &Path, allow_global: bool) 
             } else {
                 drop(active.take());
             }
-            previous = plan;
         }
         let Some(adapter) = &active else {
             if config.changed().await.is_err() {
@@ -90,6 +90,7 @@ pub async fn serve_tun(mut port: IpPort, wintun_dll: &Path, allow_global: bool) 
         tokio::pin!(read);
         loop {
             select! {
+                () = schedule.due() => break,
                 changed = config.changed() => {
                     if changed.is_err() {
                         return Ok(());

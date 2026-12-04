@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [target.'cfg(target_os = "macos")'.dependencies]
+getifaddrs = "0.6"
 ipnet = "2"
 libc = "0.2"
 route_manager = "0.2.16"

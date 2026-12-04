@@ -1,18 +1,27 @@
-//! Reconcile managed addresses and routes on a single Darwin utun device.
+//! Reconcile address assignment and interface-owned routes on Darwin utun.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::net::IpAddr;
 
 use ipnet::IpNet;
 use route_manager::{Route, RouteManager};
-use rusttier::{ManagedIpPlan, ManagedIpRoute};
+use rusttier::ManagedIpPlan;
 use tun_rs::{AsyncDevice, DeviceBuilder, Layer};
 
 pub(crate) struct Adapter {
     pub(crate) device: AsyncDevice,
     pub(crate) applied: ManagedIpPlan,
-    routes: Routes,
+    manager: RouteManager,
+    owned: BTreeSet<IpNet>,
+    address_keys: BTreeSet<IpAddr>,
     index: u32,
+}
+
+pub(crate) enum Applied {
+    Complete,
+    Retry,
+    Retire,
 }
 
 impl Adapter {
@@ -31,222 +40,249 @@ impl Adapter {
                 addresses: Vec::new(),
                 routes: Vec::new(),
             },
-            routes: Routes {
-                manager: RouteManager::new()?,
-                installed: Vec::new(),
-            },
+            manager: RouteManager::new()?,
+            owned: BTreeSet::new(),
+            address_keys: BTreeSet::new(),
         })
     }
 
-    pub(crate) fn apply(&mut self, plan: &ManagedIpPlan) {
-        if self.applied.mtu != plan.mtu {
-            match self.device.set_mtu(plan.mtu) {
-                Ok(()) => self.applied.mtu = plan.mtu,
-                Err(error) => eprintln!("could not set utun MTU {}: {error}", plan.mtu),
+    /// Route table loads and config ioctls run in a bounded blocking pass.
+    pub(crate) fn apply(&mut self, plan: &ManagedIpPlan) -> Applied {
+        match self.reconcile(plan) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("could not reconcile utun configuration: {error}");
+                Applied::Retry
             }
         }
-        self.applied.addresses.retain(|address| {
-            if plan.addresses.contains(address) {
-                return true;
-            }
-            if let Err(error) = self.device.remove_address(address.addr()) {
-                eprintln!("could not remove utun address {address}: {error}");
-                return true;
-            }
-            false
-        });
-        for &address in &plan.addresses {
-            if self.applied.addresses.contains(&address) {
-                continue;
-            }
-            let prefix = address.prefix_len();
-            let result = match address.addr() {
-                IpAddr::V4(addr) => self.device.add_address_v4(addr, prefix),
-                // Darwin installs the connected IPv6 prefix with the address.
-                IpAddr::V6(addr) => self.device.add_address_v6(addr, prefix),
-            };
-            match result {
-                Ok(()) => self.applied.addresses.push(address),
-                Err(error) => eprintln!("could not assign utun address {address}: {error}"),
-            }
+    }
+
+    fn reconcile(&mut self, plan: &ManagedIpPlan) -> io::Result<Applied> {
+        // One table snapshot covers the entire withdrawal batch. Even if it
+        // becomes stale before close, the kernel retires routes by interface.
+        let before = self.manager.list()?;
+        let prefixes = InterfaceRoutes::from_plan(plan, &plan.addresses).prefixes();
+        self.owned
+            .retain(|target| has_interface_route(&before, *target, self.index));
+        if self.owned.iter().any(|target| !prefixes.contains(target)) {
+            return Ok(Applied::Retire);
         }
 
-        // Connected IPv4 prefixes must precede all controller routes that use them.
-        let connected: Vec<_> = self
-            .applied
-            .addresses
-            .iter()
-            .filter(|address| plan.addresses.contains(address))
-            .copied()
-            .collect();
-        let mut prefixes = std::collections::BTreeSet::new();
-        let mut desired: Vec<_> = connected
-            .iter()
-            .filter(|address| address.addr().is_ipv4() && address.prefix_len() < 32)
-            .filter(|address| prefixes.insert(address.trunc()))
-            .map(|address| Entry::new(address.trunc(), None, Some(address.addr()), self.index))
-            .collect();
-        let selected = plan.installation_routes();
-        for route in &selected {
-            if !connected
-                .iter()
-                .any(|address| address.addr().is_ipv4() == route.target.addr().is_ipv4())
-                || connected
-                    .iter()
-                    .any(|address| address.trunc() == route.target)
-            {
-                continue;
+        let mtu = self.device.mtu().and_then(|current| {
+            if current == plan.mtu {
+                Ok(())
+            } else {
+                self.device.set_mtu(plan.mtu)
             }
-            desired.push(Entry::new(route.target, Some(*route), None, self.index));
+        });
+        if let Err(error) = &mtu {
+            eprintln!("could not set utun MTU {}: {error}", plan.mtu);
+        } else {
+            self.applied.mtu = plan.mtu;
         }
-        self.routes.reconcile(&desired);
-        // Keep longest-prefix lookup order even when the kernel retained an old gateway.
-        self.applied.routes = selected
-            .iter()
-            .filter_map(|route| {
-                self.routes
-                    .installed
-                    .iter()
-                    .find(|entry| entry.target == route.target)?
-                    .managed
+
+        let addresses_complete = self.sync_addresses(&plan.addresses)?;
+        let confirmed = InterfaceRoutes::from_plan(plan, &self.applied.addresses);
+        let mut need_readback = false;
+        for target in &confirmed.direct {
+            need_readback |= self.install(*target, &before);
+        }
+        let after_direct = if need_readback {
+            self.manager.list()?
+        } else {
+            before
+        };
+        need_readback = false;
+        for route in &confirmed.managed {
+            if let Some(gateway) = route.gateway {
+                if !gateway_is_on_link(
+                    gateway,
+                    &self.applied.addresses,
+                    &confirmed.direct,
+                    &after_direct,
+                    self.index,
+                ) {
+                    continue;
+                }
+                // Specify the utun link itself in the kernel row. The overlay
+                // next hop is selected below, irrespective of physical routes
+                // to the same IP address in the system table.
+                need_readback |= self.install(route.target, &after_direct);
+            }
+        }
+        let actual = if need_readback {
+            self.manager.list()?
+        } else {
+            after_direct
+        };
+        self.applied.routes = confirmed
+            .managed
+            .into_iter()
+            .filter(|route| {
+                has_interface_route(&actual, route.target, self.index)
+                    && route.gateway.is_none_or(|gateway| {
+                        gateway_is_on_link(
+                            gateway,
+                            &self.applied.addresses,
+                            &confirmed.direct,
+                            &actual,
+                            self.index,
+                        )
+                    })
             })
             .collect();
         self.applied
             .routes
             .sort_by_key(|route| std::cmp::Reverse(route.target.prefix_len()));
-        self.applied.addresses.sort_unstable();
+        let all_routes = prefixes
+            .into_iter()
+            .all(|target| has_interface_route(&actual, target, self.index));
+        let complete = all_routes
+            && self.applied.routes.len() == plan.installation_routes().len()
+            && addresses_complete
+            && mtu.is_ok();
+        Ok(if complete {
+            Applied::Complete
+        } else {
+            Applied::Retry
+        })
     }
-}
 
-struct Routes {
-    manager: RouteManager,
-    installed: Vec<Entry>,
-}
-
-#[derive(Clone)]
-struct Entry {
-    target: IpNet,
-    managed: Option<ManagedIpRoute>,
-    local: Option<IpAddr>,
-    route: Route,
-    owned: bool,
-}
-
-impl Entry {
-    fn new(
-        target: IpNet,
-        managed: Option<ManagedIpRoute>,
-        local: Option<IpAddr>,
-        index: u32,
-    ) -> Self {
-        let mut route = Route::new(target.network(), target.prefix_len()).with_if_index(index);
-        if let Some(gateway) = managed.and_then(|route| route.gateway) {
-            route = route.with_gateway(gateway);
+    fn install(&mut self, target: IpNet, current: &[Route]) -> bool {
+        if has_interface_route(current, target, self.index) {
+            return false;
         }
-        Self {
-            target,
-            managed,
-            local,
-            route,
-            owned: false,
-        }
-    }
-}
-
-impl Routes {
-    fn reconcile(&mut self, desired: &[Entry]) {
-        // Detach dependent routes before withdrawing their on-link prefixes.
-        for entry in std::mem::take(&mut self.installed).into_iter().rev() {
-            if desired.iter().any(|next| next.target == entry.target) || !self.withdraw(&entry) {
-                self.installed.push(entry);
+        let row = Route::new(target.network(), target.prefix_len()).with_if_index(self.index);
+        match self.manager.add(&row) {
+            Ok(()) => {
+                self.owned.insert(target);
+                true
             }
-        }
-        self.installed.reverse();
-        for next in desired {
-            let previous = self
-                .installed
-                .iter()
-                .position(|entry| entry.target == next.target);
-            let old = if let Some(position) = previous {
-                let entry = &mut self.installed[position];
-                if same_route(&entry.route, next) && entry.local == next.local {
-                    entry.managed = next.managed;
-                    continue;
-                }
-                if !self.withdraw(&self.installed[position].clone()) {
-                    continue;
-                }
-                Some(self.installed.remove(position))
-            } else {
-                None
-            };
-            if let Err(error) = self.install(next.clone()) {
-                eprintln!(
-                    "could not install utun route {} via {:?}: {error}",
-                    next.target,
-                    next.route.gateway()
-                );
-                if let Some(old) = old.filter(|entry| entry.owned)
-                    && let Err(error) = self.install(old)
-                {
-                    eprintln!("could not restore utun route {}: {error}", next.target);
-                }
-            }
-        }
-        self.installed
-            .sort_by_key(|entry| entry.route.gateway().is_some());
-    }
-
-    fn install(&mut self, mut entry: Entry) -> io::Result<()> {
-        match self.manager.add(&entry.route) {
-            Ok(()) => entry.owned = true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let matching = self
-                    .manager
-                    .list()?
-                    .iter()
-                    .any(|route| same_route(route, &entry));
-                if !matching {
-                    return Err(error);
-                }
-                entry.owned = false;
+                // An administrator can add a route after the snapshot.
+                // Read back the row without claiming ownership.
+                true
             }
-            Err(error) => return Err(error),
-        }
-        self.installed.push(entry);
-        Ok(())
-    }
-
-    fn withdraw(&mut self, entry: &Entry) -> bool {
-        if !entry.owned {
-            return true;
-        }
-        // PF_ROUTE deletes an unscoped key by destination and mask. Recheck its
-        // current interface and next hop for live updates. On teardown, closing
-        // utun lets the kernel remove routes by interface, including connected
-        // routes, without sending a destination-only delete.
-        let result = self.manager.list().and_then(|routes| {
-            if routes.iter().any(|route| same_route(route, entry)) {
-                self.manager.delete(&entry.route)?;
-            }
-            Ok(())
-        });
-        match result {
-            Ok(()) => true,
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => true,
             Err(error) => {
-                eprintln!("could not withdraw utun route {}: {error}", entry.target);
+                eprintln!("could not add utun route {target}: {error}");
                 false
             }
         }
     }
+
+    fn sync_addresses(&mut self, desired: &[IpNet]) -> io::Result<bool> {
+        self.address_keys.extend(desired.iter().map(IpNet::addr));
+        self.applied.addresses.clear();
+        let before = interface_addresses(self.index)?;
+        for (&address, &current) in &before {
+            if self.address_keys.contains(&address)
+                && !desired.contains(&current)
+                && let Err(error) = self.device.remove_address(address)
+            {
+                eprintln!("could not remove utun address {address}: {error}");
+            }
+        }
+        let mut changed = before.values().any(|address| {
+            self.address_keys.contains(&address.addr()) && !desired.contains(address)
+        });
+        for address in desired {
+            if before.get(&address.addr()) == Some(address) {
+                continue;
+            }
+            let prefix = address.prefix_len();
+            let assignment = match address.addr() {
+                IpAddr::V4(ip) => self.device.add_address_v4(ip, prefix),
+                IpAddr::V6(ip) => self.device.add_address_v6(ip, prefix),
+            };
+            match assignment {
+                Ok(()) => changed = true,
+                Err(error) => eprintln!("could not assign utun address {address}: {error}"),
+            }
+        }
+        let actual = if changed {
+            interface_addresses(self.index)?
+        } else {
+            before
+        };
+        self.address_keys.retain(|address| {
+            actual.contains_key(address) || desired.iter().any(|prefix| prefix.addr() == *address)
+        });
+        self.applied.addresses.extend(
+            desired
+                .iter()
+                .filter(|address| actual.get(&address.addr()) == Some(*address)),
+        );
+        let stale = self
+            .address_keys
+            .iter()
+            .filter_map(|address| actual.get(address))
+            .any(|address| !desired.contains(address));
+        Ok(!stale && self.applied.addresses == desired)
+    }
 }
 
-fn same_route(route: &Route, entry: &Entry) -> bool {
-    route.destination() == entry.route.destination()
-        && route.prefix() == entry.route.prefix()
-        && route.if_index() == entry.route.if_index()
-        && route.if_scope() == entry.route.if_scope()
-        && (route.gateway() == entry.route.gateway()
-            || (entry.route.gateway().is_none() && route.gateway() == entry.local))
+fn interface_addresses(index: u32) -> io::Result<std::collections::BTreeMap<IpAddr, IpNet>> {
+    Ok(getifaddrs::getifaddrs()?
+        .filter(|interface| interface.index == Some(index))
+        .filter_map(|interface| {
+            let address = interface.address.ip_addr()?;
+            let mask = interface.address.netmask()?;
+            let prefix = IpNet::with_netmask(address, mask).ok()?;
+            Some((address, prefix))
+        })
+        .collect())
+}
+
+struct InterfaceRoutes {
+    direct: BTreeSet<IpNet>,
+    managed: Vec<rusttier::ManagedIpRoute>,
+}
+
+impl InterfaceRoutes {
+    fn from_plan(plan: &ManagedIpPlan, addresses: &[IpNet]) -> Self {
+        let managed = plan.installation_routes_for(addresses);
+        let direct = addresses
+            .iter()
+            .filter(|prefix| prefix.addr().is_ipv4() && prefix.prefix_len() < 32)
+            .map(IpNet::trunc)
+            .chain(
+                managed
+                    .iter()
+                    .filter(|route| route.gateway.is_none())
+                    .map(|route| route.target),
+            )
+            .collect();
+        Self { direct, managed }
+    }
+
+    fn prefixes(&self) -> BTreeSet<IpNet> {
+        self.direct
+            .iter()
+            .copied()
+            .chain(self.managed.iter().map(|route| route.target))
+            .collect()
+    }
+}
+
+fn has_interface_route(rows: &[Route], prefix: IpNet, index: u32) -> bool {
+    rows.iter().any(|row| {
+        row.destination() == prefix.network()
+            && row.prefix() == prefix.prefix_len()
+            && row.if_index() == Some(index)
+            && !row.if_scope()
+            && (row.gateway().is_none() || row.gateway().is_some_and(|ip| prefix.contains(&ip)))
+    })
+}
+
+fn gateway_is_on_link(
+    gateway: IpAddr,
+    addresses: &[IpNet],
+    direct: &BTreeSet<IpNet>,
+    rows: &[Route],
+    index: u32,
+) -> bool {
+    (gateway.is_ipv6() && addresses.iter().any(|address| address.contains(&gateway)))
+        || direct
+            .iter()
+            .any(|prefix| prefix.contains(&gateway) && has_interface_route(rows, *prefix, index))
 }
