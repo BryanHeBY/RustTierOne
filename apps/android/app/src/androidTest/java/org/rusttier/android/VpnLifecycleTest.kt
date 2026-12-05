@@ -1,0 +1,65 @@
+// Run the real network-selection and foreground service lifecycle on Android.
+package org.rusttier.android
+
+import android.content.Intent
+import android.net.VpnService
+import android.os.ParcelFileDescriptor
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class VpnLifecycleTest {
+    @Test
+    fun switchesProfilesAndStopsCleanly() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val first = Profile("123456789a000001", "First fixture")
+        val second = Profile("123456789a000002", "Second fixture")
+        val profiles = Profiles(context)
+        profiles.save(first)
+        profiles.save(second)
+        assertEquals(listOf(first, second), Profiles(context).entries.value)
+        val activity = instrumentation.startActivitySync(
+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+
+        try {
+            instrumentation.uiAutomation.executeShellCommand(
+                "appops set ${context.packageName} ACTIVATE_VPN allow",
+            ).let { descriptor ->
+                ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { it.readBytes() }
+            }
+            assertNull(VpnService.prepare(context))
+            RustTierVpnService.start(context, first.id)
+            val initial = withTimeout(30_000) {
+                RustTierVpnService.connection.first { it.profileId == first.id && it.nodeId != null }
+            }
+            assertNotNull(initial.nodeId)
+
+            RustTierVpnService.start(context, second.id)
+            val switched = withTimeout(30_000) {
+                RustTierVpnService.connection.first { it.profileId == second.id && it.nodeId != null }
+            }
+            assertEquals(initial.nodeId, switched.nodeId)
+
+            RustTierVpnService.disconnect(context)
+            withTimeout(15_000) {
+                RustTierVpnService.connection.first { it.status == "DISCONNECTED" }
+            }
+            assertEquals(listOf(first, second), Profiles(context).entries.value)
+        } finally {
+            RustTierVpnService.disconnect(context)
+            profiles.remove(first.id)
+            profiles.remove(second.id)
+            instrumentation.runOnMainSync { activity.finish() }
+        }
+    }
+}

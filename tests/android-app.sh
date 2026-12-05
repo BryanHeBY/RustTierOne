@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Install the debug and test APKs and exercise the real Android service lifecycle.
+set -euo pipefail
+
+sdk=${ANDROID_HOME:?set ANDROID_HOME}
+image='system-images;android-36;google_apis;x86_64'
+avd=rusttier-api36
+"$sdk/cmdline-tools/latest/bin/sdkmanager" "$image" emulator platform-tools < <(yes)
+printf 'no\n' | "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --force --name "$avd" --package "$image"
+sudo chmod g+rw,o+rw /dev/kvm
+export PATH="$sdk/platform-tools:$PATH"
+log=${RUNNER_TEMP:-/tmp}/rusttier-android-emulator.log
+"$sdk/emulator/emulator" -avd "$avd" -no-window -no-audio -no-snapshot -no-boot-anim \
+    -gpu swiftshader_indirect >"$log" 2>&1 &
+emulator_pid=$!
+cleanup() {
+    adb emu kill >/dev/null 2>&1 || kill "$emulator_pid" 2>/dev/null || true
+}
+trap cleanup EXIT
+timeout 150 adb wait-for-device || { cat "$log" >&2; exit 1; }
+for _ in {1..120}; do
+    if [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]; then
+        break
+    fi
+    sleep 1
+done
+[[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]] || { cat "$log" >&2; exit 1; }
+adb shell input keyevent 82
+adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
+adb install -r apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+result=$(adb shell am instrument -w org.rusttier.android.test/androidx.test.runner.AndroidJUnitRunner)
+printf '%s\n' "$result"
+if ! grep -q 'OK (1 test)' <<<"$result"; then
+    adb logcat -d -s AndroidRuntime RustTierOne >&2
+    exit 1
+fi

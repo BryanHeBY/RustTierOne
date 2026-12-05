@@ -1,0 +1,185 @@
+//! Transfer TUN ownership and lifecycle signals between Rust and VpnService.
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::io;
+use std::os::fd::RawFd;
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+use jni::objects::{GlobalRef, JObject, JString, JValue};
+use jni::sys::{jint, jlong, jstring};
+use jni::{JNIEnv, JavaVM};
+use tokio::sync::watch;
+use tun_rs::AsyncDevice;
+
+use super::session::{self, Policy};
+
+struct Controls {
+    active: watch::Sender<bool>,
+    network: watch::Sender<()>,
+    started: bool,
+}
+
+static NEXT: AtomicI64 = AtomicI64::new(1);
+static SESSIONS: LazyLock<Mutex<HashMap<jlong, Controls>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(super) struct Host {
+    vm: JavaVM,
+    service: GlobalRef,
+}
+
+impl Host {
+    fn call<T>(
+        &self,
+        use_host: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> jni::errors::Result<T>,
+    ) -> io::Result<T> {
+        let mut env = self.vm.attach_current_thread().map_err(io::Error::other)?;
+        let result = env.with_local_frame(8, |env| use_host(env, self.service.as_obj()));
+        // Turn callback failures into Rust errors without leaving a pending
+        // Java exception on this long-lived JNI call.
+        if env.exception_check().unwrap_or(false) {
+            env.exception_clear().map_err(io::Error::other)?;
+        }
+        result.map_err(io::Error::other)
+    }
+
+    pub(super) fn protect(&self, fd: RawFd) -> io::Result<()> {
+        let ok = self.call(|env, service| {
+            env.call_method(service, "protectSocket", "(I)Z", &[JValue::Int(fd)])?
+                .z()
+        })?;
+        if !ok {
+            return Err(io::Error::other(
+                "could not protect the RustTier transport socket",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn establish(&self, plan: &str) -> io::Result<AsyncDevice> {
+        let fd = self.call(|env, service| {
+            let plan = env.new_string(plan)?;
+            env.call_method(
+                service,
+                "establishTunnel",
+                "(Ljava/lang/String;)I",
+                &[JValue::Object(plan.as_ref())],
+            )?
+            .i()
+        })?;
+        if fd < 0 {
+            return Err(io::Error::other("VpnService could not establish the TUN"));
+        }
+        // SAFETY: Kotlin detached a live, nonblocking Android VpnService
+        // descriptor and permanently transferred ownership to this call.
+        unsafe { AsyncDevice::from_fd(fd) }
+    }
+
+    pub(super) fn publish(&self, status: &str) -> io::Result<()> {
+        self.call(|env, service| {
+            let status = env.new_string(status)?;
+            env.call_method(
+                service,
+                "publishStatus",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(status.as_ref())],
+            )?
+            .v()
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_create(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+) -> jlong {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    SESSIONS.lock().unwrap().insert(
+        id,
+        Controls {
+            active: watch::Sender::new(true),
+            network: watch::Sender::new(()),
+            started: false,
+        },
+    );
+    id
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_refresh(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    id: jlong,
+) {
+    if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
+        controls.network.send_replace(());
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_stop(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    id: jlong,
+) {
+    if let Some(controls) = SESSIONS.lock().unwrap().remove(&id) {
+        controls.active.send_replace(false);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_run(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    id: jlong,
+    service: JObject<'_>,
+    home: JString<'_>,
+    network: JString<'_>,
+    policy: jint,
+) -> jstring {
+    let (active, network_changes) = {
+        let mut sessions = SESSIONS.lock().unwrap();
+        let Some(controls) = sessions.get_mut(&id).filter(|controls| !controls.started) else {
+            return std::ptr::null_mut();
+        };
+        controls.started = true;
+        (controls.active.subscribe(), controls.network.subscribe())
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> Result<(), Box<dyn Error>> {
+            let home: String = env.get_string(&home)?.into();
+            let network: String = env.get_string(&network)?.into();
+            if network.len() != 16 || !network.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("invalid network ID".into());
+            }
+            let network = u64::from_str_radix(&network, 16)?;
+            let host = Host {
+                vm: env.get_java_vm()?,
+                service: env.new_global_ref(service)?,
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(session::run(
+                    host,
+                    Path::new(&home),
+                    network,
+                    Policy::from_flags(policy),
+                    active,
+                    network_changes,
+                ))
+        },
+    ));
+    SESSIONS.lock().unwrap().remove(&id);
+    let error = match result {
+        Ok(Ok(())) => return std::ptr::null_mut(),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "RustTier VPN stopped unexpectedly".to_owned(),
+    };
+    env.new_string(error)
+        .map_or(std::ptr::null_mut(), JString::into_raw)
+}

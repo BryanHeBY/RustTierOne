@@ -1,2 +1,5 @@
 /target/
 /tests/__pycache__/
+/apps/android/.gradle/
+/apps/android/**/build/
+/apps/android/local.properties

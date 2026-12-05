@@ -2,7 +2,7 @@
   <img src="docs/assets/rusttierone.svg" width="104" height="104" alt="RustTierOne icon">
 </p>
 <h1 align="center">RustTierOne</h1>
-<p align="center">A ZeroTier-compatible client for Linux and Windows, with an embeddable Rust SDK.</p>
+<p align="center">A ZeroTier-compatible client with an embeddable Rust SDK.</p>
 <p align="center"><a href="README.zh-CN.md">简体中文</a></p>
 
 RustTierOne combines a Tokio-based Rust host with the protocol core from [ZeroTier One 1.16.2](vendor/zerotier-one/UPSTREAM.md). Run it as a standalone client, or embed it and supply your own transport, state storage, and packet I/O.
@@ -56,6 +56,7 @@ For a private network, authorize the node address printed by `info` in the netwo
 | [Linux daemon and CLI](docs/daemon.md) | Configuration, CLI and HTTP API, routing, DNS, identity storage, and migration. |
 | [Windows client and SDK](docs/windows.md) | MSI, service, desktop tray, CLI, Wintun, and TAP. |
 | [Apple SDK and utun client](docs/apple.md) | macOS ARM64 foreground client and iOS device and Simulator SDK builds. |
+| [Android app](docs/android.md) | Android ARM64 APK, network profiles, and VPN service integration. |
 | [Architecture](docs/architecture.md) | Data plane, control plane, and the Rust/native split. |
 | [Embedding](docs/embedding.md) | Host-owned UDP and storage, frame and IP ports, and shared TUN integration. |
 | [Cross-compilation](docs/cross-compilation.md) | Linux cross targets, Android SDK builds, and QEMU/Bionic notes. |

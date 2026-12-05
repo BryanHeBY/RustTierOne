@@ -272,7 +272,7 @@ jobs:
   android:
     name: Android ${{ matrix.arch }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -311,7 +311,7 @@ jobs:
           key: android-ndk-28.2-${{ matrix.arch }}
           save-if: ${{ github.event_name == 'push' }}
       - name: Lint the Android SDK
-        run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target "$RUST_TARGET" -- -D warnings
+        run: cargo clippy --locked -p rusttier-sys -p rusttier -p rusttier-android --lib --tests --all-features --target "$RUST_TARGET" -- -D warnings
       - name: Run SDK tests with Android Bionic
         env:
           RUNTIME_ARCH: ${{ matrix.arch }}
@@ -327,6 +327,24 @@ jobs:
             args+=(--runner "$QEMU")
           fi
           python3 tests/android-bionic.py "${args[@]}"
+      - name: Build the Android app
+        env:
+          APP_ABI: ${{ matrix.arch == 'arm64' && 'arm64-v8a' || 'x86_64' }}
+        run: |
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" < <(yes)
+          sh apps/android/build-native.sh "$APP_ABI"
+          apps/android/gradlew -p apps/android --no-daemon "-PrusttierAbi=$APP_ABI" :app:assembleDebug :app:assembleDebugAndroidTest
+          unzip -Z1 apps/android/app/build/outputs/apk/debug/app-debug.apk | grep -Fx "lib/$APP_ABI/librusttier_android.so"
+      - name: Verify VPN lifecycle on the emulator
+        if: matrix.arch == 'x86_64'
+        run: bash tests/android-app.sh
+      - name: Upload the ARM64 Android development APK
+        if: matrix.arch == 'arm64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rusttier-one-android-arm64-apk
+          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
 
   windows:
     name: Windows x64 MSVC
