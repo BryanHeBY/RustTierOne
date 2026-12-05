@@ -15,6 +15,9 @@
     <Property Id="INSTALLEDRUSTTIERADAPTER">
       <RegistrySearch Root="HKLM" Key="Software\RustTierOne" Name="Adapter" Type="raw" />
     </Property>
+    <Property Id="INSTALLEDRUSTTIERSTART" Secure="yes">
+      <RegistrySearch Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\RustTierOneService" Name="Start" Type="raw" />
+    </Property>
     <SetProperty Id="RUSTTIERADAPTER" Action="UsePreviousAdapter"
                  Value="[INSTALLEDRUSTTIERADAPTER]" After="AppSearch"
                  Condition="NOT RUSTTIERADAPTER AND INSTALLEDRUSTTIERADAPTER" />
@@ -26,6 +29,23 @@
     <ui:WixUI Id="WixUI_FeatureTree" />
     <UIRef Id="WixUI_ErrorProgressText" />
 
+    <!-- Restore SCM policy after registration and before starting the service. -->
+    <CustomAction Id="RestoreManualStartup" FileRef="CliExe" ExeCommand="service disable"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RestoreDisabledStartup" Directory="SystemFolder"
+                  ExeCommand='&quot;[SystemFolder]sc.exe&quot; config RustTierOneService start= disabled'
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="StartInstalledService" FileRef="CliExe" ExeCommand="service start"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="RestoreManualStartup" After="InstallServices"
+              Condition='$Daemon = 3 AND INSTALLEDRUSTTIERSTART = "#3"' />
+      <Custom Action="RestoreDisabledStartup" After="RestoreManualStartup"
+              Condition='$Daemon = 3 AND INSTALLEDRUSTTIERSTART = "#4"' />
+      <Custom Action="StartInstalledService" After="RestoreDisabledStartup"
+              Condition='$Daemon = 3 AND INSTALLEDRUSTTIERSTART &lt;&gt; "#4"' />
+    </InstallExecuteSequence>
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="RustTierOne">
         <Component Id="Daemon" Guid="*">
@@ -35,7 +55,7 @@
                           Type="ownProcess" Start="auto" ErrorControl="normal"
                           Arguments="--service --adapter [RUSTTIERADAPTER]" />
           <ServiceControl Id="ControlRustTierService" Name="RustTierOneService"
-                          Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+                          Stop="both" Remove="uninstall" Wait="yes" />
           <fire:FirewallException Id="RustTierUnderlay" Name="RustTierOne UDP"
                                   File="DaemonExe" Protocol="udp" Scope="any" />
           <Environment Id="RustTierPath" Name="PATH" Action="set" Part="last"
@@ -44,7 +64,7 @@
                          Type="string" Value="[RUSTTIERADAPTER]" />
         </Component>
         <Component Id="Cli" Guid="*">
-          <File Source="$(var.Binaries)\rusttier-cli.exe" KeyPath="yes" />
+          <File Id="CliExe" Source="$(var.Binaries)\rusttier-cli.exe" KeyPath="yes" />
         </Component>
         <Component Id="IdentityTool" Guid="*">
           <File Source="$(var.Binaries)\rusttier-idtool.exe" KeyPath="yes" />

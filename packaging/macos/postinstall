@@ -3,7 +3,8 @@
 set -eu
 
 [ "$3" = "/" ] || exit 0
-label=system/org.rusttier.one
-
-/bin/launchctl enable "$label"
-/usr/local/bin/rusttier-cli service restart
+cli=/usr/local/bin/rusttier-cli
+startup=$("$cli" service startup)
+if [ "$startup" = automatic ]; then
+    "$cli" service restart
+fi

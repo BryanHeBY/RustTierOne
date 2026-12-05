@@ -9,6 +9,7 @@ uninstall=/Library/PrivilegedHelperTools/org.rusttier.one.uninstall
 state='/Library/Application Support/RustTierOne'
 cleanup() {
     if [ -x "$uninstall" ]; then
+        sudo -n /bin/launchctl enable system/org.rusttier.one || true
         sudo -n "$uninstall" || true
     fi
     rm -rf -- "$work"
@@ -51,6 +52,7 @@ await_interface() {
 
 sh packaging/macos/build.sh "$bin" 0.1.0 "$work/first.pkg"
 sh packaging/macos/build.sh "$bin" 0.1.1 "$work/upgrade.pkg"
+sh packaging/macos/build.sh "$bin" 0.1.2 "$work/disabled-upgrade.pkg"
 sudo -n /usr/sbin/installer -pkg "$work/first.pkg" -target /
 /usr/bin/codesign --verify /Applications/RustTierOne.app
 test -x /Applications/RustTierOne.app/Contents/MacOS/RustTierOne
@@ -60,7 +62,7 @@ sudo -n "$cli" join "$network"
 /sbin/ifconfig "$(await_interface)" | grep -F 'inet6 fc'
 curl -fsS --unix-socket /var/run/rusttier-one/management.sock http://localhost/status |
     jq -e --arg address "$node" '.address == $address'
-sudo -n "$cli" --json service status | jq -e '.status == "running"'
+sudo -n "$cli" --json service status | jq -e '.status == "running" and .startup == "automatic"'
 sudo -n "$cli" service restart
 test "$(await_node)" = "$node"
 sudo -n /usr/sbin/installer -pkg "$work/upgrade.pkg" -target /
@@ -70,7 +72,11 @@ sudo -n "$cli" leave "$network"
 /usr/sbin/pkgutil --pkg-info-plist org.rusttier.one |
     /usr/bin/plutil -extract pkg-version raw - | /usr/bin/grep -Fx '0.1.1'
 sudo -n "$cli" service stop
-sudo -n "$cli" --json service status | jq -e '.status == "stopped"'
+sudo -n "$cli" --json service status | jq -e '.status == "stopped" and .startup == "automatic"'
+sudo -n /bin/launchctl disable system/org.rusttier.one
+sudo -n /usr/sbin/installer -pkg "$work/disabled-upgrade.pkg" -target /
+sudo -n "$cli" --json service status | jq -e '.status == "stopped" and .startup == "disabled"'
+sudo -n /bin/launchctl enable system/org.rusttier.one
 sudo -n "$cli" service start
 test "$(await_node)" = "$node"
 sudo -n "$uninstall"

@@ -115,9 +115,12 @@ try {
     if ((Get-Content -Raw $public) -notmatch "^$expected" -or !(Test-Path $secret)) { throw 'The source identity was disturbed' }
     $node = $expected
 
+    & $cli service disable | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not select manual startup before upgrading' }
     Invoke-Installer '/i' $upgrade 'ADDLOCAL=Client,DesktopFeature'
     $active = $upgrade
     if ((Get-RustTierNodeId) -ne $node) { throw 'The MSI upgrade changed node identity' }
+    if ((Get-Service -Name $service).StartType -ne 'Manual') { throw 'The upgrade reset the administrator startup policy' }
     if (!(Test-Path $desktop)) { throw 'The MSI upgrade did not install the requested desktop UI' }
     foreach ($shortcut in $shortcuts) {
         if (!(Test-Path -LiteralPath $shortcut)) { throw "Missing desktop shortcut: $shortcut" }
