@@ -1,4 +1,4 @@
-//! Exercise a Windows Wintun client against a pristine ZeroTier core and signed controller.
+//! Exercise Windows Wintun and Ethernet TAP against an upstream core and signed controller.
 
 #![cfg(windows)]
 
@@ -7,10 +7,11 @@ mod overlay_peer;
 
 use std::io;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use overlay_peer::{OverlayPeer, assigned_sockets, echo, probe_dual_stack, required_path};
-use rusttier_windows::{TunPolicy, serve_managed_tun};
+use rusttier_windows::{TunPolicy, serve_ethernet_tap, serve_managed_tun};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
@@ -25,14 +26,19 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
 #[tokio::test]
 #[ignore = "requires Administrator, the official Wintun DLL, and the pristine 1.16.2 fixture"]
 async fn exchanges_dual_stack_udp_and_withdraws_routes_on_leave() {
-    let dll = required_path("RUSTTIER_TEST_WINTUN_DLL");
+    exercise_adapter(Some(required_path("RUSTTIER_TEST_WINTUN_DLL"))).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Administrator, signed TAP-Windows6, and the pristine 1.16.2 fixture"]
+async fn exchanges_dual_stack_ethernet_and_withdraws_routes_on_leave() {
+    exercise_adapter(None).await;
+}
+
+async fn exercise_adapter(wintun: Option<PathBuf>) {
     let fixture = OverlayPeer::start().await;
     let network = fixture.network;
     let handle = fixture.runtime.handle();
-    let port = handle
-        .ip_port_with_local_addresses(network, Vec::new())
-        .await
-        .unwrap();
     let enabled = TunPolicy {
         allow_managed: true,
         allow_global: true,
@@ -41,8 +47,19 @@ async fn exchanges_dual_stack_udp_and_withdraws_routes_on_leave() {
     };
     let (policy, updates) = watch::channel(enabled.clone());
     let (publish, mut status) = watch::channel(None);
-    let mut tunnel =
-        tokio::spawn(async move { serve_managed_tun(port, &dll, updates, publish).await });
+    let node = handle.clone();
+    let mut tunnel = tokio::spawn(async move {
+        if let Some(dll) = wintun {
+            let port = node
+                .ip_port_with_local_addresses(network, Vec::new())
+                .await
+                .unwrap();
+            serve_managed_tun(port, &dll, updates, publish).await
+        } else {
+            let port = node.frame_port(network).await.unwrap();
+            serve_ethernet_tap(port, updates, publish).await
+        }
+    });
 
     let (ipv4, ipv6) = tokio::select! {
         result = &mut tunnel => panic!("Wintun task exited before creating the interface: {result:?}"),

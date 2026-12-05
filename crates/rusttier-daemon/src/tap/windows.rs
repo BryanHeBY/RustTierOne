@@ -3,17 +3,63 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use ipnet::IpNet;
-use rusttier::{NetworkStatus, NodeHandle};
-use rusttier_windows::{DnsRule, InterfaceState, TunPolicy, serve_managed_tun};
+use rusttier::{FramePort, IpPort, NetworkConfig, NetworkStatus, NodeHandle, RuntimeError};
+use rusttier_windows::{DnsRule, InterfaceState, TunPolicy, serve_ethernet_tap, serve_managed_tun};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::policy::{NetworkPolicies, NetworkPolicy};
+
+pub enum Backend {
+    Wintun(PathBuf),
+    Tap,
+}
+
+enum NetworkPort {
+    Ip(IpPort),
+    Ethernet(FramePort),
+}
+
+impl Backend {
+    async fn open(&self, node: &NodeHandle, network: u64) -> Result<NetworkPort, RuntimeError> {
+        match self {
+            Self::Wintun(_) => node
+                .ip_port_with_local_addresses(network, Vec::new())
+                .await
+                .map(NetworkPort::Ip),
+            Self::Tap => node.frame_port(network).await.map(NetworkPort::Ethernet),
+        }
+    }
+}
+
+impl NetworkPort {
+    fn configuration(&self) -> watch::Receiver<Option<NetworkConfig>> {
+        match self {
+            Self::Ip(port) => port.configuration(),
+            Self::Ethernet(port) => port.configuration(),
+        }
+    }
+
+    async fn serve(
+        self,
+        backend: &Backend,
+        policy: watch::Receiver<TunPolicy>,
+        status: watch::Sender<Option<InterfaceState>>,
+    ) -> io::Result<()> {
+        match (self, backend) {
+            (Self::Ip(port), Backend::Wintun(dll)) => {
+                serve_managed_tun(port, dll, policy, status).await
+            }
+            (Self::Ethernet(port), Backend::Tap) => serve_ethernet_tap(port, policy, status).await,
+            _ => unreachable!("port was opened for this backend"),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TapState {
@@ -72,13 +118,13 @@ pub async fn run(
     node: NodeHandle,
     states: TapStates,
     policies: NetworkPolicies,
-    dll: PathBuf,
+    backend: Backend,
     mut stop: oneshot::Receiver<()>,
 ) {
     let mut membership = node.memberships();
     let mut tasks = JoinSet::new();
     let mut handles: HashMap<u64, AbortHandle> = HashMap::new();
-    let dll = Arc::new(dll);
+    let backend = Arc::new(backend);
     let (availability, online) = watch::channel(false);
     let mut poll = tokio::time::interval(Duration::from_secs(1));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -108,7 +154,7 @@ pub async fn run(
                     states.clone(),
                     policies.clone(),
                     (status, online.clone()),
-                    Arc::clone(&dll),
+                    Arc::clone(&backend),
                 ))
             });
         }
@@ -144,7 +190,7 @@ async fn serve_network(
     states: TapStates,
     policies: NetworkPolicies,
     (status, mut online): (watch::Sender<Option<InterfaceState>>, watch::Receiver<bool>),
-    dll: Arc<PathBuf>,
+    backend: Arc<Backend>,
 ) {
     let mut membership = node.memberships();
     let mut policy = policies.subscribe(network);
@@ -153,7 +199,7 @@ async fn serve_network(
         *online.borrow_and_update(),
     ));
     while membership.has_changed().is_ok() && membership.borrow_and_update().contains(&network) {
-        let result = match node.ip_port_with_local_addresses(network, Vec::new()).await {
+        let result = match backend.open(&node, network).await {
             Ok(port) => {
                 let mut network_config = port.configuration();
                 let mut adapter = status.subscribe();
@@ -161,8 +207,7 @@ async fn serve_network(
                 let mut dns_error = None;
                 let mut dns_retry = tokio::time::interval(Duration::from_secs(5));
                 dns_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let tunnel =
-                    serve_managed_tun(port, Path::new(&*dll), changes.clone(), status.clone());
+                let tunnel = port.serve(&backend, changes.clone(), status.clone());
                 tokio::pin!(tunnel);
                 loop {
                     let settings_now = policy.borrow_and_update().clone();

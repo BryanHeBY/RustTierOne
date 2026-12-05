@@ -108,8 +108,17 @@ pub(super) async fn run(
         .into());
     }
     #[cfg(windows)]
-    let wintun = if options.headless {
+    let windows_adapter = if options.headless {
         None
+    } else if matches!(options.adapter, crate::WindowsAdapter::Tap) {
+        if options.wintun_dll.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--wintun-dll requires the Wintun adapter",
+            )
+            .into());
+        }
+        Some(tap::Backend::Tap)
     } else {
         let dll = match &options.wintun_dll {
             Some(path) => path.clone(),
@@ -128,7 +137,7 @@ pub(super) async fn run(
             )
             .into());
         }
-        Some(dll)
+        Some(tap::Backend::Wintun(dll))
     };
     #[cfg(target_os = "linux")]
     let tap_workers = (!options.headless)
@@ -267,8 +276,8 @@ pub(super) async fn run(
             .spawn(tap::run(runtime.handle(), taps, policies, workers.queues))
     });
     #[cfg(windows)]
-    let (stop_adapters, tap_task) = match wintun {
-        Some(dll) => {
+    let (stop_adapters, tap_task) = match windows_adapter {
+        Some(backend) => {
             let (stop, stopped) = oneshot::channel();
             (
                 Some(stop),
@@ -276,7 +285,7 @@ pub(super) async fn run(
                     runtime.handle(),
                     taps,
                     policies,
-                    dll,
+                    backend,
                     stopped,
                 ))),
             )

@@ -53,14 +53,14 @@ impl IpHeader {
     }
 }
 
-pub(super) fn resolution_group(ip: IpAddr) -> (Mac, u32) {
+pub(crate) fn resolution_group(ip: IpAddr) -> (Mac, u32) {
     match ip {
         IpAddr::V4(ip) => (BROADCAST, u32::from(ip)),
         IpAddr::V6(ip) => (ipv6_multicast(solicited_node(ip)), 0),
     }
 }
 
-pub(super) fn multicast_mac(ip: IpAddr) -> Option<Mac> {
+pub(crate) fn multicast_mac(ip: IpAddr) -> Option<Mac> {
     match ip {
         IpAddr::V4(ip) if ip.is_multicast() => {
             let [_, b, c, d] = ip.octets();

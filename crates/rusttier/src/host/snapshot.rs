@@ -257,6 +257,19 @@ pub struct MulticastSubscription {
     pub adi: u32,
 }
 
+impl MulticastSubscription {
+    /// The ARP or neighbor-discovery group for a local unicast address.
+    pub fn address_resolution(address: IpAddr) -> Self {
+        let (mac, adi) = crate::ip::resolution_group(address);
+        Self { mac, adi }
+    }
+
+    /// The Ethernet group corresponding to an IP multicast address.
+    pub fn ip_multicast(address: IpAddr) -> Option<Self> {
+        crate::ip::multicast_mac(address).map(|mac| Self { mac, adi: 0 })
+    }
+}
+
 /// Authentication data supplied by the network controller.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkSso {

@@ -45,6 +45,13 @@ use rusttier::{DirectoryStateStore, StateKey, StateStore};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
+#[cfg(windows)]
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum WindowsAdapter {
+    Wintun,
+    Tap,
+}
+
 #[derive(Parser)]
 #[command(
     name = "rusttier-one",
@@ -93,6 +100,10 @@ struct Options {
     #[cfg(windows)]
     #[arg(long)]
     service: bool,
+    /// Windows virtual adapter. TAP requires a signed TAP-Windows6 driver.
+    #[cfg(windows)]
+    #[arg(long, value_enum, default_value = "wintun")]
+    adapter: WindowsAdapter,
     /// Use this Wintun DLL. By default the daemon loads wintun.dll beside the executable.
     #[cfg(windows)]
     #[arg(long)]

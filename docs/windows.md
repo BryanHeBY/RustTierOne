@@ -13,6 +13,8 @@ cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-id
 
 Use `rusttier-cli.exe info`, `join <network-id>`, `listnetworks`, and `leave <network-id>` to manage the running node. The daemon gives each authorized network its own Wintun adapter. If `wintun.dll` is beside the executable, omit `--wintun-dll`. Use `--headless` to run the same management service without virtual interfaces. The Windows Service Control Manager uses the service name `RustTierOneService` and the `rusttier-one.exe --service` entry point.
 
+To expose raw Ethernet frames to Windows, install the signed x64 TAP-Windows6 driver and launch `rusttier-one.exe --adapter tap`. This mode uses TAP-Windows6's `tap0901` driver and reports the virtual Ethernet interface in `listnetworks`. [TAP-Windows6 driver](https://github.com/OpenVPN/tap-windows6)
+
 ## Embed a single network
 
 From the repository root, build the client and start it from an elevated PowerShell. Replace the DLL path and network ID with your values.

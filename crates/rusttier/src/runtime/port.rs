@@ -37,6 +37,30 @@ pub struct OwnedFrame {
 }
 
 impl OwnedFrame {
+    /// Number of bytes in a raw Ethernet frame's base header.
+    pub const ETHERNET_HEADER_LEN: usize = 14;
+
+    /// Read a raw Ethernet frame, keeping any inline VLAN tag in the wire bytes.
+    pub fn from_ethernet_bytes(bytes: &[u8]) -> Option<Self> {
+        let (header, payload) = bytes.split_first_chunk::<{ Self::ETHERNET_HEADER_LEN }>()?;
+        Some(Self {
+            destination: header[..6].try_into().unwrap(),
+            source: header[6..12].try_into().unwrap(),
+            ether_type: u16::from_be_bytes([header[12], header[13]]),
+            vlan_id: 0,
+            payload: payload.to_vec(),
+        })
+    }
+
+    /// Write the base Ethernet header, preserving the original byte order.
+    pub fn ethernet_header(&self) -> [u8; Self::ETHERNET_HEADER_LEN] {
+        let mut header = [0; Self::ETHERNET_HEADER_LEN];
+        header[..6].copy_from_slice(&self.destination);
+        header[6..12].copy_from_slice(&self.source);
+        header[12..].copy_from_slice(&self.ether_type.to_be_bytes());
+        header
+    }
+
     fn from_borrowed(frame: EthernetFrame<'_>) -> Self {
         Self {
             source: frame.source,

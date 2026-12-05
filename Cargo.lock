@@ -2465,13 +2465,12 @@ dependencies = [
  "getifaddrs",
  "http-body-util",
  "hyper",
- "hyper-util",
  "libc",
+ "rusttier-management-client",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2563,6 +2562,19 @@ dependencies = [
  "tempfile",
  "tokio",
  "tun-rs",
+]
+
+[[package]]
+name = "rusttier-management-client"
+version = "0.1.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

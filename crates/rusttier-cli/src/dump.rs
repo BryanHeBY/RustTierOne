@@ -12,10 +12,9 @@ use getifaddrs::{AddressFamily, InterfaceFlags, Interfaces};
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use crate::{
-    client::{ManagementClient, read_text_file},
-    output::write_connection_failure,
-};
+use rusttier_management_client::{ManagementClient, read_text_file};
+
+use crate::output::write_connection_failure;
 
 pub(super) async fn export(
     client: &ManagementClient,

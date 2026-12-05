@@ -4,17 +4,10 @@ use std::io;
 
 use rusttier::{FrameSender, OwnedFrame, RuntimeError};
 
-pub(super) const HEADER_LEN: usize = 14;
+pub(super) const HEADER_LEN: usize = OwnedFrame::ETHERNET_HEADER_LEN;
 
 pub(super) fn decode_frame(bytes: &[u8]) -> Option<OwnedFrame> {
-    let (header, payload) = bytes.split_first_chunk::<HEADER_LEN>()?;
-    Some(OwnedFrame {
-        destination: header[..6].try_into().unwrap(),
-        source: header[6..12].try_into().unwrap(),
-        ether_type: u16::from_be_bytes([header[12], header[13]]),
-        vlan_id: 0,
-        payload: payload.to_vec(),
-    })
+    OwnedFrame::from_ethernet_bytes(bytes)
 }
 
 pub(super) async fn forward_frame(sender: &FrameSender, frame: OwnedFrame) -> io::Result<()> {
@@ -26,11 +19,7 @@ pub(super) async fn forward_frame(sender: &FrameSender, frame: OwnedFrame) -> io
 }
 
 pub(super) fn ethernet_header(frame: &OwnedFrame) -> [u8; HEADER_LEN] {
-    let mut header = [0; HEADER_LEN];
-    header[..6].copy_from_slice(&frame.destination);
-    header[6..12].copy_from_slice(&frame.source);
-    header[12..].copy_from_slice(&frame.ether_type.to_be_bytes());
-    header
+    frame.ethernet_header()
 }
 
 #[cfg(test)]

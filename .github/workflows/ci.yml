@@ -281,7 +281,7 @@ jobs:
       - name: Build the foreground client
         run: cargo build --locked -p rusttier-windows --example wintun-client
       - name: Test the daemon, management and identity tools
-        run: cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-idtool --all-features
+        run: cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-idtool --all-features
       - name: Validate a headless Windows service with the real CLI
         shell: pwsh
         run: |
@@ -325,7 +325,24 @@ jobs:
           "RUSTTIER_TEST_WINTUN_DLL=$dll" >> $env:GITHUB_ENV
           "RUSTTIER_TEST_ZT_PEER=$peer" >> $env:GITHUB_ENV
       - name: Exchange dual-stack packets over a real Wintun adapter
-        run: cargo test --locked -p rusttier-windows --test wintun -- --ignored --nocapture --test-threads=1
+        run: cargo test --locked -p rusttier-windows --test wintun exchanges_dual_stack_udp -- --ignored --nocapture --test-threads=1
+      - name: Install the signed TAP-Windows6 driver on the runner
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'OpenVPN-2.6.22-I001-amd64.msi'
+          Invoke-WebRequest -Uri 'https://build.openvpn.net/downloads/releases/OpenVPN-2.6.22-I001-amd64.msi' -OutFile $archive
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant() -ne '1e1bb9a712990d1b2b961de7e8df3384964e4fb6f6776a100840f0d9a82ed507') {
+            throw 'TAP driver installer digest mismatch'
+          }
+          $log = Join-Path $env:RUNNER_TEMP 'rusttier-test-tap-install.log'
+          $arguments = '/i "{0}" /qn /norestart ADDLOCAL=Drivers,Drivers.TAPWindows6 /L*v "{1}"' -f $archive, $log
+          $setup = Start-Process -FilePath msiexec.exe -ArgumentList $arguments -PassThru -Wait
+          if ($setup.ExitCode -notin @(0, 3010)) {
+            Get-Content $log -Tail 100
+            throw "TAP driver installation exited with $($setup.ExitCode)"
+          }
+      - name: Exchange dual-stack Ethernet frames over a Windows TAP adapter
+        run: cargo test --locked -p rusttier-windows --test wintun exchanges_dual_stack_ethernet -- --ignored --nocapture --test-threads=1
       - name: Validate Windows default routes and DNS rule ownership
         run: cargo test --locked -p rusttier-windows --lib -- --include-ignored --test-threads=1
       - name: Lint the Windows SDK and tools
@@ -333,4 +350,4 @@ jobs:
         run: |
           cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --locked -p rusttier-windows -p rusttier-daemon -p rusttier-cli -p rusttier-idtool --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p rusttier-windows -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-idtool --all-targets --all-features -- -D warnings

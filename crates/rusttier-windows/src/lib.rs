@@ -6,17 +6,21 @@
 mod device;
 mod dns;
 pub mod socket;
+mod tap;
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use rusttier::{AddressPrefix, IpPort, ManagedIpPlan, ManagedIpRoute, ManagedIpSchedule};
+use rusttier::{
+    AddressPrefix, IpPort, ManagedIpPlan, ManagedIpRoute, ManagedIpSchedule, NetworkConfig,
+};
 use tokio::{select, sync::watch};
 
 use device::Adapter;
 pub use dns::DnsRule;
+pub use tap::serve_ethernet_tap;
 
 /// Host policy for the controller's IP configuration on a virtual interface.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,6 +43,22 @@ impl TunPolicy {
                     .allowed_prefixes
                     .iter()
                     .any(|prefix| prefix.contains(&network)))
+    }
+
+    fn plan(&self, config: &NetworkConfig) -> Option<ManagedIpPlan> {
+        let mut plan = ManagedIpPlan::from_config_with_default_routes(
+            config,
+            self.allow_global,
+            self.allow_default,
+        )?;
+        plan.addresses.retain(|address| self.permits(*address));
+        plan.routes.retain(|route| self.permits(route.target));
+        plan.routes = plan
+            .routes
+            .into_iter()
+            .flat_map(split_default_route)
+            .collect();
+        Some(plan)
     }
 }
 
@@ -112,21 +132,10 @@ pub async fn serve_managed_tun(
     loop {
         let plan = {
             let policy = policy.borrow_and_update();
-            config.borrow_and_update().as_ref().and_then(|config| {
-                let mut plan = ManagedIpPlan::from_config_with_default_routes(
-                    config,
-                    policy.allow_global,
-                    policy.allow_default,
-                )?;
-                plan.addresses.retain(|address| policy.permits(*address));
-                plan.routes.retain(|route| policy.permits(route.target));
-                plan.routes = plan
-                    .routes
-                    .into_iter()
-                    .flat_map(split_default_route)
-                    .collect();
-                Some(plan)
-            })
+            config
+                .borrow_and_update()
+                .as_ref()
+                .and_then(|config| policy.plan(config))
         };
         if schedule.should_apply(&plan) {
             let desired_addresses = plan

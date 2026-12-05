@@ -1,4 +1,12 @@
-//! Discovers daemon credentials and sends bounded management API requests.
+//! Discover daemon credentials and send bounded requests to the RustTier management API.
+
+#![warn(missing_docs)]
+
+mod state_dir;
+#[cfg(windows)]
+mod windows;
+
+pub use state_dir::default_state_dir;
 
 use std::error::Error;
 use std::fs::OpenOptions;
@@ -27,13 +35,15 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PORT_FILE_BYTES: u64 = 64;
 const MAX_TOKEN_FILE_BYTES: u64 = 4096;
 
-pub(super) struct ManagementClient {
+/// Connect to a running RustTier service over its management HTTP interface.
+pub struct ManagementClient {
     address: SocketAddr,
     auth: HeaderValue,
 }
 
 impl ManagementClient {
-    pub(super) fn from_credentials(
+    /// Read the service discovery files unless an explicit port or token was provided.
+    pub fn from_credentials(
         host: IpAddr,
         state_dir: &Path,
         port: Option<NonZeroU16>,
@@ -46,7 +56,8 @@ impl ManagementClient {
         })
     }
 
-    pub(super) fn request(
+    /// Build an authenticated API request for this service.
+    pub fn request(
         &self,
         method: Method,
         endpoint: &str,
@@ -64,7 +75,8 @@ impl ManagementClient {
     }
 
     // The pinned CLI uses status 0 and a short message when no HTTP response is available.
-    pub(super) async fn request_legacy(&self, request: Request<Full<Bytes>>) -> (u16, Bytes) {
+    /// Send a request using the status codes and error text expected by the CLI.
+    pub async fn request_legacy(&self, request: Request<Full<Bytes>>) -> (u16, Bytes) {
         let mutating = !request.method().is_safe();
         let response = match self.response(request).await {
             Ok(response) => response,
@@ -120,7 +132,8 @@ impl ManagementClient {
         Ok(sender.send_request(request).await?)
     }
 
-    pub(super) async fn request_success(
+    /// Send a request and return its bounded body if the service reports success.
+    pub async fn request_success(
         &self,
         request: Request<Full<Bytes>>,
     ) -> Result<Bytes, Box<dyn Error>> {
@@ -265,7 +278,8 @@ fn read_auth_token(path: &Path) -> Result<Option<HeaderValue>, Box<dyn Error>> {
     Ok(Some(token))
 }
 
-pub(super) fn read_text_file(path: &Path, limit: u64) -> io::Result<String> {
+/// Read UTF-8 configuration from a regular file, bounded by `limit` bytes.
+pub fn read_text_file(path: &Path, limit: u64) -> io::Result<String> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

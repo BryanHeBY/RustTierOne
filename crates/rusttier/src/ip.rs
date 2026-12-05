@@ -2,6 +2,7 @@
 
 mod adapter;
 mod neighbor;
+pub(crate) use neighbor::{multicast_mac, resolution_group};
 
 use std::collections::BTreeSet;
 use std::io;
@@ -13,7 +14,7 @@ use tokio::task::JoinHandle;
 
 use crate::runtime::{AuthorizedPacket, PacketDelivery, PortToken, ip_mtu_allows};
 use crate::{AddressPrefix, FramePort, NetworkConfig, RuntimeError};
-use neighbor::{link_local, multicast_mac};
+use neighbor::link_local;
 
 const QUEUE_CAPACITY: usize = 64;
 type Reply = oneshot::Sender<io::Result<()>>;

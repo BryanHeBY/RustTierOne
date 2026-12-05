@@ -150,7 +150,6 @@ enum DiscoveryOwner {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -170,7 +169,9 @@ mod tests {
 
         for _ in 0..2 {
             store.save(key, Some(b"expired peer")).unwrap();
-            File::open(&path)
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
                 .unwrap()
                 .set_modified(SystemTime::now() - PEER_CACHE_MAX_AGE - Duration::from_secs(60))
                 .unwrap();

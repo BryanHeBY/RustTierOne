@@ -45,6 +45,21 @@ impl Adapter {
             .layer(Layer::L3)
             .mtu(mtu)
             .build_async()?;
+        Self::from_device(device, mtu)
+    }
+
+    pub(crate) fn open_ethernet(mac: [u8; 6], mtu: u16) -> io::Result<Self> {
+        let device = DeviceBuilder::new()
+            .layer(Layer::L2)
+            .mac_addr(mac)
+            .reuse_dev(false)
+            .persist(false)
+            .mtu(mtu)
+            .build_async()?;
+        Self::from_device(device, mtu)
+    }
+
+    fn from_device(device: AsyncDevice, mtu: u16) -> io::Result<Self> {
         let index = device.if_index()?;
         let name = device.name()?;
         Ok(Self {
@@ -59,6 +74,10 @@ impl Adapter {
                 routes: Vec::new(),
             },
         })
+    }
+
+    pub(crate) fn index(&self) -> u32 {
+        self.index
     }
 
     pub(crate) fn state(&self) -> InterfaceState {
