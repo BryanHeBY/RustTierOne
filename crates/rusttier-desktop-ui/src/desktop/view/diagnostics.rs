@@ -278,14 +278,18 @@ impl DesktopView {
             .items_start()
             .gap_1()
             .px_2()
-            .text_sm()
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(13.))
                     .text_color(cx.theme().muted_foreground)
                     .child(label),
             )
-            .child(value)
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(value),
+            )
     }
 
     fn save_report(&self, cx: &mut Context<Self>) {

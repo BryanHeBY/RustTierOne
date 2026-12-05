@@ -1,5 +1,6 @@
 //! Run one shared GPUI window and a native tray for the desktop session.
 
+mod typography;
 mod view;
 
 use std::borrow::Cow;
@@ -9,8 +10,8 @@ use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, AssetSource, Bounds, Global, QuitMode, SharedString,
-    TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext, AssetSource, Bounds, Font, Global, QuitMode, SharedString,
+    Styled, TitlebarOptions, WindowBounds, WindowOptions, base::Root, point, px, size,
 };
 use rusttier_i18n::Language;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -41,6 +42,7 @@ struct Desktop {
     window: Option<AnyWindowHandle>,
     state_dir: PathBuf,
     language: Language,
+    font: Font,
     worker: SyncSender<Action>,
     state: ViewUpdates,
     tray: Option<TrayIcon>,
@@ -58,6 +60,7 @@ pub(super) fn run(
     app.on_reopen(show_window);
     app.run(move |cx| {
         gpui_kit::init(cx);
+        let font = typography::initialize(cx);
         let tray = make_tray(language)
             .inspect_err(|error| eprintln!("rusttier-desktop-ui tray: {error}"))
             .ok();
@@ -71,6 +74,7 @@ pub(super) fn run(
             window: None,
             state_dir,
             language,
+            font,
             worker,
             state,
             tray,
@@ -127,6 +131,7 @@ fn show_window(cx: &mut App) {
     let desktop = cx.global::<Desktop>();
     let state_dir = desktop.state_dir.clone();
     let language = desktop.language;
+    let font = desktop.font.clone();
     let worker = desktop.worker.clone();
     let state = desktop.state.clone();
     let options = WindowOptions {
@@ -143,11 +148,13 @@ fn show_window(cx: &mut App) {
         }),
         ..Default::default()
     };
-    match gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| view::DesktopView::new(state_dir, language, worker, state, window, cx))
+    match cx.open_window(options, |window, cx| {
+        let view =
+            cx.new(|cx| view::DesktopView::new(state_dir, language, worker, state, window, cx));
+        cx.new(|cx| Root::new(view, window, cx).font(font))
     }) {
-        Ok((window, _)) => {
-            cx.global_mut::<Desktop>().window = Some(window);
+        Ok(window) => {
+            cx.global_mut::<Desktop>().window = Some(window.into());
             cx.activate(true);
         }
         Err(error) => {

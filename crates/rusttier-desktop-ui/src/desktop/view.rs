@@ -319,7 +319,7 @@ fn status_badge(label: impl Into<SharedString>, color: Hsla, foreground: Hsla) -
         .rounded_md()
         .bg(color.opacity(0.12))
         .text_color(foreground)
-        .text_xs()
+        .text_size(px(13.))
         .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
         .child(label.into())
 }
