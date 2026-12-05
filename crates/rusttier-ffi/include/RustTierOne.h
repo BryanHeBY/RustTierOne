@@ -1,0 +1,328 @@
+/* Public C ABI for embedding a RustTier node in a caller-owned event loop. */
+#ifndef RUSTTIER_ONE_H
+#define RUSTTIER_ONE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32)
+#define RT_API __declspec(dllimport)
+#define RT_CALL __cdecl
+#else
+#define RT_API
+#define RT_CALL
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RT_ABI_VERSION UINT32_C(0x00010000)
+
+typedef struct RT_Node RT_Node;
+typedef struct RT_StatusSnapshot RT_StatusSnapshot;
+typedef struct RT_NetworkSnapshot RT_NetworkSnapshot;
+typedef struct RT_NetworkList RT_NetworkList;
+typedef struct RT_PeerList RT_PeerList;
+
+typedef int32_t RT_ResultCode;
+enum {
+	RT_OK = 0,
+	RT_ERROR_INVALID_ARGUMENT = -1,
+	RT_ERROR_NOT_FOUND = -2,
+	RT_ERROR_STATE = -3,
+	RT_ERROR_CORE = -4,
+	RT_ERROR_INVALID_IDENTITY = -5,
+	RT_ERROR_IDENTITY_COLLISION = -6,
+	RT_ERROR_HALTED = -7,
+	RT_ERROR_WRONG_THREAD = -8,
+	RT_ERROR_BUSY = -9,
+	RT_ERROR_INTERNAL = -10,
+	RT_ERROR_PACKET_TOO_LARGE = -11,
+};
+
+typedef struct RT_Version {
+	int32_t major;
+	int32_t minor;
+	int32_t patch;
+} RT_Version;
+
+/* ABI major is in the upper 16 bits and minor is in the lower 16 bits. */
+RT_API uint32_t RT_CALL RT_abiVersion(void);
+RT_API RT_Version RT_CALL RT_coreVersion(void);
+
+/* An empty view may have a null pointer. Text views are UTF-8 without a terminator. */
+typedef struct RT_Bytes {
+	const uint8_t *data;
+	size_t size;
+} RT_Bytes;
+
+enum {
+	RT_FAMILY_UNSPECIFIED = 0,
+	RT_FAMILY_IPV4 = 4,
+	RT_FAMILY_IPV6 = 6,
+};
+
+/* Address bytes are in network order. IPv4 occupies the first four bytes.
+ * The port, IPv6 scope ID and IPv6 flow information are in host order.
+ * Set scope_id and flow_info to zero for IPv4. */
+typedef struct RT_Endpoint {
+	uint16_t family;
+	uint16_t port;
+	uint8_t address[16];
+	uint32_t scope_id;
+	uint32_t flow_info;
+} RT_Endpoint;
+
+typedef struct RT_Frame {
+	uint8_t source[6];
+	uint8_t destination[6];
+	uint16_t ether_type; /* Host order. */
+	uint16_t vlan_id;	 /* Zero for untagged frames. */
+	RT_Bytes payload;	 /* Bytes after the Ethernet header. */
+} RT_Frame;
+
+typedef struct RT_IpPrefix {
+	RT_Endpoint address; /* IP only. Port is zero. */
+	uint8_t prefix_length;
+} RT_IpPrefix;
+
+typedef struct RT_Route {
+	RT_IpPrefix target;
+	RT_Endpoint via; /* RT_FAMILY_UNSPECIFIED for on-link routes. */
+	uint16_t flags;
+	uint16_t metric;
+} RT_Route;
+
+typedef struct RT_MulticastGroup {
+	uint8_t mac[6];
+	uint32_t adi;
+} RT_MulticastGroup;
+
+typedef struct RT_OidcChallenge {
+	RT_Bytes issuer_url;
+	RT_Bytes authorization_service_url;
+	RT_Bytes client_id;
+	RT_Bytes provider;
+	RT_Bytes nonce;
+	RT_Bytes state;
+} RT_OidcChallenge;
+
+enum {
+	RT_NETWORK_REQUESTING_CONFIGURATION = 0,
+	RT_NETWORK_OK = 1,
+	RT_NETWORK_ACCESS_DENIED = 2,
+	RT_NETWORK_NOT_FOUND = 3,
+	RT_NETWORK_PORT_ERROR = 4,
+	RT_NETWORK_CLIENT_TOO_OLD = 5,
+	RT_NETWORK_AUTHENTICATION_REQUIRED = 6,
+};
+#define RT_NETWORK_STATUS_UNKNOWN UINT32_MAX
+
+enum {
+	RT_NETWORK_PUBLIC = 1u << 0,
+	RT_NETWORK_DHCP = 1u << 1,
+	RT_NETWORK_BRIDGE = 1u << 2,
+	RT_NETWORK_BROADCAST = 1u << 3,
+	RT_NETWORK_SSO = 1u << 4,
+};
+
+typedef struct RT_NetworkInfo {
+	uint64_t id;
+	uint64_t revision;
+	uint8_t mac[6];
+	uint32_t status;
+	uint32_t mtu;
+	uint32_t flags;
+	int32_t port_error;
+	RT_Bytes name;
+	RT_Bytes authentication_url;
+	const RT_IpPrefix *addresses;
+	size_t address_count;
+	const RT_Route *routes;
+	size_t route_count;
+	const RT_MulticastGroup *multicast_groups;
+	size_t multicast_group_count;
+	RT_Bytes dns_domain;
+	const RT_Endpoint *dns_servers; /* IP only. Ports are zero. */
+	size_t dns_server_count;
+	uint64_t sso_version;
+	uint64_t sso_expires_at_ms;
+	const RT_OidcChallenge *oidc; /* Null when there is no OIDC challenge. */
+} RT_NetworkInfo;
+
+typedef struct RT_NodeStatus {
+	uint64_t address; /* 40-bit node ID. */
+	uint32_t online;
+	RT_Bytes public_identity;
+} RT_NodeStatus;
+
+enum {
+	RT_PEER_LEAF = 0,
+	RT_PEER_MOON = 1,
+	RT_PEER_PLANET = 2,
+};
+#define RT_PEER_ROLE_UNKNOWN UINT32_MAX
+
+enum {
+	RT_PATH_PREFERRED = 1u << 0,
+	RT_PATH_EXPIRED = 1u << 1,
+};
+
+typedef struct RT_PeerPath {
+	RT_Endpoint remote;
+	uint64_t socket_id;
+	uint64_t last_send_ms;
+	uint64_t last_receive_ms;
+	uint16_t local_port;
+	uint32_t flags;
+} RT_PeerPath;
+
+typedef struct RT_PeerInfo {
+	uint64_t address; /* 40-bit node ID. */
+	uint32_t role;
+	int64_t latency_ms; /* -1 when unavailable. */
+	uint32_t version_major;
+	uint32_t version_minor;
+	uint32_t version_patch;
+	uint32_t version_known;
+	const RT_PeerPath *paths;
+	size_t path_count;
+} RT_PeerInfo;
+
+enum {
+	RT_NODE_ENCRYPTED_HELLO = 1u << 0,
+	RT_NODE_LOW_BANDWIDTH = 1u << 1,
+};
+
+typedef struct RT_NodeConfig {
+	size_t struct_size;
+	uint32_t flags;
+} RT_NodeConfig;
+
+enum {
+	RT_STATE_IDENTITY_PUBLIC = 1,
+	RT_STATE_IDENTITY_SECRET = 2,
+	RT_STATE_PLANET = 3,
+	RT_STATE_MOON = 4,
+	RT_STATE_PEER = 5,
+	RT_STATE_NETWORK = 6,
+};
+
+enum {
+	RT_PORT_UP = 1,
+	RT_PORT_UPDATE = 2,
+	RT_PORT_DOWN = 3,
+	RT_PORT_DESTROY = 4,
+};
+
+enum {
+	RT_EVENT_UP = 1,
+	RT_EVENT_ONLINE = 2,
+	RT_EVENT_OFFLINE = 3,
+	RT_EVENT_DOWN = 4,
+	RT_EVENT_IDENTITY_COLLISION = 5,
+};
+
+/* Copy the first min(capacity, object size) bytes and return the full object
+ * size in out_size. A zero-capacity read has a null buffer. RT_ERROR_NOT_FOUND
+ * denotes a missing record. Return RT_OK and size zero for a present empty
+ * record. Any other error halts the node to protect persisted state. */
+typedef RT_ResultCode(RT_CALL *RT_StateGet)(void *user, uint32_t kind, uint64_t id, uint8_t *buffer, size_t capacity,
+											size_t *out_size);
+
+/* A zero present flag deletes the record. A present empty record has size
+ * zero. The caller is responsible for securing RT_STATE_IDENTITY_SECRET. */
+typedef RT_ResultCode(RT_CALL *RT_StatePut)(void *user, uint32_t kind, uint64_t id, uint32_t present, RT_Bytes value);
+
+/* Return RT_OK once the datagram is accepted. Socket -1 lets the host choose
+ * an appropriate socket. TTL zero requests the transport default. */
+typedef RT_ResultCode(RT_CALL *RT_SendWire)(void *user, int64_t socket, const RT_Endpoint *remote, RT_Bytes packet,
+											uint32_t ttl);
+typedef void(RT_CALL *RT_ReceiveFrame)(void *user, uint64_t network, const RT_Frame *frame);
+/* Return RT_OK after accepting the port operation. Down and destroy retire the port. */
+typedef RT_ResultCode(RT_CALL *RT_ConfigurePort)(void *user, uint32_t operation, const RT_NetworkInfo *network);
+typedef void(RT_CALL *RT_Event)(void *user, uint32_t event);
+/* Return nonzero to allow the path. A zero peer means the ID is unavailable. */
+typedef uint32_t(RT_CALL *RT_PathCheck)(void *user, uint64_t peer, int64_t socket, const RT_Endpoint *remote);
+/* Return nonzero and fill out_endpoint when a matching hint is available. */
+typedef uint32_t(RT_CALL *RT_PathLookup)(void *user, uint64_t peer, uint16_t family, RT_Endpoint *out_endpoint);
+typedef void(RT_CALL *RT_ReceiveUserMessage)(void *user, uint64_t origin, uint64_t message_type, RT_Bytes payload);
+
+typedef struct RT_NodeCallbacks {
+	size_t struct_size;
+	RT_StateGet state_get;
+	RT_StatePut state_put;
+	RT_SendWire send_wire;
+	RT_ReceiveFrame receive_frame;
+	RT_ConfigurePort configure_port;
+	/* Optional fields may be null or omitted by using a shorter struct_size. */
+	RT_Event event;
+	RT_PathCheck path_check;
+	RT_PathLookup path_lookup;
+	RT_ReceiveUserMessage receive_user_message;
+} RT_NodeCallbacks;
+
+/* Node calls and callbacks run synchronously on the thread that creates it.
+ * The config may be null for defaults. Set struct_size on each supplied
+ * table to its actual byte size. RustTier copies the tables before returning.
+ * Keep user and the callback functions alive until deletion returns.
+ * Callback buffers and nested views are borrowed until the callback returns.
+ * Calls reentering the same node from a callback return RT_ERROR_BUSY.
+ * Callbacks must return normally. On an internal failure, destroy the node
+ * on its owner thread. Serialize destruction and discard the handle after it.
+ * Output pointers must be writable and separate from the inputs.
+ * Timestamps and deadlines are Unix epoch milliseconds. */
+RT_API RT_ResultCode RT_CALL RT_Node_new(RT_Node **out, const RT_NodeConfig *config, void *user,
+										 const RT_NodeCallbacks *callbacks, int64_t now_ms);
+RT_API RT_ResultCode RT_CALL RT_Node_delete(RT_Node *node);
+RT_API RT_ResultCode RT_CALL RT_Node_address(RT_Node *node, uint64_t *out_address);
+RT_API RT_ResultCode RT_CALL RT_Node_join(RT_Node *node, uint64_t network);
+RT_API RT_ResultCode RT_CALL RT_Node_leave(RT_Node *node, uint64_t network);
+RT_API RT_ResultCode RT_CALL RT_Node_requestNetworkConfiguration(RT_Node *node, uint64_t network);
+RT_API RT_ResultCode RT_CALL RT_Node_installMoon(RT_Node *node, uint64_t world, RT_Bytes encoded);
+RT_API RT_ResultCode RT_CALL RT_Node_orbit(RT_Node *node, uint64_t world, uint64_t seed);
+RT_API RT_ResultCode RT_CALL RT_Node_deorbit(RT_Node *node, uint64_t world);
+RT_API RT_ResultCode RT_CALL RT_Node_multicastSubscribe(RT_Node *node, uint64_t network, const uint8_t mac[6],
+														uint32_t adi);
+RT_API RT_ResultCode RT_CALL RT_Node_multicastUnsubscribe(RT_Node *node, uint64_t network, const uint8_t mac[6],
+														  uint32_t adi);
+RT_API RT_ResultCode RT_CALL RT_Node_setLocalEndpoints(RT_Node *node, const RT_Endpoint *endpoints, size_t count);
+RT_API RT_ResultCode RT_CALL RT_Node_retireLocalSockets(RT_Node *node, const int64_t *sockets, size_t count,
+														int64_t now_ms);
+RT_API RT_ResultCode RT_CALL RT_Node_sendUserMessage(RT_Node *node, uint64_t destination, uint64_t message_type,
+													 RT_Bytes payload);
+
+/* Run background tasks immediately after creation and at the returned
+ * deadline. Pass that same initialized deadline to the packet/frame APIs,
+ * which can update it. The packet/frame APIs consume borrowed input only. */
+RT_API RT_ResultCode RT_CALL RT_Node_processBackgroundTasks(RT_Node *node, int64_t now_ms, int64_t *next_deadline_ms);
+RT_API RT_ResultCode RT_CALL RT_Node_processWirePacket(RT_Node *node, int64_t now_ms, int64_t socket,
+													   const RT_Endpoint *remote, RT_Bytes packet,
+													   int64_t *next_deadline_ms);
+RT_API RT_ResultCode RT_CALL RT_Node_processVirtualNetworkFrame(RT_Node *node, int64_t now_ms, uint64_t network,
+																const RT_Frame *frame, int64_t *next_deadline_ms);
+
+/* Owned snapshots survive node deletion. Release each with the matching
+ * library function. Nested pointers remain valid until the snapshot or list
+ * is freed. A failed query clears a supplied output pointer to null. */
+RT_API RT_ResultCode RT_CALL RT_Node_status(RT_Node *node, RT_StatusSnapshot **out);
+RT_API RT_ResultCode RT_CALL RT_Node_networkConfig(RT_Node *node, uint64_t network, RT_NetworkSnapshot **out);
+RT_API RT_ResultCode RT_CALL RT_Node_networks(RT_Node *node, RT_NetworkList **out);
+RT_API RT_ResultCode RT_CALL RT_Node_peers(RT_Node *node, RT_PeerList **out);
+
+RT_API const RT_NodeStatus *RT_CALL RT_StatusSnapshot_view(const RT_StatusSnapshot *snapshot);
+RT_API void RT_CALL RT_StatusSnapshot_free(RT_StatusSnapshot *snapshot);
+RT_API const RT_NetworkInfo *RT_CALL RT_NetworkSnapshot_view(const RT_NetworkSnapshot *snapshot);
+RT_API void RT_CALL RT_NetworkSnapshot_free(RT_NetworkSnapshot *snapshot);
+RT_API size_t RT_CALL RT_NetworkList_count(const RT_NetworkList *list);
+RT_API const RT_NetworkInfo *RT_CALL RT_NetworkList_at(const RT_NetworkList *list, size_t index);
+RT_API void RT_CALL RT_NetworkList_free(RT_NetworkList *list);
+RT_API size_t RT_CALL RT_PeerList_count(const RT_PeerList *list);
+RT_API const RT_PeerInfo *RT_CALL RT_PeerList_at(const RT_PeerList *list, size_t index);
+RT_API void RT_CALL RT_PeerList_free(RT_PeerList *list);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -1,0 +1,15 @@
+[package]
+name = "rusttier-ffi"
+description = "Public C ABI for the RustTier node SDK"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "rusttierone"
+crate-type = ["cdylib"]
+
+[dependencies]
+rusttier = { path = "../rusttier", default-features = false }

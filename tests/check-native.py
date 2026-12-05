@@ -100,6 +100,7 @@ def compilation_database():
     core = ROOT / VENDOR
     for path, language, flags in [
         ("crates/rusttier-sys/wrapper.h", "c", ["-std=c17", "-I", str(core / "include")]),
+        ("tests/c-abi.c", "c", ["-std=c17", "-pthread", "-I", str(ROOT / "crates/rusttier-ffi/include")]),
         ("tests/sso-controller.cpp", "c++", ["-std=c++17", "-I", str(core), "-isystem", str(core / "ext")]),
     ]:
         compiler = tool("CLANG", "clang") if language == "c" else tool("CLANGXX", "clang++")

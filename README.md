@@ -49,7 +49,7 @@ For a private network, authorize the node address printed by `info` in the netwo
 - **Android ARM64.** The APK saves multiple network profiles and connects one at a time through Android's VPN service. [Android app](docs/android.md)
 - **Controller.** The client uses an external ZeroTier-compatible controller for managed network membership and configuration. This build is client-only. [Architecture](docs/architecture.md#control-plane)
 - **Linux split DNS.** With `allowDNS=true`, the daemon applies per-link DNS settings through `systemd-resolved`. [Split DNS](docs/daemon.md#split-dns)
-- **Embedded use.** The Rust SDK offers asynchronous `NodeRuntime` and synchronous `Node` interfaces. Use `FramePort` for Ethernet or `IpPort` to attach to an existing TUN, including a host-owned device such as MeowZ's. [Embedding guide](docs/embedding.md)
+- **Embedded use.** The Rust SDK offers asynchronous `NodeRuntime` and synchronous `Node` interfaces. Use `FramePort` for Ethernet or `IpPort` to attach to an existing TUN, including a host-owned device such as MeowZ's. C and C++ applications can use the [C SDK](docs/embedding.md#c-sdk). [Embedding guide](docs/embedding.md)
 
 ## Documentation
 

@@ -10,6 +10,31 @@ The `rusttier` crate provides a single-owner native node and an async `NodeRunti
 
 Use `NodeRuntime` with an async application that owns its sockets and storage. The synchronous `Node` and `Host` interfaces let an application drive the core directly when it owns the event loop. The [SDK crate docs](../crates/rusttier/src/lib.rs) show how to start and shut down a node.
 
+## C SDK
+
+`rusttier-ffi` exposes the synchronous node interface through [RustTierOne.h](../crates/rusttier-ffi/include/RustTierOne.h). The shared library exports `RT_Node_*` and reports its ABI version through `RT_abiVersion()`. The upper 16 bits identify the ABI major version. Check it before using a library found at runtime. `RT_coreVersion()` reports the linked ZeroTier core separately.
+
+| Target | Shared library | CI SDK architecture |
+| --- | --- | --- |
+| Linux | `librusttierone.so` | x64 and ARM64 |
+| Android | `librusttierone.so` | ARM64 |
+| macOS | `librusttierone.dylib` | ARM64 |
+| Windows MSVC | `rusttierone.dll` with `rusttierone.lib` | x64 |
+
+Build and stage the SDK on Linux with the following commands. For macOS or Windows, use `macos` or `windows` as the staging platform. For Android, set up the [NDK and linker](cross-compilation.md#android-embedding), pass the configured Rust target to Cargo, and stage from `target/<target>/release` using `android`.
+
+```sh
+cargo build --locked --release -p rusttier-ffi
+python3 packaging/sdk/stage.py linux target/release target/c-sdk
+sh tests/c-abi.sh target/c-sdk
+```
+
+Link C or C++ clients with the header in `include/` and the library in `lib/`. On Windows, make the SDK's `bin/rusttierone.dll` available to the application and link `lib/rusttierone.lib`. The [C example exercised by CI](../tests/c-abi.c) covers configuring the callback table, joining a network, querying its state, and cleaning up owned snapshots.
+
+Call `RT_Node_new` and drive `RT_Node_processBackgroundTasks` on the same thread. Use its returned deadline to schedule the next timer. Feed physical UDP datagrams to `RT_Node_processWirePacket` and local Ethernet frames to `RT_Node_processVirtualNetworkFrame`. The host manages its own state, UDP sockets, and virtual interfaces through the documented callbacks. Copy callback data before passing it to another thread. Query snapshots are owned and remain valid until their corresponding free call, even if the node is deleted.
+
+The Android App bundles `libRustTierOneJNI.so` for its Kotlin VPN service. The Android C SDK is a separate CI artifact for native applications.
+
 ## Ethernet and existing TUN devices
 
 Hosts with an existing L3 TUN can open an `IpPort` with `NodeHandle::ip_port`. It resolves IPv4 neighbors with ARP and IPv6 neighbors with NDP. Clone its `IpSender` for the TUN read loop and call `enqueue` with each packet and its optional next hop. This keeps the read loop moving while the port resolves a neighbor. Use `IpPort::receive` to write packets back to the TUN. The caller still owns the device, routes, DNS, and physical UDP sockets. The [TUN host example](../crates/rusttier/examples/tun-client.rs) uses a caller-supplied Tokio UDP socket and a Linux TUN.

@@ -6,7 +6,7 @@ import androidx.annotation.Keep
 @Keep
 internal object NativeVpn {
     init {
-        System.loadLibrary("rusttier_android")
+        System.loadLibrary("RustTierOneJNI")
     }
 
     external fun create(): Long

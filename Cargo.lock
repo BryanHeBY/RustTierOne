@@ -7023,6 +7023,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusttier-ffi"
+version = "0.1.0"
+dependencies = [
+ "rusttier",
+]
+
+[[package]]
 name = "rusttier-i18n"
 version = "0.1.0"
 

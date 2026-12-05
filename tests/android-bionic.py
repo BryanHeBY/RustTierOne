@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 
@@ -23,6 +24,7 @@ def main():
     parser.add_argument("runtime", type=Path, help="extracted apex_payload.img root")
     parser.add_argument("--target", default="x86_64-linux-android", choices=TARGET_SUFFIX)
     parser.add_argument("--runner", help="optional QEMU user-mode executable for the target")
+    parser.add_argument("--c-sdk", type=Path, help="staged C SDK to test with the same runtime")
     args = parser.parse_args()
     runtime = args.runtime.resolve()
     suffix = TARGET_SUFFIX[args.target]
@@ -45,7 +47,7 @@ def main():
         for message in map(json.loads, result.stdout.splitlines())
         if message.get("reason") == "compiler-artifact"
         and message.get("executable")
-        and message["target"]["name"] in {"rusttier", "rusttier_android"}
+        and message["target"]["name"] in {"rusttier", "RustTierOneJNI"}
         and message["profile"]["test"]
     ]
     if len(executables) != 2:
@@ -53,13 +55,27 @@ def main():
 
     runner = [args.runner] if args.runner else []
     with tempfile.TemporaryDirectory(prefix="rusttier-bionic-") as work:
+        library_path = str(libraries)
+        tests = [(exe, ["--include-ignored", "--test-threads=1"]) for exe in executables]
+        if args.c_sdk:
+            sdk = args.c_sdk.resolve()
+            linker_env = "CARGO_TARGET_" + args.target.upper().replace("-", "_") + "_LINKER"
+            if not env.get(linker_env):
+                parser.error(f"{linker_env} is required to link the C SDK test")
+            c_test = Path(work) / "c-abi"
+            subprocess.run([
+                *shlex.split(env[linker_env]), "-std=c17", "-Wall", "-Wextra", "-Werror", "-pthread",
+                "-I", str(sdk / "include"), str(ROOT / "tests/c-abi.c"),
+                "-L", str(sdk / "lib"), "-lrusttierone", "-o", str(c_test),
+            ], cwd=ROOT, check=True)
+            library_path += os.pathsep + str(sdk / "lib")
+            tests.append((c_test, []))
         # Bionic's 32-bit pthread mutex ABI requires process IDs below 65536.
-        for executable in executables:
+        for executable, test_args in tests:
             status = subprocess.call([
                 "unshare", "-Urnpf", "--mount-proc", "--kill-child",
                 "sh", "-c", 'ip link set lo up && exec env "$@"', "rusttier-bionic",
-                f"LD_LIBRARY_PATH={libraries}", f"TMPDIR={work}", *runner, str(linker), str(executable),
-                "--include-ignored", "--test-threads=1",
+                f"LD_LIBRARY_PATH={library_path}", f"TMPDIR={work}", *runner, str(linker), str(executable), *test_args,
             ], cwd=ROOT)
             if status:
                 return status

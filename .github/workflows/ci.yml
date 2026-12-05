@@ -154,6 +154,11 @@ jobs:
           bash tests/linux-packages.sh target/linux-package target/linux-package-upgrade
       - name: Open the Linux desktop window
         run: xvfb-run -a dbus-run-session -- bash tests/desktop-smoke.sh target/release
+      - name: Build and link the Linux C SDK
+        run: |
+          cargo build --locked --release -p rusttier-ffi
+          python3 packaging/sdk/stage.py linux target/release target/c-sdk
+          sh tests/c-abi.sh target/c-sdk
       - name: Upload Linux packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -162,6 +167,13 @@ jobs:
             target/linux-package/*.deb
             target/linux-package/*/*.rpm
             target/linux-package/*.pkg.tar.zst
+          if-no-files-found: error
+
+      - name: Upload the Linux C SDK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rusttier-one-linux-${{ matrix.arch }}-c-sdk
+          path: target/c-sdk/
           if-no-files-found: error
 
   macos:
@@ -192,7 +204,7 @@ jobs:
       - name: Run SDK and real UDP tests
         run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- --include-ignored --test-threads=1
       - name: Lint the SDK
-        run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
+        run: cargo clippy --locked -p rusttier-sys -p rusttier -p rusttier-ffi --lib --tests --all-features -- -D warnings
       - name: Lint and build the utun client
         run: |
           cargo test --locked -p rusttier-macos --lib
@@ -241,6 +253,17 @@ jobs:
         with:
           name: rusttier-one-macos-arm64-pkg
           path: target/macos-package/*.pkg
+          if-no-files-found: error
+      - name: Build and link the macOS C SDK
+        run: |
+          cargo build --locked --release -p rusttier-ffi
+          python3 packaging/sdk/stage.py macos target/release target/c-sdk
+          sh tests/c-abi.sh target/c-sdk
+      - name: Upload the macOS C SDK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rusttier-one-macos-arm64-c-sdk
+          path: target/c-sdk/
           if-no-files-found: error
 
   ios:
@@ -330,7 +353,7 @@ jobs:
           key: android-ndk-28.2-${{ matrix.arch }}
           save-if: ${{ github.event_name == 'push' }}
       - name: Lint the Android SDK
-        run: cargo clippy --locked -p rusttier-sys -p rusttier -p rusttier-android --lib --tests --all-features --target "$RUST_TARGET" -- -D warnings
+        run: cargo clippy --locked -p rusttier-sys -p rusttier -p rusttier-android -p rusttier-ffi --lib --tests --all-features --target "$RUST_TARGET" -- -D warnings
       - name: Run SDK tests with Android Bionic
         env:
           RUNTIME_ARCH: ${{ matrix.arch }}
@@ -341,7 +364,9 @@ jobs:
           fi
           runtime="$RUNNER_TEMP/android-runtime"
           sh tests/download-android-runtime.sh "$RUNTIME_ARCH" "$runtime"
-          args=("$runtime" --target "$RUST_TARGET")
+          cargo build --locked --release -p rusttier-ffi --target "$RUST_TARGET"
+          python3 packaging/sdk/stage.py android "target/$RUST_TARGET/release" target/c-sdk
+          args=("$runtime" --target "$RUST_TARGET" --c-sdk target/c-sdk)
           if [[ -n "$QEMU" ]]; then
             args+=(--runner "$QEMU")
           fi
@@ -364,7 +389,12 @@ jobs:
           if ! apps/android/gradlew "${gradle_args[@]}" -PrusttierCentralMirror=true; then
             apps/android/gradlew "${gradle_args[@]}" --info
           fi
-          unzip -Z1 apps/android/app/build/outputs/apk/debug/app-debug.apk | grep -Fx "lib/$APP_ABI/librusttier_android.so"
+          libraries=$(unzip -Z1 apps/android/app/build/outputs/apk/debug/app-debug.apk)
+          grep -Fx "lib/$APP_ABI/libRustTierOneJNI.so" <<< "$libraries"
+          if grep -Eq '(^|/)(librusttier_android|librusttierone)\.so$' <<< "$libraries"; then
+            echo 'The APK contains an unexpected RustTier library' >&2
+            exit 1
+          fi
       - name: Verify VPN lifecycle on the emulator
         if: matrix.arch == 'x86_64'
         run: bash tests/android-app.sh
@@ -374,6 +404,13 @@ jobs:
         with:
           name: rusttier-one-android-arm64-apk
           path: apps/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Upload the ARM64 Android C SDK
+        if: matrix.arch == 'arm64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rusttier-one-android-arm64-c-sdk
+          path: target/c-sdk/
           if-no-files-found: error
 
   windows:
@@ -525,6 +562,22 @@ jobs:
       - name: Build the Windows desktop application
         env: *desktop-msvc
         run: cargo build --locked --release -p rusttier-desktop-ui
+      - name: Build and link the Windows C SDK
+        shell: pwsh
+        run: |
+          cargo clippy --locked -p rusttier-ffi --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release -p rusttier-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python packaging/sdk/stage.py windows target/release target/c-sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tests/c-abi.ps1 -Sdk target/c-sdk
+      - name: Upload the Windows C SDK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rusttier-one-windows-x64-c-sdk
+          path: target/c-sdk/
+          if-no-files-found: error
       - name: Build and test Windows x64 installers
         shell: pwsh
         run: |
