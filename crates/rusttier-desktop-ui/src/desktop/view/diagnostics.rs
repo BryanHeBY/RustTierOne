@@ -419,10 +419,7 @@ impl DesktopView {
         };
         let target_running =
             self.snapshot().is_some() || self.data.service == Some(Status::Running);
-        let replacing = report
-            .previous_address
-            .as_ref()
-            .is_some_and(|previous| previous != &report.address);
+        let replacing = report.replaces_identity();
         section
             .child(
                 div()

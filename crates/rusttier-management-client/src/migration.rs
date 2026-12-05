@@ -20,6 +20,9 @@ pub struct Report {
     pub address: String,
     /// Existing RustTier node address, if the destination has an identity.
     pub previous_address: Option<String>,
+    /// Whether the destination address was verified against its private identity.
+    #[serde(default)]
+    pub previous_address_verified: bool,
     /// Networks that will be requested with the source identity.
     pub networks: Vec<String>,
     /// Validated local Moon definitions that will be installed.
@@ -36,6 +39,15 @@ pub struct Report {
     pub applied: bool,
     /// Whether the result was verified against a running RustTier service.
     pub activated: bool,
+}
+
+impl Report {
+    /// Whether applying this preview requires explicit identity replacement consent.
+    pub fn replaces_identity(&self) -> bool {
+        self.previous_address
+            .as_ref()
+            .is_some_and(|address| !self.previous_address_verified || address != &self.address)
+    }
 }
 
 /// Find the daemon installed beside the CLI or tray.

@@ -133,3 +133,105 @@ fn rejects_a_source_inside_the_target_before_writing() {
     .unwrap_err();
     assert!(error.to_string().contains("non-overlapping"));
 }
+
+#[test]
+fn rejects_a_destination_public_copy_that_disagrees_with_the_private_identity() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    let destination = root.path().join("destination");
+    let incoming = saved_identity(&source);
+    let original = saved_identity(&destination);
+    fs::write(
+        destination.join("identity.public"),
+        incoming.public_string().unwrap(),
+    )
+    .unwrap();
+
+    for dry_run in [true, false] {
+        let error = run(
+            ImportOptions {
+                from: Some(source.clone()),
+                dry_run,
+                replace_identity: false,
+                activate: false,
+                expected_address: None,
+            },
+            &destination,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not match the destination identity.secret")
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(destination.join("identity.secret")).unwrap(),
+        original.secret_string().unwrap()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root privileges to verify migration as a different service account"]
+fn imported_state_is_accessible_to_the_target_service_account() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    let destination = root.path().join("destination");
+    saved_identity(&source);
+    saved_identity(&destination);
+    fs::create_dir(source.join("networks.d")).unwrap();
+    fs::write(source.join("networks.d/123456789a000001.conf"), b"").unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    const UID: u32 = 65534;
+    const GID: u32 = 65534;
+    chown(&destination, Some(UID), Some(GID)).unwrap();
+    chown(destination.join("identity.secret"), Some(UID), Some(GID)).unwrap();
+
+    let report = run(
+        ImportOptions {
+            from: Some(source),
+            dry_run: false,
+            replace_identity: true,
+            activate: false,
+            expected_address: None,
+        },
+        &destination,
+    )
+    .unwrap();
+    for (name, mode) in [
+        ("identity.secret", 0o600),
+        ("networks.d", 0o700),
+        ("networks.d/123456789a000001.conf", 0o600),
+    ] {
+        let metadata = fs::metadata(destination.join(name)).unwrap();
+        assert_eq!(
+            (metadata.uid(), metadata.gid(), metadata.mode() & 0o777),
+            (UID, GID, mode)
+        );
+    }
+    let result = Command::new("sh")
+        .args([
+            "-c",
+            "test -r \"$1/identity.secret\" && test -r \"$1/networks.d/123456789a000001.conf\"",
+            "check-state",
+        ])
+        .arg(&destination)
+        .uid(UID)
+        .gid(GID)
+        .status()
+        .unwrap();
+    assert!(result.success());
+    let backup = report.backup.unwrap();
+    transaction::rollback(&destination, backup.parent().unwrap()).unwrap();
+    assert_eq!(
+        fs::metadata(destination.join("identity.secret"))
+            .unwrap()
+            .uid(),
+        UID
+    );
+}

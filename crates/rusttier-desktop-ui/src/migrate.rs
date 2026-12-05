@@ -41,10 +41,7 @@ fn preview_and_import(home: &Path, source: &Path, strings: &Strings) -> Result<(
         command
     };
     let preview = report(command().arg("--dry-run"))?;
-    let replace_identity = preview
-        .previous_address
-        .as_ref()
-        .is_some_and(|id| id != &preview.address);
+    let replace_identity = preview.replaces_identity();
     let mut question = format!(
         "{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n\n{}",
         strings.source_directory,

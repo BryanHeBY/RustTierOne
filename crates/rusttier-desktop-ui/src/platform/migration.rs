@@ -16,11 +16,7 @@ pub(crate) fn preview(state: &Path, source: Option<&Path>) -> io::Result<Report>
 
 pub(crate) fn apply(preview: &Report) -> io::Result<Report> {
     let mut args = command_args(&preview.source, &preview.destination);
-    if preview
-        .previous_address
-        .as_ref()
-        .is_some_and(|previous| previous != &preview.address)
-    {
+    if preview.replaces_identity() {
         args.push("--replace-identity".into());
     }
     args.extend(["--expected-address".into(), preview.address.clone().into()]);

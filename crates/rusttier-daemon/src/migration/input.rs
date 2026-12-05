@@ -31,6 +31,7 @@ const SETTINGS: &[&str] = &[
 pub(super) struct Import {
     pub address: String,
     pub previous_address: Option<String>,
+    pub previous_address_verified: bool,
     pub secret: Zeroizing<String>,
     pub public: String,
     pub networks: BTreeMap<String, Option<Vec<u8>>>,
@@ -58,11 +59,12 @@ impl Import {
                 ));
             }
         }
-        let previous_address = previous_address(destination)?;
+        let (previous_address, previous_address_verified) = previous_identity(destination)?;
         let (local_config, settings) = import_settings(source, destination)?;
         Ok(Self {
             address: source_key.address().to_string(),
             previous_address,
+            previous_address_verified,
             secret: Zeroizing::new(source_key.secret_string().map_err(io::Error::other)?),
             public: source_key.public_string().map_err(io::Error::other)?,
             networks: networks(source)?,
@@ -84,6 +86,7 @@ impl Import {
             destination,
             address: self.address.clone(),
             previous_address: self.previous_address.clone(),
+            previous_address_verified: self.previous_address_verified,
             networks: self.networks.keys().cloned().collect(),
             moons: self.moons.keys().cloned().collect(),
             settings: self.settings.clone(),
@@ -139,22 +142,34 @@ fn identity(home: &Path) -> io::Result<Option<Identity>> {
     Ok(Some(identity))
 }
 
-fn previous_address(home: &Path) -> io::Result<Option<String>> {
-    if !home.join("identity.secret").try_exists()? {
-        return Ok(None);
-    }
+fn previous_identity(home: &Path) -> io::Result<(Option<String>, bool)> {
     let path = home.join("identity.public");
-    if let Some(bytes) = read(&path, 2047)?
-        && let Ok(text) = std::str::from_utf8(&bytes)
-        && let Ok(public) = text.parse::<Identity>()
-        && !public.has_private_key()
-        && public.validate().unwrap_or(false)
-    {
-        // Existing Windows services can protect their secret with a LocalSystem
-        // ACL. The public copy identifies the state being backed up.
-        return Ok(Some(public.address().to_string()));
+    match identity(home) {
+        Ok(None) => Ok((None, false)),
+        Ok(Some(secret)) => {
+            if let Some(public) = read(&path, 2047)?
+                && public.trim_ascii()
+                    != secret.public_string().map_err(io::Error::other)?.as_bytes()
+            {
+                return Err(invalid(
+                    &path,
+                    "does not match the destination identity.secret",
+                ));
+            }
+            Ok((Some(secret.address().to_string()), true))
+        }
+        #[cfg(windows)]
+        // LocalSystem may grant an unelevated preview access to the public copy only.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let public = read(&path, 2047)?
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|text| text.parse::<Identity>().ok())
+                .filter(|key| !key.has_private_key() && key.validate().unwrap_or(false))
+                .ok_or(error)?;
+            Ok((Some(public.address().to_string()), false))
+        }
+        Err(error) => Err(error),
     }
-    Ok(identity(home)?.map(|key| key.address().to_string()))
 }
 
 fn files(directory: &Path) -> io::Result<Vec<PathBuf>> {

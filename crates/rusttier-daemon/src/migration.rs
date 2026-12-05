@@ -133,7 +133,7 @@ fn verify_import(data: &input::Import, options: &ImportOptions) -> Result<(), Bo
     if data
         .previous_address
         .as_ref()
-        .is_some_and(|address| address != &data.address)
+        .is_some_and(|address| !data.previous_address_verified || address != &data.address)
         && !options.replace_identity
     {
         return Err("the target already has a different identity; preview the import and use --replace-identity to back it up and replace it".into());
@@ -192,7 +192,12 @@ fn print_report(report: Report, json: bool) -> Result<(), Box<dyn Error>> {
     println!("Destination: {}", report.destination.display());
     println!("Node address: {}", report.address);
     if let Some(previous) = report.previous_address {
-        println!("Previous destination node: {previous}");
+        let verification = if report.previous_address_verified {
+            ""
+        } else {
+            " (public copy only, unverified)"
+        };
+        println!("Previous destination node: {previous}{verification}");
     }
     println!("Networks: {}", report.networks.join(", "));
     println!("Moons: {}", report.moons.join(", "));

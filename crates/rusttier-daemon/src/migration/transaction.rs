@@ -76,6 +76,8 @@ pub(super) fn install(home: &Path, data: Import) -> io::Result<PathBuf> {
         write_private(&incoming.join("local.conf"), &settings)?;
         entries.push(Entry::Settings);
     }
+    #[cfg(unix)]
+    transfer_incoming_ownership(home, &incoming)?;
     let mut records = Vec::new();
     for entry in entries {
         records.push(Record {
@@ -106,6 +108,33 @@ pub(super) fn install(home: &Path, data: Import) -> io::Result<PathBuf> {
         recover(home)?;
     }
     result
+}
+
+#[cfg(unix)]
+fn transfer_incoming_ownership(home: &Path, incoming: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, lchown};
+
+    let home = fs::metadata(home)?;
+    let change = |entry: fs::DirEntry| -> io::Result<()> {
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if (metadata.uid(), metadata.gid()) != (home.uid(), home.gid()) {
+            lchown(entry.path(), Some(home.uid()), Some(home.gid()))?;
+            fs::File::open(entry.path())?.sync_all()?;
+        }
+        Ok(())
+    };
+    // Only traverse the freshly written, private staging area. Originals and
+    // transaction bookkeeping keep their existing owners and permissions.
+    for entry in fs::read_dir(incoming)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            for child in fs::read_dir(entry.path())? {
+                change(child?)?;
+            }
+        }
+        change(entry)?;
+    }
+    sync_directory(incoming)
 }
 
 fn copy_staged(home: &Path, pending: &Path, records: &[Record]) -> io::Result<()> {

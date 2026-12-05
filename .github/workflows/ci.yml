@@ -91,6 +91,13 @@ jobs:
           unshare -Urn sh -c 'ip link set lo up && exec "$@"' rusttier-test \
             cargo test --locked -p rusttier-daemon -- --ignored --test-threads=1 \
             kernel_ recovers_unconfirmed_route_ownership superseded_plan_stops ipv4_point_to_point_prefix
+      - name: Verify imported state as a separate service account
+        if: matrix.arch == 'x64'
+        run: |
+          migration_tests=$(cargo test --locked -p rusttier-daemon --lib --no-run --message-format=json | jq -r \
+            'select(.reason == "compiler-artifact" and .target.name == "rusttier_daemon" and .executable != null) | .executable')
+          test -x "$migration_tests"
+          sudo -n "$migration_tests" --ignored imported_state_is_accessible_to_the_target_service_account
       - name: Test dual-stack Moon endpoints and peer names in isolated namespaces
         if: matrix.arch == 'x64'
         run: |
