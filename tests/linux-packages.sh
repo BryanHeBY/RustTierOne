@@ -63,7 +63,11 @@ done
 
 test ! -e /usr/bin/rusttier-one
 test ! -e /var/lib/rusttier-one
-trap 'sudo -n dpkg --purge rusttier-desktop rusttier-one >/dev/null 2>&1 || true' EXIT
+cleanup() {
+    sudo -n systemctl unmask rusttier-one.service >/dev/null 2>&1 || true
+    sudo -n dpkg --purge rusttier-desktop rusttier-one >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
 if [[ ! -c /dev/net/tun ]]; then
     sudo -n modprobe tun
 fi
@@ -109,8 +113,20 @@ sudo -n rusttier-cli --json service disable | jq -e '.status == "stopped" and .s
 sudo -n dpkg -i "${deb_upgrade[0]}"
 test "$(dpkg-query -W -f='${Version}' rusttier-one)" = "$(dpkg-deb -f "${deb_upgrade[0]}" Version)"
 rusttier-cli --json service status | jq -e '.status == "stopped" and .startup == "manual"'
+sudo -n systemctl mask rusttier-one.service
+rusttier-cli --json service status | jq -e '.status == "stopped" and .startup == "disabled"'
+if sudo -n rusttier-cli service enable; then
+    printf '%s\n' 'Enabling automatic startup overrode a systemd mask.' >&2
+    exit 1
+fi
+sudo -n systemctl unmask rusttier-one.service
 sudo -n rusttier-cli service start
 test "$(await_node)" = "$address"
+pid=$(systemctl show -p MainPID --value rusttier-one.service)
+sudo -n dpkg -i "${deb_upgrade[0]}"
+test "$(await_node)" = "$address"
+test "$(systemctl show -p MainPID --value rusttier-one.service)" != "$pid"
+rusttier-cli --json service status | jq -e '.status == "running" and .startup == "manual"'
 sudo -n dpkg --remove rusttier-one
 test ! -e /usr/bin/rusttier-one
 if systemctl is-active --quiet rusttier-one.service; then

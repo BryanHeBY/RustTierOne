@@ -8,11 +8,6 @@ fi
 
 #DEBHELPER#
 
-if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
-    systemctl --system daemon-reload >/dev/null || true
-    if [ -z "${2:-}" ]; then
-        deb-systemd-invoke start rusttier-one.service >/dev/null || true
-    elif systemctl --system --quiet is-active rusttier-one.service; then
-        deb-systemd-invoke restart rusttier-one.service >/dev/null || true
-    fi
+if [ "$1" = configure ] && [ -z "${2:-}" ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke start rusttier-one.service >/dev/null || true
 fi

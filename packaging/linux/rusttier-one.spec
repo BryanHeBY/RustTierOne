@@ -1,6 +1,6 @@
 Name:           rusttier-one
 Version:        %{rusttier_version}
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        RustTier One overlay networking client
 License:        Apache-2.0 AND MPL-2.0
 URL:            https://github.com/BryanHeBY/RustTierOne

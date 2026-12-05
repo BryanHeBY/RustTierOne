@@ -56,7 +56,7 @@ case "$format" in
         cd "$work/tree"
         cp -R "$here/debian" debian
         chmod 755 debian/rules debian/rusttier-one.postinst debian/rusttier-one.prerm
-        printf '%s\n' "rusttier-one ($version-1) unstable; urgency=medium" \
+        printf '%s\n' "rusttier-one ($version-2) unstable; urgency=medium" \
             '' '  * Package the RustTier service and desktop client separately.' '' \
             " -- RustTierOne contributors <BryanHeBY@users.noreply.github.com>  $(date -R)" \
             >debian/changelog

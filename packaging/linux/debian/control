@@ -17,6 +17,8 @@ Description: RustTier One overlay networking client
 Package: rusttier-desktop
 Architecture: amd64 arm64
 Depends: ${shlibs:Depends}, ${misc:Depends}, rusttier-one (= ${binary:Version}), fontconfig, pkexec
+Breaks: rusttier-one (<< 0.1.0-2)
+Replaces: rusttier-one (<< 0.1.0-2)
 Description: Desktop interface for RustTier One
  Manage RustTier networks, inspect peers and control the installed service
  from the desktop and system tray.
