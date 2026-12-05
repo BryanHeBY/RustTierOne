@@ -10,12 +10,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::management::{Action, Network, Snapshot};
+use crate::strings::Strings;
 
 use super::wide;
 
 pub(super) enum MenuAction {
     Request(Action),
     Join,
+    Import,
     Authorize,
     Login(String),
     Exit,
@@ -51,47 +53,49 @@ impl Drop for Menu {
 pub(super) fn choose(
     window: HWND,
     snapshot: Option<&Result<Snapshot, String>>,
+    strings: &Strings,
 ) -> Option<MenuAction> {
     let menu = Menu::new();
     let mut actions = Vec::new();
     match snapshot {
         Some(Ok(snapshot)) => {
-            let state = if snapshot.status.online {
-                "Online"
-            } else {
-                "Offline"
-            };
+            let state = strings.online_state(snapshot.status.online);
             menu.add(
                 MF_GRAYED,
                 0,
                 &label(&format!("{state} · {}", snapshot.status.address)),
             );
             for network in snapshot.networks.iter().take(128) {
-                add_network(&menu, &mut actions, network);
+                add_network(&menu, &mut actions, network, strings);
             }
-            menu.action(MF_STRING, "Join Network…", &mut actions, MenuAction::Join);
+            menu.action(MF_STRING, strings.joining, &mut actions, MenuAction::Join);
         }
         Some(Err(error)) => {
-            menu.add(MF_GRAYED, 0, &label(error));
+            menu.add(
+                MF_GRAYED,
+                0,
+                &label(&format!("{} · {error}", strings.service_unavailable)),
+            );
         }
         None => {
-            menu.add(MF_GRAYED, 0, "Connecting to RustTierOne…");
+            menu.add(MF_GRAYED, 0, strings.connecting);
         }
     }
     menu.add(MF_SEPARATOR, 0, "");
+    menu.action(MF_STRING, strings.import, &mut actions, MenuAction::Import);
     menu.action(
         MF_STRING,
-        "Authorize Desktop Access…",
+        strings.authorize,
         &mut actions,
         MenuAction::Authorize,
     );
     menu.action(
         MF_STRING,
-        "Refresh",
+        strings.refresh,
         &mut actions,
         MenuAction::Request(Action::Refresh),
     );
-    menu.action(MF_STRING, "Exit", &mut actions, MenuAction::Exit);
+    menu.action(MF_STRING, strings.exit, &mut actions, MenuAction::Exit);
     let mut point = POINT::default();
     // SAFETY: The cursor result and menu/window handles are valid for this synchronous popup.
     let selected = unsafe {
@@ -115,30 +119,22 @@ pub(super) fn choose(
     actions.into_iter().nth(index)
 }
 
-fn add_network(menu: &Menu, actions: &mut Vec<MenuAction>, network: &Network) {
+fn add_network(menu: &Menu, actions: &mut Vec<MenuAction>, network: &Network, strings: &Strings) {
     let submenu = Menu::new();
-    submenu.add(MF_GRAYED, 0, &label(&network.status));
+    submenu.add(MF_GRAYED, 0, strings.network_status(&network.status));
     if let Some(url) = network.login_url.as_deref().filter(|url| browser_url(url)) {
         submenu.action(
             MF_STRING,
-            "Open Sign-In Page…",
+            strings.sign_in,
             actions,
             MenuAction::Login(url.into()),
         );
     }
     for (title, key, selected) in [
-        (
-            "Allow Managed Addresses and Routes",
-            "allowManaged",
-            network.allow_managed,
-        ),
-        (
-            "Allow Global Addresses and Routes",
-            "allowGlobal",
-            network.allow_global,
-        ),
-        ("Allow Default Route", "allowDefault", network.allow_default),
-        ("Allow DNS", "allowDNS", network.allow_dns),
+        (strings.managed, "allowManaged", network.allow_managed),
+        (strings.global, "allowGlobal", network.allow_global),
+        (strings.default_route, "allowDefault", network.allow_default),
+        (strings.dns, "allowDNS", network.allow_dns),
     ] {
         let flags = MF_STRING | if selected { MF_CHECKED } else { 0 };
         submenu.action(
@@ -154,12 +150,12 @@ fn add_network(menu: &Menu, actions: &mut Vec<MenuAction>, network: &Network) {
     }
     submenu.action(
         MF_STRING,
-        "Leave Network",
+        strings.leave,
         actions,
         MenuAction::Request(Action::Leave(network.id.clone())),
     );
     let name = if network.name.is_empty() {
-        "Network"
+        strings.unnamed
     } else {
         &network.name
     };

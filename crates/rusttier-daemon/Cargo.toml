@@ -44,7 +44,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 route_manager = { version = "0.2", features = ["async"] }
 rusttier = { path = "../rusttier", default-features = false }
 rusttier-cli = { path = "../rusttier-cli", default-features = false }
+rusttier-i18n = { path = "../rusttier-i18n" }
 rusttier-idtool = { path = "../rusttier-idtool" }
+rusttier-management-client = { path = "../rusttier-management-client" }
 rusttier-oidc = { path = "../rusttier-oidc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -71,7 +73,7 @@ zbus = { version = "6", default-features = false, features = ["tokio", "proxy", 
 [target.'cfg(windows)'.dependencies]
 rusttier-windows = { path = "../rusttier-windows" }
 windows-service = "0.8.1"
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_Services", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

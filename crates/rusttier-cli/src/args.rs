@@ -53,6 +53,9 @@ pub(super) enum Command {
     Info,
     /// Show the node address, protocol version, and connectivity.
     Status,
+    /// Import saved ZeroTier One state into this RustTier installation.
+    #[command(subcommand)]
+    Migrate(crate::migration::Migration),
     /// Export a diagnostic report with node, network, peer and interface data.
     Dump {
         /// Destination file. Defaults to zerotier_dump.txt for text reports.

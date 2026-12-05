@@ -4,6 +4,7 @@
 
 mod args;
 mod dump;
+pub mod migration;
 mod output;
 
 use std::error::Error;
@@ -54,6 +55,18 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         (None, Some(path)) => Command::ApiPath(path),
         _ => return Err("expected one command or API path".into()),
     };
+
+    if let Command::Migrate(mode) = command {
+        if !options.host.is_loopback() || options.port.is_some() || options.token.is_some() {
+            return Err("migration works on local state directories; omit the host, port and token overrides".into());
+        }
+        return Ok(migration::run(
+            mode,
+            &options.state_dir,
+            options.json || options.upstream_json,
+        )
+        .await?);
+    }
 
     // Membership commands historically write malformed IDs to stdout with status 2.
     if let Command::Join { id } | Command::Leave { id } = &mut command {
@@ -125,7 +138,7 @@ fn management_request(
     let (method, endpoint) = match command {
         Command::ApiPath(path) => (Method::GET, path.to_string()),
         Command::Info | Command::Status => (Method::GET, "/status".into()),
-        Command::Dump { .. } => unreachable!(),
+        Command::Dump { .. } | Command::Migrate(_) => unreachable!(),
         Command::ListPeers | Command::Peers { .. } => (
             Method::GET,
             if names { "/peer?names=true" } else { "/peer" }.into(),

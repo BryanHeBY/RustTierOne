@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WixLocalization xmlns="http://wixtoolset.org/schemas/v4/wxl" Culture="zh-CN" Codepage="936">
+  <String Id="ProductLanguage" Value="2052" />
+  <String Id="NewerVersion" Value="已安装更新版本的 RustTierOne。" />
+  <String Id="InvalidAdapter" Value="RUSTTIERADAPTER 必须为 wintun 或 tap。" />
+  <String Id="ServiceDescription" Value="RustTierOne 虚拟网络服务" />
+  <String Id="ClientFeature" Value="RustTierOne 服务和命令行工具" />
+  <String Id="DesktopFeature" Value="RustTierOne 桌面应用和托盘" />
+</WixLocalization>

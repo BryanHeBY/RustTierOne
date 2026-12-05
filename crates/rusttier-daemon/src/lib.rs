@@ -11,6 +11,7 @@ mod jsonp;
 mod lifecycle;
 mod management;
 mod metrics;
+mod migration;
 #[cfg(feature = "moon-endpoints")]
 mod moon_endpoints;
 mod peer_cache;
@@ -138,6 +139,7 @@ pub fn run_from_env() -> ExitCode {
             let forwarded = std::iter::once("rusttier-idtool".into()).chain(args.skip(1));
             return rusttier_idtool::run_from(forwarded);
         }
+        Some("migrate") => return migration::run_from(args),
         _ => {}
     }
     match start(Options::parse_from(program.into_iter().chain(args))) {
@@ -221,6 +223,7 @@ async fn run(
                 home.display()
             )
         })?;
+    migration::check_ready(home)?;
     let peer_writes = peer_cache::PeerWrites::start(store.try_clone()?)?;
     let (stop, shutdown) = watch::channel(false);
     let (drained, mut wait_for_drain) = watch::channel(false);

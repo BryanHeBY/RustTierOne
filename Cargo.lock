@@ -2502,8 +2502,10 @@ dependencies = [
  "rustix",
  "rusttier",
  "rusttier-cli",
+ "rusttier-i18n",
  "rusttier-idtool",
  "rusttier-linux",
+ "rusttier-management-client",
  "rusttier-oidc",
  "rusttier-windows",
  "serde",
@@ -2529,6 +2531,7 @@ dependencies = [
  "clap",
  "find-msvc-tools",
  "hyper",
+ "rusttier-i18n",
  "rusttier-management-client",
  "serde",
  "serde_json",
@@ -2536,6 +2539,10 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
 ]
+
+[[package]]
+name = "rusttier-i18n"
+version = "0.1.0"
 
 [[package]]
 name = "rusttier-idtool"
@@ -2587,6 +2594,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "serde",
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",

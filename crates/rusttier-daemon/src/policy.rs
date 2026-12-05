@@ -113,7 +113,7 @@ impl NetworkPolicy {
         }
     }
 
-    fn parse(contents: &str) -> io::Result<Self> {
+    pub(crate) fn parse(contents: &str) -> io::Result<Self> {
         let mut policy = Self::default();
         let mut saved_whitelist = Vec::new();
         for (key, value) in contents.lines().filter_map(|line| line.split_once('=')) {

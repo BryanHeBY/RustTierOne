@@ -148,6 +148,10 @@ enum DiscoveryOwner {
     Unknown(u32),
 }
 
+pub(crate) fn migration_source_in_use(home: &Path) -> io::Result<bool> {
+    Ok(!matches!(stock_process(home)?, DiscoveryOwner::Stale))
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]

@@ -3,10 +3,10 @@
      xmlns:fire="http://wixtoolset.org/schemas/v4/wxs/firewall"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="RustTierOne" Manufacturer="RustTierOne" Version="$(var.ProductVersion)"
-           Scope="perMachine" InstallerVersion="500"
+           Scope="perMachine" InstallerVersion="500" Language="!(loc.ProductLanguage)"
            UpgradeCode="{694B6420-5AB4-4D7B-94A3-504F27115DA6}">
-    <MajorUpgrade Schedule="afterInstallInitialize"
-                  DowngradeErrorMessage="A newer version of RustTierOne is installed." />
+    <MajorUpgrade Schedule="afterInstallInitialize" IgnoreLanguage="yes"
+                  DowngradeErrorMessage="!(loc.NewerVersion)" />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="RustTierIcon" SourceFile="$(var.Icon)" />
     <Property Id="ARPPRODUCTICON" Value="RustTierIcon" />
@@ -21,16 +21,17 @@
     <SetProperty Id="RUSTTIERADAPTER" Action="ChooseDefaultAdapter"
                  Value="wintun" After="UsePreviousAdapter" Condition="NOT RUSTTIERADAPTER" />
     <Launch Condition='Installed OR RUSTTIERADAPTER = "wintun" OR RUSTTIERADAPTER = "tap"'
-            Message="RUSTTIERADAPTER must be wintun or tap." />
+            Message="!(loc.InvalidAdapter)" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
     <ui:WixUI Id="WixUI_FeatureTree" />
+    <UIRef Id="WixUI_ErrorProgressText" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="RustTierOne">
         <Component Id="Daemon" Guid="*">
           <File Id="DaemonExe" Source="$(var.Binaries)\rusttier-one.exe" KeyPath="yes" />
           <ServiceInstall Id="InstallRustTierService" Name="RustTierOneService"
-                          DisplayName="RustTierOne" Description="RustTierOne virtual network service"
+                          DisplayName="RustTierOne" Description="!(loc.ServiceDescription)"
                           Type="ownProcess" Start="auto" ErrorControl="normal"
                           Arguments="--service --adapter [RUSTTIERADAPTER]" />
           <ServiceControl Id="ControlRustTierService" Name="RustTierOneService"
@@ -84,14 +85,14 @@
       </Directory>
     </StandardDirectory>
 
-    <Feature Id="Client" Title="RustTierOne Service and Command-Line Tools" Level="1" AllowAbsent="no">
+    <Feature Id="Client" Title="!(loc.ClientFeature)" Level="1" AllowAbsent="no">
       <ComponentRef Id="Daemon" />
       <ComponentRef Id="Cli" />
       <ComponentRef Id="IdentityTool" />
       <ComponentRef Id="Wintun" />
       <ComponentRef Id="Licenses" />
       <ComponentRef Id="ServiceState" />
-      <Feature Id="DesktopFeature" Title="RustTierOne Desktop and Tray" Level="1">
+      <Feature Id="DesktopFeature" Title="!(loc.DesktopFeature)" Level="1">
         <Level Value="0" Condition='ZTHEADLESS = "Yes"' />
         <ComponentRef Id="Desktop" />
       </Feature>

@@ -1,0 +1,8 @@
+[package]
+name = "rusttier-i18n"
+description = "Language selection for RustTierOne user interfaces"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false

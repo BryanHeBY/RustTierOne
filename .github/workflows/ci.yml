@@ -411,13 +411,24 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"$').Matches[0].Groups[1].Value
           $next = [Version]::Parse($version)
           $nextVersion = '{0}.{1}.{2}' -f $next.Major, $next.Minor, ($next.Build + 1)
-          ./packaging/windows/build.ps1 -WintunDll $env:RUSTTIER_TEST_WINTUN_DLL -WintunLicense $license -ProductVersion $version -Binaries target/release
-          ./packaging/windows/build.ps1 -WintunDll $env:RUSTTIER_TEST_WINTUN_DLL -WintunLicense $license -ProductVersion $nextVersion -Binaries target/release
-          ./tests/windows-msi.ps1 -OriginalMsi "target/windows-package/RustTierOne-$version-x64.msi" -UpgradeMsi "target/windows-package/RustTierOne-$nextVersion-x64.msi"
-          "RUSTTIER_WINDOWS_MSI=target/windows-package/RustTierOne-$version-x64.msi" >> $env:GITHUB_ENV
-      - name: Upload the Windows x64 installer
+          $packageArgs = @{
+            WintunDll = $env:RUSTTIER_TEST_WINTUN_DLL
+            WintunLicense = $license
+            Binaries = 'target/release'
+          }
+          ./packaging/windows/build.ps1 @packageArgs -ProductVersion $version -Culture en-US
+          ./packaging/windows/build.ps1 @packageArgs -ProductVersion $version -Culture zh-CN
+          ./packaging/windows/build.ps1 @packageArgs -ProductVersion $nextVersion -Culture zh-CN
+          ./tests/windows-msi.ps1 `
+            -OriginalMsi "target/windows-package/RustTierOne-$version-x64-en-US.msi" `
+            -ChineseMsi "target/windows-package/RustTierOne-$version-x64-zh-CN.msi" `
+            -UpgradeMsi "target/windows-package/RustTierOne-$nextVersion-x64-zh-CN.msi"
+          "RUSTTIER_WINDOWS_MSI_VERSION=$version" >> $env:GITHUB_ENV
+      - name: Upload English and Chinese Windows installers
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rusttier-one-windows-x64-msi
-          path: ${{ env.RUSTTIER_WINDOWS_MSI }}
+          path: |
+            target/windows-package/RustTierOne-${{ env.RUSTTIER_WINDOWS_MSI_VERSION }}-x64-en-US.msi
+            target/windows-package/RustTierOne-${{ env.RUSTTIER_WINDOWS_MSI_VERSION }}-x64-zh-CN.msi
           if-no-files-found: error

@@ -1,6 +1,6 @@
 //! Run the Windows notification icon and dispatch actions from its message loop.
 
-mod join_dialog;
+mod dialog;
 mod menu;
 
 use std::cell::{Cell, OnceCell};
@@ -20,13 +20,15 @@ use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW, ShellExecuteW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
 use crate::management::{self, Action, View};
+use crate::strings::Strings;
+use rusttier_i18n::Language;
 
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const REFRESH_TIMER: usize = 1;
@@ -37,13 +39,16 @@ struct App {
     instance: HINSTANCE,
     icon: HICON,
     state_dir: PathBuf,
+    language: Language,
+    strings: &'static Strings,
     requests: SyncSender<Action>,
     view: Arc<Mutex<View>>,
     taskbar_created: u32,
     dialog: Cell<HWND>,
+    dialog_kind: Cell<dialog::Kind>,
 }
 
-pub(crate) fn run(state_dir: PathBuf) -> Result<(), Box<dyn Error>> {
+pub(crate) fn run(state_dir: PathBuf, language: Language) -> Result<(), Box<dyn Error>> {
     // SAFETY: This named mutex serializes desktop UI instances in the current logon session.
     let handle = unsafe { CreateMutexW(ptr::null(), 0, w!("Local\\RustTierOneDesktop")) };
     if handle.is_null() {
@@ -68,10 +73,13 @@ pub(crate) fn run(state_dir: PathBuf) -> Result<(), Box<dyn Error>> {
             instance,
             icon,
             state_dir,
+            language,
+            strings: Strings::for_language(language),
             requests,
             view,
             taskbar_created,
             dialog: Cell::new(ptr::null_mut()),
+            dialog_kind: Cell::new(dialog::Kind::Join),
         });
         assert!(result.is_ok(), "desktop UI initializes once");
     });
@@ -79,8 +87,8 @@ pub(crate) fn run(state_dir: PathBuf) -> Result<(), Box<dyn Error>> {
     register_window(
         instance,
         icon,
-        join_dialog::WINDOW_CLASS,
-        Some(join_dialog::handle_message),
+        dialog::WINDOW_CLASS,
+        Some(dialog::handle_message),
     )?;
     // SAFETY: The class is registered above and the hidden window lives on this UI thread.
     let window = unsafe {
@@ -102,7 +110,11 @@ pub(crate) fn run(state_dir: PathBuf) -> Result<(), Box<dyn Error>> {
     if window.is_null() {
         return Err(io::Error::last_os_error().into());
     }
-    APP.with(|slot| update_icon(slot.get().unwrap(), window, NIM_ADD));
+    APP.with(|slot| {
+        let app = slot.get().unwrap();
+        update_icon(app, window, NIM_ADD);
+        offer_import(app, window);
+    });
     // SAFETY: The window belongs to this thread and the timer delivers only WM_TIMER messages.
     if unsafe { SetTimer(window, REFRESH_TIMER, 500, None) } == 0 {
         let error = io::Error::last_os_error();
@@ -175,6 +187,10 @@ unsafe extern "system" fn tray_window(
             update_icon(app, window, NIM_ADD);
             true
         }
+        Some(app) if message == TRAY_MESSAGE && lparam as u32 == NIN_BALLOONUSERCLICK => {
+            dialog::open(app, window, dialog::Kind::Import);
+            true
+        }
         Some(app)
             if message == TRAY_MESSAGE
                 && [WM_LBUTTONUP, WM_RBUTTONUP].contains(&(lparam as u32)) =>
@@ -186,7 +202,10 @@ unsafe extern "system" fn tray_window(
             update_icon(app, window, NIM_MODIFY);
             let notice = app.view.lock().unwrap().notice.take();
             if let Some(error) = notice {
-                show_error(window, &error)
+                show_error(
+                    window,
+                    &format!("{}\n\n{error}", app.strings.command_failed),
+                )
             }
             true
         }
@@ -228,11 +247,7 @@ fn update_icon(app: &App, window: HWND, action: u32) {
             |snapshot| {
                 format!(
                     "RustTierOne · {} · {}",
-                    if snapshot.status.online {
-                        "Online"
-                    } else {
-                        "Offline"
-                    },
+                    app.strings.online_state(snapshot.status.online),
                     snapshot.status.address
                 )
             },
@@ -247,14 +262,15 @@ fn update_icon(app: &App, window: HWND, action: u32) {
 fn popup(app: &App, window: HWND) {
     // The popup has its own message loop. Release the view lock before showing it.
     let snapshot = app.view.lock().unwrap().result.clone();
-    let Some(action) = menu::choose(window, snapshot.as_ref()) else {
+    let Some(action) = menu::choose(window, snapshot.as_ref(), app.strings) else {
         return;
     };
     match action {
         menu::MenuAction::Request(action) => send(app, window, action),
-        menu::MenuAction::Join => join_dialog::open(app, window),
+        menu::MenuAction::Join => dialog::open(app, window, dialog::Kind::Join),
+        menu::MenuAction::Import => dialog::open(app, window, dialog::Kind::Import),
         menu::MenuAction::Authorize => authorize(app, window),
-        menu::MenuAction::Login(url) => shell(window, w!("open"), &wide(&url), None),
+        menu::MenuAction::Login(url) => shell(window, w!("open"), &wide(&url), None, app.strings),
         menu::MenuAction::Exit => {
             // SAFETY: This handler owns the tray window and can destroy it on the UI thread.
             unsafe { DestroyWindow(window) };
@@ -264,10 +280,7 @@ fn popup(app: &App, window: HWND) {
 
 fn send(app: &App, window: HWND, action: Action) {
     if app.requests.try_send(action).is_err() {
-        show_error(
-            window,
-            "The RustTier service is busy. Try again in a moment.",
-        );
+        show_error(window, app.strings.busy);
     }
 }
 
@@ -276,14 +289,54 @@ fn authorize(app: &App, window: HWND) {
         Ok(path) => path,
         Err(error) => return show_error(window, &error.to_string()),
     };
-    let Some(parameters) = authorization_args(&app.state_dir) else {
-        return show_error(window, "Invalid RustTier state directory.");
+    let Some(parameters) = elevated_args(&app.state_dir, app.language, None) else {
+        return show_error(window, app.strings.invalid_state_dir);
     };
     let executable: Vec<u16> = executable.as_os_str().encode_wide().chain([0]).collect();
-    shell(window, w!("runas"), &executable, Some(&parameters));
+    shell(
+        window,
+        w!("runas"),
+        &executable,
+        Some(&parameters),
+        app.strings,
+    );
 }
 
-fn authorization_args(state: &Path) -> Option<Vec<u16>> {
+fn import(app: &App, window: HWND, source: &Path) {
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            return show_error(window, &format!("{}\n\n{error}", app.strings.import_failed));
+        }
+    };
+    let Some(parameters) = elevated_args(&app.state_dir, app.language, Some(source)) else {
+        return show_error(window, app.strings.invalid_state_dir);
+    };
+    let executable: Vec<u16> = executable.as_os_str().encode_wide().chain([0]).collect();
+    shell(
+        window,
+        w!("runas"),
+        &executable,
+        Some(&parameters),
+        app.strings,
+    );
+}
+
+fn elevated_args(state: &Path, language: Language, source: Option<&Path>) -> Option<Vec<u16>> {
+    let mut args = wide(&format!("--language {} --state-dir ", language.tag()));
+    args.pop();
+    args.extend(quote_path(state)?);
+    if let Some(source) = source {
+        args.extend(" --import-from ".encode_utf16());
+        args.extend(quote_path(source)?);
+    } else {
+        args.extend(" --authorize".encode_utf16());
+    }
+    args.push(0);
+    Some(args)
+}
+
+fn quote_path(state: &Path) -> Option<Vec<u16>> {
     let path: Vec<u16> = state.as_os_str().encode_wide().collect();
     if path
         .iter()
@@ -297,16 +350,21 @@ fn authorization_args(state: &Path) -> Option<Vec<u16>> {
         .take_while(|&&unit| unit == u16::from(b'\\'))
         .count();
     Some(
-        "--authorize --state-dir \""
-            .encode_utf16()
+        std::iter::once(u16::from(b'"'))
             .chain(path)
             .chain(std::iter::repeat_n(u16::from(b'\\'), trailing))
-            .chain([u16::from(b'"'), 0])
+            .chain([u16::from(b'"')])
             .collect(),
     )
 }
 
-fn shell(window: HWND, operation: PCWSTR, target: &[u16], arguments: Option<&[u16]>) {
+fn shell(
+    window: HWND,
+    operation: PCWSTR,
+    target: &[u16],
+    arguments: Option<&[u16]>,
+    strings: &Strings,
+) {
     // SAFETY: The target, operation and optional arguments are NUL terminated for the shell call.
     let result = unsafe {
         ShellExecuteW(
@@ -319,7 +377,7 @@ fn shell(window: HWND, operation: PCWSTR, target: &[u16], arguments: Option<&[u1
         )
     };
     if result as usize <= 32 {
-        show_error(window, "Windows could not open the requested item.")
+        show_error(window, strings.open_failed)
     }
 }
 
@@ -336,7 +394,52 @@ pub(crate) fn show_error(window: HWND, error: &str) {
     };
 }
 
-fn wide(text: &str) -> Vec<u16> {
+fn offer_import(app: &App, window: HWND) {
+    if !rusttier_management_client::migration::default_source_dir().is_dir() {
+        return;
+    }
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let directory = PathBuf::from(local).join("RustTierOne");
+    if std::fs::create_dir_all(&directory).is_err()
+        || std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(directory.join("zerotier-import-offered"))
+            .is_err()
+    {
+        return;
+    }
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    for (slot, unit) in data
+        .szInfoTitle
+        .iter_mut()
+        .take(63)
+        .zip(app.strings.import_title.encode_utf16())
+    {
+        *slot = unit;
+    }
+    for (slot, unit) in data
+        .szInfo
+        .iter_mut()
+        .take(255)
+        .zip(app.strings.import_offer.encode_utf16())
+    {
+        *slot = unit;
+    }
+    // SAFETY: The icon and its window are live, and Windows copies the notification.
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+}
+
+pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16()
         .filter(|&unit| unit != 0)
         .chain([0])
@@ -349,10 +452,15 @@ mod tests {
 
     #[test]
     fn quotes_state_paths_with_trailing_backslashes() {
-        let args = authorization_args(Path::new("C:\\RustTier State\\")).unwrap();
+        let args = elevated_args(
+            Path::new("C:\\RustTier State\\"),
+            Language::SimplifiedChinese,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             String::from_utf16(&args[..args.len() - 1]).unwrap(),
-            "--authorize --state-dir \"C:\\RustTier State\\\\\""
+            "--language zh-CN --state-dir \"C:\\RustTier State\\\\\" --authorize"
         );
     }
 }

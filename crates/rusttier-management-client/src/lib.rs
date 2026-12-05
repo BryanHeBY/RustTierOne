@@ -3,6 +3,7 @@
 #![warn(missing_docs)]
 
 mod discovery;
+pub mod migration;
 mod state_dir;
 mod transport;
 #[cfg(windows)]

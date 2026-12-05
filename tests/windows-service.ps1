@@ -27,11 +27,10 @@ try {
     Start-Service -Name $name
     Wait-RustTierService 'Running'
 
-    $env:ZEROTIER_HOME = $state
-    $initial = Invoke-RustTier @('-j', 'info')
-    if ($initial.address -notmatch '^[0-9a-f]{10}$') { throw 'CLI did not return the service node address' }
     $env:ZEROTIER_HOME = $unused
     $env:RUSTTIER_HOME = $state
+    $initial = Invoke-RustTier @('-j', 'info')
+    if ($initial.address -notmatch '^[0-9a-f]{10}$') { throw 'CLI did not return the service node address' }
     foreach ($id in $networks) {
         $joined = Invoke-RustTier @('-j', 'join', $id)
         if ($joined.id -ne $id) { throw "CLI did not join $id" }

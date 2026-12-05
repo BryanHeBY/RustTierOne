@@ -11,6 +11,7 @@ publish = false
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["net", "rt", "time"] }
 
 [target.'cfg(unix)'.dependencies]

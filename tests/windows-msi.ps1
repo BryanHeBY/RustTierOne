@@ -1,6 +1,7 @@
 # Exercise a fresh headless install, a desktop upgrade, and removal on a clean runner.
 param(
     [Parameter(Mandatory = $true)] [string] $OriginalMsi,
+    [Parameter(Mandatory = $true)] [string] $ChineseMsi,
     [Parameter(Mandatory = $true)] [string] $UpgradeMsi
 )
 $ErrorActionPreference = 'Stop'
@@ -8,6 +9,7 @@ $service = 'RustTierOneService'
 $state = Join-Path $env:ProgramData 'RustTierOne'
 $install = Join-Path $env:ProgramFiles 'RustTierOne'
 $cli = Join-Path $install 'rusttier-cli.exe'
+$idtool = Join-Path $install 'rusttier-idtool.exe'
 $desktop = Join-Path $install 'rusttier-desktop-ui.exe'
 $shortcuts = @(
     (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'RustTierOne\RustTierOne.lnk')
@@ -17,6 +19,27 @@ $desktopPaths = @($desktop) + $shortcuts
 $original = (Resolve-Path -LiteralPath $OriginalMsi).Path
 $upgrade = (Resolve-Path -LiteralPath $UpgradeMsi).Path
 $active = $null
+$legacy = Join-Path $env:RUNNER_TEMP ('zerotier-import-' + [Guid]::NewGuid().ToString('N'))
+
+function Get-MsiStrings([string] $path, [string] $sql) {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $database = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($path, 0))
+    $view = $database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $database, @($sql))
+    $null = $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+    while ($record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)) {
+        $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
+    }
+    $null = $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null)
+}
+
+$languageQuery = 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductLanguage'''
+if ((Get-MsiStrings $original $languageQuery) -ne '1033') { throw 'The English MSI has an incorrect language' }
+$chinese = (Resolve-Path -LiteralPath $ChineseMsi).Path
+foreach ($package in @($chinese, $upgrade)) {
+    if ((Get-MsiStrings $package $languageQuery) -ne '2052') { throw 'The Chinese MSI has an incorrect language' }
+    $controls = Get-MsiStrings $package 'SELECT `Text` FROM `Control`'
+    if (!($controls -match '安装|下一步')) { throw 'The Chinese MSI wizard was not localized' }
+}
 
 function Invoke-Installer([string] $operation, [string] $package, [string] $properties = '') {
     $log = Join-Path $env:RUNNER_TEMP "rusttier-msi-$([Guid]::NewGuid().ToString('N')).log"
@@ -51,6 +74,40 @@ try {
     if (!(Test-Path (Join-Path $install 'wintun.dll'))) { throw 'The installer did not deploy Wintun' }
     if ((Get-Service -Name $service).StartType -ne 'Automatic') { throw 'The Windows service did not register for automatic start' }
 
+    New-Item -ItemType Directory -Force -Path (Join-Path $legacy 'networks.d') | Out-Null
+    $secret = Join-Path $legacy 'identity.secret'
+    $public = Join-Path $legacy 'identity.public'
+    & $idtool generate $secret $public | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not generate the ZeroTier identity fixture' }
+    $expected = ((Get-Content -Raw $public) -split ':')[0]
+    $network = '123456789a000001'
+    New-Item -ItemType File -Path (Join-Path $legacy "networks.d/$network.conf") | Out-Null
+    Set-Content -Encoding ascii -Path (Join-Path $legacy "networks.d/$network.local.conf") -Value 'allowDNS=1'
+    Set-Content -Encoding ascii -Path (Join-Path $legacy 'local.conf') -Value '{"settings":{"allowTcpFallbackRelay":false}}'
+    $tokenPath = Join-Path $state 'authtoken.secret'
+    $token = Get-Content -Raw $tokenPath
+    $env:ZEROTIER_HOME = $legacy
+    $reply = & $cli migrate zerotier --dry-run --json
+    if ($LASTEXITCODE -ne 0) { throw 'Could not preview the default-path import' }
+    $preview = $reply | ConvertFrom-Json
+    if ($preview.address -ne $expected -or $preview.previous_address -ne $node -or $preview.applied) {
+        throw 'The import preview did not report both node identities'
+    }
+    if ($preview.networks -notcontains $network -or $preview.settings -notcontains 'allowTcpFallbackRelay') {
+        throw 'The import preview omitted the network or compatible global setting'
+    }
+    $reply = & $cli migrate zerotier --replace-identity --activate --json
+    if ($LASTEXITCODE -ne 0) { throw 'Could not activate the imported identity' }
+    $result = $reply | ConvertFrom-Json
+    if (!$result.activated -or (Get-RustTierNodeId) -ne $expected) { throw 'RustTier started with the wrong identity' }
+    if (!(Test-Path (Join-Path $result.backup 'identity.secret'))) { throw 'Import did not preserve the prior identity in a backup' }
+    if ((Get-Content -Raw $tokenPath) -ne $token) { throw 'Import changed the existing management token' }
+    if ((Get-Content -Raw (Join-Path $state "networks.d/$network.local.conf")) -notmatch 'allowDNS=1') {
+        throw 'Import lost the saved network policy'
+    }
+    if ((Get-Content -Raw $public) -notmatch "^$expected" -or !(Test-Path $secret)) { throw 'The source identity was disturbed' }
+    $node = $expected
+
     Invoke-Installer '/i' $upgrade 'ADDLOCAL=Client,DesktopFeature'
     $active = $upgrade
     if ((Get-RustTierNodeId) -ne $node) { throw 'The MSI upgrade changed node identity' }
@@ -72,5 +129,6 @@ try {
     if (!(Test-Path (Join-Path $state 'identity.secret'))) { throw 'Uninstall lost the saved node identity' }
 } finally {
     if ($active) { Invoke-Installer '/x' $active }
-    Remove-Item -LiteralPath $state -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item Env:ZEROTIER_HOME -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath @($state, $legacy) -Recurse -Force -ErrorAction SilentlyContinue
 }

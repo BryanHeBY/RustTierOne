@@ -35,14 +35,28 @@ The daemon, CLI, and tray resolve their state directory in this order.
 
 1. An explicit path. Pass `-D <directory>` to the daemon, CLI, or tray.
 2. `RUSTTIER_HOME`.
-3. ZeroTier-compatible `ZEROTIER_HOME`.
-4. The Windows common application data directory, typically `C:\ProgramData\RustTierOne`.
+3. The Windows common application data directory, typically `C:\ProgramData\RustTierOne`.
 
 An environment variable set in your PowerShell session affects programs launched from that shell. For an installed service, set the override in the service's environment. In the selected directory the CLI reads `zerotier-one.port` and `authtoken.secret`. It also accepts an explicit port and token via `-p` and `-T`. [ZeroTier One 1.16.2 state directory lookup](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/osdep/OSUtils.cpp#L404-L450)
 
 Use `rusttier-cli.exe set <network-id> allowDefault=1` to accept the controller's default routes. The daemon installs two more-specific routes for each enabled default and pins its physical sockets to their interfaces. Use `allowDNS=1` to install the controller's DNS suffix and nameservers in Windows Name Resolution Policy Table. The daemon removes its routes and DNS rule when you disable the corresponding policy or leave the network.
 
 Build the optional native tray with `cargo build --locked --release -p rusttier-desktop-ui`. Run `rusttier-desktop-ui.exe` in your Windows desktop session. If the tray cannot read the service token, use **Authorize Desktop Access** in its menu and approve the UAC prompt under the same Windows account. The tray stores the authorized credential in Windows Credential Manager for that account. It provides join, leave, DNS and route settings, and opens SSO in the default browser.
+
+The tray follows the Windows display language for English and Simplified Chinese. Pass `--language en` or `--language zh-CN` to select a language explicitly. RustTier's local sign-in result page follows the browser language.
+
+## Import from ZeroTier
+
+Choose **Import from ZeroTier** or **从 ZeroTier 导入** in the tray. The source defaults to `C:\ProgramData\ZeroTier\One` or the path in `ZEROTIER_HOME`. A one-time tray notification offers an import when the tray first detects a local ZeroTier state directory. The preview shows the source node address, saved networks, and whether a source service is running. A different target identity is backed up before replacement.
+
+From an elevated PowerShell, use the same importer through the CLI.
+
+```powershell
+rusttier-cli.exe migrate zerotier --dry-run
+rusttier-cli.exe migrate zerotier --activate --replace-identity
+```
+
+`--activate` stops the installed services, copies the state, and checks the node address after starting RustTierOne. The old service stays disabled after a successful switch. Omitting `--activate` applies the import with both services stopped. Set `--from` or `-D` for custom source and destination paths.
 
 ## Windows installer
 
@@ -52,14 +66,16 @@ On Windows, run the packaging script with the .NET 10 SDK and the DLL and licens
 .\packaging\windows\build.ps1 -WintunDll C:\wintun\bin\amd64\wintun.dll -WintunLicense C:\wintun\LICENSE.txt
 ```
 
+The script builds the English installer by default. Pass `-Culture zh-CN` for the Simplified Chinese MSI. The language suffix identifies the installer language.
+
 The MSI in `target/windows-package` installs the service, CLI, identity tool, Wintun, and native desktop app. It starts the service and adds Start Menu and login shortcuts for the tray. For a silent service-only install, replace `0.1.0` with the version of the MSI you built or downloaded.
 
 ```powershell
-msiexec /i "RustTierOne-0.1.0-x64.msi" ZTHEADLESS=Yes /qn
+msiexec /i "RustTierOne-0.1.0-x64-en-US.msi" ZTHEADLESS=Yes /qn
 ```
 
 `ZTHEADLESS=Yes` omits the tray and keeps Windows virtual interfaces enabled. Set `RUSTTIERADAPTER=tap` when the signed TAP-Windows6 driver is already installed. An upgrade preserves the selected backend unless you pass a new value. It also preserves the installed desktop feature selection. To add the tray during a silent upgrade, pass `ADDLOCAL=Client,DesktopFeature`. Upgrades and uninstallation preserve the node identity in the service state directory.
 
-The Windows installer job builds the MSI, installs it in service-only mode, upgrades it to the desktop installation, and verifies that uninstall removes the service while retaining its state. It attaches the built unsigned MSI to the workflow run.
+The Windows installer job builds both languages, imports a ZeroTier identity into the installed service, upgrades from the English service-only installation to the Chinese desktop installation, and checks that uninstall retains the state. Both unsigned installers are available in the workflow artifacts.
 
 The Windows CI job tests the SDK and joins isolated fixture networks with signed configurations from a pristine ZeroTier One 1.16.2 core. The Wintun and TAP scenarios check dual-stack traffic and confirm that leaving removes managed interface state. The service test checks CLI discovery, stop and restart, identity retention, and multiple saved networks. The fixture source and commands are in [the test workflow](../.github/workflows/ci.yml).

@@ -8,7 +8,7 @@ The Linux executables are `rusttier-one`, `rusttier-cli`, and `rusttier-idtool`.
 
 `cargo run --bin rusttier-one -- --state-dir ./node-state` starts a node with IPv4 and IPv6 UDP transport on port 9993 and a local HTTP API on `127.0.0.1:9993` and `[::1]:9993` when IPv6 is available. It discovers underlay addresses and binds each UDP socket to its interface. Use `--bind <address>` to select a single local address or `--port 0` to pick the port automatically. The daemon stores the port in `zerotier-one.port` and the private authentication token in `authtoken.secret` in the state directory.
 
-The daemon and CLI resolve the state directory in the same order. An explicit path takes precedence, followed by `RUSTTIER_HOME`, the compatibility variable `ZEROTIER_HOME`, and the platform default. On Linux the default is `/var/lib/rusttier-one`. [ZeroTier One 1.16.2 state directory lookup](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/osdep/OSUtils.cpp#L404-L450)
+The daemon and CLI resolve the state directory in the same order. An explicit path takes precedence, followed by `RUSTTIER_HOME` and the platform default. On Linux the default is `/var/lib/rusttier-one`. The import command uses `ZEROTIER_HOME` as a source override.
 
 The daemon trims surrounding spaces, tabs, line endings and NUL padding from existing management and metrics token files. It reads the original tokens in place, so clients can keep using the same credentials when switching from ZeroTier One. It tightens an imported private identity or token file to mode 0600 if the file grants access to its group or other users. [ZeroTier One 1.16.2 credential permissions](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/one.cpp#L2295)
 
@@ -25,6 +25,17 @@ A root launcher can pass `--user <account>` to run `rusttier-one` under an exist
 A root launch automatically uses `rusttier-one` or `zerotier-one` when the account owns the existing state directory. This preserves the service account when taking over a ZeroTier installation. To enable automatic selection for a new installation, provision the directory under the dedicated account before startup. RustTier keeps the launcher's credentials for other directories, and `-U` (`--keep-user`) explicitly preserves them in both launch modes. `-U` and `--user` are mutually exclusive. [ZeroTier One 1.16.2 service account selection](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/one.cpp#L1762)
 
 ## State directory and migration
+
+Preview a copy into RustTier's state directory, then stop both daemons before applying it.
+
+```sh
+rusttier-cli migrate zerotier --dry-run
+rusttier-cli migrate zerotier
+```
+
+Use `--from <directory>` for a custom ZeroTier source and `-D <directory>` for a custom RustTier destination. The Linux default source is `/var/lib/zerotier-one`. The command checks and copies the source identity, remembered networks, local network policies, installed Moon definitions, and compatible transport settings from `local.conf`. Existing destination values take precedence for global options. The controller supplies fresh network authorization and configuration after startup.
+
+Pass `--replace-identity` to replace a different destination identity. RustTier saves the displaced state in a backup directory and keeps its existing management credentials. Source files stay in the original directory. On Windows, `--activate` switches the installed services and verifies the imported node address. [Windows import](windows.md#import-from-zerotier)
 
 To migrate a local ZeroTier One state directory, stop the original daemon and start `rusttier-one --state-dir <directory>`. RustTier checks whether the directory's PID identifies a running ZeroTier One process using that directory. The daemon uses the existing node identity, peer cache, network memberships, and local network settings. Saved network and Moon IDs can use either letter case. RustTier reads the lowercase filename first and removes all variants when leaving the network or deorbiting the Moon. Updates to a network's local policy use the lowercase filename for compatibility with ZeroTier One. On Linux, the daemon reads `devicemap` each time it creates a TAP and uses the original client's stable `zt…` names if the mapping is unavailable or the requested name is occupied. [ZeroTier network state files](https://docs.zerotier.com/config/#configuration-files)
 
