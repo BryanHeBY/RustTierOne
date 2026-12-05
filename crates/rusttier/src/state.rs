@@ -67,6 +67,12 @@ pub mod files {
         super::platform::restrict_management(file)
     }
 
+    /// Permit authenticated users to read the service address without granting credential access.
+    #[cfg(windows)]
+    pub fn restrict_discovery(file: &File) -> io::Result<()> {
+        super::platform::restrict_discovery(file)
+    }
+
     /// Check whether two paths name the same directory entry without following links.
     pub fn same_record(canonical: &Path, alternate: &Path) -> io::Result<bool> {
         super::same_record(canonical, alternate)

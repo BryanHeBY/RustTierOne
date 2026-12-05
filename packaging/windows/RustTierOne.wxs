@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:fire="http://wixtoolset.org/schemas/v4/wxs/firewall"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="RustTierOne" Manufacturer="RustTierOne" Version="$(var.ProductVersion)"
+           Scope="perMachine" InstallerVersion="500"
+           UpgradeCode="{694B6420-5AB4-4D7B-94A3-504F27115DA6}">
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of RustTierOne is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="RustTierIcon" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="RustTierIcon" />
+    <Property Id="ZTHEADLESS" Value="No" Secure="yes" />
+    <Property Id="RUSTTIERADAPTER" Value="wintun" Secure="yes" />
+    <Launch Condition='Installed OR RUSTTIERADAPTER = "wintun" OR RUSTTIERADAPTER = "tap"'
+            Message="RUSTTIERADAPTER must be wintun or tap." />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <ui:WixUI Id="WixUI_FeatureTree" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="RustTierOne">
+        <Component Id="Daemon" Guid="*">
+          <File Id="DaemonExe" Source="$(var.Binaries)\rusttier-one.exe" KeyPath="yes" />
+          <ServiceInstall Id="InstallRustTierService" Name="RustTierOneService"
+                          DisplayName="RustTierOne" Description="RustTierOne virtual network service"
+                          Type="ownProcess" Start="auto" ErrorControl="normal"
+                          Arguments="--service --adapter [RUSTTIERADAPTER]" />
+          <ServiceControl Id="ControlRustTierService" Name="RustTierOneService"
+                          Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+          <fire:FirewallException Id="RustTierUnderlay" Name="RustTierOne UDP"
+                                  File="DaemonExe" Protocol="udp" Scope="any" />
+          <Environment Id="RustTierPath" Name="PATH" Action="set" Part="last"
+                       System="yes" Value="[INSTALLFOLDER]" />
+        </Component>
+        <Component Id="Cli" Guid="*">
+          <File Source="$(var.Binaries)\rusttier-cli.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="IdentityTool" Guid="*">
+          <File Source="$(var.Binaries)\rusttier-idtool.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="Wintun" Guid="*">
+          <File Name="wintun.dll" Source="$(var.WintunDll)" KeyPath="yes" />
+        </Component>
+        <Component Id="Licenses" Guid="*">
+          <File Name="LICENSE-RustTierOne.txt" Source="$(var.Repository)\LICENSE" KeyPath="yes" />
+          <File Name="LICENSE-ZeroTier-MPL-2.0.txt" Source="$(var.Repository)\vendor\zerotier-one\LICENSE-MPL.txt" />
+          <File Name="LICENSE-Wintun.txt" Source="$(var.WintunLicense)" />
+          <File Name="Source-and-licenses.txt" Source="$(var.Repository)\packaging\windows\Source-and-licenses.txt" />
+        </Component>
+        <Component Id="Desktop" Guid="*">
+          <File Id="DesktopExe" Source="$(var.Binaries)\rusttier-desktop-ui.exe" KeyPath="yes">
+            <Shortcut Id="OpenRustTier" Name="RustTierOne" Directory="RustTierPrograms"
+                      WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+            <Shortcut Id="StartupRustTier" Name="RustTierOne" Directory="StartupFolder"
+                      WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+          </File>
+          <RemoveFolder Id="RemoveRustTierPrograms" Directory="RustTierPrograms" On="uninstall" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="RustTierPrograms" Name="RustTierOne" />
+    </StandardDirectory>
+    <StandardDirectory Id="StartupFolder" />
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="RustTierState" Name="RustTierOne">
+        <Component Id="ServiceState" Guid="{09427B98-07CB-4D64-B2FA-A20207132BCB}" Permanent="yes">
+          <CreateFolder>
+            <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;AU)" />
+          </CreateFolder>
+          <RegistryValue Root="HKLM" Key="Software\RustTierOne" Name="StateDirectory"
+                         Type="string" Value="[RustTierState]" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Client" Title="RustTierOne Service and Command-Line Tools" Level="1" AllowAbsent="no">
+      <ComponentRef Id="Daemon" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="IdentityTool" />
+      <ComponentRef Id="Wintun" />
+      <ComponentRef Id="Licenses" />
+      <ComponentRef Id="ServiceState" />
+      <Feature Id="DesktopFeature" Title="RustTierOne Desktop and Tray" Level="1">
+        <Level Value="0" Condition='ZTHEADLESS = "Yes"' />
+        <ComponentRef Id="Desktop" />
+      </Feature>
+    </Feature>
+  </Package>
+</Wix>

@@ -44,6 +44,7 @@ The repository builds the core with `ZT_NONFREE=0` and `ZT_CONTROLLER=0`. The [c
 | [`rusttier-windows`](../crates/rusttier-windows) | Wintun and TAP forwarding, managed routes, and Windows DNS policy. |
 | [`rusttier-oidc`](../crates/rusttier-oidc) | OIDC client for version 1 network SSO challenges. |
 | [`rusttier-daemon`](../crates/rusttier-daemon) | Linux and Windows client host and HTTP management API. Builds `rusttier-one`. |
+| [`rusttier-desktop-ui`](../crates/rusttier-desktop-ui) | Native Windows notification icon and network management. |
 | [`rusttier-management-client`](../crates/rusttier-management-client) | Service discovery, authentication, and HTTP requests for management applications. |
 | [`rusttier-cli`](../crates/rusttier-cli) | Commands and output for the local management API. Builds `rusttier-cli`. |
 | [`rusttier-idtool`](../crates/rusttier-idtool) | Identity and signed world tooling. Builds `rusttier-idtool`. |

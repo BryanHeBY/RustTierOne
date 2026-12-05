@@ -281,7 +281,7 @@ jobs:
       - name: Build the foreground client
         run: cargo build --locked -p rusttier-windows --example wintun-client
       - name: Test the daemon, management and identity tools
-        run: cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-idtool --all-features
+        run: cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-idtool -p rusttier-desktop-ui --all-features
       - name: Validate a headless Windows service with the real CLI
         shell: pwsh
         run: |
@@ -345,9 +345,27 @@ jobs:
         run: cargo test --locked -p rusttier-windows --test wintun exchanges_dual_stack_ethernet -- --ignored --nocapture --test-threads=1
       - name: Validate Windows default routes and DNS rule ownership
         run: cargo test --locked -p rusttier-windows --lib -- --include-ignored --test-threads=1
+      - name: Build and test Windows x64 installers
+        shell: pwsh
+        run: |
+          $wintunRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $env:RUSTTIER_TEST_WINTUN_DLL))
+          $license = Join-Path $wintunRoot 'LICENSE.txt'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"$').Matches[0].Groups[1].Value
+          $next = [Version]::Parse($version)
+          $nextVersion = '{0}.{1}.{2}' -f $next.Major, $next.Minor, ($next.Build + 1)
+          ./packaging/windows/build.ps1 -WintunDll $env:RUSTTIER_TEST_WINTUN_DLL -WintunLicense $license -ProductVersion $version
+          ./packaging/windows/build.ps1 -WintunDll $env:RUSTTIER_TEST_WINTUN_DLL -WintunLicense $license -ProductVersion $nextVersion -Binaries target/release
+          ./tests/windows-msi.ps1 -OriginalMsi "target/windows-package/RustTierOne-$version-x64.msi" -UpgradeMsi "target/windows-package/RustTierOne-$nextVersion-x64.msi"
+          "RUSTTIER_WINDOWS_MSI=target/windows-package/RustTierOne-$version-x64.msi" >> $env:GITHUB_ENV
+      - name: Upload the Windows x64 installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rusttier-one-windows-x64-msi
+          path: ${{ env.RUSTTIER_WINDOWS_MSI }}
+          if-no-files-found: error
       - name: Lint the Windows SDK and tools
         if: ${{ !cancelled() }}
         run: |
           cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --locked -p rusttier-windows -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-idtool --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p rusttier-windows -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-idtool -p rusttier-desktop-ui --all-targets --all-features -- -D warnings

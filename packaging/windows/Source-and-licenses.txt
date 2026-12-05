@@ -1,0 +1,11 @@
+RustTierOne source and Apache-2.0 license
+https://github.com/BryanHeBY/RustTierOne
+
+ZeroTier One 1.16.2 protocol core and RustTierOne modifications are available
+under MPL-2.0 in the source tree's vendor/zerotier-one directory. UPSTREAM.md
+in that directory records the upstream revision and local modifications.
+https://github.com/BryanHeBY/RustTierOne/tree/main/vendor/zerotier-one
+
+The Wintun userspace DLL is the signed x64 binary from the official Wintun
+distribution. See LICENSE-Wintun.txt for its redistribution terms.
+https://www.wintun.net/

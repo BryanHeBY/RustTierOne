@@ -9,7 +9,7 @@ use rusttier::{DirectoryStateStore, Error as NodeError, RuntimeError, StateKey, 
 use tokio::sync::oneshot;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
-use crate::credentials::{write_management, write_private};
+use crate::credentials::{write_discovery, write_private};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -108,11 +108,11 @@ impl<'a> RuntimeFiles<'a> {
 
     pub fn publish(&self, port: u16) -> io::Result<()> {
         let home = self.0.expect("claimed runtime directory");
-        write_management(
+        write_discovery(
             &home.join(PID_FILE),
             std::process::id().to_string().as_bytes(),
         )?;
-        write_management(&home.join(PORT_FILE), port.to_string().as_bytes())
+        write_discovery(&home.join(PORT_FILE), port.to_string().as_bytes())
     }
 
     pub fn remove(mut self) -> io::Result<()> {

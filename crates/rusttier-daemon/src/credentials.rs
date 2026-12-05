@@ -106,6 +106,18 @@ pub(crate) fn write_management(path: &Path, value: &[u8]) -> io::Result<()> {
     }
 }
 
+pub(crate) fn write_discovery(path: &Path, value: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    return write_private(path, value);
+    #[cfg(windows)]
+    {
+        let file = stage_private(path, value)?;
+        state_files::restrict_discovery(file.as_file())?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+
 pub(crate) fn stage_private(path: &Path, value: &[u8]) -> io::Result<tempfile::NamedTempFile> {
     state_files::stage_private(path.parent().unwrap(), value)
 }

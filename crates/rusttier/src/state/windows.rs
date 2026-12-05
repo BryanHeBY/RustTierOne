@@ -58,6 +58,10 @@ pub(super) fn restrict_management(file: &File) -> io::Result<()> {
     set_descriptor(file, w!("D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FR;;;BA)"))
 }
 
+pub(super) fn restrict_discovery(file: &File) -> io::Result<()> {
+    set_descriptor(file, w!("D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FR;;;AU)"))
+}
+
 fn set_descriptor(file: &File, sddl: windows_sys::core::PCWSTR) -> io::Result<()> {
     let mut descriptor = ptr::null_mut();
     // SAFETY: The descriptor string is NUL terminated. Windows allocates

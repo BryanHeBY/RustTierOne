@@ -387,7 +387,7 @@ impl NetworkPolicies {
     // same network. Publish before joining so the first TAP uses these values.
     pub fn load_for_join(&self, network: u64) -> io::Result<()> {
         let canonical = policy_path(&self.directory, network);
-        let aliases = self.files_for(network, false)?;
+        let aliases = self.files_for(network, cfg!(windows))?;
         let path = if FileVersion::read(&canonical)?.is_some() {
             &canonical
         } else {
@@ -418,7 +418,9 @@ impl NetworkPolicies {
             return Ok(());
         }
         let path = policy_path(&self.directory, network);
-        let files = self.files_for(network, false)?;
+        // Windows directory timestamps can lag a visible rename or creation.
+        let refresh_aliases = cfg!(windows);
+        let files = self.files_for(network, refresh_aliases)?;
         let version = FileVersion::read(&path)?;
         let source = if version.is_some() {
             &path
@@ -460,7 +462,7 @@ impl NetworkPolicies {
             None
         };
         if staging.is_some() || !files.is_empty() {
-            let observed = self.files_for(network, false)?;
+            let observed = self.files_for(network, refresh_aliases)?;
             if observed != files
                 || FileVersion::read(&path)? != version
                 || observed

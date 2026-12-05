@@ -35,4 +35,18 @@ The Windows `rusttier-cli` looks under the Windows common application data folde
 
 Use `rusttier-cli.exe set <network-id> allowDefault=1` to accept the controller's default routes. The daemon installs two more-specific routes for each enabled default and pins its physical sockets to their interfaces. Use `allowDNS=1` to install the controller's DNS suffix and nameservers in Windows Name Resolution Policy Table. The daemon removes its routes and DNS rule when you disable the corresponding policy or leave the network.
 
+Build the optional native tray with `cargo build --locked --release -p rusttier-desktop-ui`. Run `rusttier-desktop-ui.exe` in your Windows desktop session. If the tray cannot read the service token, use **Authorize Desktop Access** in its menu and approve the UAC prompt under the same Windows account. The tray stores the authorized credential in Windows Credential Manager for that account. It provides join, leave, DNS and route settings, and opens SSO in the default browser.
+
+## Windows installer
+
+On Windows, run the packaging script with .NET 8 and the DLL and license from the official Wintun archive.
+
+```powershell
+.\packaging\windows\build.ps1 -WintunDll C:\wintun\bin\amd64\wintun.dll -WintunLicense C:\wintun\LICENSE.txt
+```
+
+The MSI in `target/windows-package` installs the service, CLI, identity tool, Wintun, and native desktop app. It starts the service and adds Start Menu and login shortcuts for the tray. A silent service-only installation uses `msiexec /i RustTierOne-<version>-x64.msi ZTHEADLESS=Yes /qn`. This omits the desktop app and keeps Windows virtual interfaces enabled. Set `RUSTTIERADAPTER=tap` when the signed TAP-Windows6 driver is already installed. Upgrades and uninstallation preserve the node identity in the service state directory.
+
+The Windows Actions job builds the MSI, installs it in service-only mode, upgrades it to the desktop installation, and verifies that uninstall removes the service while retaining its state. It attaches the built unsigned MSI to the workflow run.
+
 The Windows CI job tests the SDK and joins an isolated fixture network with signed configurations from a pristine ZeroTier One 1.16.2 core. The Wintun scenario checks direct and managed-route UDP traffic for both address families and confirms that leave removes the interface and its routes. The fixture source and commands are in [the test workflow](../.github/workflows/ci.yml).
