@@ -994,6 +994,8 @@ int main()
 	qosPagesShareThePeersReceiveBudget(5000, 68);
 	qosPagesShareThePeersReceiveBudget(10000, 68);
 	qosPagesShareThePeersReceiveBudget(30000, 68);
+	qosPagesShareThePeersReceiveBudget(60000, 68);
+	qosPagesShareThePeersReceiveBudget(UINT32_MAX, 68);
 	qosPagesShareThePeersReceiveBudget(10000, 510);
 	credentialMetricsCountOnlyLogicalSubmissions();
 	redirectAndReprobePreserveReceiveHistory();

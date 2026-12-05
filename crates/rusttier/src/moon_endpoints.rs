@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use rusttier_sys as ffi;
 
-use crate::{AddressScope, address_scope, net};
+use crate::net;
 
 /// Physical transport used to contact a Moon root.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -47,7 +47,7 @@ impl FromStr for MoonEndpoint {
             _ => return Err(invalid()),
         };
         let (host, port) = if let Ok(address) = authority.parse::<SocketAddr>() {
-            if !usable(address) {
+            if !Self::accepts_address(address) {
                 return Err(invalid());
             }
             (MoonEndpointHost::Ip(address.ip()), address.port())
@@ -82,6 +82,12 @@ impl FromStr for MoonEndpoint {
 }
 
 impl MoonEndpoint {
+    /// Check whether the native core can use this physical address and port.
+    pub fn accepts_address(address: SocketAddr) -> bool {
+        // SAFETY: The converted socket address is live for the synchronous query.
+        unsafe { ffi::ZT_RustTier_isMoonEndpointAddress(&net::to_native(address)) != 0 }
+    }
+
     /// Return the configured physical transport.
     pub fn transport(&self) -> MoonTransport {
         self.transport
@@ -107,21 +113,12 @@ impl MoonEndpoint {
                     tokio::net::lookup_host((name.as_str(), self.port)),
                 )
                 .await??;
-                Ok(addresses.filter(|address| usable(*address)).collect())
+                Ok(addresses
+                    .filter(|address| Self::accepts_address(*address))
+                    .collect())
             }
         }
     }
-}
-
-fn usable(address: SocketAddr) -> bool {
-    address.port() != 0
-        && matches!(
-            address_scope(address.ip()),
-            AddressScope::Private
-                | AddressScope::PseudoPrivate
-                | AddressScope::Shared
-                | AddressScope::Global
-        )
 }
 
 /// A concrete path to an identity already trusted by a loaded Moon definition.

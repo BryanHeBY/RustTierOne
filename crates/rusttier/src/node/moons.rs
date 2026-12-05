@@ -102,4 +102,24 @@ impl<S: StateStore> Node<S> {
         }
         Ok(moons)
     }
+
+    #[cfg(feature = "moon-endpoints")]
+    pub(crate) fn moon_roots(&self, revision: u64) -> (u64, Vec<(u64, u64)>) {
+        unsafe extern "C" fn collect(user: *mut std::ffi::c_void, world: u64, root: u64) {
+            // SAFETY: The query borrows this vector exclusively until all callbacks return.
+            unsafe { &mut *user.cast::<Vec<(u64, u64)>>() }.push((world, root));
+        }
+
+        let mut roots = Vec::new();
+        // SAFETY: The live node calls the visitor synchronously with the supplied vector.
+        let revision = unsafe {
+            ffi::ZT_RustTier_queryMoonRoots(
+                self.raw.as_ptr(),
+                revision,
+                ptr::from_mut(&mut roots).cast(),
+                Some(collect),
+            )
+        };
+        (revision, roots)
+    }
 }

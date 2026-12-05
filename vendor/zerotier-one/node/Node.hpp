@@ -191,6 +191,7 @@ class Node : public NetworkController::Sender {
 
 	World planet() const;
 	std::vector<World> moons() const;
+	uint64_t queryMoonRoots(uint64_t previousRevision, void* user, ZT_RustTier_MoonRootFunction visitor) const;
 
 	inline const Identity& identity() const
 	{

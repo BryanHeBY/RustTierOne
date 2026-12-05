@@ -894,8 +894,7 @@ ZT_ResultCode Node::replaceMoonEndpoints(const ZT_RustTier_MoonEndpoint* endpoin
 {
 	for (size_t i = 0; i < count; ++i) {
 		const auto& e = endpoints[i];
-		const InetAddress address(e.address);
-		if (! e.world || ! e.root || e.root > UINT64_C(0xffffffffff) || ! address.port() || ! Path::isAddressValidForPath(address) || (e.socket != -1 && e.socket < ZT_RUSTTIER_FIRST_STREAM_SOCKET)) {
+		if (! e.world || ! e.root || e.root > UINT64_C(0xffffffffff) || ! ZT_RustTier_isMoonEndpointAddress(&e.address) || (e.socket != -1 && e.socket < ZT_RUSTTIER_FIRST_STREAM_SOCKET)) {
 			return ZT_RESULT_ERROR_BAD_PARAMETER;
 		}
 	}
@@ -925,6 +924,11 @@ World Node::planet() const
 std::vector<World> Node::moons() const
 {
 	return RR->topology->moons();
+}
+
+uint64_t Node::queryMoonRoots(uint64_t previousRevision, void* user, ZT_RustTier_MoonRootFunction visitor) const
+{
+	return RR->topology->queryMoonRoots(previousRevision, user, visitor);
 }
 
 void Node::ncSendConfig(uint64_t nwid, uint64_t requestPacketId, const Address& destination, const NetworkConfig& nc, bool sendLegacyFormatConfig)
@@ -1417,6 +1421,23 @@ enum ZT_ResultCode ZT_RustTier_refreshWirePaths(ZT_Node* node, const int64_t* so
 	catch (...) {
 		return ZT_RESULT_FATAL_ERROR_INTERNAL;
 	}
+}
+
+int ZT_RustTier_isMoonEndpointAddress(const struct sockaddr_storage* address)
+{
+	if (! address) {
+		return 0;
+	}
+	const ZeroTier::InetAddress ip(*address);
+	return ip.port() && ZeroTier::Path::isAddressValidForPath(ip);
+}
+
+uint64_t ZT_RustTier_queryMoonRoots(ZT_Node* node, uint64_t previousRevision, void* user, ZT_RustTier_MoonRootFunction visitor)
+{
+	if (! node || ! visitor) {
+		return 0;
+	}
+	return reinterpret_cast<ZeroTier::Node*>(node)->queryMoonRoots(previousRevision, user, visitor);
 }
 
 enum ZT_ResultCode ZT_RustTier_replaceMoonEndpoints(ZT_Node* node, const ZT_RustTier_MoonEndpoint* endpoints, size_t count)

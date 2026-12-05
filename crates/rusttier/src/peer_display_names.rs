@@ -1,6 +1,6 @@
 //! Cache peer names by authenticated identity and exchange them through user messages.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -116,7 +116,7 @@ impl PeerNames {
                     .is_some_and(|(seen, _)| now.duration_since(*seen) < EXPIRE)
         });
         let mut names = BTreeMap::new();
-        let mut remaining = MAX_QUERIES;
+        let mut pending = BTreeSet::new();
         for id in peers {
             let id = id.as_u64();
             if let Some(alias) = self.config.aliases.get(&id) {
@@ -141,9 +141,16 @@ impl PeerNames {
                     },
                 );
             }
-            if remaining == 0
-                || (self.queries.len() >= MAX_TRACKED && previous.is_none())
-                || previous.is_some_and(|state| now.duration_since(state.requested) < RETRY)
+            if let Some(priority) = self.query_priority(id, now) {
+                pending.insert(priority);
+            }
+        }
+        let mut remaining = MAX_QUERIES;
+        for (_, id) in pending {
+            if remaining == 0 {
+                break;
+            }
+            if (self.queries.len() >= MAX_TRACKED && !self.queries.contains_key(&id))
                 || id == node.id().as_u64()
                 || node
                     .peer(id)?
@@ -166,6 +173,13 @@ impl PeerNames {
             remaining -= 1;
         }
         Ok(names)
+    }
+
+    fn query_priority(&self, id: u64, now: Instant) -> Option<(Option<Instant>, u64)> {
+        // Unqueried peers come first, followed by the least recently queried peers.
+        let last = self.queries.get(&id).map(|state| state.requested);
+        last.is_none_or(|last| now.duration_since(last) >= RETRY)
+            .then_some((last, id))
     }
 
     pub(crate) fn receive(
@@ -213,4 +227,35 @@ fn header(operation: u8, nonce: u64) -> [u8; HEADER] {
     header[1] = operation;
     header[2..].copy_from_slice(&nonce.to_be_bytes());
     header
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_peers_take_priority_over_due_refreshes() {
+        let start = Instant::now();
+        let mut names = PeerNames::default();
+        let mut queried = BTreeSet::new();
+        for now in [start, start + RETRY, start + RETRY * 2] {
+            let pending: BTreeSet<_> = (1..=34)
+                .filter_map(|id| names.query_priority(id, now))
+                .collect();
+            for (_, id) in pending.into_iter().take(MAX_QUERIES) {
+                queried.insert(id);
+                names.queries.insert(
+                    id,
+                    Query {
+                        requested: now,
+                        nonce: id,
+                        answered: false,
+                        reported: None,
+                    },
+                );
+            }
+        }
+        assert_eq!(queried, (1..=34).collect());
+        assert_eq!(names.queries[&34].requested, start + RETRY * 2);
+    }
 }

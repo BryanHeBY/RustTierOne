@@ -407,6 +407,7 @@ bool Topology::addWorld(void* tPtr, const World& newWorld, bool alwaysAcceptNew)
 	}
 
 	if (newWorld.type() == World::TYPE_MOON) {
+		++_moonRootRevision;
 		_memoizeMoonAdvertisements();
 	}
 	_memoizeUpstreams(tPtr);
@@ -454,6 +455,9 @@ void Topology::removeMoon(void* tPtr, const uint64_t id)
 			nm.push_back(*m);
 		}
 	}
+	if (nm.size() != _moons.size()) {
+		++_moonRootRevision;
+	}
 	_moons.swap(nm);
 	if (id != 0) {
 		const uint64_t idtmp[2] = { id, 0 };
@@ -470,6 +474,19 @@ void Topology::removeMoon(void* tPtr, const uint64_t id)
 
 	_memoizeMoonAdvertisements();
 	_memoizeUpstreams(tPtr);
+}
+
+uint64_t Topology::queryMoonRoots(uint64_t previousRevision, void* user, ZT_RustTier_MoonRootFunction visitor)
+{
+	Mutex::Lock lock(_upstreams_m);
+	if (previousRevision != _moonRootRevision) {
+		for (const auto& moon : _moons) {
+			for (const auto& root : moon.roots()) {
+				visitor(user, moon.id(), root.identity.address().toInt());
+			}
+		}
+	}
+	return _moonRootRevision;
 }
 
 void Topology::_memoizeMoonAdvertisements()

@@ -2009,6 +2009,14 @@ typedef struct {
 #define ZT_RUSTTIER_MAX_MOON_ENDPOINTS	256
 #define ZT_RUSTTIER_FIRST_STREAM_SOCKET INT64_C(4611686018427387904)
 
+/** Apply the native path rules to a physical Moon endpoint, including its port. */
+ZT_SDK_API int ZT_RustTier_isMoonEndpointAddress(const struct sockaddr_storage* address);
+
+/** Visit loaded Moon roots if the caller's revision changed. Pass zero for the initial snapshot.
+ * The visitor runs under the topology lock and must not call back into the node. */
+typedef void (*ZT_RustTier_MoonRootFunction)(void* user, uint64_t world, uint64_t root);
+ZT_SDK_API uint64_t ZT_RustTier_queryMoonRoots(ZT_Node* node, uint64_t previousRevision, void* user, ZT_RustTier_MoonRootFunction visitor);
+
 /** Replace the host's resolved Moon endpoint candidates. */
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_replaceMoonEndpoints(ZT_Node* node, const ZT_RustTier_MoonEndpoint* endpoints, size_t count);
 

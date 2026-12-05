@@ -425,6 +425,14 @@ impl NodeHandle {
         self.request(Command::Moons).await
     }
 
+    /// Return the revision and trusted `(world, root)` IDs. Pass zero for the
+    /// initial snapshot. When the revision is unchanged, the returned list is empty.
+    #[cfg(feature = "moon-endpoints")]
+    pub async fn moon_roots(&self, revision: u64) -> Result<(u64, Vec<(u64, u64)>), RuntimeError> {
+        self.request(|reply| Command::MoonRoots(revision, reply))
+            .await
+    }
+
     /// Remove the Moon and its stored definition.
     pub async fn deorbit(&self, world: u64) -> Result<(), RuntimeError> {
         self.request(|reply| Command::Deorbit(world, reply)).await

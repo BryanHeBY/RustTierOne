@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
@@ -22,6 +23,7 @@ const DNS_STALE: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(5);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
 const STAGGER: Duration = Duration::from_millis(250);
+const PATH_REFRESH: Duration = Duration::from_secs(1);
 const MAX_ENDPOINTS: usize = 32;
 const ADDRESSES_PER_FAMILY: usize = 4;
 const MAX_CONNECTING: usize = 4;
@@ -101,8 +103,12 @@ impl Config {
                 continue;
             };
             let (world, root, endpoint) = &key;
-            let ipv4 = addresses.iter().copied().filter(SocketAddr::is_ipv4);
-            let ipv6 = addresses.iter().copied().filter(SocketAddr::is_ipv6);
+            let usable = addresses
+                .iter()
+                .copied()
+                .filter(|address| MoonEndpoint::accepts_address(*address));
+            let ipv4 = usable.clone().filter(SocketAddr::is_ipv4);
+            let ipv6 = usable.filter(SocketAddr::is_ipv6);
             endpoints.extend(
                 ipv4.take(ADDRESSES_PER_FAMILY)
                     .chain(ipv6.take(ADDRESSES_PER_FAMILY))
@@ -151,7 +157,22 @@ impl Candidate {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+fn next_dial<'a>(
+    eligible: impl Iterator<Item = &'a Candidate>,
+    attempts: &BTreeMap<Candidate, Instant>,
+    now: Instant,
+) -> Option<Candidate> {
+    eligible
+        .filter_map(|candidate| {
+            let last = attempts.get(candidate).copied();
+            last.is_none_or(|last| now - last >= RETRY)
+                .then_some((last, *candidate))
+        })
+        .min()
+        .map(|(_, candidate)| candidate)
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
 struct Plan {
     endpoints: BTreeSet<Candidate>,
     listen: BTreeSet<SocketAddr>,
@@ -174,7 +195,7 @@ pub(super) async fn run(
     streams: MoonTcpStreams,
     underlay: Underlay,
 ) {
-    let (resolved, plans) = watch::channel(Plan::default());
+    let (resolved, plans) = watch::channel(Arc::new(Plan::default()));
     tokio::select! {
         _ = resolve(config, resolved) => {},
         result = supervise(node, plans, streams, underlay) => {
@@ -185,7 +206,7 @@ pub(super) async fn run(
     }
 }
 
-async fn resolve(mut config: watch::Receiver<Config>, resolved: watch::Sender<Plan>) {
+async fn resolve(mut config: watch::Receiver<Config>, resolved: watch::Sender<Arc<Plan>>) {
     let mut answers = LastAnswers::new();
     loop {
         let desired = config.borrow_and_update().clone();
@@ -197,10 +218,10 @@ async fn resolve(mut config: watch::Receiver<Config>, resolved: watch::Sender<Pl
             }
         };
         resolved.send_if_modified(|previous| {
-            if *previous == next {
+            if **previous == next {
                 return false;
             }
-            *previous = next;
+            *previous = Arc::new(next);
             true
         });
         tokio::select! {
@@ -214,7 +235,7 @@ async fn resolve(mut config: watch::Receiver<Config>, resolved: watch::Sender<Pl
 
 async fn supervise(
     node: NodeHandle,
-    mut plans: watch::Receiver<Plan>,
+    mut plans: watch::Receiver<Arc<Plan>>,
     streams: MoonTcpStreams,
     underlay: Underlay,
 ) -> Result<(), RuntimeError> {
@@ -228,6 +249,11 @@ async fn supervise(
     let mut listening = BTreeMap::<SocketAddr, AbortHandle>::new();
     let mut retry_listening = Instant::now();
     let mut retry_udp = Instant::now();
+    let mut next_path_refresh = Instant::now();
+    let mut root_revision = 0;
+    let mut approved = BTreeSet::new();
+    let mut udp_active = BTreeSet::new();
+    let mut verified = BTreeSet::new();
     let mut tick = tokio::time::interval(STAGGER);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -239,6 +265,7 @@ async fn supervise(
         let may_dial = tokio::select! {
             result = plans.changed() => {
                 if result.is_err() { return Ok(()); }
+                next_path_refresh = Instant::now();
                 false
             }
             Some(Ok((candidate, result))) = dial.join_next(), if !dial.is_empty() => {
@@ -260,41 +287,36 @@ async fn supervise(
         };
         let plan = plans.borrow_and_update().clone();
         let now = Instant::now();
-        let approved: BTreeSet<_> = if enabled {
-            node.moons()
-                .await?
-                .into_iter()
-                .flat_map(|moon| {
-                    moon.roots.into_iter().filter_map(move |root| {
-                        let (root, _) = root.public_identity.split_once(':')?;
-                        Some((moon.id, u64::from_str_radix(root, 16).ok()?))
-                    })
-                })
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
-
-        let requested_listeners = if approved.iter().any(|(_, root)| *root == node.id().as_u64()) {
-            plan.listen
-        } else {
-            BTreeSet::new()
-        };
-        if now >= retry_listening {
-            let mut retired = Vec::new();
-            listening.retain(|address, handle| {
-                if handle.is_finished() || !requested_listeners.contains(address) {
-                    handle.abort();
-                    retired.extend(streams.close_listener(*address));
-                    false
-                } else {
-                    true
-                }
-            });
-            if !retired.is_empty() {
-                node.retire_moon_streams(retired).await?;
+        if !plan.endpoints.is_empty() || !plan.listen.is_empty() {
+            let (revision, roots) = node.moon_roots(root_revision).await?;
+            if revision != root_revision {
+                root_revision = revision;
+                approved = roots.into_iter().collect();
+                next_path_refresh = now;
             }
-            for address in &requested_listeners {
+        }
+
+        let empty_listeners = BTreeSet::new();
+        let requested_listeners = if approved.iter().any(|(_, root)| *root == node.id().as_u64()) {
+            &plan.listen
+        } else {
+            &empty_listeners
+        };
+        let mut retired = Vec::new();
+        listening.retain(|address, handle| {
+            if handle.is_finished() || !requested_listeners.contains(address) {
+                handle.abort();
+                retired.extend(streams.close_listener(*address));
+                false
+            } else {
+                true
+            }
+        });
+        if !retired.is_empty() {
+            node.retire_moon_streams(retired).await?;
+        }
+        if now >= retry_listening {
+            for address in requested_listeners {
                 if let std::collections::btree_map::Entry::Vacant(entry) = listening.entry(*address)
                 {
                     match bind_listener(*address) {
@@ -313,25 +335,25 @@ async fn supervise(
             while listeners.try_join_next().is_some() {}
         }
 
-        let mut udp_active = BTreeSet::new();
-        let mut verified = BTreeSet::new();
-        let mut inspected = BTreeSet::new();
-        for candidate in &plan.endpoints {
-            if approved.contains(&candidate.key())
-                && inspected.insert(candidate.root)
-                && let Some(peer) = node.peer(candidate.root).await?
-            {
-                for path in peer.paths.into_iter().filter(|path| !path.expired) {
-                    if let Some(socket) = sessions.values().find_map(|session| {
-                        let socket = session.endpoint.stream_socket()?;
-                        (socket as u64 == path.local_socket).then_some(socket)
-                    }) {
-                        verified.insert(socket);
-                    } else if path.local_socket < (1 << 62) {
-                        udp_active.insert(candidate.root);
+        if now >= next_path_refresh {
+            udp_active.clear();
+            verified.clear();
+            let mut inspected = BTreeSet::new();
+            for candidate in &plan.endpoints {
+                if approved.contains(&candidate.key())
+                    && inspected.insert(candidate.root)
+                    && let Some(peer) = node.peer(candidate.root).await?
+                {
+                    for path in peer.paths.into_iter().filter(|path| !path.expired) {
+                        if path.local_socket < (1 << 62) {
+                            udp_active.insert(candidate.root);
+                        } else if let Ok(socket) = i64::try_from(path.local_socket) {
+                            verified.insert(socket);
+                        }
                     }
                 }
             }
+            next_path_refresh = now + PATH_REFRESH;
         }
 
         let mut usable_streams = BTreeSet::new();
@@ -397,17 +419,18 @@ async fn supervise(
         attempts.retain(|candidate, _| plan.endpoints.contains(candidate));
         if may_dial
             && dial.len() < MAX_CONNECTING
-            && let Some(&candidate) = plan.endpoints.iter().find(|candidate| {
-                candidate.transport == MoonTransport::Tcp
-                    && approved.contains(&candidate.key())
-                    && !udp_active.contains(&candidate.root)
-                    && !usable_streams.contains(&candidate.key())
-                    && !sessions.contains_key(candidate)
-                    && !connecting.contains(*candidate)
-                    && attempts
-                        .get(candidate)
-                        .is_none_or(|previous| now.duration_since(*previous) >= RETRY)
-            })
+            && let Some(candidate) = next_dial(
+                plan.endpoints.iter().filter(|candidate| {
+                    candidate.transport == MoonTransport::Tcp
+                        && approved.contains(&candidate.key())
+                        && !udp_active.contains(&candidate.root)
+                        && !usable_streams.contains(&candidate.key())
+                        && !sessions.contains_key(candidate)
+                        && !connecting.contains(*candidate)
+                }),
+                &attempts,
+                now,
+            )
         {
             attempts.insert(candidate, now);
             connecting.insert(candidate);
@@ -528,5 +551,70 @@ mod tests {
         assert_eq!(recovered.endpoints.len(), 2);
         assert!(recovered.endpoints.iter().any(|ep| ep.address == new));
         assert!(!recovered.endpoints.iter().any(|ep| ep.address == old));
+    }
+
+    #[tokio::test]
+    async fn discards_unusable_dns_answers_before_limiting_candidates() {
+        let config = Config::parse(
+            &BTreeMap::from([(
+                "1".into(),
+                BTreeMap::from([("2".into(), vec!["udp://moon.example:9993".into()])]),
+            )]),
+            &[],
+        )
+        .unwrap();
+        let blocked = "[2001:470::3]:9993".parse().unwrap();
+        let v4 = "192.0.2.3:9993".parse().unwrap();
+        let v6 = "[fd22::3]:9993".parse().unwrap();
+        let mut previous = LastAnswers::new();
+        let plan = config
+            .resolve_with(&mut previous, |_| async { Ok(vec![v4, blocked]) })
+            .await;
+        assert_eq!(
+            plan.endpoints
+                .iter()
+                .map(|ep| ep.address)
+                .collect::<Vec<_>>(),
+            [v4]
+        );
+        let refreshed = config
+            .resolve_with(&mut previous, |_| async {
+                let mut answers = vec![blocked; ADDRESSES_PER_FAMILY];
+                answers.extend([v4, v6]);
+                Ok(answers)
+            })
+            .await;
+        assert_eq!(
+            refreshed
+                .endpoints
+                .iter()
+                .map(|ep| ep.address)
+                .collect::<Vec<_>>(),
+            [v4, v6]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_candidates_all_get_a_turn_when_earlier_dials_fail_fast() {
+        let candidates: BTreeSet<_> = (1..=32)
+            .map(|port| Candidate {
+                world: 1,
+                root: 2,
+                transport: MoonTransport::Tcp,
+                address: ([192, 0, 2, 3], port).into(),
+            })
+            .collect();
+        let mut attempts = BTreeMap::new();
+        for _ in 0..candidates.len() {
+            let now = Instant::now();
+            let candidate = next_dial(candidates.iter(), &attempts, now).unwrap();
+            assert!(attempts.insert(candidate, now).is_none());
+            tokio::time::advance(STAGGER).await;
+        }
+        assert_eq!(attempts.keys().next_back(), candidates.last());
+        assert_eq!(
+            next_dial(candidates.iter(), &attempts, Instant::now()).as_ref(),
+            candidates.first()
+        );
     }
 }

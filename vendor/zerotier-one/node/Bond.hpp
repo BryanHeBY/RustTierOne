@@ -931,7 +931,9 @@ class Bond {
 		char pathStr[64] = { 0 };
 		path->address().toString(pathStr);
 		uint64_t diff = now - _lastQoSRateCheck;
-		if ((diff) <= (_qosSendInterval / ZT_MAX_PEER_NETWORK_PATHS)) {
+		// The peer does not know our failover setting. A sender can budget
+		// pages against the shared 16-bit holding-time horizon.
+		if (diff <= std::min(_qosSendInterval, QOS_MEASUREMENT_HORIZON) / ZT_MAX_PEER_NETWORK_PATHS) {
 			++_qosCutoffCount;
 		}
 		else {
@@ -1518,6 +1520,7 @@ class Bond {
 	 */
 	uint64_t _failoverInterval;
 	uint64_t _qosSendInterval;
+	static constexpr uint64_t QOS_MEASUREMENT_HORIZON = UINT16_MAX;
 	uint64_t _ackSendInterval;
 	uint64_t throughputMeasurementInterval;
 	uint64_t _qualityEstimationInterval;

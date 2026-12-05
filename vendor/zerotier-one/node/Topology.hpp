@@ -189,6 +189,8 @@ class Topology {
 		return _moons;
 	}
 
+	uint64_t queryMoonRoots(uint64_t previousRevision, void* user, ZT_RustTier_MoonRootFunction visitor);
+
 	struct MoonAdvertisement {
 		uint64_t id;
 		uint64_t timestamp;
@@ -481,6 +483,7 @@ class Topology {
 
 	World _planet;
 	std::vector<World> _moons;
+	uint64_t _moonRootRevision = 1;
 	std::vector<MoonEndpoint> _moonEndpoints;
 	std::vector<std::pair<uint64_t, Address> > _moonSeeds;
 	std::shared_ptr<const std::vector<MoonAdvertisement>> _moonAdvertisements = std::make_shared<const std::vector<MoonAdvertisement>>();

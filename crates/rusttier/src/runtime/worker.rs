@@ -65,6 +65,8 @@ pub(super) enum Command {
     Network(u64, Reply<Option<NetworkConfig>>),
     Networks(Reply<Vec<NetworkConfig>>),
     Moons(Reply<Vec<Moon>>),
+    #[cfg(feature = "moon-endpoints")]
+    MoonRoots(u64, Reply<(u64, Vec<(u64, u64)>)>),
     InstallMoon(u64, Vec<u8>, Reply<()>),
     Orbit(u64, Option<u64>, Reply<()>),
     #[cfg(feature = "moon-endpoints")]
@@ -451,6 +453,10 @@ fn handle_command(
         }
         Command::Moons(reply) => {
             let _ = reply.send(node.moons().map_err(Into::into));
+        }
+        #[cfg(feature = "moon-endpoints")]
+        Command::MoonRoots(revision, reply) => {
+            let _ = reply.send(Ok(node.moon_roots(revision)));
         }
         Command::Deorbit(world, reply) => {
             let _ = reply.send(node.deorbit(world).map_err(Into::into));

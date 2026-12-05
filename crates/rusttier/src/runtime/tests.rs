@@ -79,7 +79,18 @@ async fn imported_moon_preserves_cached_updates_and_can_be_retired_before_orbit(
         .join(format!("{world:016x}.moon"));
     assert_eq!(std::fs::read(&cache).unwrap(), updated);
     assert!(node.moons().await.unwrap().is_empty());
+    #[cfg(feature = "moon-endpoints")]
+    let (empty_revision, empty_roots) = node.moon_roots(0).await.unwrap();
+    #[cfg(feature = "moon-endpoints")]
+    assert!(empty_roots.is_empty());
     node.orbit(world, None).await.unwrap();
+    #[cfg(feature = "moon-endpoints")]
+    {
+        let (revision, roots) = node.moon_roots(empty_revision).await.unwrap();
+        assert_ne!(revision, empty_revision);
+        assert_eq!(roots, [(world, root.address().as_u64())]);
+        assert_eq!(node.moon_roots(revision).await.unwrap(), (revision, vec![]));
+    }
     assert_eq!(node.moons().await.unwrap()[0].timestamp, 2);
     node.install_moon(world, original.clone()).await.unwrap();
     runtime.shutdown().await.unwrap();

@@ -1026,8 +1026,7 @@ void Bond::sendQOS_MEASUREMENT(void* tPtr, int pathIdx, int64_t localSocket, con
 	// Legacy peers use their own failover setting in the QoS gate. Space
 	// full bursts for a receive window covering the entire 16-bit
 	// measurement horizon, or longer if the local profile requires it.
-	constexpr uint64_t measurementHorizon = UINT16_MAX;
-	const auto quietInterval = std::max(_qosSendInterval, measurementHorizon) / ZT_MAX_PEER_NETWORK_PATHS + ZT_CORE_TIMER_TASK_GRANULARITY;
+	const auto quietInterval = std::max(_qosSendInterval, QOS_MEASUREMENT_HORIZON) / ZT_MAX_PEER_NETWORK_PATHS + ZT_CORE_TIMER_TASK_GRANULARITY;
 	if ((uint64_t)now > _lastQoSPageSent && ((uint64_t)now - _lastQoSPageSent) > quietInterval) {
 		_qosPagesSent = 0;
 	}
