@@ -163,11 +163,9 @@ fn files(directory: &Path) -> io::Result<Vec<PathBuf>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    if !metadata.is_dir()
-        || !directory
-            .canonicalize()?
-            .starts_with(directory.parent().unwrap())
-    {
+    let home = directory.parent().expect("state directory parent");
+    // Windows canonicalization can add a verbatim prefix to both paths.
+    if !metadata.is_dir() || !directory.canonicalize()?.starts_with(home.canonicalize()?) {
         return Err(invalid(
             directory,
             "expected a directory within the ZeroTier state root",

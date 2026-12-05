@@ -1,7 +1,7 @@
 //! Check for a live source and coordinate the installed service switch.
 
-use std::error::Error;
-use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::{error::Error, path::Path};
 
 #[cfg(windows)]
 mod windows;

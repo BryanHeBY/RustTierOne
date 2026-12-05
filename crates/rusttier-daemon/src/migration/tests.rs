@@ -108,7 +108,11 @@ fn stages_network_memberships_and_preserves_destination_credentials() {
         old_identity.public_string().unwrap()
     );
     assert!(!dest.join("networks.d").exists());
-    assert!(input::Import::read(&source, &dest).is_ok());
+    let recovered = input::Import::read(&source, &dest).unwrap();
+    assert_eq!(
+        recovered.previous_address,
+        Some(old_identity.address().to_string())
+    );
 }
 
 #[test]
