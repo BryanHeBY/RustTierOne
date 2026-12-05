@@ -55,6 +55,7 @@ case "$format" in
     deb)
         cd "$work/tree"
         cp -R "$here/debian" debian
+        mv "$base/usr/lib/systemd/system/rusttier-one.service" debian/rusttier-one.service
         chmod 755 debian/rules debian/rusttier-one.postinst debian/rusttier-one.prerm
         printf '%s\n' "rusttier-one ($version-2) unstable; urgency=medium" \
             '' '  * Package the RustTier service and desktop client separately.' '' \

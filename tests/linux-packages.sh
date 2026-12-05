@@ -30,7 +30,7 @@ for i in 0 1; do
     test "$(dpkg-deb -f "$deb_package" Architecture)" = "$deb_arch"
     test "$(rpm -qp --queryformat '%{ARCH}' "$rpm_package")" = "$(uname -m)"
     test "$(bsdtar -xOf "$arch_package" .PKGINFO | sed -n 's/^arch = //p')" = "$(uname -m)"
-    contents[$i]=$(dpkg-deb --fsys-tarfile "$deb_package" | bsdtar -tf - | sed 's|^\./||')
+    contents[$i]=$(dpkg-deb --fsys-tarfile "$deb_package" | bsdtar -tf - | sed 's|^\./||; s|^lib/systemd/|usr/lib/systemd/|')
     rpm_contents[$i]=$(rpm -qpl "$rpm_package" | sed 's|^/||')
     arch_contents[$i]=$(bsdtar -tf "$arch_package" | sed 's|^\./||')
 done
