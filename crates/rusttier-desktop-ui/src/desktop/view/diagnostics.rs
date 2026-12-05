@@ -4,10 +4,11 @@ use gpui_kit::base::Disableable;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_management_client::probe::{ProbeOutcome, ProbeTarget};
-use rusttier_management_client::service::{Operation, Status};
+use rusttier_management_client::service::{Operation, StartupPolicy, Status};
 
 use super::DesktopView;
 use crate::management::Action;
@@ -55,6 +56,7 @@ impl DesktopView {
                     ),
             )
             .child(property(self.local("System service", "本地服务"), service))
+            .child(self.startup_control(cx))
             .when_some(self.snapshot(), |page, snapshot| {
                 page.child(property(
                     self.local("Node ID", "节点 ID"),
@@ -85,33 +87,41 @@ impl DesktopView {
                         .child(failure),
                 )
             })
-            .child(
+            .child({
+                let status = self.data.service;
+                let blocked = self.data.startup == Some(StartupPolicy::Disabled);
+                let active = matches!(status, Some(Status::Running | Status::Paused));
+                let stopped = matches!(status, Some(Status::Stopped | Status::Failed));
                 div().flex().flex_wrap().gap_2().children(
                     [
                         (
+                            !blocked && stopped,
                             Operation::Start,
                             "start-service",
                             self.local("Start service", "启动服务"),
                         ),
                         (
+                            !blocked && active,
                             Operation::Restart,
                             "restart-service",
                             self.local("Restart service", "重启服务"),
                         ),
                         (
+                            active,
                             Operation::Stop,
                             "stop-service",
                             self.local("Stop service", "停止服务"),
                         ),
                     ]
                     .into_iter()
-                    .map(|(operation, id, label)| {
+                    .filter(|(show, ..)| *show)
+                    .map(|(_, operation, id, label)| {
                         Button::new(id).outline().label(label).on_click(cx.listener(
                             move |view, _, _, cx| view.send(Action::Service(operation), cx),
                         ))
                     }),
-                ),
-            )
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -150,6 +160,39 @@ impl DesktopView {
                     ))
                     .on_click(cx.listener(|view, _, _, cx| view.choose_import_source(cx))),
             )
+    }
+
+    fn startup_control(&self, cx: &Context<Self>) -> Div {
+        let policy = self.data.startup;
+        let label = self.local("Start service at boot", "开机启动服务");
+        if cfg!(any(target_os = "linux", windows))
+            && matches!(
+                policy,
+                Some(StartupPolicy::Automatic | StartupPolicy::Manual)
+            )
+        {
+            return div().child(
+                Switch::new("service-startup")
+                    .label(label)
+                    .checked(policy == Some(StartupPolicy::Automatic))
+                    .on_change(cx.listener(|view, enabled, _, cx| {
+                        let operation = if *enabled {
+                            Operation::Enable
+                        } else {
+                            Operation::Disable
+                        };
+                        view.send(Action::Service(operation), cx);
+                    })),
+            );
+        }
+        let status = match policy {
+            Some(StartupPolicy::Automatic) => self.local("Automatic", "自动"),
+            Some(StartupPolicy::Manual) => self.local("Manual", "手动"),
+            Some(StartupPolicy::Disabled) => self.local("Disabled by the system", "已被系统禁用"),
+            Some(StartupPolicy::NotInstalled) => self.local("Not installed", "未安装"),
+            _ => self.local("Unknown", "未知"),
+        };
+        property(label, status)
     }
 
     fn save_report(&self, cx: &mut Context<Self>) {

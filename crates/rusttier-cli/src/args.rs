@@ -191,22 +191,32 @@ impl Command {
 pub(super) enum ServiceCommand {
     /// Show the service manager state.
     Status,
+    /// Show the configured system startup policy.
+    Startup,
     /// Start the installed service.
     Start,
     /// Stop the installed service.
     Stop,
     /// Restart the installed service.
     Restart,
+    /// Enable startup at boot on Linux or Windows.
+    Enable,
+    /// Set manual startup on Linux or Windows.
+    Disable,
 }
 
-impl From<ServiceCommand> for rusttier_management_client::service::Operation {
-    fn from(command: ServiceCommand) -> Self {
-        match command {
-            ServiceCommand::Status => Self::Status,
-            ServiceCommand::Start => Self::Start,
-            ServiceCommand::Stop => Self::Stop,
-            ServiceCommand::Restart => Self::Restart,
-        }
+impl ServiceCommand {
+    pub(super) fn operation(self) -> Option<rusttier_management_client::service::Operation> {
+        use rusttier_management_client::service::Operation;
+        Some(match self {
+            Self::Status => Operation::Status,
+            Self::Startup => return None,
+            Self::Start => Operation::Start,
+            Self::Stop => Operation::Stop,
+            Self::Restart => Operation::Restart,
+            Self::Enable => Operation::Enable,
+            Self::Disable => Operation::Disable,
+        })
     }
 }
 

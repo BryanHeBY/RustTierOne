@@ -102,6 +102,7 @@ pub(crate) struct View {
     pub result: Option<Result<Snapshot, String>>,
     pub notice: Option<String>,
     pub service: Option<ServiceStatus>,
+    pub startup: Option<service::StartupPolicy>,
     pub probe: Option<Result<ProbeResult, String>>,
 }
 
@@ -153,10 +154,12 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                     .and_then(|operation| crate::platform::service_action(operation).err())
                     .map(|error| error.to_string());
                 let service = service::operate(Operation::Status).ok();
+                let startup = service::startup_policy().ok();
                 let (result, notice) = runtime.block_on(operate(&state, action, include_peers));
                 {
                     let mut view = published.lock().unwrap();
                     view.service = service;
+                    view.startup = startup;
                     view.result = Some(result);
                     view.notice = service_error.or(notice);
                 }

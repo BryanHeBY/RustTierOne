@@ -16,7 +16,11 @@ pub(crate) mod windows;
 
 pub(crate) fn service_action(operation: Operation) -> Result<(), Box<dyn Error>> {
     let result = service::operate(operation);
-    if !matches!(operation, Operation::Status) && result.is_err() {
+    if !matches!(operation, Operation::Status)
+        && result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+    {
         privilege_command(operation)?;
         return Ok(());
     }
@@ -29,6 +33,8 @@ fn operation_argument(operation: Operation) -> &'static str {
         Operation::Start => "start",
         Operation::Stop => "stop",
         Operation::Restart => "restart",
+        Operation::Enable => "enable",
+        Operation::Disable => "disable",
     }
 }
 

@@ -71,13 +71,8 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         if !options.host.is_loopback() || options.port.is_some() || options.token.is_some() {
             return Err("service commands manage the local installation; omit the host, port and token overrides".into());
         }
-        let status =
-            tokio::task::spawn_blocking(move || service::operate(operation.into())).await??;
-        if options.json || options.upstream_json {
-            println!("{}", serde_json::json!({ "status": status }));
-        } else {
-            println!("{status}");
-        }
+        let json = options.json || options.upstream_json;
+        tokio::task::spawn_blocking(move || service_command(operation, json)).await??;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -181,6 +176,38 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         &response,
     )?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn service_command(command: args::ServiceCommand, json: bool) -> io::Result<()> {
+    use service::{Operation, StartupPolicy};
+
+    let operation = command.operation();
+    let status = operation.map(service::operate).transpose()?;
+    let reports_startup = matches!(
+        operation,
+        None | Some(Operation::Enable | Operation::Disable)
+    );
+    if !json
+        && !reports_startup
+        && let Some(status) = status
+    {
+        println!("{status}");
+        return Ok(());
+    }
+    let startup = if reports_startup {
+        service::startup_policy()?
+    } else {
+        service::startup_policy().unwrap_or(StartupPolicy::Unknown)
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "status": status, "startup": startup })
+        );
+    } else {
+        println!("{startup}");
+    }
+    Ok(())
 }
 
 fn management_request(

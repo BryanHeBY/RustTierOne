@@ -3,11 +3,12 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-use windows_service::service::{Service, ServiceAccess, ServiceState};
+use windows_service::service::{Service, ServiceAccess, ServiceStartType, ServiceState};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+use windows_sys::Win32::System::Services::{ChangeServiceConfigW, SERVICE_NO_CHANGE};
 
-use super::{Operation, Status, WINDOWS_SERVICE_NAME};
+use super::{Operation, StartupPolicy, Status, WINDOWS_SERVICE_NAME};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -18,6 +19,9 @@ pub(super) fn operate(operation: Operation) -> io::Result<Status> {
             Operation::Start => ServiceAccess::START,
             Operation::Stop => ServiceAccess::STOP,
             Operation::Restart => ServiceAccess::START | ServiceAccess::STOP,
+            Operation::Enable | Operation::Disable => {
+                ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG
+            }
         };
     let Some(service) = open(WINDOWS_SERVICE_NAME, access)? else {
         return match operation {
@@ -36,6 +40,8 @@ pub(super) fn operate(operation: Operation) -> io::Result<Status> {
             stop(&service)?;
             start(&service)?;
         }
+        Operation::Enable => configure_startup(&service, ServiceStartType::AutoStart)?,
+        Operation::Disable => configure_startup(&service, ServiceStartType::OnDemand)?,
     }
     let state = current(&service)?;
     Ok(match state {
@@ -45,6 +51,57 @@ pub(super) fn operate(operation: Operation) -> io::Result<Status> {
         ServiceState::Running => Status::Running,
         ServiceState::Paused | ServiceState::PausePending => Status::Paused,
     })
+}
+
+pub(super) fn startup_policy() -> io::Result<StartupPolicy> {
+    let Some(service) = open(WINDOWS_SERVICE_NAME, ServiceAccess::QUERY_CONFIG)? else {
+        return Ok(StartupPolicy::NotInstalled);
+    };
+    configured_startup(&service)
+}
+
+fn configured_startup(service: &Service) -> io::Result<StartupPolicy> {
+    Ok(
+        match service.query_config().map_err(scm_error)?.start_type {
+            ServiceStartType::AutoStart => StartupPolicy::Automatic,
+            ServiceStartType::OnDemand => StartupPolicy::Manual,
+            ServiceStartType::Disabled => StartupPolicy::Disabled,
+            _ => StartupPolicy::Unknown,
+        },
+    )
+}
+
+fn configure_startup(service: &Service, mode: ServiceStartType) -> io::Result<()> {
+    if !matches!(
+        configured_startup(service)?,
+        StartupPolicy::Automatic | StartupPolicy::Manual
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the system service startup mode has been restricted by an administrator",
+        ));
+    }
+    use std::ptr::{null, null_mut};
+    // SAFETY: The service handle remains open. Null fields keep their current values.
+    let success = unsafe {
+        ChangeServiceConfigW(
+            service.raw_handle(),
+            SERVICE_NO_CHANGE,
+            mode as u32,
+            SERVICE_NO_CHANGE,
+            null(),
+            null(),
+            null_mut(),
+            null(),
+            null(),
+            null(),
+            null(),
+        )
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Open a local service with the requested access, or return `None` if absent.

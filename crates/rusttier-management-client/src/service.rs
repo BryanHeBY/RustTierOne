@@ -34,6 +34,38 @@ pub enum Operation {
     Stop,
     /// Stop and start the registered service.
     Restart,
+    /// Start the service automatically at boot, without starting it now.
+    Enable,
+    /// Use manual startup, without stopping the current service.
+    Disable,
+}
+
+/// The system service's startup policy, independent of its running state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartupPolicy {
+    /// The configured service starts at boot.
+    Automatic,
+    /// The service can be started manually.
+    Manual,
+    /// An administrator disabled or masked the service itself.
+    Disabled,
+    /// The service is not installed.
+    NotInstalled,
+    /// The platform could not classify the configured policy.
+    Unknown,
+}
+
+impl fmt::Display for StartupPolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Automatic => "automatic",
+            Self::Manual => "manual",
+            Self::Disabled => "disabled",
+            Self::NotInstalled => "not-installed",
+            Self::Unknown => "unknown",
+        })
+    }
 }
 
 /// The service manager's observed state, independent of overlay connectivity.
@@ -89,6 +121,18 @@ pub fn operate(operation: Operation) -> io::Result<Status> {
             "system service management is unavailable on this platform",
         ))
     }
+}
+
+/// Read the startup policy from the same local service manager.
+pub fn startup_policy() -> io::Result<StartupPolicy> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    return platform::startup_policy();
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "system service management is unavailable on this platform",
+    ))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

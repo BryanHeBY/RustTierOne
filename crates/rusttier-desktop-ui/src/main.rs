@@ -76,6 +76,8 @@ fn main() -> std::process::ExitCode {
                     "start" => Operation::Start,
                     "stop" => Operation::Stop,
                     "restart" => Operation::Restart,
+                    "enable" => Operation::Enable,
+                    "disable" => Operation::Disable,
                     _ => return Err("invalid service operation".into()),
                 };
                 return Ok(service::operate(operation).map(|_| ())?);

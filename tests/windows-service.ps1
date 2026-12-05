@@ -24,11 +24,20 @@ try {
     $command = '"{0}" --service --headless --port 0 --state-dir "{1}"' -f $daemon, $state
     New-Service -Name $name -BinaryPathName $command -StartupType Manual | Out-Null
     $created = $true
-    if ((Invoke-RustTier @('service', 'status', '--json')).status -ne 'stopped') {
-        throw 'The installed service should initially be stopped'
+    $initialService = Invoke-RustTier @('service', 'status', '--json')
+    if ($initialService.status -ne 'stopped' -or $initialService.startup -ne 'manual') {
+        throw 'The installed service should initially be stopped and set to manual startup'
+    }
+    $automatic = Invoke-RustTier @('service', 'enable', '--json')
+    if ($automatic.status -ne 'stopped' -or $automatic.startup -ne 'automatic') {
+        throw 'Enabling boot startup must keep the stopped service stopped'
     }
     if ((Invoke-RustTier @('service', 'start', '--json')).status -ne 'running') {
         throw 'CLI did not start the installed service'
+    }
+    $manual = Invoke-RustTier @('service', 'disable', '--json')
+    if ($manual.status -ne 'running' -or $manual.startup -ne 'manual') {
+        throw 'Selecting manual startup must keep the running service running'
     }
 
     $env:ZEROTIER_HOME = $unused
