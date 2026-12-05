@@ -1,6 +1,19 @@
-# Windows x64 SDK and Wintun client
+# Windows x64 client and SDK
 
 Build on Windows with Rust's `x86_64-pc-windows-msvc` toolchain, the Visual Studio C++ build tools, and LLVM's `libclang.dll`. Set `LIBCLANG_PATH` to its directory if bindgen cannot locate it. Extract the `amd64` DLL from the official [Wintun download](https://www.wintun.net/).
+
+## Run the client
+
+Build the daemon, CLI, and identity tool from the repository root. Run the daemon and CLI from elevated PowerShell sessions.
+
+```powershell
+cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool
+.\target\release\rusttier-one.exe --wintun-dll C:\path\to\wintun.dll
+```
+
+Use `rusttier-cli.exe info`, `join <network-id>`, `listnetworks`, and `leave <network-id>` to manage the running node. The daemon gives each authorized network its own Wintun adapter. If `wintun.dll` is beside the executable, omit `--wintun-dll`. Use `--headless` to run the same management service without virtual interfaces. The Windows Service Control Manager uses the service name `RustTierOneService` and the `rusttier-one.exe --service` entry point.
+
+## Embed a single network
 
 From the repository root, build the client and start it from an elevated PowerShell. Replace the DLL path and network ID with your values.
 
@@ -12,6 +25,10 @@ $state = Join-Path $env:LOCALAPPDATA 'RustTierOne\wintun'
 
 Authorize the printed node address in the controller for a private network. The client creates a Wintun interface when it receives an authorized configuration and updates assigned addresses, the MTU, and managed routes on that interface. Neighbor discovery uses the addresses installed on Wintun. Use `--allow-global` to accept globally scoped assignments and routes. The client accepts a physical UDP endpoint through `--bind` and defaults to `0.0.0.0:9993`. A wildcard bind advertises addresses from active underlay interfaces and refreshes them as the interfaces change. Press **Ctrl+C** to close the adapter and withdraw the routes the client installed.
 
-The foreground client forwards IPv4 and IPv6 packets through a single network. Wintun exposes a layer-three interface. The system service, desktop UI, full-tunnel default routes, and host DNS configuration are outside this client. Applications that already manage their own TUN can use `rusttier::IpPort` directly. [Embedding guide](embedding.md)
+The SDK example forwards IPv4 and IPv6 packets through a single network. Wintun exposes a layer-three interface. Applications that already manage their own TUN can use `rusttier::IpPort` directly. [Embedding guide](embedding.md)
+
+## Local management
+
+The Windows `rusttier-cli` looks under the Windows common application data folder, typically `C:\ProgramData\RustTierOne`. Set `RUSTTIER_HOME` or the ZeroTier-compatible `ZEROTIER_HOME` to override it. `-D` takes precedence over both. In the selected directory the CLI reads `zerotier-one.port` and `authtoken.secret`, or accepts an explicit port and token via `-p` and `-T`.
 
 The Windows CI job tests the SDK and joins an isolated fixture network with signed configurations from a pristine ZeroTier One 1.16.2 core. The Wintun scenario checks direct and managed-route UDP traffic for both address families and confirms that leave removes the interface and its routes. The fixture source and commands are in [the test workflow](../.github/workflows/ci.yml).

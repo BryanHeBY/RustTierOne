@@ -5,7 +5,9 @@ use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -227,18 +229,17 @@ fn discover_auth_token(state_dir: &Path) -> Result<HeaderValue, Box<dyn Error>> 
         return Ok(token);
     }
     // The CLI user can keep a copy of an otherwise unreadable daemon token here.
-    let profile_variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    if let Some(home) = std::env::var_os(profile_variable).filter(|value| !value.is_empty()) {
+    #[cfg(unix)]
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
         let copied_token = PathBuf::from(home).join(".zeroTierOneAuthToken");
         if let Some(token) = read_auth_token(&copied_token)? {
             return Ok(token);
         }
     }
-    Err(format!(
-        "no readable authentication token in {} or ~/.zeroTierOneAuthToken",
-        state_token.display()
-    )
-    .into())
+    let searched = state_token.display();
+    #[cfg(unix)]
+    let searched = format!("{searched} or ~/.zeroTierOneAuthToken");
+    Err(format!("no readable authentication token in {searched}").into())
 }
 
 fn read_auth_token(path: &Path) -> Result<Option<HeaderValue>, Box<dyn Error>> {

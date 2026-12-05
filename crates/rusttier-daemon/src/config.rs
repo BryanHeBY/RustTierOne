@@ -60,6 +60,7 @@ pub struct Settings {
     pub moon_tcp_listen: Vec<SocketAddr>,
     #[serde(deserialize_with = "deserialize_optional_number")]
     pub primary_port: Option<u16>,
+    #[cfg(target_os = "linux")]
     #[serde(deserialize_with = "deserialize_managed_route_protocol")]
     pub managed_route_protocol: crate::routes::ManagedProtocol,
     #[serde(deserialize_with = "deserialize_config_bool")]
@@ -85,10 +86,13 @@ pub struct Settings {
     encrypted_hello_enabled: bool,
     #[serde(deserialize_with = "deserialize_config_bool")]
     low_bandwidth_mode: bool,
+    #[cfg(target_os = "linux")]
     #[serde(deserialize_with = "deserialize_config_bool")]
     multicore_enabled: bool,
+    #[cfg(target_os = "linux")]
     #[serde(deserialize_with = "deserialize_number")]
     concurrency: usize,
+    #[cfg(target_os = "linux")]
     #[serde(deserialize_with = "deserialize_config_bool")]
     cpu_pinning_enabled: bool,
     #[serde(deserialize_with = "deserialize_bind_addresses")]
@@ -107,6 +111,7 @@ enum ConfigNumber<T> {
     Boolean(bool),
 }
 
+#[cfg(target_os = "linux")]
 fn deserialize_managed_route_protocol<'de, D>(
     input: D,
 ) -> Result<crate::routes::ManagedProtocol, D::Error>
@@ -377,6 +382,7 @@ impl Settings {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub fn tap(&self) -> crate::tap::WorkerOptions {
         crate::tap::WorkerOptions {
             enabled: self.multicore_enabled,

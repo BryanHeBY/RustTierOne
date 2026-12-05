@@ -1,4 +1,4 @@
-//! Start and stop one node session, including its transport, TAP, and management tasks.
+//! Start and stop a node session with its transport, adapters, and management tasks.
 
 use std::error::Error;
 use std::io;
@@ -10,15 +10,14 @@ use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::credentials::{METRICS_TOKEN_FILE, TOKEN_FILE, load_or_create_token};
 use crate::{
-    Options, config, control, lifecycle, management, metrics, policy, reload, sso, tap, vault, web,
-    wire,
+    Options, config, control, lifecycle, management, metrics, policy, reload, sso, tap, vault, wire,
 };
 
 const AUTOMATIC_PORT_ATTEMPTS: usize = 256;
 
 struct BoundService {
     interfaces: wire::Interfaces,
-    transport: wire::LinuxTransport,
+    transport: wire::DatagramTransport,
     transport_status: wire::TransportStatus,
     http: management::Listeners,
 }
@@ -90,8 +89,9 @@ pub(super) async fn run(
     let live = reload::LiveSettings::parse(&local_config, home, options.bind)?;
     let source = Arc::new(Mutex::new(source_config));
     let settings = &local_config.settings;
+    #[cfg(target_os = "linux")]
     let web_app = if settings.enable_web_server {
-        web::router(home)
+        crate::web::router(home)
             .inspect_err(|error| {
                 eprintln!("rusttier-one could not open the app directory: {error}")
             })
@@ -99,16 +99,51 @@ pub(super) async fn run(
     } else {
         axum::Router::new()
     };
+    #[cfg(windows)]
+    if settings.enable_web_server {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "enableWebServer requires the Linux web host",
+        )
+        .into());
+    }
+    #[cfg(windows)]
+    let wintun = if options.headless {
+        None
+    } else {
+        let dll = match &options.wintun_dll {
+            Some(path) => path.clone(),
+            None => std::env::current_exe()?.with_file_name("wintun.dll"),
+        };
+        let dll = dll.canonicalize().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("could not find Wintun DLL {}: {error}", dll.display()),
+            )
+        })?;
+        if !dll.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Wintun DLL path is not a file",
+            )
+            .into());
+        }
+        Some(dll)
+    };
+    #[cfg(target_os = "linux")]
     let tap_workers = (!options.headless)
         .then(|| tap::TapWorkers::start(settings.tap()))
         .transpose()?;
     let management = management::Access::new(live.management_sources);
     let bonding_enabled = live.bonding.is_enabled();
+    #[cfg(target_os = "linux")]
     let taps = if options.headless {
         tap::TapStates::default()
     } else {
         tap::TapStates::new(home, settings.managed_route_protocol)
     };
+    #[cfg(windows)]
+    let taps = tap::TapStates::default();
     let underlay = wire::Underlay::new(live.underlay, taps.clone());
     let BoundService {
         interfaces,
@@ -202,8 +237,9 @@ pub(super) async fn run(
             mutations: mutations.clone(),
         },
     )
-    .merge(metrics::router(metrics_path, &token, &metrics_token))
-    .merge(web_app);
+    .merge(metrics::router(metrics_path, &token, &metrics_token));
+    #[cfg(target_os = "linux")]
+    let app = app.merge(web_app);
     // Publish discovery only after the node has accepted its initial configuration.
     discovery.publish(port)?;
     let (stop_wire, wire_shutdown) = oneshot::channel();
@@ -224,11 +260,29 @@ pub(super) async fn run(
         wire_shutdown,
     ));
     let cache_task = tokio::spawn(lifecycle::maintain_peer_cache(peer_cache, cache_shutdown));
+    #[cfg(target_os = "linux")]
     let tap_task = tap_workers.as_ref().map(|workers| {
         workers
             .handle()
             .spawn(tap::run(runtime.handle(), taps, policies, workers.queues))
     });
+    #[cfg(windows)]
+    let (stop_adapters, tap_task) = match wintun {
+        Some(dll) => {
+            let (stop, stopped) = oneshot::channel();
+            (
+                Some(stop),
+                Some(tokio::spawn(tap::run(
+                    runtime.handle(),
+                    taps,
+                    policies,
+                    dll,
+                    stopped,
+                ))),
+            )
+        }
+        None => (None, None),
+    };
 
     let app = management::restrict(app, management);
     // Give the signal receiver a poll before handing readiness to the launcher.
@@ -260,16 +314,23 @@ pub(super) async fn run(
     }
     let _ = stop_metrics.send(());
     let _ = metrics_task.await;
+    #[cfg(target_os = "linux")]
     if let Some(task) = tap_task {
         task.abort();
         let _ = task.await;
     }
     // Release TAPs while the node still owns its frame ports, then stop the
     // underlay and let the node finish persisting its state.
+    #[cfg(target_os = "linux")]
     let tap_shutdown = match tap_workers {
         Some(workers) => workers.shutdown().await,
         None => Ok(()),
     };
+    #[cfg(windows)]
+    if let (Some(stop), Some(task)) = (stop_adapters, tap_task) {
+        let _ = stop.send(());
+        let _ = task.await;
+    }
     let _ = stop_wire.send(());
     let _ = wire_task.await;
     let _ = cache_task.await;
@@ -278,6 +339,7 @@ pub(super) async fn run(
     #[cfg(feature = "trace")]
     let _ = trace_task.await;
     let discovery_cleanup = discovery.remove();
+    #[cfg(target_os = "linux")]
     tap_shutdown?;
     discovery_cleanup?;
     node_shutdown?;

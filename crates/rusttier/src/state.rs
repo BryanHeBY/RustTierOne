@@ -61,6 +61,12 @@ pub mod files {
         super::restrict_identity(file, &file.metadata()?)
     }
 
+    /// Permit elevated local administrators to read service discovery or credentials.
+    #[cfg(windows)]
+    pub fn restrict_management(file: &File) -> io::Result<()> {
+        super::platform::restrict_management(file)
+    }
+
     /// Check whether two paths name the same directory entry without following links.
     pub fn same_record(canonical: &Path, alternate: &Path) -> io::Result<bool> {
         super::same_record(canonical, alternate)

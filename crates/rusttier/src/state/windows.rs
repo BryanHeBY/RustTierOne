@@ -51,12 +51,20 @@ pub(super) fn open_state(path: &Path, secret: bool) -> io::Result<File> {
 }
 
 pub(super) fn restrict_identity(file: &File, _metadata: &Metadata) -> io::Result<()> {
+    set_descriptor(file, w!("D:P(A;;FA;;;OW)(A;;FA;;;SY)"))
+}
+
+pub(super) fn restrict_management(file: &File) -> io::Result<()> {
+    set_descriptor(file, w!("D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FR;;;BA)"))
+}
+
+fn set_descriptor(file: &File, sddl: windows_sys::core::PCWSTR) -> io::Result<()> {
     let mut descriptor = ptr::null_mut();
     // SAFETY: The descriptor string is NUL terminated. Windows allocates
     // the descriptor and keeps the ACL alive within it until LocalFree.
     unsafe {
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("D:P(A;;FA;;;OW)(A;;FA;;;SY)"),
+            sddl,
             SDDL_REVISION_1,
             &mut descriptor,
             ptr::null_mut(),

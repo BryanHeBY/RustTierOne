@@ -1,10 +1,11 @@
-//! Linux daemon startup, privilege handling, and process-level session supervision.
+//! Daemon startup and process-level session supervision on Linux and Windows.
 
 #![warn(missing_docs)]
 
 mod config;
 mod control;
 mod credentials;
+#[cfg(target_os = "linux")]
 mod dns;
 mod jsonp;
 mod lifecycle;
@@ -14,17 +15,25 @@ mod metrics;
 mod moon_endpoints;
 mod peer_cache;
 mod policy;
+#[cfg(target_os = "linux")]
 mod privileges;
 mod reload;
+#[cfg(target_os = "linux")]
 mod routes;
 mod session;
 mod sso;
+#[cfg(target_os = "linux")]
+mod tap;
+#[cfg(windows)]
+#[path = "tap/windows.rs"]
 mod tap;
 mod vault;
+#[cfg(target_os = "linux")]
 mod web;
 mod wire;
 
 use std::error::Error;
+use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -32,6 +41,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use rusttier::{DirectoryStateStore, StateKey, StateStore};
+#[cfg(target_os = "linux")]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
@@ -46,7 +56,7 @@ struct Options {
     /// Print the linked ZeroTier One version.
     #[arg(short = 'v')]
     upstream_version: bool,
-    /// State directory for this RustTier node. Defaults to /var/lib/rusttier-one.
+    /// State directory for this RustTier node.
     #[arg(short = 'D', long, conflicts_with = "home")]
     state_dir: Option<PathBuf>,
     /// State directory supplied as a positional argument.
@@ -58,23 +68,44 @@ struct Options {
     /// Local IPv4 or IPv6 address. An unspecified address enables discovery of underlay interfaces.
     #[arg(long)]
     bind: Option<IpAddr>,
-    /// Run the node without creating Linux TAP interfaces.
+    /// Run the node without creating virtual network interfaces.
     #[arg(long)]
     headless: bool,
     /// Start as a non-root Linux account, keeping network capabilities held by the launcher.
+    #[cfg(target_os = "linux")]
     #[arg(long, value_name = "ACCOUNT")]
     user: Option<String>,
     /// Keep the launcher's user and group, as with ZeroTier One's -U.
+    #[cfg(target_os = "linux")]
     #[arg(short = 'U', long, conflicts_with = "user")]
     keep_user: bool,
     /// Start a background daemon and return when it is ready.
+    #[cfg(target_os = "linux")]
     #[arg(short = 'd', long)]
     daemonize: bool,
     /// Register a new identity in a state directory whose previous use is ambiguous.
     #[arg(long)]
     initialize_identity: bool,
+    #[cfg(target_os = "linux")]
     #[arg(long, hide = true, conflicts_with = "daemonize")]
     background_child: bool,
+    /// Start the node via Windows Service Control Manager.
+    #[cfg(windows)]
+    #[arg(long)]
+    service: bool,
+    /// Use this Wintun DLL. By default the daemon loads wintun.dll beside the executable.
+    #[cfg(windows)]
+    #[arg(long)]
+    wintun_dll: Option<PathBuf>,
+}
+
+impl Options {
+    fn state_directory(&self) -> PathBuf {
+        self.state_dir
+            .clone()
+            .or_else(|| self.home.clone())
+            .unwrap_or_else(rusttier_cli::default_state_dir)
+    }
 }
 
 /// Dispatch the process command line to the daemon, management CLI, or identity tool.
@@ -82,6 +113,7 @@ struct Options {
 /// This entry point may close inherited descriptors and change the process credentials
 /// when starting a daemon. Call it only from a standalone executable.
 pub fn run_from_env() -> ExitCode {
+    #[cfg(target_os = "linux")]
     lifecycle::close_inherited_descriptors();
     let mut args = std::env::args_os();
     let program = args.next();
@@ -112,23 +144,46 @@ fn start(options: Options) -> Result<(), Box<dyn Error>> {
         println!("{major}.{minor}.{revision}");
         return Ok(());
     }
-    let default_home = rusttier_cli::default_state_dir();
-    let home = options
-        .state_dir
-        .as_deref()
-        .or(options.home.as_deref())
-        .unwrap_or(&default_home);
+    let home = options.state_directory();
+    #[cfg(target_os = "linux")]
+    return start_linux(&options, &home);
+    #[cfg(windows)]
+    if options.service {
+        Ok(lifecycle::start_service()?)
+    } else {
+        lifecycle::run_console(&options, &home)
+    }
+}
+
+fn process_runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+#[cfg(target_os = "linux")]
+fn start_linux(options: &Options, home: &Path) -> Result<(), Box<dyn Error>> {
     lifecycle::ignore_diagnostic_signals()?;
     if options.daemonize {
-        return Ok(lifecycle::detach(&options, home)?);
+        return Ok(lifecycle::detach(options, home)?);
     }
     let mut startup = lifecycle::Startup::new(options.background_child);
     let result = (|| -> Result<(), Box<dyn Error>> {
         privileges::configure(home, options.user.as_deref(), options.keep_user)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let result = runtime.block_on(run(&options, home, &mut startup));
+        let runtime = process_runtime()?;
+        let result = runtime.block_on(async {
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut quit = signal(SignalKind::quit())?;
+            let stop = async {
+                tokio::select! {
+                    _ = interrupt.recv() => {},
+                    _ = terminate.recv() => {},
+                    _ = quit.recv() => {},
+                }
+            };
+            run(options, home, &mut startup, stop).await
+        });
         runtime.shutdown_background();
         result
     })();
@@ -142,7 +197,9 @@ async fn run(
     options: &Options,
     home: &Path,
     startup: &mut lifecycle::Startup,
+    stop_signal: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn Error>> {
+    #[cfg(target_os = "linux")]
     if !options.headless {
         tap::open_tun()?;
     }
@@ -154,9 +211,6 @@ async fn run(
             )
         })?;
     let peer_writes = peer_cache::PeerWrites::start(store.try_clone()?)?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut quit = signal(SignalKind::quit())?;
     let (stop, shutdown) = watch::channel(false);
     let (drained, mut wait_for_drain) = watch::channel(false);
     // Keep the directory lock across session restarts. An identity collision
@@ -176,6 +230,7 @@ async fn run(
                 }
                 initialize = false;
             }
+            #[cfg(target_os = "linux")]
             startup.attach_log(home)?;
             let config = config::LocalConfig::load(home, None)
                 .map_err(|error| format!("could not read local.conf: {error}"))?;
@@ -232,13 +287,7 @@ async fn run(
     tokio::pin!(daemon);
     tokio::select! {
         biased;
-        _ = async {
-            tokio::select! {
-                _ = interrupt.recv() => {},
-                _ = terminate.recv() => {},
-                _ = quit.recv() => {},
-            }
-        } => {
+        _ = stop_signal => {
             stop.send_replace(true);
             // Accepted management writes keep the core alive until they finish.
             // Bound the remaining asynchronous teardown once all are drained.

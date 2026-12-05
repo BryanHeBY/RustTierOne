@@ -98,7 +98,7 @@ impl SocketTable {
 
 pub(super) type Bindings = Arc<RwLock<SocketTable>>;
 
-pub struct LinuxTransport {
+pub struct DatagramTransport {
     pub(super) incoming: Mutex<mpsc::Receiver<Datagram>>,
     pub(super) bindings: Bindings,
     pub(super) relay: SharedRelay,
@@ -113,7 +113,15 @@ pub(super) fn bind_socket(binding: &Binding, port: u16) -> io::Result<UdpSocket>
         socket.set_only_v6(true)?;
     }
     let index = NonZeroU32::new(binding.index).ok_or(io::ErrorKind::AddrNotAvailable)?;
-    let bound = if addr.is_ipv4() {
+    bind_egress(&socket, binding, index)?;
+    socket.bind(&addr.into())?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
+}
+
+#[cfg(target_os = "linux")]
+fn bind_egress(socket: &Socket, binding: &Binding, index: NonZeroU32) -> io::Result<()> {
+    let bound = if binding.address.is_ipv4() {
         socket.bind_device_by_index_v4(Some(index))
     } else {
         socket.bind_device_by_index_v6(Some(index))
@@ -129,9 +137,13 @@ pub(super) fn bind_socket(binding: &Binding, port: u16) -> io::Result<UdpSocket>
         }
         result => result?,
     }
-    socket.bind(&addr.into())?;
-    socket.set_nonblocking(true)?;
-    UdpSocket::from_std(socket.into())
+    Ok(())
+}
+
+#[cfg(windows)]
+fn bind_egress(socket: &Socket, binding: &Binding, index: NonZeroU32) -> io::Result<()> {
+    rusttier_windows::socket::reserve_exclusive_address(socket)?;
+    rusttier_windows::socket::bind_egress_interface(socket, binding.address, index)
 }
 
 pub(super) async fn read_socket(
@@ -172,7 +184,7 @@ pub(super) async fn read_socket(
     }
 }
 
-impl WireTransport for LinuxTransport {
+impl WireTransport for DatagramTransport {
     async fn receive(&self, buffer: &mut [u8]) -> io::Result<IncomingPacket> {
         let mut incoming = self.incoming.lock().await;
         while let Some(datagram) = incoming.recv().await {

@@ -183,7 +183,10 @@ fn bind(address: SocketAddr) -> io::Result<TcpListener> {
     if address.is_ipv6() {
         socket.set_only_v6(true)?;
     }
+    #[cfg(unix)]
     socket.set_reuse_address(true)?;
+    #[cfg(windows)]
+    rusttier_windows::socket::reserve_exclusive_address(&socket)?;
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
     socket.listen(1024)?;

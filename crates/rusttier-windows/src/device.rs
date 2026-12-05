@@ -21,6 +21,7 @@ use windows_sys::Win32::Networking::WinSock::{
 
 use rusttier::ManagedIpPlan;
 
+use crate::InterfaceState;
 use routes::Routes;
 
 pub(crate) struct Adapter {
@@ -29,6 +30,7 @@ pub(crate) struct Adapter {
     pub(crate) device: AsyncDevice,
     pub(crate) applied: ManagedIpPlan,
     index: u32,
+    name: String,
     address_keys: BTreeSet<IpAddr>,
 }
 
@@ -44,8 +46,10 @@ impl Adapter {
             .mtu(mtu)
             .build_async()?;
         let index = device.if_index()?;
+        let name = device.name()?;
         Ok(Self {
             index,
+            name,
             address_keys: BTreeSet::new(),
             routes: Routes::new(index),
             device,
@@ -55,6 +59,14 @@ impl Adapter {
                 routes: Vec::new(),
             },
         })
+    }
+
+    pub(crate) fn state(&self) -> InterfaceState {
+        InterfaceState {
+            index: self.index,
+            name: self.name.clone(),
+            addresses: self.applied.neighbor_addresses(),
+        }
     }
 
     pub(crate) fn apply(&mut self, plan: &ManagedIpPlan) -> bool {
@@ -151,7 +163,7 @@ fn family_of(address: IpAddr) -> ADDRESS_FAMILY {
     if address.is_ipv4() { AF_INET } else { AF_INET6 }
 }
 
-fn sockaddr(address: IpAddr) -> SOCKADDR_INET {
+pub(crate) fn sockaddr(address: IpAddr) -> SOCKADDR_INET {
     let mut result = SOCKADDR_INET::default();
     match address {
         IpAddr::V4(address) => {

@@ -10,7 +10,9 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use overlay_peer::{OverlayPeer, assigned_sockets, echo, probe_dual_stack, required_path};
+use rusttier_windows::{TunPolicy, serve_managed_tun};
 use tokio::net::UdpSocket;
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -31,8 +33,15 @@ async fn exchanges_dual_stack_udp_and_withdraws_routes_on_leave() {
         .ip_port_with_local_addresses(network, Vec::new())
         .await
         .unwrap();
+    let enabled = TunPolicy {
+        allow_managed: true,
+        allow_global: true,
+        allowed_prefixes: Vec::new(),
+    };
+    let (policy, updates) = watch::channel(enabled.clone());
+    let (publish, mut status) = watch::channel(None);
     let mut tunnel =
-        tokio::spawn(async move { rusttier_windows::serve_tun(port, &dll, true).await });
+        tokio::spawn(async move { serve_managed_tun(port, &dll, updates, publish).await });
 
     let (ipv4, ipv6) = tokio::select! {
         result = &mut tunnel => panic!("Wintun task exited before creating the interface: {result:?}"),
@@ -47,6 +56,42 @@ async fn exchanges_dual_stack_udp_and_withdraws_routes_on_leave() {
     let routed_v6 = "2001:db8:717::8".parse().unwrap();
     let index = best_interface(routed_v4).expect("IPv4 managed route");
     assert_eq!(best_interface(routed_v6).unwrap(), index);
+    {
+        let ready = status.borrow();
+        let ready = ready.as_ref().expect("reported Wintun interface");
+        assert_eq!(ready.index, index);
+        assert!(!ready.name.is_empty());
+        assert_eq!(ready.addresses.len(), 2);
+    }
+    drop((ipv4, ipv6));
+    policy.send_replace(TunPolicy {
+        allow_managed: false,
+        ..enabled.clone()
+    });
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let addresses_removed = status.borrow().as_ref().is_some_and(|interface| {
+                interface.index == index && interface.addresses.is_empty()
+            });
+            if addresses_removed
+                && best_interface(routed_v4).ok() != Some(index)
+                && best_interface(routed_v6).ok() != Some(index)
+                && address_prefix(index, "172.27.6.2".parse().unwrap()).is_none()
+                && address_prefix(index, "fd27:6::2".parse().unwrap()).is_none()
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("disabling managed IP withdrew the address and route configuration");
+    policy.send_replace(enabled);
+    let (ipv4, ipv6) = timeout(Duration::from_secs(10), assigned_sockets())
+        .await
+        .unwrap();
+    assert_eq!(best_interface(routed_v4).unwrap(), index);
+    probe_dual_stack(&ipv4, &ipv6).await;
     for (revision, gateway4, gateway6, mtu) in [
         (2, "172.27.6.11", "fd27:6::11", 1280),
         (3, "172.27.6.1", "fd27:6::1", 1500),
@@ -125,6 +170,7 @@ async fn exchanges_dual_stack_udp_and_withdraws_routes_on_leave() {
         .expect("leave did not stop the Wintun task")
         .unwrap()
         .unwrap();
+    assert!(status.borrow_and_update().is_none());
     timeout(Duration::from_secs(15), async {
         loop {
             let route_removed = [routed_v4, routed_v6]

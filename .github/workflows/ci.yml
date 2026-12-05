@@ -280,8 +280,16 @@ jobs:
         run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- --include-ignored --test-threads=1
       - name: Build the foreground client
         run: cargo build --locked -p rusttier-windows --example wintun-client
-      - name: Test the management and identity tools
-        run: cargo test --locked -p rusttier-cli -p rusttier-idtool --all-features
+      - name: Test the daemon, management and identity tools
+        run: cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-idtool --all-features
+      - name: Validate a headless Windows service with the real CLI
+        shell: pwsh
+        run: |
+          cargo build --locked -p rusttier-daemon -p rusttier-cli --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tests/windows-service.ps1
+      - name: Check the Windows daemon without optional protocol extensions
+        run: cargo check --locked -p rusttier-daemon -p rusttier-cli --no-default-features
       - name: Exercise identity files with the Windows executable
         shell: pwsh
         run: |
@@ -323,4 +331,4 @@ jobs:
         run: |
           cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --locked -p rusttier-windows -p rusttier-cli -p rusttier-idtool --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p rusttier-windows -p rusttier-daemon -p rusttier-cli -p rusttier-idtool --all-targets --all-features -- -D warnings

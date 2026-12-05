@@ -59,7 +59,10 @@ pub(crate) fn load_or_create_token(path: &Path) -> io::Result<String> {
                     format!("{} must be a private regular file", path.display()),
                 ));
             }
+            #[cfg(unix)]
             state_files::restrict_private(&file)?;
+            #[cfg(windows)]
+            state_files::restrict_management(&file)?;
             let mut contents = String::new();
             file.take((MAX_FILE_BYTES + 1) as u64)
                 .read_to_string(&mut contents)?;
@@ -79,7 +82,7 @@ pub(crate) fn load_or_create_token(path: &Path) -> io::Result<String> {
             let mut random = [0u8; 32];
             getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
             let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-            write_private(path, token.as_bytes())?;
+            write_management(path, token.as_bytes())?;
             Ok(token)
         }
         Err(error) => Err(error),
@@ -89,6 +92,18 @@ pub(crate) fn load_or_create_token(path: &Path) -> io::Result<String> {
 pub(crate) fn write_private(path: &Path, value: &[u8]) -> io::Result<()> {
     stage_private(path, value)?.persist(path)?;
     state_files::sync_directory(path.parent().unwrap())
+}
+
+pub(crate) fn write_management(path: &Path, value: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    return write_private(path, value);
+    #[cfg(windows)]
+    {
+        let file = stage_private(path, value)?;
+        state_files::restrict_management(file.as_file())?;
+        file.persist(path)?;
+        Ok(())
+    }
 }
 
 pub(crate) fn stage_private(path: &Path, value: &[u8]) -> io::Result<tempfile::NamedTempFile> {

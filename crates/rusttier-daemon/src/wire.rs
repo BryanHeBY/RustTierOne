@@ -1,6 +1,10 @@
 //! Manage the standalone node's UDP underlay, TCP fallback, and published transport state.
 
 mod datagram;
+#[cfg(target_os = "linux")]
+mod interfaces;
+#[cfg(windows)]
+#[path = "wire/windows_interfaces.rs"]
 mod interfaces;
 mod nat;
 mod ports;
@@ -15,7 +19,9 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
-use route_manager::{AsyncRouteManager, RouteKind};
+use route_manager::AsyncRouteManager;
+#[cfg(target_os = "linux")]
+use route_manager::RouteKind;
 use rusttier::{NodeHandle, NodeId};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -25,7 +31,7 @@ use datagram::{Bindings, BoundSocket, Datagram, SocketBinding, bind_socket, read
 use ports::{Ports, SecondaryRecovery};
 use status::PublishedTransport;
 
-pub use datagram::LinuxTransport;
+pub use datagram::DatagramTransport;
 pub use ports::{PortOptions, TransportOptions};
 pub use relay::RelaySettings;
 pub use status::TransportStatus;
@@ -87,7 +93,7 @@ impl Interfaces {
         underlay: Underlay,
         port: u16,
         options: TransportOptions,
-    ) -> io::Result<(Self, LinuxTransport, TransportStatus)> {
+    ) -> io::Result<(Self, DatagramTransport, TransportStatus)> {
         let ports = Ports::select(port, options.ports)?;
         let bindings = Bindings::default();
         let (incoming, datagrams) = mpsc::channel(INCOMING_CAPACITY);
@@ -134,7 +140,7 @@ impl Interfaces {
             .send_modify(|status| status.listening = interfaces.endpoints());
         Ok((
             interfaces,
-            LinuxTransport {
+            DatagramTransport {
                 incoming: Mutex::new(datagrams),
                 bindings,
                 relay: relay.clone(),
@@ -346,10 +352,11 @@ impl Interfaces {
         routes
             .iter()
             .filter_map(|route| {
-                if route.prefix() != 0
-                    || route.table() != libc::RT_TABLE_MAIN
-                    || route.kind() != RouteKind::Unicast
-                {
+                if route.prefix() != 0 {
+                    return None;
+                }
+                #[cfg(target_os = "linux")]
+                if route.table() != libc::RT_TABLE_MAIN || route.kind() != RouteKind::Unicast {
                     return None;
                 }
                 let IpAddr::V4(gateway) = route.gateway()? else {
@@ -359,7 +366,10 @@ impl Interfaces {
                     return None;
                 }
                 let index = route.if_index()?;
+                #[cfg(target_os = "linux")]
                 let preferred = route.pref_source();
+                #[cfg(windows)]
+                let preferred = None;
                 let (site, socket_id) = bindings
                     .entries()
                     .iter()
@@ -387,7 +397,10 @@ impl Interfaces {
                     nat::Target {
                         gateway,
                         local: SocketAddrV4::new(local, port),
+                        #[cfg(target_os = "linux")]
                         device: site.name.clone(),
+                        #[cfg(windows)]
+                        index,
                         socket_id,
                     },
                 ))

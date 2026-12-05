@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ipnet::IpNet;
-use rusttier::{AddressScope, StateDirectoryWatch, address_scope, is_state_alias};
+#[cfg(any(target_os = "linux", test))]
+use rusttier::{AddressScope, address_scope};
+use rusttier::{StateDirectoryWatch, is_state_alias};
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -82,6 +84,12 @@ impl NetworkPolicy {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn allowed_prefixes(&self) -> &[IpNet] {
+        &self.whitelist
+    }
+
+    #[cfg(any(target_os = "linux", test))]
     pub fn allows(&self, network: IpNet) -> bool {
         if !self.managed
             || (!self.whitelist.is_empty()

@@ -8,6 +8,8 @@ The Linux executables are `rusttier-one`, `rusttier-cli`, and `rusttier-idtool`.
 
 `cargo run --bin rusttier-one -- --state-dir ./node-state` starts a node with IPv4 and IPv6 UDP transport on port 9993 and a local HTTP API on `127.0.0.1:9993` and `[::1]:9993` when IPv6 is available. It discovers underlay addresses and binds each UDP socket to its interface. Use `--bind <address>` to select a single local address or `--port 0` to pick the port automatically. The daemon stores the port in `zerotier-one.port` and the private authentication token in `authtoken.secret` in the state directory.
 
+The daemon and CLI resolve the state directory in the same order. An explicit path takes precedence, followed by `RUSTTIER_HOME`, the compatibility variable `ZEROTIER_HOME`, and the platform default. On Linux the default is `/var/lib/rusttier-one`. [ZeroTier One 1.16.2 state directory lookup](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/osdep/OSUtils.cpp#L404-L450)
+
 The daemon trims surrounding spaces, tabs, line endings and NUL padding from existing management and metrics token files. It reads the original tokens in place, so clients can keep using the same credentials when switching from ZeroTier One. It tightens an imported private identity or token file to mode 0600 if the file grants access to its group or other users. [ZeroTier One 1.16.2 credential permissions](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/one.cpp#L2295)
 
 For scripts that invoke the daemon binary directly, `rusttier-one -q <args>` runs the management CLI and `rusttier-one -i <args>` runs the identity tool. Both accept the same arguments and return the same status as `rusttier-cli` and `rusttier-idtool`.

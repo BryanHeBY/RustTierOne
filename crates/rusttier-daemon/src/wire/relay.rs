@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rusttier::{OutgoingPacket, is_global_underlay_address};
+#[cfg(target_os = "linux")]
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
@@ -330,7 +331,15 @@ pub(super) async fn connect(
                 } else {
                     TcpSocket::new_v6()?
                 };
+                #[cfg(target_os = "linux")]
                 SockRef::from(&socket).bind_device(Some(binding.name.as_bytes()))?;
+                #[cfg(windows)]
+                rusttier_windows::socket::bind_egress_interface(
+                    &socket,
+                    binding.address,
+                    std::num::NonZeroU32::new(binding.index)
+                        .ok_or(io::ErrorKind::AddrNotAvailable)?,
+                )?;
                 socket.bind((binding.address, 0).into())?;
                 let stream = socket.connect(remote).await?;
                 Ok((stream, Some(binding)))
@@ -454,7 +463,7 @@ fn decode(record: &[u8]) -> io::Result<Option<(SocketAddr, &[u8])>> {
 mod tests {
     use super::*;
     use crate::tap::TapStates;
-    use crate::wire::LinuxTransport;
+    use crate::wire::DatagramTransport;
     use rusttier::WireTransport;
 
     #[tokio::test]
@@ -473,7 +482,7 @@ mod tests {
             active,
             task: None,
         };
-        let transport = LinuxTransport {
+        let transport = DatagramTransport {
             incoming: packets.into(),
             bindings: Default::default(),
             relay: Arc::new(std::sync::RwLock::new(relay)),

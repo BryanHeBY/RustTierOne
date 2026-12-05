@@ -1,9 +1,14 @@
-//! Select eligible Linux underlay addresses and enforce physical and per-peer path policy.
+//! Select eligible underlay addresses and enforce physical and per-peer path policy.
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(target_os = "linux")]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+#[cfg(target_os = "linux")]
+use std::net::Ipv6Addr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -76,7 +81,7 @@ impl UnderlayPolicy {
     }
 
     pub(super) fn retains_binding(&self, binding: &Binding) -> bool {
-        self.allows_binding(&binding.name, binding.address, 0)
+        self.allows_binding(&binding.name, binding.address, true)
     }
 
     pub(super) fn allows_peer(&self, node: Option<NodeId>, address: IpAddr) -> bool {
@@ -101,12 +106,8 @@ impl UnderlayPolicy {
             .find(|hint| family.accepts(*hint) && self.allows_peer(Some(node), hint.ip()))
     }
 
-    fn allows_binding(&self, name: &str, ip: IpAddr, flags: u32) -> bool {
-        if flags & (libc::IFA_F_TENTATIVE | libc::IFA_F_DADFAILED) != 0
-            || self.blocks_interface(name)
-            || !self.allows_address(ip)
-            || name.starts_with("zt")
-        {
+    fn allows_binding(&self, name: &str, ip: IpAddr, automatic: bool) -> bool {
+        if self.blocks_interface(name) || !self.allows_address(ip) || name.starts_with("zt") {
             return false;
         }
         if self.bind.contains(&ip) {
@@ -118,7 +119,7 @@ impl UnderlayPolicy {
                 .iter()
                 .any(|bind| bind.is_unspecified() && bind.is_ipv4() == ip.is_ipv4());
         eligible
-            && flags & libc::IFA_F_TEMPORARY == 0
+            && automatic
             && !["lo", "tun", "tap"]
                 .iter()
                 .any(|prefix| name.starts_with(prefix))
@@ -203,6 +204,7 @@ impl Underlay {
         let interfaces = getifaddrs::getifaddrs()?;
         // getifaddrs exposes link flags, not IPv6 address flags. Read these
         // after taking the address snapshot so new entries have flags too.
+        #[cfg(target_os = "linux")]
         let ipv6_flags = fs::read_to_string("/proc/net/if_inet6")
             .ok()
             .map(|table| ipv6_address_flags(&table));
@@ -210,17 +212,47 @@ impl Underlay {
         Ok(interfaces
             .filter_map(|interface| {
                 let ip = interface.address.ip_addr()?;
+                #[cfg(target_os = "linux")]
                 let name = interface.name.split(':').next()?;
+                #[cfg(windows)]
+                let name = if interface.description.is_empty() {
+                    &interface.name
+                } else {
+                    &interface.description
+                };
                 let index = interface
                     .index
                     .or_else(|| getifaddrs::if_nametoindex(name).ok())?;
+                #[cfg(target_os = "linux")]
                 let flags = match (ip, &ipv6_flags) {
                     (IpAddr::V6(ip), Some(flags)) => *flags.get(&(index, ip))?,
                     _ => 0,
                 };
+                #[cfg(target_os = "linux")]
+                let (ready, automatic) = (
+                    flags & (libc::IFA_F_TENTATIVE | libc::IFA_F_DADFAILED) == 0,
+                    flags & libc::IFA_F_TEMPORARY == 0,
+                );
+                #[cfg(windows)]
+                let (ready, automatic) = {
+                    let (bindable, automatic) =
+                        rusttier_windows::socket::unicast_source_state(index, ip).ok()?;
+                    let name = name.to_ascii_lowercase();
+                    if ["zerotier", "rusttier", "wintun"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                    {
+                        return None;
+                    }
+                    (
+                        bindable && interface.flags.contains(InterfaceFlags::RUNNING),
+                        automatic && interface.flags.contains(InterfaceFlags::BROADCAST),
+                    )
+                };
                 if !interface.flags.contains(InterfaceFlags::UP)
+                    || !ready
                     || self.taps.contains_interface(index)
-                    || !policy.allows_binding(name, ip, flags)
+                    || !policy.allows_binding(name, ip, automatic)
                 {
                     return None;
                 }
@@ -234,6 +266,7 @@ impl Underlay {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn ipv6_address_flags(table: &str) -> BTreeMap<(u32, Ipv6Addr), u32> {
     table
         .lines()

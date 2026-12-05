@@ -44,7 +44,10 @@ const NAT_PMP_PORT: u16 = 5351;
 pub(super) struct Target {
     pub gateway: Ipv4Addr,
     pub local: SocketAddrV4,
+    #[cfg(target_os = "linux")]
     pub device: String,
+    #[cfg(windows)]
+    pub index: u32,
     pub socket_id: i64,
 }
 
@@ -1086,7 +1089,14 @@ impl Lease {
 
 async fn nat_pmp_socket(target: &Target) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    #[cfg(target_os = "linux")]
     socket.bind_device(Some(target.device.as_bytes()))?;
+    #[cfg(windows)]
+    rusttier_windows::socket::bind_egress_interface(
+        &socket,
+        (*target.local.ip()).into(),
+        std::num::NonZeroU32::new(target.index).ok_or(io::ErrorKind::AddrNotAvailable)?,
+    )?;
     socket.bind(&SocketAddrV4::new(*target.local.ip(), 0).into())?;
     socket.set_nonblocking(true)?;
     let socket = UdpSocket::from_std(socket.into())?;
@@ -1302,7 +1312,10 @@ mod tests {
         let target = Target {
             gateway: Ipv4Addr::LOCALHOST,
             local: "10.0.0.2:9993".parse().unwrap(),
+            #[cfg(target_os = "linux")]
             device: "lo".into(),
+            #[cfg(windows)]
+            index: 0,
             socket_id: 1,
         };
         let mapping = PermanentMapping::new(&gateway, target.local, 9993, "RustTier");

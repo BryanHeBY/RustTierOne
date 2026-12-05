@@ -4,14 +4,69 @@
 #![warn(missing_docs)]
 
 mod device;
+pub mod socket;
 
 use std::io;
 use std::path::Path;
 
-use rusttier::{IpPort, ManagedIpPlan, ManagedIpSchedule};
-use tokio::select;
+use ipnet::IpNet;
+use rusttier::{AddressPrefix, IpPort, ManagedIpPlan, ManagedIpSchedule};
+use tokio::{select, sync::watch};
 
 use device::Adapter;
+
+/// Host policy for the controller's IP configuration on a virtual interface.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TunPolicy {
+    /// Install the controller's addresses and routes on the adapter.
+    pub allow_managed: bool,
+    /// Also accept globally scoped addresses and routes when managed IP is enabled.
+    pub allow_global: bool,
+    /// Restrict managed addresses and routes to these prefixes when the list is nonempty.
+    pub allowed_prefixes: Vec<IpNet>,
+}
+
+impl TunPolicy {
+    fn permits(&self, network: IpNet) -> bool {
+        self.allow_managed
+            && (self.allowed_prefixes.is_empty()
+                || self
+                    .allowed_prefixes
+                    .iter()
+                    .any(|prefix| prefix.contains(&network)))
+    }
+}
+
+/// A live Windows overlay adapter and its confirmed managed IP addresses.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InterfaceState {
+    /// Windows interface index, used to exclude the adapter from the underlay.
+    pub index: u32,
+    /// Name displayed by Windows and the management API.
+    pub name: String,
+    /// Managed addresses that are ready for use on the interface.
+    pub addresses: Vec<AddressPrefix>,
+}
+
+struct PublishedInterface(watch::Sender<Option<InterfaceState>>);
+
+impl PublishedInterface {
+    fn update(&self, state: Option<InterfaceState>) {
+        self.0.send_if_modified(|current| {
+            if *current == state {
+                return false;
+            }
+            *current = state;
+            true
+        });
+    }
+}
+
+impl Drop for PublishedInterface {
+    fn drop(&mut self) {
+        self.update(None);
+    }
+}
 
 /// Forward packets through a Wintun adapter while the network is authorized.
 ///
@@ -21,7 +76,27 @@ use device::Adapter;
 /// so the node's underlay can continue to use the physical network. Open the
 /// port with `NodeHandle::ip_port_with_local_addresses` and an empty address list
 /// so neighbor discovery starts only after Wintun accepts the addresses.
-pub async fn serve_tun(mut port: IpPort, wintun_dll: &Path, allow_global: bool) -> io::Result<()> {
+pub async fn serve_tun(port: IpPort, wintun_dll: &Path, allow_global: bool) -> io::Result<()> {
+    let (_policy, updates) = watch::channel(TunPolicy {
+        allow_managed: true,
+        allow_global,
+        allowed_prefixes: Vec::new(),
+    });
+    serve_managed_tun(port, wintun_dll, updates, watch::channel(None).0).await
+}
+
+/// Run a Wintun interface with live host policy and interface status reporting.
+///
+/// Use a separate instance per network. The adapter is present only while the
+/// node is authorized. Closing the policy sender stops the adapter. The status
+/// is cleared when the adapter is dropped, including when the task is cancelled.
+pub async fn serve_managed_tun(
+    mut port: IpPort,
+    wintun_dll: &Path,
+    mut policy: watch::Receiver<TunPolicy>,
+    status: watch::Sender<Option<InterfaceState>>,
+) -> io::Result<()> {
+    let status = PublishedInterface(status);
     port.set_local_addresses(Some(Vec::new())).await?;
     let mut config = port.configuration();
     let sender = port.sender();
@@ -29,10 +104,15 @@ pub async fn serve_tun(mut port: IpPort, wintun_dll: &Path, allow_global: bool) 
     let mut schedule = ManagedIpSchedule::default();
     let mut published = Vec::new();
     loop {
-        let plan = config
-            .borrow_and_update()
-            .as_ref()
-            .and_then(|config| ManagedIpPlan::from_config(config, allow_global));
+        let plan = {
+            let policy = policy.borrow_and_update();
+            config.borrow_and_update().as_ref().and_then(|config| {
+                let mut plan = ManagedIpPlan::from_config(config, policy.allow_global)?;
+                plan.addresses.retain(|address| policy.permits(*address));
+                plan.routes.retain(|route| policy.permits(route.target));
+                Some(plan)
+            })
+        };
         if schedule.should_apply(&plan) {
             let desired_addresses = plan
                 .as_ref()
@@ -54,10 +134,13 @@ pub async fn serve_tun(mut port: IpPort, wintun_dll: &Path, allow_global: bool) 
             }
             if let Some(plan) = &plan {
                 if active.is_none() {
-                    active = Some(Adapter::open(wintun_dll, plan.mtu)?);
+                    let adapter = Adapter::open(wintun_dll, plan.mtu)?;
+                    status.update(Some(adapter.state()));
+                    active = Some(adapter);
                 }
                 let adapter = active.as_mut().expect("authorized adapter");
                 let complete = adapter.apply(plan);
+                status.update(Some(adapter.state()));
                 schedule.finish(complete);
                 let installed: Vec<_> = adapter
                     .applied
@@ -76,10 +159,17 @@ pub async fn serve_tun(mut port: IpPort, wintun_dll: &Path, allow_global: bool) 
                 }
             } else {
                 drop(active.take());
+                status.update(None);
             }
         }
+        let updated = async {
+            select! {
+                changed = config.changed() => changed,
+                changed = policy.changed() => changed,
+            }
+        };
         let Some(adapter) = &active else {
-            if config.changed().await.is_err() {
+            if updated.await.is_err() {
                 return Ok(());
             }
             continue;
@@ -87,11 +177,11 @@ pub async fn serve_tun(mut port: IpPort, wintun_dll: &Path, allow_global: bool) 
         // Keep the pending receive across overlay writes. Wintun only needs a
         // blocking readiness wait if its ring has no packet ready.
         let read = read_packet(&adapter.device, vec![0; u16::MAX as usize]);
-        tokio::pin!(read);
+        tokio::pin!(read, updated);
         loop {
             select! {
                 () = schedule.due() => break,
-                changed = config.changed() => {
+                changed = &mut updated => {
                     if changed.is_err() {
                         return Ok(());
                     }
