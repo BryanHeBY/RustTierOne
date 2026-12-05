@@ -2,9 +2,7 @@
 
 use gpui_kit::base::Disableable;
 use gpui_kit::component::ActiveTheme;
-use gpui_kit::component::button::Button;
-#[cfg(unix)]
-use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;

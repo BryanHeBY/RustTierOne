@@ -30,6 +30,7 @@ async fn call(app: &Router, method: &str, path: &str, body: &str) -> (StatusCode
         .method(method)
         .uri(path)
         .header("x-zt1-auth", TOKEN)
+        .header("content-type", "application/json")
         .body(Body::from(body.to_owned()))
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();

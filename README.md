@@ -57,9 +57,9 @@ For a private network, authorize the node address printed by `info` in the netwo
 | --- | --- |
 | [Linux daemon and CLI](docs/daemon.md) | Configuration, CLI and HTTP API, routing, DNS, identity storage, and migration. |
 | [Windows client and SDK](docs/windows.md) | MSI, service, desktop tray, CLI, Wintun, and TAP. |
-| [Desktop app](docs/desktop.md) | Windows x64, Linux x64 and ARM64, and macOS ARM64. |
+| [Desktop app](docs/desktop.md) · [简体中文](docs/desktop.zh-CN.md) | Windows x64, Linux x64 and ARM64, and macOS ARM64. |
 | [Apple SDK and utun client](docs/apple.md) | macOS ARM64 foreground client and iOS device and Simulator SDK builds. |
-| [Android app](docs/android.md) | Android ARM64 APK, network profiles, and VPN service integration. |
+| [Android app](docs/android.md) · [简体中文](docs/android.zh-CN.md) | Android ARM64 APK, network profiles, and VPN service integration. |
 | [Architecture](docs/architecture.md) | Data plane, control plane, and the Rust/native split. |
 | [Embedding](docs/embedding.md) | Host-owned UDP and storage, frame and IP ports, and shared TUN integration. |
 | [Cross-compilation](docs/cross-compilation.md) | Linux cross targets, Android SDK builds, and QEMU/Bionic notes. |
