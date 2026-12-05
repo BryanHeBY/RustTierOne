@@ -6,4 +6,12 @@
   <String Id="ServiceDescription" Value="RustTierOne 虚拟网络服务" />
   <String Id="ClientFeature" Value="RustTierOne 服务和命令行工具" />
   <String Id="DesktopFeature" Value="RustTierOne 桌面应用和托盘" />
+  <!-- The WiX 5 firewall extension has no built-in zh-CN catalog. -->
+  <String Id="msierrFirewallCannotConnect" Value="无法连接到 Windows 防火墙。([2]   [3]   [4]   [5])" />
+  <String Id="WixSchedFirewallExceptionsInstall" Value="正在准备配置 Windows 防火墙" />
+  <String Id="WixSchedFirewallExceptionsUninstall" Value="正在准备移除 Windows 防火墙规则" />
+  <String Id="WixRollbackFirewallExceptionsInstall" Value="正在回滚 Windows 防火墙配置" />
+  <String Id="WixExecFirewallExceptionsInstall" Value="正在添加 Windows 防火墙规则" />
+  <String Id="WixRollbackFirewallExceptionsUninstall" Value="正在恢复 Windows 防火墙规则" />
+  <String Id="WixExecFirewallExceptionsUninstall" Value="正在移除 Windows 防火墙规则" />
 </WixLocalization>
