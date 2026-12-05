@@ -280,6 +280,26 @@ jobs:
         run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- --include-ignored --test-threads=1
       - name: Build the foreground client
         run: cargo build --locked -p rusttier-windows --example wintun-client
+      - name: Test the management and identity tools
+        run: cargo test --locked -p rusttier-cli -p rusttier-idtool --all-features
+      - name: Exercise identity files with the Windows executable
+        shell: pwsh
+        run: |
+          cargo build --locked -p rusttier-cli -p rusttier-idtool --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $directory = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'rusttier identity files')
+          $secret = Join-Path $directory.FullName 'identity.secret'
+          $public = Join-Path $directory.FullName 'identity.public'
+          $idtool = './target/debug/rusttier-idtool.exe'
+          & $idtool generate $secret $public
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $derived = & $idtool getpublic $secret
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($derived -cne (Get-Content -Raw $public)) {
+            throw 'Generated public identity differs from the private identity'
+          }
+          & $idtool validate $public
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare the signed Wintun driver and stock ZeroTier peer
         shell: pwsh
         run: |
@@ -298,9 +318,9 @@ jobs:
           "RUSTTIER_TEST_ZT_PEER=$peer" >> $env:GITHUB_ENV
       - name: Exchange dual-stack packets over a real Wintun adapter
         run: cargo test --locked -p rusttier-windows --test wintun -- --ignored --nocapture --test-threads=1
-      - name: Lint the SDK and Wintun client
+      - name: Lint the Windows SDK and tools
         if: ${{ !cancelled() }}
         run: |
           cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --locked -p rusttier-windows --all-targets -- -D warnings
+          cargo clippy --locked -p rusttier-windows -p rusttier-cli -p rusttier-idtool --all-targets --all-features -- -D warnings

@@ -23,6 +23,26 @@ use platform::{
     restrict_identity, same_record, sync_directory, temporary_state,
 };
 
+/// File operations shared by the state store and the RustTier executables.
+#[doc(hidden)]
+pub mod files {
+    use std::io::{self, Write};
+    use std::path::Path;
+
+    /// Stage and flush data in a temporary file with private permissions.
+    pub fn stage_private(directory: &Path, data: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+        let mut file = super::temporary_state(directory, true)?;
+        file.write_all(data)?;
+        file.as_file().sync_all()?;
+        Ok(file)
+    }
+
+    /// Flush a directory entry after publication where the platform permits it.
+    pub fn sync_directory(directory: &Path) -> io::Result<()> {
+        super::sync_directory(directory)
+    }
+}
+
 /// State objects handled by the host, independent of their storage backend.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum StateKey {

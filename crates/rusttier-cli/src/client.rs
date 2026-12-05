@@ -227,7 +227,8 @@ fn discover_auth_token(state_dir: &Path) -> Result<HeaderValue, Box<dyn Error>> 
         return Ok(token);
     }
     // The CLI user can keep a copy of an otherwise unreadable daemon token here.
-    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+    let profile_variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    if let Some(home) = std::env::var_os(profile_variable).filter(|value| !value.is_empty()) {
         let copied_token = PathBuf::from(home).join(".zeroTierOneAuthToken");
         if let Some(token) = read_auth_token(&copied_token)? {
             return Ok(token);

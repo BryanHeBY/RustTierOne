@@ -10,6 +10,7 @@ mod output;
 use std::error::Error;
 use std::ffi::OsString;
 use std::io;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use http_body_util::Full;
@@ -21,6 +22,20 @@ use client::ManagementClient;
 
 /// Maximum supported size of the daemon's local.conf file.
 pub const MAX_LOCAL_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Resolve the default directory shared by the local client and daemon.
+pub fn default_state_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let program_data = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        program_data.join("RustTierOne")
+    }
+    #[cfg(not(windows))]
+    PathBuf::from("/var/lib/rusttier-one")
+}
 
 /// Run the management CLI with an argument list that starts with the program name.
 ///

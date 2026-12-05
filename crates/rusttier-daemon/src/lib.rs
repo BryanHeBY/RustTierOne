@@ -35,8 +35,6 @@ use rusttier::{DirectoryStateStore, StateKey, StateStore};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
-const DEFAULT_STATE_DIR: &str = "/var/lib/rusttier-one";
-
 #[derive(Parser)]
 #[command(
     name = "rusttier-one",
@@ -114,11 +112,12 @@ fn start(options: Options) -> Result<(), Box<dyn Error>> {
         println!("{major}.{minor}.{revision}");
         return Ok(());
     }
+    let default_home = rusttier_cli::default_state_dir();
     let home = options
         .state_dir
         .as_deref()
         .or(options.home.as_deref())
-        .unwrap_or(Path::new(DEFAULT_STATE_DIR));
+        .unwrap_or(&default_home);
     lifecycle::ignore_diagnostic_signals()?;
     if options.daemonize {
         return Ok(lifecycle::detach(&options, home)?);

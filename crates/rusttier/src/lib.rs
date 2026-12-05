@@ -78,6 +78,8 @@ pub use runtime::{
 };
 #[doc(hidden)]
 pub use state::directory_watch::{StateDirectoryWatch, is_state_alias};
+#[doc(hidden)]
+pub use state::files as state_files;
 pub use state::{DirectoryStateStore, StateKey, StateStore};
 pub use transport::{IncomingPacket, OutgoingPacket, UdpTransport, WireTransport, receive_udp};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

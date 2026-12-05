@@ -15,7 +15,7 @@ use rusttier::Identity;
 mod files;
 mod world;
 
-use files::{check_destination, publish_new, same_destination, stage};
+use files::{check_destination, publish_new, same_destination, stage, stage_secret};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -91,7 +91,7 @@ fn run(command: Command, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
             let identity = Identity::generate(prefix.as_deref())?;
             let private = identity.secret_string()?;
             if let Some(secret_path) = secret {
-                let staged_private = stage(&secret_path, private.as_bytes())?;
+                let staged_private = stage_secret(&secret_path, private.as_bytes())?;
                 let staged_public = public
                     .as_ref()
                     .map(|path| {

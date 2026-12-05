@@ -20,7 +20,7 @@ pub(super) struct Options {
         short = 'D',
         long,
         global = true,
-        default_value = "/var/lib/rusttier-one"
+        default_value_os_t = crate::default_state_dir()
     )]
     pub(super) state_dir: PathBuf,
     /// Override the port published by the daemon.
@@ -293,6 +293,14 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovers_the_platform_state_dir_unless_overridden() {
+        let options = Options::try_parse_from(["rusttier-cli", "info"]).unwrap();
+        assert_eq!(options.state_dir, crate::default_state_dir());
+        let options = Options::try_parse_from(["rusttier-cli", "-D", "other-dir", "info"]).unwrap();
+        assert_eq!(options.state_dir, PathBuf::from("other-dir"));
+    }
 
     #[test]
     fn parses_ids_and_rejects_invalid_path_segments() {
