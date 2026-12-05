@@ -7,7 +7,7 @@ use std::{error::Error, path::Path};
 mod windows;
 
 #[cfg(windows)]
-pub(super) use windows::{Switch, can_activate, source_running};
+pub(super) use windows::{Switch, can_activate, has_recovery, lock, recover, source_running};
 
 #[cfg(target_os = "linux")]
 pub(super) fn source_running(source: &Path) -> Result<bool, Box<dyn Error>> {
@@ -42,8 +42,30 @@ pub(super) fn can_activate() -> Result<bool, Box<dyn Error>> {
 pub(super) struct Switch;
 
 #[cfg(unix)]
+pub(super) fn has_recovery(_home: &Path) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(unix)]
+pub(super) struct Lock;
+
+#[cfg(unix)]
+pub(super) fn lock(_home: &Path) -> std::io::Result<Lock> {
+    Ok(Lock)
+}
+
+#[cfg(unix)]
+pub(super) fn recover(_home: &Path) -> Result<(), Box<dyn Error>> {
+    Ok(())
+}
+
+#[cfg(unix)]
 impl Switch {
-    pub fn begin(_activate: bool) -> Result<Self, Box<dyn Error>> {
+    pub fn begin(
+        _activate: bool,
+        _home: &Path,
+        _backup: Option<&Path>,
+    ) -> Result<Self, Box<dyn Error>> {
         Ok(Self)
     }
 
@@ -56,6 +78,10 @@ impl Switch {
     }
 
     pub fn restore(&self) -> Result<(), Box<dyn Error>> {
+        Ok(())
+    }
+
+    pub fn commit(&self) -> Result<(), Box<dyn Error>> {
         Ok(())
     }
 }

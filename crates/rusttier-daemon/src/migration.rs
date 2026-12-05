@@ -28,6 +28,8 @@ pub(crate) fn run_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 }
 
 fn run(options: ImportOptions, destination: &Path) -> Result<Report, Box<dyn Error>> {
+    let destination = destination_path(destination)?;
+    recover_service_switch(&destination, options.dry_run)?;
     let source = options.from.clone().unwrap_or_else(default_source_dir);
     let source = source.canonicalize().map_err(|error| {
         io::Error::new(
@@ -35,7 +37,6 @@ fn run(options: ImportOptions, destination: &Path) -> Result<Report, Box<dyn Err
             format!("ZeroTier source {}: {error}", source.display()),
         )
     })?;
-    let destination = destination_path(destination)?;
     if source.starts_with(&destination) || destination.starts_with(&source) {
         return Err(
             "ZeroTier and RustTier must use separate, non-overlapping state directories".into(),
@@ -65,7 +66,17 @@ fn run(options: ImportOptions, destination: &Path) -> Result<Report, Box<dyn Err
         let data = input::Import::read(&source, &destination)?;
         verify_import(&data, &options)?;
     }
-    let services = service::Switch::begin(options.activate)?;
+    let _migration_lock = service::lock(&destination)?;
+    let mut reserved_backup = if options.activate {
+        Some(transaction::reserve_backup(&destination)?)
+    } else {
+        None
+    };
+    let services = service::Switch::begin(
+        options.activate,
+        &destination,
+        reserved_backup.as_ref().map(tempfile::TempDir::path),
+    )?;
     let mut safely_rolled_back = true;
     let result = (|| {
         if service::source_running(&source)? {
@@ -81,10 +92,17 @@ fn run(options: ImportOptions, destination: &Path) -> Result<Report, Box<dyn Err
             );
         }
         let mut report = data.report(source, destination.clone(), false, can_activate);
-        let backup = transaction::install(&destination, data)?;
+        let backup = match reserved_backup.take() {
+            Some(backup) => backup,
+            None => transaction::reserve_backup(&destination)?,
+        };
+        let backup = transaction::install(&destination, data, backup)?;
         drop(store);
 
-        if let Err(error) = services.activate(&destination, &report.address) {
+        if let Err(error) = services
+            .activate(&destination, &report.address)
+            .and_then(|()| services.commit())
+        {
             safely_rolled_back = false;
             let rollback = || -> Result<(), Box<dyn Error>> {
                 services.stop_destination()?;
@@ -117,6 +135,18 @@ fn run(options: ImportOptions, destination: &Path) -> Result<Report, Box<dyn Err
         return Err(error);
     }
     result
+}
+
+fn recover_service_switch(destination: &Path, dry_run: bool) -> Result<(), Box<dyn Error>> {
+    if !service::has_recovery(destination)? {
+        return Ok(());
+    }
+    if dry_run {
+        return Err("a previous service switch was interrupted; rerun the import without --dry-run to restore it".into());
+    }
+    let _lock = service::lock(destination)?;
+    service::recover(destination)?;
+    Err("the interrupted import was restored; preview the import again before retrying".into())
 }
 
 fn verify_import(data: &input::Import, options: &ImportOptions) -> Result<(), Box<dyn Error>> {

@@ -13,6 +13,8 @@ mod windows;
 
 pub use discovery::read_text_file;
 pub use state_dir::default_state_dir;
+#[cfg(windows)]
+pub use state_dir::windows_service_state_dir;
 
 use std::error::Error;
 use std::io;

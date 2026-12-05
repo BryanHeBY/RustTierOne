@@ -11,11 +11,17 @@ pub fn default_state_dir() -> PathBuf {
         return directory.into();
     }
     #[cfg(windows)]
-    return common_app_data().join("RustTierOne");
+    return windows_service_state_dir();
     #[cfg(target_os = "macos")]
     return PathBuf::from("/Library/Application Support/RustTierOne");
     #[cfg(not(any(windows, target_os = "macos")))]
     PathBuf::from("/var/lib/rusttier-one")
+}
+
+/// Return the installed Windows service's conventional state directory without CLI overrides.
+#[cfg(windows)]
+pub fn windows_service_state_dir() -> PathBuf {
+    common_app_data().join("RustTierOne")
 }
 
 #[cfg(windows)]

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use rusttier::state_files::sync_directory;
 use serde::{Deserialize, Serialize};
-use tempfile::Builder;
+use tempfile::{Builder, TempDir};
 
 use super::{ensure_dir, input::Import};
 use crate::credentials::{read_config, write_private};
@@ -45,7 +45,11 @@ struct Record {
     original: bool,
 }
 
-pub(super) fn install(home: &Path, data: Import) -> io::Result<PathBuf> {
+pub(super) fn reserve_backup(home: &Path) -> io::Result<TempDir> {
+    Builder::new().prefix("zerotier-backup-").tempdir_in(home)
+}
+
+pub(super) fn install(home: &Path, data: Import, backup: TempDir) -> io::Result<PathBuf> {
     let mut entries = vec![
         Entry::Secret,
         Entry::Public,
@@ -89,7 +93,6 @@ pub(super) fn install(home: &Path, data: Import) -> io::Result<PathBuf> {
         &stage.path().join(JOURNAL),
         &serde_json::to_vec(&records).map_err(io::Error::other)?,
     )?;
-    let backup = Builder::new().prefix("zerotier-backup-").tempdir_in(home)?;
     let pending = home.join(PENDING);
     fs::rename(stage.path(), &pending)?;
     let result = (|| {
