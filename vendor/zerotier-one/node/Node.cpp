@@ -486,8 +486,7 @@ std::shared_ptr<Mutex> Node::_membershipGate(uint64_t id)
 	return gate;
 }
 
-Node::MembershipOperation::MembershipOperation(Node& node, uint64_t id)
-	: _node(node), _id(id), _gate(node._membershipGate(id))
+Node::MembershipOperation::MembershipOperation(Node& node, uint64_t id) : _node(node), _id(id), _gate(node._membershipGate(id))
 {
 	_gate->lock();
 }
@@ -701,8 +700,7 @@ ZT_VirtualNetworkConfig* Node::networkConfig(uint64_t nwid) const
 {
 	const auto nw = network(nwid);
 	if (nw) {
-		std::unique_ptr<ZT_VirtualNetworkConfig, decltype(&::free)> nc(
-			(ZT_VirtualNetworkConfig*)::malloc(sizeof(ZT_VirtualNetworkConfig)), &::free);
+		std::unique_ptr<ZT_VirtualNetworkConfig, decltype(&::free)> nc((ZT_VirtualNetworkConfig*)::malloc(sizeof(ZT_VirtualNetworkConfig)), &::free);
 		if (nc) {
 			nw->externalConfig(nc.get());
 		}
@@ -897,8 +895,7 @@ ZT_ResultCode Node::replaceMoonEndpoints(const ZT_RustTier_MoonEndpoint* endpoin
 	for (size_t i = 0; i < count; ++i) {
 		const auto& e = endpoints[i];
 		const InetAddress address(e.address);
-		if (! e.world || ! e.root || e.root > UINT64_C(0xffffffffff) || ! address.port() ||
-			! Path::isAddressValidForPath(address) || (e.socket != -1 && e.socket < ZT_RUSTTIER_FIRST_STREAM_SOCKET)) {
+		if (! e.world || ! e.root || e.root > UINT64_C(0xffffffffff) || ! address.port() || ! Path::isAddressValidForPath(address) || (e.socket != -1 && e.socket < ZT_RUSTTIER_FIRST_STREAM_SOCKET)) {
 			return ZT_RESULT_ERROR_BAD_PARAMETER;
 		}
 	}
@@ -910,8 +907,7 @@ ZT_ResultCode Node::probeMoonEndpoint(const ZT_RustTier_MoonEndpoint& endpoint)
 {
 	const Address root(endpoint.root);
 	const InetAddress address(endpoint.address);
-	if (! RR->topology->hasMoonEndpoint(endpoint.world, root, address, endpoint.socket) ||
-		! shouldUsePathForZeroTierTraffic(nullptr, root, endpoint.socket, address)) {
+	if (! RR->topology->hasMoonEndpoint(endpoint.world, root, address, endpoint.socket) || ! shouldUsePathForZeroTierTraffic(nullptr, root, endpoint.socket, address)) {
 		return ZT_RESULT_OK_IGNORED;
 	}
 	const SharedPtr<Peer> peer = RR->topology->getPeer(nullptr, root);
@@ -1306,8 +1302,7 @@ enum ZT_ResultCode ZT_RustTier_bondDetails(ZT_Node* node, uint64_t peer, ZT_Rust
 		if (! bond) {
 			return ZT_RESULT_OK_IGNORED;
 		}
-		*details = { bond->getFailoverInterval(), bond->getUpDelay(), bond->getDownDelay(),
-			bond->getPacketsPerLink(), bond->getLinkSelectMethod() };
+		*details = { bond->getFailoverInterval(), bond->getUpDelay(), bond->getDownDelay(), bond->getPacketsPerLink(), bond->getLinkSelectMethod() };
 		return ZT_RESULT_OK;
 	}
 	catch (...) {
@@ -1483,10 +1478,7 @@ enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, ZT_MoonSnap
 				roots[rootCount] = { identities[rootCount], addresses[rootCount], addressCount };
 				++rootCount;
 			}
-			const ZT_MoonSnapshot snapshot = {
-				moon.id(), moon.timestamp(), moon.signature().data, sizeof(moon.signature().data),
-				moon.updatesMustBeSignedBy().data, sizeof(moon.updatesMustBeSignedBy().data), roots, rootCount
-			};
+			const ZT_MoonSnapshot snapshot = { moon.id(), moon.timestamp(), moon.signature().data, sizeof(moon.signature().data), moon.updatesMustBeSignedBy().data, sizeof(moon.updatesMustBeSignedBy().data), roots, rootCount };
 			if (! visitor(user, &snapshot)) {
 				return ZT_RESULT_FATAL_ERROR_INTERNAL;
 			}

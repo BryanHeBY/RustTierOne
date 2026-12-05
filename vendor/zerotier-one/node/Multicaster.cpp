@@ -140,7 +140,8 @@ std::vector<Address> Multicaster::getMembers(uint64_t nwid, const MulticastGroup
 	return ls;
 }
 
-void Multicaster::send(void* tPtr, int64_t now, const SharedPtr<Network>& network, const Address& origin, const MulticastGroup& mg, const MAC& src, unsigned int etherType, const void* data, unsigned int len, const FrameAuthorization& authorization)
+void Multicaster::
+	send(void* tPtr, int64_t now, const SharedPtr<Network>& network, const Address& origin, const MulticastGroup& mg, const MAC& src, unsigned int etherType, const void* data, unsigned int len, const FrameAuthorization& authorization)
 {
 	unsigned long idxbuf[4096];
 	unsigned long* indexes = idxbuf;

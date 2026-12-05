@@ -17,8 +17,11 @@ struct FrameAuthorization {
 	std::shared_ptr<std::atomic<uint64_t>> current;
 	uint64_t epoch = 0;
 
-	bool valid() const { return (epoch & 1) && current && current->load() == epoch; }
+	bool valid() const
+	{
+		return (epoch & 1) && current && current->load() == epoch;
+	}
 };
 
-}
+}	// namespace ZeroTier
 #endif

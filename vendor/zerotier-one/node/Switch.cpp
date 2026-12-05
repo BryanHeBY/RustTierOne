@@ -94,10 +94,10 @@ int32_t Switch::flowIdForFrame(unsigned int etherType, const uint8_t* data, unsi
 	}
 
 	switch (protocol) {
-		case 0x06:   // TCP
-		case 0x11:   // UDP
-		case 0x84:   // SCTP
-		case 0x88:   // UDP-Lite
+		case 0x06:	 // TCP
+		case 0x11:	 // UDP
+		case 0x84:	 // SCTP
+		case 0x88:	 // UDP-Lite
 			if (size - offset > 4) {
 				const unsigned int source = (data[offset] << 8) | data[offset + 1];
 				const unsigned int destination = (data[offset + 2] << 8) | data[offset + 3];
@@ -310,7 +310,17 @@ void Switch::onRemotePacket(void* tPtr, const int64_t localSocket, const InetAdd
 	}	// sanity check, should be caught elsewhere
 }
 
-void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, const MAC& from, const MAC& to, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, const FrameAuthorization& authorization, LocalFrameReply& reply)
+void Switch::onLocalEthernet(
+	void* tPtr,
+	const SharedPtr<Network>& network,
+	const MAC& from,
+	const MAC& to,
+	unsigned int etherType,
+	unsigned int vlanId,
+	const void* data,
+	unsigned int len,
+	const FrameAuthorization& authorization,
+	LocalFrameReply& reply)
 {
 	if (! authorization.valid()) {
 		return;
@@ -356,7 +366,7 @@ void Switch::onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, cons
 		}
 		else if ((etherType == ZT_ETHERTYPE_IPV6) && (len >= (40 + 8 + 16))) {
 			// IPv6 NDP emulation for certain very special patterns of private IPv6 addresses -- if enabled
-			if ((config->ndpEmulation()) && (reinterpret_cast<const uint8_t*>(data)[6] == 0x3a) && (reinterpret_cast<const uint8_t*>(data)[40] == 0x87)) {   // ICMPv6 neighbor solicitation
+			if ((config->ndpEmulation()) && (reinterpret_cast<const uint8_t*>(data)[6] == 0x3a) && (reinterpret_cast<const uint8_t*>(data)[40] == 0x87)) {	 // ICMPv6 neighbor solicitation
 				Address v6EmbeddedAddress;
 				const uint8_t* const pkt6 = reinterpret_cast<const uint8_t*>(data) + 40 + 8;
 				const uint8_t* my6 = (const uint8_t*)0;
@@ -939,8 +949,7 @@ void Switch::doAnythingWaitingForPeer(void* tPtr, const SharedPtr<Peer>& peer)
 	{
 		Mutex::Lock _l(_txQueue_m);
 		for (auto txi = _txQueue.begin(); txi != _txQueue.end();) {
-			if (! txi->isAuthorized() || (now - txi->creationTime) > ZT_TRANSMIT_QUEUE_TIMEOUT
-				|| (txi->dest == peer->address() && _trySend(tPtr, txi->packet, txi->encrypt, txi->nwid, txi->flowId, txi->authorization))) {
+			if (! txi->isAuthorized() || (now - txi->creationTime) > ZT_TRANSMIT_QUEUE_TIMEOUT || (txi->dest == peer->address() && _trySend(tPtr, txi->packet, txi->encrypt, txi->nwid, txi->flowId, txi->authorization))) {
 				txi = _txQueue.erase(txi);
 			}
 			else {
@@ -963,8 +972,7 @@ unsigned long Switch::doTimerTasks(void* tPtr, int64_t now)
 		Mutex::Lock _l(_txQueue_m);
 
 		for (std::list<TXQueueEntry>::iterator txi(_txQueue.begin()); txi != _txQueue.end();) {
-			if (! txi->isAuthorized() || (now - txi->creationTime) > ZT_TRANSMIT_QUEUE_TIMEOUT
-				|| _trySend(tPtr, txi->packet, txi->encrypt, txi->nwid, txi->flowId, txi->authorization)) {
+			if (! txi->isAuthorized() || (now - txi->creationTime) > ZT_TRANSMIT_QUEUE_TIMEOUT || _trySend(tPtr, txi->packet, txi->encrypt, txi->nwid, txi->flowId, txi->authorization)) {
 				_txQueue.erase(txi++);
 			}
 			else {
@@ -1120,7 +1128,19 @@ void Switch::_sendReply(void* tPtr, const SharedPtr<Peer>& peer, const SharedPtr
 	_sendViaPaths(tPtr, peer, &path, 1, mtu, 0, now, packet, true, ZT_QOS_NO_FLOW, {}, false);
 }
 
-void Switch::_sendViaPaths(void* tPtr, const SharedPtr<Peer>& peer, const SharedPtr<Path>* paths, unsigned int count, unsigned int mtu, uint64_t trustedPathId, int64_t now, Packet& packet, bool encrypt, int32_t flowId, const FrameAuthorization& authorization, bool expectReply)
+void Switch::_sendViaPaths(
+	void* tPtr,
+	const SharedPtr<Peer>& peer,
+	const SharedPtr<Path>* paths,
+	unsigned int count,
+	unsigned int mtu,
+	uint64_t trustedPathId,
+	int64_t now,
+	Packet& packet,
+	bool encrypt,
+	int32_t flowId,
+	const FrameAuthorization& authorization,
+	bool expectReply)
 {
 	if (! _fitsFragmentBudget(packet.size(), mtu)) {
 		return;

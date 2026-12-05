@@ -41,7 +41,8 @@ PacketMultiplexer::~PacketMultiplexer()
 	}
 }
 
-void PacketMultiplexer::putFrame(void* tPtr, const SharedPtr<Network>& network, const FrameAuthorization& authorization, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, unsigned int flowId)
+void PacketMultiplexer::
+	putFrame(void* tPtr, const SharedPtr<Network>& network, const FrameAuthorization& authorization, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, unsigned int flowId)
 {
 	if (! authorization.valid() || len > ZT_MAX_MTU) {
 		return;

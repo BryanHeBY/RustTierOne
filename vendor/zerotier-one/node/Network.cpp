@@ -806,7 +806,8 @@ bool Network::filterOutgoingPacket(
 	const unsigned int frameLen,
 	const unsigned int etherType,
 	const unsigned int vlanId,
-	uint8_t& qosBucket, const FrameAuthorization& authorization)
+	uint8_t& qosBucket,
+	const FrameAuthorization& authorization)
 {
 	Address ztFinalDest(ztDest);
 	int localCapabilityIndex = -1;
@@ -996,7 +997,8 @@ int Network::filterIncomingPacket(
 	const uint8_t* frameData,
 	const unsigned int frameLen,
 	const unsigned int etherType,
-	const unsigned int vlanId, const FrameAuthorization& authorization)
+	const unsigned int vlanId,
+	const FrameAuthorization& authorization)
 {
 	Address ztFinalDest(ztDest);
 	Trace::RuleResultLog rrl, crrl;
@@ -1372,7 +1374,6 @@ void Network::setAuthenticationRequired(void* tPtr, const char* url)
 
 int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveToDisk, bool notify)
 {
-
 	// _lock is NOT locked when this is called
 	try {
 		if ((nconf.issuedTo != RR->identity.address()) || (nconf.networkId != _id)) {

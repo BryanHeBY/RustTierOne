@@ -111,9 +111,16 @@ class Network {
 		return _permitsFrames();
 	}
 
-	FrameAuthorization frameAuthorization() const { return { _frameEpoch, _frameEpoch->load() }; }
+	FrameAuthorization frameAuthorization() const
+	{
+		return { _frameEpoch, _frameEpoch->load() };
+	}
 	void deliverFrame(void* tPtr, const FrameAuthorization& authorization, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len);
-	uint64_t snapshotRevision() const { Mutex::Lock lock(_lock); return _snapshotRevision; }
+	uint64_t snapshotRevision() const
+	{
+		Mutex::Lock lock(_lock);
+		return _snapshotRevision;
+	}
 	// Readers pin one complete configuration without blocking on host storage.
 	inline std::shared_ptr<const NetworkConfig> config() const
 	{
@@ -155,7 +162,8 @@ class Network {
 		const unsigned int frameLen,
 		const unsigned int etherType,
 		const unsigned int vlanId,
-		uint8_t& qosBucket, const FrameAuthorization& authorization);
+		uint8_t& qosBucket,
+		const FrameAuthorization& authorization);
 
 	/**
 	 * Apply filters to an incoming packet
@@ -185,7 +193,8 @@ class Network {
 		const uint8_t* frameData,
 		const unsigned int frameLen,
 		const unsigned int etherType,
-		const unsigned int vlanId, const FrameAuthorization& authorization);
+		const unsigned int vlanId,
+		const FrameAuthorization& authorization);
 
 	/**
 	 * Check whether we are subscribed to a multicast group
@@ -452,11 +461,17 @@ class Network {
 	static std::string_view _failureMarker(NetconfFailure failure);
 	void _setNetconfFailure(void* tPtr, NetconfFailure failure);   // assumes _lock is locked
 	ZT_VirtualNetworkStatus _status(bool applyingPort = false) const;
-	void _externalConfig(ZT_VirtualNetworkConfig* ec, bool applyingPort = false) const;   // assumes _lock is locked
+	void _externalConfig(ZT_VirtualNetworkConfig* ec, bool applyingPort = false) const;	  // assumes _lock is locked
 	void _applyPort(void* tPtr, ZT_VirtualNetworkConfigOperation operation, const ZT_VirtualNetworkConfig& config);
 	void _retryPort(void* tPtr, int64_t now);
-	bool _permitsFrames() const { return ! _destroyed && _status() == ZT_NETWORK_STATUS_OK; }
-	void _newFrameEpoch(bool authorized) { _frameEpoch->store(((_frameEpoch->load() + 2) & ~uint64_t(1)) | (authorized ? 1 : 0)); }
+	bool _permitsFrames() const
+	{
+		return ! _destroyed && _status() == ZT_NETWORK_STATUS_OK;
+	}
+	void _newFrameEpoch(bool authorized)
+	{
+		_frameEpoch->store(((_frameEpoch->load() + 2) & ~uint64_t(1)) | (authorized ? 1 : 0));
+	}
 	Membership::AddCredentialResult _credentialUpdated(Membership::AddCredentialResult result)
 	{
 		// The caller holds _lock. A relayed or replicated frame can depend on

@@ -31,12 +31,10 @@ struct TemporaryKeyPair {
 bool validWorldRoot(const ZeroTier::World::Root& root)
 {
 	return ! root.identity.hasPrivate() && root.identity.locallyValidate()
-		&& std::all_of(root.stableEndpoints.begin(), root.stableEndpoints.end(), [](const ZeroTier::InetAddress& endpoint) {
-			return (endpoint.isV4() || endpoint.isV6()) && endpoint.port() != 0;
-		});
+		   && std::all_of(root.stableEndpoints.begin(), root.stableEndpoints.end(), [](const ZeroTier::InetAddress& endpoint) { return (endpoint.isV4() || endpoint.isV6()) && endpoint.port() != 0; });
 }
 
-}  // namespace
+}	// namespace
 
 ZT_ResultCode ZT_RustTier_moonId(const void* data, size_t length, uint64_t* id)
 {
@@ -83,10 +81,8 @@ ZT_ResultCode ZT_RustTier_generateWorldKeyPair(ZT_RustTier_WorldKeyPair* output)
 ZT_ResultCode ZT_RustTier_signWorld(const ZT_RustTier_WorldDefinition* definition, const ZT_RustTier_WorldKeyPair* keys, void* user, ZT_RustTier_BytesFunction visitor)
 {
 	using namespace ZeroTier;
-	if ((! definition) || (! keys) || (! visitor) || (definition->id == 0) || (definition->rootCount > ZT_WORLD_MAX_ROOTS)
-		|| (definition->type == ZT_RUSTTIER_WORLD_MOON && definition->rootCount == 0)
-		|| ((definition->rootCount != 0) && (! definition->roots))
-		|| ((definition->type != ZT_RUSTTIER_WORLD_MOON) && (definition->type != ZT_RUSTTIER_WORLD_PLANET))) {
+	if ((! definition) || (! keys) || (! visitor) || (definition->id == 0) || (definition->rootCount > ZT_WORLD_MAX_ROOTS) || (definition->type == ZT_RUSTTIER_WORLD_MOON && definition->rootCount == 0)
+		|| ((definition->rootCount != 0) && (! definition->roots)) || ((definition->type != ZT_RUSTTIER_WORLD_MOON) && (definition->type != ZT_RUSTTIER_WORLD_PLANET))) {
 		return ZT_RESULT_ERROR_BAD_PARAMETER;
 	}
 	try {
@@ -95,8 +91,7 @@ ZT_ResultCode ZT_RustTier_signWorld(const ZT_RustTier_WorldDefinition* definitio
 		for (size_t i = 0; i < definition->rootCount; ++i) {
 			const ZT_RustTier_WorldRoot& input = definition->roots[i];
 			World::Root& root = roots.emplace_back();
-			if ((! input.identity) || (! root.identity.fromString(input.identity)) || (input.endpointCount > ZT_WORLD_MAX_STABLE_ENDPOINTS_PER_ROOT)
-				|| ((input.endpointCount != 0) && (! input.endpoints))) {
+			if ((! input.identity) || (! root.identity.fromString(input.identity)) || (input.endpointCount > ZT_WORLD_MAX_STABLE_ENDPOINTS_PER_ROOT) || ((input.endpointCount != 0) && (! input.endpoints))) {
 				return ZT_RESULT_ERROR_BAD_PARAMETER;
 			}
 			for (size_t j = 0; j < input.endpointCount; ++j) {

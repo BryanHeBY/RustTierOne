@@ -211,9 +211,7 @@ enum ZT_ResultCode ZT_RustTier_generateIdentity(uint64_t prefix, uint8_t bits, Z
 		return ZT_RESULT_ERROR_BAD_PARAMETER;
 	}
 	*output = nullptr;
-	if (bits > 40 || prefix >= (uint64_t(1) << bits)
-		|| (bits >= 8 && (prefix >> (bits - 8)) == ZT_ADDRESS_RESERVED_PREFIX)
-		|| (bits == 40 && ! prefix)) {
+	if (bits > 40 || prefix >= (uint64_t(1) << bits) || (bits >= 8 && (prefix >> (bits - 8)) == ZT_ADDRESS_RESERVED_PREFIX) || (bits == 40 && ! prefix)) {
 		return ZT_RESULT_ERROR_BAD_PARAMETER;
 	}
 	try {

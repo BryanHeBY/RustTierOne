@@ -100,7 +100,17 @@ class Switch {
 	 * @param len Frame length
 	 * @param reply Local loopback or neighbor advertisement to deliver after processing the frame
 	 */
-	void onLocalEthernet(void* tPtr, const SharedPtr<Network>& network, const MAC& from, const MAC& to, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, const FrameAuthorization& authorization, LocalFrameReply& reply);
+	void onLocalEthernet(
+		void* tPtr,
+		const SharedPtr<Network>& network,
+		const MAC& from,
+		const MAC& to,
+		unsigned int etherType,
+		unsigned int vlanId,
+		const void* data,
+		unsigned int len,
+		const FrameAuthorization& authorization,
+		LocalFrameReply& reply);
 
 	/**
 	 * Determines the next drop schedule for packets in the TX queue
@@ -214,7 +224,19 @@ class Switch {
 	unsigned int _pathMtu(const SharedPtr<Path>& path, uint64_t& trustedPathId) const;
 	static unsigned int _fragmentBudget(unsigned int mtu);
 	static bool _fitsFragmentBudget(unsigned int size, unsigned int mtu);
-	void _sendViaPaths(void* tPtr, const SharedPtr<Peer>& peer, const SharedPtr<Path>* paths, unsigned int count, unsigned int mtu, uint64_t trustedPathId, int64_t now, Packet& packet, bool encrypt, int32_t flowId, const FrameAuthorization& authorization, bool expectReply = true);
+	void _sendViaPaths(
+		void* tPtr,
+		const SharedPtr<Peer>& peer,
+		const SharedPtr<Path>* paths,
+		unsigned int count,
+		unsigned int mtu,
+		uint64_t trustedPathId,
+		int64_t now,
+		Packet& packet,
+		bool encrypt,
+		int32_t flowId,
+		const FrameAuthorization& authorization,
+		bool expectReply = true);
 	void _sendReply(void* tPtr, const SharedPtr<Peer>& peer, const SharedPtr<Path>& path, int64_t now, Packet& packet);
 	void _recordOutgoingPacketMetrics(const Packet& p);
 
@@ -270,7 +292,13 @@ class Switch {
 		{
 		}
 		TXQueueEntry(Address d, uint64_t nwid, uint64_t ct, const Packet& p, bool enc, int32_t fid, const FrameAuthorization& authorization)
-			: dest(d), nwid(nwid), creationTime(ct), packet(p), encrypt(enc), flowId(fid), authorization(authorization)
+			: dest(d)
+			, nwid(nwid)
+			, creationTime(ct)
+			, packet(p)
+			, encrypt(enc)
+			, flowId(fid)
+			, authorization(authorization)
 		{
 		}
 
@@ -281,7 +309,10 @@ class Switch {
 		bool encrypt;
 		int32_t flowId;
 		FrameAuthorization authorization;
-		bool isAuthorized() const { return ! authorization.current || authorization.valid(); }
+		bool isAuthorized() const
+		{
+			return ! authorization.current || authorization.valid();
+		}
 	};
 	std::list<TXQueueEntry> _txQueue;
 	Mutex _txQueue_m;

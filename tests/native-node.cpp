@@ -40,53 +40,57 @@ struct Host {
 	std::condition_variable portChanged;
 	std::vector<ZT_VirtualNetworkConfigOperation> portEvents;
 
-	static int load(ZT_Node*, void* user, void*, ZT_StateObjectType type, const uint64_t id[2], void* output, unsigned int capacity)
+	static int load(ZT_Node *, void *user, void *, ZT_StateObjectType type, const uint64_t id[2], void *output,
+					unsigned int capacity)
 	{
-		const auto& host = *static_cast<Host*>(user);
+		const auto &host = *static_cast<Host *>(user);
 		if (type == ZT_STATE_OBJECT_PLANET && host.failPlanetRead) {
 			throw std::runtime_error("injected topology initialization failure");
 		}
-		const std::string* state = nullptr;
+		const std::string *state = nullptr;
 		if (type == ZT_STATE_OBJECT_NETWORK_CONFIG) {
 			state = &host.networkState;
 		}
 		else if (type == ZT_STATE_OBJECT_PEER && id[0] == host.peerId) {
 			state = &host.peerState;
 		}
-		if (state && ! state->empty() && state->size() <= capacity) {
+		if (state && !state->empty() && state->size() <= capacity) {
 			memcpy(output, state->data(), state->size());
 			return static_cast<int>(state->size());
 		}
 		return -1;
 	}
 
-	static void save(ZT_Node*, void* user, void*, ZT_StateObjectType type, const uint64_t[2], const void* input, int length)
+	static void save(ZT_Node *, void *user, void *, ZT_StateObjectType type, const uint64_t[2], const void *input,
+					 int length)
 	{
-		auto& host = *static_cast<Host*>(user);
+		auto &host = *static_cast<Host *>(user);
 		if (type == ZT_STATE_OBJECT_NETWORK_CONFIG) {
 			if (host.failNetworkWrite) {
 				throw std::bad_alloc();
 			}
 			++host.networkWrites;
-			if (! host.dropNetworkWrites) {
-				host.networkState = length > 0 ? std::string(static_cast<const char*>(input), length) : std::string();
+			if (!host.dropNetworkWrites) {
+				host.networkState = length > 0 ? std::string(static_cast<const char *>(input), length) : std::string();
 			}
 		}
 	}
 
-	static void event(ZT_Node*, void*, void*, ZT_Event, const void*) {}
-	static int configurePort(ZT_Node* node, void* user, void*, uint64_t id, void**, ZT_VirtualNetworkConfigOperation operation, const ZT_VirtualNetworkConfig* config)
+	static void event(ZT_Node *, void *, void *, ZT_Event, const void *) {}
+	static int configurePort(ZT_Node *node, void *user, void *, uint64_t id, void **,
+							 ZT_VirtualNetworkConfigOperation operation, const ZT_VirtualNetworkConfig *config)
 	{
-		auto& host = *static_cast<Host*>(user);
+		auto &host = *static_cast<Host *>(user);
 		std::unique_lock<std::mutex> lock(host.portMutex);
-		if (operation == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP && host.holdPortUp && ! host.portUpEntered) {
+		if (operation == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP && host.holdPortUp && !host.portUpEntered) {
 			host.portUpEntered = true;
 			host.portChanged.notify_all();
-			host.portChanged.wait(lock, [&] { return ! host.holdPortUp; });
+			host.portChanged.wait(lock, [&] { return !host.holdPortUp; });
 		}
-		if (operation == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP || operation == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE) {
-			auto* current = ZT_Node_networkConfig(node, id);
-			assert(current && (current->status == config->status || (current->portError && ! config->portError)));
+		if (operation == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP ||
+			operation == ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE) {
+			auto *current = ZT_Node_networkConfig(node, id);
+			assert(current && (current->status == config->status || (current->portError && !config->portError)));
 			ZT_Node_freeQueryResult(node, current);
 		}
 		host.portEvents.push_back(operation);
@@ -95,32 +99,34 @@ struct Host {
 		host.nextPortError = 0;
 		return error;
 	}
-	static void frame(ZT_Node* node, void* user, void*, uint64_t id, void**, uint64_t, uint64_t, unsigned int, unsigned int, const void*, unsigned int)
+	static void frame(ZT_Node *node, void *user, void *, uint64_t id, void **, uint64_t, uint64_t, unsigned int,
+					  unsigned int, const void *, unsigned int)
 	{
-		auto& host = *static_cast<Host*>(user);
+		auto &host = *static_cast<Host *>(user);
 		std::unique_lock<std::mutex> lock(host.portMutex);
 		++host.frames;
 		if (host.holdFrame) {
-			auto* current = ZT_Node_networkConfig(node, id);
+			auto *current = ZT_Node_networkConfig(node, id);
 			assert(current && current->status == ZT_NETWORK_STATUS_OK);
 			ZT_Node_freeQueryResult(node, current);
 			host.frameEntered = true;
 			host.portChanged.notify_all();
-			host.portChanged.wait(lock, [&] { return ! host.holdFrame; });
+			host.portChanged.wait(lock, [&] { return !host.holdFrame; });
 		}
 	}
 
-	ZT_ResultCode start(ZT_Node** node)
+	ZT_ResultCode start(ZT_Node **node)
 	{
 		ZT_Node_Config config{};
 		ZT_Node_Callbacks callbacks{};
 		callbacks.stateGetFunction = load;
 		callbacks.statePutFunction = save;
 		callbacks.eventCallback = event;
-		callbacks.wirePacketSendFunction = [](ZT_Node*, void* user, void*, int64_t, const sockaddr_storage*, const void* data, unsigned int size, unsigned int) {
-			auto& host = *static_cast<Host*>(user);
+		callbacks.wirePacketSendFunction = [](ZT_Node *, void *user, void *, int64_t, const sockaddr_storage *,
+											  const void *data, unsigned int size, unsigned int) {
+			auto &host = *static_cast<Host *>(user);
 			if (host.captureWire) {
-				const auto* bytes = static_cast<const unsigned char*>(data);
+				const auto *bytes = static_cast<const unsigned char *>(data);
 				host.wire.emplace_back(bytes, bytes + size);
 			}
 			return host.wireResult;
@@ -134,7 +140,7 @@ struct Host {
 void nodeInitializationRecoversFromTopologyFailure()
 {
 	Host host;
-	ZT_Node* node = nullptr;
+	ZT_Node *node = nullptr;
 	host.failPlanetRead = true;
 	assert(host.start(&node) == ZT_RESULT_FATAL_ERROR_DATA_STORE_FAILED);
 	assert(node == nullptr);
@@ -148,9 +154,9 @@ void controllerBlocksDeduplicateOnlyAfterPersistence()
 {
 	constexpr uint64_t id = 0x123456789a000005;
 	Host host;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	auto *node = reinterpret_cast<ZeroTier::Node *>(raw);
 	assert(node->join(id, nullptr, nullptr) == ZT_RESULT_OK);
 	assert(host.networkWrites == 1);
 	// The legacy callback cannot acknowledge writes. Retry if the marker did not stick.
@@ -168,7 +174,7 @@ void controllerBlocksDeduplicateOnlyAfterPersistence()
 	ZT_Node_delete(raw);
 
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	node = reinterpret_cast<ZeroTier::Node*>(raw);
+	node = reinterpret_cast<ZeroTier::Node *>(raw);
 	assert(node->join(id, nullptr, nullptr) == ZT_RESULT_OK);
 	node->network(id)->setNotFound(nullptr);
 	assert(host.networkWrites == 4);
@@ -181,18 +187,18 @@ void cachedPeerIsReturnedOnFirstLookup()
 	using ZeroTier::Peer;
 
 	Host host;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
-	auto* topology = node->RR->topology;
+	auto *node = reinterpret_cast<ZeroTier::Node *>(raw);
+	auto *topology = node->RR->topology;
 	ZeroTier::Identity remote;
 	remote.generate();
 	host.peerId = remote.address().toInt();
 	Peer peer(node->RR, node->RR->identity, remote);
 	ZeroTier::Buffer<ZT_PEER_MAX_SERIALIZED_STATE_SIZE> saved;
 	peer.serializeForCache(saved);
-	host.peerState.assign(reinterpret_cast<const char*>(saved.data()), saved.size());
-	assert(! topology->getPeerNoCache(remote.address()));
+	host.peerState.assign(reinterpret_cast<const char *>(saved.data()), saved.size());
+	assert(!topology->getPeerNoCache(remote.address()));
 	{
 		const auto loaded = topology->getPeer(nullptr, remote.address());
 		assert(loaded && loaded->address() == remote.address());
@@ -210,18 +216,18 @@ void endpointReplacementIsAtomic()
 	using ZeroTier::InetAddress;
 
 	Host host;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	auto *node = reinterpret_cast<ZeroTier::Node *>(raw);
 	const InetAddress initial("192.168.10.2/9993");
 	const InetAddress replacement("fd00::2/9993");
 	const InetAddress unsupported("127.0.0.1/9993");
-	const sockaddr_storage mixed[] = { replacement, unsupported, replacement };
+	const sockaddr_storage mixed[] = {replacement, unsupported, replacement};
 	assert(ZT_RustTier_replaceLocalInterfaceAddresses(raw, &initial, 1, 1) == ZT_RESULT_OK);
 	assert(ZT_RustTier_replaceLocalInterfaceAddresses(raw, mixed, 3, 1) == ZT_RESULT_ERROR_BAD_PARAMETER);
-	assert(node->directPaths() == std::vector<InetAddress>{ initial });
+	assert(node->directPaths() == std::vector<InetAddress>{initial});
 	assert(ZT_RustTier_replaceLocalInterfaceAddresses(raw, mixed, 3, 0) == ZT_RESULT_OK);
-	assert(node->directPaths() == std::vector<InetAddress>{ replacement });
+	assert(node->directPaths() == std::vector<InetAddress>{replacement});
 	assert(ZT_RustTier_replaceLocalInterfaceAddresses(raw, nullptr, 0, 1) == ZT_RESULT_OK);
 	assert(node->directPaths().empty());
 	ZT_Node_delete(raw);
@@ -231,9 +237,9 @@ void blockedNetworksStopSynchronousFrames()
 {
 	constexpr uint64_t id = 0x123456789a000005;
 	Host host;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	auto *node = reinterpret_cast<ZeroTier::Node *>(raw);
 	assert(node->join(id, nullptr, nullptr) == ZT_RESULT_OK);
 	{
 		const auto network = node->network(id);
@@ -248,10 +254,11 @@ void blockedNetworksStopSynchronousFrames()
 		remote.generate();
 		ZeroTier::SharedPtr<ZeroTier::Peer> peer(new ZeroTier::Peer(node->RR, node->RR->identity, remote));
 		const auto mac = network->mac();
-		const uint8_t data[] = { 1, 2 };
+		const uint8_t data[] = {1, 2};
 		volatile int64_t next = 0;
 		const auto submit = [&] {
-			assert(ZT_Node_processVirtualNetworkFrame(raw, nullptr, 1000, id, mac.toInt(), mac.toInt(), 0x88b5, 0, data, sizeof(data), &next) == ZT_RESULT_OK);
+			assert(ZT_Node_processVirtualNetworkFrame(raw, nullptr, 1000, id, mac.toInt(), mac.toInt(), 0x88b5, 0, data,
+													  sizeof(data), &next) == ZT_RESULT_OK);
 		};
 		assert(network->gate(nullptr, peer));
 		const auto queued = network->frameAuthorization();
@@ -260,14 +267,15 @@ void blockedNetworksStopSynchronousFrames()
 		submit();
 		assert(host.frames == 1);
 		network->setAccessDenied(nullptr);
-		assert(! queued.valid());
+		assert(!queued.valid());
 		assert(ZT_RustTier_networkSnapshotRevision(raw, id) != snapshot);
-		assert(network->hasConfig() && ! network->gate(nullptr, peer));
-		assert(network->filterIncomingPacket(nullptr, peer, config.issuedTo, mac, mac, data, sizeof(data), 0x88b5, 0, queued) == 0);
+		assert(network->hasConfig() && !network->gate(nullptr, peer));
+		assert(network->filterIncomingPacket(nullptr, peer, config.issuedTo, mac, mac, data, sizeof(data), 0x88b5, 0,
+											 queued) == 0);
 		submit();
 		assert(host.frames == 1);
 		assert(network->setConfiguration(nullptr, config, false) == 2);
-		assert(network->frameAuthorization().valid() && ! queued.valid());
+		assert(network->frameAuthorization().valid() && !queued.valid());
 		submit();
 		assert(host.frames == 2);
 	}
@@ -278,10 +286,10 @@ void leaveReturnsHostPointer()
 {
 	constexpr uint64_t id = 0x123456789a000005;
 	Host host;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
 	int context = 7;
-	void* returned = nullptr;
+	void *returned = nullptr;
 	assert(ZT_Node_join(raw, id, &context, nullptr) == ZT_RESULT_OK);
 	assert(ZT_Node_leave(raw, id, &returned, nullptr) == ZT_RESULT_OK);
 	assert(returned == &context);
@@ -294,7 +302,7 @@ void leaveWaitsForThePortUpCallback()
 {
 	constexpr uint64_t id = 0x123456789a000005;
 	Host host;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
 	host.holdPortUp = true;
 	std::thread join([&] { assert(ZT_Node_join(raw, id, nullptr, nullptr) == ZT_RESULT_OK); });
@@ -320,16 +328,16 @@ void leaveWaitsForThePortUpCallback()
 	{
 		std::unique_lock<std::mutex> lock(host.portMutex);
 		assert(host.portChanged.wait_for(lock, std::chrono::seconds(2), [&] { return host.leaveStarted; }));
-		assert(! host.portChanged.wait_for(lock, std::chrono::milliseconds(100), [&] { return host.portEvents.size() != 1; }));
+		assert(!host.portChanged.wait_for(lock, std::chrono::milliseconds(100),
+										  [&] { return host.portEvents.size() != 1; }));
 		host.holdPortUp = false;
 		host.portChanged.notify_all();
 	}
 	join.join();
 	leave.join();
-	const std::vector<ZT_VirtualNetworkConfigOperation> events {
-		ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP,
-		ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP, ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY
-	};
+	const std::vector<ZT_VirtualNetworkConfigOperation> events{ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP,
+															   ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP,
+															   ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY};
 	assert(host.portEvents == events);
 	ZT_Node_delete(raw);
 }
@@ -338,9 +346,9 @@ void retriesPortErrorWithoutResavingConfiguration()
 {
 	constexpr uint64_t id = 0x123456789a000005;
 	Host host;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	auto *node = reinterpret_cast<ZeroTier::Node *>(raw);
 	assert(node->join(id, nullptr, nullptr) == ZT_RESULT_OK);
 	{
 		const auto network = node->network(id);
@@ -365,8 +373,8 @@ void retriesPortErrorWithoutResavingConfiguration()
 		volatile int64_t deadline = 0;
 		assert(ZT_Node_processBackgroundTasks(raw, nullptr, 10000, &deadline) == ZT_RESULT_OK);
 		network->externalConfig(&denied);
-		assert(denied.status == ZT_NETWORK_STATUS_ACCESS_DENIED && ! denied.portError);
-		assert(host.networkWrites == deniedWrites && ! network->frameAuthorization().valid());
+		assert(denied.status == ZT_NETWORK_STATUS_ACCESS_DENIED && !denied.portError);
+		assert(host.networkWrites == deniedWrites && !network->frameAuthorization().valid());
 	}
 	ZT_Node_delete(raw);
 }
@@ -375,9 +383,9 @@ void leaveWaitsForAFrameAtTheAdvertisedMtu()
 {
 	constexpr uint64_t id = 0x123456789a000005;
 	Host host;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	auto *node = reinterpret_cast<ZeroTier::Node *>(raw);
 	assert(node->join(id, nullptr, nullptr) == ZT_RESULT_OK);
 	{
 		const auto network = node->network(id);
@@ -395,7 +403,8 @@ void leaveWaitsForAFrameAtTheAdvertisedMtu()
 		std::thread frame([&] {
 			volatile int64_t next = 0;
 			const auto mac = network->mac().toInt();
-			assert(ZT_Node_processVirtualNetworkFrame(raw, nullptr, 1000, id, mac, mac, 0x88b5, 0, data.data(), data.size(), &next) == ZT_RESULT_OK);
+			assert(ZT_Node_processVirtualNetworkFrame(raw, nullptr, 1000, id, mac, mac, 0x88b5, 0, data.data(),
+													  data.size(), &next) == ZT_RESULT_OK);
 		});
 		{
 			std::unique_lock<std::mutex> lock(host.portMutex);
@@ -412,7 +421,8 @@ void leaveWaitsForAFrameAtTheAdvertisedMtu()
 		{
 			std::unique_lock<std::mutex> lock(host.portMutex);
 			assert(host.portChanged.wait_for(lock, std::chrono::seconds(2), [&] { return host.leaveStarted; }));
-			assert(! host.portChanged.wait_for(lock, std::chrono::milliseconds(100), [&] { return host.portEvents.size() > 2; }));
+			assert(!host.portChanged.wait_for(lock, std::chrono::milliseconds(100),
+											  [&] { return host.portEvents.size() > 2; }));
 			host.holdFrame = false;
 			host.portChanged.notify_all();
 		}
@@ -426,10 +436,10 @@ void leaveWaitsForAFrameAtTheAdvertisedMtu()
 void controllerCredentialUpdatesInvalidateOlderFrameDecisions()
 {
 	Host host;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
-	const auto& controller = node->RR->identity;
+	auto *node = reinterpret_cast<ZeroTier::Node *>(raw);
+	const auto &controller = node->RR->identity;
 	const uint64_t id = (controller.address().toInt() << 24) | 1;
 	assert(node->join(id, nullptr, nullptr) == ZT_RESULT_OK);
 	{
@@ -447,7 +457,7 @@ void controllerCredentialUpdatesInvalidateOlderFrameDecisions()
 		ZeroTier::Revocation membership(1, id, 0, 500, 0, member.address(), Credential::CREDENTIAL_TYPE_COM);
 		ZeroTier::Revocation tag(2, id, 1, 200, 0, member.address(), Credential::CREDENTIAL_TYPE_TAG);
 		assert(membership.sign(controller) && tag.sign(controller));
-		for (bool membershipFirst : { false, true }) {
+		for (bool membershipFirst : {false, true}) {
 			Membership state;
 			Membership::RevocationThresholds thresholds;
 			state.setRevocationThresholds(&thresholds);
@@ -458,7 +468,7 @@ void controllerCredentialUpdatesInvalidateOlderFrameDecisions()
 		const auto admitted = network->frameAuthorization();
 		assert(admitted.valid());
 		assert(network->addCredential(nullptr, controller.address(), membership) == Membership::ADD_ACCEPTED_NEW);
-		assert(! admitted.valid() && network->frameAuthorization().valid());
+		assert(!admitted.valid() && network->frameAuthorization().valid());
 		const auto updated = network->frameAuthorization();
 		network->clean();
 		assert(network->addCredential(nullptr, controller.address(), membership) == Membership::ADD_ACCEPTED_REDUNDANT);
@@ -466,7 +476,7 @@ void controllerCredentialUpdatesInvalidateOlderFrameDecisions()
 		ZeroTier::Tag oldTag(id, 199, member.address(), 1, 5);
 		assert(oldTag.sign(controller));
 		assert(network->addCredential(nullptr, oldTag) == Membership::ADD_REJECTED);
-		assert(! updated.valid());
+		assert(!updated.valid());
 		network->clean();
 		const auto refreshed = network->frameAuthorization();
 		assert(network->addCredential(nullptr, oldTag) == Membership::ADD_REJECTED);
@@ -481,9 +491,9 @@ void directHelloStaysWithinTheMtuAndRotatesMoonAnnouncements()
 	using namespace ZeroTier;
 	Host host;
 	host.captureWire = true;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<Node*>(raw);
+	auto *node = reinterpret_cast<Node *>(raw);
 	const InetAddress destination("192.0.2.9/9993");
 	ZT_RustTier_PhysicalPath limit{};
 	limit.network = InetAddress("192.0.2.9/32");
@@ -492,7 +502,7 @@ void directHelloStaysWithinTheMtuAndRotatesMoonAnnouncements()
 	remote.generate();
 	{
 		Peer peer(node->RR, node->RR->identity, remote);
-		for (const int encrypted : { 0, 1 }) {
+		for (const int encrypted : {0, 1}) {
 			ZT_Node_Config options{};
 			options.enableEncryptedHello = encrypted;
 			assert(ZT_RustTier_configureLocal(raw, &options, &limit, 1) == ZT_RESULT_OK);
@@ -519,7 +529,7 @@ void directHelloStaysWithinTheMtuAndRotatesMoonAnnouncements()
 					offset += 2 * sizeof(uint64_t);
 				}
 				assert(offset == packet.size());
-				if (! encrypted && hello == 0) {
+				if (!encrypted && hello == 0) {
 					assert(count == 0);
 					for (uint64_t moon = 1; moon <= 24; ++moon) {
 						assert(ZT_Node_orbit(raw, nullptr, moon, remote.address().toInt()) == ZT_RESULT_OK);
@@ -550,9 +560,9 @@ void helloPagingCoversEachPathAndUsesTheBondBudget()
 	using namespace ZeroTier;
 	Host host;
 	host.captureWire = true;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<Node*>(raw);
+	auto *node = reinterpret_cast<Node *>(raw);
 	const InetAddress ipv4("192.0.2.9/9993");
 	const InetAddress ipv6("2001:db8::9/9993");
 	ZT_RustTier_PhysicalPath limits[2]{};
@@ -572,12 +582,13 @@ void helloPagingCoversEachPathAndUsesTheBondBudget()
 	assert(advertised->size() == 42 && advertised->front().id == 1 && advertised->back().id == 42);
 	{
 		SharedPtr<Peer> peer(new Peer(node->RR, node->RR->identity, remote));
-		const auto observe = [&](int64_t socket, const InetAddress& address, bool succeeds, unsigned int limit, std::set<uint64_t>& observed) {
+		const auto observe = [&](int64_t socket, const InetAddress &address, bool succeeds, unsigned int limit,
+								 std::set<uint64_t> &observed) {
 			host.wire.clear();
 			host.wireResult = succeeds ? 0 : -1;
 			peer->sendHELLO(nullptr, socket, address, node->now());
 			assert(host.wire.size() == 1 && host.wire[0].size() <= limit);
-			if (! succeeds) {
+			if (!succeeds) {
 				return;
 			}
 			Packet packet(host.wire[0].data(), host.wire[0].size());
@@ -615,7 +626,7 @@ void helloPagingCoversEachPathAndUsesTheBondBudget()
 		}
 		assert(v4.size() == 42);
 
-		const auto socketInfo = [](void*, uint64_t, char name[ZT_MAX_PHYSIFNAME], uint16_t* port) {
+		const auto socketInfo = [](void *, uint64_t, char name[ZT_MAX_PHYSIFNAME], uint16_t *port) {
 			strcpy(name, "test-link");
 			*port = 9993;
 			return 1;
@@ -626,7 +637,7 @@ void helloPagingCoversEachPathAndUsesTheBondBudget()
 		bond.nominatePathToBond(path, node->now());
 		assert(bond.setMtuByTuple(480, "test-link", ipv4));
 		v4.clear();
-		for (const int encrypted : { 0, 1 }) {
+		for (const int encrypted : {0, 1}) {
 			options.enableEncryptedHello = encrypted;
 			assert(ZT_RustTier_configureLocal(raw, &options, limits, 2) == ZT_RESULT_OK);
 			for (unsigned int i = 0; i < 8; ++i) {
@@ -638,7 +649,8 @@ void helloPagingCoversEachPathAndUsesTheBondBudget()
 		assert(ZT_RustTier_configureLocal(raw, &options, nullptr, 0) == ZT_RESULT_OK);
 		observe(1, ipv4, true, 480, v4);
 		for (unsigned int i = 0; i < 81; ++i) {
-			bond.recordIncomingPacket(path, uint64_t{1} + i * 8, 100, Packet::VERB_FRAME, ZT_QOS_NO_FLOW, node->now(), 0);
+			bond.recordIncomingPacket(path, uint64_t{1} + i * 8, 100, Packet::VERB_FRAME, ZT_QOS_NO_FLOW, node->now(),
+									  0);
 		}
 		host.wire.clear();
 		host.wireResult = -1;
@@ -649,7 +661,7 @@ void helloPagingCoversEachPathAndUsesTheBondBudget()
 		bond.sendQOS_MEASUREMENT(nullptr, 0, 1, ipv4, node->now());
 		unsigned int samples = 0;
 		assert(host.wire.size() > 1);
-		for (const auto& bytes : host.wire) {
+		for (const auto &bytes : host.wire) {
 			assert(bytes.size() <= 480);
 			Packet packet(bytes.data(), bytes.size());
 			assert(packet.dearmor(peer->key(), nullptr, remote) && packet.verb() == Packet::VERB_QOS_MEASUREMENT);
@@ -664,10 +676,11 @@ void helloPagingCoversEachPathAndUsesTheBondBudget()
 void ipv4FragmentsShareAFlowWithoutReadingTransportPorts()
 {
 	using namespace ZeroTier;
-	uint8_t head[28] = { 0x45, 0, 0, 28, 0x12, 0x34, 0x20, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2, 0xab, 0xcd, 0x12, 0x34 };
+	uint8_t head[28] = {0x45, 0, 0, 28, 0x12, 0x34, 0x20, 0, 64,   17,	 0,	   0,
+						10,	  0, 0, 1,	10,	  0,	0,	  2, 0xab, 0xcd, 0x12, 0x34};
 	uint8_t tail[32]{};
 	memcpy(tail, head, 20);
-	tail[0] = 0x46;   // valid header length with an option word
+	tail[0] = 0x46; // valid header length with an option word
 	tail[3] = sizeof(tail);
 	tail[6] = 0;
 	tail[7] = 1;
@@ -679,7 +692,7 @@ void ipv4FragmentsShareAFlowWithoutReadingTransportPorts()
 	assert(Switch::flowIdForFrame(ZT_ETHERTYPE_IPV4, tail, sizeof(tail)) == fragment);
 	tail[5] = 0x35;
 	assert(Switch::flowIdForFrame(ZT_ETHERTYPE_IPV4, tail, sizeof(tail)) != fragment);
-	head[6] = 0x40;   // DF alone retains the normal UDP flow key
+	head[6] = 0x40; // DF alone retains the normal UDP flow key
 	assert(Switch::flowIdForFrame(ZT_ETHERTYPE_IPV4, head, sizeof(head)) == (0xabcd ^ 0x1234 ^ 17));
 }
 
@@ -688,9 +701,9 @@ void pathPushMetricsCountOneAttemptPerWireCallback()
 	using namespace ZeroTier;
 	Host host;
 	host.captureWire = true;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<Node*>(raw);
+	auto *node = reinterpret_cast<Node *>(raw);
 	const int64_t now = 2 * (ZT_PUSH_DIRECT_PATHS_CUTOFF_TIME + 1);
 	volatile int64_t deadline = 0;
 	assert(ZT_Node_processBackgroundTasks(raw, nullptr, now, &deadline) == ZT_RESULT_OK);
@@ -710,9 +723,9 @@ void pathPushMetricsCountOneAttemptPerWireCallback()
 	remote.generate();
 	{
 		SharedPtr<Peer> sender(new Peer(node->RR, node->RR->identity, remote));
-		Peer& peer = *sender;
+		Peer &peer = *sender;
 		const auto path = node->RR->topology->getPath(1, InetAddress("192.0.2.9/9993"));
-		for (int sendResult : { 0, -1 }) {
+		for (int sendResult : {0, -1}) {
 			host.wireResult = sendResult;
 			assert(ZT_Node_processBackgroundTasks(raw, nullptr, node->now() + now, &deadline) == ZT_RESULT_OK);
 			host.wire.clear();
@@ -720,7 +733,7 @@ void pathPushMetricsCountOneAttemptPerWireCallback()
 			peer.received(nullptr, path, 1, 1, 0, Packet::VERB_ECHO, 0, Packet::VERB_NOP, true, 0, ZT_QOS_NO_FLOW);
 			unsigned int count = 0;
 			unsigned int advertised = 0;
-			for (const auto& bytes : host.wire) {
+			for (const auto &bytes : host.wire) {
 				Packet packet(bytes.data(), bytes.size());
 				if (packet.dearmor(peer.key(), nullptr, remote) && packet.verb() == Packet::VERB_PUSH_DIRECT_PATHS) {
 					assert(bytes.size() <= 510 && packet.uncompress());
@@ -732,7 +745,7 @@ void pathPushMetricsCountOneAttemptPerWireCallback()
 			assert(Metrics::pkt_push_direct_paths_out.value() - before == count);
 		}
 		host.wireResult = 0;
-		const auto socketInfo = [](void*, uint64_t, char name[ZT_MAX_PHYSIFNAME], uint16_t* port) {
+		const auto socketInfo = [](void *, uint64_t, char name[ZT_MAX_PHYSIFNAME], uint16_t *port) {
 			strcpy(name, "link-a");
 			*port = 9993;
 			return 1;
@@ -746,24 +759,26 @@ void pathPushMetricsCountOneAttemptPerWireCallback()
 		// Give each candidate a distinct port so the receiver can check coverage.
 		ZT_Node_clearLocalInterfaceAddresses(raw);
 		for (unsigned int index = 0; index < 24; ++index) {
-			const auto text = std::string("2001:db8:2::") + std::to_string(index + 1) + "/" + std::to_string(6000 + index);
+			const auto text =
+				std::string("2001:db8:2::") + std::to_string(index + 1) + "/" + std::to_string(6000 + index);
 			const InetAddress endpoint(text.c_str());
 			assert(ZT_Node_addLocalInterfaceAddress(raw, &endpoint));
 		}
 		for (unsigned int round = 0; round < 10 && ports.size() < 24; ++round) {
-			assert(ZT_Node_processBackgroundTasks(raw, nullptr, node->now() + ZT_PUSH_DIRECT_PATHS_CUTOFF_TIME + 1, &deadline) == ZT_RESULT_OK);
+			assert(ZT_Node_processBackgroundTasks(raw, nullptr, node->now() + ZT_PUSH_DIRECT_PATHS_CUTOFF_TIME + 1,
+												  &deadline) == ZT_RESULT_OK);
 			host.wire.clear();
 			peer.received(nullptr, path, 1, 1, 0, Packet::VERB_ECHO, 0, Packet::VERB_NOP, true, 0, ZT_QOS_NO_FLOW);
 			unsigned int page = 0;
-			for (const auto& bytes : host.wire) {
+			for (const auto &bytes : host.wire) {
 				Packet packet(bytes.data(), bytes.size());
-				if (! packet.dearmor(peer.key(), nullptr, remote) || packet.verb() != Packet::VERB_PUSH_DIRECT_PATHS) {
+				if (!packet.dearmor(peer.key(), nullptr, remote) || packet.verb() != Packet::VERB_PUSH_DIRECT_PATHS) {
 					continue;
 				}
 				assert(bytes.size() <= 68 && packet.uncompress());
 				assert(packet.at<uint16_t>(ZT_PACKET_IDX_PAYLOAD) == 1);
 				if (++page == 1 && round == 0) {
-					continue;   // The first page was lost on the link.
+					continue; // The first page was lost on the link.
 				}
 				assert(receiver.rateGatePushDirectPaths(node->now()));
 				ports.insert(packet.at<uint16_t>(ZT_PACKET_IDX_PAYLOAD + 2 + 5 + 16));
@@ -780,10 +795,10 @@ void qosPagesShareThePeersReceiveBudget(uint32_t remoteInterval, uint16_t mtu)
 	using namespace ZeroTier;
 	Host host;
 	host.captureWire = true;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<Node*>(raw);
-	const auto socketInfo = [](void*, uint64_t socket, char name[ZT_MAX_PHYSIFNAME], uint16_t* port) {
+	auto *node = reinterpret_cast<Node *>(raw);
+	const auto socketInfo = [](void *, uint64_t socket, char name[ZT_MAX_PHYSIFNAME], uint16_t *port) {
 		strcpy(name, socket == 1 ? "link-a" : "link-b");
 		*port = 9993;
 		return 1;
@@ -812,7 +827,8 @@ void qosPagesShareThePeersReceiveBudget(uint32_t remoteInterval, uint16_t mtu)
 			sender.nominatePathToBond(paths[i], start);
 			assert(sender.setMtuByTuple(mtu, i == 0 ? "link-a" : "link-b", paths[i]->address()));
 			for (unsigned int n = 0; n < 420; ++n) {
-				sender.recordIncomingPacket(paths[i], 1 + uint64_t{i * 420 + n} * 8, 100, Packet::VERB_FRAME, ZT_QOS_NO_FLOW, start, 0);
+				sender.recordIncomingPacket(paths[i], 1 + uint64_t{i * 420 + n} * 8, 100, Packet::VERB_FRAME,
+											ZT_QOS_NO_FLOW, start, 0);
 			}
 		}
 		std::set<uint64_t> received;
@@ -823,10 +839,10 @@ void qosPagesShareThePeersReceiveBudget(uint32_t remoteInterval, uint16_t mtu)
 				sender.sendQOS_MEASUREMENT(nullptr, i, paths[i]->localSocket(), paths[i]->address(), now);
 			}
 			if (now == start) {
-				assert(! host.wire.empty());
+				assert(!host.wire.empty());
 			}
 			paused |= host.wire.empty();
-			for (const auto& bytes : host.wire) {
+			for (const auto &bytes : host.wire) {
 				assert(bytes.size() <= mtu && receiver.rateGateQoS(now, paths[0]));
 				Packet packet(bytes.data(), bytes.size());
 				assert(packet.dearmor(peer->key(), nullptr, remote) && packet.verb() == Packet::VERB_QOS_MEASUREMENT);
@@ -847,10 +863,10 @@ void credentialMetricsCountOnlyLogicalSubmissions()
 {
 	using namespace ZeroTier;
 	Host host;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<Node*>(raw);
-	const auto& identity = node->RR->identity;
+	auto *node = reinterpret_cast<Node *>(raw);
+	const auto &identity = node->RR->identity;
 	const uint64_t network = (identity.address().toInt() << 24) | 1;
 	NetworkConfig config;
 	config.networkId = network;
@@ -869,25 +885,28 @@ void credentialMetricsCountOnlyLogicalSubmissions()
 void redirectAndReprobePreserveReceiveHistory()
 {
 	Host host;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	auto *node = reinterpret_cast<ZeroTier::Node *>(raw);
 	{
-		auto* topology = node->RR->topology;
+		auto *topology = node->RR->topology;
 		ZeroTier::Identity remote;
 		remote.generate();
-		auto peer = topology->addPeer(nullptr, ZeroTier::SharedPtr<ZeroTier::Peer>(new ZeroTier::Peer(node->RR, node->RR->identity, remote)));
+		auto peer = topology->addPeer(
+			nullptr, ZeroTier::SharedPtr<ZeroTier::Peer>(new ZeroTier::Peer(node->RR, node->RR->identity, remote)));
 		const auto origin = topology->getPath(1, ZeroTier::InetAddress("192.0.2.8/9993"));
 		const ZeroTier::InetAddress address("192.0.2.9/9993");
 		const auto path = topology->getPath(1, address);
 		peer->clusterRedirect(nullptr, origin, address, node->now());
 		const auto lastReceive = [&] {
 			ZT_Peer snapshot{};
-			assert(ZT_RustTier_queryPeer(raw, remote.address().toInt(), &snapshot) == ZT_RESULT_OK && snapshot.pathCount == 1);
+			assert(ZT_RustTier_queryPeer(raw, remote.address().toInt(), &snapshot) == ZT_RESULT_OK &&
+				   snapshot.pathCount == 1);
 			return snapshot.paths[0].lastReceive;
 		};
 		assert(lastReceive() == 0);
-		peer->received(nullptr, path, 0, 42, 0, ZeroTier::Packet::VERB_OK, 7, ZeroTier::Packet::VERB_HELLO, false, 0, ZT_QOS_NO_FLOW);
+		peer->received(nullptr, path, 0, 42, 0, ZeroTier::Packet::VERB_OK, 7, ZeroTier::Packet::VERB_HELLO, false, 0,
+					   ZT_QOS_NO_FLOW);
 		assert(lastReceive() == 1000);
 		peer->resetWithinScope(nullptr, address.ipScope(), AF_INET, 1600);
 		assert(lastReceive() == 1000);
@@ -899,9 +918,9 @@ void configurationFailureKeepsAuthorizationAndCanBeRetried()
 {
 	constexpr uint64_t id = 0x123456789a000005;
 	Host host;
-	ZT_Node* raw = nullptr;
+	ZT_Node *raw = nullptr;
 	assert(host.start(&raw) == ZT_RESULT_OK);
-	auto* node = reinterpret_cast<ZeroTier::Node*>(raw);
+	auto *node = reinterpret_cast<ZeroTier::Node *>(raw);
 	assert(node->join(id, nullptr, nullptr) == ZT_RESULT_OK);
 	{
 		const auto network = node->network(id);
@@ -919,7 +938,7 @@ void configurationFailureKeepsAuthorizationAndCanBeRetried()
 		assert(host.portEvents.size() == 2);
 		host.failNetworkWrite = false;
 		assert(network->setConfiguration(nullptr, config, true) == 2);
-		assert(! authorization.valid());
+		assert(!authorization.valid());
 		assert(network->frameAuthorization().valid());
 		assert(host.portEvents.size() == 3);
 	}
@@ -930,16 +949,16 @@ void networkMetricsFollowTheLastActiveMember()
 {
 	constexpr uint64_t id = 0x123456789a000005;
 	Host first, second;
-	ZT_Node* a = nullptr;
-	ZT_Node* b = nullptr;
+	ZT_Node *a = nullptr;
+	ZT_Node *b = nullptr;
 	assert(first.start(&a) == ZT_RESULT_OK && second.start(&b) == ZT_RESULT_OK);
 	assert(ZT_Node_join(a, id, nullptr, nullptr) == ZT_RESULT_OK);
 	assert(ZT_Node_join(b, id, nullptr, nullptr) == ZT_RESULT_OK);
 	const auto published = [] {
 		ZT_RustTier_TransportMetrics transport{};
 		std::string metrics;
-		const auto capture = [](void* out, const uint8_t* text, size_t size) {
-			static_cast<std::string*>(out)->assign(reinterpret_cast<const char*>(text), size);
+		const auto capture = [](void *out, const uint8_t *text, size_t size) {
+			static_cast<std::string *>(out)->assign(reinterpret_cast<const char *>(text), size);
 		};
 		assert(ZT_RustTier_exportMetrics(&transport, &metrics, capture) == ZT_RESULT_OK);
 		return metrics.find("network_id=\"123456789a000005\"") != std::string::npos;
@@ -948,12 +967,12 @@ void networkMetricsFollowTheLastActiveMember()
 	assert(ZT_Node_leave(a, id, nullptr, nullptr) == ZT_RESULT_OK);
 	assert(published());
 	assert(ZT_Node_leave(b, id, nullptr, nullptr) == ZT_RESULT_OK);
-	assert(! published());
+	assert(!published());
 	ZT_Node_delete(a);
 	ZT_Node_delete(b);
 }
 
-}
+} // namespace
 
 int main()
 {

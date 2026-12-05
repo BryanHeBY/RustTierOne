@@ -25,16 +25,17 @@ using namespace ZeroTier;
 
 namespace {
 
-constexpr const char* login_url = "https://login.example.invalid/start?mode=legacy";
+constexpr const char *login_url = "https://login.example.invalid/start?mode=legacy";
 
 int64_t now_ms()
 {
-	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+		.count();
 }
 
 // This controller serves fixed challenges and configurations on an isolated link.
 class FixtureController : public NetworkController {
-	Sender* sender = nullptr;
+	Sender *sender = nullptr;
 	Identity signer;
 	std::filesystem::path home;
 	std::string issuer;
@@ -53,9 +54,11 @@ class FixtureController : public NetworkController {
 	std::map<Address, PrivateMember> private_members;
 
   public:
-	FixtureController(std::filesystem::path home, std::string issuer) : home(std::move(home)), issuer(std::move(issuer)) {}
+	FixtureController(std::filesystem::path home, std::string issuer) : home(std::move(home)), issuer(std::move(issuer))
+	{
+	}
 
-	void init(const Identity& identity, Sender* link) override
+	void init(const Identity &identity, Sender *link) override
 	{
 		signer = identity;
 		sender = link;
@@ -72,7 +75,7 @@ class FixtureController : public NetworkController {
 			return;
 		}
 		tun_revision = revision;
-		for (const auto& [peer, host] : tun_members) {
+		for (const auto &[peer, host] : tun_members) {
 			serve_tun(0, peer, host);
 		}
 	}
@@ -88,7 +91,7 @@ class FixtureController : public NetworkController {
 			return;
 		}
 		private_revision = revision;
-		for (const auto& [peer, member] : private_members) {
+		for (const auto &[peer, member] : private_members) {
 			if (member.host == 2 || is_bridge_revision()) {
 				serve_private(0, member);
 			}
@@ -107,84 +110,88 @@ class FixtureController : public NetworkController {
 			return;
 		}
 		route_revision = revision;
-		for (const auto& [peer, host] : route_members) {
+		for (const auto &[peer, host] : route_members) {
 			serve_routes(0, peer, host);
 		}
 	}
 
-	void request(uint64_t network, const InetAddress&, uint64_t request, const Identity& identity, const Dictionary<ZT_NETWORKCONFIG_METADATA_DICT_CAPACITY>&) override
+	void request(uint64_t network, const InetAddress &, uint64_t request, const Identity &identity,
+				 const Dictionary<ZT_NETWORKCONFIG_METADATA_DICT_CAPACITY> &) override
 	{
 		Dictionary<4096> payload;
 		switch (network & 0xff) {
-			case 1:
-				payload.add(ZT_AUTHINFO_DICT_KEY_VERSION, uint64_t(0));
-				payload.add(ZT_AUTHINFO_DICT_KEY_AUTHENTICATION_URL, login_url);
-				break;
-			case 2: {
-				char state[64];
-				std::snprintf(state, sizeof(state), "fixture-state_%016llx", static_cast<unsigned long long>(network));
-				if (!issuer.empty() && std::filesystem::is_regular_file(home / "oidc-authorized")) {
-					serve_authorized(network, request, identity, state);
-					return;
-				}
-				const auto endpoint = issuer.empty() ? "https://controller.example.invalid/sso" : issuer + "/central";
-				payload.add(ZT_AUTHINFO_DICT_KEY_VERSION, uint64_t(1));
-				payload.add(ZT_AUTHINFO_DICT_KEY_ISSUER_URL, issuer.empty() ? "https://issuer.example.invalid/oidc" : issuer.c_str());
-				payload.add(ZT_AUTHINFO_DICT_KEY_CENTRAL_ENDPOINT_URL, endpoint.c_str());
-				payload.add(ZT_AUTHINFO_DICT_KEY_CLIENT_ID, "rusttier-test");
-				payload.add(ZT_AUTHINFO_DICT_KEY_SSO_PROVIDER, "default");
-				payload.add(ZT_AUTHINFO_DICT_KEY_NONCE, "fixture-nonce");
-				payload.add(ZT_AUTHINFO_DICT_KEY_STATE, state);
-				break;
-			}
-			case 3: {
-				NetworkConfig config;
-				config.networkId = network;
-				config.issuedTo = identity.address();
-				config.revision = 1;
-				config.timestamp = now_ms();
-				config.type = ZT_NETWORK_TYPE_PUBLIC;
-				config.mtu = 1500;
-				config.ssoEnabled = true;
-				config.authenticationExpiryTime = config.timestamp + 120000;
-				std::snprintf(config.authenticationURL, sizeof(config.authenticationURL), "%s", login_url);
-				sender->ncSendConfig(network, request, identity.address(), config, false);
+		case 1:
+			payload.add(ZT_AUTHINFO_DICT_KEY_VERSION, uint64_t(0));
+			payload.add(ZT_AUTHINFO_DICT_KEY_AUTHENTICATION_URL, login_url);
+			break;
+		case 2: {
+			char state[64];
+			std::snprintf(state, sizeof(state), "fixture-state_%016llx", static_cast<unsigned long long>(network));
+			if (!issuer.empty() && std::filesystem::is_regular_file(home / "oidc-authorized")) {
+				serve_authorized(network, request, identity, state);
 				return;
 			}
-			case 4: {
-				tun_network = network;
-				const auto peer = identity.address();
-				const auto member = tun_members.try_emplace(peer, static_cast<unsigned int>(tun_members.size() + 1)).first;
-				serve_tun(request, peer, member->second);
-				return;
-			}
-			case 5: {
-				private_network = network;
-				const auto peer = identity.address();
-				const auto member = private_members.try_emplace(peer, PrivateMember { identity, static_cast<unsigned int>(private_members.size() + 1) }).first;
-				serve_private(request, member->second);
-				return;
-			}
-			case 6: {
-				route_network = network;
-				const auto peer = identity.address();
-				const auto member = route_members.try_emplace(peer, static_cast<unsigned int>(route_members.size() + 1)).first;
-				serve_routes(request, peer, member->second);
-				return;
-			}
-			default:
-				return;
+			const auto endpoint = issuer.empty() ? "https://controller.example.invalid/sso" : issuer + "/central";
+			payload.add(ZT_AUTHINFO_DICT_KEY_VERSION, uint64_t(1));
+			payload.add(ZT_AUTHINFO_DICT_KEY_ISSUER_URL,
+						issuer.empty() ? "https://issuer.example.invalid/oidc" : issuer.c_str());
+			payload.add(ZT_AUTHINFO_DICT_KEY_CENTRAL_ENDPOINT_URL, endpoint.c_str());
+			payload.add(ZT_AUTHINFO_DICT_KEY_CLIENT_ID, "rusttier-test");
+			payload.add(ZT_AUTHINFO_DICT_KEY_SSO_PROVIDER, "default");
+			payload.add(ZT_AUTHINFO_DICT_KEY_NONCE, "fixture-nonce");
+			payload.add(ZT_AUTHINFO_DICT_KEY_STATE, state);
+			break;
 		}
-		sender->ncSendError(network, request, identity.address(), NC_ERROR_AUTHENTICATION_REQUIRED, payload.data(), payload.sizeBytes());
+		case 3: {
+			NetworkConfig config;
+			config.networkId = network;
+			config.issuedTo = identity.address();
+			config.revision = 1;
+			config.timestamp = now_ms();
+			config.type = ZT_NETWORK_TYPE_PUBLIC;
+			config.mtu = 1500;
+			config.ssoEnabled = true;
+			config.authenticationExpiryTime = config.timestamp + 120000;
+			std::snprintf(config.authenticationURL, sizeof(config.authenticationURL), "%s", login_url);
+			sender->ncSendConfig(network, request, identity.address(), config, false);
+			return;
+		}
+		case 4: {
+			tun_network = network;
+			const auto peer = identity.address();
+			const auto member = tun_members.try_emplace(peer, static_cast<unsigned int>(tun_members.size() + 1)).first;
+			serve_tun(request, peer, member->second);
+			return;
+		}
+		case 5: {
+			private_network = network;
+			const auto peer = identity.address();
+			const auto member =
+				private_members
+					.try_emplace(peer, PrivateMember{identity, static_cast<unsigned int>(private_members.size() + 1)})
+					.first;
+			serve_private(request, member->second);
+			return;
+		}
+		case 6: {
+			route_network = network;
+			const auto peer = identity.address();
+			const auto member =
+				route_members.try_emplace(peer, static_cast<unsigned int>(route_members.size() + 1)).first;
+			serve_routes(request, peer, member->second);
+			return;
+		}
+		default:
+			return;
+		}
+		sender->ncSendError(network, request, identity.address(), NC_ERROR_AUTHENTICATION_REQUIRED, payload.data(),
+							payload.sizeBytes());
 	}
 
   private:
-	bool is_bridge_revision() const
-	{
-		return private_revision >= 4;
-	}
+	bool is_bridge_revision() const { return private_revision >= 4; }
 
-	void serve_private(uint64_t request, const PrivateMember& member)
+	void serve_private(uint64_t request, const PrivateMember &member)
 	{
 		const auto peer = member.identity.address();
 		if (member.host == 2 && std::filesystem::is_regular_file(home / "deny-private-member")) {
@@ -195,7 +202,8 @@ class FixtureController : public NetworkController {
 			Dictionary<8192> payload;
 			payload.add(ZT_AUTHINFO_DICT_KEY_VERSION, uint64_t(0));
 			payload.add(ZT_AUTHINFO_DICT_KEY_AUTHENTICATION_URL, login_url);
-			sender->ncSendError(private_network, request, peer, NC_ERROR_AUTHENTICATION_REQUIRED, payload.data(), payload.sizeBytes());
+			sender->ncSendError(private_network, request, peer, NC_ERROR_AUTHENTICATION_REQUIRED, payload.data(),
+								payload.sizeBytes());
 			return;
 		}
 		if (member.host == 2 && std::filesystem::is_regular_file(home / "remove-private-network")) {
@@ -212,7 +220,8 @@ class FixtureController : public NetworkController {
 		config.multicastLimit = 64;
 		config.mtu = 1500;
 		config.credentialTimeMaxDelta = ZT_NETWORKCONFIG_DEFAULT_CREDENTIAL_TIME_DFL_MAX_DELTA;
-		config.com = CertificateOfMembership(config.timestamp, config.credentialTimeMaxDelta, private_network, member.identity);
+		config.com =
+			CertificateOfMembership(config.timestamp, config.credentialTimeMaxDelta, private_network, member.identity);
 		if (!config.com.sign(signer)) {
 			std::abort();
 		}
@@ -221,9 +230,10 @@ class FixtureController : public NetworkController {
 		config.staticIps[0] = InetAddress(("172.28.5." + number + "/24").c_str());
 		config.staticIps[1] = InetAddress(("fd28:5::" + number + "/64").c_str());
 		if (private_revision == 4 || private_revision == 6) {
-			for (const auto& [address, participant] : private_members) {
+			for (const auto &[address, participant] : private_members) {
 				if (participant.host == 2) {
-					config.specialists[config.specialistCount++] = address.toInt() | ZT_NETWORKCONFIG_SPECIALIST_TYPE_ACTIVE_BRIDGE;
+					config.specialists[config.specialistCount++] =
+						address.toInt() | ZT_NETWORKCONFIG_SPECIALIST_TYPE_ACTIVE_BRIDGE;
 				}
 			}
 		}
@@ -236,7 +246,7 @@ class FixtureController : public NetworkController {
 		sender->ncSendConfig(private_network, request, peer, config, false);
 	}
 
-	void serve_tun(uint64_t request, const Address& peer, unsigned int host)
+	void serve_tun(uint64_t request, const Address &peer, unsigned int host)
 	{
 		if (tun_revision == 4 && host == 2) {
 			// The core sends a denial only in response to a configuration request.
@@ -264,7 +274,7 @@ class FixtureController : public NetworkController {
 		sender->ncSendConfig(tun_network, request, peer, config, false);
 	}
 
-	void serve_authorized(uint64_t network, uint64_t request, const Identity& identity, const char* state)
+	void serve_authorized(uint64_t network, uint64_t request, const Identity &identity, const char *state)
 	{
 		NetworkConfig config;
 		config.networkId = network;
@@ -283,7 +293,7 @@ class FixtureController : public NetworkController {
 		sender->ncSendConfig(network, request, identity.address(), config, false);
 	}
 
-	void serve_routes(uint64_t request, const Address& peer, unsigned int host)
+	void serve_routes(uint64_t request, const Address &peer, unsigned int host)
 	{
 		NetworkConfig config;
 		config.networkId = route_network;
@@ -295,12 +305,13 @@ class FixtureController : public NetworkController {
 		config.multicastLimit = 64;
 		config.mtu = route_revision == 2 ? 1280 : 1500;
 		const bool desktop = std::filesystem::is_regular_file(home / "desktop-routes");
-		const auto assigned_host = route_revision == 4 && host != 1 && ! desktop ? host + 32 : host;
+		const auto assigned_host = route_revision == 4 && host != 1 && !desktop ? host + 32 : host;
 		const bool host_prefixes = desktop && host != 1 && route_revision != 4;
 		char ipv6[32];
 		std::snprintf(ipv6, sizeof(ipv6), "fd27:6::%x/%d", assigned_host, host_prefixes ? 128 : 64);
 		config.staticIpCount = 2;
-		config.staticIps[0] = InetAddress(("172.27.6." + std::to_string(assigned_host) + (host_prefixes ? "/32" : "/24")).c_str());
+		config.staticIps[0] =
+			InetAddress(("172.27.6." + std::to_string(assigned_host) + (host_prefixes ? "/32" : "/24")).c_str());
 		config.staticIps[1] = InetAddress(ipv6);
 		if (host != 1 && route_revision != 3) {
 			config.routeCount = 2;
@@ -363,16 +374,13 @@ using Socket = SOCKET;
 using SocketLength = int;
 using PollFd = WSAPOLLFD;
 
-int wait_socket(PollFd& socket, int timeout)
-{
-	return WSAPoll(&socket, 1, timeout);
-}
+int wait_socket(PollFd &socket, int timeout) { return WSAPoll(&socket, 1, timeout); }
 #else
 using Socket = int;
 using SocketLength = socklen_t;
 using PollFd = pollfd;
 
-int wait_socket(PollFd& socket, int timeout)
+int wait_socket(PollFd &socket, int timeout)
 {
 	const auto result = poll(&socket, 1, timeout);
 	return result < 0 && errno == EINTR ? 0 : result;
@@ -385,17 +393,19 @@ struct Host {
 	std::optional<EchoPeer> echo;
 };
 
-void receive_frame(ZT_Node*, void* user, void*, uint64_t, void**, uint64_t source, uint64_t, unsigned type, unsigned, const void* bytes, unsigned length)
+void receive_frame(ZT_Node *, void *user, void *, uint64_t, void **, uint64_t source, uint64_t, unsigned type, unsigned,
+				   const void *bytes, unsigned length)
 {
-	auto& echo = static_cast<Host*>(user)->echo;
+	auto &echo = static_cast<Host *>(user)->echo;
 	if (echo) {
 		echo->receive(source, type, bytes, length);
 	}
 }
 
-int load_state(ZT_Node*, void* user, void*, ZT_StateObjectType type, const uint64_t id[2], void* buffer, unsigned int capacity)
+int load_state(ZT_Node *, void *user, void *, ZT_StateObjectType type, const uint64_t id[2], void *buffer,
+			   unsigned int capacity)
 {
-	const auto& home = static_cast<Host*>(user)->home;
+	const auto &home = static_cast<Host *>(user)->home;
 	std::filesystem::path path;
 	if (type == ZT_STATE_OBJECT_IDENTITY_SECRET) {
 		path = home / "identity.secret";
@@ -419,28 +429,29 @@ int load_state(ZT_Node*, void* user, void*, ZT_StateObjectType type, const uint6
 	if (size < 0 || size > capacity) {
 		return -1;
 	}
-	return input.seekg(0).read(static_cast<char*>(buffer), size) ? static_cast<int>(size) : -1;
+	return input.seekg(0).read(static_cast<char *>(buffer), size) ? static_cast<int>(size) : -1;
 }
 
-int send_packet(ZT_Node*, void* user, void*, int64_t, const sockaddr_storage* remote, const void* bytes, unsigned int length, unsigned int)
+int send_packet(ZT_Node *, void *user, void *, int64_t, const sockaddr_storage *remote, const void *bytes,
+				unsigned int length, unsigned int)
 {
 	SocketLength address_size;
 	switch (remote->ss_family) {
-		case AF_INET:
-			address_size = sizeof(sockaddr_in);
-			break;
-		case AF_INET6:
-			address_size = sizeof(sockaddr_in6);
-			break;
-		default:
-			return -1;
+	case AF_INET:
+		address_size = sizeof(sockaddr_in);
+		break;
+	case AF_INET6:
+		address_size = sizeof(sockaddr_in6);
+		break;
+	default:
+		return -1;
 	}
-	const auto sent = sendto(static_cast<Host*>(user)->socket, static_cast<const char*>(bytes),
-		static_cast<int>(length), 0, reinterpret_cast<const sockaddr*>(remote), address_size);
+	const auto sent = sendto(static_cast<Host *>(user)->socket, static_cast<const char *>(bytes),
+							 static_cast<int>(length), 0, reinterpret_cast<const sockaddr *>(remote), address_size);
 	return sent >= 0 && static_cast<unsigned>(sent) == length ? 0 : -1;
 }
 
-bool check_result(const char* operation, ZT_ResultCode result)
+bool check_result(const char *operation, ZT_ResultCode result)
 {
 	if (result == ZT_RESULT_OK) {
 		return true;
@@ -451,7 +462,7 @@ bool check_result(const char* operation, ZT_ResultCode result)
 
 } // namespace
 
-int main(int argc, char** argv)
+int main(int argc, char **argv)
 {
 	if (argc != 4 && argc != 5) {
 		std::fprintf(stderr, "usage: %s <state directory> <IP address> <moon ID> [test issuer URL|--echo]\n", argv[0]);
@@ -459,7 +470,7 @@ int main(int argc, char** argv)
 	}
 	const bool echo = argc == 5 && std::string_view(argv[4]) == "--echo";
 #ifdef _WIN32
-	WSADATA winsock {};
+	WSADATA winsock{};
 	const int winsock_error = WSAStartup(MAKEWORD(2, 2), &winsock);
 	if (winsock_error != 0) {
 		std::fprintf(stderr, "WSAStartup failed with error %d\n", winsock_error);
@@ -475,16 +486,16 @@ int main(int argc, char** argv)
 #endif
 	const Socket invalid_socket = -1;
 #endif
-	addrinfo hints {};
+	addrinfo hints{};
 	hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
 	hints.ai_socktype = SOCK_DGRAM;
-	addrinfo* local = nullptr;
+	addrinfo *local = nullptr;
 	const int error = getaddrinfo(argv[2], "9993", &hints, &local);
 	if (error != 0) {
 		std::fprintf(stderr, "controller listen address %s: %s\n", argv[2], gai_strerror(error));
 		return 1;
 	}
-	Host host { socket(local->ai_family, socket_type, 0), argv[1], std::nullopt };
+	Host host{socket(local->ai_family, socket_type, 0), argv[1], std::nullopt};
 #if !defined(_WIN32) && !defined(SOCK_CLOEXEC)
 	if (host.socket != invalid_socket && fcntl(host.socket, F_SETFD, FD_CLOEXEC) < 0) {
 		std::perror("could not set close-on-exec on the controller socket");
@@ -492,8 +503,9 @@ int main(int argc, char** argv)
 		return 1;
 	}
 #endif
-	const bool bound = host.socket != invalid_socket && bind(host.socket, local->ai_addr, static_cast<SocketLength>(local->ai_addrlen)) == 0;
-	if (! bound) {
+	const bool bound = host.socket != invalid_socket &&
+					   bind(host.socket, local->ai_addr, static_cast<SocketLength>(local->ai_addrlen)) == 0;
+	if (!bound) {
 #ifdef _WIN32
 		std::fprintf(stderr, "could not bind the controller UDP socket: Winsock error %d\n", WSAGetLastError());
 #else
@@ -503,19 +515,21 @@ int main(int argc, char** argv)
 		return 1;
 	}
 	freeaddrinfo(local);
-	ZT_Node_Callbacks callbacks {};
+	ZT_Node_Callbacks callbacks{};
 	callbacks.stateGetFunction = load_state;
-	callbacks.statePutFunction = [](ZT_Node*, void*, void*, ZT_StateObjectType, const uint64_t*, const void*, int) {};
+	callbacks.statePutFunction = [](ZT_Node *, void *, void *, ZT_StateObjectType, const uint64_t *, const void *,
+									int) {};
 	callbacks.wirePacketSendFunction = send_packet;
-	callbacks.eventCallback = [](ZT_Node*, void*, void*, ZT_Event, const void*) {};
+	callbacks.eventCallback = [](ZT_Node *, void *, void *, ZT_Event, const void *) {};
 	if (echo) {
 		host.echo.emplace();
 		callbacks.virtualNetworkFrameFunction = receive_frame;
-		callbacks.virtualNetworkConfigFunction = [](ZT_Node*, void*, void*, uint64_t, void**,
-			ZT_VirtualNetworkConfigOperation, const ZT_VirtualNetworkConfig*) { return 0; };
+		callbacks.virtualNetworkConfigFunction = [](ZT_Node *, void *, void *, uint64_t, void **,
+													ZT_VirtualNetworkConfigOperation,
+													const ZT_VirtualNetworkConfig *) { return 0; };
 	}
-	ZT_Node_Config config {};
-	ZT_Node* node = nullptr;
+	ZT_Node_Config config{};
+	ZT_Node *node = nullptr;
 	if (!check_result("create controller node", ZT_Node_new(&node, &config, &host, nullptr, &callbacks, now_ms()))) {
 		return 1;
 	}
@@ -535,14 +549,15 @@ int main(int argc, char** argv)
 	}
 	bool ready_for_echo = false;
 	std::array<uint8_t, 65536> buffer;
-	PollFd listener { host.socket, POLLIN, 0 };
+	PollFd listener{host.socket, POLLIN, 0};
 	int64_t deadline = 0;
 	for (;;) {
 		controller.push_tun_update();
 		controller.push_private_update();
 		controller.push_route_update();
 		const auto now = now_ms();
-		if (now >= deadline && !check_result("run controller timers", ZT_Node_processBackgroundTasks(node, nullptr, now, &deadline))) {
+		if (now >= deadline &&
+			!check_result("run controller timers", ZT_Node_processBackgroundTasks(node, nullptr, now, &deadline))) {
 			return 1;
 		}
 		if (host.echo) {
@@ -567,11 +582,14 @@ int main(int argc, char** argv)
 		if (ready <= 0) {
 			continue;
 		}
-		sockaddr_storage remote {};
+		sockaddr_storage remote{};
 		SocketLength addr_size = sizeof(remote);
-		const auto length = recvfrom(host.socket, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0,
-			reinterpret_cast<sockaddr*>(&remote), &addr_size);
-		if (length > 0 && !check_result("process controller datagram", ZT_Node_processWirePacket(node, nullptr, now_ms(), -1, &remote, buffer.data(), length, &deadline))) {
+		const auto length =
+			recvfrom(host.socket, reinterpret_cast<char *>(buffer.data()), static_cast<int>(buffer.size()), 0,
+					 reinterpret_cast<sockaddr *>(&remote), &addr_size);
+		if (length > 0 &&
+			!check_result("process controller datagram", ZT_Node_processWirePacket(node, nullptr, now_ms(), -1, &remote,
+																				   buffer.data(), length, &deadline))) {
 			return 1;
 		}
 	}

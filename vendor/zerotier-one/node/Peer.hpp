@@ -682,8 +682,8 @@ class Peer {
 		_PeerPath() : lr(0), p(), priority(1)
 		{
 		}
-		int64_t lr;	  // freshness for path selection, also updated by redirect or reprobe
-		int64_t received = 0;   // last packet from this peer on this path
+		int64_t lr;				// freshness for path selection, also updated by redirect or reprobe
+		int64_t received = 0;	// last packet from this peer on this path
 		SharedPtr<Path> p;
 		long priority;	 // >= 1, higher is better
 	};

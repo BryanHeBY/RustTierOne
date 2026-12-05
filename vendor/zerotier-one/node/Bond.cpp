@@ -31,15 +31,14 @@ static std::atomic<unsigned char> s_freeRandomByteCounter(0);
 
 bool Link::sameConfiguration(const Link& other) const
 {
-	return std::tie(_ifnameStr, _ipvPref, _mtu, _capacity, _enabled, _mode, _failoverToLinkStr)
-		== std::tie(other._ifnameStr, other._ipvPref, other._mtu, other._capacity, other._enabled, other._mode, other._failoverToLinkStr);
+	return std::tie(_ifnameStr, _ipvPref, _mtu, _capacity, _enabled, _mode, _failoverToLinkStr) == std::tie(other._ifnameStr, other._ipvPref, other._mtu, other._capacity, other._enabled, other._mode, other._failoverToLinkStr);
 }
 
 bool Bond::sameProfile(const Bond& other) const
 {
 	return std::tie(_policy, _failoverInterval, _upDelay, _downDelay, _packetsPerLink, _abLinkSelectMethod)
-			== std::tie(other._policy, other._failoverInterval, other._upDelay, other._downDelay, other._packetsPerLink, other._abLinkSelectMethod)
-		&& std::equal(_qw, _qw + ZT_QOS_PARAMETER_SIZE, other._qw);
+			   == std::tie(other._policy, other._failoverInterval, other._upDelay, other._downDelay, other._packetsPerLink, other._abLinkSelectMethod)
+		   && std::equal(_qw, _qw + ZT_QOS_PARAMETER_SIZE, other._qw);
 }
 
 bool Bond::configure(uint8_t policy, void* user, ZT_RustTier_SocketInfoFunction socketInfo)
@@ -69,10 +68,8 @@ bool Bond::configure(const ZT_RustTier_BondConfig& config, void* user, ZT_RustTi
 	decltype(_interfaceToLinkMap) interfaces;
 	for (unsigned int i = 0; i < config.profileCount; ++i) {
 		const auto& profile = config.profiles[i];
-		if (! profile.name || ! *profile.name || ! strcmp(profile.name, "none") || getPolicyCodeByStr(profile.name)
-			|| profile.basePolicy == ZT_BOND_POLICY_NONE || profile.basePolicy > ZT_BOND_POLICY_BALANCE_AWARE
-			|| profile.linkSelectMethod > ZT_BOND_RESELECTION_POLICY_OPTIMIZE || profile.packetsPerLink < -1
-			|| (profile.linkCount && ! profile.links)) {
+		if (! profile.name || ! *profile.name || ! strcmp(profile.name, "none") || getPolicyCodeByStr(profile.name) || profile.basePolicy == ZT_BOND_POLICY_NONE || profile.basePolicy > ZT_BOND_POLICY_BALANCE_AWARE
+			|| profile.linkSelectMethod > ZT_BOND_RESELECTION_POLICY_OPTIMIZE || profile.packetsPerLink < -1 || (profile.linkCount && ! profile.links)) {
 			return false;
 		}
 		std::string name(profile.name), base = getPolicyStrByCode(profile.basePolicy);
@@ -95,14 +92,11 @@ bool Bond::configure(const ZT_RustTier_BondConfig& config, void* user, ZT_RustTi
 		}
 		for (unsigned int j = 0; j < profile.linkCount; ++j) {
 			const auto& link = profile.links[j];
-			if (! link.name || ! *link.name || strlen(link.name) >= ZT_MAX_PHYSIFNAME || ! link.failoverTo
-				|| (link.mtu && (link.mtu < ZT_MIN_BOND_MTU || link.mtu > ZT_MAX_PHYSMTU))
-				|| (link.ipvPreference != 0 && link.ipvPreference != 4 && link.ipvPreference != 6
-					&& link.ipvPreference != 46 && link.ipvPreference != 64)) {
+			if (! link.name || ! *link.name || strlen(link.name) >= ZT_MAX_PHYSIFNAME || ! link.failoverTo || (link.mtu && (link.mtu < ZT_MIN_BOND_MTU || link.mtu > ZT_MAX_PHYSMTU))
+				|| (link.ipvPreference != 0 && link.ipvPreference != 4 && link.ipvPreference != 6 && link.ipvPreference != 46 && link.ipvPreference != 64)) {
 				return false;
 			}
-			SharedPtr<Link> nativeLink = new Link(link.name, link.ipvPreference, link.mtu, link.capacity, link.enabled,
-				link.spare ? ZT_BOND_SLAVE_MODE_SPARE : ZT_BOND_SLAVE_MODE_PRIMARY, link.failoverTo);
+			SharedPtr<Link> nativeLink = new Link(link.name, link.ipvPreference, link.mtu, link.capacity, link.enabled, link.spare ? ZT_BOND_SLAVE_MODE_SPARE : ZT_BOND_SLAVE_MODE_PRIMARY, link.failoverTo);
 			nativeLink->setAsUserSpecified(true);
 			if (! interfaces[name].emplace(link.name, nativeLink).second) {
 				return false;
@@ -115,14 +109,13 @@ bool Bond::configure(const ZT_RustTier_BondConfig& config, void* user, ZT_RustTi
 	}
 	for (unsigned int i = 0; i < config.assignmentCount; ++i) {
 		const auto& assignment = config.assignments[i];
-		if (! assignment.peer || assignment.peer > 0xffffffffffULL || ! assignment.policy
-			|| (strcmp(assignment.policy, "none") && ! getPolicyCodeByStr(assignment.policy) && ! templates.count(assignment.policy))
+		if (! assignment.peer || assignment.peer > 0xffffffffffULL || ! assignment.policy || (strcmp(assignment.policy, "none") && ! getPolicyCodeByStr(assignment.policy) && ! templates.count(assignment.policy))
 			|| ! assignments.emplace(assignment.peer, assignment.policy).second) {
 			return false;
 		}
 	}
 
-	std::vector<SharedPtr<Bond> > retired;
+	std::vector<SharedPtr<Bond>> retired;
 	{
 		Mutex::Lock bondsLock(_bonds_m);
 		Mutex::Lock linksLock(_links_m);
@@ -134,8 +127,9 @@ bool Bond::configure(const ZT_RustTier_BondConfig& config, void* user, ZT_RustTi
 			const auto nextLinks = definitions.find(name);
 			bool sameLinks = (oldLinks == _linkDefinitions.end()) == (nextLinks == definitions.end());
 			if (sameLinks && oldLinks != _linkDefinitions.end()) {
-				sameLinks = std::equal(oldLinks->second.begin(), oldLinks->second.end(), nextLinks->second.begin(), nextLinks->second.end(),
-					[](const SharedPtr<Link>& old, const SharedPtr<Link>& replacement) { return old->sameConfiguration(*replacement); });
+				sameLinks = std::equal(oldLinks->second.begin(), oldLinks->second.end(), nextLinks->second.begin(), nextLinks->second.end(), [](const SharedPtr<Link>& old, const SharedPtr<Link>& replacement) {
+					return old->sameConfiguration(*replacement);
+				});
 			}
 			if (next == templates.end() || ! entry.second->sameProfile(*next->second) || ! sameLinks) {
 				changedProfiles.insert(name);
@@ -227,7 +221,7 @@ bool Bond::resolveSocket(uint64_t socket, char name[ZT_MAX_PHYSIFNAME], uint16_t
 
 void Bond::clearBonds()
 {
-	std::map<int64_t, SharedPtr<Bond> > active;
+	std::map<int64_t, SharedPtr<Bond>> active;
 	{
 		Mutex::Lock _l(_bonds_m);
 		active.swap(_bonds);
@@ -247,9 +241,7 @@ bool Bond::linkAllowed(std::string& policyAlias, SharedPtr<Link> link)
 	}
 	Mutex::Lock _l(_links_m);
 	auto definition = _linkDefinitions.find(policyAlias);
-	return definition == _linkDefinitions.end() || std::any_of(definition->second.begin(), definition->second.end(), [&](const SharedPtr<Link>& defined) {
-		return link->ifname() == defined->ifname();
-	});
+	return definition == _linkDefinitions.end() || std::any_of(definition->second.begin(), definition->second.end(), [&](const SharedPtr<Link>& defined) { return link->ifname() == defined->ifname(); });
 }
 
 void Bond::addCustomLink(std::string& policyAlias, SharedPtr<Link> link)
@@ -798,9 +790,7 @@ bool Bond::assignFlowToBondedPath(SharedPtr<Flow>& flow, int64_t now, bool avoid
 				selected = index;
 				break;
 			}
-			if (best == ZT_MAX_PEER_NETWORK_PATHS
-				|| (! path.shouldAvoid && _paths[best].shouldAvoid)
-				|| (path.shouldAvoid == _paths[best].shouldAvoid && path.relativeQuality > _paths[best].relativeQuality)) {
+			if (best == ZT_MAX_PEER_NETWORK_PATHS || (! path.shouldAvoid && _paths[best].shouldAvoid) || (path.shouldAvoid == _paths[best].shouldAvoid && path.relativeQuality > _paths[best].relativeQuality)) {
 				best = index;
 			}
 		}
@@ -1098,8 +1088,7 @@ void Bond::processBackgroundBondTasks(void* tPtr, int64_t now)
 	// Send ambient monitoring traffic.
 	const bool sampleQuality = _policy == ZT_BOND_POLICY_BALANCE_AWARE;
 	const int64_t echoTimeout = _failoverInterval;
-	const bool supportsEcho = (_peer->remoteVersionProtocol() >= 5)
-		&& ! (_peer->remoteVersionMajor() == 1 && _peer->remoteVersionMinor() == 1 && _peer->remoteVersionRevision() == 0);
+	const bool supportsEcho = (_peer->remoteVersionProtocol() >= 5) && ! (_peer->remoteVersionMajor() == 1 && _peer->remoteVersionMinor() == 1 && _peer->remoteVersionRevision() == 0);
 	for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 		auto& path = _paths[i];
 		if (! path.p || ! path.allowed() || ! _isLeaf) {
@@ -1110,9 +1099,7 @@ void Bond::processBackgroundBondTasks(void* tPtr, int64_t now)
 			path.echoSentAt = 0;
 		}
 		// Adaptive bonds need unbiased samples even during steady RX traffic.
-		const bool echoDue = sampleQuality
-			? (! path.echoSentAt && (now - path.lastEchoProbe) >= _monitorInterval)
-			: ((now - path.p->_lastIn) >= (path.alive ? _monitorInterval : _failoverInterval));
+		const bool echoDue = sampleQuality ? (! path.echoSentAt && (now - path.lastEchoProbe) >= _monitorInterval) : ((now - path.p->_lastIn) >= (path.alive ? _monitorInterval : _failoverInterval));
 		if (_monitorInterval && supportsEcho && echoDue) {
 			Packet outp(_peer->address(), RR->identity.address(), Packet::VERB_ECHO);
 			outp.armor(_peer->key(), true, false, _peer->aesKeysIfSupported(), _peer->identity());
@@ -1567,13 +1554,16 @@ void Bond::estimatePathQuality(int64_t now)
 			continue;
 		}
 		auto& path = _paths[i];
-		const bool shouldAvoid = ! path.eligible || path.latency > _qw[ZT_QOS_LAT_MAX_IDX]
-			|| path.latencyVariance > _qw[ZT_QOS_PDV_MAX_IDX] || path.packetLossRatio > _qw[ZT_QOS_PLR_MAX_IDX]
-			|| path.packetErrorRatio > _qw[ZT_QOS_PER_MAX_IDX];
+		const bool shouldAvoid =
+			! path.eligible || path.latency > _qw[ZT_QOS_LAT_MAX_IDX] || path.latencyVariance > _qw[ZT_QOS_PDV_MAX_IDX] || path.packetLossRatio > _qw[ZT_QOS_PLR_MAX_IDX] || path.packetErrorRatio > _qw[ZT_QOS_PER_MAX_IDX];
 		if (path.shouldAvoid != shouldAvoid) {
 			log("%s link %s (latency %6.4f, delay variation %6.4f, loss %6.4f, errors %6.4f)",
-				shouldAvoid ? "avoiding" : "re-admitting", pathToStr(path.p).c_str(),
-				path.latency, path.latencyVariance, path.packetLossRatio, path.packetErrorRatio);
+				shouldAvoid ? "avoiding" : "re-admitting",
+				pathToStr(path.p).c_str(),
+				path.latency,
+				path.latencyVariance,
+				path.packetLossRatio,
+				path.packetErrorRatio);
 			path.shouldAvoid = shouldAvoid;
 		}
 	}
@@ -1626,7 +1616,7 @@ void Bond::processBalanceTasks(int64_t now)
 				if (original.assignedFlowCount) {
 					--original.assignedFlowCount;
 				}
-				return;   // Only move one flow at a time
+				return;	  // Only move one flow at a time
 			}
 			++flow_it;
 		}
@@ -1655,9 +1645,7 @@ bool Bond::abForciblyRotateLink()
 		if (! _abFailoverQueue.empty()) {
 			const int prevPathIdx = _abPathIdx;
 			dequeueNextActiveBackupPath(RR->node->now());
-			log("active link rotated from %s to %s",
-				prevPathIdx < ZT_MAX_PEER_NETWORK_PATHS ? pathToStr(_paths[prevPathIdx].p).c_str() : "-",
-				pathToStr(_paths[_abPathIdx].p).c_str());
+			log("active link rotated from %s to %s", prevPathIdx < ZT_MAX_PEER_NETWORK_PATHS ? pathToStr(_paths[prevPathIdx].p).c_str() : "-", pathToStr(_paths[_abPathIdx].p).c_str());
 		}
 		return true;
 	}

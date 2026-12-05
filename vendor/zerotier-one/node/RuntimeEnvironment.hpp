@@ -33,8 +33,7 @@ class PacketMultiplexer;
  */
 class RuntimeEnvironment {
   public:
-	RuntimeEnvironment(Node* n)
-		: node(n), localNetworkController(nullptr), rtmem(nullptr), t(nullptr), sw(nullptr), mc(nullptr), topology(nullptr), sa(nullptr), bc(nullptr), pm(nullptr)
+	RuntimeEnvironment(Node* n) : node(n), localNetworkController(nullptr), rtmem(nullptr), t(nullptr), sw(nullptr), mc(nullptr), topology(nullptr), sa(nullptr), bc(nullptr), pm(nullptr)
 	{
 		publicIdentityStr[0] = (char)0;
 		secretIdentityStr[0] = (char)0;

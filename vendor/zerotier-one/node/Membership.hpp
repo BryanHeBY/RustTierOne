@@ -74,7 +74,10 @@ class Membership {
 		return _thresholds ? _thresholds->com : 0;
 	}
 
-	void setRevocationThresholds(const RevocationThresholds* thresholds) { _thresholds = thresholds; }
+	void setRevocationThresholds(const RevocationThresholds* thresholds)
+	{
+		_thresholds = thresholds;
+	}
 
 	/**
 	 * Check whether we should push MULTICAST_LIKEs to this peer, and update last sent time if true

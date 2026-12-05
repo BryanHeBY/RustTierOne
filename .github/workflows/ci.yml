@@ -20,6 +20,23 @@ env:
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
+  native:
+    name: Native C and C++ checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Native formatting compares the current vendor changes with the import.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install LLVM 18 tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang-18 clang-format-18 clang-tidy-18
+      - name: Check C and C++ formatting and run clang-tidy
+        run: python3 tests/check-native.py
+
   linux:
     name: Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}

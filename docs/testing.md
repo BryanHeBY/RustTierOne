@@ -8,6 +8,20 @@ The [CI workflow](../.github/workflows/ci.yml) runs on pull requests, pushes to 
 
 All jobs treat Clippy warnings as errors for their platform's Rust targets. Windows uses MSVC `/WX` at level 3 for the vendored SDK, with exemptions for the pinned core's existing `C4018`, `C4102`, and `C4244` diagnostics. The pristine 1.16.2 peer builds at MSVC level 1 with `/WX`.
 
+## Native formatting and static analysis
+
+On Linux with GCC development headers and LLVM 18, run the same check as the native CI job.
+
+```sh
+python3 tests/check-native.py
+```
+
+Use `--format-only` or `--lint-only` to run one check, and `--fix-format` to apply formatting. The script prefers the versioned LLVM 18 executable names. Set `CLANG_FORMAT`, `CLANG_TIDY`, `CLANG`, or `CLANGXX` to use a tool from a different installation.
+
+Clang-format checks the project's C/C++ sources in `crates/` and `tests/`. In the ZeroTier snapshot it checks added or changed lines against the original import and uses the upstream style. The formatting check needs a Git clone with the vendor import commit in its history. Third-party code under `vendor/zerotier-one/ext/` retains its own formatting.
+
+Clang-tidy analyzes the C and C++ translation units compiled by the Linux `core` target, the C header used by bindgen, and the native test fixtures. Compiler errors and new diagnostics from the enabled checks fail CI. Existing vendored diagnostics are printed and matched using the filename, check, and nearby source in [the native diagnostic baseline](../tests/native-lint-baseline.json).
+
 For local Android runs, `sh tests/download-android-runtime.sh <x86_64|arm64> <new-directory>` fetches and verifies the same test runtime. See [Android embedding](cross-compilation.md#android-embedding) for the toolchain setup and Bionic runner command.
 
 ## Cargo and Rustdoc checks

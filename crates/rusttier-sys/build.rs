@@ -104,10 +104,7 @@ fn main() {
     }
 
     let mut bindings = bindgen::Builder::default()
-        .header_contents(
-            "rusttier.h",
-            "#include <stdbool.h>\n#include \"ZeroTierOne.h\"\n",
-        )
+        .header(manifest.join("wrapper.h").to_string_lossy())
         .clang_arg(format!("-I{}", source.join("include").display()))
         .allowlist_function("ZT_.*")
         .allowlist_type("ZT_.*")

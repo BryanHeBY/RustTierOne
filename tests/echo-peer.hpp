@@ -12,10 +12,10 @@
 
 class EchoPeer {
 	// Managed-route fixture assigns these addresses to its first member.
-	const ZeroTier::InetAddress ipv4 { "172.27.6.1" };
-	const ZeroTier::InetAddress ipv6 { "fd27:6::1" };
-	const ZeroTier::InetAddress alternate4 { "172.27.6.11" };
-	const ZeroTier::InetAddress alternate6 { "fd27:6::11" };
+	const ZeroTier::InetAddress ipv4{"172.27.6.1"};
+	const ZeroTier::InetAddress ipv6{"fd27:6::1"};
+	const ZeroTier::InetAddress alternate4{"172.27.6.11"};
+	const ZeroTier::InetAddress alternate6{"fd27:6::11"};
 	uint64_t mac = 0;
 
 	struct Reply {
@@ -25,20 +25,21 @@ class EchoPeer {
 	};
 	std::vector<Reply> replies;
 
-	static void put_mac(uint8_t* output, uint64_t address)
+	static void put_mac(uint8_t *output, uint64_t address)
 	{
 		for (unsigned i = 0; i < 6; ++i) {
 			output[i] = static_cast<uint8_t>(address >> ((5 - i) * 8));
 		}
 	}
 
-	static bool owns(const uint8_t* begin, const uint8_t* end, const ZeroTier::InetAddress& primary, const ZeroTier::InetAddress& alternate)
+	static bool owns(const uint8_t *begin, const uint8_t *end, const ZeroTier::InetAddress &primary,
+					 const ZeroTier::InetAddress &alternate)
 	{
-		return std::equal(begin, end, static_cast<const uint8_t*>(primary.rawIpData()))
-			|| std::equal(begin, end, static_cast<const uint8_t*>(alternate.rawIpData()));
+		return std::equal(begin, end, static_cast<const uint8_t *>(primary.rawIpData())) ||
+			   std::equal(begin, end, static_cast<const uint8_t *>(alternate.rawIpData()));
 	}
 
-	std::vector<uint8_t> arp_reply(const uint8_t* source, unsigned length) const
+	std::vector<uint8_t> arp_reply(const uint8_t *source, unsigned length) const
 	{
 		if (length != 28 || source[6] != 0 || source[7] != 1 || !owns(source + 24, source + 28, ipv4, alternate4)) {
 			return {};
@@ -51,7 +52,7 @@ class EchoPeer {
 		return reply;
 	}
 
-	std::vector<uint8_t> neighbor_reply(const uint8_t* source, unsigned length) const
+	std::vector<uint8_t> neighbor_reply(const uint8_t *source, unsigned length) const
 	{
 		if (length < 64 || source[6] != 58 || source[40] != 135 || !owns(source + 48, source + 64, ipv6, alternate6)) {
 			return {};
@@ -80,7 +81,7 @@ class EchoPeer {
 		return reply;
 	}
 
-	static std::vector<uint8_t> udp_reply(const uint8_t* source, unsigned length, bool v6)
+	static std::vector<uint8_t> udp_reply(const uint8_t *source, unsigned length, bool v6)
 	{
 		const unsigned ip_length = v6 ? 40 : ((source[0] & 0x0f) * 4);
 		if (ip_length < 20 || ip_length + 8 > length || source[v6 ? 6 : 9] != 17 ||
@@ -99,12 +100,12 @@ class EchoPeer {
 	}
 
   public:
-	bool configure(ZT_Node* node, uint64_t network)
+	bool configure(ZT_Node *node, uint64_t network)
 	{
 		if (mac != 0) {
 			return true;
 		}
-		auto* config = ZT_Node_networkConfig(node, network);
+		auto *config = ZT_Node_networkConfig(node, network);
 		if (config && config->status == ZT_NETWORK_STATUS_OK) {
 			mac = config->mac;
 		}
@@ -113,9 +114,10 @@ class EchoPeer {
 		}
 		if (mac != 0) {
 			using ZeroTier::MulticastGroup;
-			for (const auto& address : { ipv4, ipv6, alternate4, alternate6 }) {
+			for (const auto &address : {ipv4, ipv6, alternate4, alternate6}) {
 				const auto group = MulticastGroup::deriveMulticastGroupForAddressResolution(address);
-				if (ZT_Node_multicastSubscribe(node, nullptr, network, group.mac().toInt(), group.adi()) != ZT_RESULT_OK) {
+				if (ZT_Node_multicastSubscribe(node, nullptr, network, group.mac().toInt(), group.adi()) !=
+					ZT_RESULT_OK) {
 					std::abort();
 				}
 			}
@@ -123,12 +125,12 @@ class EchoPeer {
 		return mac != 0;
 	}
 
-	void receive(uint64_t source, unsigned type, const void* data, unsigned length)
+	void receive(uint64_t source, unsigned type, const void *data, unsigned length)
 	{
 		if (mac == 0 || length == 0 || replies.size() >= 64) {
 			return;
 		}
-		const auto* bytes = static_cast<const uint8_t*>(data);
+		const auto *bytes = static_cast<const uint8_t *>(data);
 		std::vector<uint8_t> reply;
 		if (type == 0x0806) {
 			reply = arp_reply(bytes, length);
@@ -145,17 +147,18 @@ class EchoPeer {
 			}
 		}
 		if (!reply.empty()) {
-			replies.push_back({ source, type, std::move(reply) });
+			replies.push_back({source, type, std::move(reply)});
 		}
 	}
 
-	bool flush(ZT_Node* node, uint64_t network, int64_t now, int64_t* deadline)
+	bool flush(ZT_Node *node, uint64_t network, int64_t now, int64_t *deadline)
 	{
 		std::vector<Reply> outgoing;
 		outgoing.swap(replies);
-		for (const auto& reply : outgoing) {
-			const auto result = ZT_Node_processVirtualNetworkFrame(node, nullptr, now, network, mac, reply.destination,
-				reply.type, 0, reply.payload.data(), static_cast<unsigned>(reply.payload.size()), deadline);
+		for (const auto &reply : outgoing) {
+			const auto result = ZT_Node_processVirtualNetworkFrame(
+				node, nullptr, now, network, mac, reply.destination, reply.type, 0, reply.payload.data(),
+				static_cast<unsigned>(reply.payload.size()), deadline);
 			if (result != ZT_RESULT_OK && result != ZT_RESULT_OK_IGNORED) {
 				return false;
 			}

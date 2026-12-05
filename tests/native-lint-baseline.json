@@ -1,0 +1,110 @@
+[
+  {
+    "file": "node/AES.cpp",
+    "check": "clang-analyzer-core.uninitialized.Assign",
+    "context": [
+      "_aes.encrypt(_ctr, tmp);",
+      "for (unsigned int i = 0, j = _len - rem; i < rem; ++i) {",
+      "_out[j + i] ^= tmp[i];"
+    ]
+  },
+  {
+    "file": "node/AES.cpp",
+    "check": "clang-analyzer-core.uninitialized.Assign",
+    "context": [
+      "uint8_t* outblk = out + (totalLen - 16);",
+      "for (int i = 0; i < 16; ++i) {",
+      "outblk[i] ^= reinterpret_cast<uint8_t*>(keyStream)[i];"
+    ]
+  },
+  {
+    "file": "node/Bond.cpp",
+    "check": "clang-analyzer-core.NullDereference",
+    "context": [
+      "ZT_PeerRole role;",
+      "if (_peer) {",
+      "role = RR->topology->role(_peer->address());"
+    ]
+  },
+  {
+    "file": "node/Hashtable.hpp",
+    "check": "clang-analyzer-core.DivideZero",
+    "context": [
+      "while (b) {",
+      "_Bucket* const nb = b->next;",
+      "const unsigned long nidx = _hc(b->k) % nc;"
+    ]
+  },
+  {
+    "file": "node/InetAddress.cpp",
+    "check": "clang-analyzer-core.BitwiseShift",
+    "context": [
+      "const unsigned int bits = netmaskBits();",
+      "memcpy(nm, reinterpret_cast<struct sockaddr_in6*>(&r)->sin6_addr.s6_addr, 16);",
+      "nm[0] &= Utils::hton((uint64_t)((bits >= 64) ? 0xffffffffffffffffULL : (0xffffffffffffffffULL << (64 - bits))));"
+    ]
+  },
+  {
+    "file": "node/InetAddress.cpp",
+    "check": "clang-analyzer-core.BitwiseShift",
+    "context": [
+      "switch (r.ss_family) {",
+      "case AF_INET:",
+      "reinterpret_cast<struct sockaddr_in*>(&r)->sin_addr.s_addr &= Utils::hton((uint32_t)(0xffffffff << (32 - netmaskBits())));"
+    ]
+  },
+  {
+    "file": "node/InetAddress.cpp",
+    "check": "clang-analyzer-core.BitwiseShift",
+    "context": [
+      "switch (r.ss_family) {",
+      "case AF_INET:",
+      "reinterpret_cast<struct sockaddr_in*>(&r)->sin_addr.s_addr = Utils::hton((uint32_t)(0xffffffff << (32 - netmaskBits())));"
+    ]
+  },
+  {
+    "file": "node/InetAddress.hpp",
+    "check": "clang-analyzer-core.UndefinedBinaryOperatorResult",
+    "context": [
+      "inline bool isV4() const",
+      "{",
+      "return (ss_family == AF_INET);"
+    ]
+  },
+  {
+    "file": "node/InetAddress.hpp",
+    "check": "clang-analyzer-core.uninitialized.Branch",
+    "context": [
+      "// This is used in the protocol and must be the same as describe in places",
+      "// like VERB_HELLO in Packet.hpp.",
+      "switch (ss_family) {"
+    ]
+  },
+  {
+    "file": "node/InetAddress.hpp",
+    "check": "clang-analyzer-core.uninitialized.Branch",
+    "context": [
+      "inline unsigned int port() const",
+      "{",
+      "switch (ss_family) {"
+    ]
+  },
+  {
+    "file": "node/Path.hpp",
+    "check": "clang-analyzer-core.UndefinedBinaryOperatorResult",
+    "context": [
+      "static inline bool isAddressValidForPath(const InetAddress& a)",
+      "{",
+      "if ((a.ss_family == AF_INET) || (a.ss_family == AF_INET6)) {"
+    ]
+  },
+  {
+    "file": "node/Utils.hpp",
+    "check": "clang-analyzer-core.CallAndMessage",
+    "context": [
+      "return _load_be_bysize<I, sizeof(I)>::l(reinterpret_cast<const uint8_t*>(p));",
+      "#else",
+      "return ntoh(*reinterpret_cast<const I*>(p));"
+    ]
+  }
+]

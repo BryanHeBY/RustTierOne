@@ -733,7 +733,7 @@ bool IncomingPacket::_doRENDEZVOUS(const RuntimeEnvironment* RR, void* tPtr, con
 				const int64_t socket = _path->isStream() ? -1 : _path->localSocket();
 				if (RR->node->shouldUsePathForZeroTierTraffic(tPtr, with, socket, atAddr)) {
 					const uint64_t junk = RR->node->prng();
-					RR->node->putPacket(tPtr, socket, atAddr, &junk, 4, 2);	// send low-TTL junk packet to 'open' local NAT(s) and stateful firewalls
+					RR->node->putPacket(tPtr, socket, atAddr, &junk, 4, 2);	  // send low-TTL junk packet to 'open' local NAT(s) and stateful firewalls
 					rendezvousWith->attemptToContactAt(tPtr, socket, atAddr, RR->node->now(), false);
 				}
 			}

@@ -31,7 +31,7 @@
 #include <sys/types.h>
 #endif /* Windows or not */
 
-#if defined(_MSC_VER) && !defined(ZT_RUSTTIER_STATIC)
+#if defined(_MSC_VER) && ! defined(ZT_RUSTTIER_STATIC)
 #ifdef ZT_EXPORT
 #define ZT_SDK_API __declspec(dllexport)
 #else
@@ -2006,7 +2006,7 @@ typedef struct {
 	struct sockaddr_storage address;
 } ZT_RustTier_MoonEndpoint;
 
-#define ZT_RUSTTIER_MAX_MOON_ENDPOINTS 256
+#define ZT_RUSTTIER_MAX_MOON_ENDPOINTS	256
 #define ZT_RUSTTIER_FIRST_STREAM_SOCKET INT64_C(4611686018427387904)
 
 /** Replace the host's resolved Moon endpoint candidates. */
@@ -2062,8 +2062,8 @@ ZT_SDK_API enum ZT_ResultCode ZT_RustTier_verifyIdentitySignature(const ZT_RustT
 
 #define ZT_RUSTTIER_WORLD_KEY_SIZE 64
 #define ZT_RUSTTIER_WORLD_MAX_SIZE 8480
-#define ZT_RUSTTIER_WORLD_PLANET 1
-#define ZT_RUSTTIER_WORLD_MOON 127
+#define ZT_RUSTTIER_WORLD_PLANET   1
+#define ZT_RUSTTIER_WORLD_MOON	   127
 
 typedef struct {
 	uint8_t publicKey[ZT_RUSTTIER_WORLD_KEY_SIZE];
@@ -2143,11 +2143,11 @@ typedef struct {
 	const char* name;
 	const ZT_RustTier_BondLink* links;
 	unsigned int linkCount;
-	const float* quality;  /**< Eight ZeroTier link quality parameters, or NULL for defaults. */
+	const float* quality; /**< Eight ZeroTier link quality parameters, or NULL for defaults. */
 	uint32_t failoverInterval;
 	uint16_t upDelay;
 	uint16_t downDelay;
-	int packetsPerLink;  /**< -1 for the native default. */
+	int packetsPerLink; /**< -1 for the native default. */
 	uint8_t basePolicy;
 	uint8_t linkSelectMethod;
 	bool hasFailoverInterval;

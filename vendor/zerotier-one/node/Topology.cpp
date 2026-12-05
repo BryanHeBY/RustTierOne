@@ -244,9 +244,7 @@ void Topology::replaceMoonEndpoints(const ZT_RustTier_MoonEndpoint* endpoints, s
 bool Topology::hasMoonEndpoint(uint64_t world, const Address& root, const InetAddress& address, int64_t socket) const
 {
 	Mutex::Lock lock(_upstreams_m);
-	return _hasMoonRoot(world, root) && std::any_of(_moonEndpoints.begin(), _moonEndpoints.end(), [&](const MoonEndpoint& e) {
-		return e.world == world && e.root == root && e.address == address && e.socket == socket;
-	});
+	return _hasMoonRoot(world, root) && std::any_of(_moonEndpoints.begin(), _moonEndpoints.end(), [&](const MoonEndpoint& e) { return e.world == world && e.root == root && e.address == address && e.socket == socket; });
 }
 
 bool Topology::isProhibitedEndpoint(const Address& ztaddr, const InetAddress& ipaddr, int64_t socket) const

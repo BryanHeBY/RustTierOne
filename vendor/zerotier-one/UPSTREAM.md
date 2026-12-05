@@ -4,6 +4,8 @@ This directory contains selected files from ZeroTier One **1.16.2**, commit [`fc
 
 The [GitHub source archive for that commit](https://codeload.github.com/zerotier/ZeroTierOne/tar.gz/fc5c3ec22090b5b2a0f274e863651fe9ca489bf4) had SHA-256 `5f48e6a9492cc2a31f28f9f15e7fad5e1b4a82e95fe451464ff2b32d6bed9fa4` when imported. This snapshot contains the protocol engine, its C API, and the sources and build files needed for the Linux `core` target.
 
+The formatter uses the layout from that archive with the C++17 mode used to compile the core. Native CI applies it to RustTier's changes and analyzes the compiled core and C API with clang-tidy. [Native checks](../../docs/testing.md#native-formatting-and-static-analysis)
+
 [`tests/upstream-selftest.sh`](../../tests/upstream-selftest.sh) takes that archive, verifies its hash, and builds the upstream self-test against this snapshot by extracting the test source and two support headers. The test links the protocol objects directly.
 
 The Linux `core` target uses the selected compiler flags, archiver, and `ranlib` to build a position-independent archive for Cargo's target. It enables C++ exceptions and unwind tables for the core even when the Rust host's workspace disables them for its other C++ dependencies.

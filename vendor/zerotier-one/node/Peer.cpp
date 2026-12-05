@@ -242,8 +242,8 @@ void Peer::received(
 						}
 						break;
 					}
-					outp.append((uint8_t)0);   // flags
-					outp.append((uint16_t)0);   // extensions
+					outp.append((uint8_t)0);	// flags
+					outp.append((uint16_t)0);	// extensions
 					outp.append((uint8_t)(ipv4 ? 4 : 6));
 					outp.append((uint8_t)(ipSize + 2));
 					outp.append(address->rawIpData(), ipSize);
@@ -257,7 +257,7 @@ void Peer::received(
 				outp.setAt(ZT_PACKET_IDX_PAYLOAD, count);
 				outp.compress();
 				outp.armor(_key, true, false, aesKeysIfSupported(), _id);
-				Metrics::pkt_push_direct_paths_out++;   // attempt submitted to the path
+				Metrics::pkt_push_direct_paths_out++;	// attempt submitted to the path
 				path->send(RR, tPtr, outp.data(), outp.size(), now);
 			}
 			_nextDirectPathPushAddress = address == pathsToPush.end() ? 0 : (size_t)(address - pathsToPush.begin());
@@ -458,20 +458,14 @@ void Peer::introduce(void* const tPtr, const int64_t now, const SharedPtr<Peer>&
 size_t Peer::_helloMoonStart(int64_t socket, const InetAddress& endpoint, int64_t now, size_t count, size_t total)
 {
 	Mutex::Lock lock(_helloMoonLock);
-	_helloMoonCursors.erase(std::remove_if(_helloMoonCursors.begin(), _helloMoonCursors.end(), [now](const HelloMoonCursor& cursor) {
-		return (now - cursor.lastUse) > ZT_PEER_PATH_EXPIRATION;
-	}), _helloMoonCursors.end());
-	auto it = std::find_if(_helloMoonCursors.begin(), _helloMoonCursors.end(), [&](const HelloMoonCursor& cursor) {
-		return cursor.socket == socket && cursor.endpoint == endpoint;
-	});
+	_helloMoonCursors.erase(std::remove_if(_helloMoonCursors.begin(), _helloMoonCursors.end(), [now](const HelloMoonCursor& cursor) { return (now - cursor.lastUse) > ZT_PEER_PATH_EXPIRATION; }), _helloMoonCursors.end());
+	auto it = std::find_if(_helloMoonCursors.begin(), _helloMoonCursors.end(), [&](const HelloMoonCursor& cursor) { return cursor.socket == socket && cursor.endpoint == endpoint; });
 	if (it == _helloMoonCursors.end()) {
 		if (_helloMoonCursors.size() < 2 * ZT_MAX_PEER_NETWORK_PATHS) {
 			_helloMoonCursors.push_back({ socket, endpoint, now, 0, count });
 			return 0;
 		}
-		it = std::min_element(_helloMoonCursors.begin(), _helloMoonCursors.end(), [](const HelloMoonCursor& left, const HelloMoonCursor& right) {
-			return left.lastUse < right.lastUse;
-		});
+		it = std::min_element(_helloMoonCursors.begin(), _helloMoonCursors.end(), [](const HelloMoonCursor& left, const HelloMoonCursor& right) { return left.lastUse < right.lastUse; });
 		*it = { socket, endpoint, now, 0, 0 };
 	}
 	const size_t first = (it->sweepStart + it->covered) % total;

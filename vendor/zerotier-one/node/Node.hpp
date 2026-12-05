@@ -374,7 +374,6 @@ class Node : public NetworkController::Sender {
 
 	Mutex _backgroundTasksLock;
 
-
 	std::atomic<int64_t> _now;
 	int64_t _lastPingCheck;
 	int64_t _lastGratuitousPingCheck;

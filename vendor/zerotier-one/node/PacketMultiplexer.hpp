@@ -41,7 +41,8 @@ class PacketMultiplexer {
 
 	void setUpPostDecodeReceiveThreads(unsigned int concurrency, bool cpuPinningEnabled);
 
-	void putFrame(void* tPtr, const SharedPtr<Network>& network, const FrameAuthorization& authorization, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, unsigned int flowId);
+	void
+	putFrame(void* tPtr, const SharedPtr<Network>& network, const FrameAuthorization& authorization, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len, unsigned int flowId);
 
 	std::vector<BlockingQueue<PacketRecord*>*> _rxPacketQueues;
 

@@ -223,8 +223,7 @@ class Link {
 
 	static bool permitsIpFamily(uint8_t preference, const InetAddress& address)
 	{
-		return ! preference || preference == 46 || preference == 64
-			|| (preference == 4 && address.isV4()) || (preference == 6 && address.isV6());
+		return ! preference || preference == 46 || preference == 64 || (preference == 4 && address.isV4()) || (preference == 6 && address.isV6());
 	}
 
 	/**
@@ -549,7 +548,7 @@ class Bond {
 	/**
 	 * All currently active bonds.
 	 */
-	std::map<int64_t, SharedPtr<Bond> > _bonds;
+	std::map<int64_t, SharedPtr<Bond>> _bonds;
 
 	/**
 	 * Map of peers to custom bonding policies
@@ -559,17 +558,17 @@ class Bond {
 	/**
 	 * User-defined bonding policies (can be assigned to a peer)
 	 */
-	std::map<std::string, SharedPtr<Bond> > _bondPolicyTemplates;
+	std::map<std::string, SharedPtr<Bond>> _bondPolicyTemplates;
 
 	/**
 	 * Set of links defined for a given bonding policy
 	 */
-	std::map<std::string, std::vector<SharedPtr<Link> > > _linkDefinitions;
+	std::map<std::string, std::vector<SharedPtr<Link>>> _linkDefinitions;
 
 	/**
 	 * Set of link objects mapped to their physical interfaces
 	 */
-	std::map<std::string, std::map<std::string, SharedPtr<Link> > > _interfaceToLinkMap;
+	std::map<std::string, std::map<std::string, SharedPtr<Link>>> _interfaceToLinkMap;
 
 	struct NominatedPath;
 	struct Flow;
