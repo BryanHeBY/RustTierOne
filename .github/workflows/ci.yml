@@ -283,14 +283,17 @@ jobs:
       - name: Test the daemon, management and identity tools
         run: cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-idtool -p rusttier-desktop-ui --all-features
       - name: Validate a headless Windows service with the real CLI
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           cargo build --locked -p rusttier-daemon -p rusttier-cli --bins
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./tests/windows-service.ps1
       - name: Check the Windows daemon without optional protocol extensions
+        if: ${{ !cancelled() }}
         run: cargo check --locked -p rusttier-daemon -p rusttier-cli --no-default-features
       - name: Exercise identity files with the Windows executable
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           cargo build --locked -p rusttier-cli -p rusttier-idtool --bins
@@ -308,7 +311,9 @@ jobs:
           }
           & $idtool validate $public
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Prepare the signed Wintun driver and stock ZeroTier peer
+      - name: Download the signed Wintun driver
+        id: windows-wintun
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'wintun-0.14.1.zip'
@@ -320,13 +325,21 @@ jobs:
           $driverDir = Join-Path $env:RUNNER_TEMP 'wintun-driver'
           Expand-Archive $archive -DestinationPath $driverDir
           $dll = Join-Path $driverDir 'wintun/bin/amd64/wintun.dll'
+          "RUSTTIER_TEST_WINTUN_DLL=$dll" >> $env:GITHUB_ENV
+      - name: Build the stock ZeroTier peer
+        id: windows-peer
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
           $peer = Join-Path $env:RUNNER_TEMP 'rusttier-stock-peer.exe'
           ./tests/build-windows-peer.ps1 -Output $peer
-          "RUSTTIER_TEST_WINTUN_DLL=$dll" >> $env:GITHUB_ENV
           "RUSTTIER_TEST_ZT_PEER=$peer" >> $env:GITHUB_ENV
       - name: Exchange dual-stack packets over a real Wintun adapter
+        if: ${{ !cancelled() && steps.windows-wintun.outcome == 'success' && steps.windows-peer.outcome == 'success' }}
         run: cargo test --locked -p rusttier-windows --test wintun exchanges_dual_stack_udp -- --ignored --nocapture --test-threads=1
       - name: Install the signed TAP-Windows6 driver on the runner
+        id: windows-tap
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'OpenVPN-2.6.22-I001-amd64.msi'
@@ -342,10 +355,14 @@ jobs:
             throw "TAP driver installation exited with $($setup.ExitCode)"
           }
       - name: Exchange dual-stack Ethernet frames over a Windows TAP adapter
+        if: ${{ !cancelled() && steps.windows-tap.outcome == 'success' && steps.windows-peer.outcome == 'success' }}
         run: cargo test --locked -p rusttier-windows --test wintun exchanges_dual_stack_ethernet -- --ignored --nocapture --test-threads=1
       - name: Validate Windows default routes and DNS rule ownership
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p rusttier-windows --lib -- --include-ignored --test-threads=1
       - name: Build and test Windows x64 installers
+        id: windows-msi
+        if: ${{ !cancelled() && steps.windows-wintun.outcome == 'success' }}
         shell: pwsh
         run: |
           $wintunRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $env:RUSTTIER_TEST_WINTUN_DLL))
@@ -358,6 +375,7 @@ jobs:
           ./tests/windows-msi.ps1 -OriginalMsi "target/windows-package/RustTierOne-$version-x64.msi" -UpgradeMsi "target/windows-package/RustTierOne-$nextVersion-x64.msi"
           "RUSTTIER_WINDOWS_MSI=target/windows-package/RustTierOne-$version-x64.msi" >> $env:GITHUB_ENV
       - name: Upload the Windows x64 installer
+        if: ${{ !cancelled() && steps.windows-msi.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rusttier-one-windows-x64-msi

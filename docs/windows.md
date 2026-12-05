@@ -45,8 +45,14 @@ On Windows, run the packaging script with .NET 8 and the DLL and license from th
 .\packaging\windows\build.ps1 -WintunDll C:\wintun\bin\amd64\wintun.dll -WintunLicense C:\wintun\LICENSE.txt
 ```
 
-The MSI in `target/windows-package` installs the service, CLI, identity tool, Wintun, and native desktop app. It starts the service and adds Start Menu and login shortcuts for the tray. A silent service-only installation uses `msiexec /i RustTierOne-<version>-x64.msi ZTHEADLESS=Yes /qn`. This omits the desktop app and keeps Windows virtual interfaces enabled. Set `RUSTTIERADAPTER=tap` when the signed TAP-Windows6 driver is already installed. Upgrades and uninstallation preserve the node identity in the service state directory.
+The MSI in `target/windows-package` installs the service, CLI, identity tool, Wintun, and native desktop app. It starts the service and adds Start Menu and login shortcuts for the tray. For a silent service-only install, replace `0.1.0` with the version of the MSI you built or downloaded.
+
+```powershell
+msiexec /i "RustTierOne-0.1.0-x64.msi" ZTHEADLESS=Yes /qn
+```
+
+`ZTHEADLESS=Yes` omits the tray and keeps Windows virtual interfaces enabled. Set `RUSTTIERADAPTER=tap` when the signed TAP-Windows6 driver is already installed. Upgrades and uninstallation preserve the node identity in the service state directory.
 
 The Windows Actions job builds the MSI, installs it in service-only mode, upgrades it to the desktop installation, and verifies that uninstall removes the service while retaining its state. It attaches the built unsigned MSI to the workflow run.
 
-The Windows CI job tests the SDK and joins an isolated fixture network with signed configurations from a pristine ZeroTier One 1.16.2 core. The Wintun scenario checks direct and managed-route UDP traffic for both address families and confirms that leave removes the interface and its routes. The fixture source and commands are in [the test workflow](../.github/workflows/ci.yml).
+The Windows CI job tests the SDK and joins isolated fixture networks with signed configurations from a pristine ZeroTier One 1.16.2 core. The Wintun and TAP scenarios check dual-stack traffic and confirm that leaving removes managed interface state. The service test checks CLI discovery, stop and restart, identity retention, and multiple saved networks. The fixture source and commands are in [the test workflow](../.github/workflows/ci.yml).

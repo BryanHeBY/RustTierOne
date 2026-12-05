@@ -2,18 +2,19 @@
   <img src="docs/assets/rusttierone.svg" width="104" height="104" alt="RustTierOne icon">
 </p>
 <h1 align="center">RustTierOne</h1>
-<p align="center">A ZeroTier-compatible Linux client and embeddable Rust SDK.</p>
+<p align="center">A ZeroTier-compatible client for Linux and Windows, with an embeddable Rust SDK.</p>
 <p align="center"><a href="README.zh-CN.md">简体中文</a></p>
 
-RustTierOne combines a Tokio-based Rust host with the protocol core from [ZeroTier One 1.16.2](vendor/zerotier-one/UPSTREAM.md). Run it as a standalone client with Linux TAP interfaces, or embed it and supply your own transport, state storage, and packet I/O.
+RustTierOne combines a Tokio-based Rust host with the protocol core from [ZeroTier One 1.16.2](vendor/zerotier-one/UPSTREAM.md). Run it as a standalone client, or embed it and supply your own transport, state storage, and packet I/O.
 
 | Command | Purpose |
 | --- | --- |
-| `rusttier-one` | Runs the node, configures Linux TAP interfaces, and serves the local management API. |
+| `rusttier-one` | Runs the node, configures virtual network interfaces, and serves the local management API. |
 | `rusttier-cli` | Joins networks and manages a running node. It supports the familiar `info`, `listpeers`, and `listnetworks` commands. |
 | `rusttier-idtool` | Works with ZeroTier identities, signatures, and signed Moon and Planet definitions. |
+| `rusttier-desktop-ui` | Manages the Windows service from the system tray and opens SSO sign-in. |
 
-## Quick start
+## Quick start on Linux
 
 On Linux, install a Rust toolchain, a C++17 compiler, GNU make, and libclang. Creating TAP interfaces also requires access to `/dev/net/tun` (or the legacy `/dev/tun`) and `CAP_NET_ADMIN`.
 
@@ -43,6 +44,7 @@ For a private network, authorize the node address printed by `info` in the netwo
 ## Compatibility and scope
 
 - **Client.** The Linux daemon supports IPv4 and IPv6 overlay traffic, TAP, managed routes, Moon and Planet definitions, multipath bonding, TCP fallback, router port mapping, and controller-driven SSO. It can reuse an existing ZeroTier One state directory. [Linux daemon and migration](docs/daemon.md#state-directory-and-migration)
+- **Windows x64.** The MSI installs the Windows service, CLI, Wintun, and optional native tray. A signed TAP-Windows6 driver can provide Ethernet interfaces. [Windows installation and SDK](docs/windows.md)
 - **Controller.** The client uses an external ZeroTier-compatible controller for managed network membership and configuration. This build is client-only. [Architecture](docs/architecture.md#control-plane)
 - **Linux split DNS.** With `allowDNS=true`, the daemon applies per-link DNS settings through `systemd-resolved`. [Split DNS](docs/daemon.md#split-dns)
 - **Embedded use.** The Rust SDK offers asynchronous `NodeRuntime` and synchronous `Node` interfaces. Use `FramePort` for Ethernet or `IpPort` to attach to an existing TUN, including a host-owned device such as MeowZ's. [Embedding guide](docs/embedding.md)
@@ -52,7 +54,7 @@ For a private network, authorize the node address printed by `info` in the netwo
 | Guide | Covers |
 | --- | --- |
 | [Linux daemon and CLI](docs/daemon.md) | Configuration, CLI and HTTP API, routing, DNS, identity storage, and migration. |
-| [Windows Wintun client](docs/windows.md) | Windows x64 SDK and the foreground Wintun client. |
+| [Windows client and SDK](docs/windows.md) | MSI, service, desktop tray, CLI, Wintun, and TAP. |
 | [Apple SDK and utun client](docs/apple.md) | macOS ARM64 foreground client and iOS device and Simulator SDK builds. |
 | [Architecture](docs/architecture.md) | Data plane, control plane, and the Rust/native split. |
 | [Embedding](docs/embedding.md) | Host-owned UDP and storage, frame and IP ports, and shared TUN integration. |
