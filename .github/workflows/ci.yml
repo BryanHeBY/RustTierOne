@@ -304,29 +304,39 @@ jobs:
           llvm="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
           test -f "$llvm/libclang.dylib"
           echo "LIBCLANG_PATH=$llvm" >> "$GITHUB_ENV"
-      - name: Start the ARM64 iOS Simulator
-        run: |
-          devices=$(xcrun simctl list devices available -j)
-          device=$(jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.isAvailable and (.name | startswith("iPhone")))][0].udid // empty' <<< "$devices")
-          test -n "$device"
-          xcrun simctl boot "$device"
-          echo "RUSTTIER_IOS_SIMULATOR=$device" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER=xcrun simctl spawn $device" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ios-arm64
           cache-on-failure: true
           save-if: ${{ github.event_name == 'push' }}
-      - name: Compile and link the device SDK tests
-        run: cargo test --locked -p rusttier --lib --tests --all-features --target aarch64-apple-ios --no-run
-      - name: Compile and link the Simulator SDK tests
-        run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim --no-run
-      - name: Lint the iOS SDK
-        run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- -D warnings
-      - name: Wait for the ARM64 iOS Simulator
-        run: xcrun simctl bootstatus "$RUSTTIER_IOS_SIMULATOR" -b
+      - name: Compile and lint the iOS SDK while booting the Simulator
+        id: ios-build
+        run: |
+          devices=$(xcrun simctl list devices available -j)
+          device=$(jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.isAvailable and (.name | startswith("iPhone")))][0].udid // empty' <<< "$devices")
+          test -n "$device"
+          boot_log="$RUNNER_TEMP/rusttier-ios-boot.log"
+          (xcrun simctl boot "$device" && xcrun simctl bootstatus "$device" -b) > "$boot_log" 2>&1 &
+          boot_pid=$!
+          trap 'kill "$boot_pid" 2>/dev/null || true' EXIT
+
+          cargo test --locked -p rusttier --lib --tests --all-features --target aarch64-apple-ios --no-run
+          cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim --no-run
+          cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- -D warnings
+
+          if ! wait "$boot_pid"; then
+            trap - EXIT
+            cat "$boot_log" >&2
+            exit 1
+          fi
+          trap - EXIT
+          cat "$boot_log"
+          # Keep the runner's device ID out of the Rust cache's environment hash.
+          echo "device=$device" >> "$GITHUB_OUTPUT"
       - name: Run SDK tests inside the Simulator
         timeout-minutes: 8
+        env:
+          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: xcrun simctl spawn ${{ steps.ios-build.outputs.device }}
         run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- --include-ignored --nocapture --test-threads=1
 
   android:
