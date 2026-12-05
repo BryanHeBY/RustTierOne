@@ -1,6 +1,7 @@
 //! Run the pristine ZeroTier echo peer shared by desktop TUN tests.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -210,7 +211,20 @@ pub async fn echo(socket: &UdpSocket, target: SocketAddr) {
     let mut buffer = [0; 256];
     timeout(Duration::from_secs(20), async {
         loop {
-            socket.send_to(payload, target).await.unwrap();
+            match socket.send_to(payload, target).await {
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable
+                    ) =>
+                {
+                    // The kernel can update its route after the address can be bound.
+                    sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Err(error) => panic!("could not send an overlay echo to {target}: {error}"),
+            }
             if let Ok(result) =
                 timeout(Duration::from_millis(600), socket.recv_from(&mut buffer)).await
             {
