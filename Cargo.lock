@@ -2505,6 +2505,7 @@ dependencies = [
  "rusttier-i18n",
  "rusttier-idtool",
  "rusttier-linux",
+ "rusttier-macos",
  "rusttier-management-client",
  "rusttier-oidc",
  "rusttier-windows",

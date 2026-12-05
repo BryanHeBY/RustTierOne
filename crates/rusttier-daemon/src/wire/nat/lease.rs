@@ -331,7 +331,7 @@ mod tests {
             local: "10.0.0.2:9993".parse().unwrap(),
             #[cfg(target_os = "linux")]
             device: "lo".into(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "linux"))]
             index: 0,
             socket_id: 1,
         };

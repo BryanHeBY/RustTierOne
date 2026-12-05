@@ -12,7 +12,9 @@ pub fn default_state_dir() -> PathBuf {
     }
     #[cfg(windows)]
     return common_app_data().join("RustTierOne");
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return PathBuf::from("/Library/Application Support/RustTierOne");
+    #[cfg(not(any(windows, target_os = "macos")))]
     PathBuf::from("/var/lib/rusttier-one")
 }
 

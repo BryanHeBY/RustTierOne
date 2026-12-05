@@ -146,6 +146,15 @@ fn bind_egress(socket: &Socket, binding: &Binding, index: NonZeroU32) -> io::Res
     rusttier_windows::socket::bind_egress_interface(socket, binding.address, index)
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn bind_egress(socket: &Socket, binding: &Binding, index: NonZeroU32) -> io::Result<()> {
+    if binding.address.is_ipv4() {
+        socket.bind_device_by_index_v4(Some(index))
+    } else {
+        socket.bind_device_by_index_v6(Some(index))
+    }
+}
+
 pub(super) async fn read_socket(
     socket: Arc<UdpSocket>,
     id: i64,

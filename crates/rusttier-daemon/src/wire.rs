@@ -3,8 +3,8 @@
 mod datagram;
 #[cfg(target_os = "linux")]
 mod interfaces;
-#[cfg(windows)]
-#[path = "wire/windows_interfaces.rs"]
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "wire/poll_interfaces.rs"]
 mod interfaces;
 mod nat;
 mod ports;
@@ -368,7 +368,7 @@ impl Interfaces {
                 let index = route.if_index()?;
                 #[cfg(target_os = "linux")]
                 let preferred = route.pref_source();
-                #[cfg(windows)]
+                #[cfg(not(target_os = "linux"))]
                 let preferred = None;
                 let (site, socket_id) = bindings
                     .entries()
@@ -399,7 +399,7 @@ impl Interfaces {
                         local: SocketAddrV4::new(local, port),
                         #[cfg(target_os = "linux")]
                         device: site.name.clone(),
-                        #[cfg(windows)]
+                        #[cfg(not(target_os = "linux"))]
                         index,
                         socket_id,
                     },

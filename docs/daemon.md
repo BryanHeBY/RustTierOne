@@ -2,6 +2,12 @@
 
 Follow the [quick start](../README.md#quick-start-on-linux) for a new client. This guide covers Linux host configuration, migration from ZeroTier One, and the local API.
 
+## macOS development package
+
+The Apple Silicon CI job produces a development `.pkg` for macOS 13 and later. It installs the `org.rusttier.one` LaunchDaemon, the CLI, and the identity tool, and keeps node state under `/Library/Application Support/RustTierOne`. Run `sudo installer -pkg RustTierOne-0.1.0-arm64.pkg -target /` to install it. Use `sudo rusttier-cli status` for the node and `sudo rusttier-cli service status` for the LaunchDaemon.
+
+Run `sudo /Library/PrivilegedHelperTools/org.rusttier.one.uninstall` to remove the development package and its LaunchDaemon while preserving the local identity and network membership. The package can be built with `sh packaging/macos/build.sh target/release 0.1.0 target/macos-package/RustTierOne-0.1.0-arm64.pkg` after building the three executables on Apple Silicon.
+
 ## Starting and stopping the daemon
 
 The Linux executables are `rusttier-one`, `rusttier-cli`, and `rusttier-idtool`. The build also provides `rusttierd` and `rusttierctl` as compatibility aliases for existing scripts.

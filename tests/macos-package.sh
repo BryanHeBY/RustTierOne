@@ -1,0 +1,56 @@
+#!/bin/sh
+# Exercise the real launchd job and preserve the installed identity across upgrades.
+set -eu
+
+bin=$1
+work=$(mktemp -d)
+cli=/usr/local/bin/rusttier-cli
+uninstall=/Library/PrivilegedHelperTools/org.rusttier.one.uninstall
+state='/Library/Application Support/RustTierOne'
+cleanup() {
+    if [ -x "$uninstall" ]; then
+        sudo -n "$uninstall" || true
+    fi
+    rm -rf -- "$work"
+}
+
+# This test is only run on a disposable macOS CI worker.
+test ! -e "$cli"
+test ! -e "$uninstall"
+test ! -e "$state"
+trap cleanup EXIT
+
+await_node() {
+    attempts=0
+    until sudo -n "$cli" --json status >"$work/status.json"; do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 30 ]; then
+            sudo -n /bin/launchctl print system/org.rusttier.one >&2 || true
+            return 1
+        fi
+        sleep 1
+    done
+    jq -er '.address | select(test("^[0-9a-f]{10}$"))' "$work/status.json"
+}
+
+sh packaging/macos/build.sh "$bin" 0.1.0 "$work/first.pkg"
+sh packaging/macos/build.sh "$bin" 0.1.1 "$work/upgrade.pkg"
+sudo -n /usr/sbin/installer -pkg "$work/first.pkg" -target /
+node=$(await_node)
+sudo -n "$cli" --json service status | jq -e '.status == "running"'
+sudo -n "$cli" service restart
+test "$(await_node)" = "$node"
+sudo -n /usr/sbin/installer -pkg "$work/upgrade.pkg" -target /
+test "$(await_node)" = "$node"
+/usr/sbin/pkgutil --pkg-info-plist org.rusttier.one |
+    /usr/bin/plutil -extract pkg-version raw - | /usr/bin/grep -Fx '0.1.1'
+sudo -n "$cli" service stop
+sudo -n "$cli" --json service status | jq -e '.status == "stopped"'
+sudo -n "$cli" service start
+test "$(await_node)" = "$node"
+sudo -n "$uninstall"
+test ! -e "$cli"
+test ! -e "$uninstall"
+sudo -n test -s "$state/identity.secret"
+! /usr/sbin/pkgutil --pkg-info org.rusttier.one
+! /bin/launchctl print system/org.rusttier.one

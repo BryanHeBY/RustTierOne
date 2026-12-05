@@ -1,4 +1,4 @@
-//! Detect Windows interface and address changes without retaining obsolete bindings.
+//! Detect interface and address changes when no native event source is used.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -60,12 +60,18 @@ fn snapshot() -> io::Result<BTreeSet<AddressRecord>> {
                 .contains(InterfaceFlags::UP | InterfaceFlags::RUNNING)
         })
         .filter_map(|interface| {
+            #[cfg(windows)]
             let name = if interface.description.is_empty() {
                 interface.name
             } else {
                 interface.description
             };
-            Some((interface.index?, interface.address.ip_addr()?, name))
+            #[cfg(target_os = "macos")]
+            let name = interface.name;
+            let index = interface
+                .index
+                .or_else(|| getifaddrs::if_nametoindex(&name).ok())?;
+            Some((index, interface.address.ip_addr()?, name))
         })
         .collect())
 }

@@ -1,6 +1,6 @@
 //! Check for a live source and coordinate the installed service switch.
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::{error::Error, path::Path};
 
 #[cfg(windows)]
@@ -19,15 +19,29 @@ pub(super) fn source_running(source: &Path) -> Result<bool, Box<dyn Error>> {
     Ok(systemd_running || crate::lifecycle::migration_source_in_use(source)?)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+pub(super) fn source_running(source: &Path) -> Result<bool, Box<dyn Error>> {
+    let running = std::process::Command::new("/bin/launchctl")
+        .args(["print", "system/com.zerotier.one"])
+        .output()
+        .is_ok_and(|result| {
+            result.status.success()
+                && String::from_utf8_lossy(&result.stdout)
+                    .lines()
+                    .any(|line| line.trim() == "state = running")
+        });
+    Ok(running || crate::lifecycle::migration_source_in_use(source)?)
+}
+
+#[cfg(unix)]
 pub(super) fn can_activate() -> Result<bool, Box<dyn Error>> {
     Ok(false)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(super) struct Switch;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Switch {
     pub fn begin(_activate: bool) -> Result<Self, Box<dyn Error>> {
         Ok(Self)

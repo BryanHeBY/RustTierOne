@@ -1,4 +1,4 @@
-//! Daemon startup and process-level session supervision on Linux and Windows.
+//! Daemon startup and process-level session supervision on desktop platforms.
 
 #![warn(missing_docs)]
 
@@ -25,6 +25,9 @@ mod session;
 mod sso;
 #[cfg(target_os = "linux")]
 mod tap;
+#[cfg(target_os = "macos")]
+#[path = "tap/macos.rs"]
+mod tap;
 #[cfg(windows)]
 #[path = "tap/windows.rs"]
 mod tap;
@@ -42,7 +45,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use rusttier::{DirectoryStateStore, StateKey, StateStore};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
@@ -160,6 +163,8 @@ fn start(options: Options) -> Result<(), Box<dyn Error>> {
     let home = options.state_directory();
     #[cfg(target_os = "linux")]
     return start_linux(&options, &home);
+    #[cfg(target_os = "macos")]
+    return run_unix(&options, &home, &mut lifecycle::Startup);
     #[cfg(windows)]
     if options.service {
         Ok(lifecycle::start_service()?)
@@ -183,26 +188,35 @@ fn start_linux(options: &Options, home: &Path) -> Result<(), Box<dyn Error>> {
     let mut startup = lifecycle::Startup::new(options.background_child);
     let result = (|| -> Result<(), Box<dyn Error>> {
         privileges::configure(home, options.user.as_deref(), options.keep_user)?;
-        let runtime = process_runtime()?;
-        let result = runtime.block_on(async {
-            let mut interrupt = signal(SignalKind::interrupt())?;
-            let mut terminate = signal(SignalKind::terminate())?;
-            let mut quit = signal(SignalKind::quit())?;
-            let stop = async {
-                tokio::select! {
-                    _ = interrupt.recv() => {},
-                    _ = terminate.recv() => {},
-                    _ = quit.recv() => {},
-                }
-            };
-            run(options, home, &mut startup, stop).await
-        });
-        runtime.shutdown_background();
-        result
+        run_unix(options, home, &mut startup)
     })();
     if let Err(error) = &result {
         startup.failed(error.as_ref());
     }
+    result
+}
+
+#[cfg(unix)]
+fn run_unix(
+    options: &Options,
+    home: &Path,
+    startup: &mut lifecycle::Startup,
+) -> Result<(), Box<dyn Error>> {
+    let runtime = process_runtime()?;
+    let result = runtime.block_on(async {
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut quit = signal(SignalKind::quit())?;
+        let stop = async {
+            tokio::select! {
+                _ = interrupt.recv() => {},
+                _ = terminate.recv() => {},
+                _ = quit.recv() => {},
+            }
+        };
+        run(options, home, startup, stop).await
+    });
+    runtime.shutdown_background();
     result
 }
 

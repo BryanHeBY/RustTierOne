@@ -1,0 +1,13 @@
+#!/bin/sh
+# Register the new daemon after installer has replaced the payload.
+set -eu
+
+[ "$3" = "/" ] || exit 0
+label=system/org.rusttier.one
+plist=/Library/LaunchDaemons/org.rusttier.one.plist
+
+if /bin/launchctl print "$label" >/dev/null 2>&1; then
+    /bin/launchctl bootout "$label"
+fi
+/bin/launchctl enable "$label"
+/bin/launchctl bootstrap system "$plist"

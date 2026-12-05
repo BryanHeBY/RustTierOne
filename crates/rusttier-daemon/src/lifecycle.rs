@@ -17,6 +17,12 @@ mod linux;
 use linux::stock_process;
 #[cfg(target_os = "linux")]
 pub use linux::{Startup, close_inherited_descriptors, detach, ignore_diagnostic_signals};
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::Startup;
+#[cfg(target_os = "macos")]
+use macos::stock_process;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -89,7 +95,7 @@ impl<'a> RuntimeFiles<'a> {
     pub fn claim(home: &'a Path) -> io::Result<Self> {
         let owner = match stock_process(home)? {
             DiscoveryOwner::Stale => None,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             DiscoveryOwner::Active(pid) => Some(format!(
                 "ZeroTier One process {pid} is using {}",
                 home.display()
@@ -143,7 +149,7 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
 
 enum DiscoveryOwner {
     Stale,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     Active(u32),
     Unknown(u32),
 }

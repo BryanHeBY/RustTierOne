@@ -32,7 +32,7 @@ pub(super) struct Target {
     pub local: SocketAddrV4,
     #[cfg(target_os = "linux")]
     pub device: String,
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     pub index: u32,
     pub socket_id: i64,
 }

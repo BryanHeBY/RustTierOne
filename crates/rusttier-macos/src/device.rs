@@ -15,7 +15,8 @@ pub(crate) struct Adapter {
     manager: RouteManager,
     owned: BTreeSet<IpNet>,
     address_keys: BTreeSet<IpAddr>,
-    index: u32,
+    pub(crate) index: u32,
+    pub(crate) name: String,
 }
 
 pub(crate) enum Applied {
@@ -34,6 +35,7 @@ impl Adapter {
             .map_err(|error| io::Error::new(error.kind(), format!("create utun: {error}")))?;
         Ok(Self {
             index: device.if_index()?,
+            name: device.name()?,
             device,
             applied: ManagedIpPlan {
                 mtu,
@@ -113,6 +115,7 @@ impl Adapter {
         } else {
             after_direct
         };
+        let expected_routes = confirmed.managed.len();
         self.applied.routes = confirmed
             .managed
             .into_iter()
@@ -133,7 +136,7 @@ impl Adapter {
             .sort_by_key(|route| std::cmp::Reverse(route.target.prefix_len()));
         let all_routes = prefixes.into_iter().all(|target| actual.contains(&target));
         let complete = all_routes
-            && self.applied.routes.len() == plan.installation_routes().len()
+            && self.applied.routes.len() == expected_routes
             && addresses_complete
             && mtu.is_ok();
         Ok(if complete {
@@ -244,7 +247,7 @@ struct InterfaceRoutes {
 
 impl InterfaceRoutes {
     fn from_plan(plan: &ManagedIpPlan, addresses: &[IpNet]) -> Self {
-        let managed = plan.installation_routes_for(addresses);
+        let managed = installation_routes(plan, addresses);
         let direct = addresses
             .iter()
             .filter(|prefix| prefix.addr().is_ipv4() && prefix.prefix_len() < 32)
@@ -266,6 +269,26 @@ impl InterfaceRoutes {
             .chain(self.managed.iter().map(|route| route.target))
             .collect()
     }
+}
+
+fn installation_routes(plan: &ManagedIpPlan, addresses: &[IpNet]) -> Vec<rusttier::ManagedIpRoute> {
+    let mut routes = plan.installation_routes_for(addresses);
+    // Longer prefixes can take precedence without replacing the physical
+    // defaults that sockets pinned with IP_BOUND_IF still need.
+    let defaults: Vec<_> = routes
+        .extract_if(.., |route| route.target.prefix_len() == 0)
+        .collect();
+    for default in defaults {
+        let halves = default.target.subnets(1).expect("split a default prefix");
+        for target in halves {
+            if !routes.iter().any(|route| route.target == target)
+                && !addresses.iter().any(|address| address.trunc() == target)
+            {
+                routes.push(rusttier::ManagedIpRoute { target, ..default });
+            }
+        }
+    }
+    routes
 }
 
 fn on_link_prefix(row: &Route, index: u32) -> Option<IpNet> {
@@ -290,4 +313,43 @@ fn gateway_is_on_link(
         || direct
             .iter()
             .any(|prefix| prefix.contains(&gateway) && rows.contains(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusttier::ManagedIpRoute;
+
+    #[test]
+    fn defaults_keep_both_physical_defaults_and_explicit_overlay_routes() {
+        let prefixes = [
+            "10.1.0.1/24".parse().unwrap(),
+            "fd00::1/64".parse().unwrap(),
+        ];
+        let route = |target: &str, gateway: &str| ManagedIpRoute {
+            target: target.parse().unwrap(),
+            gateway: Some(gateway.parse().unwrap()),
+            metric: 1,
+        };
+        let explicit = route("128.0.0.0/1", "10.1.0.3");
+        let plan = ManagedIpPlan {
+            mtu: 1400,
+            addresses: prefixes.to_vec(),
+            routes: vec![
+                explicit,
+                route("0.0.0.0/0", "10.1.0.2"),
+                route("::/0", "fd00::2"),
+            ],
+        };
+        let routes = installation_routes(&plan, &prefixes);
+        assert_eq!(
+            routes,
+            [
+                explicit,
+                route("0.0.0.0/1", "10.1.0.2"),
+                route("::/1", "fd00::2"),
+                route("8000::/1", "fd00::2"),
+            ]
+        );
+    }
 }

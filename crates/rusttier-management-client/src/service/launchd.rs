@@ -88,7 +88,9 @@ fn query(service: &str) -> io::Result<Option<Status>> {
 
 fn start(service: &str, current: Option<Status>) -> io::Result<()> {
     if current.is_none() {
-        succeeded(launchctl(&["bootstrap", "system", PLIST])?)?;
+        // RunAtLoad schedules the fresh job when it is registered.
+        succeeded(launchctl(&["bootstrap", "system", PLIST])?)
+    } else {
+        succeeded(launchctl(&["kickstart", service])?)
     }
-    succeeded(launchctl(&["kickstart", service])?)
 }

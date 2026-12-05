@@ -110,7 +110,7 @@ jobs:
   macos:
     name: macOS ARM64
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
@@ -137,6 +137,7 @@ jobs:
         run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
       - name: Lint and build the utun client
         run: |
+          cargo test --locked -p rusttier-macos --lib
           cargo clippy --locked -p rusttier-macos --all-targets -- -D warnings
           cargo build --locked -p rusttier-macos --example utun-client
       - name: Run native self-tests and build the pristine ZeroTier peer
@@ -160,6 +161,23 @@ jobs:
             'select(.reason == "compiler-artifact" and .target.name == "utun" and .executable != null) | .executable')
           test -x "$test_binary"
           sudo -n env "RUSTTIER_TEST_ZT_PEER=$RUSTTIER_TEST_ZT_PEER" "$test_binary" --ignored --nocapture --test-threads=1
+      - name: Check the daemon and CLI
+        run: |
+          cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client --all-features
+          cargo clippy --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client --all-targets --all-features -- -D warnings
+      - name: Build and verify the development package
+        run: |
+          cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool
+          sh tests/macos-package.sh target/release
+          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+          sh packaging/macos/build.sh target/release "$version" \
+            "target/macos-package/RustTierOne-$version-arm64.pkg"
+      - name: Upload macOS ARM64 development package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rusttier-one-macos-arm64-pkg
+          path: target/macos-package/*.pkg
+          if-no-files-found: error
 
   ios:
     name: iOS ARM64 and Simulator

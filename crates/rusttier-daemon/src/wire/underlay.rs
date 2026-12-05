@@ -212,6 +212,8 @@ impl Underlay {
                 let ip = interface.address.ip_addr()?;
                 #[cfg(target_os = "linux")]
                 let name = interface.name.split(':').next()?;
+                #[cfg(target_os = "macos")]
+                let name = interface.name.as_str();
                 #[cfg(windows)]
                 let name = if interface.description.is_empty() {
                     &interface.name
@@ -247,6 +249,11 @@ impl Underlay {
                         automatic && interface.flags.contains(InterfaceFlags::BROADCAST),
                     )
                 };
+                #[cfg(target_os = "macos")]
+                let (ready, automatic) = (
+                    !name.starts_with("utun") && interface.flags.contains(InterfaceFlags::RUNNING),
+                    interface.flags.contains(InterfaceFlags::BROADCAST),
+                );
                 if !interface.flags.contains(InterfaceFlags::UP)
                     || !ready
                     || self.taps.contains_interface(index)

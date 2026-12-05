@@ -84,7 +84,7 @@ impl NetworkPolicy {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn allowed_prefixes(&self) -> &[IpNet] {
         &self.whitelist
     }

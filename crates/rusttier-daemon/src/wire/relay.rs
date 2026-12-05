@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rusttier::{OutgoingPacket, is_global_underlay_address};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
@@ -333,6 +333,13 @@ pub(super) async fn connect(
                 };
                 #[cfg(target_os = "linux")]
                 SockRef::from(&socket).bind_device(Some(binding.name.as_bytes()))?;
+                #[cfg(target_os = "macos")]
+                super::datagram::bind_egress(
+                    &SockRef::from(&socket),
+                    &binding,
+                    std::num::NonZeroU32::new(binding.index)
+                        .ok_or(io::ErrorKind::AddrNotAvailable)?,
+                )?;
                 #[cfg(windows)]
                 rusttier_windows::socket::bind_egress_interface(
                     &socket,

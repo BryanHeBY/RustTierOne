@@ -7,8 +7,10 @@ mod device;
 
 use std::io;
 
-use rusttier::{IpPort, ManagedIpPlan, ManagedIpSchedule};
+use ipnet::IpNet;
+use rusttier::{IpPort, ManagedIpPlan, ManagedIpSchedule, NetworkConfig};
 use tokio::select;
+use tokio::sync::watch;
 
 use device::{Adapter, Applied};
 
@@ -19,7 +21,100 @@ use device::{Adapter, Applied};
 /// Controller default routes are excluded to preserve the underlay. Open the
 /// port with `NodeHandle::ip_port_with_local_addresses` and an empty address list
 /// so it can start answering neighbors only after utun accepts the addresses.
-pub async fn serve_tun(mut port: IpPort, allow_global: bool) -> io::Result<()> {
+pub async fn serve_tun(port: IpPort, allow_global: bool) -> io::Result<()> {
+    let (_policy, changes) = watch::channel(TunPolicy {
+        allow_global,
+        ..TunPolicy::default()
+    });
+    let (status, _) = watch::channel(None);
+    serve_managed_tun(port, changes, status).await
+}
+
+/// Managed address and route permissions for an utun network.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TunPolicy {
+    /// Allow the controller to configure overlay addresses and routes.
+    pub allow_managed: bool,
+    /// Admit globally scoped addresses and destinations.
+    pub allow_global: bool,
+    /// Admit controller default routes when the physical sockets are pinned.
+    pub allow_default: bool,
+    /// Restrict controller addresses and routes to these prefixes when nonempty.
+    pub allowed_prefixes: Vec<IpNet>,
+}
+
+impl Default for TunPolicy {
+    fn default() -> Self {
+        Self {
+            allow_managed: true,
+            allow_global: false,
+            allow_default: false,
+            allowed_prefixes: Vec::new(),
+        }
+    }
+}
+
+impl TunPolicy {
+    fn plan(&self, config: &NetworkConfig) -> Option<ManagedIpPlan> {
+        if config.status != rusttier::NetworkStatus::Ok {
+            return None;
+        }
+        let mtu = u16::try_from(config.mtu).ok()?;
+        let mut plan = self
+            .allow_managed
+            .then(|| {
+                ManagedIpPlan::from_config_with_default_routes(
+                    config,
+                    self.allow_global,
+                    self.allow_default,
+                )
+            })
+            .flatten()
+            .unwrap_or_else(|| ManagedIpPlan {
+                mtu,
+                addresses: Vec::new(),
+                routes: Vec::new(),
+            });
+        if !self.allowed_prefixes.is_empty() {
+            let permits =
+                |prefix: &IpNet| self.allowed_prefixes.iter().any(|net| net.contains(prefix));
+            plan.addresses.retain(permits);
+            plan.routes.retain(|route| permits(&route.target));
+        }
+        Some(plan)
+    }
+}
+
+/// The kernel interface and addresses currently available to the host.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InterfaceState {
+    /// System-assigned interface name.
+    pub name: String,
+    /// System-assigned interface index.
+    pub index: u32,
+    /// Addresses confirmed by the kernel.
+    pub addresses: Vec<IpNet>,
+}
+
+/// Serve an authorized IP port with live policy changes and interface status.
+///
+/// Callers must explicitly permit default routes and pin the physical
+/// transport to underlay interfaces before doing so.
+pub async fn serve_managed_tun(
+    port: IpPort,
+    policy: watch::Receiver<TunPolicy>,
+    status: watch::Sender<Option<InterfaceState>>,
+) -> io::Result<()> {
+    let result = drive_tun(port, policy, &status).await;
+    status.send_replace(None);
+    result
+}
+
+async fn drive_tun(
+    mut port: IpPort,
+    mut policy: watch::Receiver<TunPolicy>,
+    status: &watch::Sender<Option<InterfaceState>>,
+) -> io::Result<()> {
     port.set_local_addresses(Some(Vec::new())).await?;
     let mut config = port.configuration();
     let sender = port.sender();
@@ -28,10 +123,11 @@ pub async fn serve_tun(mut port: IpPort, allow_global: bool) -> io::Result<()> {
     let mut published = Vec::new();
     let mut buffer = vec![0; u16::MAX as usize];
     loop {
+        let policy_now = policy.borrow_and_update().clone();
         let plan = config
             .borrow_and_update()
             .as_ref()
-            .and_then(|config| ManagedIpPlan::from_config(config, allow_global));
+            .and_then(|config| policy_now.plan(config));
         if schedule.should_apply(&plan) {
             let desired_addresses = plan
                 .as_ref()
@@ -69,12 +165,12 @@ pub async fn serve_tun(mut port: IpPort, allow_global: bool) -> io::Result<()> {
                 // A superseding configuration gets the next pass. Never
                 // publish addresses produced for a revoked watch revision.
                 match config.has_changed() {
-                    Ok(true) => {
+                    Ok(changed) if changed || policy.has_changed().unwrap_or(false) => {
                         schedule.retry_now();
                         continue;
                     }
                     Err(_) => return Ok(()),
-                    Ok(false) => {}
+                    Ok(_) => {}
                 }
                 if matches!(result, Applied::Retire) {
                     let replacement = match Adapter::open(plan.mtu) {
@@ -94,6 +190,7 @@ pub async fn serve_tun(mut port: IpPort, allow_global: bool) -> io::Result<()> {
                         return Err(error);
                     }
                     published.clear();
+                    status.send_replace(None);
                     drop(active.replace(replacement));
                     schedule.retry_now();
                     continue;
@@ -115,19 +212,38 @@ pub async fn serve_tun(mut port: IpPort, allow_global: bool) -> io::Result<()> {
                     }
                     published = installed;
                 }
+                let current = InterfaceState {
+                    name: adapter.name.clone(),
+                    index: adapter.index,
+                    addresses: adapter.applied.addresses.clone(),
+                };
+                status.send_if_modified(|previous| {
+                    if previous.as_ref() == Some(&current) {
+                        return false;
+                    }
+                    *previous = Some(current);
+                    true
+                });
             } else {
                 drop(active.take());
+                status.send_replace(None);
             }
         }
         let Some(adapter) = &active else {
-            if config.changed().await.is_err() {
-                return Ok(());
+            select! {
+                changed = config.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(()) = policy.changed() => {},
             }
             continue;
         };
         loop {
             select! {
                 () = schedule.due() => break,
+                Ok(()) = policy.changed() => break,
                 changed = config.changed() => {
                     if changed.is_err() {
                         return Ok(());

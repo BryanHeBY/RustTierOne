@@ -99,7 +99,7 @@ pub(super) async fn run(
     } else {
         axum::Router::new()
     };
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     if settings.enable_web_server {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -151,7 +151,7 @@ pub(super) async fn run(
     } else {
         tap::TapStates::new(home, settings.managed_route_protocol)
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let taps = tap::TapStates::default();
     let underlay = wire::Underlay::new(live.underlay, taps.clone());
     let BoundService {
@@ -275,6 +275,9 @@ pub(super) async fn run(
             .handle()
             .spawn(tap::run(runtime.handle(), taps, policies, workers.queues))
     });
+    #[cfg(target_os = "macos")]
+    let tap_task =
+        (!options.headless).then(|| tokio::spawn(tap::run(runtime.handle(), taps, policies)));
     #[cfg(windows)]
     let (stop_adapters, tap_task) = match windows_adapter {
         Some(backend) => {
@@ -323,7 +326,7 @@ pub(super) async fn run(
     }
     let _ = stop_metrics.send(());
     let _ = metrics_task.await;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Some(task) = tap_task {
         task.abort();
         let _ = task.await;

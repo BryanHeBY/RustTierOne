@@ -16,6 +16,10 @@ pub(super) async fn nat_pmp_socket(target: &Target) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     #[cfg(target_os = "linux")]
     socket.bind_device(Some(target.device.as_bytes()))?;
+    #[cfg(target_os = "macos")]
+    socket.bind_device_by_index_v4(Some(
+        std::num::NonZeroU32::new(target.index).ok_or(io::ErrorKind::AddrNotAvailable)?,
+    ))?;
     #[cfg(windows)]
     rusttier_windows::socket::bind_egress_interface(
         &socket,
