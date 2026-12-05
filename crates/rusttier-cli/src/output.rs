@@ -92,7 +92,12 @@ pub(super) fn write_response(
         out.write_all(body)?;
         return Ok(());
     }
-    let response = serde_json::from_slice(body)?;
+    let mut response: Value = serde_json::from_slice(body)?;
+    if json {
+        // The upstream CLI sorts object keys. Cargo may enable preserve_order
+        // through other workspace binaries, so enforce the order at this boundary.
+        response.sort_all_objects();
+    }
     match command {
         Command::Get { id, property } => {
             network::print_property(out, &response, &id, &property, extended_json)
@@ -197,6 +202,23 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn upstream_json_sorts_nested_objects_and_preserves_array_order() {
+        let mut out = Vec::new();
+        write_response(
+            &mut out,
+            Command::ListNetworks,
+            true,
+            false,
+            br#"[{"z":1,"a":2,"inner":{"z":3,"a":[2,1]}}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "[\n {\n  \"a\": 2,\n  \"inner\": {\n   \"a\": [\n    2,\n    1\n   ],\n   \"z\": 3\n  },\n  \"z\": 1\n }\n]\n"
+        );
+    }
 
     #[test]
     fn preserves_network_data_in_json_and_sanitizes_terminal_rows() {
