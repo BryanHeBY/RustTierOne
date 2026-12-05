@@ -1,4 +1,4 @@
-//! Reconcile Wintun route ownership by the kernel's prefix and next-hop key.
+//! Reconcile Windows virtual adapter routes by the kernel's prefix and next-hop key.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

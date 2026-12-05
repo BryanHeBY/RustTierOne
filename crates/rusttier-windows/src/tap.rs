@@ -18,7 +18,8 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC};
 
-use crate::{Adapter, InterfaceState, PublishedInterface, TunPolicy};
+use crate::device::Adapter;
+use crate::{InterfaceState, PublishedInterface, TunPolicy};
 
 /// Forward raw Ethernet frames with a signed TAP-Windows6 driver installed.
 /// Closing the configuration or policy retires the adapter and its host routes.
@@ -110,12 +111,7 @@ pub async fn serve_ethernet_tap(
                     write.extend_from_slice(&frame.ethernet_header());
                     write.extend_from_slice(&frame.payload);
                     if packet.is_authorized() {
-                        match adapter.device.try_send(&write) {
-                            Ok(size) if size == write.len() => {},
-                            Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {},
-                            Err(error) => return Err(error),
-                        }
+                        adapter.write_packet(&write)?;
                     }
                 }
             }

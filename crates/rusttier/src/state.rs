@@ -1,6 +1,5 @@
 //! Define persistent node state and its lock-protected, atomic directory implementation.
 
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -9,8 +8,12 @@ use std::time::SystemTime;
 
 use rusttier_sys as ffi;
 
+mod aliases;
 pub(crate) mod directory_watch;
-use directory_watch::{StateDirectoryWatch, is_state_alias};
+#[doc(hidden)]
+pub mod files;
+
+use aliases::StateAliases;
 
 #[cfg(unix)]
 #[path = "state/unix.rs"]
@@ -19,87 +22,9 @@ mod platform;
 #[path = "state/windows.rs"]
 mod platform;
 use platform::{
-    DirectoryVersion, create_directory, directory_version, open_lock, open_state,
-    restrict_identity, same_record, sync_directory, temporary_state,
+    create_directory, open_lock, open_state, restrict_identity, same_record, sync_directory,
+    temporary_state,
 };
-
-/// File operations shared by the state store and the RustTier executables.
-#[doc(hidden)]
-pub mod files {
-    use std::fs::File;
-    use std::io::{self, Write};
-    use std::path::Path;
-
-    pub use super::platform::FileVersion;
-
-    /// Open a state file for reading without following its final link.
-    /// Enable `restrict` if the caller will tighten the open file's permissions.
-    pub fn open_nofollow(path: &Path, restrict: bool) -> io::Result<File> {
-        super::platform::open_nofollow(path, restrict)
-    }
-
-    /// Stage and flush data in a temporary file with private permissions.
-    pub fn stage_private(directory: &Path, data: &[u8]) -> io::Result<tempfile::NamedTempFile> {
-        let mut file = super::temporary_state(directory, true)?;
-        file.write_all(data)?;
-        file.as_file().sync_all()?;
-        Ok(file)
-    }
-
-    /// Flush a directory entry after publication where the platform permits it.
-    pub fn sync_directory(directory: &Path) -> io::Result<()> {
-        super::sync_directory(directory)
-    }
-
-    /// Create a private state directory and any missing parents.
-    pub fn ensure_directory(directory: &Path) -> io::Result<()> {
-        super::create_private_directory(directory)
-    }
-
-    /// Restrict an open secret file to the owner using the platform's permissions.
-    pub fn restrict_private(file: &File) -> io::Result<()> {
-        super::restrict_identity(file, &file.metadata()?)
-    }
-
-    /// Permit elevated local administrators to read service discovery or credentials.
-    #[cfg(windows)]
-    pub fn restrict_management(file: &File) -> io::Result<()> {
-        super::platform::restrict_management(file)
-    }
-
-    /// Permit authenticated users to read the service address without granting credential access.
-    #[cfg(windows)]
-    pub fn restrict_discovery(file: &File) -> io::Result<()> {
-        super::platform::restrict_discovery(file)
-    }
-
-    /// Check whether two paths name the same directory entry without following links.
-    pub fn same_record(canonical: &Path, alternate: &Path) -> io::Result<bool> {
-        super::same_record(canonical, alternate)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use std::fs;
-
-        #[test]
-        fn distinguishes_replacements_from_an_unchanged_file() {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("config");
-            assert!(FileVersion::read(directory.path()).unwrap().is_some());
-            assert!(FileVersion::read(&path).unwrap().is_none());
-            fs::write(&path, b"old").unwrap();
-            let version = FileVersion::read(&path).unwrap();
-            assert!(version == FileVersion::read(&path).unwrap());
-            stage_private(directory.path(), b"new")
-                .unwrap()
-                .persist(&path)
-                .unwrap();
-            assert!(version != FileVersion::read(&path).unwrap());
-        }
-    }
-}
 
 /// State objects handled by the host, independent of their storage backend.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -169,13 +94,7 @@ pub struct DirectoryStateStore {
     root: PathBuf,
     _lock: File,
     peer_cache: Arc<Mutex<()>>,
-    aliases: Arc<Mutex<HashMap<PathBuf, AliasIndex>>>,
-}
-
-struct AliasIndex {
-    version: DirectoryVersion,
-    paths: HashMap<String, Vec<PathBuf>>,
-    watch: Option<StateDirectoryWatch>,
+    aliases: Arc<StateAliases>,
 }
 
 impl DirectoryStateStore {
@@ -383,81 +302,10 @@ impl DirectoryStateStore {
     ) -> io::Result<Vec<PathBuf>> {
         match key {
             StateKey::Peer(id) => Ok(vec![self.root.join("peers.d").join(format!("{id:010x}"))]),
-            StateKey::Network(_) => self.case_aliases(canonical, ".conf", refresh),
-            StateKey::Moon(_) => self.case_aliases(canonical, ".moon", refresh),
+            StateKey::Network(_) => self.aliases.find(canonical, ".conf", refresh),
+            StateKey::Moon(_) => self.aliases.find(canonical, ".moon", refresh),
             _ => Ok(Vec::new()),
         }
-    }
-
-    fn case_aliases(
-        &self,
-        canonical: &Path,
-        suffix: &str,
-        refresh: bool,
-    ) -> io::Result<Vec<PathBuf>> {
-        let directory = canonical.parent().expect("state path has a parent");
-        let mut aliases = self
-            .aliases
-            .lock()
-            .map_err(|_| io::Error::other("state alias index lock poisoned"))?;
-        let metadata = match fs::metadata(directory) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                aliases.remove(directory);
-                return Ok(Vec::new());
-            }
-            Err(error) => return Err(error),
-        };
-        let version = directory_version(&metadata);
-        let changed = aliases.get_mut(directory).is_none_or(|index| {
-            if let Some(watch) = &mut index.watch {
-                !watch.watches(directory)
-                    || watch
-                        .changed(|name| is_state_alias(name, suffix.as_bytes()))
-                        .unwrap_or(true)
-            } else {
-                index.version != version
-            }
-        });
-        if refresh || changed {
-            let watch = StateDirectoryWatch::new(directory).ok();
-            let mut paths = HashMap::<String, Vec<PathBuf>>::new();
-            for entry in fs::read_dir(directory)? {
-                let entry = entry?;
-                let filename = entry.file_name();
-                if let Some(name) = filename.to_str()
-                    && is_state_alias(name.as_bytes(), suffix.as_bytes())
-                {
-                    let kind = entry.file_type()?;
-                    if kind.is_file() || kind.is_symlink() {
-                        paths
-                            .entry(name.to_ascii_lowercase())
-                            .or_default()
-                            .push(entry.path());
-                    }
-                }
-            }
-            for paths in paths.values_mut() {
-                paths.sort_unstable();
-            }
-            aliases.insert(
-                directory.to_owned(),
-                AliasIndex {
-                    version,
-                    paths,
-                    watch,
-                },
-            );
-        }
-        let name = canonical
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("ASCII state file name");
-        Ok(aliases[directory]
-            .paths
-            .get(name)
-            .cloned()
-            .unwrap_or_default())
     }
 
     fn remove_alternates(

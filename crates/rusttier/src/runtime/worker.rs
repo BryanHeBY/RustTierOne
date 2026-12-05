@@ -4,7 +4,7 @@
 //! queued transmit futures are polled independently so a blocked send cannot
 //! prevent membership changes or shutdown.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -20,6 +20,7 @@ use crate::{
     UserMessage, WirePacket, WireTransport,
 };
 
+use super::multicast::MulticastSubscriptions;
 use super::port::{PortChannels, PortRegistry, PortToken};
 use super::{OwnedFrame, RuntimeError, RuntimeEvent, RuntimeReady};
 
@@ -85,33 +86,9 @@ pub(super) enum Command {
     },
 }
 
-type MulticastGroup = ([u8; 6], u32);
-
-#[derive(Default)]
-struct MulticastOwners {
-    application: BTreeSet<MulticastGroup>,
-    port: BTreeSet<MulticastGroup>,
-}
-
-impl MulticastOwners {
-    fn owned_mut(&mut self, port_scoped: bool) -> &mut BTreeSet<MulticastGroup> {
-        if port_scoped {
-            &mut self.port
-        } else {
-            &mut self.application
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.application.is_empty() && self.port.is_empty()
-    }
-}
-
-type MulticastOwnersByNetwork = HashMap<u64, MulticastOwners>;
-
 #[derive(Default)]
 struct RuntimeState {
-    multicast: MulticastOwnersByNetwork,
+    multicast: MulticastSubscriptions,
     #[cfg(feature = "peer-display-names")]
     names: crate::peer_display_names::PeerNames,
 }
@@ -321,7 +298,7 @@ async fn drive(
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad wire packet length"))?;
                 node.receive_wire(clock.now()?, packet.socket, packet.remote, payload, &mut deadline)?;
             }
-            _ = retired_ports.notified() => reap_closed_ports(&mut node, &ports, &mut state.multicast)?,
+            _ = retired_ports.notified() => state.multicast.release_ports(&mut node, ports.reap_closed())?,
             _ = tokio::time::sleep(delay) => {}
         }
     }
@@ -420,7 +397,7 @@ fn handle_command(
                 // membership and left without issuing a destroy callback.
                 ports.close(network);
                 memberships.send_if_modified(|members| members.remove(&network));
-                multicast.remove(&network);
+                multicast.forget_network(network);
             }
             let _ = reply.send(result.map_err(Into::into));
         }
@@ -479,7 +456,7 @@ fn handle_command(
             let _ = reply.send(node.deorbit(world).map_err(Into::into));
         }
         Command::OpenPort(network, reply) => {
-            reap_closed_ports(node, ports, multicast)?;
+            multicast.release_ports(node, ports.reap_closed())?;
             let _ = reply.send(ports.open(network, node.network(network), retired_ports.clone()));
         }
         Command::Multicast(network, token, mac, adi, subscribe, reply) => {
@@ -489,15 +466,9 @@ fn handle_command(
             {
                 Err(RuntimeError::PortClosed(network))
             } else {
-                update_multicast(
-                    node,
-                    multicast,
-                    network,
-                    token.is_some(),
-                    (mac, adi),
-                    subscribe,
-                )
-                .map_err(Into::into)
+                multicast
+                    .update(node, network, token.is_some(), (mac, adi), subscribe)
+                    .map_err(Into::into)
             };
             let _ = reply.send(result);
         }
@@ -525,60 +496,6 @@ fn handle_command(
     }
     if node.halted() {
         return Err(Error::Halted.into());
-    }
-    Ok(())
-}
-
-fn update_multicast(
-    node: &mut Node<impl StateStore>,
-    multicast: &mut MulticastOwnersByNetwork,
-    network: u64,
-    port_scoped: bool,
-    group @ (mac, adi): MulticastGroup,
-    subscribe: bool,
-) -> Result<(), Error> {
-    // The native core stores one subscription per group. Keep it active while
-    // either the application or the current packet port owns that group.
-    let group_is_shared = multicast
-        .get_mut(&network)
-        .is_some_and(|groups| groups.owned_mut(!port_scoped).contains(&group));
-    if !group_is_shared {
-        if subscribe {
-            node.subscribe_multicast(network, mac, adi)?;
-        } else {
-            node.unsubscribe_multicast(network, mac, adi)?;
-        }
-    }
-    if subscribe {
-        multicast
-            .entry(network)
-            .or_default()
-            .owned_mut(port_scoped)
-            .insert(group);
-    } else if let Some(groups) = multicast.get_mut(&network) {
-        groups.owned_mut(port_scoped).remove(&group);
-        if groups.is_empty() {
-            multicast.remove(&network);
-        }
-    }
-    Ok(())
-}
-
-fn reap_closed_ports(
-    node: &mut Node<impl StateStore>,
-    ports: &PortRegistry,
-    multicast: &mut MulticastOwnersByNetwork,
-) -> Result<(), Error> {
-    for network in ports.reap_closed() {
-        if let Some(groups) = multicast.get_mut(&network) {
-            for &(mac, adi) in groups.port.difference(&groups.application) {
-                node.unsubscribe_multicast(network, mac, adi)?;
-            }
-            groups.port.clear();
-            if groups.is_empty() {
-                multicast.remove(&network);
-            }
-        }
     }
     Ok(())
 }

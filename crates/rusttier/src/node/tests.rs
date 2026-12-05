@@ -1,9 +1,13 @@
 //! Check node lifecycle events and validation at the native boundary.
 
-use std::sync::mpsc;
+use std::{io, ptr, sync::mpsc};
 
-use super::*;
-use crate::{DirectoryStateStore, NodeEvent, PortOperation, WirePacket};
+use rusttier_sys as ffi;
+
+use super::{Callbacks, Error, Node, NodeOptions};
+use crate::{
+    DirectoryStateStore, EthernetFrame, Host, NetworkConfig, NodeEvent, PortOperation, WirePacket,
+};
 
 struct Events(mpsc::Sender<NodeEvent>);
 

@@ -2,28 +2,24 @@
 
 mod bonding;
 mod callbacks;
+mod moons;
+mod snapshots;
 
 #[cfg(test)]
 mod tests;
 
-use std::ffi::{CStr, c_int, c_uint, c_void};
+use std::ffi::{c_int, c_uint};
 use std::fmt;
 use std::io;
-use std::mem::MaybeUninit;
 use std::net::SocketAddr;
 use std::ptr::{self, NonNull};
-use std::slice;
 
 use rusttier_sys as ffi;
 
 use callbacks::Callbacks;
 
 use crate::host::{Detached, encode_mac};
-use crate::moon::{WORLD_MAX_SIZE, collect_moon, moon_id};
-use crate::{
-    AddressPrefix, EthernetFrame, Host, Moon, NetworkConfig, PeerInfo, PhysicalPathConfig,
-    StateKey, StateStore, net,
-};
+use crate::{AddressPrefix, EthernetFrame, Host, PhysicalPathConfig, StateStore, net};
 
 /// A 40-bit ZeroTier node address.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -199,59 +195,6 @@ impl<S: StateStore> Node<S> {
         self.callbacks.halted
     }
 
-    /// Report whether the native engine considers this node online.
-    pub fn is_online(&self) -> bool {
-        self.raw_status().online != 0
-    }
-
-    /// Copy the current node status, including its public identity.
-    pub fn status(&self) -> NodeStatus {
-        let status = self.raw_status();
-        let public_identity = if status.publicIdentity.is_null() {
-            String::new()
-        } else {
-            // SAFETY: The public identity is NUL-terminated and remains valid
-            // for the lifetime of the node. Copy it into owned Rust storage.
-            unsafe { CStr::from_ptr(status.publicIdentity) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        NodeStatus {
-            id: NodeId(status.address),
-            online: status.online != 0,
-            public_identity,
-        }
-    }
-
-    fn raw_status(&self) -> ffi::ZT_NodeStatus {
-        let mut status = MaybeUninit::<ffi::ZT_NodeStatus>::zeroed();
-        // SAFETY: The node is live and status points at compatible storage.
-        // The zeroed fallback represents false if native code leaves it alone.
-        unsafe {
-            ffi::ZT_Node_status(self.raw.as_ptr(), status.as_mut_ptr());
-            status.assume_init()
-        }
-    }
-
-    /// Return the signed planet's identity and the node's observed UDP endpoints.
-    pub fn topology_status(&self) -> Result<TopologyStatus, Error> {
-        let mut topology = None;
-        // SAFETY: The native query invokes the visitor synchronously with a
-        // live snapshot while the output is exclusively borrowed.
-        let result = unsafe {
-            ffi::ZT_RustTier_queryTopology(
-                self.raw.as_ptr(),
-                ptr::from_mut(&mut topology).cast(),
-                Some(copy_topology),
-            )
-        };
-        if result == ffi::ZT_RESULT_OK {
-            topology.ok_or(Error::QueryFailed)
-        } else {
-            Err(Error::Core(result))
-        }
-    }
-
     /// Request membership. The network may still be waiting for authorization.
     pub fn join(&mut self, network: u64) -> Result<(), Error> {
         self.call(|node| {
@@ -354,99 +297,6 @@ impl<S: StateStore> Node<S> {
         })
     }
 
-    /// Save an approved `.moon` trust anchor for a subsequent call to [`Self::orbit`].
-    /// Keep an existing definition for the ID, including authenticated updates.
-    /// To replace the trust anchor explicitly, call [`Self::deorbit`] first.
-    pub fn install_moon(&mut self, world: u64, encoded: &[u8]) -> Result<(), Error> {
-        if self.callbacks.halted {
-            return Err(Error::Halted);
-        }
-        if moon_id(encoded)? != world {
-            return Err(Error::Core(ffi::ZT_RESULT_ERROR_BAD_PARAMETER));
-        }
-        let key = StateKey::Moon(world);
-        let cached = self
-            .callbacks
-            .store
-            .load_prefix(key, WORLD_MAX_SIZE + 1)
-            .map_err(Error::State)?;
-        if let Some(cached) = cached {
-            match moon_id(&cached) {
-                Ok(id) if id == world => return Ok(()),
-                Ok(_) | Err(Error::Core(ffi::ZT_RESULT_ERROR_BAD_PARAMETER)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        if self.moons()?.iter().any(|moon| moon.id == world) {
-            return Ok(());
-        }
-        self.callbacks
-            .store
-            .save(key, Some(encoded))
-            .map_err(Error::State)
-    }
-
-    /// Load a remembered Moon or request its definition through the supplied seed node.
-    pub fn orbit(&mut self, world: u64, seed: Option<u64>) -> Result<(), Error> {
-        self.call(|node| {
-            // SAFETY: The node is exclusively owned for this call.
-            unsafe { ffi::ZT_Node_orbit(node, ptr::null_mut(), world, seed.unwrap_or(0)) }
-        })
-    }
-
-    /// Replace the resolved endpoint candidates for locally installed Moons.
-    #[cfg(feature = "moon-endpoints")]
-    pub fn replace_moon_endpoints(
-        &mut self,
-        endpoints: &[crate::ResolvedMoonEndpoint],
-    ) -> Result<(), Error> {
-        let endpoints: Vec<_> = endpoints.iter().map(|endpoint| endpoint.native()).collect();
-        self.call(|node| {
-            // SAFETY: The native node and borrowed endpoints remain alive for the call.
-            unsafe {
-                ffi::ZT_RustTier_replaceMoonEndpoints(node, endpoints.as_ptr(), endpoints.len())
-            }
-        })
-    }
-
-    /// Probe a candidate on its configured transport using the existing Moon identity.
-    #[cfg(feature = "moon-endpoints")]
-    pub fn probe_moon_endpoint(
-        &mut self,
-        endpoint: crate::ResolvedMoonEndpoint,
-    ) -> Result<(), Error> {
-        self.call(|node| {
-            // SAFETY: Both the node and the C representation are live on this thread.
-            unsafe { ffi::ZT_RustTier_probeMoonEndpoint(node, &endpoint.native()) }
-        })
-    }
-
-    /// Remove a Moon and its persisted definition.
-    pub fn deorbit(&mut self, world: u64) -> Result<(), Error> {
-        self.call(|node| {
-            // SAFETY: The node is exclusively owned for this call.
-            unsafe { ffi::ZT_Node_deorbit(node, ptr::null_mut(), world) }
-        })
-    }
-
-    /// Copy the signed Moon definitions currently loaded by this node.
-    pub fn moons(&self) -> Result<Vec<Moon>, Error> {
-        let mut moons = Vec::new();
-        // SAFETY: This node is live, and the native query invokes the visitor
-        // synchronously while the output vector is exclusively borrowed.
-        let result = unsafe {
-            ffi::ZT_RustTier_queryMoons(
-                self.raw.as_ptr(),
-                ptr::from_mut(&mut moons).cast(),
-                Some(collect_moon),
-            )
-        };
-        if result != ffi::ZT_RESULT_OK {
-            return Err(Error::QueryFailed);
-        }
-        Ok(moons)
-    }
-
     /// Publish the host's current local transport endpoints for peer discovery.
     /// Any unadvertisable endpoint rejects the entire batch. An empty list clears it.
     pub fn set_local_endpoints(&mut self, endpoints: &[SocketAddr]) -> Result<(), Error> {
@@ -503,77 +353,6 @@ impl<S: StateStore> Node<S> {
                 )
             }
         })
-    }
-
-    pub(crate) fn network_snapshot_revision(&self, network: u64) -> u64 {
-        // SAFETY: The handle is live and the owning thread serializes native queries.
-        unsafe { ffi::ZT_RustTier_networkSnapshotRevision(self.raw.as_ptr(), network) }
-    }
-
-    /// Copy the current configuration for one joined network, if known.
-    pub fn network(&self, network: u64) -> Option<NetworkConfig> {
-        // SAFETY: The query returns either null or an owned native allocation
-        // valid until freeQueryResult. Conversion copies everything retained.
-        unsafe {
-            let raw = NonNull::new(ffi::ZT_Node_networkConfig(self.raw.as_ptr(), network))?;
-            let config = NetworkConfig::from_native(raw.as_ref());
-            ffi::ZT_Node_freeQueryResult(self.raw.as_ptr(), raw.as_ptr().cast());
-            Some(config)
-        }
-    }
-
-    /// Copy the native snapshots of all current networks.
-    pub fn networks(&self) -> Result<Vec<NetworkConfig>, Error> {
-        // SAFETY: A successful C query owns a list and its initialized
-        // contiguous entries until freeQueryResult.
-        unsafe {
-            let raw =
-                NonNull::new(ffi::ZT_Node_networks(self.raw.as_ptr())).ok_or(Error::QueryFailed)?;
-            let list = raw.as_ref();
-            let entries = slice::from_raw_parts(list.networks, list.networkCount as usize);
-            let networks = entries.iter().map(NetworkConfig::from_native).collect();
-            ffi::ZT_Node_freeQueryResult(self.raw.as_ptr(), raw.as_ptr().cast());
-            Ok(networks)
-        }
-    }
-
-    /// Copy the node's current peer and path snapshots.
-    pub fn peers(&self) -> Result<Vec<PeerInfo>, Error> {
-        // SAFETY: A successful C query owns a list and its initialized
-        // contiguous entries until freeQueryResult.
-        let mut peers = unsafe {
-            let raw =
-                NonNull::new(ffi::ZT_Node_peers(self.raw.as_ptr())).ok_or(Error::QueryFailed)?;
-            let list = raw.as_ref();
-            let entries = slice::from_raw_parts(list.peers, list.peerCount as usize);
-            let peers = entries
-                .iter()
-                .map(PeerInfo::from_native)
-                .collect::<Vec<_>>();
-            ffi::ZT_Node_freeQueryResult(self.raw.as_ptr(), raw.as_ptr().cast());
-            peers
-        };
-        for peer in peers.iter_mut().filter(|peer| peer.bonded) {
-            peer.bond_details = self.bond_details(peer.id.as_u64())?;
-        }
-        Ok(peers)
-    }
-
-    /// Copy the current path and bond snapshot for a single known peer.
-    pub fn peer(&self, id: u64) -> Result<Option<PeerInfo>, Error> {
-        let mut output = std::mem::MaybeUninit::uninit();
-        // SAFETY: On OK the native query initializes the entire peer record.
-        match unsafe { ffi::ZT_RustTier_queryPeer(self.raw.as_ptr(), id, output.as_mut_ptr()) } {
-            ffi::ZT_RESULT_OK => {
-                let mut peer = PeerInfo::from_native(unsafe { output.assume_init_ref() });
-                if peer.bonded {
-                    peer.bond_details = self.bond_details(id)?;
-                }
-                Ok(Some(peer))
-            }
-            ffi::ZT_RESULT_OK_IGNORED => Ok(None),
-            code => Err(Error::Core(code)),
-        }
     }
 
     /// Subscribe to an Ethernet multicast group on a joined network.
@@ -710,30 +489,6 @@ impl<S: StateStore> Node<S> {
             code => Err(Error::Core(code)),
         }
     }
-}
-
-unsafe extern "C" fn copy_topology(
-    user: *mut c_void,
-    snapshot: *const ffi::ZT_RustTier_TopologySnapshot,
-) {
-    // SAFETY: The query supplies a valid output and a live snapshot on this thread.
-    let (topology, snapshot) = unsafe { (&mut *user.cast::<Option<TopologyStatus>>(), &*snapshot) };
-    let addresses = if snapshot.surfaceAddressCount == 0 {
-        &[]
-    } else {
-        // SAFETY: The native vector remains valid until the visitor returns.
-        unsafe {
-            slice::from_raw_parts(
-                snapshot.surfaceAddresses,
-                snapshot.surfaceAddressCount as usize,
-            )
-        }
-    };
-    *topology = Some(TopologyStatus {
-        planet_world_id: snapshot.planetWorldId,
-        planet_world_timestamp: snapshot.planetWorldTimestamp,
-        surface_addresses: addresses.iter().filter_map(net::from_native).collect(),
-    });
 }
 
 impl<S: StateStore> Drop for Node<S> {

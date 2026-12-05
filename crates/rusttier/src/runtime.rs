@@ -3,6 +3,7 @@
 //! A dedicated thread owns each native node. Cloneable handles send commands to
 //! that owner through a bounded queue and receive snapshots by value.
 
+mod multicast;
 mod port;
 mod worker;
 

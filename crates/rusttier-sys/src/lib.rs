@@ -1,5 +1,8 @@
-//! Raw declarations generated from the RustTier workspace's ZeroTier One
-//! header. Callers are responsible for fulfilling the C API's safety contracts.
+//! Raw bindings to the vendored ZeroTier One core and RustTier's native extensions.
+//!
+//! The generated declarations use the calling convention and data layout of
+//! the Cargo target. Callers must uphold the native API's pointer lifetimes,
+//! callback ownership rules, and thread-affinity requirements.
 
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 

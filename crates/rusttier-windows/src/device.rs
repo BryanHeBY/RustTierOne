@@ -1,4 +1,4 @@
-//! Own a Wintun device and the IP Helper rows installed for its lifetime.
+//! Own a Windows virtual adapter and the IP Helper rows installed for its lifetime.
 
 mod routes;
 
@@ -35,7 +35,7 @@ pub(crate) struct Adapter {
 }
 
 impl Adapter {
-    pub(crate) fn open(wintun_dll: &Path, mtu: u16) -> io::Result<Self> {
+    pub(crate) fn open_wintun(wintun_dll: &Path, mtu: u16) -> io::Result<Self> {
         let dll = wintun_dll.canonicalize()?;
         let dll = dll.to_str().ok_or(io::ErrorKind::InvalidInput)?;
         // With no requested name tun-rs selects an unused Wintun adapter.
@@ -88,6 +88,16 @@ impl Adapter {
         }
     }
 
+    pub(crate) fn write_packet(&self, packet: &[u8]) -> io::Result<()> {
+        match self.device.try_send(packet) {
+            Ok(size) if size == packet.len() => Ok(()),
+            Ok(_) => Err(io::ErrorKind::WriteZero.into()),
+            // Full adapter queues drop whole packets while keeping the session live.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn apply(&mut self, plan: &ManagedIpPlan) -> bool {
         let mut complete = self.update_mtu(plan.mtu);
         self.address_keys
@@ -106,7 +116,10 @@ impl Adapter {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    eprintln!("could not reconcile Wintun address {address}: {error}");
+                    eprintln!(
+                        "could not reconcile address {address} on {}: {error}",
+                        self.name
+                    );
                     self.address_keys.insert(address);
                     complete = false;
                 }
@@ -135,7 +148,7 @@ impl Adapter {
             }
         });
         if let Err(error) = ipv4.and(ipv6) {
-            eprintln!("could not set Wintun MTU {desired}: {error}");
+            eprintln!("could not set MTU {desired} on {}: {error}", self.name);
             return false;
         }
         self.applied.mtu = desired;
