@@ -78,5 +78,11 @@ test ! -e "$cli"
 test ! -e "$uninstall"
 test ! -e /Applications/RustTierOne.app
 sudo -n test -s "$state/identity.secret"
-! /usr/sbin/pkgutil --pkg-info org.rusttier.one
-! /bin/launchctl print system/org.rusttier.one
+if /usr/sbin/pkgutil --pkg-info org.rusttier.one; then
+    printf '%s\n' 'Uninstall left the package receipt registered.' >&2
+    exit 1
+fi
+if /bin/launchctl print system/org.rusttier.one; then
+    printf '%s\n' 'Uninstall left the LaunchDaemon registered.' >&2
+    exit 1
+fi
