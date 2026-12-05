@@ -10,6 +10,8 @@
     <string name="node_id_value">节点 ID %1$s</string>
     <string name="networks">网络</string>
     <string name="peers">对端</string>
+    <string name="peer_name">名称</string>
+    <string name="peer_role">角色</string>
     <string name="diagnostics">诊断</string>
     <string name="add_network">添加网络</string>
     <string name="empty_networks">保存网络 ID 后即可连接。</string>

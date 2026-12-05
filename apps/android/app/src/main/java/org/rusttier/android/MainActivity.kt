@@ -19,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
@@ -267,12 +269,26 @@ private fun AddNetwork(existing: Set<String>, dismiss: () -> Unit, save: (Profil
 @Composable
 private fun Peers(connection: ConnectionState, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
+    val showNames = connection.peers.any { it.name != null }
+    val roleWidth = 70.dp
     LazyColumn(
         modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
         if (connection.peers.isEmpty()) item {
             Text(stringResource(R.string.no_peers), Modifier.padding(vertical = 10.dp), color = colors.onSurfaceVariant)
+        }
+        if (connection.peers.isNotEmpty()) item {
+            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (showNames) {
+                    Text(stringResource(R.string.peer_name), Modifier.weight(1.2f),
+                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+                }
+                Text(stringResource(R.string.node_id), Modifier.weight(1f),
+                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+                Text(stringResource(R.string.peer_role), Modifier.width(roleWidth), textAlign = TextAlign.End,
+                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+            }
         }
         items(connection.peers, key = Peer::id) { peer ->
             val roleTone = when (peer.role.lowercase()) {
@@ -282,22 +298,20 @@ private fun Peers(connection: ConnectionState, modifier: Modifier) {
             }
             Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
+                    if (showNames) {
                         Text(
-                            peer.name ?: peer.id,
-                            Modifier.weight(1f, fill = false),
+                            peer.name ?: "—",
+                            Modifier.weight(1.2f),
                             style = MaterialTheme.typography.titleSmall,
-                            fontFamily = if (peer.name == null) FontFamily.Monospace else FontFamily.Default,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (peer.name != null) {
-                            Text(peer.id, fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                        }
                     }
-                    StatusBadge(peer.role, roleTone)
+                    Text(peer.id, Modifier.weight(1f), fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall)
+                    Box(Modifier.width(roleWidth), contentAlignment = Alignment.CenterEnd) {
+                        StatusBadge(peer.role, roleTone)
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     StatusBadge(

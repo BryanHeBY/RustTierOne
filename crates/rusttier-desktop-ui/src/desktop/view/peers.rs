@@ -13,6 +13,7 @@ use crate::management::Peer;
 const ROLE_WIDTH: f32 = 76.;
 const PATH_WIDTH: f32 = 124.;
 const LATENCY_WIDTH: f32 = 68.;
+const NODE_ID_WIDTH: f32 = 116.;
 
 impl DesktopView {
     pub(super) fn peers(&self, cx: &Context<Self>) -> Div {
@@ -20,6 +21,7 @@ impl DesktopView {
         let snapshot = self.snapshot();
         let peers = snapshot.map_or(&[][..], |snapshot| snapshot.peers.as_slice());
         let error = snapshot.and_then(|snapshot| snapshot.peer_error.as_ref());
+        let show_names = peers.iter().any(|peer| peer.display_name.is_some());
         let selected = self
             .selected_peer
             .as_ref()
@@ -80,10 +82,13 @@ impl DesktopView {
                                 .bg(theme.muted)
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
+                                .when(show_names, |row| {
+                                    row.child(div().flex_1().child(self.local("Name", "名称")))
+                                })
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .child(self.local("Name / node ID", "名称 / 节点 ID")),
+                                    node_id_column(show_names)
+                                        .pl_2()
+                                        .child(self.local("Node ID", "节点 ID")),
                                 )
                                 .child(div().w(px(ROLE_WIDTH)).child(self.local("Role", "角色")))
                                 .child(div().w(px(PATH_WIDTH)).child(self.local("Path", "路径")))
@@ -98,6 +103,7 @@ impl DesktopView {
                             self.peer_row(
                                 peer,
                                 selected.is_some_and(|chosen| chosen.address == peer.address),
+                                show_names,
                                 cx,
                             )
                         })),
@@ -153,7 +159,7 @@ impl DesktopView {
             })
     }
 
-    fn peer_row(&self, peer: &Peer, selected: bool, cx: &Context<Self>) -> Div {
+    fn peer_row(&self, peer: &Peer, selected: bool, show_names: bool, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let id = peer.address.clone();
         let direct = peer
@@ -170,10 +176,10 @@ impl DesktopView {
             "MOON" => theme.magenta,
             _ => theme.muted_foreground,
         };
-        let label = peer.display_name.clone().unwrap_or_else(|| id.clone());
         let button = Button::new(SharedString::from(format!("peer-{id}")))
             .small()
-            .label(label);
+            .label(id.clone())
+            .font_family("monospace");
         let button = if selected {
             button.secondary()
         } else {
@@ -188,27 +194,24 @@ impl DesktopView {
             .px_3()
             .py_1()
             .when(selected, |row| row.bg(theme.accent.opacity(0.60)))
+            .when(show_names, |row| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .truncate()
+                        .child(peer.display_name.clone().unwrap_or_else(|| "—".into())),
+                )
+            })
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
+                node_id_column(show_names)
                     .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
                     .child(button.on_click(cx.listener(move |view, _, _, cx| {
                         view.selected_peer =
                             (view.selected_peer.as_ref() != Some(&id)).then(|| id.clone());
                         cx.notify();
-                    })))
-                    .when(peer.display_name.is_some(), |node| {
-                        node.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(peer.address.clone()),
-                        )
-                    }),
+                    }))),
             )
             .child(div().w(px(ROLE_WIDTH)).flex().child(status_badge(
                 peer.role.clone(),
@@ -231,5 +234,13 @@ impl DesktopView {
                         format!("{} ms", peer.latency)
                     }),
             )
+    }
+}
+
+fn node_id_column(show_names: bool) -> Div {
+    if show_names {
+        div().w(px(NODE_ID_WIDTH)).flex_none()
+    } else {
+        div().flex_1()
     }
 }
