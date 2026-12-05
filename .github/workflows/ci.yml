@@ -337,6 +337,13 @@ jobs:
             args+=(--runner "$QEMU")
           fi
           python3 tests/android-bionic.py "${args[@]}"
+      - name: Cache Android Gradle dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: android-gradle-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('apps/android/**/*.gradle.kts', 'apps/android/gradle.properties', 'apps/android/gradle/wrapper/gradle-wrapper.properties') }}
       - name: Build the Android app
         env:
           APP_ABI: ${{ matrix.arch == 'arm64' && 'arm64-v8a' || 'x86_64' }}
@@ -344,7 +351,8 @@ jobs:
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" < <(yes)
           sh apps/android/build-native.sh "$APP_ABI"
           gradle_args=(-p apps/android --no-daemon "-PrusttierAbi=$APP_ABI" :app:assembleDebug :app:assembleDebugAndroidTest)
-          if ! apps/android/gradlew "${gradle_args[@]}"; then
+          # Hosted runners sometimes receive HTTP 429 from Maven Central.
+          if ! apps/android/gradlew "${gradle_args[@]}" -PrusttierCentralMirror=true; then
             apps/android/gradlew "${gradle_args[@]}" --info
           fi
           unzip -Z1 apps/android/app/build/outputs/apk/debug/app-debug.apk | grep -Fx "lib/$APP_ABI/librusttier_android.so"
