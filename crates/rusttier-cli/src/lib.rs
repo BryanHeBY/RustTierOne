@@ -17,8 +17,8 @@ use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode};
 
 use args::{BondCommand, Command, Options, hex_id};
-use rusttier_management_client::ManagementClient;
 pub use rusttier_management_client::default_state_dir;
+use rusttier_management_client::{ManagementClient, service};
 
 /// Maximum supported size of the daemon's local.conf file.
 pub const MAX_LOCAL_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
@@ -66,6 +66,19 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             options.json || options.upstream_json,
         )
         .await?);
+    }
+    if let Command::Service(operation) = command {
+        if !options.host.is_loopback() || options.port.is_some() || options.token.is_some() {
+            return Err("service commands manage the local installation; omit the host, port and token overrides".into());
+        }
+        let status =
+            tokio::task::spawn_blocking(move || service::operate(operation.into())).await??;
+        if options.json || options.upstream_json {
+            println!("{}", serde_json::json!({ "status": status }));
+        } else {
+            println!("{status}");
+        }
+        return Ok(ExitCode::SUCCESS);
     }
 
     // Membership commands historically write malformed IDs to stdout with status 2.
@@ -138,7 +151,7 @@ fn management_request(
     let (method, endpoint) = match command {
         Command::ApiPath(path) => (Method::GET, path.to_string()),
         Command::Info | Command::Status => (Method::GET, "/status".into()),
-        Command::Dump { .. } | Command::Migrate(_) => unreachable!(),
+        Command::Dump { .. } | Command::Migrate(_) | Command::Service(_) => unreachable!(),
         Command::ListPeers | Command::Peers { .. } => (
             Method::GET,
             if names { "/peer?names=true" } else { "/peer" }.into(),

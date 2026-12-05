@@ -164,6 +164,7 @@ fn print_response(
         Command::ApiPath(_)
         | Command::Dump { .. }
         | Command::Migrate(_)
+        | Command::Service(_)
         | Command::Peer { .. }
         | Command::Network { .. }
         | Command::Get { .. }

@@ -167,6 +167,8 @@ cargo run --bin rusttier-cli -- -D ./node-state info
 cargo run --bin rusttier-cli -- -D ./node-state listnetworks --json
 ```
 
+Use `rusttier-cli service status` to query the installed system service. The `start`, `stop`, and `restart` subcommands ask the operating system's service manager to perform the corresponding operation. They operate on the local installation and can run before the management API starts. Pass `--json` for a structured service state. Use `info` to query the running node's overlay connectivity.
+
 Use `rusttier-cli --help` for peer queries and membership commands. `listpeers` prints the ZeroTier text columns and appends send and receive ages to the preferred endpoint. `peers` shows the ages in separate columns with the direct or relay state. Ages are in milliseconds, and `-1` means the timestamp is unavailable. `listnetworks` includes the virtual MAC and assigned addresses. Use `-j` for the ZeroTier One JSON mode. RustTier also accepts `--json` for typed network properties, Moon state and diagnostic reports. Both `rusttier-cli` and the ZeroTier One 1.16.2 CLI can run these commands with `-D./node-state`. The HTTP API uses the `X-ZT1-Auth` header.
 
 The default `peer-display-names` feature shows names next to node IDs in `rusttier-cli peers` when any are known. Pass `--names` to show the column with placeholders even before names are learned, or `--no-names` to hide it and skip name queries. `listpeers` and legacy `-j` keep the upstream format. `peers --json` and `peer <node-id>` include available names and their sources. In the HTTP API, request them with `GET /peer?names=true` or `GET /peer/<node-id>?names=true`.

@@ -4,6 +4,7 @@
 
 mod discovery;
 pub mod migration;
+pub mod service;
 mod state_dir;
 mod transport;
 #[cfg(windows)]

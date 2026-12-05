@@ -5,32 +5,18 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::ptr;
-use std::time::{Duration, Instant};
 
 use hyper::Method;
 use rusttier_management_client::ManagementClient;
+use rusttier_management_client::service::scm::{
+    open, start as start_service, stop as stop_service,
+};
 use serde_json::Value;
 use windows_service::service::{Service, ServiceAccess, ServiceStartType, ServiceState};
-use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
-use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
 use windows_sys::Win32::System::Services::{ChangeServiceConfigW, SERVICE_NO_CHANGE};
 
 const SOURCE: &str = "ZeroTierOneService";
-const DESTINATION: &str = "RustTierOneService";
-const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
-
-fn open(name: &str, access: ServiceAccess) -> Result<Option<Service>, Box<dyn Error>> {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    match manager.open_service(name, access) {
-        Ok(service) => Ok(Some(service)),
-        Err(windows_service::Error::Winapi(error))
-            if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
-}
+const DESTINATION: &str = rusttier_management_client::service::WINDOWS_SERVICE_NAME;
 
 pub(crate) fn source_running(source: &Path) -> Result<bool, Box<dyn Error>> {
     if let Some(service) = open(SOURCE, ServiceAccess::QUERY_STATUS)?
@@ -71,10 +57,11 @@ impl PreviousService {
 
     fn restore(&self) -> Result<(), Box<dyn Error>> {
         if self.was_running {
-            start_service(&self.service)
+            start_service(&self.service)?;
         } else {
-            stop_service(&self.service)
+            stop_service(&self.service)?;
         }
+        Ok(())
     }
 }
 
@@ -190,43 +177,5 @@ fn set_startup(service: &Service, startup: ServiceStartType) -> Result<(), Box<d
         Err(io::Error::last_os_error().into())
     } else {
         Ok(())
-    }
-}
-
-fn start_service(service: &Service) -> Result<(), Box<dyn Error>> {
-    if service.query_status()?.current_state != ServiceState::Running {
-        service.start::<&str>(&[])?;
-        wait_for(service, ServiceState::Running)?;
-    }
-    Ok(())
-}
-
-fn stop_service(service: &Service) -> Result<(), Box<dyn Error>> {
-    match service.query_status()?.current_state {
-        ServiceState::Stopped => return Ok(()),
-        ServiceState::StopPending => {}
-        _ => {
-            service.stop()?;
-        }
-    }
-    wait_for(service, ServiceState::Stopped)
-}
-
-fn wait_for(service: &Service, expected: ServiceState) -> Result<(), Box<dyn Error>> {
-    let deadline = Instant::now() + SERVICE_TIMEOUT;
-    loop {
-        let state = service.query_status()?.current_state;
-        if state == expected {
-            return Ok(());
-        }
-        if Instant::now() >= deadline
-            || (expected == ServiceState::Running && state == ServiceState::Stopped)
-        {
-            return Err(format!(
-                "the Windows service did not reach {expected:?} (last state: {state:?})"
-            )
-            .into());
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
 }

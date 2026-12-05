@@ -53,6 +53,9 @@ pub(super) enum Command {
     Info,
     /// Show the node address, protocol version, and connectivity.
     Status,
+    /// Inspect or control the installed local system service.
+    #[command(subcommand)]
+    Service(ServiceCommand),
     /// Import saved ZeroTier One state into this RustTier installation.
     #[command(subcommand)]
     Migrate(crate::migration::Migration),
@@ -171,6 +174,29 @@ impl Command {
         #[cfg(not(feature = "peer-display-names"))]
         {
             false
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub(super) enum ServiceCommand {
+    /// Show the service manager state.
+    Status,
+    /// Start the installed service.
+    Start,
+    /// Stop the installed service.
+    Stop,
+    /// Restart the installed service.
+    Restart,
+}
+
+impl From<ServiceCommand> for rusttier_management_client::service::Operation {
+    fn from(command: ServiceCommand) -> Self {
+        match command {
+            ServiceCommand::Status => Self::Status,
+            ServiceCommand::Start => Self::Start,
+            ServiceCommand::Stop => Self::Stop,
+            ServiceCommand::Restart => Self::Restart,
         }
     }
 }

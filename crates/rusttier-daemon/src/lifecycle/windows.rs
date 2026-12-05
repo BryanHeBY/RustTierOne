@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Threading::{
 use super::{DiscoveryOwner, PID_FILE};
 use crate::Options;
 
-const SERVICE_NAME: &str = "RustTierOneService";
+const SERVICE_NAME: &str = rusttier_management_client::service::WINDOWS_SERVICE_NAME;
 
 pub struct Startup(Option<ServiceStatusHandle>);
 

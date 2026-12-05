@@ -24,8 +24,12 @@ try {
     $command = '"{0}" --service --headless --port 0 --state-dir "{1}"' -f $daemon, $state
     New-Service -Name $name -BinaryPathName $command -StartupType Manual | Out-Null
     $created = $true
-    Start-Service -Name $name
-    Wait-RustTierService 'Running'
+    if ((Invoke-RustTier @('service', 'status', '--json')).status -ne 'stopped') {
+        throw 'The installed service should initially be stopped'
+    }
+    if ((Invoke-RustTier @('service', 'start', '--json')).status -ne 'running') {
+        throw 'CLI did not start the installed service'
+    }
 
     $env:ZEROTIER_HOME = $unused
     $env:RUSTTIER_HOME = $state
@@ -36,13 +40,15 @@ try {
         if ($joined.id -ne $id) { throw "CLI did not join $id" }
     }
 
-    Stop-Service -Name $name
-    Wait-RustTierService 'Stopped'
+    if ((Invoke-RustTier @('service', 'stop', '--json')).status -ne 'stopped') {
+        throw 'CLI did not stop the installed service'
+    }
     if ((Test-Path (Join-Path $state 'zerotier-one.port')) -or (Test-Path (Join-Path $state 'zerotier-one.pid'))) {
         throw 'A stopped service left its discovery files on disk'
     }
-    Start-Service -Name $name
-    Wait-RustTierService 'Running'
+    if ((Invoke-RustTier @('service', 'restart', '--json')).status -ne 'running') {
+        throw 'CLI did not restart the installed service'
+    }
     $env:RUSTTIER_HOME = $unused
     $resumed = Invoke-RustTier @('-D', $state, '-j', 'info')
     if ($resumed.address -ne $initial.address) { throw 'The service changed node identity after restart' }

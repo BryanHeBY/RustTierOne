@@ -18,6 +18,7 @@ tokio = { version = "1", features = ["net", "rt", "time"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell"] }
 
 [dev-dependencies]
