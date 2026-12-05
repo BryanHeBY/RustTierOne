@@ -1,5 +1,6 @@
 //! Render navigation and report live management snapshots to the window.
 
+mod access;
 mod diagnostics;
 mod networks;
 mod peers;
@@ -8,9 +9,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 
-use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_i18n::Language;
@@ -137,10 +138,17 @@ impl Render for DesktopView {
         let node = self
             .snapshot()
             .map(|snapshot| snapshot.status.address.clone());
-        let state = match &self.data.result {
-            Some(Ok(snapshot)) => self.strings.online_state(snapshot.status.online),
-            Some(Err(_)) => self.strings.service_unavailable,
-            None => self.strings.connecting,
+        let (state, state_color) = match &self.data.result {
+            Some(Ok(snapshot)) => (
+                self.strings.online_state(snapshot.status.online),
+                if snapshot.status.online {
+                    theme.success
+                } else {
+                    theme.muted_foreground
+                },
+            ),
+            Some(Err(failure)) => (self.failure_title(failure), theme.warning),
+            None => (self.strings.connecting, theme.muted_foreground),
         };
         let navigation = [
             (Page::Networks, "networks", self.local("Networks", "网络")),
@@ -159,9 +167,9 @@ impl Render for DesktopView {
         let sidebar = div()
             .flex()
             .items_center()
-            .gap_3()
+            .gap_2()
             .children(navigation.into_iter().map(|(page, id, label)| {
-                let button = Button::new(id).label(label);
+                let button = Button::new(id).small().label(label);
                 let button = if self.page == page {
                     button.primary()
                 } else {
@@ -188,7 +196,8 @@ impl Render for DesktopView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .p_5()
+                    .px_4()
+                    .py_3()
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
@@ -196,7 +205,7 @@ impl Render for DesktopView {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(img(super::MARK).size(px(38.)))
+                            .child(img(super::MARK).size(px(32.)))
                             .child(
                                 div()
                                     .text_xl()
@@ -209,30 +218,27 @@ impl Render for DesktopView {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(state),
-                            )
+                            .child(status_badge(state, state_color, theme.foreground))
                             .when_some(node, |row, address| {
                                 let copy = address.clone();
                                 row.child(
-                                    Button::new("copy-node").outline().label(address).on_click(
-                                        move |_, _, cx| {
+                                    Button::new("copy-node")
+                                        .small()
+                                        .outline()
+                                        .label(address)
+                                        .on_click(move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy.clone(),
                                             ));
-                                        },
-                                    ),
+                                        }),
                                 )
                             }),
                     ),
             )
             .child(
                 div()
-                    .px_5()
-                    .py_3()
+                    .px_4()
+                    .py_2()
                     .border_b_1()
                     .border_color(theme.border)
                     .child(sidebar),
@@ -243,8 +249,15 @@ impl Render for DesktopView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_5()
-                    .child(content),
+                    .p_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .children(self.connection_panel(cx))
+                            .child(content),
+                    ),
             )
             .when_some(notice, |window, notice| {
                 window.child(
@@ -258,4 +271,19 @@ impl Render for DesktopView {
                 )
             })
     }
+}
+
+fn status_badge(label: impl Into<SharedString>, color: Hsla, foreground: Hsla) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .bg(color.opacity(0.12))
+        .text_color(foreground)
+        .text_xs()
+        .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
+        .child(label.into())
 }

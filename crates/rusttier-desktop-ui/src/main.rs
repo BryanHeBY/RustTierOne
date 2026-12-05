@@ -34,7 +34,7 @@ fn main() -> std::process::ExitCode {
         tray: bool,
         #[cfg(windows)]
         #[arg(long, hide = true, conflicts_with = "import_from")]
-        authorize: bool,
+        authorize: Option<String>,
         #[cfg(windows)]
         #[arg(long, hide = true)]
         import_from: Option<PathBuf>,
@@ -60,7 +60,14 @@ fn main() -> std::process::ExitCode {
         let state_dir = std::path::absolute(options.state_dir)?;
         #[cfg(windows)]
         {
-            if options.authorize {
+            if let Some(caller) = options.authorize {
+                if caller != platform::windows::current_user_sid()? {
+                    return Err(strings::localized(
+                        language,
+                        "Authorization opened under a different Windows account. Approve from the same administrator account that runs RustTierOne.",
+                        "授权程序使用了另一个 Windows 账号。请使用运行 RustTierOne 的同一管理员账号确认授权。",
+                    ).into());
+                }
                 return credential::authorize(&state_dir);
             }
             if let Some(source) = options.import_from {

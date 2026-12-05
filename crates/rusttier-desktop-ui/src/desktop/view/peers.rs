@@ -2,13 +2,17 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::DesktopView;
+use super::{DesktopView, status_badge};
 use crate::management::Peer;
+
+const ROLE_WIDTH: f32 = 76.;
+const PATH_WIDTH: f32 = 124.;
+const LATENCY_WIDTH: f32 = 68.;
 
 impl DesktopView {
     pub(super) fn peers(&self, cx: &Context<Self>) -> Div {
@@ -23,7 +27,8 @@ impl DesktopView {
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
+            .max_w(px(1000.))
             .child(
                 div()
                     .text_lg()
@@ -60,23 +65,44 @@ impl DesktopView {
                 page.child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(div().flex_1().child(self.local("Node", "节点")))
-                        .child(div().w(px(80.)).child(self.local("Role", "角色")))
-                        .child(div().w(px(142.)).child(self.local("Path", "路径")))
-                        .child(div().w(px(64.)).child(self.local("Latency", "延迟"))),
+                        .flex_col()
+                        .rounded_md()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_1p5()
+                                .bg(theme.muted)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(self.local("Name / node ID", "名称 / 节点 ID")),
+                                )
+                                .child(div().w(px(ROLE_WIDTH)).child(self.local("Role", "角色")))
+                                .child(div().w(px(PATH_WIDTH)).child(self.local("Path", "路径")))
+                                .child(
+                                    div()
+                                        .w(px(LATENCY_WIDTH))
+                                        .text_right()
+                                        .child(self.local("Latency", "延迟")),
+                                ),
+                        )
+                        .children(peers.iter().map(|peer| {
+                            self.peer_row(
+                                peer,
+                                selected.is_some_and(|chosen| chosen.address == peer.address),
+                                cx,
+                            )
+                        })),
                 )
             })
-            .children(peers.iter().map(|peer| {
-                self.peer_row(
-                    peer,
-                    selected.is_some_and(|chosen| chosen.address == peer.address),
-                    cx,
-                )
-            }))
             .when_some(selected, |page, peer| {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -87,7 +113,7 @@ impl DesktopView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .p_4()
+                        .p_3()
                         .rounded_lg()
                         .border_1()
                         .border_color(theme.border)
@@ -139,8 +165,15 @@ impl DesktopView {
         } else {
             self.local("No preferred path", "暂无首选直连")
         };
+        let role_color = match peer.role.as_str() {
+            "PLANET" => theme.info,
+            "MOON" => theme.magenta,
+            _ => theme.muted_foreground,
+        };
         let label = peer.display_name.clone().unwrap_or_else(|| id.clone());
-        let button = Button::new(SharedString::from(format!("peer-{id}"))).label(label);
+        let button = Button::new(SharedString::from(format!("peer-{id}")))
+            .small()
+            .label(label);
         let button = if selected {
             button.secondary()
         } else {
@@ -150,9 +183,11 @@ impl DesktopView {
             .flex()
             .items_center()
             .gap_2()
-            .border_b_1()
+            .border_t_1()
             .border_color(theme.border)
-            .pb_2()
+            .px_3()
+            .py_1()
+            .when(selected, |row| row.bg(theme.accent.opacity(0.60)))
             .child(
                 div()
                     .flex_1()
@@ -162,7 +197,8 @@ impl DesktopView {
                     .flex_wrap()
                     .gap_2()
                     .child(button.on_click(cx.listener(move |view, _, _, cx| {
-                        view.selected_peer = Some(id.clone());
+                        view.selected_peer =
+                            (view.selected_peer.as_ref() != Some(&id)).then(|| id.clone());
                         cx.notify();
                     })))
                     .when(peer.display_name.is_some(), |node| {
@@ -174,12 +210,26 @@ impl DesktopView {
                         )
                     }),
             )
-            .child(div().w(px(80.)).text_sm().child(peer.role.clone()))
-            .child(div().w(px(142.)).text_sm().child(path))
-            .child(div().w(px(64.)).text_sm().child(if peer.latency < 0 {
-                "—".into()
-            } else {
-                format!("{} ms", peer.latency)
-            }))
+            .child(div().w(px(ROLE_WIDTH)).flex().child(status_badge(
+                peer.role.clone(),
+                role_color,
+                theme.foreground,
+            )))
+            .child(div().w(px(PATH_WIDTH)).flex().child(status_badge(
+                path,
+                if direct { theme.success } else { theme.warning },
+                theme.foreground,
+            )))
+            .child(
+                div()
+                    .w(px(LATENCY_WIDTH))
+                    .text_right()
+                    .text_sm()
+                    .child(if peer.latency < 0 {
+                        "—".into()
+                    } else {
+                        format!("{} ms", peer.latency)
+                    }),
+            )
     }
 }

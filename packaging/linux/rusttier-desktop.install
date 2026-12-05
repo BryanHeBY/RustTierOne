@@ -1,0 +1,4 @@
+# Print desktop setup instructions on the first pacman installation.
+post_install() {
+    /usr/lib/rusttier/desktop-install-note
+}

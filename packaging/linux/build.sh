@@ -43,6 +43,11 @@ done
 install -Dm644 "$here/rusttier-one.service" "$base/usr/lib/systemd/system/rusttier-one.service"
 install -Dm644 "$here/rusttier-one.conf" "$base/usr/lib/sysusers.d/rusttier-one.conf"
 install -Dm644 "$here/org.rusttier.desktop.desktop" "$desktop/usr/share/applications/org.rusttier.desktop.desktop"
+for program in grant-desktop-access desktop-install-note; do
+    install -Dm755 "$here/$program" "$desktop/usr/lib/rusttier/$program"
+done
+install -Dm644 "$here/org.rusttier.one.desktop-access.policy" \
+    "$desktop/usr/share/polkit-1/actions/org.rusttier.one.desktop-access.policy"
 install -Dm644 "$here/../../docs/assets/rusttierone.svg" \
     "$desktop/usr/share/icons/hicolor/scalable/apps/org.rusttier.desktop.svg"
 for component in one desktop; do
@@ -56,8 +61,8 @@ case "$format" in
         cd "$work/tree"
         cp -R "$here/debian" debian
         mv "$base/usr/lib/systemd/system/rusttier-one.service" debian/rusttier-one.service
-        chmod 755 debian/rules debian/rusttier-one.postinst debian/rusttier-one.prerm
-        printf '%s\n' "rusttier-one ($version-2) unstable; urgency=medium" \
+        chmod 755 debian/rules debian/rusttier-one.postinst debian/rusttier-one.prerm debian/rusttier-desktop.postinst
+        printf '%s\n' "rusttier-one ($version-3) unstable; urgency=medium" \
             '' '  * Package the RustTier service and desktop client separately.' '' \
             " -- RustTierOne contributors <BryanHeBY@users.noreply.github.com>  $(date -R)" \
             >debian/changelog
@@ -73,7 +78,7 @@ case "$format" in
         ;;
     pacman)
         cd "$work/tree"
-        cp "$here/PKGBUILD" "$here/rusttier-one.install" .
+        cp "$here/PKGBUILD" "$here/rusttier-one.install" "$here/rusttier-desktop.install" .
         RUSTTIER_PKG_VERSION="$version" PKGDEST="$out" PKGEXT=.pkg.tar.zst makepkg --nodeps --nosign
         ;;
     *)

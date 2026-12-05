@@ -67,7 +67,11 @@ impl std::fmt::Display for ConnectError {
     }
 }
 
-impl Error for ConnectError {}
+impl Error for ConnectError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
 
 // Observe TCP reads before Hyper buffers them into headers or body frames.
 struct IdleSocket<S> {

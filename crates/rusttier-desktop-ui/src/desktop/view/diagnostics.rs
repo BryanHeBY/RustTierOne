@@ -1,41 +1,25 @@
 //! Show daemon and overlay health and export a report without login credentials.
 
 use gpui_kit::base::Disableable;
-use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_management_client::probe::{ProbeOutcome, ProbeTarget};
 use rusttier_management_client::service::{Operation, StartupPolicy, Status};
 
-use super::DesktopView;
+use super::{DesktopView, status_badge};
 use crate::management::Action;
 
 impl DesktopView {
     pub(super) fn diagnostics(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let service = match self.data.service {
-            Some(Status::Running) => self.local("Running", "运行中"),
-            Some(Status::Stopped) => self.local("Stopped", "已停止"),
-            Some(Status::Starting) => self.local("Starting", "正在启动"),
-            Some(Status::Stopping) => self.local("Stopping", "正在停止"),
-            Some(Status::Failed) => self.local("Failed", "启动失败"),
-            Some(Status::NotInstalled) => self.local("Not installed", "未安装"),
-            Some(Status::Paused) => self.local("Paused", "已暂停"),
-            _ => self.local("Unknown", "未知"),
-        };
-        let failure = self
-            .data
-            .result
-            .as_ref()
-            .and_then(|result| result.as_ref().err())
-            .cloned();
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .child(
                 div()
                     .flex()
@@ -50,76 +34,51 @@ impl DesktopView {
                     )
                     .child(
                         Button::new("refresh-status")
+                            .small()
                             .outline()
                             .label(self.strings.refresh)
                             .on_click(cx.listener(|view, _, _, cx| view.send(Action::Refresh, cx))),
                     ),
             )
-            .child(property(self.local("System service", "本地服务"), service))
-            .child(self.startup_control(cx))
+            .child(self.service_controls(cx))
             .when_some(self.snapshot(), |page, snapshot| {
-                page.child(property(
-                    self.local("Node ID", "节点 ID"),
-                    snapshot.status.address.clone(),
-                ))
-                .child(property(
-                    self.local("Overlay status", "组网状态"),
-                    self.strings.online_state(snapshot.status.online),
-                ))
-                .child(property(
-                    self.local("TCP fallback", "TCP 回退"),
-                    if snapshot.status.tcp_fallback_active {
-                        self.local("Active", "已启用")
-                    } else {
-                        self.local("Inactive", "未启用")
-                    },
-                ))
-                .child(property(
-                    self.local("Joined networks", "已加入网络"),
-                    snapshot.networks.len().to_string(),
-                ))
-            })
-            .when_some(failure, |page, failure| {
                 page.child(
                     div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(failure),
-                )
-            })
-            .child({
-                let status = self.data.service;
-                let blocked = self.data.startup == Some(StartupPolicy::Disabled);
-                let active = matches!(status, Some(Status::Running | Status::Paused));
-                let stopped = matches!(status, Some(Status::Stopped | Status::Failed));
-                div().flex().flex_wrap().gap_2().children(
-                    [
-                        (
-                            !blocked && stopped,
-                            Operation::Start,
-                            "start-service",
-                            self.local("Start service", "启动服务"),
-                        ),
-                        (
-                            !blocked && active,
-                            Operation::Restart,
-                            "restart-service",
-                            self.local("Restart service", "重启服务"),
-                        ),
-                        (
-                            active,
-                            Operation::Stop,
-                            "stop-service",
-                            self.local("Stop service", "停止服务"),
-                        ),
-                    ]
-                    .into_iter()
-                    .filter(|(show, ..)| *show)
-                    .map(|(_, operation, id, label)| {
-                        Button::new(id).outline().label(label).on_click(cx.listener(
-                            move |view, _, _, cx| view.send(Action::Service(operation), cx),
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(self.metric(
+                            self.local("Node ID", "节点 ID"),
+                            snapshot.status.address.clone(),
+                            cx,
                         ))
-                    }),
+                        .child(self.metric(
+                            self.local("Overlay status", "组网状态"),
+                            status_badge(
+                                self.strings.online_state(snapshot.status.online),
+                                if snapshot.status.online {
+                                    theme.success
+                                } else {
+                                    theme.muted_foreground
+                                },
+                                theme.foreground,
+                            ),
+                            cx,
+                        ))
+                        .child(self.metric(
+                            self.local("TCP fallback", "TCP 回退"),
+                            if snapshot.status.tcp_fallback_active {
+                                self.local("Active", "已启用")
+                            } else {
+                                self.local("Inactive", "未启用")
+                            },
+                            cx,
+                        ))
+                        .child(self.metric(
+                            self.local("Joined networks", "已加入网络"),
+                            snapshot.networks.len().to_string(),
+                            cx,
+                        )),
                 )
             })
             .child(
@@ -129,6 +88,7 @@ impl DesktopView {
                     .gap_2()
                     .child(
                         Button::new("copy-report")
+                            .small()
                             .outline()
                             .label(self.local("Copy diagnostics", "复制诊断摘要"))
                             .disabled(self.snapshot().is_none())
@@ -142,29 +102,132 @@ impl DesktopView {
                     )
                     .child(
                         Button::new("save-report")
+                            .small()
                             .outline()
                             .label(self.local("Save diagnostics", "保存诊断报告"))
                             .disabled(self.snapshot().is_none())
                             .on_click(cx.listener(|view, _, _, cx| view.save_report(cx))),
-                    )
-                    .children(authorization(self, cx)),
+                    ),
             )
             .child(self.probe_controls(cx))
             .child(self.migration_controls(cx))
             .child(
-                Button::new("choose-import-source")
-                    .outline()
-                    .label(self.local(
-                        "Choose ZeroTier state directory…",
-                        "选择 ZeroTier 状态目录…",
-                    ))
-                    .on_click(cx.listener(|view, _, _, cx| view.choose_import_source(cx))),
+                div().flex().child(
+                    Button::new("choose-import-source")
+                        .small()
+                        .outline()
+                        .label(self.local(
+                            "Choose ZeroTier state directory…",
+                            "选择 ZeroTier 状态目录…",
+                        ))
+                        .on_click(cx.listener(|view, _, _, cx| view.choose_import_source(cx))),
+                ),
+            )
+    }
+
+    pub(super) fn service_label(&self, status: Option<Status>) -> &'static str {
+        match status {
+            Some(Status::Running) => self.local("Running", "运行中"),
+            Some(Status::Stopped) => self.local("Stopped", "已停止"),
+            Some(Status::Starting) => self.local("Starting", "正在启动"),
+            Some(Status::Stopping) => self.local("Stopping", "正在停止"),
+            Some(Status::Failed) => self.local("Service failed", "服务故障"),
+            Some(Status::NotInstalled) => self.local("Service not installed", "服务未安装"),
+            Some(Status::Paused) => self.local("Paused", "已暂停"),
+            _ => self.local("Unknown", "未知"),
+        }
+    }
+
+    fn service_controls(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let status = self.data.service;
+        let active = matches!(status, Some(Status::Running | Status::Paused));
+        let startable = matches!(status, Some(Status::Stopped | Status::Failed))
+            && self.data.startup != Some(StartupPolicy::Disabled);
+        let color = match status {
+            Some(Status::Running) => theme.success,
+            Some(Status::Starting | Status::Stopping | Status::Paused) => theme.warning,
+            Some(Status::Failed) => theme.danger,
+            _ => theme.muted_foreground,
+        };
+        let busy = self.data.administrator_busy;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .bg(theme.muted.opacity(0.3))
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.local("System service", "本地服务")),
+                            )
+                            .child(status_badge(
+                                self.service_label(status),
+                                color,
+                                theme.foreground,
+                            )),
+                    )
+                    .when(
+                        active && self.data.startup != Some(StartupPolicy::Disabled),
+                        |row| {
+                            row.child(
+                                Button::new("restart-service")
+                                    .small()
+                                    .ghost()
+                                    .label(self.local("Restart", "重启"))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.send(Action::Service(Operation::Restart), cx)
+                                    })),
+                            )
+                        },
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_x_5()
+                    .gap_y_2()
+                    .child(
+                        Switch::new("service-running")
+                            .small()
+                            .color(theme.success)
+                            .label(self.local("Run service now", "当前运行服务"))
+                            .checked(active)
+                            .disabled(busy || !(active || startable))
+                            .on_change(cx.listener(|view, enabled, _, cx| {
+                                let operation = if *enabled {
+                                    Operation::Start
+                                } else {
+                                    Operation::Stop
+                                };
+                                view.send(Action::Service(operation), cx);
+                            })),
+                    )
+                    .child(self.startup_control(cx)),
             )
     }
 
     fn startup_control(&self, cx: &Context<Self>) -> Div {
         let policy = self.data.startup;
-        let label = self.local("Start service at boot", "开机启动服务");
+        let label = self.local("Start at boot", "开机启动");
         if cfg!(any(target_os = "linux", windows))
             && matches!(
                 policy,
@@ -173,6 +236,8 @@ impl DesktopView {
         {
             return div().child(
                 Switch::new("service-startup")
+                    .small()
+                    .disabled(self.data.administrator_busy)
                     .label(label)
                     .checked(policy == Some(StartupPolicy::Automatic))
                     .on_change(cx.listener(|view, enabled, _, cx| {
@@ -192,7 +257,35 @@ impl DesktopView {
             Some(StartupPolicy::NotInstalled) => self.local("Not installed", "未安装"),
             _ => self.local("Unknown", "未知"),
         };
-        property(label, status)
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_sm()
+            .child(label)
+            .child(status_badge(
+                status,
+                cx.theme().muted_foreground,
+                cx.theme().foreground,
+            ))
+    }
+
+    fn metric(&self, label: &'static str, value: impl IntoElement, cx: &Context<Self>) -> Div {
+        div()
+            .min_w(px(116.))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .px_2()
+            .text_sm()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .child(value)
     }
 
     fn save_report(&self, cx: &mut Context<Self>) {
@@ -238,7 +331,7 @@ impl DesktopView {
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .border_t_1()
             .border_color(cx.theme().border)
             .pt_4()
@@ -261,6 +354,7 @@ impl DesktopView {
                     .children(networks.iter().map(|network| {
                         let id = network.id.clone();
                         let button = Button::new(SharedString::from(format!("probe-{}", id)))
+                            .small()
                             .label(if network.name.is_empty() {
                                 id.clone()
                             } else {
@@ -285,11 +379,16 @@ impl DesktopView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.probe_address)),
+                            .child(Input::new(&self.probe_address).small()),
                     )
-                    .child(div().w(px(155.)).child(Input::new(&self.probe_port)))
+                    .child(
+                        div()
+                            .w(px(144.))
+                            .child(Input::new(&self.probe_port).small()),
+                    )
                     .child(
                         Button::new("probe-start")
+                            .small()
                             .outline()
                             .label(self.local("Test", "测试"))
                             .disabled(!enabled)
@@ -529,6 +628,7 @@ impl DesktopView {
     }
 }
 
+#[cfg(unix)]
 fn property(label: &'static str, value: impl Into<SharedString>) -> Div {
     div()
         .flex()
@@ -536,24 +636,4 @@ fn property(label: &'static str, value: impl Into<SharedString>) -> Div {
         .text_sm()
         .child(div().w(px(128.)).child(label))
         .child(value.into())
-}
-
-#[cfg(windows)]
-fn authorization(view: &DesktopView, cx: &Context<DesktopView>) -> Option<Button> {
-    Some(
-        Button::new("authorize")
-            .outline()
-            .label(view.strings.authorize)
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.feedback = crate::platform::authorize(&view.state_dir, view.language)
-                    .err()
-                    .map(|error| error.to_string());
-                cx.notify();
-            })),
-    )
-}
-
-#[cfg(unix)]
-fn authorization(_: &DesktopView, _: &Context<DesktopView>) -> Option<Button> {
-    None
 }

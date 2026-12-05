@@ -143,6 +143,16 @@ impl ManagementClient {
         let response = self.send(request).await?;
         let status = response.status();
         if !status.is_success() {
+            if matches!(
+                status,
+                hyper::StatusCode::UNAUTHORIZED | hyper::StatusCode::FORBIDDEN
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("daemon returned HTTP {status}"),
+                )
+                .into());
+            }
             return Err(format!("daemon returned HTTP {status}").into());
         }
         read_body(response).await

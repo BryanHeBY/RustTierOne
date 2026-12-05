@@ -6,8 +6,13 @@ use std::path::Path;
 use std::ptr;
 
 use rusttier_i18n::Language;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LocalFree,
+};
+use windows_sys::Win32::Security::{
+    Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL,
@@ -38,10 +43,61 @@ impl Drop for Instance {
 
 pub(crate) fn authorize(state: &Path, language: Language) -> io::Result<()> {
     elevate(&format!(
-        "--language {} --state-dir {} --authorize",
+        "--language {} --state-dir {} --authorize {}",
         language.tag(),
-        quote_path(state)?
+        quote_path(state)?,
+        current_user_sid()?,
     ))
+}
+
+pub(crate) fn current_user_sid() -> io::Result<String> {
+    let mut token = ptr::null_mut();
+    // SAFETY: The process pseudo-handle is always valid and the output slot is writable.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let result = token_user_sid(token);
+    // SAFETY: Opening the token succeeded and transferred ownership of this handle.
+    unsafe { CloseHandle(token) };
+    result
+}
+
+fn token_user_sid(token: HANDLE) -> io::Result<String> {
+    let mut length = 0;
+    // SAFETY: With size zero Windows only reports the required length.
+    unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut length) };
+    if (length as usize) < std::mem::size_of::<TOKEN_USER>() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0usize; (length as usize).div_ceil(std::mem::size_of::<usize>())];
+    // SAFETY: The aligned buffer holds at least length bytes for the token user and its SID.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            length,
+            &mut length,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut string = ptr::null_mut();
+    // SAFETY: Windows populated the buffer with a TOKEN_USER and a SID owned by that buffer.
+    let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    // SAFETY: The SID remains alive and string is a writable output slot.
+    if unsafe { ConvertSidToStringSidW(sid, &mut string) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The API returns an owned NUL-terminated string.
+    let result = unsafe {
+        let length = (0..).find(|&offset| *string.add(offset) == 0).unwrap();
+        let result = String::from_utf16_lossy(std::slice::from_raw_parts(string, length));
+        LocalFree(string.cast());
+        result
+    };
+    Ok(result)
 }
 
 pub(crate) fn import(state: &Path, language: Language, source: Option<&Path>) -> io::Result<()> {

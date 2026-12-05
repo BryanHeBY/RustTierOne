@@ -9,6 +9,8 @@ use std::path::Path;
 use rusttier_i18n::Language;
 use rusttier_management_client::service::{self, Operation};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_access;
 #[cfg(unix)]
 pub(crate) mod migration;
 #[cfg(windows)]
@@ -41,15 +43,27 @@ fn operation_argument(operation: Operation) -> &'static str {
 #[cfg(target_os = "linux")]
 fn privilege_command(operation: Operation) -> io::Result<()> {
     use std::process::Command;
-    let status = Command::new("/usr/bin/pkexec")
+    let output = Command::new("/usr/bin/pkexec")
         .args([
+            "--disable-internal-agent",
             "/usr/bin/rusttier-cli",
             "service",
             operation_argument(operation),
         ])
-        .status()?;
-    if !status.success() {
-        return Err(io::Error::other("service operation was declined or failed"));
+        .output()?;
+    if !output.status.success() {
+        if output.status.code() == Some(126) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "administrator authorization canceled",
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(io::Error::other(if stderr.trim().is_empty() {
+            "the authorized service operation failed".into()
+        } else {
+            stderr.trim().to_owned()
+        }));
     }
     Ok(())
 }

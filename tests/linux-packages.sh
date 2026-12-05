@@ -57,15 +57,23 @@ assert_owner() {
 for path in usr/bin/{rusttier-one,rusttier-cli,rusttier-idtool} usr/lib/systemd/system/rusttier-one.service usr/lib/sysusers.d/rusttier-one.conf; do
     assert_owner "$path" 0
 done
-for path in usr/bin/rusttier-desktop-ui usr/share/applications/org.rusttier.desktop.desktop usr/share/icons/hicolor/scalable/apps/org.rusttier.desktop.svg; do
+for path in usr/bin/rusttier-desktop-ui usr/lib/rusttier/{grant-desktop-access,desktop-install-note} \
+    usr/share/polkit-1/actions/org.rusttier.one.desktop-access.policy \
+    usr/share/applications/org.rusttier.desktop.desktop usr/share/icons/hicolor/scalable/apps/org.rusttier.desktop.svg; do
     assert_owner "$path" 1
 done
+bsdtar -xOf "${arch_desktop[0]}" .INSTALL | grep -F '/usr/lib/rusttier/desktop-install-note'
+rpm -qp --scripts "${rpm_desktop[0]}" | grep -F '/usr/lib/rusttier/desktop-install-note'
 
 test ! -e /usr/bin/rusttier-one
 test ! -e /var/lib/rusttier-one
+desktop_test_user=
 cleanup() {
     sudo -n systemctl unmask rusttier-one.service >/dev/null 2>&1 || true
     sudo -n dpkg --purge rusttier-desktop rusttier-one >/dev/null 2>&1 || true
+    if [[ -n $desktop_test_user ]]; then
+        sudo -n userdel "$desktop_test_user" || true
+    fi
 }
 trap cleanup EXIT
 if [[ ! -c /dev/net/tun ]]; then
@@ -89,7 +97,7 @@ await_node() {
 }
 address=$(await_node)
 pid=$(systemctl show -p MainPID --value rusttier-one.service)
-sudo -n dpkg -i "${deb_desktop[0]}"
+sudo -n env LC_ALL=C dpkg -i "${deb_desktop[0]}" | grep -F 'Sign out of the desktop session and back in'
 test -x /usr/bin/rusttier-desktop-ui
 test "$(systemctl show -p MainPID --value rusttier-one.service)" = "$pid"
 sudo -n runuser -u nobody -g rusttier -- curl -fsS --unix-socket /run/rusttier-one/management.sock \
@@ -99,6 +107,33 @@ if sudo -n runuser -u nobody -g nogroup -- curl -fsS --unix-socket /run/rusttier
     printf '%s\n' 'A user outside the rusttier group connected to management.' >&2
     exit 1
 fi
+fixture=rusttier-package-test
+sudo -n useradd --system --no-create-home "$fixture"
+desktop_test_user=$fixture
+desktop_test_uid=$(id -u "$desktop_test_user")
+helper=/usr/lib/rusttier/grant-desktop-access
+if sudo -n runuser -u "$desktop_test_user" -- env "PKEXEC_UID=$desktop_test_uid" "$helper" ||
+    sudo -n env "PKEXEC_UID=$desktop_test_uid" "$helper" unused-argument; then
+    printf '%s\n' 'The desktop grant helper accepted an unauthorized invocation.' >&2
+    exit 1
+fi
+(
+    coproc OLD_DESKTOP {
+        sudo -n runuser -u "$desktop_test_user" -- bash -c '
+            printf "ready\n"
+            read -rt 15 signal && [ "$signal" = check ] || exit 1
+            ! curl -fsS --unix-socket /run/rusttier-one/management.sock http://localhost/status
+        '
+    }
+    stale_pid=$OLD_DESKTOP_PID
+    read -rt 5 -u "${OLD_DESKTOP[0]}" ready
+    test "$ready" = ready
+    sudo -n env "PKEXEC_UID=$desktop_test_uid" "$helper"
+    sudo -n runuser -u "$desktop_test_user" -- curl -fsS --unix-socket /run/rusttier-one/management.sock \
+        http://localhost/status | jq -e --arg address "$address" '.address == $address'
+    printf 'check\n' >&"${OLD_DESKTOP[1]}"
+    wait "$stale_pid"
+)
 rusttier-cli --json service status | jq -e '.status == "running" and .startup == "automatic"'
 sudo -n rusttier-cli --json service disable | jq -e '.status == "running" and .startup == "manual"'
 test "$(systemctl show -p MainPID --value rusttier-one.service)" = "$pid"

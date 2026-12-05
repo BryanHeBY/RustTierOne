@@ -2,7 +2,7 @@
 pkgbase=rusttier-one
 pkgname=('rusttier-one' 'rusttier-desktop')
 pkgver=$RUSTTIER_PKG_VERSION
-pkgrel=2
+pkgrel=3
 arch=('x86_64' 'aarch64')
 url='https://github.com/BryanHeBY/RustTierOne'
 options=('!debug' '!strip')
@@ -18,6 +18,7 @@ package_rusttier-one() {
 package_rusttier-desktop() {
     pkgdesc='Desktop interface for RustTier One'
     license=('Apache-2.0')
-    depends=("rusttier-one=$pkgver-$pkgrel" 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'fontconfig' 'polkit')
+    depends=("rusttier-one=$pkgver-$pkgrel" 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'fontconfig' 'polkit' 'shadow')
+    install=rusttier-desktop.install
     cp -R --preserve=mode "$srcdir/../payload/desktop/." "$pkgdir/"
 }

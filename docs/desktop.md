@@ -15,9 +15,9 @@ rusttier-cli --json probe 8056c2e21c000001 192.168.50.20 --tcp-port 443
 
 ## Install and authorize
 
-- **Windows.** Run the English or Simplified Chinese MSI. If the app cannot read service credentials, open Diagnostics and select **Authorize Desktop Access**. Windows stores the token in Credential Manager. [Windows installation](windows.md)
-- **Linux.** Install `rusttier-desktop` and its matching `rusttier-one` dependency from the same release. With downloaded package files, give both files to `apt install`, `dnf install`, or `pacman -U` in one transaction. An administrator can add a desktop user to the `rusttier` group with `sudo usermod -aG rusttier USERNAME`. Sign out and back in to activate group membership.
-- **macOS.** The Apple Silicon development package installs RustTierOne in Applications, along with its LaunchDaemon and CLI. Local administrators can access the management socket. The development installer uses ad hoc app signing. [macOS development package](daemon.md#macos-development-package)
+- **Windows.** Run the English or Simplified Chinese MSI. When prompted, select **Authorize desktop access** and approve UAC with the same administrator account that runs the app. The resulting token belongs to that account in Credential Manager. [Windows installation](windows.md)
+- **Linux.** Install `rusttier-desktop` and its matching `rusttier-one` package. With downloaded files, pass both to `apt install`, `dnf install`, or `pacman -U` together. Select **Authorize desktop access** in the app and approve the administrator prompt, or run `sudo usermod -aG rusttier USERNAME`. Membership grants management of all local RustTier networks. Sign out of the desktop session and sign back in. To use the group immediately in a terminal, quit the tray completely, run `newgrp rusttier`, and launch `rusttier-desktop-ui` from that shell.
+- **macOS.** The Apple Silicon development package installs RustTierOne in Applications, along with its LaunchDaemon and CLI. Accounts in the local `admin` group can access the management socket. Sign out and back in if your group membership changed. The development installer uses ad hoc app signing. [macOS development package](daemon.md#macos-development-package)
 
 Linux tray visibility depends on the desktop session's support for StatusNotifierItem. The application can also be launched from the app menu. On every platform, `--language en` and `--language zh-CN` override the system language.
 

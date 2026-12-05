@@ -1,6 +1,6 @@
 Name:           rusttier-one
 Version:        %{rusttier_version}
-Release:        2%{?dist}
+Release:        3%{?dist}
 Summary:        RustTier One overlay networking client
 License:        Apache-2.0 AND MPL-2.0
 URL:            https://github.com/BryanHeBY/RustTierOne
@@ -19,6 +19,7 @@ License:        Apache-2.0
 Requires:       %{name}%{?_isa} = %{version}-%{release}
 Requires:       fontconfig
 Requires:       /usr/bin/pkexec
+Requires:       shadow-utils
 
 %description -n rusttier-desktop
 Manage RustTier networks and the local service from the desktop and tray.
@@ -35,6 +36,11 @@ if [ -d /run/systemd/system ]; then
     if [ "$1" -eq 1 ]; then
         systemctl preset rusttier-one.service >/dev/null 2>&1 || :
     fi
+fi
+
+%post -n rusttier-desktop
+if [ "$1" -eq 1 ]; then
+    /usr/lib/rusttier/desktop-install-note
 fi
 
 %preun
@@ -61,5 +67,8 @@ fi
 %files -n rusttier-desktop
 %license /usr/share/licenses/rusttier-desktop/
 /usr/bin/rusttier-desktop-ui
+/usr/lib/rusttier/desktop-install-note
+/usr/lib/rusttier/grant-desktop-access
 /usr/share/applications/org.rusttier.desktop.desktop
 /usr/share/icons/hicolor/scalable/apps/org.rusttier.desktop.svg
+/usr/share/polkit-1/actions/org.rusttier.one.desktop-access.policy

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Show the same authorization instructions in all three package managers.
+case ${LC_ALL:-${LC_MESSAGES:-${LANG:-C}}} in
+    zh*) printf '%s\n' 'RustTierOne 桌面端需要本机管理权限。首次打开 App 时选择「授权桌面访问」，经管理员确认后请注销桌面会话并重新登录。' ;;
+    *) printf '%s\n' 'RustTierOne desktop needs local management access. Select Authorize desktop access in the app. Sign out of the desktop session and back in after approval.' ;;
+esac

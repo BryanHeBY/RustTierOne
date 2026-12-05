@@ -41,7 +41,7 @@ An environment variable set in your PowerShell session affects programs launched
 
 Use `rusttier-cli.exe set <network-id> allowDefault=1` to accept the controller's default routes. The daemon installs two more-specific routes for each enabled default and pins its physical sockets to their interfaces. Use `allowDNS=1` to install the controller's DNS suffix and nameservers in Windows Name Resolution Policy Table. The daemon removes its routes and DNS rule when you disable the corresponding policy or leave the network.
 
-Build the optional native tray with `cargo build --locked --release -p rusttier-desktop-ui`. Run `rusttier-desktop-ui.exe` in your Windows desktop session. If the tray cannot read the service token, use **Authorize Desktop Access** in its menu and approve the UAC prompt under the same Windows account. The tray stores the authorized credential in Windows Credential Manager for that account. It provides join, leave, DNS and route settings, and opens SSO in the default browser.
+Build the optional native tray with `cargo build --locked --release -p rusttier-desktop-ui`. Run `rusttier-desktop-ui.exe` in your Windows desktop session. If the window reports that desktop access is required, select **Authorize desktop access** and approve UAC with the same administrator account. The tray stores the authorized credential in Windows Credential Manager for that account. It provides join, leave, DNS and route settings, and opens SSO in the default browser.
 
 The tray follows the Windows display language for English and Simplified Chinese. Pass `--language en` or `--language zh-CN` to select a language explicitly. RustTier's local sign-in result page follows the browser language.
 

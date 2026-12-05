@@ -1,0 +1,9 @@
+#!/bin/sh
+# Print desktop setup instructions when the desktop package is configured.
+set -eu
+
+if [ "$1" = configure ]; then
+    /usr/lib/rusttier/desktop-install-note
+fi
+
+#DEBHELPER#

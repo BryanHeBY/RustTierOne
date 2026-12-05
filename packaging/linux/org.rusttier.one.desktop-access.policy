@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>RustTierOne</vendor>
+  <action id="org.rusttier.one.desktop-access">
+    <description>Authorize RustTierOne desktop access</description>
+    <description xml:lang="zh_CN">授权 RustTierOne 桌面访问</description>
+    <message>Administrator authentication is required to let this account manage all local RustTier networks.</message>
+    <message xml:lang="zh_CN">允许当前账号管理本机所有 RustTier 网络需要管理员验证。</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/rusttier/grant-desktop-access</annotate>
+  </action>
+</policyconfig>

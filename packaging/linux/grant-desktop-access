@@ -1,0 +1,15 @@
+#!/bin/sh
+# Grant the local caller access after polkit authenticates an administrator.
+set -eu
+
+[ "$#" -eq 0 ] && [ "$(/usr/bin/id -u)" -eq 0 ] || exit 1
+uid=${PKEXEC_UID-}
+case "$uid" in
+    ''|*[!0-9]*) exit 1 ;;
+esac
+[ "$uid" -gt 0 ] || exit 1
+entry=$(/usr/bin/getent -s files passwd "$uid")
+account=${entry%%:*}
+[ -n "$account" ] || exit 1
+/usr/bin/getent -s files group rusttier >/dev/null
+exec /usr/sbin/usermod -a -G rusttier -- "$account"
