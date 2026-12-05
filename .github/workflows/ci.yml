@@ -179,15 +179,16 @@ jobs:
   macos:
     name: macOS ARM64
     runs-on: macos-15
-    # A cold runner compiles both test and optimized package binaries.
-    timeout-minutes: 45
-    env:
+    timeout-minutes: 35
+    env: &macos-deployment
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &macos-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Apple Silicon Rust and Xcode
+      - &macos-toolchain
+        name: Set up Apple Silicon Rust and Xcode
         run: |
           test "$(uname -m)" = arm64
           rustup toolchain install stable --profile minimal --component clippy
@@ -241,6 +242,21 @@ jobs:
             'select(.reason == "compiler-artifact" and .target.name == "rusttier_daemon" and .executable != null) | .executable')
           test -x "$daemon_tests"
           sudo -n "$daemon_tests" --ignored --nocapture session_owned_split_dns_updates_and_withdraws
+
+  macos-packages:
+    name: macOS ARM64 packages
+    runs-on: macos-15
+    # The release dependency tree, including GPUI, can take longer on a cold runner.
+    timeout-minutes: 45
+    env: *macos-deployment
+    steps:
+      - *macos-checkout
+      - *macos-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-packages-arm64
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' }}
       - name: Build and verify the development package
         run: |
           cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool -p rusttier-desktop-ui
@@ -288,6 +304,14 @@ jobs:
           llvm="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
           test -f "$llvm/libclang.dylib"
           echo "LIBCLANG_PATH=$llvm" >> "$GITHUB_ENV"
+      - name: Start the ARM64 iOS Simulator
+        run: |
+          devices=$(xcrun simctl list devices available -j)
+          device=$(jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.isAvailable and (.name | startswith("iPhone")))][0].udid // empty' <<< "$devices")
+          test -n "$device"
+          xcrun simctl boot "$device"
+          echo "RUSTTIER_IOS_SIMULATOR=$device" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER=xcrun simctl spawn $device" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ios-arm64
@@ -299,14 +323,8 @@ jobs:
         run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim --no-run
       - name: Lint the iOS SDK
         run: cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- -D warnings
-      - name: Boot the ARM64 iOS Simulator
-        run: |
-          devices=$(xcrun simctl list devices available -j)
-          device=$(jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.isAvailable and (.name | startswith("iPhone")))][0].udid // empty' <<< "$devices")
-          test -n "$device"
-          xcrun simctl boot "$device"
-          xcrun simctl bootstatus "$device" -b
-          echo "CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER=xcrun simctl spawn $device" >> "$GITHUB_ENV"
+      - name: Wait for the ARM64 iOS Simulator
+        run: xcrun simctl bootstatus "$RUSTTIER_IOS_SIMULATOR" -b
       - name: Run SDK tests inside the Simulator
         timeout-minutes: 8
         run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- --include-ignored --nocapture --test-threads=1
