@@ -100,7 +100,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not activate the imported identity' }
     $result = $reply | ConvertFrom-Json
     if (!$result.activated -or (Get-RustTierNodeId) -ne $expected) { throw 'RustTier started with the wrong identity' }
-    if (!(Test-Path (Join-Path $result.backup 'identity.secret'))) { throw 'Import did not preserve the prior identity in a backup' }
+    # The importer reports a canonical Windows path, which can start with \\?\.
+    # Query it literally so PowerShell cannot interpret the question mark as a wildcard.
+    $backedUpPublic = [IO.Path]::Combine($result.backup, 'identity.public')
+    $backupEntries = [IO.Directory]::GetFiles($result.backup) | ForEach-Object { [IO.Path]::GetFileName($_) }
+    if ('identity.secret' -notin $backupEntries -or
+        [IO.File]::ReadAllText($backedUpPublic) -notlike "${node}:*") {
+        throw "Import did not preserve the prior identity in $($result.backup)"
+    }
     if ((Get-Content -Raw $tokenPath) -ne $token) { throw 'Import changed the existing management token' }
     if ((Get-Content -Raw (Join-Path $state "networks.d/$network.local.conf")) -notmatch 'allowDNS=1') {
         throw 'Import lost the saved network policy'
