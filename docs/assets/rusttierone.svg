@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-labelledby="title">
   <title id="title">RustTierOne — Ferris Orange</title>
-  <rect x="1" y="1" width="62" height="62" rx="15" fill="#F05B3F"/>
+  <rect width="64" height="64" rx="13" fill="#F05B3F"/>
   <g fill="none" stroke="#181A21" stroke-width="4.9" stroke-linecap="round" stroke-linejoin="round">
     <path d="M13 13h38M32 13v12"/>
     <circle cx="32" cy="34.7" r="9.7"/>

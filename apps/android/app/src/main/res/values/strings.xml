@@ -17,10 +17,12 @@
     <string name="duplicate_network">This network is already saved.</string>
     <string name="local_label">Local label (optional)</string>
     <string name="save_label">Save label</string>
+    <string name="edit_label">Edit local label</string>
     <string name="save">Save</string>
     <string name="cancel">Cancel</string>
     <string name="connect">Connect</string>
     <string name="switch_network">Switch to this network</string>
+    <string name="vpn_connection">VPN connection</string>
     <string name="disconnect">Disconnect</string>
     <string name="connecting">Waiting for network configuration</string>
     <string name="disconnecting">Disconnecting</string>
@@ -51,4 +53,5 @@
     <string name="path_unknown">No preferred direct path</string>
     <string name="latency">%1$d ms</string>
     <string name="copy_diagnostics">Copy diagnostics</string>
+    <string name="vpn_addresses">VPN addresses</string>
 </resources>

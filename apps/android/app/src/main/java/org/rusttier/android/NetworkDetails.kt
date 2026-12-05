@@ -8,6 +8,7 @@ import android.net.Uri
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,7 +16,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -30,6 +30,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 
 @StringRes
@@ -55,6 +58,7 @@ internal fun NetworkDetails(
     profile: Profile,
     live: ConnectionState?,
     otherActive: Boolean,
+    consentPending: Boolean,
     close: () -> Unit,
     disconnect: () -> Unit,
     connect: () -> Unit,
@@ -65,38 +69,48 @@ internal fun NetworkDetails(
     val context = LocalContext.current
     var confirmRemove by rememberSaveable(profile.id) { mutableStateOf(false) }
     var label by rememberSaveable(profile.id) { mutableStateOf(profile.title) }
+    var editingLabel by rememberSaveable(profile.id) { mutableStateOf(false) }
     val state = live ?: ConnectionState()
     val connecting = state.status == "CONNECTING"
     val disconnecting = state.status == "DISCONNECTING"
     val running = live != null && state.status !in setOf("DISCONNECTED", "ERROR")
-    LazyColumn(modifier.fillMaxSize().padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    val title = profile.title.ifBlank { state.networkName ?: profile.id }
+    LazyColumn(
+        modifier.fillMaxSize().padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         item {
             TextButton(onClick = close) { Text(stringResource(R.string.back_networks)) }
-            Text(
-                profile.title.ifBlank { state.networkName ?: profile.id },
-                style = MaterialTheme.typography.headlineSmall,
-            )
-            Text(profile.id)
+            Text(title, style = MaterialTheme.typography.headlineSmall)
+            if (title != profile.id) {
+                Text(profile.id, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+            }
         }
         item {
-            Text(stringResource(statusLabel(state)), style = MaterialTheme.typography.titleMedium)
+            val connectionLabel = stringResource(if (otherActive) R.string.switch_network else R.string.vpn_connection)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(connectionLabel, style = MaterialTheme.typography.titleMedium)
+                    ConnectionBadge(state)
+                }
+                Switch(
+                    checked = running,
+                    enabled = !disconnecting && !consentPending,
+                    onCheckedChange = { enabled -> if (enabled) connect() else disconnect() },
+                    modifier = Modifier.semantics { contentDescription = connectionLabel },
+                )
+            }
             state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (running) {
-                    Button(onClick = disconnect, enabled = !disconnecting) {
-                        Text(stringResource(R.string.disconnect))
-                    }
-                } else {
-                    Button(onClick = connect) {
-                        Text(stringResource(if (otherActive) R.string.switch_network else R.string.connect))
-                    }
-                }
-                state.nodeId?.let { id ->
-                    TextButton(onClick = {
-                        context.getSystemService(ClipboardManager::class.java)
-                            .setPrimaryClip(ClipData.newPlainText(context.getString(R.string.node_id), id))
-                    }) { Text(stringResource(R.string.copy_node_id)) }
-                }
+            state.nodeId?.let { id ->
+                TextButton(onClick = {
+                    context.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newPlainText(context.getString(R.string.node_id), id))
+                }) { Text(stringResource(R.string.copy_node_id)) }
             }
             if (state.status == "AUTHENTICATION_REQUIRED") {
                 val uri = state.authUrl?.let(Uri::parse)
@@ -109,20 +123,7 @@ internal fun NetworkDetails(
                 }
             }
         }
-        items(state.addresses) { Text(it) }
-        item {
-            OutlinedTextField(
-                value = label,
-                onValueChange = { label = it.take(80) },
-                singleLine = true,
-                label = { Text(stringResource(R.string.local_label)) },
-            )
-            if (label.trim() != profile.title) {
-                TextButton(onClick = { update(profile.copy(title = label.trim())) }) {
-                    Text(stringResource(R.string.save_label))
-                }
-            }
-        }
+        items(state.addresses) { Text(it, fontFamily = FontFamily.Monospace) }
         item {
             val editable = !connecting && !disconnecting
             Text(stringResource(R.string.routing_policy), style = MaterialTheme.typography.titleMedium)
@@ -130,10 +131,36 @@ internal fun NetworkDetails(
             PolicySwitch(R.string.allow_global, profile.global, editable && profile.managed) { update(profile.copy(global = it)) }
             PolicySwitch(R.string.allow_default, profile.defaultRoute, editable && profile.managed) { update(profile.copy(defaultRoute = it)) }
             PolicySwitch(R.string.allow_dns, profile.dns, editable && profile.managed && profile.defaultRoute) { update(profile.copy(dns = it)) }
-            Text(stringResource(R.string.vpn_dns_hint), style = MaterialTheme.typography.bodySmall)
+            Text(stringResource(R.string.vpn_dns_hint), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         item {
-            TextButton(onClick = { confirmRemove = true }) { Text(stringResource(R.string.remove_network)) }
+            if (editingLabel) {
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it.take(80) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.local_label)) },
+                )
+                Row {
+                    TextButton(onClick = { editingLabel = false }) { Text(stringResource(R.string.cancel)) }
+                    TextButton(onClick = {
+                        update(profile.copy(title = label.trim()))
+                        editingLabel = false
+                    }) { Text(stringResource(R.string.save_label)) }
+                }
+            } else {
+                TextButton(onClick = {
+                    label = profile.title
+                    editingLabel = true
+                }) { Text(stringResource(R.string.edit_label)) }
+            }
+        }
+        item {
+            TextButton(onClick = { confirmRemove = true }) {
+                Text(stringResource(R.string.remove_network), color = MaterialTheme.colorScheme.error)
+            }
         }
     }
     if (confirmRemove) {

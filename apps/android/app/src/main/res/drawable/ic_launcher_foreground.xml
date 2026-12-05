@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Keep the mark inside the foreground safe zone for circular OEM masks. -->
+    <group android:scaleX="1.08" android:scaleY="1.08" android:translateX="19.44" android:translateY="19.44">
+        <path android:strokeColor="#181A21" android:strokeWidth="4.9" android:strokeLineCap="round"
+            android:strokeLineJoin="round" android:pathData="M13,13H51M32,13V25M41.7,34.7A9.7,9.7 0,1 1,22.3 34.7A9.7,9.7 0,1 1,41.7 34.7M24.5,40.8V54M36,43.6L45,54" />
+    </group>
+</vector>

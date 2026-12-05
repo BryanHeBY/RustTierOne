@@ -2,7 +2,9 @@
 package org.rusttier.android
 
 import android.content.Intent
+import android.graphics.drawable.AdaptiveIconDrawable
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -27,6 +29,9 @@ class VpnLifecycleTest {
         assertTrue(underlayRank(3, validated = true, captive = false) > validatedCellular)
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
+        if (Build.VERSION.SDK_INT >= 26) {
+            assertTrue(context.packageManager.getApplicationIcon(context.applicationInfo) is AdaptiveIconDrawable)
+        }
         // Ad-hoc ZeroTier networks supply their configuration locally.
         val first = Profile("ff5f645f65000000", "First fixture")
         val second = Profile("ff5f665f67000000", "Second fixture")

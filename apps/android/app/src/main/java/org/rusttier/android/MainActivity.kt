@@ -20,6 +20,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -31,6 +32,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -56,6 +58,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
@@ -137,14 +142,14 @@ private fun RustTierApp(onPeerPage: (Boolean) -> Unit) {
         topBar = {
             Column(Modifier.statusBarsPadding()) {
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Image(painterResource(R.drawable.ic_rusttier), null, Modifier.size(40.dp))
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge)
-                        Text(stringResource(statusLabel(connection)), style = MaterialTheme.typography.bodyMedium)
+                        ConnectionBadge(connection)
                     }
                 }
                 PrimaryTabRow(selectedTabIndex = tab) {
@@ -163,6 +168,7 @@ private fun RustTierApp(onPeerPage: (Boolean) -> Unit) {
                         profile = profile,
                         live = connection.takeIf { it.profileId == profile.id },
                         otherActive = active != null && active != profile.id,
+                        consentPending = pendingConsent != null,
                         close = { selected = null },
                         disconnect = { RustTierVpnService.disconnect(context) },
                         connect = { connect(profile.id) },
@@ -192,9 +198,12 @@ private fun RustTierApp(onPeerPage: (Boolean) -> Unit) {
                             Card(onClick = { selected = profile.id }, modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     val live = connection.takeIf { it.profileId == profile.id }
-                                    Text(profile.title.ifBlank { live?.networkName ?: profile.id }, style = MaterialTheme.typography.titleMedium)
-                                    Text(profile.id, style = MaterialTheme.typography.bodySmall)
-                                    Text(stringResource(statusLabel(live ?: ConnectionState())))
+                                    val title = profile.title.ifBlank { live?.networkName ?: profile.id }
+                                    Text(title, style = MaterialTheme.typography.titleMedium)
+                                    if (title != profile.id) {
+                                        Text(profile.id, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                                    }
+                                    ConnectionBadge(live ?: ConnectionState())
                                 }
                             }
                         }
@@ -257,16 +266,51 @@ private fun AddNetwork(existing: Set<String>, dismiss: () -> Unit, save: (Profil
 
 @Composable
 private fun Peers(connection: ConnectionState, modifier: Modifier) {
-    LazyColumn(modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (connection.peers.isEmpty()) item { Text(stringResource(R.string.no_peers)) }
+    val colors = MaterialTheme.colorScheme
+    LazyColumn(
+        modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+    ) {
+        if (connection.peers.isEmpty()) item {
+            Text(stringResource(R.string.no_peers), Modifier.padding(vertical = 10.dp), color = colors.onSurfaceVariant)
+        }
         items(connection.peers, key = Peer::id) { peer ->
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(peer.name ?: peer.id, style = MaterialTheme.typography.titleMedium)
-                Text(if (peer.name != null) "${peer.id} · ${peer.role}" else peer.role)
-                val path = stringResource(if (peer.direct) R.string.path_direct else R.string.path_unknown)
-                Text(peer.latency?.let { "$path · ${stringResource(R.string.latency, it)}" } ?: path)
-                HorizontalDivider()
+            val roleTone = when (peer.role.lowercase()) {
+                "planet" -> StatusTone.Planet
+                "moon" -> StatusTone.Moon
+                else -> StatusTone.Neutral
             }
+            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            peer.name ?: peer.id,
+                            Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontFamily = if (peer.name == null) FontFamily.Monospace else FontFamily.Default,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (peer.name != null) {
+                            Text(peer.id, fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                        }
+                    }
+                    StatusBadge(peer.role, roleTone)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    StatusBadge(
+                        stringResource(if (peer.direct) R.string.path_direct else R.string.path_unknown),
+                        if (peer.direct) StatusTone.Positive else StatusTone.Warning,
+                    )
+                    peer.latency?.let {
+                        Text(stringResource(R.string.latency, it), style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant)
+                    }
+                }
+            }
+            HorizontalDivider(color = colors.outlineVariant)
         }
     }
 }
@@ -274,15 +318,35 @@ private fun Peers(connection: ConnectionState, modifier: Modifier) {
 @Composable
 private fun Diagnostics(connection: ConnectionState, active: String?, modifier: Modifier) {
     val context = LocalContext.current
-    LazyColumn(modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { Text(stringResource(R.string.diagnostics), style = MaterialTheme.typography.headlineSmall) }
-        item { Text(stringResource(statusLabel(connection))) }
-        connection.nodeId?.let { id -> item { Text(stringResource(R.string.node_id_value, id)) } }
-        active?.let { id -> item { Text(stringResource(R.string.network_id_value, id)) } }
-        items(connection.addresses) { Text(it) }
-        connection.error?.let { error -> item { Text(error) } }
+    val colors = MaterialTheme.colorScheme
+    LazyColumn(
+        modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         item {
-            TextButton(onClick = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.diagnostics), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                ConnectionBadge(connection)
+            }
+        }
+        if (connection.nodeId != null || active != null || connection.addresses.isNotEmpty()) {
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        connection.nodeId?.let { DiagnosticValue(R.string.node_id, it) }
+                        active?.let { DiagnosticValue(R.string.network_id, it) }
+                        if (connection.addresses.isNotEmpty()) {
+                            HorizontalDivider(color = colors.outlineVariant)
+                            DiagnosticValue(R.string.vpn_addresses, connection.addresses.joinToString("\n"))
+                        }
+                    }
+                }
+            }
+        }
+        connection.error?.let { error -> item { Text(error, color = colors.error) } }
+        item {
+            FilledTonalButton(onClick = {
                 val report = JSONObject()
                     .put("nodeId", connection.nodeId)
                     .put("networkId", active)
@@ -295,5 +359,19 @@ private fun Diagnostics(connection: ConnectionState, active: String?, modifier: 
                     .setPrimaryClip(ClipData.newPlainText(context.getString(R.string.diagnostics), report))
             }) { Text(stringResource(R.string.copy_diagnostics)) }
         }
+    }
+}
+
+@Composable
+private fun DiagnosticValue(label: Int, value: String) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            stringResource(label), Modifier.weight(0.9f),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            value, Modifier.weight(1.6f), fontFamily = FontFamily.Monospace,
+            textAlign = TextAlign.End, style = MaterialTheme.typography.bodySmall,
+        )
     }
 }

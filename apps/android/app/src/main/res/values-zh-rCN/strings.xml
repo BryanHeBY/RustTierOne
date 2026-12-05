@@ -17,10 +17,12 @@
     <string name="duplicate_network">该网络已保存。</string>
     <string name="local_label">本地名称（可选）</string>
     <string name="save_label">保存名称</string>
+    <string name="edit_label">编辑本地名称</string>
     <string name="save">保存</string>
     <string name="cancel">取消</string>
     <string name="connect">连接</string>
     <string name="switch_network">切换到此网络</string>
+    <string name="vpn_connection">VPN 连接</string>
     <string name="disconnect">断开</string>
     <string name="connecting">正在等待网络配置</string>
     <string name="disconnecting">正在断开</string>
@@ -51,4 +53,5 @@
     <string name="path_unknown">暂无首选直连路径</string>
     <string name="latency">%1$d 毫秒</string>
     <string name="copy_diagnostics">复制诊断信息</string>
+    <string name="vpn_addresses">VPN 地址</string>
 </resources>
