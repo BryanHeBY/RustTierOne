@@ -1,10 +1,8 @@
 //! Acquire, refresh, and release external UDP port mappings through NAT-PMP or UPnP.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -619,11 +617,7 @@ fn write_journal(path: &Path, entries: &[PermanentMapping]) -> io::Result<()> {
 }
 
 fn read_journal(path: &Path) -> io::Result<Vec<PermanentMapping>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    let file = match crate::credentials::open_nofollow(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),

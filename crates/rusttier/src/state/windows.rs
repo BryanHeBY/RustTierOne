@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
+use std::mem::size_of;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
@@ -16,8 +17,10 @@ use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, GetFileInformationByHandle, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, WRITE_DAC,
 };
 use windows_sys::core::w;
 
@@ -131,14 +134,84 @@ fn file_id(path: &Path) -> io::Result<(u32, u32, u32)> {
         .access_mode(FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: The handle and writable information structure outlive the call.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let info = file_info(&file)?;
     Ok((
         info.dwVolumeSerialNumber,
         info.nFileIndexHigh,
         info.nFileIndexLow,
     ))
+}
+
+fn file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The handle and writable information structure outlive the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+/// Snapshot used to detect file replacement and in-place edits.
+#[derive(PartialEq, Eq)]
+pub struct FileVersion {
+    volume: u32,
+    index: (u32, u32),
+    length: (u32, u32),
+    modified: i64,
+    changed: i64,
+}
+
+impl FileVersion {
+    /// Capture the current file or directory, returning `None` if it is missing.
+    pub fn read(path: &Path) -> io::Result<Option<Self>> {
+        let file = match OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let info = file_info(&file)?;
+        let mut times = FILE_BASIC_INFO::default();
+        // SAFETY: The owned handle and writable output structure are valid for this call.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&raw mut times).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(Self {
+            volume: info.dwVolumeSerialNumber,
+            index: (info.nFileIndexHigh, info.nFileIndexLow),
+            length: (info.nFileSizeHigh, info.nFileSizeLow),
+            modified: times.LastWriteTime,
+            changed: times.ChangeTime,
+        }))
+    }
+}
+
+pub(super) fn open_nofollow(path: &Path, restrict: bool) -> io::Result<File> {
+    let access = if restrict {
+        FILE_GENERIC_READ | WRITE_DAC
+    } else {
+        FILE_GENERIC_READ
+    };
+    let file = OpenOptions::new()
+        .access_mode(access)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected state reparse point",
+        ));
+    }
+    Ok(file)
 }

@@ -1,44 +1,25 @@
 //! Read management tokens and write private daemon state through durable replacement.
 
+#[cfg(test)]
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+use rusttier::state_files;
+pub(crate) use state_files::{FileVersion, ensure_directory as ensure_state_subdirectory};
 
 pub(crate) const TOKEN_FILE: &str = "authtoken.secret";
 pub(crate) const METRICS_TOKEN_FILE: &str = "metricstoken.secret";
 
-#[derive(PartialEq, Eq)]
-pub(crate) struct FileVersion {
-    device: u64,
-    inode: u64,
-    length: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl FileVersion {
-    pub(crate) fn read(path: &Path) -> io::Result<Option<Self>> {
-        let metadata = match fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        Ok(Some(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            length: metadata.len(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        }))
-    }
-}
-
 pub(crate) fn read_config(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    let file = options.open(path)?;
     let metadata = file.metadata()?;
     if metadata.is_dir() {
         return Err(io::Error::new(
@@ -63,21 +44,13 @@ pub(crate) fn read_config(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn ensure_state_subdirectory(path: &Path) -> io::Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => fs::File::open(path.parent().unwrap())?.sync_all(),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
-        Err(error) => Err(error),
-    }
+pub(crate) fn open_nofollow(path: &Path) -> io::Result<File> {
+    state_files::open_nofollow(path, false)
 }
 
 pub(crate) fn load_or_create_token(path: &Path) -> io::Result<String> {
     const MAX_FILE_BYTES: usize = 4096;
-    match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    match state_files::open_nofollow(path, true) {
         Ok(file) => {
             let metadata = file.metadata()?;
             if !metadata.is_file() {
@@ -86,9 +59,7 @@ pub(crate) fn load_or_create_token(path: &Path) -> io::Result<String> {
                     format!("{} must be a private regular file", path.display()),
                 ));
             }
-            if metadata.permissions().mode() & 0o077 != 0 {
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
+            state_files::restrict_private(&file)?;
             let mut contents = String::new();
             file.take((MAX_FILE_BYTES + 1) as u64)
                 .read_to_string(&mut contents)?;
@@ -117,15 +88,11 @@ pub(crate) fn load_or_create_token(path: &Path) -> io::Result<String> {
 
 pub(crate) fn write_private(path: &Path, value: &[u8]) -> io::Result<()> {
     stage_private(path, value)?.persist(path)?;
-    fs::File::open(path.parent().unwrap())?.sync_all()
+    state_files::sync_directory(path.parent().unwrap())
 }
 
 pub(crate) fn stage_private(path: &Path, value: &[u8]) -> io::Result<tempfile::NamedTempFile> {
-    let parent = path.parent().unwrap();
-    let mut staging = tempfile::NamedTempFile::new_in(parent)?;
-    staging.write_all(value)?;
-    staging.as_file().sync_all()?;
-    Ok(staging)
+    state_files::stage_private(path.parent().unwrap(), value)
 }
 
 #[cfg(test)]

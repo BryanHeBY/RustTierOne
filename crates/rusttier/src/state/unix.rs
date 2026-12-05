@@ -89,3 +89,38 @@ pub(super) fn persist_alias(file: tempfile::NamedTempFile, alias: &Path) -> io::
         Err(error) => Err(error.into()),
     }
 }
+
+/// Snapshot used to detect file replacement and in-place edits.
+#[derive(PartialEq, Eq)]
+pub struct FileVersion {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileVersion {
+    /// Capture the current file or directory, returning `None` if it is missing.
+    pub fn read(path: &Path) -> io::Result<Option<Self>> {
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }))
+    }
+}
+
+pub(super) fn open_nofollow(path: &Path, _restrict: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}

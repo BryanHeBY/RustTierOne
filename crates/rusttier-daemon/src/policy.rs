@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -246,19 +245,13 @@ fn remove_policy_files(
     paths: impl IntoIterator<Item = PathBuf>,
     keep: Option<&Path>,
 ) -> io::Result<()> {
-    let keep = keep.map(fs::symlink_metadata).transpose()?;
     let mut removed = false;
     for path in paths {
-        if let Some(keep) = &keep {
-            match fs::symlink_metadata(&path) {
-                // Both names can address the replacement on a case-insensitive filesystem.
-                Ok(metadata) if metadata.dev() == keep.dev() && metadata.ino() == keep.ino() => {
-                    continue;
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            }
+        // Both names can address the replacement on a case-insensitive filesystem.
+        if let Some(keep) = keep
+            && rusttier::state_files::same_record(keep, &path)?
+        {
+            continue;
         }
         match fs::remove_file(path) {
             Ok(()) => removed = true,
@@ -267,7 +260,7 @@ fn remove_policy_files(
         }
     }
     if removed {
-        fs::File::open(directory)?.sync_all()?;
+        rusttier::state_files::sync_directory(directory)?;
     }
     Ok(())
 }
@@ -476,7 +469,7 @@ impl NetworkPolicies {
         }
         if let Some(staging) = staging {
             staging.persist(&path)?;
-            fs::File::open(self.directory.as_path())?.sync_all()?;
+            rusttier::state_files::sync_directory(&self.directory)?;
         }
         if !files.is_empty() {
             remove_policy_files(&self.directory, files, Some(&path))?;

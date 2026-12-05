@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -249,11 +248,7 @@ fn parse_address(address: &str) -> io::Result<Url> {
 }
 
 fn read_metadata(path: &Path) -> io::Result<Option<String>> {
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    let file = match crate::credentials::open_nofollow(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -968,6 +963,7 @@ impl StateStore for SessionStore {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use axum::extract::State;
@@ -1089,6 +1085,7 @@ mod tests {
             .unwrap();
         let backup = home.path().join("identity.secret.saved_after_collision");
         assert!(std::fs::read_to_string(&backup).unwrap() == *identity.secret);
+        #[cfg(unix)]
         assert_eq!(backup.metadata().unwrap().permissions().mode() & 0o077, 0);
         let new = fixture.record.lock().await.clone();
         assert_ne!(new["public"].as_str(), Some(identity.public.as_str()));

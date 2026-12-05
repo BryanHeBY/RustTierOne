@@ -130,10 +130,13 @@ impl Listeners {
 }
 
 fn ipv6_unavailable(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL)
-    )
+    #[cfg(unix)]
+    use libc::{EADDRNOTAVAIL, EAFNOSUPPORT};
+    #[cfg(windows)]
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAEADDRNOTAVAIL as EADDRNOTAVAIL, WSAEAFNOSUPPORT as EAFNOSUPPORT,
+    };
+    matches!(error.raw_os_error(), Some(EAFNOSUPPORT | EADDRNOTAVAIL))
 }
 
 fn addresses(port: u16, sources: &[IpNet]) -> [SocketAddr; 2] {

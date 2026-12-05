@@ -2514,6 +2514,7 @@ dependencies = [
  "tokio",
  "tower",
  "tun-rs",
+ "windows-sys 0.61.2",
  "xmltree",
  "zbus",
  "zeroize",
