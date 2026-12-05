@@ -21,12 +21,12 @@ unset WAYLAND_DISPLAY
 "$bin/rusttier-one" --state-dir "$work/node" --port 0 --headless --bind 127.0.0.1 >"$work/node.log" 2>&1 &
 daemon=$!
 for _ in {1..100}; do
-    if [[ -s $work/node/zerotier-one.port ]]; then
+    if [[ -s $work/node/rusttier-one.port ]]; then
         break
     fi
     sleep .1
 done
-if [[ ! -s $work/node/zerotier-one.port ]]; then
+if [[ ! -s $work/node/rusttier-one.port ]]; then
     cat "$work/node.log" >&2
     exit 1
 fi

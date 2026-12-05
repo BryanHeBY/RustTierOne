@@ -1,11 +1,11 @@
-//! Run in the foreground under launchd and identify a possible stock daemon.
+//! Run in the foreground under launchd and identify a possible state directory owner.
 
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use super::{DiscoveryOwner, PID_FILE};
+use super::DiscoveryOwner;
 
 pub struct Startup;
 
@@ -13,8 +13,8 @@ impl Startup {
     pub fn ready(&mut self) {}
 }
 
-pub(super) fn stock_process(home: &Path) -> io::Result<DiscoveryOwner> {
-    let file = match crate::credentials::open_nofollow(&home.join(PID_FILE)) {
+pub(super) fn discovery_owner(home: &Path, pid_file: &str) -> io::Result<DiscoveryOwner> {
+    let file = match crate::credentials::open_nofollow(&home.join(pid_file)) {
         Ok(file) if file.metadata()?.is_file() => file,
         Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(DiscoveryOwner::Stale),

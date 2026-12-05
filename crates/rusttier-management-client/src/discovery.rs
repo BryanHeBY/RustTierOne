@@ -10,6 +10,9 @@ use std::path::PathBuf;
 
 use hyper::header::HeaderValue;
 
+/// Filename used to publish the daemon's local HTTP management port.
+pub const MANAGEMENT_PORT_FILE: &str = "rusttier-one.port";
+
 const MAX_PORT_FILE_BYTES: u64 = 64;
 const MAX_TOKEN_FILE_BYTES: u64 = 4096;
 
@@ -21,7 +24,7 @@ pub(super) fn connection_credentials(
     let port = match port {
         Some(port) => port,
         None => {
-            let path = state_dir.join("zerotier-one.port");
+            let path = state_dir.join(MANAGEMENT_PORT_FILE);
             let contents = read_text_file(&path, MAX_PORT_FILE_BYTES)
                 .map_err(|error| format!("could not read {}: {error}", path.display()))?;
             contents
@@ -133,10 +136,33 @@ mod tests {
     }
 
     #[test]
+    fn discovers_only_the_rusttier_port_file() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        fs::write(dir.join("zerotier-one.port"), "9993").unwrap();
+        let token = Some("test-token");
+        let error = connection_credentials(dir, None, token).unwrap_err();
+        assert!(error.to_string().contains(MANAGEMENT_PORT_FILE));
+
+        fs::write(dir.join(MANAGEMENT_PORT_FILE), "9994").unwrap();
+        assert_eq!(
+            connection_credentials(dir, None, token).unwrap().0.get(),
+            9994
+        );
+        let explicit = NonZeroU16::new(9993).unwrap();
+        assert_eq!(
+            connection_credentials(dir, Some(explicit), token)
+                .unwrap()
+                .0,
+            explicit
+        );
+    }
+
+    #[test]
     fn bounds_daemon_port_and_token_discovery_files() {
         let state = tempfile::tempdir().unwrap();
         let dir = state.path();
-        let port = dir.join("zerotier-one.port");
+        let port = dir.join(MANAGEMENT_PORT_FILE);
         let token = dir.join("authtoken.secret");
         fs::write(&port, format!("{:<64}", 9993)).unwrap();
         fs::write(&token, vec![b' '; MAX_TOKEN_FILE_BYTES as usize]).unwrap();

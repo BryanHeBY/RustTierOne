@@ -44,6 +44,12 @@ try {
     $env:RUSTTIER_HOME = $state
     $initial = Invoke-RustTier @('-j', 'info')
     if ($initial.address -notmatch '^[0-9a-f]{10}$') { throw 'CLI did not return the service node address' }
+    if ((Get-Content -LiteralPath (Join-Path $state 'rusttier-one.pid') -Raw) -notmatch '^[1-9][0-9]*$') {
+        throw 'The running service did not publish its PID'
+    }
+    if ((Test-Path (Join-Path $state 'zerotier-one.pid')) -or (Test-Path (Join-Path $state 'zerotier-one.port'))) {
+        throw 'The running service published the original daemon discovery names'
+    }
     foreach ($id in $networks) {
         $joined = Invoke-RustTier @('-j', 'join', $id)
         if ($joined.id -ne $id) { throw "CLI did not join $id" }
@@ -52,7 +58,7 @@ try {
     if ((Invoke-RustTier @('service', 'stop', '--json')).status -ne 'stopped') {
         throw 'CLI did not stop the installed service'
     }
-    if ((Test-Path (Join-Path $state 'zerotier-one.port')) -or (Test-Path (Join-Path $state 'zerotier-one.pid'))) {
+    if ((Test-Path (Join-Path $state 'rusttier-one.port')) -or (Test-Path (Join-Path $state 'rusttier-one.pid'))) {
         throw 'A stopped service left its discovery files on disk'
     }
     if ((Invoke-RustTier @('service', 'restart', '--json')).status -ne 'running') {

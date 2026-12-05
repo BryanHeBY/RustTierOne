@@ -11,7 +11,7 @@ mod transport;
 #[cfg(windows)]
 mod windows;
 
-pub use discovery::read_text_file;
+pub use discovery::{MANAGEMENT_PORT_FILE, read_text_file};
 pub use state_dir::default_state_dir;
 #[cfg(windows)]
 pub use state_dir::windows_service_state_dir;

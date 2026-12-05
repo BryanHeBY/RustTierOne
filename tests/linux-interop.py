@@ -22,6 +22,10 @@ import time
 
 
 PORT = "9993"
+RUSTTIER_PID_FILE = "rusttier-one.pid"
+RUSTTIER_PORT_FILE = "rusttier-one.port"
+ZEROTIER_PID_FILE = "zerotier-one.pid"
+ZEROTIER_PORT_FILE = "zerotier-one.port"
 UPSTREAM_VERSION = "1.16.2"
 BOND_POLICY_CASES = ("broadcast", "balance-rr", "balance-xor", "balance-aware")
 TRUSTED_PATH_ID = 0xFEDCBA9876543210
@@ -287,7 +291,19 @@ class Node:
         cleanup.callback(stop, self.process)
 
     def command(self, *args, check=True):
-        return run(*self.prefix, self.cli, f"-D{self.home}", *args, check=check)
+        return run(*self.command_for(self.cli), *args, check=check)
+
+    @property
+    def pid_file(self):
+        return self.home / (RUSTTIER_PID_FILE if self.rust else ZEROTIER_PID_FILE)
+
+    def command_for(self, cli, *, port=None):
+        command = [*self.prefix, cli, f"-D{self.home}"]
+        if port is None and cli != self.cli:
+            port = PORT
+        if port is not None:
+            command.append(f"-p{port}")
+        return command
 
     def request(self, *args):
         if self.process.poll() is not None:
@@ -1772,10 +1788,10 @@ def test_ip_port_configuration(args, cleanup, root, rust, stock, moon_id, root_a
 def test_moon_management(directory, rust, stock, stock_cli, moon_id):
     world_id = f"{int(moon_id, 16):016x}"
     expected = next(moon for moon in stock.request("listmoons") if moon["id"] == world_id)
-    via_stock_cli = json.loads(run(*rust.prefix, stock_cli, f"-D{rust.home}", "listmoons").stdout)
+    via_stock_cli = json.loads(run(*rust.command_for(stock_cli), "listmoons").stdout)
     if rust.request("moon", world_id) != expected or via_stock_cli != [expected]:
         raise RuntimeError("Rust and stock ZeroTier reported different Moon definitions")
-    run(*rust.prefix, stock_cli, f"-D{rust.home}", "deorbit", moon_id)
+    run(*rust.command_for(stock_cli), "deorbit", moon_id)
     cache = rust.home / "moons.d" / f"{world_id}.moon"
     if cache.exists() or rust.request("listmoons") != []:
         raise RuntimeError("deorbit did not clear the Moon and its cached definition")
@@ -1860,7 +1876,7 @@ def test_tcp_fallback(directory, args, cleanup, rust, stock, root, moon_id, rust
         raise RuntimeError("the peer API did not report the tunnel")
     peer_output = rust.command("peers").stdout.splitlines()
     moon = next((line.split() for line in peer_output if line.startswith(f"{moon_id} ")), [])
-    stock_peer_output = run(*rust.prefix, stock.cli, f"-D{rust.home}", "peers").stdout.splitlines()
+    stock_peer_output = run(*rust.command_for(stock.cli), "peers").stdout.splitlines()
     if (moon[4:5] != ["RELAY"] or not stock_peer_output[-1].startswith("NOTE: Currently tunneling through a TCP relay.")
         or peer_output[-1] != stock_peer_output[-1]):
         raise RuntimeError("the peer table did not report the TCP relay")
@@ -2721,7 +2737,7 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
     except RuntimeError as error:
         raise RuntimeError(f"{error}: {rust.request('peer', stock_id)}") from error
     def stock_command(*args, check=True):
-        return run(*rust.prefix, stock_cli, f"-D{rust.home}", *args, check=check)
+        return run(*rust.command_for(stock_cli), *args, check=check)
 
     stock_bonds = stock_command("bond", "list").stdout
     if stock_id not in stock_bonds or "active-backup" not in stock_bonds:
@@ -3543,7 +3559,7 @@ def test_diagnostics(directory, rust, stock, stock_cli, info, network, port, und
     rust_id, stock_id = (info[node]["address"] for node in (rust, stock))
     source = (rust.home / "local.conf").read_text(encoding="utf-8")
     config = json.loads(source)
-    upstream_cli = [*rust.prefix, stock_cli, f"-D{rust.home}"]
+    upstream_cli = rust.command_for(stock_cli)
     if json.loads(run(*upstream_cli, "/config").stdout) != config:
         raise RuntimeError("GET /config did not preserve the loaded settings")
 
@@ -3603,7 +3619,7 @@ def test_diagnostics(directory, rust, stock, stock_cli, info, network, port, und
     stock_dump = (directory / "zerotier_dump.txt").read_text(encoding="utf-8")
     if any(field not in stock_dump for field in (rust_id, stock_id, network, "planetWorldId", "local.conf")):
         raise RuntimeError("the original CLI dump did not collect diagnostics from rusttier-one")
-    upstream_report = json.loads(run(*stock.prefix, rust.cli, f"-D{stock.home}", "--json", "dump").stdout)
+    upstream_report = json.loads(run(*stock.command_for(rust.cli), "--json", "dump").stdout)
     if upstream_report["status"]["address"] != stock_id or network not in {
         entry["nwid"] for entry in upstream_report["networks"]
     }:
@@ -3618,14 +3634,13 @@ def check_cli_auth_discovery(node, clis, expected):
         home = Path(temporary) / "home"
         state.mkdir()
         home.mkdir()
-        shutil.copyfile(node.home / "zerotier-one.port", state / "zerotier-one.port")
         state_token = state / "authtoken.secret"
         home_token = home / ".zeroTierOneAuthToken"
         valid_token = (node.home / "authtoken.secret").read_text(encoding="ascii").strip()
         denied_token = "not-the-daemon-token"
         env = {**os.environ, "HOME": str(home)}
         for cli in clis:
-            command = [*node.prefix, cli, f"-D{state}"]
+            command = [*node.prefix, cli, f"-D{state}", f"-p{PORT}"]
             home_token.write_text(valid_token, encoding="ascii")
             for state_contents in (None, ""):
                 if state_contents is None:
@@ -3682,8 +3697,8 @@ def check_cli_versions(directory, args, stock_cli):
 def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
     peer_shapes = {}
     for node, remote in ((rust, stock), (stock, rust)):
-        native = [*node.prefix, stock_cli, f"-D{node.home}"]
-        rust_cli = [*node.prefix, rust.cli, f"-D{node.home}"]
+        native = node.command_for(stock_cli)
+        rust_cli = node.command_for(rust.cli)
         for command in ("info", "status", "listnetworks"):
             if run(*rust_cli, command).stdout != run(*native, command).stdout:
                 raise RuntimeError(f"{node.label} {command} text differs between the clients")
@@ -3720,11 +3735,11 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
                                    f"stock={original.stdout!r}, RustTier={result.stdout!r} {result.stderr!r}")
 
         # The daemon listens on PORT in these private namespaces. Port 1 has no listener.
-        for args in (("-p1", "info"), ("-p1", "status"), ("-p1", "listpeers"),
-                     ("-p1", "bond", "list"), ("-p1", "listbonds"),
-                     ("-p1", "dump"), ("-Tinvalid-fixture-token", "dump")):
-            original = run(*native, *args, check=False, cwd=node.home)
-            result = run(*rust_cli, *args, check=False, cwd=node.home)
+        for port, args in ((1, ("info",)), (1, ("status",)), (1, ("listpeers",)),
+                           (1, ("bond", "list")), (1, ("listbonds",)),
+                           (1, ("dump",)), (None, ("-Tinvalid-fixture-token", "dump"))):
+            original = run(*node.command_for(stock_cli, port=port), *args, check=False, cwd=node.home)
+            result = run(*node.command_for(rust.cli, port=port), *args, check=False, cwd=node.home)
             if (original.returncode != 1 or not original.stdout.startswith("Error connecting to the ZeroTier service:")
                 or (result.returncode, result.stdout, result.stderr) != (1, original.stdout, "")):
                 raise RuntimeError(f"{node.label} {args[-1]} CLI differed on a connection error: "
@@ -3862,8 +3877,8 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
     if peer_shapes[rust.label] != peer_shapes[stock.label]:
         raise RuntimeError(f"unbonded peer JSON differs: {peer_shapes!r}")
     for node in (rust, stock):
-        native = [*node.prefix, stock_cli, f"-D{node.home}"]
-        rust_cli = [*node.prefix, rust.cli, f"-D{node.home}"]
+        native = node.command_for(stock_cli)
+        rust_cli = node.command_for(rust.cli)
         for command in ("join", "leave"):
             if run(*rust_cli, command, network).stdout != run(*native, command, network).stdout:
                 raise RuntimeError(f"{node.label} {command} text differs between clients")
@@ -3950,7 +3965,7 @@ def become_child_subreaper():
 
 
 def track_background_daemon(cleanup, node):
-    path = node.home / "zerotier-one.pid"
+    path = node.pid_file
     pid = until(f"{node.label} background PID", lambda: path.exists() and int(path.read_text()))
     descriptor = os.pidfd_open(pid)
     cleanup.callback(os.close, descriptor)
@@ -3977,7 +3992,10 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
     become_child_subreaper()
 
     def metadata(node, name):
-        path = node.home / f"zerotier-one.{name}"
+        if name == "port":
+            path = node.home / (RUSTTIER_PORT_FILE if node.rust else ZEROTIER_PORT_FILE)
+        else:
+            path = node.pid_file
         return int(path.read_text()) if path.exists() else None
 
     def info(node):
@@ -4031,12 +4049,13 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
     config = rust.home / "local.conf"
     config.write_text("{")
     # A reused live PID from a different state directory is stale here.
-    (rust.home / "zerotier-one.pid").write_text(str(stock_pid))
-    (rust.home / "zerotier-one.port").write_text(PORT)
+    (rust.home / ZEROTIER_PID_FILE).write_text(str(stock_pid))
+    (rust.home / ZEROTIER_PORT_FILE).write_text(PORT)
     result = run(*rust.prefix, *launch_args, check=False)
     if result.returncode == 0 or "could not read local.conf" not in result.stderr:
         raise RuntimeError(f"the background launcher hid the startup failure: {result.stderr}")
-    if metadata(rust, "pid") is not None or metadata(rust, "port") is not None:
+    if (metadata(rust, "pid") is not None or metadata(rust, "port") is not None
+            or any((rust.home / name).exists() for name in (ZEROTIER_PID_FILE, ZEROTIER_PORT_FILE))):
         raise RuntimeError("a failed startup published PID or port metadata")
     if stock_stop(signal.SIGQUIT) != 0 or metadata(stock, "pid") is not None:
         raise RuntimeError("the original daemon did not remove its PID on shutdown")
@@ -4058,7 +4077,7 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
             raise RuntimeError(f"invalid identity startup diagnostic was {result.stderr!r}")
         if invalid_secret.read_bytes() != public_only or invalid_public.read_bytes() != public_only:
             raise RuntimeError("a failed identity startup rewrote the original files")
-        if any((invalid_home / f"zerotier-one.{name}").exists() for name in ("pid", "port")):
+        if any((invalid_home / name).exists() for name in (RUSTTIER_PID_FILE, RUSTTIER_PORT_FILE)):
             raise RuntimeError("invalid identity startup published readiness")
 
     def start():
@@ -4135,9 +4154,17 @@ finally:
         tuple(map(int, credentials["Gid"].split()[:3])) != os.getresgid()
     ):
         raise RuntimeError("-U did not preserve the daemon launcher's credentials")
-    for name in ("zerotier-one.pid", "zerotier-one.port", "rusttierd.log"):
+    for name in (RUSTTIER_PID_FILE, RUSTTIER_PORT_FILE, "rusttierd.log"):
         if (rust.home / name).stat().st_mode & 0o777 != 0o600:
             raise RuntimeError(f"the daemon did not create private {name}")
+    if any((rust.home / name).exists() for name in (ZEROTIER_PID_FILE, ZEROTIER_PORT_FILE)):
+        raise RuntimeError("RustTier published the original daemon's discovery files")
+    preview = json.loads(run(
+        *rust.prefix, args.rusttier_one, "migrate", "zerotier", "-D", rust.home.parent / "import",
+        "--from", rust.home, "--dry-run", "--json",
+    ).stdout)
+    if not preview["source_running"]:
+        raise RuntimeError("the importer did not detect the live RustTier source")
     result = run(*rust.prefix, *launch_args, check=False)
     if result.returncode == 0 or "could not acquire state directory" not in result.stderr:
         raise RuntimeError(f"the second Rust process did not respect the state lock: {result.stderr}")
@@ -5379,7 +5406,7 @@ def test_sso_challenges(args, cleanup, root, rust, stock, moon, root_address):
         if node.rust and (granted["authenticationURL"] != login or granted["authenticationExpiryTime"] <= time.time() * 1000):
             raise RuntimeError("rusttier-one lost the controller's signed legacy SSO configuration")
 
-        cli = run(*node.prefix, rust.cli, f"-D{node.home}", "listnetworks").stdout
+        cli = run(*node.command_for(rust.cli), "listnetworks").stdout
         if f"AUTH EXPIRED, URL: {login}" not in cli or (node.rust and "AUTH OK, expires in:" not in cli):
             raise RuntimeError(f"the Rust CLI omitted SSO status from {node.label}")
     print("Both daemons reported authenticated SSO challenges from the isolated controller", flush=True)
@@ -5920,7 +5947,7 @@ def test(directory, args, cleanup, nodes):
     assigned = set(addresses[rust].values())
     rust.command("set", network, "allowManaged=false")
     until("managed addresses removed", lambda: assigned.isdisjoint(interface_addresses(rust, rust_device)))
-    run(*rust.prefix, stock_cli, f"-D{rust.home}", "set", network, "allowManaged=true")
+    run(*rust.command_for(stock_cli), "set", network, "allowManaged=true")
     until("managed addresses restored", lambda: assigned.issubset(interface_addresses(rust, rust_device)))
     if rust.command("get", network, "allowManaged").stdout != "1\n":
         raise RuntimeError("the Rust and upstream CLIs disagree on network settings")

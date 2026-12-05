@@ -37,7 +37,7 @@ The daemon, CLI, and tray resolve their state directory in this order.
 2. `RUSTTIER_HOME`.
 3. The Windows common application data directory, typically `C:\ProgramData\RustTierOne`.
 
-An environment variable set in your PowerShell session affects programs launched from that shell. For an installed service, set the override in the service's environment. In the selected directory the CLI reads `zerotier-one.port` and `authtoken.secret`. It also accepts an explicit port and token via `-p` and `-T`. [ZeroTier One 1.16.2 state directory lookup](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/osdep/OSUtils.cpp#L404-L450)
+An environment variable set in your PowerShell session affects programs launched from that shell. For an installed service, set the override in the service's environment. In the selected directory the CLI reads `rusttier-one.port` and `authtoken.secret`. It also accepts an explicit port and token via `-p` and `-T`.
 
 Use `rusttier-cli.exe set <network-id> allowDefault=1` to accept the controller's default routes. The daemon installs two more-specific routes for each enabled default and pins its physical sockets to their interfaces. Use `allowDNS=1` to install the controller's DNS suffix and nameservers in Windows Name Resolution Policy Table. The daemon removes its routes and DNS rule when you disable the corresponding policy or leave the network.
 

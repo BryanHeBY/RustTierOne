@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
-use super::{DiscoveryOwner, PID_FILE};
+use super::DiscoveryOwner;
 use crate::Options;
 
 const SERVICE_NAME: &str = rusttier_management_client::service::WINDOWS_SERVICE_NAME;
@@ -132,8 +132,8 @@ fn report(
     })
 }
 
-pub(super) fn stock_process(home: &Path) -> io::Result<DiscoveryOwner> {
-    let file = match crate::credentials::open_nofollow(&home.join(PID_FILE)) {
+pub(super) fn discovery_owner(home: &Path, pid_file: &str) -> io::Result<DiscoveryOwner> {
+    let file = match crate::credentials::open_nofollow(&home.join(pid_file)) {
         Ok(file) if file.metadata()?.is_file() => file,
         Ok(_) => return Ok(DiscoveryOwner::Stale),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(DiscoveryOwner::Stale),

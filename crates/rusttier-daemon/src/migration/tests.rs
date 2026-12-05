@@ -45,6 +45,8 @@ fn stages_network_memberships_and_preserves_destination_credentials() {
     .unwrap();
     fs::write(source.join("authtoken.secret"), b"source-credential").unwrap();
     fs::write(dest.join("authtoken.secret"), b"destination-credential").unwrap();
+    fs::write(source.join("zerotier-one.pid"), b"0").unwrap();
+    fs::write(source.join("zerotier-one.port"), b"7777").unwrap();
     fs::write(
         source.join("local.conf"),
         br#"{"settings":{"allowTcpFallbackRelay":false,"primaryPort":7777}}"#,
@@ -76,6 +78,16 @@ fn stages_network_memberships_and_preserves_destination_credentials() {
 
     let result = run(options(false, true), &dest).unwrap();
     assert!(result.applied);
+    for name in [
+        "zerotier-one.pid",
+        "zerotier-one.port",
+        "rusttier-one.pid",
+        "rusttier-one.port",
+    ] {
+        assert!(!dest.join(name).exists(), "import created {name}");
+    }
+    assert_eq!(fs::read(source.join("zerotier-one.pid")).unwrap(), b"0");
+    assert_eq!(fs::read(source.join("zerotier-one.port")).unwrap(), b"7777");
     assert_eq!(
         fs::read(dest.join(format!("networks.d/{network}.conf"))).unwrap(),
         b""

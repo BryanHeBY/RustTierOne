@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use super::{DiscoveryOwner, PID_FILE};
+use super::DiscoveryOwner;
 use crate::Options;
 
 const READY: &str = "rusttier-one ready";
@@ -205,12 +205,12 @@ fn redirect(file: &File, target: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn stock_process(home: &Path) -> io::Result<DiscoveryOwner> {
+pub(super) fn discovery_owner(home: &Path, pid_file: &str) -> io::Result<DiscoveryOwner> {
     let mut raw = Vec::new();
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(home.join(PID_FILE))
+        .open(home.join(pid_file))
     {
         Ok(file) if file.metadata()?.is_file() => file,
         Ok(_) => return Ok(DiscoveryOwner::Stale),

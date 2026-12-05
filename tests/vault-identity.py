@@ -125,18 +125,18 @@ def daemon(home, *, failure=None, token=TOKEN, vault_path=PATH.removeprefix("/v1
         try:
             if failure:
                 deadline = time.monotonic() + 10
-                while process.poll() is None and not (home / "zerotier-one.port").exists():
+                while process.poll() is None and not (home / "rusttier-one.port").exists():
                     if time.monotonic() >= deadline:
                         raise RuntimeError(f"daemon did not exit with {failure!r}")
                     time.sleep(0.05)
-                if process.returncode in (None, 0) or (home / "zerotier-one.port").exists():
+                if process.returncode in (None, 0) or (home / "rusttier-one.port").exists():
                     raise RuntimeError("daemon published readiness despite an unavailable identity")
                 log.seek(0)
                 if failure not in log.read():
                     raise RuntimeError(f"daemon did not report {failure!r}")
             else:
                 deadline = time.monotonic() + 10
-                while not (home / "zerotier-one.port").exists():
+                while not (home / "rusttier-one.port").exists():
                     if process.poll() is not None or time.monotonic() >= deadline:
                         log.seek(0)
                         raise RuntimeError(f"daemon did not start: {log.read()}")
@@ -179,8 +179,8 @@ def test(root, vault):
             os.kill(child, signal.SIGTERM)
             _, error = launcher.communicate(timeout=3)
             if (launcher.returncode == 0 or b"startup cancelled" not in error
-                or vault.writes or (cancelled / "zerotier-one.port").exists()
-                or (cancelled / "zerotier-one.pid").exists()):
+                or vault.writes or (cancelled / "rusttier-one.port").exists()
+                or (cancelled / "rusttier-one.pid").exists()):
                 raise RuntimeError("cancelled startup reported readiness or registered an identity")
         finally:
             release.set()
@@ -233,7 +233,7 @@ def test(root, vault):
     config = home / "local.conf"
     configure(home, vault.server_port, token=TOKEN, vault_path=PATH.removeprefix("/v1/"))
     with daemon(home, token="", vault_path=None):
-        port = (home / "zerotier-one.port").read_text().strip()
+        port = (home / "rusttier-one.port").read_text().strip()
         auth = (home / "authtoken.secret").read_text().strip()
         opener = build_opener(ProxyHandler({}))
 

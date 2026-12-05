@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use rusttier::{DirectoryStateStore, Error as NodeError, RuntimeError, StateKey, StateStore};
+use rusttier_management_client::MANAGEMENT_PORT_FILE;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
@@ -14,7 +15,7 @@ use crate::credentials::{write_discovery, write_private};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-use linux::stock_process;
+use linux::discovery_owner;
 #[cfg(target_os = "linux")]
 pub use linux::{Startup, close_inherited_descriptors, detach, ignore_diagnostic_signals};
 #[cfg(target_os = "macos")]
@@ -22,16 +23,17 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::Startup;
 #[cfg(target_os = "macos")]
-use macos::stock_process;
+use macos::discovery_owner;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::stock_process;
+use windows::discovery_owner;
 #[cfg(windows)]
 pub use windows::{Startup, run_console, start_service};
 
-const PID_FILE: &str = "zerotier-one.pid";
-const PORT_FILE: &str = "zerotier-one.port";
+const PID_FILE: &str = "rusttier-one.pid";
+const ZEROTIER_PID_FILE: &str = "zerotier-one.pid";
+const ZEROTIER_PORT_FILE: &str = "zerotier-one.port";
 const PEER_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const PEER_CACHE_SCAN_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -93,7 +95,7 @@ pub struct RuntimeFiles<'a>(Option<&'a Path>);
 
 impl<'a> RuntimeFiles<'a> {
     pub fn claim(home: &'a Path) -> io::Result<Self> {
-        let owner = match stock_process(home)? {
+        let owner = match discovery_owner(home, ZEROTIER_PID_FILE)? {
             DiscoveryOwner::Stale => None,
             #[cfg(unix)]
             DiscoveryOwner::Active(pid) => Some(format!(
@@ -109,6 +111,9 @@ impl<'a> RuntimeFiles<'a> {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, owner));
         }
         remove_discovery_files(home)?;
+        // The state lock is held and no live owner is using the original names.
+        remove_if_exists(&home.join(ZEROTIER_PID_FILE))?;
+        remove_if_exists(&home.join(ZEROTIER_PORT_FILE))?;
         Ok(Self(Some(home)))
     }
 
@@ -118,7 +123,10 @@ impl<'a> RuntimeFiles<'a> {
             &home.join(PID_FILE),
             std::process::id().to_string().as_bytes(),
         )?;
-        write_discovery(&home.join(PORT_FILE), port.to_string().as_bytes())
+        write_discovery(
+            &home.join(MANAGEMENT_PORT_FILE),
+            port.to_string().as_bytes(),
+        )
     }
 
     pub fn remove(mut self) -> io::Result<()> {
@@ -135,7 +143,7 @@ impl Drop for RuntimeFiles<'_> {
 }
 
 fn remove_discovery_files(home: &Path) -> io::Result<()> {
-    let port = remove_if_exists(&home.join(PORT_FILE));
+    let port = remove_if_exists(&home.join(MANAGEMENT_PORT_FILE));
     let pid = remove_if_exists(&home.join(PID_FILE));
     port.and(pid)
 }
@@ -155,7 +163,12 @@ enum DiscoveryOwner {
 }
 
 pub(crate) fn migration_source_in_use(home: &Path) -> io::Result<bool> {
-    Ok(!matches!(stock_process(home)?, DiscoveryOwner::Stale))
+    for pid_file in [ZEROTIER_PID_FILE, PID_FILE] {
+        if !matches!(discovery_owner(home, pid_file)?, DiscoveryOwner::Stale) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -166,6 +179,37 @@ mod tests {
     use rusttier::{DirectoryStateStore, Node, NodeOptions};
 
     use super::*;
+
+    #[test]
+    fn replaces_stale_discovery_files_with_rusttier_names() {
+        let state = tempfile::tempdir().unwrap();
+        let home = state.path();
+        let legacy_pid = home.join(ZEROTIER_PID_FILE);
+        let legacy_port = home.join(ZEROTIER_PORT_FILE);
+        let pid = home.join(PID_FILE);
+        let port = home.join(MANAGEMENT_PORT_FILE);
+        fs::write(&legacy_pid, "0").unwrap();
+        fs::write(&legacy_port, "9993").unwrap();
+        fs::write(&pid, "0").unwrap();
+        fs::write(&port, "9994").unwrap();
+
+        let runtime = RuntimeFiles::claim(home).unwrap();
+        assert!(!legacy_pid.exists());
+        assert!(!legacy_port.exists());
+        assert!(!pid.exists());
+        assert!(!port.exists());
+        runtime.publish(9995).unwrap();
+        assert_eq!(
+            fs::read_to_string(&pid).unwrap(),
+            std::process::id().to_string()
+        );
+        assert_eq!(fs::read_to_string(&port).unwrap(), "9995");
+        assert!(!legacy_pid.exists());
+        assert!(!legacy_port.exists());
+        runtime.remove().unwrap();
+        assert!(!port.exists());
+        assert!(!pid.exists());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn peer_cache_maintenance_repeats_each_hour() {
