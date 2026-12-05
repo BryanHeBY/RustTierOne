@@ -11,6 +11,7 @@ use std::sync::mpsc::SyncSender;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -18,6 +19,7 @@ use rusttier_i18n::Language;
 
 use crate::management::{Action, Snapshot, View, ViewUpdates};
 use crate::strings::{Strings, localized};
+use peers::PeerTable;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -36,6 +38,7 @@ pub(super) struct DesktopView {
     page: Page,
     selected_network: Option<String>,
     selected_peer: Option<String>,
+    peer_table: Entity<TableState<PeerTable>>,
     leaving: Option<String>,
     joining: bool,
     join_id: Entity<InputState>,
@@ -58,6 +61,38 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Self {
         let data = published.borrow_and_update().clone();
+        let peer_table = cx.new(|cx| {
+            TableState::new(PeerTable::new(language), window, cx)
+                .col_movable(false)
+                .col_selectable(false)
+                .select_on_modifier_click(false)
+        });
+        cx.subscribe(
+            &peer_table,
+            |view, table, event: &TableEvent, cx| match event {
+                TableEvent::SelectRow(index) => {
+                    view.selected_peer = table
+                        .read(cx)
+                        .delegate()
+                        .peers
+                        .get(*index)
+                        .map(|peer| peer.address.clone());
+                    cx.notify();
+                }
+                TableEvent::ClearSelection => {
+                    view.selected_peer = None;
+                    cx.notify();
+                }
+                TableEvent::ColumnWidthsChanged(widths) => table.update(cx, |table, cx| {
+                    if table.delegate_mut().remember_widths(widths) {
+                        table.refresh(cx);
+                        cx.notify();
+                    }
+                }),
+                _ => {}
+            },
+        )
+        .detach();
         let updates = cx.spawn(async move |view, cx| {
             while published.changed().await.is_ok() {
                 let current = published.borrow_and_update().clone();
@@ -86,6 +121,7 @@ impl DesktopView {
             page: Page::Networks,
             selected_network: None,
             selected_peer: None,
+            peer_table,
             leaving: None,
             joining: false,
             join_id: cx.new(|cx| InputState::new(window, cx).placeholder("8056c2e21c000001")),
@@ -133,8 +169,8 @@ impl DesktopView {
 }
 
 impl Render for DesktopView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
         let node = self
             .snapshot()
             .map(|snapshot| snapshot.status.address.clone());
@@ -182,7 +218,7 @@ impl Render for DesktopView {
             }));
         let content = match self.page {
             Page::Networks => self.networks(cx).into_any_element(),
-            Page::Peers => self.peers(cx).into_any_element(),
+            Page::Peers => self.peers(window, cx).into_any_element(),
             Page::Diagnostics => self.diagnostics(cx).into_any_element(),
         };
         div()

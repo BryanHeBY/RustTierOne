@@ -10,8 +10,6 @@
     <string name="node_id_value">Node ID %1$s</string>
     <string name="networks">Networks</string>
     <string name="peers">Peers</string>
-    <string name="peer_name">Name</string>
-    <string name="peer_role">Role</string>
     <string name="diagnostics">Diagnostics</string>
     <string name="add_network">Add network</string>
     <string name="empty_networks">Save a network ID to connect.</string>

@@ -2,7 +2,7 @@
 
 The same RustTierOne interface is available on Windows x64, Linux x64 and ARM64, and macOS ARM64. Open a network to see its assigned addresses, local policies, and sign-in state. Multiple networks can stay joined while you view a single network. Leaving a network removes that membership and its saved policies.
 
-Peers lists discovered node IDs and display names. Names may be shared by several nodes. A row without a preferred direct path does not establish that the peer is currently reachable by relay.
+Peers lists discovered node IDs and display names. Names may be shared by several nodes. Drag a header divider to change its column width, or double-click it to fit the content. A row without a preferred direct path does not establish that the peer is currently reachable by relay.
 
 The Diagnostics tab shows the local service and overlay state, saves or copies a JSON report, and runs a single connectivity test through a selected overlay interface. A report omits authentication links. Without a TCP port, the test sends one ICMP echo. With a TCP port, it attempts one connection.
 

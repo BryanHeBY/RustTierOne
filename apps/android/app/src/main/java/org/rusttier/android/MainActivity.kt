@@ -19,7 +19,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -28,12 +27,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -269,26 +268,13 @@ private fun AddNetwork(existing: Set<String>, dismiss: () -> Unit, save: (Profil
 @Composable
 private fun Peers(connection: ConnectionState, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
-    val showNames = connection.peers.any { it.name != null }
-    val roleWidth = 70.dp
     LazyColumn(
         modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (connection.peers.isEmpty()) item {
             Text(stringResource(R.string.no_peers), Modifier.padding(vertical = 10.dp), color = colors.onSurfaceVariant)
-        }
-        if (connection.peers.isNotEmpty()) item {
-            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (showNames) {
-                    Text(stringResource(R.string.peer_name), Modifier.weight(1.2f),
-                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
-                }
-                Text(stringResource(R.string.node_id), Modifier.weight(1f),
-                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
-                Text(stringResource(R.string.peer_role), Modifier.width(roleWidth), textAlign = TextAlign.End,
-                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
-            }
         }
         items(connection.peers, key = Peer::id) { peer ->
             val roleTone = when (peer.role.lowercase()) {
@@ -296,35 +282,40 @@ private fun Peers(connection: ConnectionState, modifier: Modifier) {
                 "moon" -> StatusTone.Moon
                 else -> StatusTone.Neutral
             }
-            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (showNames) {
-                        Text(
-                            peer.name ?: "—",
-                            Modifier.weight(1.2f),
-                            style = MaterialTheme.typography.titleSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Text(peer.id, Modifier.weight(1f), fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.bodySmall)
-                    Box(Modifier.width(roleWidth), contentAlignment = Alignment.CenterEnd) {
+            Card(
+                Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
+            ) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            peer.name?.let { name ->
+                                Text(name, Modifier.weight(1f, fill = false),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            Text(peer.id, fontFamily = FontFamily.Monospace,
+                                style = if (peer.name == null) MaterialTheme.typography.titleSmall
+                                    else MaterialTheme.typography.labelSmall,
+                                color = if (peer.name == null) colors.onSurface else colors.onSurfaceVariant)
+                        }
                         StatusBadge(peer.role, roleTone)
                     }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    StatusBadge(
-                        stringResource(if (peer.direct) R.string.path_direct else R.string.path_unknown),
-                        if (peer.direct) StatusTone.Positive else StatusTone.Warning,
-                    )
-                    peer.latency?.let {
-                        Text(stringResource(R.string.latency, it), style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        StatusBadge(
+                            stringResource(if (peer.direct) R.string.path_direct else R.string.path_unknown),
+                            if (peer.direct) StatusTone.Positive else StatusTone.Warning,
+                        )
+                        peer.latency?.let {
+                            Text(stringResource(R.string.latency, it), style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant)
+                        }
                     }
                 }
             }
-            HorizontalDivider(color = colors.outlineVariant)
         }
     }
 }
