@@ -71,7 +71,9 @@ tun-rs = { version = "2.8", features = ["async_tokio"] }
 zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.9"
 rusttier-macos = { path = "../rusttier-macos" }
+system-configuration = "0.7"
 
 [target.'cfg(windows)'.dependencies]
 rusttier-windows = { path = "../rusttier-windows" }

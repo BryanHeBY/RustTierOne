@@ -7,9 +7,9 @@ use std::process::{Command, Output};
 
 use rusttier_management_client::migration::{Report, default_source_dir};
 
-pub(crate) fn preview(state: &Path) -> io::Result<Report> {
-    let source = default_source_dir();
-    let mut args = command_args(&source, state);
+pub(crate) fn preview(state: &Path, source: Option<&Path>) -> io::Result<Report> {
+    let default = default_source_dir();
+    let mut args = command_args(source.unwrap_or(&default), state);
     args.push("--dry-run".into());
     request(&args)
 }

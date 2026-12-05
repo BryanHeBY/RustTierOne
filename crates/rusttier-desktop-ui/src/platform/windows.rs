@@ -44,13 +44,14 @@ pub(crate) fn authorize(state: &Path, language: Language) -> io::Result<()> {
     ))
 }
 
-pub(crate) fn import(state: &Path, language: Language) -> io::Result<()> {
-    let source = rusttier_management_client::migration::default_source_dir();
+pub(crate) fn import(state: &Path, language: Language, source: Option<&Path>) -> io::Result<()> {
+    let default = rusttier_management_client::migration::default_source_dir();
+    let source = source.unwrap_or(&default);
     elevate(&format!(
         "--language {} --state-dir {} --import-from {}",
         language.tag(),
         quote_path(state)?,
-        quote_path(&source)?
+        quote_path(source)?
     ))
 }
 

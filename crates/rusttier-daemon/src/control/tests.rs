@@ -99,6 +99,15 @@ async fn control_authenticates_and_manages_native_membership() {
         assert_eq!(response["allowDefault"], false);
     }
     assert_eq!(call(&app, "GET", NETWORK, "").await.0, StatusCode::OK);
+    let (status, probe) = call(
+        &app,
+        "POST",
+        &format!("{NETWORK}/probe"),
+        r#"{"address":"192.0.2.4","port":443}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(probe.unwrap()["outcome"], "unavailable");
     assert_eq!(
         call(&app, "DELETE", NETWORK, "").await,
         (StatusCode::OK, Some(json!({"result": true})))

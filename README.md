@@ -45,6 +45,8 @@ For a private network, authorize the node address printed by `info` in the netwo
 
 - **Client.** The Linux daemon supports IPv4 and IPv6 overlay traffic, TAP, managed routes, Moon and Planet definitions, multipath bonding, TCP fallback, router port mapping, and controller-driven SSO. It can reuse an existing ZeroTier One state directory. [Linux daemon and migration](docs/daemon.md#state-directory-and-migration)
 - **Windows x64.** The MSI installs the Windows service, CLI, Wintun, and optional native tray. A signed TAP-Windows6 driver can provide Ethernet interfaces. [Windows installation and SDK](docs/windows.md)
+- **macOS ARM64.** The development package installs the desktop app, CLI, and launchd service with utun. [macOS package](docs/daemon.md#macos-development-package)
+- **Android ARM64.** The APK saves multiple network profiles and connects one at a time through Android's VPN service. [Android app](docs/android.md)
 - **Controller.** The client uses an external ZeroTier-compatible controller for managed network membership and configuration. This build is client-only. [Architecture](docs/architecture.md#control-plane)
 - **Linux split DNS.** With `allowDNS=true`, the daemon applies per-link DNS settings through `systemd-resolved`. [Split DNS](docs/daemon.md#split-dns)
 - **Embedded use.** The Rust SDK offers asynchronous `NodeRuntime` and synchronous `Node` interfaces. Use `FramePort` for Ethernet or `IpPort` to attach to an existing TUN, including a host-owned device such as MeowZ's. [Embedding guide](docs/embedding.md)

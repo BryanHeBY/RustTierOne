@@ -8,6 +8,8 @@ export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr
 
 ## macOS on Apple Silicon
 
+The development package installs the launchd service, management CLI, identity tool, and desktop app. The service creates one utun per joined, authorized network and applies split DNS through session-owned SystemConfiguration entries when the network allows DNS. [macOS development package](daemon.md#macos-development-package)
+
 Build the foreground client and run it with permission to create a utun interface and install routes. Replace the network ID with your own.
 
 ```sh

@@ -27,7 +27,7 @@ pub async fn serve_tun(port: IpPort, allow_global: bool) -> io::Result<()> {
         ..TunPolicy::default()
     });
     let (status, _) = watch::channel(None);
-    serve_managed_tun(port, changes, status).await
+    drive_tun(port, changes, &status, true).await
 }
 
 /// Managed address and route permissions for an utun network.
@@ -94,6 +94,8 @@ pub struct InterfaceState {
     pub index: u32,
     /// Addresses confirmed by the kernel.
     pub addresses: Vec<IpNet>,
+    /// Managed routes confirmed on the same interface.
+    pub routes: Vec<rusttier::ManagedIpRoute>,
 }
 
 /// Serve an authorized IP port with live policy changes and interface status.
@@ -105,7 +107,7 @@ pub async fn serve_managed_tun(
     policy: watch::Receiver<TunPolicy>,
     status: watch::Sender<Option<InterfaceState>>,
 ) -> io::Result<()> {
-    let result = drive_tun(port, policy, &status).await;
+    let result = drive_tun(port, policy, &status, false).await;
     status.send_replace(None);
     result
 }
@@ -114,6 +116,7 @@ async fn drive_tun(
     mut port: IpPort,
     mut policy: watch::Receiver<TunPolicy>,
     status: &watch::Sender<Option<InterfaceState>>,
+    require_addresses: bool,
 ) -> io::Result<()> {
     port.set_local_addresses(Some(Vec::new())).await?;
     let mut config = port.configuration();
@@ -127,7 +130,8 @@ async fn drive_tun(
         let plan = config
             .borrow_and_update()
             .as_ref()
-            .and_then(|config| policy_now.plan(config));
+            .and_then(|config| policy_now.plan(config))
+            .filter(|plan| !require_addresses || !plan.addresses.is_empty());
         if schedule.should_apply(&plan) {
             let desired_addresses = plan
                 .as_ref()
@@ -216,6 +220,7 @@ async fn drive_tun(
                     name: adapter.name.clone(),
                     index: adapter.index,
                     addresses: adapter.applied.addresses.clone(),
+                    routes: adapter.applied.routes.clone(),
                 };
                 status.send_if_modified(|previous| {
                     if previous.as_ref() == Some(&current) {

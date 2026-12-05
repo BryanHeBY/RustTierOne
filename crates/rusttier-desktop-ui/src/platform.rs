@@ -69,17 +69,27 @@ fn privilege_command(operation: Operation) -> io::Result<()> {
     ))
 }
 
-pub(crate) fn open_login(url: &str) -> io::Result<()> {
-    let allowed = url.starts_with("https://")
-        || url.starts_with("http://127.0.0.1:")
-        || url.starts_with("http://[::1]:");
-    if !allowed || url.chars().any(char::is_control) {
+pub(crate) fn open_login(raw: &str) -> io::Result<()> {
+    let url =
+        url::Url::parse(raw).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        _ => false,
+    };
+    let allowed = url.scheme() == "https" || (url.scheme() == "http" && loopback);
+    if !allowed
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || raw.chars().any(char::is_control)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "unsupported sign-in URL",
         ));
     }
-    open::that_detached(url)
+    open::that_detached(url.as_str())
 }
 
 #[cfg(windows)]
@@ -88,6 +98,6 @@ pub(crate) fn authorize(state: &Path, language: Language) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub(crate) fn import(state: &Path, language: Language) -> io::Result<()> {
-    windows::import(state, language)
+pub(crate) fn import(state: &Path, language: Language, source: Option<&Path>) -> io::Result<()> {
+    windows::import(state, language, source)
 }

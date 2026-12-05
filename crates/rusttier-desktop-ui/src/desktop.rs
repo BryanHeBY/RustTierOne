@@ -44,7 +44,7 @@ struct Desktop {
     language: Language,
     worker: SyncSender<Action>,
     state: Arc<Mutex<View>>,
-    _tray: Option<TrayIcon>,
+    tray: Option<TrayIcon>,
 }
 
 impl Global for Desktop {}
@@ -74,7 +74,7 @@ pub(super) fn run(
             language,
             worker,
             state,
-            _tray: tray,
+            tray,
         });
         if !tray_only || !has_tray {
             show_window(cx);
@@ -155,6 +155,9 @@ fn show_window(cx: &mut App) {
             eprintln!("rusttier-desktop-ui: {error}");
             #[cfg(windows)]
             crate::platform::windows::show_error(&error.to_string());
+            if cx.global::<Desktop>().tray.is_none() {
+                cx.quit();
+            }
         }
     }
 }

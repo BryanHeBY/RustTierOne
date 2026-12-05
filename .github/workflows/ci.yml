@@ -214,6 +214,12 @@ jobs:
         run: |
           cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-desktop-ui --all-features
           cargo clippy --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-desktop-ui --all-targets --all-features -- -D warnings
+      - name: Verify macOS split DNS registration and withdrawal
+        run: |
+          daemon_tests=$(cargo test --locked -p rusttier-daemon --lib --no-run --message-format=json | jq -r \
+            'select(.reason == "compiler-artifact" and .target.name == "rusttier_daemon" and .executable != null) | .executable')
+          test -x "$daemon_tests"
+          sudo -n "$daemon_tests" --ignored --nocapture session_owned_split_dns_updates_and_withdraws
       - name: Build and verify the development package
         run: |
           cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool -p rusttier-desktop-ui
@@ -385,7 +391,15 @@ jobs:
       - name: Build the foreground client
         run: cargo build --locked -p rusttier-windows --example wintun-client
       - name: Test the daemon, management and identity tools
-        run: cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-idtool -p rusttier-desktop-ui --all-features
+        run: cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-idtool --all-features
+      - name: Test and lint the Windows desktop application
+        env: &desktop-msvc
+          # embed-resource's VS discovery helper narrows the length of SDK paths.
+          CXXFLAGS_x86_64_pc_windows_msvc: /W3 /WX /wd4018 /wd4102 /wd4244 /wd4267
+        run: |
+          cargo test --locked -p rusttier-desktop-ui --all-features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -p rusttier-desktop-ui --all-targets --all-features -- -D warnings
       - name: Validate a headless Windows service with the real CLI
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -470,7 +484,7 @@ jobs:
         run: |
           cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --locked -p rusttier-windows -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-idtool -p rusttier-desktop-ui --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p rusttier-windows -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-idtool --all-targets --all-features -- -D warnings
 
   windows-installer:
     name: Windows x64 MSI
@@ -487,7 +501,10 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - *windows-wintun
       - name: Build Windows release binaries
-        run: cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool -p rusttier-desktop-ui
+        run: cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool
+      - name: Build the Windows desktop application
+        env: *desktop-msvc
+        run: cargo build --locked --release -p rusttier-desktop-ui
       - name: Build and test Windows x64 installers
         shell: pwsh
         run: |

@@ -12,6 +12,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -21,8 +22,9 @@ class VpnLifecycleTest {
     fun switchesProfilesAndStopsCleanly() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        val first = Profile("123456789a000001", "First fixture")
-        val second = Profile("123456789a000002", "Second fixture")
+        // Ad-hoc ZeroTier networks supply their configuration locally.
+        val first = Profile("ff5f645f65000000", "First fixture")
+        val second = Profile("ff5f665f67000000", "Second fixture")
         val profiles = Profiles(context)
         profiles.save(first)
         profiles.save(second)
@@ -40,15 +42,17 @@ class VpnLifecycleTest {
             assertNull(VpnService.prepare(context))
             RustTierVpnService.start(context, first.id)
             val initial = withTimeout(30_000) {
-                RustTierVpnService.connection.first { it.profileId == first.id && it.nodeId != null }
+                RustTierVpnService.connection.first { it.profileId == first.id && it.interfaceReady }
             }
             assertNotNull(initial.nodeId)
+            assertTrue(initial.addresses.any { it.startsWith("fc") })
 
             RustTierVpnService.start(context, second.id)
             val switched = withTimeout(30_000) {
-                RustTierVpnService.connection.first { it.profileId == second.id && it.nodeId != null }
+                RustTierVpnService.connection.first { it.profileId == second.id && it.interfaceReady }
             }
             assertEquals(initial.nodeId, switched.nodeId)
+            assertTrue(switched.addresses.any { it.startsWith("fc") && it !in initial.addresses })
 
             RustTierVpnService.disconnect(context)
             withTimeout(15_000) {

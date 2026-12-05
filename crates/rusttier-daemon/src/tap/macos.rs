@@ -1,11 +1,14 @@
 //! Bind joined networks to Darwin utun interfaces and expose their live status.
 
+#[path = "macos_dns.rs"]
+mod dns;
+
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use rusttier::NodeHandle;
+use rusttier::{NetworkStatus, NodeHandle};
 use rusttier_macos::{InterfaceState, TunPolicy, serve_managed_tun};
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
@@ -67,6 +70,11 @@ impl TapStates {
 }
 
 pub async fn run(node: NodeHandle, states: TapStates, policies: NetworkPolicies) {
+    let resolver = dns::Resolver::start(node.id())
+        .inspect_err(|error| {
+            eprintln!("rusttier-one could not start macOS DNS management: {error}");
+        })
+        .ok();
     let mut memberships = node.memberships();
     let mut tasks = JoinSet::new();
     let mut handles: HashMap<u64, AbortHandle> = HashMap::new();
@@ -100,6 +108,7 @@ pub async fn run(node: NodeHandle, states: TapStates, policies: NetworkPolicies)
                     policies.clone(),
                     status,
                     online.clone(),
+                    resolver.as_ref().map(|resolver| resolver.rule(network)),
                 ))
             });
         }
@@ -134,11 +143,14 @@ async fn serve_network(
     policies: NetworkPolicies,
     status: watch::Sender<Option<InterfaceState>>,
     mut online: watch::Receiver<bool>,
+    dns: Option<dns::Rule>,
 ) {
     let mut policy = policies.subscribe(network);
     loop {
         let result = match node.ip_port_with_local_addresses(network, Vec::new()).await {
             Ok(port) => {
+                let mut config = port.configuration();
+                let mut interface = status.subscribe();
                 let (settings, changes) = watch::channel(tun_policy(
                     &policy.borrow_and_update(),
                     *online.borrow_and_update(),
@@ -146,12 +158,9 @@ async fn serve_network(
                 let tunnel = serve_managed_tun(port, changes, status.clone());
                 tokio::pin!(tunnel);
                 loop {
-                    tokio::select! {
-                        result = &mut tunnel => break result,
-                        Ok(()) = policy.changed() => {},
-                        Ok(()) = online.changed() => {},
-                    }
-                    let next = tun_policy(&policy.borrow_and_update(), *online.borrow_and_update());
+                    let policy_now = policy.borrow_and_update().clone();
+                    let online_now = *online.borrow_and_update();
+                    let next = tun_policy(&policy_now, online_now);
                     settings.send_if_modified(|current| {
                         if *current == next {
                             return false;
@@ -159,10 +168,29 @@ async fn serve_network(
                         *current = next;
                         true
                     });
+                    if let Some(rule) = &dns {
+                        let config = config.borrow_and_update();
+                        let interface = interface.borrow_and_update();
+                        let allowed = config
+                            .as_ref()
+                            .filter(|config| policy_now.dns && config.status == NetworkStatus::Ok)
+                            .map(|config| &config.dns);
+                        rule.sync(interface.as_ref().zip(allowed));
+                    }
+                    tokio::select! {
+                        result = &mut tunnel => break result,
+                        Ok(()) = policy.changed() => {},
+                        Ok(()) = online.changed() => {},
+                        Ok(()) = config.changed(), if dns.is_some() => {},
+                        Ok(()) = interface.changed(), if dns.is_some() => {},
+                    }
                 }
             }
             Err(error) => Err(std::io::Error::other(error)),
         };
+        if let Some(rule) = &dns {
+            rule.sync(None);
+        }
         let Err(error) = result else { return };
         let code = error.raw_os_error().unwrap_or(libc::EIO);
         if states.get(network) != Some(TapState::Failed(code)) {

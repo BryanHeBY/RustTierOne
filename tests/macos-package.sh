@@ -34,12 +34,30 @@ await_node() {
     jq -er '.address | select(test("^[0-9a-f]{10}$"))' "$work/status.json"
 }
 
+await_interface() {
+    attempts=0
+    until interface=$(sudo -n "$cli" --json network "$network" |
+        jq -er 'select(.status == "OK") | .portDeviceName | select(test("^utun[0-9]+$"))'); do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 30 ]; then
+            sudo -n "$cli" --json network "$network" >&2 || true
+            /sbin/ifconfig >&2
+            return 1
+        fi
+        sleep 1
+    done
+    printf '%s\n' "$interface"
+}
+
 sh packaging/macos/build.sh "$bin" 0.1.0 "$work/first.pkg"
 sh packaging/macos/build.sh "$bin" 0.1.1 "$work/upgrade.pkg"
 sudo -n /usr/sbin/installer -pkg "$work/first.pkg" -target /
 /usr/bin/codesign --verify /Applications/RustTierOne.app
 test -x /Applications/RustTierOne.app/Contents/MacOS/RustTierOne
 node=$(await_node)
+network=ff5f645f65000000
+sudo -n "$cli" join "$network"
+/sbin/ifconfig "$(await_interface)" | grep -F 'inet6 fc'
 curl -fsS --unix-socket /var/run/rusttier-one/management.sock http://localhost/status |
     jq -e --arg address "$node" '.address == $address'
 sudo -n "$cli" --json service status | jq -e '.status == "running"'
@@ -47,6 +65,8 @@ sudo -n "$cli" service restart
 test "$(await_node)" = "$node"
 sudo -n /usr/sbin/installer -pkg "$work/upgrade.pkg" -target /
 test "$(await_node)" = "$node"
+/sbin/ifconfig "$(await_interface)" | grep -F 'inet6 fc'
+sudo -n "$cli" leave "$network"
 /usr/sbin/pkgutil --pkg-info-plist org.rusttier.one |
     /usr/bin/plutil -extract pkg-version raw - | /usr/bin/grep -Fx '0.1.1'
 sudo -n "$cli" service stop

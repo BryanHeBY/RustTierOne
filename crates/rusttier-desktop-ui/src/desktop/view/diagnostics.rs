@@ -143,6 +143,15 @@ impl DesktopView {
             )
             .child(self.probe_controls(cx))
             .child(self.migration_controls(cx))
+            .child(
+                Button::new("choose-import-source")
+                    .outline()
+                    .label(self.local(
+                        "Choose ZeroTier state directory…",
+                        "选择 ZeroTier 状态目录…",
+                    ))
+                    .on_click(cx.listener(|view, _, _, cx| view.choose_import_source(cx))),
+            )
     }
 
     fn save_report(&self, cx: &mut Context<Self>) {
@@ -317,11 +326,42 @@ impl DesktopView {
             .outline()
             .label(self.strings.import)
             .on_click(cx.listener(|view, _, _, cx| {
-                view.feedback = crate::platform::import(&view.state_dir, view.language)
+                view.feedback = crate::platform::import(&view.state_dir, view.language, None)
                     .err()
                     .map(|error| error.to_string());
                 cx.notify();
             }))
+    }
+
+    fn choose_import_source(&mut self, cx: &mut Context<Self>) {
+        let choice = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                self.local("Choose ZeroTier state directory", "选择 ZeroTier 状态目录")
+                    .into(),
+            ),
+        });
+        cx.spawn(async move |view, cx| {
+            let Ok(Ok(Some(mut paths))) = choice.await else {
+                return;
+            };
+            let Some(source) = paths.pop() else { return };
+            let _ = view.update(cx, |view, cx| {
+                #[cfg(windows)]
+                {
+                    view.feedback =
+                        crate::platform::import(&view.state_dir, view.language, Some(&source))
+                            .err()
+                            .map(|error| error.to_string());
+                    cx.notify();
+                }
+                #[cfg(unix)]
+                view.import(false, Some(source), cx);
+            });
+        })
+        .detach();
     }
 
     #[cfg(unix)]
@@ -333,7 +373,7 @@ impl DesktopView {
                     .outline()
                     .label(self.strings.import)
                     .disabled(self.importing)
-                    .on_click(cx.listener(|view, _, _, cx| view.import(false, cx))),
+                    .on_click(cx.listener(|view, _, _, cx| view.import(false, None, cx))),
             );
         };
         let target_running =
@@ -387,7 +427,7 @@ impl DesktopView {
                             .outline()
                             .label(self.local("Apply import", "应用导入"))
                             .disabled(report.source_running || target_running || self.importing)
-                            .on_click(cx.listener(|view, _, _, cx| view.import(true, cx))),
+                            .on_click(cx.listener(|view, _, _, cx| view.import(true, None, cx))),
                     )
                     .child(
                         Button::new("import-cancel")
@@ -402,9 +442,12 @@ impl DesktopView {
     }
 
     #[cfg(unix)]
-    fn import(&mut self, apply: bool, cx: &mut Context<Self>) {
+    fn import(&mut self, apply: bool, source: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
         use crate::platform::migration;
 
+        if self.importing {
+            return;
+        }
         let previous = apply.then(|| self.migration.take()).flatten();
         let state_dir = self.state_dir.clone();
         self.importing = true;
@@ -412,7 +455,7 @@ impl DesktopView {
         let execution = cx.background_executor().spawn(async move {
             match previous {
                 Some(preview) => migration::apply(&preview),
-                None => migration::preview(&state_dir),
+                None => migration::preview(&state_dir, source.as_deref()),
             }
         });
         cx.spawn(async move |view, cx| {
