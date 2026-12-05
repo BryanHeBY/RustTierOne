@@ -1,0 +1,17 @@
+#!/bin/sh
+# Record whether this install should start the LaunchDaemon before replacing it.
+set -eu
+
+[ "$3" = "/" ] || exit 0
+snapshot=/var/run/org.rusttier.one.pkg-state
+tmp=$(mktemp "$snapshot.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+state=start
+if /usr/sbin/pkgutil --pkg-info org.rusttier.one >/dev/null 2>&1; then
+    if ! /bin/launchctl print system/org.rusttier.one 2>/dev/null |
+        /usr/bin/grep -q '^[[:space:]]*state = running$'; then
+        state=stopped
+    fi
+fi
+printf '%s\n' "$state" >"$tmp"
+/bin/mv -f "$tmp" "$snapshot"

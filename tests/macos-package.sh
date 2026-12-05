@@ -52,7 +52,8 @@ await_interface() {
 
 sh packaging/macos/build.sh "$bin" 0.1.0 "$work/first.pkg"
 sh packaging/macos/build.sh "$bin" 0.1.1 "$work/upgrade.pkg"
-sh packaging/macos/build.sh "$bin" 0.1.2 "$work/disabled-upgrade.pkg"
+sh packaging/macos/build.sh "$bin" 0.1.2 "$work/stopped-upgrade.pkg"
+sh packaging/macos/build.sh "$bin" 0.1.3 "$work/disabled-upgrade.pkg"
 sudo -n /usr/sbin/installer -pkg "$work/first.pkg" -target /
 /usr/bin/codesign --verify /Applications/RustTierOne.app
 test -x /Applications/RustTierOne.app/Contents/MacOS/RustTierOne
@@ -72,6 +73,8 @@ sudo -n "$cli" leave "$network"
 /usr/sbin/pkgutil --pkg-info-plist org.rusttier.one |
     /usr/bin/plutil -extract pkg-version raw - | /usr/bin/grep -Fx '0.1.1'
 sudo -n "$cli" service stop
+sudo -n "$cli" --json service status | jq -e '.status == "stopped" and .startup == "automatic"'
+sudo -n /usr/sbin/installer -pkg "$work/stopped-upgrade.pkg" -target /
 sudo -n "$cli" --json service status | jq -e '.status == "stopped" and .startup == "automatic"'
 sudo -n /bin/launchctl disable system/org.rusttier.one
 sudo -n /usr/sbin/installer -pkg "$work/disabled-upgrade.pkg" -target /

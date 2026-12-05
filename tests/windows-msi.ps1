@@ -20,6 +20,14 @@ $original = (Resolve-Path -LiteralPath $OriginalMsi).Path
 $upgrade = (Resolve-Path -LiteralPath $UpgradeMsi).Path
 $active = $null
 $legacy = Join-Path $env:RUNNER_TEMP ('zerotier-import-' + [Guid]::NewGuid().ToString('N'))
+Add-Type @'
+using System.Runtime.InteropServices;
+using System.Text;
+public static class RustTierMsiRegistry {
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    public static extern uint MsiEnumRelatedProducts(string upgrade, uint reserved, uint index, StringBuilder product);
+}
+'@
 
 function Get-MsiStrings([string] $path, [string] $sql) {
     $installer = New-Object -ComObject WindowsInstaller.Installer
@@ -30,6 +38,17 @@ function Get-MsiStrings([string] $path, [string] $sql) {
         $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
     }
     $null = $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null)
+}
+
+function Assert-RegisteredProduct([string] $package) {
+    $product = Get-MsiStrings $package 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode'''
+    $upgradeCode = '{694B6420-5AB4-4D7B-94A3-504F27115DA6}'
+    $registered = [Text.StringBuilder]::new(39)
+    if ([RustTierMsiRegistry]::MsiEnumRelatedProducts($upgradeCode, 0, 0, $registered) -ne 0 -or
+        $registered.ToString() -ne $product -or
+        [RustTierMsiRegistry]::MsiEnumRelatedProducts($upgradeCode, 0, 1, $registered) -ne 259) {
+        throw "Expected exactly one registered RustTierOne product $product"
+    }
 }
 
 $languageQuery = 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductLanguage'''
@@ -68,6 +87,7 @@ try {
     Invoke-Installer '/i' $original 'ZTHEADLESS=Yes RUSTTIERADAPTER=tap'
     $active = $original
     $node = Get-RustTierNodeId
+    Assert-RegisteredProduct $original
     if ((Test-Path -LiteralPath $desktopPaths) -contains $true) {
         throw 'ZTHEADLESS=Yes installed the desktop UI or a desktop shortcut'
     }
@@ -87,6 +107,30 @@ try {
     $tokenPath = Join-Path $state 'authtoken.secret'
     $token = Get-Content -Raw $tokenPath
     $env:ZEROTIER_HOME = $legacy
+    # Model interruption after committing the imported files and stopping the service.
+    # The next invocation must recover the prior identity and SCM settings.
+    & $cli service stop | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not stop the service for the recovery fixture' }
+    Set-Service -Name $service -StartupType Disabled
+    $recoveryName = 'zerotier-backup-ci-recovery'
+    $recovery = Join-Path $state "$recoveryName/state"
+    $originalFiles = Join-Path $recovery 'original'
+    New-Item -ItemType Directory -Path $originalFiles -Force | Out-Null
+    $journal = Join-Path $state '.zerotier-service-import'
+    Set-Content -Encoding ascii $journal ('{"source":null,"destination":{"startup":2,"running":true},"backup":"' + $recoveryName + '"}')
+    Set-Content -Encoding ascii (Join-Path $recovery 'journal.json') '[{"entry":"Secret","original":true},{"entry":"Public","original":true}]'
+    foreach ($filename in @('identity.secret', 'identity.public')) {
+        Move-Item -LiteralPath (Join-Path $state $filename) -Destination $originalFiles
+        Copy-Item -LiteralPath (Join-Path $legacy $filename) -Destination $state
+    }
+    $recovered = & $cli migrate zerotier --json 2>&1
+    if ($LASTEXITCODE -eq 0 -or "$recovered" -notmatch 'interrupted import was restored' -or (Test-Path $journal)) {
+        throw "Interrupted import did not recover: $recovered"
+    }
+    if ((Get-RustTierNodeId) -ne $node -or (Get-Service $service).StartType -ne 'Automatic') {
+        throw 'Recovery failed to restore the previous identity and SCM policy'
+    }
+
     $reply = & $cli migrate zerotier --dry-run --json
     if ($LASTEXITCODE -ne 0) { throw 'Could not preview the default-path import' }
     $preview = $reply | ConvertFrom-Json
@@ -117,8 +161,29 @@ try {
 
     & $cli service disable | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not select manual startup before upgrading' }
+    & $cli service stop | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not stop the service before replacing the installer language' }
+    Invoke-Installer '/i' $chinese 'ADDLOCAL=Client,DesktopFeature'
+    $active = $chinese
+    Assert-RegisteredProduct $chinese
+    if ((Get-Service $service).Status -ne 'Stopped' -or (Get-Service $service).StartType -ne 'Manual') {
+        throw 'English to Chinese same-version upgrade disturbed the stopped manual service'
+    }
+    & $cli service enable | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not select automatic startup while the service was stopped' }
+    Invoke-Installer '/i' $original 'ADDLOCAL=Client,DesktopFeature'
+    $active = $original
+    Assert-RegisteredProduct $original
+    if ((Get-Service $service).Status -ne 'Stopped' -or (Get-Service $service).StartType -ne 'Automatic') {
+        throw 'Chinese to English same-version upgrade disturbed the stopped automatic service'
+    }
+    & $cli service start | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not start the service before the version upgrade' }
+    & $cli service disable | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not select manual startup before the version upgrade' }
     Invoke-Installer '/i' $upgrade 'ADDLOCAL=Client,DesktopFeature'
     $active = $upgrade
+    Assert-RegisteredProduct $upgrade
     if ((Get-RustTierNodeId) -ne $node) { throw 'The MSI upgrade changed node identity' }
     if ((Get-Service -Name $service).StartType -ne 'Manual') { throw 'The upgrade reset the administrator startup policy' }
     if (!(Test-Path $desktop)) { throw 'The MSI upgrade did not install the requested desktop UI' }

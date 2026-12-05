@@ -5,7 +5,7 @@
   <Package Name="RustTierOne" Manufacturer="RustTierOne" Version="$(var.ProductVersion)"
            Scope="perMachine" InstallerVersion="500" Language="!(loc.ProductLanguage)"
            UpgradeCode="{694B6420-5AB4-4D7B-94A3-504F27115DA6}">
-    <MajorUpgrade Schedule="afterInstallInitialize" IgnoreLanguage="yes"
+    <MajorUpgrade Schedule="afterInstallInitialize" IgnoreLanguage="yes" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="!(loc.NewerVersion)" />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="RustTierIcon" SourceFile="$(var.Icon)" />
@@ -29,6 +29,8 @@
     <ui:WixUI Id="WixUI_FeatureTree" />
     <UIRef Id="WixUI_ErrorProgressText" />
 
+    <Binary Id="ServiceStateDll" SourceFile="$(var.ServiceStateDll)" />
+    <CustomAction Id="ReadPreviousServiceState" BinaryRef="ServiceStateDll" DllEntry="ReadServiceState" Return="check" />
     <!-- Restore SCM policy after registration and before starting the service. -->
     <CustomAction Id="RestoreManualStartup" FileRef="CliExe" ExeCommand="service disable"
                   Execute="deferred" Impersonate="no" Return="check" />
@@ -38,12 +40,14 @@
     <CustomAction Id="StartInstalledService" FileRef="CliExe" ExeCommand="service start"
                   Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
+      <Custom Action="ReadPreviousServiceState" Before="InstallInitialize"
+              Condition='WIX_UPGRADE_DETECTED OR (Installed AND REMOVE &lt;&gt; "ALL")' />
       <Custom Action="RestoreManualStartup" After="InstallServices"
               Condition='$Daemon = 3 AND INSTALLEDRUSTTIERSTART = "#3"' />
       <Custom Action="RestoreDisabledStartup" After="RestoreManualStartup"
               Condition='$Daemon = 3 AND INSTALLEDRUSTTIERSTART = "#4"' />
       <Custom Action="StartInstalledService" After="RestoreDisabledStartup"
-              Condition='$Daemon = 3 AND INSTALLEDRUSTTIERSTART &lt;&gt; "#4"' />
+              Condition='$Daemon = 3 AND INSTALLEDRUSTTIERSTART &lt;&gt; "#4" AND ((NOT Installed AND NOT WIX_UPGRADE_DETECTED) OR RUSTTIERWASRUNNING = "1")' />
     </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">

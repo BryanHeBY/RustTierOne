@@ -30,7 +30,7 @@ install -m 755 "$bin/rusttier-cli" "$root/usr/local/bin/"
 install -m 755 "$bin/rusttier-idtool" "$root/usr/local/bin/"
 install -m 755 "$here/uninstall.sh" "$root/Library/PrivilegedHelperTools/org.rusttier.one.uninstall"
 install -m 644 "$here/org.rusttier.one.plist" "$root/Library/LaunchDaemons/"
-install -m 755 "$here/postinstall" "$work/scripts/"
+install -m 755 "$here/preinstall" "$here/postinstall" "$work/scripts/"
 /usr/bin/plutil -lint "$root/Library/LaunchDaemons/org.rusttier.one.plist"
 
 app="$root/Applications/RustTierOne.app"

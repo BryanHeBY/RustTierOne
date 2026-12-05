@@ -52,7 +52,7 @@ def check_format(fix):
     formatter = tool("CLANG_FORMAT", "clang-format")
     flags = ["-i"] if fix else ["--dry-run", "--Werror"]
     owned = tracked_paths(
-        "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "crates", "tests",
+        "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "crates", "packaging", "tests",
     )
     success = True
     for path in sorted(set(owned)):
