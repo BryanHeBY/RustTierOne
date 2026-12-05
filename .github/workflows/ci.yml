@@ -167,7 +167,8 @@ jobs:
   macos:
     name: macOS ARM64
     runs-on: macos-15
-    timeout-minutes: 35
+    # A cold runner compiles both test and optimized package binaries.
+    timeout-minutes: 45
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
