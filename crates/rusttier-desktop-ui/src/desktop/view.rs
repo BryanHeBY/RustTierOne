@@ -5,9 +5,8 @@ mod networks;
 mod peers;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -16,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_i18n::Language;
 
-use crate::management::{Action, Snapshot, View};
+use crate::management::{Action, Snapshot, View, ViewUpdates};
 use crate::strings::{Strings, localized};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,7 +30,8 @@ pub(super) struct DesktopView {
     language: Language,
     strings: &'static Strings,
     requests: SyncSender<Action>,
-    data: View,
+    data: Arc<View>,
+    _updates: Task<()>,
     page: Page,
     selected_network: Option<String>,
     selected_peer: Option<String>,
@@ -52,29 +52,25 @@ impl DesktopView {
         state_dir: PathBuf,
         language: Language,
         requests: SyncSender<Action>,
-        published: Arc<Mutex<View>>,
+        mut published: ViewUpdates,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |view, cx| {
-            loop {
-                executor.timer(Duration::from_millis(200)).await;
-                let current = published.lock().unwrap().clone();
+        let data = published.borrow_and_update().clone();
+        let updates = cx.spawn(async move |view, cx| {
+            while published.changed().await.is_ok() {
+                let current = published.borrow_and_update().clone();
                 if view
                     .update(cx, |view, cx| {
-                        if view.data != current {
-                            view.data = current;
-                            cx.notify();
-                        }
+                        view.data = current;
+                        cx.notify();
                     })
                     .is_err()
                 {
                     break;
                 }
             }
-        })
-        .detach();
+        });
         cx.on_release(|view, _| {
             let _ = view.requests.try_send(Action::Peers(false));
         })
@@ -84,7 +80,8 @@ impl DesktopView {
             language,
             strings: Strings::for_language(language),
             requests,
-            data: View::default(),
+            data,
+            _updates: updates,
             page: Page::Networks,
             selected_network: None,
             selected_peer: None,

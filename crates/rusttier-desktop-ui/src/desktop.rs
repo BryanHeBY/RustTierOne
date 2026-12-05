@@ -6,7 +6,6 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::{
@@ -17,7 +16,7 @@ use rusttier_i18n::Language;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::management::{self, Action, View};
+use crate::management::{self, Action, ViewUpdates};
 use crate::strings::localized;
 
 const MARK: &str = "rusttier.png";
@@ -43,7 +42,7 @@ struct Desktop {
     state_dir: PathBuf,
     language: Language,
     worker: SyncSender<Action>,
-    state: Arc<Mutex<View>>,
+    state: ViewUpdates,
     tray: Option<TrayIcon>,
 }
 

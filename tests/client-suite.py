@@ -123,7 +123,9 @@ def main():
                      "--all-features", "--no-deps", "--locked"]),
         ("rust-privileged", loopback(
             "cargo", "test", "--workspace", "--all-features", "--locked", "--",
-            "--ignored", "--skip", "system_resolver_applies_and_removes_tap_configuration", "--test-threads=1",
+            "--ignored", "--skip", "system_resolver_applies_and_removes_tap_configuration",
+            # The namespace maps only the invoking UID. CI runs the ownership test as real root.
+            "--skip", "imported_state_is_accessible_to_the_target_service_account", "--test-threads=1",
         )),
         ("clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--all-features", "--locked", "--", "-D", "warnings"]),
         ("upstream-selftest", loopback("sh", "tests/upstream-selftest.sh", args.source_archive.resolve())),

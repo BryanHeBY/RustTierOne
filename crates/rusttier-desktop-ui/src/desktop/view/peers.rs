@@ -13,9 +13,9 @@ use crate::management::Peer;
 impl DesktopView {
     pub(super) fn peers(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let peers = self
-            .snapshot()
-            .map_or(&[][..], |snapshot| snapshot.peers.as_slice());
+        let snapshot = self.snapshot();
+        let peers = snapshot.map_or(&[][..], |snapshot| snapshot.peers.as_slice());
+        let error = snapshot.and_then(|snapshot| snapshot.peer_error.as_ref());
         let selected = self
             .selected_peer
             .as_ref()
@@ -30,14 +30,32 @@ impl DesktopView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.local("Discovered peers", "已知对端")),
             )
-            .when(peers.is_empty(), |page| {
+            .when_some(error, |page, error| {
+                let message = if peers.is_empty() {
+                    self.local("Could not load peers.", "无法读取对端列表。")
+                } else {
+                    self.local(
+                        "Could not refresh peers. Showing the last result.",
+                        "无法刷新对端列表，正在显示上次的结果。",
+                    )
+                };
                 page.child(
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(self.local("No peers have been discovered yet.", "尚未发现对端。")),
+                        .child(format!("{message} {error}")),
                 )
             })
+            .when(
+                peers.is_empty() && snapshot.is_some() && error.is_none(),
+                |page| {
+                    page.child(
+                        div().text_sm().text_color(theme.muted_foreground).child(
+                            self.local("No peers have been discovered yet.", "尚未发现对端。"),
+                        ),
+                    )
+                },
+            )
             .when(!peers.is_empty(), |page| {
                 page.child(
                     div()
