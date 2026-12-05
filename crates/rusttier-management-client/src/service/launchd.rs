@@ -3,10 +3,14 @@
 use std::io;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::{LAUNCHD_LABEL, Operation, Status, command_error};
 
 const PLIST: &str = "/Library/LaunchDaemons/org.rusttier.one.plist";
+const TRANSITION_TIMEOUT: Duration = Duration::from_secs(25);
+const TRANSITION_POLL: Duration = Duration::from_millis(250);
 
 pub(super) fn operate(operation: Operation) -> io::Result<Status> {
     let service = format!("system/{LAUNCHD_LABEL}");
@@ -15,7 +19,7 @@ pub(super) fn operate(operation: Operation) -> io::Result<Status> {
     match operation {
         Operation::Status => {}
         Operation::Stop if current.is_none() => {}
-        Operation::Stop => succeeded(launchctl(&["bootout", &service])?)?,
+        Operation::Stop => stop(&service)?,
         _ if !installed => {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -26,7 +30,7 @@ pub(super) fn operate(operation: Operation) -> io::Result<Status> {
         Operation::Start => start(&service, current)?,
         Operation::Restart => {
             if current.is_some() {
-                succeeded(launchctl(&["bootout", &service])?)?;
+                stop(&service)?;
             }
             start(&service, None)?;
         }
@@ -87,10 +91,36 @@ fn query(service: &str) -> io::Result<Option<Status>> {
 }
 
 fn start(service: &str, current: Option<Status>) -> io::Result<()> {
-    if current.is_none() {
-        // RunAtLoad schedules the fresh job when it is registered.
-        succeeded(launchctl(&["bootstrap", "system", PLIST])?)
-    } else {
-        succeeded(launchctl(&["kickstart", service])?)
+    if current.is_some() {
+        return succeeded(launchctl(&["kickstart", service])?);
     }
+
+    let deadline = Instant::now() + TRANSITION_TIMEOUT;
+    loop {
+        let output = launchctl(&["bootstrap", "system", PLIST])?;
+        // bootout removes the job from print before launchd releases its label.
+        // A bootstrap during that interval reports EIO.
+        if output.status.code() != Some(5) || Instant::now() >= deadline {
+            return succeeded(output);
+        }
+        thread::sleep(TRANSITION_POLL);
+    }
+}
+
+fn stop(service: &str) -> io::Result<()> {
+    let output = launchctl(&["bootout", service])?;
+    if !missing(&output) {
+        succeeded(output)?;
+    }
+    let deadline = Instant::now() + TRANSITION_TIMEOUT;
+    while query(service)?.is_some() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "launchd did not remove the RustTierOne job",
+            ));
+        }
+        thread::sleep(TRANSITION_POLL);
+    }
+    Ok(())
 }
