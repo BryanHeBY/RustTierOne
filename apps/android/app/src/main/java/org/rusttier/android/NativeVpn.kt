@@ -12,5 +12,6 @@ internal object NativeVpn {
     external fun create(): Long
     external fun run(session: Long, host: TunnelHost, directory: String, network: String, flags: Int): String?
     external fun refresh(session: Long)
+    external fun observePeers(session: Long, enabled: Boolean)
     external fun stop(session: Long)
 }

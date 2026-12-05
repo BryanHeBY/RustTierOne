@@ -21,17 +21,19 @@ internal class TunnelHost(
         permitted.set(false)
     }
 
-    fun protectSocket(fd: Int): Boolean {
-        if (!permitted.get()) return false
+    fun protectSocket(fd: Int): String? {
+        if (!permitted.get()) return null
         return runCatching {
-            if (!service.protect(fd)) return false
-            service.underlying?.let { network ->
+            if (!service.protect(fd)) return null
+            val candidates = service.underlays
+            val bound = candidates.firstOrNull { network ->
                 ParcelFileDescriptor.fromFd(fd).use { copy ->
-                    network.bindSocket(copy.fileDescriptor)
+                    runCatching { network.bindSocket(copy.fileDescriptor) }.isSuccess
                 }
             }
-            true
-        }.getOrDefault(false)
+            if (candidates.isNotEmpty() && bound == null) return null
+            JSONArray(service.socketBound(bound)).toString()
+        }.getOrNull()
     }
 
     fun establishTunnel(encoded: String): Int {
@@ -74,8 +76,10 @@ internal class TunnelHost(
                 online = status.optBoolean("online"),
                 networkName = status.text("name"),
                 authUrl = status.text("authenticationUrl"),
+                hostedOidcRequired = status.optBoolean("hostedOidcRequired"),
                 error = status.text("error"),
                 addresses = status.getJSONArray("addresses").strings(),
+                peersObserved = status.optBoolean("peersObserved"),
                 peers = status.getJSONArray("peers").let { peers ->
                     List(peers.length()) { index ->
                         val peer = peers.getJSONObject(index)

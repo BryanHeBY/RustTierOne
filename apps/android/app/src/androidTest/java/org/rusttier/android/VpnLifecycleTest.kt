@@ -20,6 +20,11 @@ import org.junit.runner.RunWith
 class VpnLifecycleTest {
     @Test
     fun switchesProfilesAndStopsCleanly() = runBlocking {
+        // A validated fallback outranks both captive Wi-Fi and unvalidated Wi-Fi.
+        val validatedCellular = underlayRank(1, validated = true, captive = false)
+        assertTrue(validatedCellular > underlayRank(3, validated = false, captive = true))
+        assertTrue(validatedCellular > underlayRank(3, validated = false, captive = false))
+        assertTrue(underlayRank(3, validated = true, captive = false) > validatedCellular)
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         // Ad-hoc ZeroTier networks supply their configuration locally.

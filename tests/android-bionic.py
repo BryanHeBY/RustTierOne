@@ -34,7 +34,7 @@ def main():
     env = dict(os.environ)
     env.setdefault("CARGO_INCREMENTAL", "0")
     result = subprocess.run(
-        ["cargo", "test", "--locked", "-p", "rusttier", "--lib", "--no-run",
+        ["cargo", "test", "--locked", "-p", "rusttier", "-p", "rusttier-android", "--lib", "--no-run",
          "--target", args.target, "--message-format=json-render-diagnostics"],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True,
     )
@@ -45,21 +45,25 @@ def main():
         for message in map(json.loads, result.stdout.splitlines())
         if message.get("reason") == "compiler-artifact"
         and message.get("executable")
-        and message["target"]["name"] == "rusttier"
+        and message["target"]["name"] in {"rusttier", "rusttier_android"}
         and message["profile"]["test"]
     ]
-    if len(executables) != 1:
-        parser.error(f"expected one RustTier SDK test executable, found {len(executables)}")
+    if len(executables) != 2:
+        parser.error(f"expected SDK and Android host test executables, found {len(executables)}")
 
     runner = [args.runner] if args.runner else []
     with tempfile.TemporaryDirectory(prefix="rusttier-bionic-") as work:
         # Bionic's 32-bit pthread mutex ABI requires process IDs below 65536.
-        return subprocess.call([
-            "unshare", "-Urnpf", "--mount-proc", "--kill-child",
-            "sh", "-c", 'ip link set lo up && exec env "$@"', "rusttier-bionic",
-            f"LD_LIBRARY_PATH={libraries}", f"TMPDIR={work}", *runner, str(linker), str(executables[0]),
-            "--include-ignored", "--test-threads=1",
-        ], cwd=ROOT)
+        for executable in executables:
+            status = subprocess.call([
+                "unshare", "-Urnpf", "--mount-proc", "--kill-child",
+                "sh", "-c", 'ip link set lo up && exec env "$@"', "rusttier-bionic",
+                f"LD_LIBRARY_PATH={libraries}", f"TMPDIR={work}", *runner, str(linker), str(executable),
+                "--include-ignored", "--test-threads=1",
+            ], cwd=ROOT)
+            if status:
+                return status
+    return 0
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">RustTierOne</string>
+    <string name="hosted_oidc_unsupported">此网络需要 OIDC 登录，当前 Android 客户端暂不支持。</string>
     <string name="vpn_channel">RustTier VPN</string>
     <string name="vpn_notification">正在运行 %1$s 的 VPN 会话</string>
     <string name="network_id">网络 ID</string>

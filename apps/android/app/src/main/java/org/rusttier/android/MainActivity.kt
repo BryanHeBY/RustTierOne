@@ -1,11 +1,14 @@
 // Render network profiles, live state and peer diagnostics using Compose.
 package org.rusttier.android
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -38,6 +41,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -56,6 +60,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
+    private var visible = false
+    private var peerPage = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -63,33 +70,62 @@ class MainActivity : ComponentActivity() {
             val colors = if (isSystemInDarkTheme()) darkColorScheme(primary = Color(0xFFFF947F))
             else lightColorScheme(primary = Color(0xFFA52D1D))
             MaterialTheme(colorScheme = colors) {
-                RustTierApp()
+                RustTierApp { showPeers ->
+                    peerPage = showPeers
+                    RustTierVpnService.observePeers(visible && peerPage)
+                }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        visible = true
+        RustTierVpnService.observePeers(peerPage)
+    }
+
+    override fun onStop() {
+        visible = false
+        RustTierVpnService.observePeers(false)
+        super.onStop()
     }
 }
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun RustTierApp() {
+private fun RustTierApp(onPeerPage: (Boolean) -> Unit) {
     val context = LocalContext.current
     val profiles = remember { Profiles(context) }
     val list by profiles.entries.collectAsState()
     val connection by RustTierVpnService.connection.collectAsState()
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    LaunchedEffect(tab) { onPeerPage(tab == 1 || tab == 2) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var showAdd by rememberSaveable { mutableStateOf(false) }
     var pendingConsent by rememberSaveable { mutableStateOf<String?>(null) }
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val startVpn: (String) -> Unit = { id ->
+        RustTierVpnService.start(context, id)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            val prompts = context.getSharedPreferences("permissions", Context.MODE_PRIVATE)
+            if (!prompts.getBoolean("notification", false)) {
+                prompts.edit().putBoolean("notification", true).apply()
+                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
     val consent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val id = pendingConsent
         pendingConsent = null
         if (result.resultCode == Activity.RESULT_OK && id != null) {
-            RustTierVpnService.start(context, id)
+            startVpn(id)
         }
     }
     val connect: (String) -> Unit = { id ->
         val request = VpnService.prepare(context)
-        if (request == null) RustTierVpnService.start(context, id)
+        if (request == null) startVpn(id)
         else {
             pendingConsent = id
             consent.launch(request)
@@ -252,7 +288,7 @@ private fun Diagnostics(connection: ConnectionState, active: String?, modifier: 
                     .put("status", connection.status)
                     .put("online", connection.online)
                     .put("addresses", JSONArray(connection.addresses))
-                    .put("peerCount", connection.peers.size)
+                    .put("peerCount", connection.peers.size.takeIf { connection.peersObserved })
                     .toString(2)
                 context.getSystemService(ClipboardManager::class.java)
                     .setPrimaryClip(ClipData.newPlainText(context.getString(R.string.diagnostics), report))

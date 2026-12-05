@@ -100,7 +100,9 @@ internal fun NetworkDetails(
             }
             if (state.status == "AUTHENTICATION_REQUIRED") {
                 val uri = state.authUrl?.let(Uri::parse)
-                if (uri?.scheme == "https" && !uri.host.isNullOrBlank()) {
+                if (state.hostedOidcRequired) {
+                    Text(stringResource(R.string.hosted_oidc_unsupported))
+                } else if (uri?.scheme == "https" && !uri.host.isNullOrBlank()) {
                     TextButton(onClick = {
                         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
                     }) { Text(stringResource(R.string.sign_in)) }

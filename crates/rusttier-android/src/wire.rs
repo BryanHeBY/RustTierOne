@@ -5,7 +5,9 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 
-use rusttier::{IncomingPacket, NodeId, OutgoingPacket, WireTransport, receive_udp};
+use rusttier::{
+    AddressScope, IncomingPacket, NodeId, OutgoingPacket, WireTransport, address_scope, receive_udp,
+};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
@@ -13,21 +15,40 @@ use tokio::sync::watch;
 pub(super) struct Binding {
     id: i64,
     socket: UdpSocket,
+    endpoints: Vec<SocketAddr>,
 }
 
 impl Binding {
     pub(super) fn open(
         id: i64,
-        protect: impl FnOnce(RawFd) -> io::Result<()>,
+        protect: impl FnOnce(RawFd) -> io::Result<Vec<IpAddr>>,
     ) -> io::Result<Arc<Self>> {
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_only_v6(false)?;
-        protect(socket.as_raw_fd())?;
+        let addresses = protect(socket.as_raw_fd())?;
         socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0).into())?;
         socket.set_nonblocking(true)?;
+        let socket = UdpSocket::from_std(socket.into())?;
+        let port = socket.local_addr()?.port();
+        let mut endpoints: Vec<_> = addresses
+            .into_iter()
+            .filter(|address| {
+                matches!(
+                    address_scope(*address),
+                    AddressScope::Private
+                        | AddressScope::Global
+                        | AddressScope::PseudoPrivate
+                        | AddressScope::Shared
+                )
+            })
+            .map(|address| (address, port).into())
+            .collect();
+        endpoints.sort_unstable();
+        endpoints.dedup();
         Ok(Arc::new(Self {
             id,
-            socket: UdpSocket::from_std(socket.into())?,
+            socket,
+            endpoints,
         }))
     }
 
@@ -35,8 +56,8 @@ impl Binding {
         self.id
     }
 
-    pub(super) fn port(&self) -> io::Result<u16> {
-        Ok(self.socket.local_addr()?.port())
+    pub(super) fn endpoints(&self) -> Vec<SocketAddr> {
+        self.endpoints.clone()
     }
 }
 

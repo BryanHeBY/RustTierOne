@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">RustTierOne</string>
+    <string name="hosted_oidc_unsupported">This network requires OIDC sign-in, which this Android app does not support yet.</string>
     <string name="vpn_channel">RustTier VPN</string>
     <string name="vpn_notification">Active VPN session for %1$s</string>
     <string name="network_id">Network ID</string>

@@ -3,22 +3,23 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::io;
+use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use jni::objects::{GlobalRef, JObject, JString, JValue};
-use jni::sys::{jint, jlong, jstring};
+use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::{JNIEnv, JavaVM};
 use tokio::sync::watch;
-use tun_rs::AsyncDevice;
 
 use super::session::{self, Policy};
 
 struct Controls {
     active: watch::Sender<bool>,
     network: watch::Sender<()>,
+    peers: watch::Sender<bool>,
     started: bool,
 }
 
@@ -46,20 +47,28 @@ impl Host {
         result.map_err(io::Error::other)
     }
 
-    pub(super) fn protect(&self, fd: RawFd) -> io::Result<()> {
-        let ok = self.call(|env, service| {
-            env.call_method(service, "protectSocket", "(I)Z", &[JValue::Int(fd)])?
-                .z()
+    pub(super) fn protect(&self, fd: RawFd) -> io::Result<Vec<IpAddr>> {
+        let addresses = self.call(|env, service| {
+            let value = env
+                .call_method(
+                    service,
+                    "protectSocket",
+                    "(I)Ljava/lang/String;",
+                    &[JValue::Int(fd)],
+                )?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let value = JString::from(value);
+            Ok(Some(String::from(env.get_string(&value)?)))
         })?;
-        if !ok {
-            return Err(io::Error::other(
-                "could not protect the RustTier transport socket",
-            ));
-        }
-        Ok(())
+        let addresses = addresses
+            .ok_or_else(|| io::Error::other("could not protect the RustTier transport socket"))?;
+        serde_json::from_str(&addresses).map_err(io::Error::other)
     }
 
-    pub(super) fn establish(&self, plan: &str) -> io::Result<AsyncDevice> {
+    pub(super) fn establish(&self, plan: &str) -> io::Result<RawFd> {
         let fd = self.call(|env, service| {
             let plan = env.new_string(plan)?;
             env.call_method(
@@ -73,9 +82,7 @@ impl Host {
         if fd < 0 {
             return Err(io::Error::other("VpnService could not establish the TUN"));
         }
-        // SAFETY: Kotlin detached a live, nonblocking Android VpnService
-        // descriptor and permanently transferred ownership to this call.
-        unsafe { AsyncDevice::from_fd(fd) }
+        Ok(fd)
     }
 
     pub(super) fn publish(&self, status: &str) -> io::Result<()> {
@@ -103,10 +110,28 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_create(
         Controls {
             active: watch::Sender::new(true),
             network: watch::Sender::new(()),
+            peers: watch::Sender::new(false),
             started: false,
         },
     );
     id
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_observePeers(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    id: jlong,
+    enabled: jboolean,
+) {
+    if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
+        controls.peers.send_if_modified(|peers| {
+            let observe = enabled != 0;
+            let changed = *peers != observe;
+            *peers = observe;
+            changed
+        });
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -141,13 +166,17 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_run(
     network: JString<'_>,
     policy: jint,
 ) -> jstring {
-    let (active, network_changes) = {
+    let (active, network_changes, peers) = {
         let mut sessions = SESSIONS.lock().unwrap();
         let Some(controls) = sessions.get_mut(&id).filter(|controls| !controls.started) else {
             return std::ptr::null_mut();
         };
         controls.started = true;
-        (controls.active.subscribe(), controls.network.subscribe())
+        (
+            controls.active.subscribe(),
+            controls.network.subscribe(),
+            controls.peers.subscribe(),
+        )
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> Result<(), Box<dyn Error>> {
@@ -171,6 +200,7 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_run(
                     Policy::from_flags(policy),
                     active,
                     network_changes,
+                    peers,
                 ))
         },
     ));

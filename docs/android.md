@@ -2,7 +2,9 @@
 
 RustTierOne for Android keeps multiple saved networks and connects one at a time. Open a profile to connect, view its node and network status, or change its route policies. The Peers tab shows discovered node IDs and available display names. Diagnostics can copy a JSON report without sign-in links.
 
-Android asks for VPN permission on first connect. The app runs a foreground VPN service and provides a disconnect action in its notification. It stores network profiles and the Rust node's identity in app-private storage.
+Android asks for VPN permission on first connect. On Android 13 and later it also offers optional notification permission for the foreground notification and its disconnect action. You can always disconnect in the app. Network profiles and the Rust node's identity are saved in app-private storage.
+
+Legacy HTTPS sign-in links are supported. A network that sends a version 1 OIDC challenge needs the desktop client for sign-in.
 
 The app can apply controller DNS to a full tunnel. Android's `VpnService` resolver settings apply to the entire VPN. The app exposes this option only when the profile accepts controller default routes.
 

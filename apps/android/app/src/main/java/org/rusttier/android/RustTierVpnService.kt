@@ -28,8 +28,10 @@ internal data class ConnectionState(
     val online: Boolean = false,
     val networkName: String? = null,
     val authUrl: String? = null,
+    val hostedOidcRequired: Boolean = false,
     val error: String? = null,
     val addresses: List<String> = emptyList(),
+    val peersObserved: Boolean = false,
     val peers: List<Peer> = emptyList(),
 )
 
@@ -46,6 +48,10 @@ class RustTierVpnService : VpnService() {
     private var destroyed = false
 
     @Volatile
+    internal var underlays: List<Network> = emptyList()
+        private set
+
+    @Volatile
     internal var underlying: Network? = null
         private set
 
@@ -55,18 +61,25 @@ class RustTierVpnService : VpnService() {
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
             main.post {
                 if (destroyed) return@post
-                available[network] = when {
+                val transport = when {
                     capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 3
                     capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 2
                     else -> 1
                 }
+                available[network] = underlayRank(
+                    transport,
+                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),
+                )
                 selectUnderlay()
             }
         }
 
         override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) {
             main.post {
-                if (!destroyed && underlying == network) running?.let { NativeVpn.refresh(it.id) }
+                if (!destroyed && (underlying == network || underlays.firstOrNull() == network)) {
+                    running?.let { NativeVpn.refresh(it.id) }
+                }
             }
         }
 
@@ -115,6 +128,7 @@ class RustTierVpnService : VpnService() {
             currentState.value = ConnectionState(nodeId = currentState.value.nodeId)
         }
         running = null
+        peerSession = null
         worker.shutdown()
         if (observerRegistered) connectivity.unregisterNetworkCallback(callback)
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -122,11 +136,24 @@ class RustTierVpnService : VpnService() {
     }
 
     private fun selectUnderlay() {
-        val next = available.maxByOrNull { it.value }?.key
-        if (underlying == next) return
-        underlying = next
-        setUnderlyingNetworks(next?.let { arrayOf(it) })
-        running?.let { NativeVpn.refresh(it.id) }
+        val next = available.entries.sortedByDescending { it.value }.map { it.key }
+        val previous = underlays
+        if (previous == next) return
+        underlays = next
+        if (previous.firstOrNull() != next.firstOrNull() || underlying !in next) {
+            running?.let { NativeVpn.refresh(it.id) }
+        }
+    }
+
+    internal fun socketBound(network: Network?): List<String> {
+        underlying = network
+        main.post {
+            if (!destroyed && running != null && underlying == network) {
+                setUnderlyingNetworks(network?.let { arrayOf(it) })
+            }
+        }
+        return network?.let(connectivity::getLinkProperties)?.linkAddresses.orEmpty()
+            .mapNotNull { it.address.hostAddress?.substringBefore('%') }
     }
 
     private fun connect(profile: Profile) {
@@ -145,6 +172,8 @@ class RustTierVpnService : VpnService() {
             main.post { if (running?.id == id && pending == null) currentState.value = state }
         }
         running = Running(id, profile, host)
+        peerSession = id
+        NativeVpn.observePeers(id, peersObserved)
         currentState.value = ConnectionState(profile.id, "CONNECTING")
         worker.execute {
             val home = File(noBackupFilesDir, "node").absolutePath
@@ -175,6 +204,7 @@ class RustTierVpnService : VpnService() {
     private fun finished(id: Long, error: String?) {
         val current = running?.takeIf { it.id == id } ?: return
         running = null
+        peerSession = null
         val next = pending
         pending = null
         if (next != null) {
@@ -224,6 +254,13 @@ class RustTierVpnService : VpnService() {
         private const val NOTIFICATION_ID = 42
         private val currentState = MutableStateFlow(ConnectionState())
         internal val connection = currentState.asStateFlow()
+        private var peerSession: Long? = null
+        private var peersObserved = false
+
+        internal fun observePeers(enabled: Boolean) {
+            peersObserved = enabled
+            peerSession?.let { NativeVpn.observePeers(it, enabled) }
+        }
 
         internal fun start(context: Context, id: String) {
             val intent = Intent(context, RustTierVpnService::class.java).putExtra(PROFILE, id)
@@ -236,3 +273,11 @@ class RustTierVpnService : VpnService() {
         }
     }
 }
+
+// Keep unvalidated LAN access available when no usable internet link is present.
+internal fun underlayRank(transport: Int, validated: Boolean, captive: Boolean): Int =
+    transport + when {
+        captive -> -10
+        validated -> 10
+        else -> 0
+    }
