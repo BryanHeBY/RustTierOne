@@ -1,0 +1,15 @@
+Source: rusttier-one
+Section: net
+Priority: optional
+Maintainer: RustTierOne contributors <BryanHeBY@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/BryanHeBY/RustTierOne
+
+Package: rusttier-one
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ${misc:Depends}, iproute2
+Description: RustTier One overlay networking client
+ RustTier One provides a ZeroTier-compatible daemon, management CLI and
+ identity utility.

@@ -107,6 +107,50 @@ jobs:
           unshare -Urn sh -c 'ip link set lo up && exec sh tests/upstream-selftest.sh "$1"' \
             rusttier-test "$archive"
 
+  linux-packages:
+    name: Linux packages ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native package build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev debhelper rpm makepkg pacman-package-manager libarchive-tools fakeroot zstd
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-packages-${{ matrix.arch }}
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Build and verify packages
+        run: |
+          cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool
+          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+          for format in deb rpm pacman; do
+            sh packaging/linux/build.sh "$format" target/release "$version" target/linux-package
+          done
+          bash tests/linux-packages.sh target/linux-package
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rusttier-one-linux-${{ matrix.arch }}
+          path: |
+            target/linux-package/*.deb
+            target/linux-package/*/*.rpm
+            target/linux-package/*.pkg.tar.zst
+          if-no-files-found: error
+
   macos:
     name: macOS ARM64
     runs-on: macos-15

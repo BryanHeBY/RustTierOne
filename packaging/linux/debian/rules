@@ -1,0 +1,11 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_install:
+	mkdir -p debian/rusttier-one
+	cp -a payload/. debian/rusttier-one/
+
+override_dh_installsystemd:
+	dh_installsystemd --no-enable

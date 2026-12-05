@@ -1,0 +1,15 @@
+# Build a native pacman package around the prepared RustTier executables.
+pkgname=rusttier-one
+pkgver=$RUSTTIER_PKG_VERSION
+pkgrel=1
+pkgdesc='RustTier One overlay networking client'
+arch=('x86_64' 'aarch64')
+url='https://github.com/BryanHeBY/RustTierOne'
+license=('Apache-2.0' 'MPL-2.0')
+depends=('glibc' 'gcc-libs' 'iproute2')
+install=rusttier-one.install
+options=('!debug' '!strip')
+
+package() {
+    cp -R --preserve=mode "$srcdir/../payload/." "$pkgdir/"
+}

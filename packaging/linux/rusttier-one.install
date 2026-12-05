@@ -1,0 +1,13 @@
+# Preserve an explicitly stopped service during a package upgrade.
+post_upgrade() {
+    if [[ -d /run/systemd/system ]]; then
+        systemctl daemon-reload || true
+        systemctl try-restart rusttier-one.service || true
+    fi
+}
+
+pre_remove() {
+    if [[ -d /run/systemd/system ]]; then
+        systemctl --no-reload disable --now rusttier-one.service || true
+    fi
+}

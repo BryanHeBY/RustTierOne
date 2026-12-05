@@ -12,6 +12,8 @@ Run `sudo /Library/PrivilegedHelperTools/org.rusttier.one.uninstall` to remove t
 
 The Linux executables are `rusttier-one`, `rusttier-cli`, and `rusttier-idtool`. The build also provides `rusttierd` and `rusttierctl` as compatibility aliases for existing scripts.
 
+CI builds `.deb`, `.rpm`, and pacman `.pkg.tar.zst` packages on x86-64 and ARM64. Packages install the same `rusttier-one.service` unit. Use `sudo systemctl enable --now rusttier-one` to start it at boot and `rusttier-cli service status` to inspect it. Uninstalling keeps the local state directory. The CI binaries use the Ubuntu 24.04 build environment. Build on your target distribution if it ships an older glibc.
+
 `cargo run --bin rusttier-one -- --state-dir ./node-state` starts a node with IPv4 and IPv6 UDP transport on port 9993 and a local HTTP API on `127.0.0.1:9993` and `[::1]:9993` when IPv6 is available. It discovers underlay addresses and binds each UDP socket to its interface. Use `--bind <address>` to select a single local address or `--port 0` to pick the port automatically. The daemon stores the port in `zerotier-one.port` and the private authentication token in `authtoken.secret` in the state directory.
 
 The daemon and CLI resolve the state directory in the same order. An explicit path takes precedence, followed by `RUSTTIER_HOME` and the platform default. On Linux the default is `/var/lib/rusttier-one`. The import command uses `ZEROTIER_HOME` as a source override.
