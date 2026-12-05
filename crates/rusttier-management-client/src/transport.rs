@@ -27,6 +27,31 @@ pub(super) async fn send(
         .await
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
         .map_err(ConnectError)?;
+    send_on(socket, request).await
+}
+
+#[cfg(unix)]
+pub(super) async fn send_unix(
+    path: &std::path::Path,
+    uid: u32,
+    request: Request<Full<Bytes>>,
+) -> Result<Response<Incoming>, Box<dyn Error>> {
+    let socket = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::UnixStream::connect(path))
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        .map_err(ConnectError)?;
+    if socket.peer_cred()?.uid() != uid {
+        return Err(
+            io::Error::new(io::ErrorKind::PermissionDenied, "unexpected daemon UID").into(),
+        );
+    }
+    send_on(socket, request).await
+}
+
+async fn send_on(
+    socket: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    request: Request<Full<Bytes>>,
+) -> Result<Response<Incoming>, Box<dyn Error>> {
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(IdleSocket::new(socket))).await?;
     tokio::spawn(connection);

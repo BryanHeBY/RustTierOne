@@ -104,6 +104,9 @@ pub fn detach(options: &Options, home: &Path) -> io::Result<()> {
     if options.headless {
         command.arg("--headless");
     }
+    if let Some(socket) = &options.management_socket {
+        command.arg("--management-socket").arg(socket);
+    }
     if options.initialize_identity {
         command.arg("--initialize-identity");
     }

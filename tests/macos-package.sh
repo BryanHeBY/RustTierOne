@@ -37,6 +37,8 @@ sh packaging/macos/build.sh "$bin" 0.1.0 "$work/first.pkg"
 sh packaging/macos/build.sh "$bin" 0.1.1 "$work/upgrade.pkg"
 sudo -n /usr/sbin/installer -pkg "$work/first.pkg" -target /
 node=$(await_node)
+curl -fsS --unix-socket /var/run/rusttier-one/management.sock http://localhost/status |
+    jq -e --arg address "$node" '.address == $address'
 sudo -n "$cli" --json service status | jq -e '.status == "running"'
 sudo -n "$cli" service restart
 test "$(await_node)" = "$node"

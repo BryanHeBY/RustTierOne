@@ -27,6 +27,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 payload=$work/tree/payload
 mkdir -p "$payload/usr/bin" "$payload/usr/lib/systemd/system" "$payload/usr/share/licenses/rusttier-one"
+mkdir -p "$payload/usr/lib/sysusers.d"
 for program in rusttier-one rusttier-cli rusttier-idtool; do
     if ! LC_ALL=C readelf -h "$bin/$program" | grep -q "Machine:.*$machine"; then
         printf '%s\n' "$program must be a Linux binary for $(uname -m)." >&2
@@ -36,6 +37,7 @@ for program in rusttier-one rusttier-cli rusttier-idtool; do
     install -m 755 "$bin/$program" "$payload/usr/bin/"
 done
 install -m 644 "$here/rusttier-one.service" "$payload/usr/lib/systemd/system/"
+install -m 644 "$here/rusttier-one.conf" "$payload/usr/lib/sysusers.d/"
 install -m 644 "$here/../../LICENSE" "$here/../../vendor/zerotier-one/LICENSE-MPL.txt" \
     "$payload/usr/share/licenses/rusttier-one/"
 
@@ -43,7 +45,7 @@ case "$format" in
     deb)
         cd "$work/tree"
         cp -R "$here/debian" debian
-        chmod 755 debian/rules
+        chmod 755 debian/rules debian/postinst
         printf '%s\n' "rusttier-one ($version-1) unstable; urgency=medium" \
             '' '  * Package RustTier One binaries and systemd service.' '' \
             " -- RustTierOne contributors <BryanHeBY@users.noreply.github.com>  $(date -R)" \

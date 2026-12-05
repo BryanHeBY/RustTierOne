@@ -18,6 +18,8 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 use http_body_util::Full;
 use hyper::body::Bytes;
@@ -29,8 +31,16 @@ use transport::{ConnectError, read_body};
 
 /// Connect to a running RustTier service over its management HTTP interface.
 pub struct ManagementClient {
-    address: SocketAddr,
-    auth: HeaderValue,
+    endpoint: Endpoint,
+}
+
+enum Endpoint {
+    Tcp {
+        address: SocketAddr,
+        auth: HeaderValue,
+    },
+    #[cfg(unix)]
+    Unix { path: PathBuf, uid: u32 },
 }
 
 impl ManagementClient {
@@ -43,9 +53,22 @@ impl ManagementClient {
     ) -> Result<Self, Box<dyn Error>> {
         let (port, auth) = connection_credentials(state_dir, port, token)?;
         Ok(Self {
-            address: SocketAddr::new(host, port.get()),
-            auth,
+            endpoint: Endpoint::Tcp {
+                address: SocketAddr::new(host, port.get()),
+                auth,
+            },
         })
+    }
+
+    /// Connect through a permissions-controlled Unix socket.
+    ///
+    /// The client's connection verifies the listener's UID before sending a
+    /// request. The packaged system service runs as UID zero.
+    #[cfg(unix)]
+    pub fn from_unix_socket(path: PathBuf, uid: u32) -> Self {
+        Self {
+            endpoint: Endpoint::Unix { path, uid },
+        }
     }
 
     /// Build an authenticated API request for this service.
@@ -55,11 +78,14 @@ impl ManagementClient {
         endpoint: &str,
         json_body: Option<Bytes>,
     ) -> Result<Request<Full<Bytes>>, hyper::http::Error> {
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(endpoint)
-            .header(HOST, self.address.to_string())
-            .header("x-zt1-auth", &self.auth);
+        let mut builder = Request::builder().method(method).uri(endpoint);
+        builder = match &self.endpoint {
+            Endpoint::Tcp { address, auth } => builder
+                .header(HOST, address.to_string())
+                .header("x-zt1-auth", auth),
+            #[cfg(unix)]
+            Endpoint::Unix { .. } => builder.header(HOST, "localhost"),
+        };
         if json_body.is_some() {
             builder = builder.header(CONTENT_TYPE, "application/json");
         }
@@ -70,7 +96,7 @@ impl ManagementClient {
     /// Send a request using the status codes and error text expected by the CLI.
     pub async fn request_legacy(&self, request: Request<Full<Bytes>>) -> (u16, Bytes) {
         let mutating = !request.method().is_safe();
-        let response = match transport::send(self.address, request).await {
+        let response = match self.send(request).await {
             Ok(response) => response,
             Err(error) => {
                 if let Some(error) = error.downcast_ref::<ConnectError>() {
@@ -111,11 +137,22 @@ impl ManagementClient {
         &self,
         request: Request<Full<Bytes>>,
     ) -> Result<Bytes, Box<dyn Error>> {
-        let response = transport::send(self.address, request).await?;
+        let response = self.send(request).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(format!("daemon returned HTTP {status}").into());
         }
         read_body(response).await
+    }
+
+    async fn send(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, Box<dyn Error>> {
+        match &self.endpoint {
+            Endpoint::Tcp { address, .. } => transport::send(*address, request).await,
+            #[cfg(unix)]
+            Endpoint::Unix { path, uid } => transport::send_unix(path, *uid, request).await,
+        }
     }
 }

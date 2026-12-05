@@ -121,7 +121,9 @@ pub fn router(
 }
 
 async fn authenticate(State(token): State<Arc<[u8]>>, request: Request, next: Next) -> Response {
-    if request_token(&request).is_some_and(|candidate| bool::from(candidate.ct_eq(&token))) {
+    if crate::management::is_local_socket(&request)
+        || request_token(&request).is_some_and(|candidate| bool::from(candidate.ct_eq(&token)))
+    {
         next.run(request).await
     } else {
         (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response()

@@ -165,6 +165,14 @@ pub(super) async fn run(
         live.transport.with_bonding(bonding_enabled),
         &management,
     )?;
+    #[cfg(unix)]
+    let http = {
+        let mut http = http;
+        if let Some(socket) = &options.management_socket {
+            http.add_local(socket)?;
+        }
+        http
+    };
     let port = http.port();
     let token = load_or_create_token(&home.join(TOKEN_FILE))?;
     let metrics_token = load_or_create_token(&home.join(METRICS_TOKEN_FILE))?;

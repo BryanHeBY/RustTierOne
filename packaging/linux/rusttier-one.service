@@ -5,12 +5,15 @@ After=network.target
 
 [Service]
 Type=exec
-ExecStart=/usr/bin/rusttier-one --state-dir /var/lib/rusttier-one
+ExecStart=/usr/bin/rusttier-one --state-dir /var/lib/rusttier-one --management-socket /run/rusttier-one/management.sock
+Group=rusttier
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=15s
 StateDirectory=rusttier-one
 StateDirectoryMode=0700
+RuntimeDirectory=rusttier-one
+RuntimeDirectoryMode=0750
 
 [Install]
 WantedBy=multi-user.target

@@ -82,6 +82,10 @@ struct Options {
     /// Run the node without creating virtual network interfaces.
     #[arg(long)]
     headless: bool,
+    /// Expose the API through a protected Unix socket for local desktop management.
+    #[cfg(unix)]
+    #[arg(long, value_name = "ABSOLUTE_PATH")]
+    management_socket: Option<PathBuf>,
     /// Start as a non-root Linux account, keeping network capabilities held by the launcher.
     #[cfg(target_os = "linux")]
     #[arg(long, value_name = "ACCOUNT")]

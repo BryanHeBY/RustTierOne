@@ -1,5 +1,8 @@
 //! Serve the local HTTP interface and apply live management address restrictions.
 
+#[cfg(unix)]
+mod local;
+
 use std::future::pending;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -58,6 +61,8 @@ pub struct Listeners {
     access: watch::Receiver<Vec<IpNet>>,
     next_retry: Option<Instant>,
     last_error: Option<String>,
+    #[cfg(unix)]
+    local: Option<local::LocalListener>,
 }
 
 impl Listeners {
@@ -95,11 +100,19 @@ impl Listeners {
             access,
             next_retry,
             last_error,
+            #[cfg(unix)]
+            local: None,
         })
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    #[cfg(unix)]
+    pub fn add_local(&mut self, path: &std::path::Path) -> io::Result<()> {
+        self.local = Some(local::LocalListener::bind(path)?);
+        Ok(())
     }
 
     fn reconcile(&mut self) {
@@ -241,17 +254,33 @@ pub async fn serve(
     let mut shutdown = pin!(shutdown);
     let mut connections = JoinSet::new();
     let (drain, draining) = watch::channel(());
+    #[cfg(unix)]
+    let local = listeners.local.take();
+    #[cfg(unix)]
+    let accept_local = || async {
+        match &local {
+            Some(listener) => listener.accept().await,
+            None => pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let accept_local = pending::<TcpStream>;
     loop {
         tokio::select! {
             biased;
             _ = &mut shutdown => break,
             _ = connections.join_next(), if !connections.is_empty() => {},
             (stream, remote) = listeners.accept(), if connections.len() < HTTP_CONNECTION_LIMIT => {
-                connections.spawn(serve_connection(stream, remote, app.clone(), draining.clone()));
+                connections.spawn(serve_connection(stream, Peer::Tcp(remote), app.clone(), draining.clone()));
+            }
+            stream = accept_local(), if connections.len() < HTTP_CONNECTION_LIMIT => {
+                connections.spawn(serve_connection(stream, Peer::Local, app.clone(), draining.clone()));
             }
         }
     }
     drop(listeners);
+    #[cfg(unix)]
+    drop(local);
     drop(drain);
     finish_mutations.await;
     let drained = timeout(HTTP_DRAIN_TIMEOUT, async {
@@ -263,13 +292,13 @@ pub async fn serve(
 }
 
 async fn serve_connection(
-    stream: TcpStream,
-    remote: SocketAddr,
+    stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    peer: Peer,
     app: Router,
     mut draining: watch::Receiver<()>,
 ) {
     let service = service_fn(move |mut request: hyper::Request<Incoming>| {
-        request.extensions_mut().insert(Peer(remote));
+        request.extensions_mut().insert(peer);
         app.clone().call(request.map(|incoming| {
             Body::new(RequestBody {
                 incoming,
@@ -299,8 +328,8 @@ async fn serve_connection(
     }
 }
 
-struct DeadlineStream {
-    stream: TcpStream,
+struct DeadlineStream<S> {
+    stream: S,
     write: Option<Pin<Box<Sleep>>>,
 }
 
@@ -366,7 +395,7 @@ fn io_deadline<T>(
     }
 }
 
-impl AsyncRead for DeadlineStream {
+impl<S: AsyncRead + Unpin> AsyncRead for DeadlineStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -376,7 +405,7 @@ impl AsyncRead for DeadlineStream {
     }
 }
 
-impl AsyncWrite for DeadlineStream {
+impl<S: AsyncWrite + Unpin> AsyncWrite for DeadlineStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -398,7 +427,14 @@ impl AsyncWrite for DeadlineStream {
 }
 
 #[derive(Clone, Copy)]
-struct Peer(SocketAddr);
+enum Peer {
+    Tcp(SocketAddr),
+    Local,
+}
+
+pub fn is_local_socket(request: &Request) -> bool {
+    matches!(request.extensions().get::<Peer>(), Some(Peer::Local))
+}
 
 pub fn restrict(app: Router, access: Access) -> Router {
     app.layer(from_fn_with_state(access, allow_source))
@@ -409,16 +445,19 @@ async fn allow_source(
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let Some(Peer(remote)) = request.extensions().get::<Peer>() else {
-        return Err(StatusCode::UNAUTHORIZED);
+    let allowed = match request.extensions().get::<Peer>() {
+        Some(Peer::Local) => true,
+        Some(Peer::Tcp(remote)) => {
+            let address = remote.ip();
+            address.is_loopback()
+                || access
+                    .0
+                    .borrow()
+                    .iter()
+                    .any(|prefix| prefix.contains(&address))
+        }
+        None => false,
     };
-    let address = remote.ip();
-    let allowed = address.is_loopback()
-        || access
-            .0
-            .borrow()
-            .iter()
-            .any(|prefix| prefix.contains(&address));
     if allowed {
         Ok(next.run(request).await)
     } else {
@@ -464,7 +503,7 @@ mod tests {
                 let (stream, peer) = listener.accept().await.unwrap();
                 tokio::spawn(serve_connection(
                     stream,
-                    peer,
+                    Peer::Tcp(peer),
                     app.clone(),
                     draining.clone(),
                 ));

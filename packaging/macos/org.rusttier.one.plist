@@ -4,9 +4,13 @@
 <dict>
   <key>Label</key>
   <string>org.rusttier.one</string>
+  <key>GroupName</key>
+  <string>admin</string>
   <key>ProgramArguments</key>
   <array>
     <string>/Library/PrivilegedHelperTools/org.rusttier.one</string>
+    <string>--management-socket</string>
+    <string>/var/run/rusttier-one/management.sock</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

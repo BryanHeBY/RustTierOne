@@ -48,6 +48,13 @@ await_node() {
 }
 sudo -n rusttier-cli service start
 address=$(await_node)
+sudo -u nobody -g rusttier curl -fsS --unix-socket /run/rusttier-one/management.sock \
+    http://localhost/status | jq -e --arg address "$address" '.address == $address'
+if sudo -u nobody -g nogroup curl -fsS --unix-socket /run/rusttier-one/management.sock \
+    http://localhost/status; then
+    printf '%s\n' 'A user outside the rusttier group connected to management.' >&2
+    exit 1
+fi
 sudo -n rusttier-cli --json service status | jq -e '.status == "running"'
 sudo -n rusttier-cli service restart
 test "$(await_node)" = "$address"

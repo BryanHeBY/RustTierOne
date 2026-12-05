@@ -6,6 +6,7 @@ License:        Apache-2.0 AND MPL-2.0
 URL:            https://github.com/BryanHeBY/RustTierOne
 ExclusiveArch:  x86_64 aarch64
 Requires:       iproute
+Requires:       systemd
 %global debug_package %{nil}
 
 %description
@@ -17,6 +18,7 @@ mkdir -p %{buildroot}
 cp -a %{rusttier_payload}/. %{buildroot}/
 
 %post
+/usr/bin/systemd-sysusers rusttier-one.conf
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || :
 fi
@@ -40,3 +42,4 @@ fi
 /usr/bin/rusttier-cli
 /usr/bin/rusttier-idtool
 /usr/lib/systemd/system/rusttier-one.service
+/usr/lib/sysusers.d/rusttier-one.conf
