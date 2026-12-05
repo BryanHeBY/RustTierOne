@@ -252,14 +252,16 @@ jobs:
     name: Windows x64 MSVC
     runs-on: windows-2025
     timeout-minutes: 30
-    env:
+    env: &windows-msvc
       # The pinned native baseline has signedness, narrowing and unused-label warnings at level 3.
       CXXFLAGS_x86_64_pc_windows_msvc: /W3 /WX /wd4018 /wd4102 /wd4244
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &windows-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust and locate the runner's LLVM
+      - &windows-toolchain
+        name: Install Rust and locate the runner's LLVM
         shell: pwsh
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -311,7 +313,8 @@ jobs:
           }
           & $idtool validate $public
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Download the signed Wintun driver
+      - &windows-wintun
+        name: Download the signed Wintun driver
         id: windows-wintun
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -360,13 +363,30 @@ jobs:
       - name: Validate Windows default routes and DNS rule ownership
         if: ${{ !cancelled() }}
         run: cargo test --locked -p rusttier-windows --lib -- --include-ignored --test-threads=1
-      - name: Build Windows release binaries
-        id: windows-release
+      - name: Lint the Windows SDK and tools
         if: ${{ !cancelled() }}
+        run: |
+          cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -p rusttier-windows -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-idtool -p rusttier-desktop-ui --all-targets --all-features -- -D warnings
+
+  windows-installer:
+    name: Windows x64 MSI
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env: *windows-msvc
+    steps:
+      - *windows-checkout
+      - *windows-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-x64-msi
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' }}
+      - *windows-wintun
+      - name: Build Windows release binaries
         run: cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool -p rusttier-desktop-ui
       - name: Build and test Windows x64 installers
-        id: windows-msi
-        if: ${{ !cancelled() && steps.windows-wintun.outcome == 'success' && steps.windows-release.outcome == 'success' }}
         shell: pwsh
         run: |
           $wintunRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $env:RUSTTIER_TEST_WINTUN_DLL))
@@ -379,15 +399,8 @@ jobs:
           ./tests/windows-msi.ps1 -OriginalMsi "target/windows-package/RustTierOne-$version-x64.msi" -UpgradeMsi "target/windows-package/RustTierOne-$nextVersion-x64.msi"
           "RUSTTIER_WINDOWS_MSI=target/windows-package/RustTierOne-$version-x64.msi" >> $env:GITHUB_ENV
       - name: Upload the Windows x64 installer
-        if: ${{ !cancelled() && steps.windows-msi.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rusttier-one-windows-x64-msi
           path: ${{ env.RUSTTIER_WINDOWS_MSI }}
           if-no-files-found: error
-      - name: Lint the Windows SDK and tools
-        if: ${{ !cancelled() }}
-        run: |
-          cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --locked -p rusttier-windows -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-idtool -p rusttier-desktop-ui --all-targets --all-features -- -D warnings

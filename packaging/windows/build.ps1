@@ -25,29 +25,30 @@ if (!$ProductVersion) {
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $repository 'target/windows-package' }
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
-$tools = Join-Path $OutputDirectory 'tools'
-$wix = Join-Path $tools 'wix.exe'
-if (!(Test-Path -LiteralPath $wix)) {
-    dotnet tool install wix --version $toolVersion --tool-path $tools
-    if ($LASTEXITCODE -ne 0) { throw 'Could not install WiX' }
-}
-foreach ($extension in @('WixToolset.Firewall.wixext', 'WixToolset.UI.wixext')) {
-    & $wix extension add -g "$extension/$toolVersion"
-    if ($LASTEXITCODE -ne 0) { throw "Could not install $extension" }
-}
-
 $license = Join-Path $OutputDirectory 'license.rtf'
 $text = (Get-Content -LiteralPath (Join-Path $repository 'LICENSE') -Raw).Replace('\', '\\').Replace('{', '\{').Replace('}', '\}')
 $text = $text -replace '\r?\n', '\par '
 [IO.File]::WriteAllText($license, "{\rtf1\ansi $text}")
 $wintun = (Resolve-Path -LiteralPath $WintunDll).Path
 $driverLicense = (Resolve-Path -LiteralPath $WintunLicense).Path
+$binariesPath = (Resolve-Path -LiteralPath $Binaries).Path
 $assets = Join-Path $repository 'crates/rusttier-desktop-ui/assets'
 $msi = Join-Path $OutputDirectory "RustTierOne-$ProductVersion-x64.msi"
-& $wix build (Join-Path $PSScriptRoot 'RustTierOne.wxs') -arch x64 `
-    -ext "WixToolset.Firewall.wixext/$toolVersion" -ext "WixToolset.UI.wixext/$toolVersion" `
-    -d "ProductVersion=$ProductVersion" -d "Repository=$repository" `
-    -d "Binaries=$((Resolve-Path -LiteralPath $Binaries).Path)" -d "Icon=$(Join-Path $assets 'rusttier.ico')" `
-    -d "WintunDll=$wintun" -d "WintunLicense=$driverLicense" -d "LicenseRtf=$license" -o $msi
-if ($LASTEXITCODE -ne 0) { throw 'WiX could not build the RustTierOne MSI' }
+Push-Location $PSScriptRoot
+try {
+    dotnet tool restore
+    if ($LASTEXITCODE -ne 0) { throw 'Could not restore the pinned WiX tool' }
+    foreach ($extension in @('WixToolset.Firewall.wixext', 'WixToolset.UI.wixext')) {
+        dotnet tool run wix -- extension add -g "$extension/$toolVersion"
+        if ($LASTEXITCODE -ne 0) { throw "Could not install $extension" }
+    }
+    dotnet tool run wix -- build (Join-Path $PSScriptRoot 'RustTierOne.wxs') -arch x64 `
+        -ext "WixToolset.Firewall.wixext/$toolVersion" -ext "WixToolset.UI.wixext/$toolVersion" `
+        -d "ProductVersion=$ProductVersion" -d "Repository=$repository" `
+        -d "Binaries=$binariesPath" -d "Icon=$(Join-Path $assets 'rusttier.ico')" `
+        -d "WintunDll=$wintun" -d "WintunLicense=$driverLicense" -d "LicenseRtf=$license" -o $msi
+    if ($LASTEXITCODE -ne 0) { throw 'WiX could not build the RustTierOne MSI' }
+} finally {
+    Pop-Location
+}
 Write-Output $msi

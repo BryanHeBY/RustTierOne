@@ -37,7 +37,6 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 igd-next = { version = "0.18.0", default-features = false, features = ["aio_tokio"] }
 ipnet = "2"
 libc = "0.2"
-mime_guess = "2"
 minijinja = { version = "2.20", features = ["custom_syntax", "fuel"] }
 percent-encoding = "2"
 regex = "1"
@@ -59,6 +58,7 @@ tower = { version = "0.5", features = ["util"] }
 zeroize = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+mime_guess = "2"
 netlink-packet-core = "0.9"
 netlink-packet-route = "0.33"
 netlink-sys = "0.8"
