@@ -13,14 +13,28 @@ Requires:       systemd
 RustTier One provides a ZeroTier-compatible daemon, management CLI and
 identity utility.
 
+%package -n rusttier-desktop
+Summary:        Desktop interface for RustTier One
+License:        Apache-2.0
+Requires:       %{name}%{?_isa} = %{version}-%{release}
+Requires:       fontconfig
+Requires:       /usr/bin/pkexec
+
+%description -n rusttier-desktop
+Manage RustTier networks and the local service from the desktop and tray.
+
 %install
 mkdir -p %{buildroot}
-cp -a %{rusttier_payload}/. %{buildroot}/
+cp -a %{rusttier_payload}/one/. %{buildroot}/
+cp -a %{rusttier_payload}/desktop/. %{buildroot}/
 
 %post
 /usr/bin/systemd-sysusers rusttier-one.conf
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || :
+    if [ "$1" -eq 1 ]; then
+        systemctl preset rusttier-one.service >/dev/null 2>&1 || :
+    fi
 fi
 
 %preun
@@ -41,8 +55,11 @@ fi
 /usr/bin/rusttier-one
 /usr/bin/rusttier-cli
 /usr/bin/rusttier-idtool
-/usr/bin/rusttier-desktop-ui
 /usr/lib/systemd/system/rusttier-one.service
 /usr/lib/sysusers.d/rusttier-one.conf
+
+%files -n rusttier-desktop
+%license /usr/share/licenses/rusttier-desktop/
+/usr/bin/rusttier-desktop-ui
 /usr/share/applications/org.rusttier.desktop.desktop
 /usr/share/icons/hicolor/scalable/apps/org.rusttier.desktop.svg

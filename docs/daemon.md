@@ -12,7 +12,9 @@ Run `sudo /Library/PrivilegedHelperTools/org.rusttier.one.uninstall` to remove t
 
 The Linux executables are `rusttier-one`, `rusttier-cli`, and `rusttier-idtool`. The build also provides `rusttierd` and `rusttierctl` as compatibility aliases for existing scripts.
 
-CI builds `.deb`, `.rpm`, and pacman `.pkg.tar.zst` packages on x86-64 and ARM64. Packages install the same `rusttier-one.service` unit. Use `sudo systemctl enable --now rusttier-one` to start it at boot and `rusttier-cli service status` to inspect it. Uninstalling keeps the local state directory. The CI binaries use the Ubuntu 24.04 build environment. Build on your target distribution if it ships an older glibc.
+CI builds `.deb`, `.rpm`, and pacman `.pkg.tar.zst` packages on x86-64 and ARM64. Install `rusttier-one` for the daemon, CLI, identity tool, and systemd unit. Install the matching `rusttier-desktop` package for the desktop interface and tray.
+
+On first install, the Debian package enables the service at boot and requests an immediate start through Debian's service policy. The RPM applies the distribution's systemd preset. With pacman, enable the service and start it explicitly. To do both, run `sudo systemctl enable --now rusttier-one`. Package upgrades preserve the chosen Linux startup mode and restart a running service. Removing the desktop leaves the service available. Removing the base package preserves the local state directory. CI binaries use Ubuntu 24.04. Build on your target distribution if it ships an older glibc.
 
 `cargo run --bin rusttier-one -- --state-dir ./node-state` starts a node with IPv4 and IPv6 UDP transport on port 9993 and a local HTTP API on `127.0.0.1:9993` and `[::1]:9993` when IPv6 is available. It discovers underlay addresses and binds each UDP socket to its interface. Use `--bind <address>` to select a single local address or `--port 0` to pick the port automatically. The daemon stores the port in `zerotier-one.port` and the private authentication token in `authtoken.secret` in the state directory.
 
@@ -175,7 +177,7 @@ cargo run --bin rusttier-cli -- -D ./node-state info
 cargo run --bin rusttier-cli -- -D ./node-state listnetworks --json
 ```
 
-Use `rusttier-cli service status` to query the installed system service. The `start`, `stop`, and `restart` subcommands ask the operating system's service manager to perform the corresponding operation. They operate on the local installation and can run before the management API starts. Pass `--json` for a structured service state. Use `info` to query the running node's overlay connectivity.
+Use `rusttier-cli service status` to query the installed system service. The `start`, `stop`, and `restart` subcommands work even before the management API starts. Use `service startup` to inspect the boot policy. On Linux and Windows, `service enable` and `service disable` select automatic or manual startup without changing the current running state. On macOS the startup policy is read-only in the CLI. Pass `--json` to read the `status` and `startup` fields. Use `info` to query the running node's overlay connectivity.
 
 Use `rusttier-cli --help` for peer queries and membership commands. `listpeers` prints the ZeroTier text columns and appends send and receive ages to the preferred endpoint. `peers` shows the ages in separate columns with the direct or relay state. Ages are in milliseconds, and `-1` means the timestamp is unavailable. `listnetworks` includes the virtual MAC and assigned addresses. Use `-j` for the ZeroTier One JSON mode. RustTier also accepts `--json` for typed network properties, Moon state and diagnostic reports. Both `rusttier-cli` and the ZeroTier One 1.16.2 CLI can run these commands with `-D./node-state`. The HTTP API uses the `X-ZT1-Auth` header.
 

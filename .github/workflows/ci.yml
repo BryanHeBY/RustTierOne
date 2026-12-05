@@ -127,7 +127,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential clang libclang-dev debhelper rpm makepkg pacman-package-manager libarchive-tools fakeroot zstd
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev xauth xvfb xdotool mesa-vulkan-drivers
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev xauth xvfb xdotool mesa-vulkan-drivers fontconfig pkexec
           sudo install -d /var/lib/pacman/local
           sudo pacman-db-upgrade
           rustup toolchain install stable --profile minimal
@@ -143,7 +143,8 @@ jobs:
           for format in deb rpm pacman; do
             sh packaging/linux/build.sh "$format" target/release "$version" target/linux-package
           done
-          bash tests/linux-packages.sh target/linux-package
+          sh packaging/linux/build.sh deb target/release "$version.1" target/linux-package-upgrade
+          bash tests/linux-packages.sh target/linux-package target/linux-package-upgrade
       - name: Open the Linux desktop window
         run: xvfb-run -a dbus-run-session -- bash tests/desktop-smoke.sh target/release
       - name: Upload Linux packages

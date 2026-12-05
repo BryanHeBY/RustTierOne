@@ -1,0 +1,9 @@
+#!/bin/sh
+# Stop the daemon on removal after debhelper's upgrade hooks have been bypassed.
+set -eu
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke stop rusttier-one.service >/dev/null || true
+fi
+
+#DEBHELPER#

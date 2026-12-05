@@ -13,3 +13,10 @@ Depends: ${shlibs:Depends}, ${misc:Depends}, iproute2, systemd
 Description: RustTier One overlay networking client
  RustTier One provides a ZeroTier-compatible daemon, management CLI and
  identity utility.
+
+Package: rusttier-desktop
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ${misc:Depends}, rusttier-one (= ${binary:Version}), fontconfig, pkexec
+Description: Desktop interface for RustTier One
+ Manage RustTier networks, inspect peers and control the installed service
+ from the desktop and system tray.

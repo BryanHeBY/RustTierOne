@@ -3,37 +3,74 @@
 set -euo pipefail
 
 packages=$1
+upgrade=$2
 deb=("$packages"/rusttier-one_*.deb)
+deb_desktop=("$packages"/rusttier-desktop_*.deb)
 rpm=("$packages"/*/rusttier-one-*.rpm)
+rpm_desktop=("$packages"/*/rusttier-desktop-*.rpm)
 arch=("$packages"/rusttier-one-*.pkg.tar.zst)
-test -f "${deb[0]}"
-test -f "${rpm[0]}"
-test -f "${arch[0]}"
+arch_desktop=("$packages"/rusttier-desktop-*.pkg.tar.zst)
+deb_upgrade=("$upgrade"/rusttier-one_*.deb)
+for artifact in "${deb[0]}" "${deb_desktop[0]}" "${rpm[0]}" "${rpm_desktop[0]}" \
+    "${arch[0]}" "${arch_desktop[0]}" "${deb_upgrade[0]}"; do
+    test -f "$artifact"
+done
 
 case $(uname -m) in
     x86_64) deb_arch=amd64 ;;
     aarch64) deb_arch=arm64 ;;
     *) exit 1 ;;
 esac
-test "$(dpkg-deb -f "${deb[0]}" Architecture)" = "$deb_arch"
-test "$(rpm -qp --queryformat '%{ARCH}' "${rpm[0]}")" = "$(uname -m)"
-test "$(bsdtar -xOf "${arch[0]}" .PKGINFO | sed -n 's/^arch = //p')" = "$(uname -m)"
-deb_files=$(dpkg-deb -c "${deb[0]}")
-rpm_files=$(rpm -qpl "${rpm[0]}")
-arch_files=$(bsdtar -tf "${arch[0]}" | sed 's|^\./||')
-for path in usr/bin/{rusttier-one,rusttier-cli,rusttier-idtool,rusttier-desktop-ui} usr/lib/systemd/system/rusttier-one.service usr/share/applications/org.rusttier.desktop.desktop; do
-    grep -Fq "$path" <<<"$deb_files"
-    grep -Fxq "/$path" <<<"$rpm_files"
-    grep -Fxq "$path" <<<"$arch_files"
+for i in 0 1; do
+    if [[ $i = 0 ]]; then
+        deb_package=${deb[0]} rpm_package=${rpm[0]} arch_package=${arch[0]}
+    else
+        deb_package=${deb_desktop[0]} rpm_package=${rpm_desktop[0]} arch_package=${arch_desktop[0]}
+    fi
+    test "$(dpkg-deb -f "$deb_package" Architecture)" = "$deb_arch"
+    test "$(rpm -qp --queryformat '%{ARCH}' "$rpm_package")" = "$(uname -m)"
+    test "$(bsdtar -xOf "$arch_package" .PKGINFO | sed -n 's/^arch = //p')" = "$(uname -m)"
+    contents[$i]=$(dpkg-deb --fsys-tarfile "$deb_package" | bsdtar -tf - | sed 's|^\./||')
+    rpm_contents[$i]=$(rpm -qpl "$rpm_package" | sed 's|^/||')
+    arch_contents[$i]=$(bsdtar -tf "$arch_package" | sed 's|^\./||')
+done
+base_version=$(dpkg-deb -f "${deb[0]}" Version)
+dpkg-deb -f "${deb_desktop[0]}" Depends | grep -F "rusttier-one (= $base_version)"
+rpm_version=$(rpm -qp --queryformat '%{VERSION}-%{RELEASE}' "${rpm[0]}")
+rpm -qpR "${rpm_desktop[0]}" | awk -v version="$rpm_version" \
+    '$1 ~ /^rusttier-one(\(|$)/ && $2 == "=" && $3 == version { found=1 } END { exit !found }'
+arch_version=$(bsdtar -xOf "${arch[0]}" .PKGINFO | sed -n 's/^pkgver = //p')
+bsdtar -xOf "${arch_desktop[0]}" .PKGINFO | grep -Fx "depend = rusttier-one=$arch_version"
+
+assert_owner() {
+    local path=$1 owner=$2 other=$((1 - $2))
+    for files in "${contents[$owner]}" "${rpm_contents[$owner]}" "${arch_contents[$owner]}"; do
+        grep -Fxq "$path" <<<"$files"
+    done
+    for files in "${contents[$other]}" "${rpm_contents[$other]}" "${arch_contents[$other]}"; do
+        if grep -Fxq "$path" <<<"$files"; then
+            printf 'Unexpected duplicate ownership for %s\n' "$path" >&2
+            return 1
+        fi
+    done
+}
+for path in usr/bin/{rusttier-one,rusttier-cli,rusttier-idtool} usr/lib/systemd/system/rusttier-one.service usr/lib/sysusers.d/rusttier-one.conf; do
+    assert_owner "$path" 0
+done
+for path in usr/bin/rusttier-desktop-ui usr/share/applications/org.rusttier.desktop.desktop usr/share/icons/hicolor/scalable/apps/org.rusttier.desktop.svg; do
+    assert_owner "$path" 1
 done
 
 test ! -e /usr/bin/rusttier-one
 test ! -e /var/lib/rusttier-one
-trap 'sudo -n dpkg --remove rusttier-one >/dev/null 2>&1 || true' EXIT
+trap 'sudo -n dpkg --purge rusttier-desktop rusttier-one >/dev/null 2>&1 || true' EXIT
 if [[ ! -c /dev/net/tun ]]; then
     sudo -n modprobe tun
 fi
 sudo -n dpkg -i "${deb[0]}"
+test ! -e /usr/bin/rusttier-desktop-ui
+systemctl is-enabled --quiet rusttier-one.service
+systemctl is-active --quiet rusttier-one.service
 await_node() {
     local status
     for _ in {1..30}; do
@@ -46,8 +83,11 @@ await_node() {
     sudo -n journalctl -u rusttier-one --no-pager -n 50 >&2
     return 1
 }
-sudo -n rusttier-cli service start
 address=$(await_node)
+pid=$(systemctl show -p MainPID --value rusttier-one.service)
+sudo -n dpkg -i "${deb_desktop[0]}"
+test -x /usr/bin/rusttier-desktop-ui
+test "$(systemctl show -p MainPID --value rusttier-one.service)" = "$pid"
 sudo -n runuser -u nobody -g rusttier -- curl -fsS --unix-socket /run/rusttier-one/management.sock \
     http://localhost/status | jq -e --arg address "$address" '.address == $address'
 if sudo -n runuser -u nobody -g nogroup -- curl -fsS --unix-socket /run/rusttier-one/management.sock \
@@ -55,12 +95,26 @@ if sudo -n runuser -u nobody -g nogroup -- curl -fsS --unix-socket /run/rusttier
     printf '%s\n' 'A user outside the rusttier group connected to management.' >&2
     exit 1
 fi
-sudo -n rusttier-cli --json service status | jq -e '.status == "running"'
+rusttier-cli --json service status | jq -e '.status == "running" and .startup == "automatic"'
+sudo -n rusttier-cli --json service disable | jq -e '.status == "running" and .startup == "manual"'
+test "$(systemctl show -p MainPID --value rusttier-one.service)" = "$pid"
+sudo -n rusttier-cli --json service enable | jq -e '.status == "running" and .startup == "automatic"'
+sudo -n dpkg --remove rusttier-desktop
+test ! -e /usr/bin/rusttier-desktop-ui
+test "$(systemctl show -p MainPID --value rusttier-one.service)" = "$pid"
 sudo -n rusttier-cli service restart
 test "$(await_node)" = "$address"
 sudo -n rusttier-cli service stop
-sudo -n rusttier-cli --json service status | jq -e '.status == "stopped"'
+sudo -n rusttier-cli --json service disable | jq -e '.status == "stopped" and .startup == "manual"'
+sudo -n dpkg -i "${deb_upgrade[0]}"
+test "$(dpkg-query -W -f='${Version}' rusttier-one)" = "$(dpkg-deb -f "${deb_upgrade[0]}" Version)"
+rusttier-cli --json service status | jq -e '.status == "stopped" and .startup == "manual"'
+sudo -n rusttier-cli service start
+test "$(await_node)" = "$address"
 sudo -n dpkg --remove rusttier-one
 test ! -e /usr/bin/rusttier-one
+if systemctl is-active --quiet rusttier-one.service; then
+    printf '%s\n' 'Removing the base package left the system service running.' >&2
+    exit 1
+fi
 sudo -n test -s /var/lib/rusttier-one/identity.secret
-trap - EXIT

@@ -1,9 +1,0 @@
-#!/bin/sh
-# Provision the desktop access group before debhelper starts the service.
-set -eu
-
-if [ "$1" = configure ]; then
-    /usr/bin/systemd-sysusers rusttier-one.conf
-fi
-
-#DEBHELPER#

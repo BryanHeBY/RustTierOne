@@ -1,15 +1,23 @@
 # Build a native pacman package around the prepared RustTier executables.
-pkgname=rusttier-one
+pkgbase=rusttier-one
+pkgname=('rusttier-one' 'rusttier-desktop')
 pkgver=$RUSTTIER_PKG_VERSION
 pkgrel=1
-pkgdesc='RustTier One overlay networking client'
 arch=('x86_64' 'aarch64')
 url='https://github.com/BryanHeBY/RustTierOne'
-license=('Apache-2.0' 'MPL-2.0')
-depends=('glibc' 'gcc-libs' 'iproute2' 'systemd' 'libxkbcommon' 'libxkbcommon-x11' 'fontconfig')
-install=rusttier-one.install
 options=('!debug' '!strip')
 
-package() {
-    cp -R --preserve=mode "$srcdir/../payload/." "$pkgdir/"
+package_rusttier-one() {
+    pkgdesc='RustTier One overlay networking client'
+    license=('Apache-2.0' 'MPL-2.0')
+    depends=('glibc' 'gcc-libs' 'iproute2' 'systemd')
+    install=rusttier-one.install
+    cp -R --preserve=mode "$srcdir/../payload/one/." "$pkgdir/"
+}
+
+package_rusttier-desktop() {
+    pkgdesc='Desktop interface for RustTier One'
+    license=('Apache-2.0')
+    depends=("rusttier-one=$pkgver-$pkgrel" 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'fontconfig' 'polkit')
+    cp -R --preserve=mode "$srcdir/../payload/desktop/." "$pkgdir/"
 }
