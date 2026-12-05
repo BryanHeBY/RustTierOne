@@ -1,4 +1,7 @@
-//! Display the native Windows notification icon, menus, and network join dialog.
+//! Run the Windows notification icon and dispatch actions from its message loop.
+
+mod join_dialog;
+mod menu;
 
 use std::cell::{Cell, OnceCell};
 use std::error::Error;
@@ -11,12 +14,11 @@ use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
-    POINT, WPARAM,
+    WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW, ShellExecuteW,
@@ -24,12 +26,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
-use crate::management::{self, Action, Network, View};
+use crate::management::{self, Action, View};
 
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const REFRESH_TIMER: usize = 1;
-const JOIN_INPUT: i32 = 101;
-const JOIN_BUTTON: usize = 102;
 
 thread_local! { static APP: OnceCell<App> = const { OnceCell::new() }; }
 
@@ -76,7 +76,12 @@ pub(crate) fn run(state_dir: PathBuf) -> Result<(), Box<dyn Error>> {
         assert!(result.is_ok(), "desktop UI initializes once");
     });
     register_window(instance, icon, w!("RustTierOneTray"), Some(tray_window))?;
-    register_window(instance, icon, w!("RustTierOneJoin"), Some(join_window))?;
+    register_window(
+        instance,
+        icon,
+        join_dialog::WINDOW_CLASS,
+        Some(join_dialog::handle_message),
+    )?;
     // SAFETY: The class is registered above and the hidden window lives on this UI thread.
     let window = unsafe {
         CreateWindowExW(
@@ -239,185 +244,22 @@ fn update_icon(app: &App, window: HWND, action: u32) {
     unsafe { Shell_NotifyIconW(action, &data) };
 }
 
-enum MenuAction {
-    Request(Action),
-    Join,
-    Authorize,
-    Login(String),
-    Exit,
-}
-
-struct Menu(HMENU);
-
-impl Menu {
-    fn new() -> Self {
-        // SAFETY: The caller owns the popup handle returned by Windows.
-        Self(unsafe { CreatePopupMenu() })
-    }
-
-    fn add(&self, flags: u32, id: usize, title: &str) -> bool {
-        let text = wide(title);
-        // SAFETY: The menu is live and AppendMenu copies this NUL-terminated text.
-        unsafe { AppendMenuW(self.0, flags, id, text.as_ptr()) != 0 }
-    }
-
-    fn action(&self, flags: u32, title: &str, table: &mut Vec<MenuAction>, action: MenuAction) {
-        table.push(action);
-        self.add(flags, table.len(), title);
-    }
-}
-
-impl Drop for Menu {
-    fn drop(&mut self) {
-        // SAFETY: Appending a submenu transfers it to its parent, so only owners reach this drop.
-        unsafe { DestroyMenu(self.0) };
-    }
-}
-
 fn popup(app: &App, window: HWND) {
-    let menu = Menu::new();
-    let mut actions = Vec::new();
+    // The popup has its own message loop. Release the view lock before showing it.
     let snapshot = app.view.lock().unwrap().result.clone();
-    match snapshot {
-        Some(Ok(snapshot)) => {
-            let state = if snapshot.status.online {
-                "Online"
-            } else {
-                "Offline"
-            };
-            menu.add(
-                MF_GRAYED,
-                0,
-                &label(&format!("{state} · {}", snapshot.status.address)),
-            );
-            for network in snapshot.networks.iter().take(128) {
-                add_network(&menu, &mut actions, network);
-            }
-            menu.action(MF_STRING, "Join Network…", &mut actions, MenuAction::Join);
-        }
-        Some(Err(error)) => {
-            menu.add(MF_GRAYED, 0, &label(&error));
-        }
-        None => {
-            menu.add(MF_GRAYED, 0, "Connecting to RustTierOne…");
-        }
-    }
-    menu.add(MF_SEPARATOR, 0, "");
-    menu.action(
-        MF_STRING,
-        "Authorize Desktop Access…",
-        &mut actions,
-        MenuAction::Authorize,
-    );
-    menu.action(
-        MF_STRING,
-        "Refresh",
-        &mut actions,
-        MenuAction::Request(Action::Refresh),
-    );
-    menu.action(MF_STRING, "Exit", &mut actions, MenuAction::Exit);
-    let mut point = POINT::default();
-    // SAFETY: The cursor result and menu/window handles are valid for this synchronous popup.
-    let selected = unsafe {
-        if GetCursorPos(&mut point) == 0 {
-            return;
-        }
-        SetForegroundWindow(window);
-        let id = TrackPopupMenu(
-            menu.0,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            point.x,
-            point.y,
-            0,
-            window,
-            ptr::null(),
-        );
-        PostMessageW(window, WM_NULL, 0, 0);
-        id
-    };
-    let Some(index) = (selected as usize).checked_sub(1) else {
-        return;
-    };
-    let Some(action) = actions.into_iter().nth(index) else {
+    let Some(action) = menu::choose(window, snapshot.as_ref()) else {
         return;
     };
     match action {
-        MenuAction::Request(action) => send(app, window, action),
-        MenuAction::Join => open_join(app, window),
-        MenuAction::Authorize => authorize(app, window),
-        MenuAction::Login(url) => shell(window, w!("open"), &wide(&url), None),
-        MenuAction::Exit => {
+        menu::MenuAction::Request(action) => send(app, window, action),
+        menu::MenuAction::Join => join_dialog::open(app, window),
+        menu::MenuAction::Authorize => authorize(app, window),
+        menu::MenuAction::Login(url) => shell(window, w!("open"), &wide(&url), None),
+        menu::MenuAction::Exit => {
             // SAFETY: This handler owns the tray window and can destroy it on the UI thread.
             unsafe { DestroyWindow(window) };
         }
     }
-}
-
-fn add_network(menu: &Menu, actions: &mut Vec<MenuAction>, network: &Network) {
-    let submenu = Menu::new();
-    submenu.add(MF_GRAYED, 0, &label(&network.status));
-    if let Some(url) = network.login_url.as_deref().filter(|url| browser_url(url)) {
-        submenu.action(
-            MF_STRING,
-            "Open Sign-In Page…",
-            actions,
-            MenuAction::Login(url.into()),
-        );
-    }
-    for (title, key, selected) in [
-        (
-            "Allow Managed Addresses and Routes",
-            "allowManaged",
-            network.allow_managed,
-        ),
-        (
-            "Allow Global Addresses and Routes",
-            "allowGlobal",
-            network.allow_global,
-        ),
-        ("Allow Default Route", "allowDefault", network.allow_default),
-        ("Allow DNS", "allowDNS", network.allow_dns),
-    ] {
-        let flags = MF_STRING | if selected { MF_CHECKED } else { 0 };
-        submenu.action(
-            flags,
-            title,
-            actions,
-            MenuAction::Request(Action::Set {
-                id: network.id.clone(),
-                key,
-                value: !selected,
-            }),
-        );
-    }
-    submenu.action(
-        MF_STRING,
-        "Leave Network",
-        actions,
-        MenuAction::Request(Action::Leave(network.id.clone())),
-    );
-    let name = if network.name.is_empty() {
-        "Network"
-    } else {
-        &network.name
-    };
-    let title = format!("{} · {}", label(name), network.id);
-    if menu.add(MF_POPUP, submenu.0 as usize, &title) {
-        std::mem::forget(submenu)
-    }
-}
-
-fn browser_url(url: &str) -> bool {
-    (url.starts_with("https://") || url.starts_with("http://"))
-        && !url.chars().any(char::is_control)
-}
-
-fn label(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control())
-        .take(100)
-        .collect::<String>()
-        .replace('&', "&&")
 }
 
 fn send(app: &App, window: HWND, action: Action) {
@@ -426,116 +268,6 @@ fn send(app: &App, window: HWND, action: Action) {
             window,
             "The RustTier service is busy. Try again in a moment.",
         );
-    }
-}
-
-fn open_join(app: &App, owner: HWND) {
-    let current = app.dialog.get();
-    if !current.is_null() {
-        // SAFETY: The tracked dialog belongs to the UI thread and remains open.
-        unsafe { SetForegroundWindow(current) };
-        return;
-    }
-    // SAFETY: The dialog class is registered. Windows copies named control strings on creation.
-    unsafe {
-        let window = CreateWindowExW(
-            WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
-            w!("RustTierOneJoin"),
-            w!("Join RustTier Network"),
-            WS_CAPTION | WS_SYSMENU,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            370,
-            165,
-            owner,
-            ptr::null_mut(),
-            app.instance,
-            ptr::null(),
-        );
-        if window.is_null() {
-            show_error(owner, &io::Error::last_os_error().to_string());
-            return;
-        }
-        let _ = CreateWindowExW(
-            0,
-            w!("STATIC"),
-            w!("Enter a 16-digit network ID"),
-            WS_CHILD | WS_VISIBLE,
-            16,
-            16,
-            320,
-            24,
-            window,
-            ptr::null_mut(),
-            app.instance,
-            ptr::null(),
-        );
-        let edit = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
-            w!("EDIT"),
-            w!(""),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            16,
-            45,
-            320,
-            26,
-            window,
-            JOIN_INPUT as HMENU,
-            app.instance,
-            ptr::null(),
-        );
-        let _ = CreateWindowExW(
-            0,
-            w!("BUTTON"),
-            w!("Join"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-            246,
-            81,
-            90,
-            29,
-            window,
-            JOIN_BUTTON as HMENU,
-            app.instance,
-            ptr::null(),
-        );
-        app.dialog.set(window);
-        ShowWindow(window, SW_SHOWNORMAL);
-        SetForegroundWindow(window);
-        SetFocus(edit);
-    }
-}
-
-unsafe extern "system" fn join_window(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match message {
-        WM_COMMAND if wparam & 0xffff == JOIN_BUTTON => {
-            let mut text = [0u16; 256];
-            // SAFETY: The dialog controls are owned by this thread and text is writable.
-            let length = unsafe {
-                GetDlgItemTextW(window, JOIN_INPUT, text.as_mut_ptr(), text.len() as i32)
-            };
-            let id = String::from_utf16_lossy(&text[..length as usize])
-                .trim()
-                .to_ascii_lowercase();
-            if management::is_network_id(&id) {
-                APP.with(|slot| send(slot.get().unwrap(), window, Action::Join(id)));
-                // SAFETY: A successful submission closes this dialog on its owning thread.
-                unsafe { DestroyWindow(window) };
-            } else {
-                show_error(window, "Enter a 16-digit hexadecimal network ID.");
-            }
-            0
-        }
-        WM_DESTROY => {
-            APP.with(|slot| slot.get().unwrap().dialog.set(ptr::null_mut()));
-            0
-        }
-        // SAFETY: Forward the unhandled Windows message without altering its arguments.
-        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
 }
 
@@ -616,13 +348,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quotes_state_paths_and_sanitizes_menu_labels() {
+    fn quotes_state_paths_with_trailing_backslashes() {
         let args = authorization_args(Path::new("C:\\RustTier State\\")).unwrap();
         assert_eq!(
             String::from_utf16(&args[..args.len() - 1]).unwrap(),
             "--authorize --state-dir \"C:\\RustTier State\\\\\""
         );
-        assert_eq!(label("R&D\nNetwork"), "R&&DNetwork");
-        assert!(!browser_url("file:///local.exe"));
     }
 }
