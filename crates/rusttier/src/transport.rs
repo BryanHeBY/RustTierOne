@@ -4,7 +4,7 @@
 mod endpoints;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use endpoints::{udp_endpoint_candidates, watch_udp_endpoints};
+pub use endpoints::{is_overlay_interface, udp_endpoint_candidates, watch_udp_endpoints};
 
 use std::future::Future;
 use std::io;

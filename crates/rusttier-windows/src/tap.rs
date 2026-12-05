@@ -18,7 +18,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC};
 
-use crate::device::Adapter;
+use crate::device::{Adapter, read_packet};
 use crate::{InterfaceState, PublishedInterface, TunPolicy};
 
 /// Forward raw Ethernet frames with a signed TAP-Windows6 driver installed.
@@ -36,7 +36,6 @@ pub async fn serve_ethernet_tap(
     let mut subscriptions = BTreeSet::new();
     let mut multicast_poll = tokio::time::interval(Duration::from_secs(5));
     multicast_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut read = vec![0; 65_536];
     let mut write = Vec::with_capacity(65_536);
     loop {
         let configuration = config.borrow_and_update().clone();
@@ -44,18 +43,19 @@ pub async fn serve_ethernet_tap(
             return Ok(());
         };
         let settings = policy.borrow_and_update().clone();
-        let changed = async {
-            tokio::select! {
-                result = config.changed() => result,
-                result = policy.changed() => result,
-            }
-        };
+        if policy.has_changed().is_err() {
+            return Ok(());
+        }
         if configuration.status != NetworkStatus::Ok {
             drop(active.take());
             status.update(None);
             update_subscriptions(&port, &mut subscriptions, BTreeSet::new()).await?;
             schedule.should_apply(&None);
-            if changed.await.is_err() {
+            let changed = tokio::select! {
+                result = config.changed() => result,
+                result = policy.changed() => result,
+            };
+            if changed.is_err() {
                 return Ok(());
             }
             continue;
@@ -66,7 +66,18 @@ pub async fn serve_ethernet_tap(
             .is_none_or(|(_, mac)| *mac != configuration.mac)
         {
             drop(active.take());
-            let adapter = Adapter::open_ethernet(configuration.mac, mtu)?;
+            status.update(None);
+            let mac = configuration.mac;
+            let adapter = tokio::task::spawn_blocking(move || Adapter::open_ethernet(mac, mtu))
+                .await
+                .map_err(io::Error::other)?;
+            // Opening TAP can wait for the driver. Recheck the watch revisions before exposing it.
+            match (config.has_changed(), policy.has_changed()) {
+                (Err(_), _) | (_, Err(_)) => return Ok(()),
+                (Ok(true), _) | (_, Ok(true)) => continue,
+                (Ok(false), Ok(false)) => {}
+            }
+            let adapter = adapter?;
             status.update(Some(adapter.state()));
             active = Some((adapter, configuration.mac));
             schedule.retry_now();
@@ -84,7 +95,14 @@ pub async fn serve_ethernet_tap(
             status.update(Some(adapter.state()));
             sync_groups(&port, adapter, &mut subscriptions).await?;
         }
-        tokio::pin!(changed);
+        let changed = async {
+            tokio::select! {
+                result = config.changed() => result,
+                result = policy.changed() => result,
+            }
+        };
+        let read = read_packet(&adapter.device, vec![0; 65_536]);
+        tokio::pin!(changed, read);
         loop {
             tokio::select! {
                 result = &mut changed => {
@@ -93,16 +111,17 @@ pub async fn serve_ethernet_tap(
                 }
                 () = schedule.due() => break,
                 _ = multicast_poll.tick() => sync_groups(&port, adapter, &mut subscriptions).await?,
-                received = adapter.device.recv(&mut read) => {
-                    let count = received?;
+                received = &mut read => {
+                    let (buffer, count) = received?;
                     if count <= usize::from(adapter.applied.mtu) + OwnedFrame::ETHERNET_HEADER_LEN
-                        && let Some(frame) = OwnedFrame::from_ethernet_bytes(&read[..count]) {
+                        && let Some(frame) = OwnedFrame::from_ethernet_bytes(&buffer[..count]) {
                         match sender.send(frame).await {
                             Ok(()) => {},
                             Err(RuntimeError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied => {},
                             Err(error) => return Err(io::Error::other(error)),
                         }
                     }
+                    read.set(read_packet(&adapter.device, buffer));
                 }
                 received = port.receive_guarded() => {
                     let Some(packet) = received else { return Ok(()) };

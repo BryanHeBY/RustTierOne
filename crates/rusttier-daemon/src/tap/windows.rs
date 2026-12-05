@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use ipnet::IpNet;
 use rusttier::{FramePort, IpPort, NetworkConfig, NetworkStatus, NodeHandle, RuntimeError};
-use rusttier_windows::{DnsRule, InterfaceState, TunPolicy, serve_ethernet_tap, serve_managed_tun};
+use rusttier_windows::{
+    DnsOwner, InterfaceState, TunPolicy, serve_ethernet_tap, serve_managed_tun,
+};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
@@ -119,6 +121,7 @@ pub async fn run(
     states: TapStates,
     policies: NetworkPolicies,
     backend: Backend,
+    dns_owner: DnsOwner,
     mut stop: oneshot::Receiver<()>,
 ) {
     let mut membership = node.memberships();
@@ -155,6 +158,7 @@ pub async fn run(
                     policies.clone(),
                     (status, online.clone()),
                     Arc::clone(&backend),
+                    dns_owner.clone(),
                 ))
             });
         }
@@ -191,6 +195,7 @@ async fn serve_network(
     policies: NetworkPolicies,
     (status, mut online): (watch::Sender<Option<InterfaceState>>, watch::Receiver<bool>),
     backend: Arc<Backend>,
+    dns_owner: DnsOwner,
 ) {
     let mut membership = node.memberships();
     let mut policy = policies.subscribe(network);
@@ -203,7 +208,7 @@ async fn serve_network(
             Ok(port) => {
                 let mut network_config = port.configuration();
                 let mut adapter = status.subscribe();
-                let mut dns = DnsRule::new(node.id(), network);
+                let mut dns = dns_owner.rule(node.id(), network);
                 let mut dns_error = None;
                 let mut dns_retry = tokio::time::interval(Duration::from_secs(5));
                 dns_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

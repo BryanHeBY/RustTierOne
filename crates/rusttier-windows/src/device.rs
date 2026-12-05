@@ -24,6 +24,14 @@ use rusttier::ManagedIpPlan;
 use crate::InterfaceState;
 use routes::Routes;
 
+pub(crate) async fn read_packet(
+    device: &AsyncDevice,
+    mut buffer: Vec<u8>,
+) -> io::Result<(Vec<u8>, usize)> {
+    let size = device.recv(&mut buffer).await?;
+    Ok((buffer, size))
+}
+
 pub(crate) struct Adapter {
     // Withdraw exact IP Helper rows before closing the virtual interface.
     routes: Routes,

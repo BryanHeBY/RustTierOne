@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
-use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
+use core_foundation::propertylist::{CFPropertyList, CFPropertyListSubClass};
 use core_foundation::string::CFString;
 use ipnet::IpNet;
 use rusttier::{ManagedDns, NodeId};
@@ -17,7 +17,7 @@ use rusttier_macos::InterfaceState;
 use system_configuration::dynamic_store::{SCDynamicStore, SCDynamicStoreBuilder};
 
 const RETRY: Duration = Duration::from_secs(5);
-const ENTITIES: [&str; 3] = ["DNS", "IPv4", "IPv6"];
+const ENTITIES: [&str; 3] = ["IPv4", "IPv6", "DNS"];
 
 #[derive(Clone, PartialEq, Eq)]
 struct Spec {
@@ -103,9 +103,33 @@ impl Drop for Rule {
     }
 }
 
+struct InstalledDns {
+    store: SCDynamicStore,
+    spec: Spec,
+    records: [Option<CFPropertyList>; 3],
+}
+
+impl InstalledDns {
+    fn sync(&self, service: &str) -> bool {
+        for (entity, expected) in ENTITIES.into_iter().zip(&self.records) {
+            let key = format!("{service}/{entity}");
+            if self.store.get(key.as_str()).as_ref() == expected.as_ref() {
+                continue;
+            }
+            let complete = match expected {
+                Some(expected) => self.store.set_raw(key.as_str(), expected),
+                None => self.store.remove(key.as_str()),
+            };
+            if !complete {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 fn reconcile(namespace: &str, desired: Desired, updates: mpsc::Receiver<()>) {
-    let mut store = None;
-    let mut applied = BTreeMap::<u64, Spec>::new();
+    let mut installed = BTreeMap::<u64, InstalledDns>::new();
     let mut warned = false;
     loop {
         match updates.recv_timeout(RETRY) {
@@ -113,81 +137,64 @@ fn reconcile(namespace: &str, desired: Desired, updates: mpsc::Receiver<()>) {
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
         let snapshot = desired.lock().unwrap().clone();
-        if snapshot.is_empty() && applied.is_empty() {
-            continue;
-        }
-        if store.is_none() {
-            store = SCDynamicStoreBuilder::new("RustTierOne")
-                .session_keys(true)
-                .build();
-        }
-        let Some(session) = &store else { continue };
-        applied.retain(|network, _| {
-            snapshot.contains_key(network) || !retire(session, &base(namespace, *network))
-        });
-        let mut success = applied.keys().all(|network| snapshot.contains_key(network));
+        installed.retain(|network, _| snapshot.contains_key(network));
+        let mut success = true;
         for (network, spec) in snapshot {
             let service = base(namespace, network);
-            if applied.get(&network) == Some(&spec)
-                && session.get(format!("{service}/DNS").as_str()).is_some()
-            {
-                continue;
-            }
-            let updated = publish(session, &service, &spec);
-            success &= updated;
-            if updated {
-                applied.insert(network, spec);
+            if let Some(session) = sync_network(installed.remove(&network), &service, spec) {
+                installed.insert(network, session);
             } else {
-                // A partial write must not leave the previous resolver in place.
-                retire(session, &service);
-                applied.remove(&network);
+                success = false;
             }
         }
         if !success && !warned {
             eprintln!("rusttier-one could not update macOS split DNS");
         }
         warned = !success;
-        if !success {
-            store = None;
-            applied.clear();
-        }
     }
+}
+
+fn sync_network(previous: Option<InstalledDns>, service: &str, spec: Spec) -> Option<InstalledDns> {
+    let session = match previous {
+        Some(previous) if previous.spec == spec => previous,
+        previous => InstalledDns {
+            store: match previous {
+                Some(previous) => previous.store,
+                None => SCDynamicStoreBuilder::new("RustTierOne")
+                    .session_keys(true)
+                    .build()?,
+            },
+            records: records(&spec),
+            spec,
+        },
+    };
+    // A failed write retires only this service's keys and the next pass retries.
+    session.sync(service).then_some(session)
 }
 
 fn base(namespace: &str, network: u64) -> String {
     format!("{namespace}-{network:016x}")
 }
 
-fn retire(store: &SCDynamicStore, service: &str) -> bool {
-    let mut success = true;
-    for entity in ENTITIES {
-        let key = format!("{service}/{entity}");
-        success &= store.get(key.as_str()).is_none() || store.remove(key.as_str());
-    }
-    success
-}
-
-fn publish(store: &SCDynamicStore, service: &str, spec: &Spec) -> bool {
-    for (ipv4, entity) in [(true, "IPv4"), (false, "IPv6")] {
-        let key = format!("{service}/{entity}");
+fn records(spec: &Spec) -> [Option<CFPropertyList>; 3] {
+    let link = |ipv4| {
         let addresses: Vec<_> = spec
             .addresses
             .iter()
             .filter(|address| address.addr().is_ipv4() == ipv4)
             .collect();
         if addresses.is_empty() {
-            if store.get(key.as_str()).is_some() && !store.remove(key.as_str()) {
-                return false;
-            }
-            continue;
+            return None;
         }
-        let ip_addresses = strings(addresses.iter().map(|address| address.addr().to_string()));
         let mut pairs = vec![
             (
                 CFString::new("InterfaceName"),
                 CFString::new(&spec.interface).into_CFType(),
             ),
-            (CFString::new("Addresses"), ip_addresses),
+            (
+                CFString::new("Addresses"),
+                strings(addresses.iter().map(|address| address.addr().to_string())),
+            ),
         ];
         pairs.push(if ipv4 {
             (
@@ -208,14 +215,13 @@ fn publish(store: &SCDynamicStore, service: &str, spec: &Spec) -> bool {
                 CFArray::from_CFTypes(&lengths).into_CFType(),
             )
         });
-        if !store.set(
-            key.as_str(),
-            CFDictionary::from_CFType_pairs(&pairs).into_untyped(),
-        ) {
-            return false;
-        }
-    }
-    let data = CFDictionary::from_CFType_pairs(&[
+        Some(
+            CFDictionary::from_CFType_pairs(&pairs)
+                .into_untyped()
+                .into_CFPropertyList(),
+        )
+    };
+    let dns = CFDictionary::from_CFType_pairs(&[
         (
             CFString::new("ServerAddresses"),
             strings(spec.dns.servers.iter().map(ToString::to_string)),
@@ -226,11 +232,12 @@ fn publish(store: &SCDynamicStore, service: &str, spec: &Spec) -> bool {
         ),
         (
             CFString::new("SupplementalMatchDomainsNoSearch"),
-            CFBoolean::true_value().into_CFType(),
+            CFNumber::from(1i32).into_CFType(),
         ),
     ])
-    .into_untyped();
-    store.set(format!("{service}/DNS").as_str(), data)
+    .into_untyped()
+    .into_CFPropertyList();
+    [link(true), link(false), Some(dns)]
 }
 
 fn strings(values: impl IntoIterator<Item = String>) -> CFType {
@@ -282,6 +289,16 @@ mod tests {
         };
         rule.sync(Some((&interface, &dns)));
         wait(true);
+        let published = observed
+            .get(name.as_str())
+            .unwrap()
+            .downcast_into::<CFDictionary>()
+            .unwrap();
+        let key = CFString::new("SupplementalMatchDomainsNoSearch");
+        let value = published.get(key.as_CFTypeRef());
+        // SAFETY: The dynamic store dictionary is retained and holds a CF property-list value.
+        let value = unsafe { CFType::wrap_under_get_rule(*value) };
+        assert_eq!(value.downcast::<CFNumber>().unwrap().to_i32(), Some(1));
         rule.sync(None);
         wait(false);
         rule.sync(Some((&interface, &dns)));

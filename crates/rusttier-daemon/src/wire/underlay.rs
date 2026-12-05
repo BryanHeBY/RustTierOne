@@ -251,7 +251,8 @@ impl Underlay {
                 };
                 #[cfg(target_os = "macos")]
                 let (ready, automatic) = (
-                    !name.starts_with("utun") && interface.flags.contains(InterfaceFlags::RUNNING),
+                    !rusttier::is_overlay_interface(name)
+                        && interface.flags.contains(InterfaceFlags::RUNNING),
                     interface.flags.contains(InterfaceFlags::BROADCAST),
                 );
                 if !interface.flags.contains(InterfaceFlags::UP)

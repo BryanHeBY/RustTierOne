@@ -83,7 +83,7 @@ pub use state::files as state_files;
 pub use state::{DirectoryStateStore, StateKey, StateStore};
 pub use transport::{IncomingPacket, OutgoingPacket, UdpTransport, WireTransport, receive_udp};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use transport::{udp_endpoint_candidates, watch_udp_endpoints};
+pub use transport::{is_overlay_interface, udp_endpoint_candidates, watch_udp_endpoints};
 
 /// Version of the linked ZeroTier One protocol core.
 pub fn core_version() -> (i32, i32, i32) {

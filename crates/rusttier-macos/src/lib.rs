@@ -107,9 +107,16 @@ pub async fn serve_managed_tun(
     policy: watch::Receiver<TunPolicy>,
     status: watch::Sender<Option<InterfaceState>>,
 ) -> io::Result<()> {
-    let result = drive_tun(port, policy, &status, false).await;
-    status.send_replace(None);
-    result
+    let _cleanup = ClearInterface(&status);
+    drive_tun(port, policy, &status, false).await
+}
+
+struct ClearInterface<'a>(&'a watch::Sender<Option<InterfaceState>>);
+
+impl Drop for ClearInterface<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(None);
+    }
 }
 
 async fn drive_tun(
@@ -126,6 +133,9 @@ async fn drive_tun(
     let mut published = Vec::new();
     let mut buffer = vec![0; u16::MAX as usize];
     loop {
+        if policy.has_changed().is_err() {
+            return Ok(());
+        }
         let policy_now = policy.borrow_and_update().clone();
         let plan = config
             .borrow_and_update()
@@ -168,13 +178,13 @@ async fn drive_tun(
                 active = Some(adapter);
                 // A superseding configuration gets the next pass. Never
                 // publish addresses produced for a revoked watch revision.
-                match config.has_changed() {
-                    Ok(changed) if changed || policy.has_changed().unwrap_or(false) => {
+                match (config.has_changed(), policy.has_changed()) {
+                    (Err(_), _) | (_, Err(_)) => return Ok(()),
+                    (Ok(true), _) | (_, Ok(true)) => {
                         schedule.retry_now();
                         continue;
                     }
-                    Err(_) => return Ok(()),
-                    Ok(_) => {}
+                    (Ok(false), Ok(false)) => {}
                 }
                 if matches!(result, Applied::Retire) {
                     let replacement = match Adapter::open(plan.mtu) {
@@ -241,14 +251,23 @@ async fn drive_tun(
                         return Ok(());
                     }
                 }
-                Ok(()) = policy.changed() => {},
+                changed = policy.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
             }
             continue;
         };
         loop {
             select! {
                 () = schedule.due() => break,
-                Ok(()) = policy.changed() => break,
+                changed = policy.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    break;
+                }
                 changed = config.changed() => {
                     if changed.is_err() {
                         return Ok(());

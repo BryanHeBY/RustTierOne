@@ -6,7 +6,7 @@ use std::path::Path;
 use rusttier::{IpPort, ManagedIpPlan, ManagedIpSchedule};
 use tokio::{select, sync::watch};
 
-use crate::device::Adapter;
+use crate::device::{Adapter, read_packet};
 use crate::{InterfaceState, PublishedInterface, TunPolicy};
 
 /// Forward packets through a Wintun adapter while the network is authorized.
@@ -147,12 +147,4 @@ pub async fn serve_managed_tun(
             }
         }
     }
-}
-
-async fn read_packet(
-    device: &tun_rs::AsyncDevice,
-    mut buffer: Vec<u8>,
-) -> io::Result<(Vec<u8>, usize)> {
-    let size = device.recv(&mut buffer).await?;
-    Ok((buffer, size))
 }

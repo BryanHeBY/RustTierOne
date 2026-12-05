@@ -15,7 +15,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rusttier::{AddressPrefix, ManagedIpPlan, ManagedIpRoute, NetworkConfig};
 use tokio::sync::watch;
 
-pub use dns::DnsRule;
+pub use dns::{DnsOwner, DnsRule};
 pub use tap::serve_ethernet_tap;
 pub use wintun::{serve_managed_tun, serve_tun};
 

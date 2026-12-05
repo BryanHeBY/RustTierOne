@@ -80,21 +80,24 @@ fn is_underlay(interface: &Interface) -> bool {
     {
         // getifaddrs records the Windows Ethernet/Wi-Fi media types as
         // BROADCAST and puts the interface's friendly name in description.
-        flags.contains(InterfaceFlags::BROADCAST)
-            && !is_tunnel_name(&interface.description.to_ascii_lowercase())
+        flags.contains(InterfaceFlags::BROADCAST) && !is_overlay_interface(&interface.description)
     }
     #[cfg(not(windows))]
     {
-        !is_tunnel_name(&interface.name)
+        !is_overlay_interface(&interface.name)
     }
 }
 
-fn is_tunnel_name(name: &str) -> bool {
+/// Recognize conventional virtual adapter names before collecting underlay endpoints.
+pub fn is_overlay_interface(name: &str) -> bool {
     [
         "utun", "tun", "tap", "wintun", "rusttier", "zerotier", "zt", "feth",
     ]
     .into_iter()
-    .any(|prefix| name.starts_with(prefix))
+    .any(|prefix| {
+        name.get(..prefix.len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(prefix))
+    })
 }
 
 #[cfg(test)]

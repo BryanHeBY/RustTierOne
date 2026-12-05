@@ -287,6 +287,14 @@ pub(super) async fn run(
     let tap_task =
         (!options.headless).then(|| tokio::spawn(tap::run(runtime.handle(), taps, policies)));
     #[cfg(windows)]
+    let dns_owner = {
+        let owner = rusttier_windows::DnsOwner::for_state(home)?;
+        if let Err(error) = owner.withdraw_previous_rules() {
+            eprintln!("rusttier-one could not retire stale Windows DNS rules: {error}");
+        }
+        owner
+    };
+    #[cfg(windows)]
     let (stop_adapters, tap_task) = match windows_adapter {
         Some(backend) => {
             let (stop, stopped) = oneshot::channel();
@@ -297,6 +305,7 @@ pub(super) async fn run(
                     taps,
                     policies,
                     backend,
+                    dns_owner,
                     stopped,
                 ))),
             )
