@@ -14,7 +14,7 @@ Use `NodeRuntime` with an async application that owns its sockets and storage. T
 
 `rusttier-ffi` exposes the synchronous node interface through [RustTierOne.h](../crates/rusttier-ffi/include/RustTierOne.h). The shared library exports `RT_Node_*` and reports its ABI version through `RT_abiVersion()`. The upper 16 bits identify the ABI major version. Check it before using a library found at runtime. `RT_coreVersion()` reports the linked ZeroTier core separately.
 
-| Target | Shared library | CI SDK architecture |
+| Target | Shared library | Release SDK architecture |
 | --- | --- | --- |
 | Linux | `librusttierone.so` | x64 and ARM64 |
 | Android | `librusttierone.so` | ARM64 |
@@ -29,11 +29,13 @@ python3 packaging/sdk/stage.py linux target/release target/c-sdk
 sh tests/c-abi.sh target/c-sdk
 ```
 
-Link C or C++ clients with the header in `include/` and the library in `lib/`. On Windows, make the SDK's `bin/rusttierone.dll` available to the application and link `lib/rusttierone.lib`. The [C example exercised by CI](../tests/c-abi.c) covers configuring the callback table, joining a network, querying its state, and cleaning up owned snapshots.
+GitHub Releases collect the same tested SDK ZIPs as branch CI. Each archive named `rusttier-one-c-sdk-v<version>-<target>.zip` includes `include/RustTierOne.h`, the matching library, licenses, and a `manifest.json` with the source commit, C ABI and core versions, and file hashes. Release assets are listed in `SHA256SUMS`. Use `linux-x86_64-gnu` or `linux-aarch64-gnu` for Linux, `macos-arm64` for macOS, `windows-x64-msvc` for Windows, or `android-arm64-v8a` for Android.
+
+Link C or C++ clients with the header in `include/` and the library in `lib/` on Linux and macOS. On Windows, make the SDK's `bin/rusttierone.dll` available to the application and link `lib/rusttierone.lib`. On Android, use the library in `jniLibs/arm64-v8a/`. The [C example exercised by CI](../tests/c-abi.c) covers configuring the callback table, joining a network, querying its state, and cleaning up owned snapshots.
 
 Call `RT_Node_new` and drive `RT_Node_processBackgroundTasks` on the same thread. Use its returned deadline to schedule the next timer. Feed physical UDP datagrams to `RT_Node_processWirePacket` and local Ethernet frames to `RT_Node_processVirtualNetworkFrame`. The host manages its own state, UDP sockets, and virtual interfaces through the documented callbacks. Copy callback data before passing it to another thread. Query snapshots are owned and remain valid until their corresponding free call, even if the node is deleted.
 
-The Android App bundles `libRustTierOneJNI.so` for its Kotlin VPN service. The Android C SDK is a separate CI artifact for native applications.
+The Android App bundles `libRustTierOneJNI.so` for its Kotlin VPN service. The public Android C SDK ZIP provides `librusttierone.so` for native applications.
 
 ## Ethernet and existing TUN devices
 

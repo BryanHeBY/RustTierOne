@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main, dev]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -11,7 +12,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -124,8 +125,12 @@ jobs:
         include:
           - arch: x64
             runner: ubuntu-24.04
+            target: linux-x86_64-gnu
           - arch: arm64
             runner: ubuntu-24.04-arm
+            target: linux-aarch64-gnu
+    env:
+      RELEASE_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -152,13 +157,17 @@ jobs:
           done
           sh packaging/linux/build.sh deb target/release "$version.1" target/linux-package-upgrade
           bash tests/linux-packages.sh target/linux-package target/linux-package-upgrade
+          python3 packaging/release.py linux "$RELEASE_TARGET" target/release target/linux-tar
+          sh tests/linux-tarball.sh target/linux-tar/*.tar.gz "$version"
       - name: Open the Linux desktop window
         run: xvfb-run -a dbus-run-session -- bash tests/desktop-smoke.sh target/release
       - name: Build and link the Linux C SDK
         run: |
           cargo build --locked --release -p rusttier-ffi
           python3 packaging/sdk/stage.py linux target/release target/c-sdk
-          sh tests/c-abi.sh target/c-sdk
+          python3 packaging/release.py sdk "$RELEASE_TARGET" target/c-sdk target/sdk-zip
+          python3 packaging/release.py unpack-sdk "$RELEASE_TARGET" target/sdk-zip target/extracted-sdk
+          sh tests/c-abi.sh target/extracted-sdk
       - name: Upload Linux packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -169,11 +178,20 @@ jobs:
             target/linux-package/*.pkg.tar.zst
           if-no-files-found: error
 
+      - name: Upload the Linux tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rusttier-one-linux-${{ matrix.arch }}-tar
+          path: target/linux-tar/*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
       - name: Upload the Linux C SDK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rusttier-one-linux-${{ matrix.arch }}-c-sdk
-          path: target/c-sdk/
+          path: target/sdk-zip/*.zip
+          compression-level: 0
           if-no-files-found: error
 
   macos:
@@ -274,12 +292,15 @@ jobs:
         run: |
           cargo build --locked --release -p rusttier-ffi
           python3 packaging/sdk/stage.py macos target/release target/c-sdk
-          sh tests/c-abi.sh target/c-sdk
+          python3 packaging/release.py sdk macos-arm64 target/c-sdk target/sdk-zip
+          python3 packaging/release.py unpack-sdk macos-arm64 target/sdk-zip target/extracted-sdk
+          sh tests/c-abi.sh target/extracted-sdk
       - name: Upload the macOS C SDK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rusttier-one-macos-arm64-c-sdk
-          path: target/c-sdk/
+          path: target/sdk-zip/*.zip
+          compression-level: 0
           if-no-files-found: error
 
   ios:
@@ -394,7 +415,13 @@ jobs:
           sh tests/download-android-runtime.sh "$RUNTIME_ARCH" "$runtime"
           cargo build --locked --release -p rusttier-ffi --target "$RUST_TARGET"
           python3 packaging/sdk/stage.py android "target/$RUST_TARGET/release" target/c-sdk
-          args=("$runtime" --target "$RUST_TARGET" --c-sdk target/c-sdk)
+          sdk=target/c-sdk
+          if [[ "$RUST_TARGET" == aarch64-linux-android ]]; then
+            python3 packaging/release.py sdk android-arm64-v8a "$sdk" target/sdk-zip
+            sdk=target/extracted-sdk
+            python3 packaging/release.py unpack-sdk android-arm64-v8a target/sdk-zip "$sdk"
+          fi
+          args=("$runtime" --target "$RUST_TARGET" --c-sdk "$sdk")
           if [[ -n "$QEMU" ]]; then
             args+=(--runner "$QEMU")
           fi
@@ -438,7 +465,8 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rusttier-one-android-arm64-c-sdk
-          path: target/c-sdk/
+          path: target/sdk-zip/*.zip
+          compression-level: 0
           if-no-files-found: error
 
   windows:
@@ -599,12 +627,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python packaging/sdk/stage.py windows target/release target/c-sdk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./tests/c-abi.ps1 -Sdk target/c-sdk
+          python packaging/release.py sdk windows-x64-msvc target/c-sdk target/sdk-zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python packaging/release.py unpack-sdk windows-x64-msvc target/sdk-zip target/extracted-sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tests/c-abi.ps1 -Sdk target/extracted-sdk
       - name: Upload the Windows C SDK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rusttier-one-windows-x64-c-sdk
-          path: target/c-sdk/
+          path: target/sdk-zip/*.zip
+          compression-level: 0
           if-no-files-found: error
       - name: Build and test Windows x64 installers
         shell: pwsh
@@ -635,3 +668,57 @@ jobs:
             target/windows-package/RustTierOne-${{ env.RUSTTIER_WINDOWS_MSI_VERSION }}-x64-en-US.msi
             target/windows-package/RustTierOne-${{ env.RUSTTIER_WINDOWS_MSI_VERSION }}-x64-zh-CN.msi
           if-no-files-found: error
+
+  release-assets:
+    name: Verify release assets
+    needs: [linux-packages, macos-packages, android, windows-installer]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      source: ${{ steps.collect.outputs.source }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: 'rusttier-one-*-{c-sdk,tar}'
+          path: incoming
+      - name: Check the archive set and write checksums
+        id: collect
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
+          python3 packaging/release.py collect incoming dist "${args[@]}"
+          (cd dist && sha256sum --check SHA256SUMS)
+          echo "source=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Upload the verified release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rusttier-release-assets
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [native, linux, macos, ios, windows, release-assets]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rusttier-release-assets
+          path: dist
+      - name: Publish archives for the verified tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ needs.release-assets.outputs.source }}
+        run: |
+          (cd dist && sha256sum --strict --check SHA256SUMS)
+          remote_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$GITHUB_REF_NAME" --jq .sha)
+          test "$remote_commit" = "$SOURCE_COMMIT"
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

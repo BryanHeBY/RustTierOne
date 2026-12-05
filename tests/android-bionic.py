@@ -24,7 +24,7 @@ def main():
     parser.add_argument("runtime", type=Path, help="extracted apex_payload.img root")
     parser.add_argument("--target", default="x86_64-linux-android", choices=TARGET_SUFFIX)
     parser.add_argument("--runner", help="optional QEMU user-mode executable for the target")
-    parser.add_argument("--c-sdk", type=Path, help="staged C SDK to test with the same runtime")
+    parser.add_argument("--c-sdk", type=Path, help="staged or unpacked C SDK to test with the same runtime")
     args = parser.parse_args()
     runtime = args.runtime.resolve()
     suffix = TARGET_SUFFIX[args.target]
@@ -59,6 +59,11 @@ def main():
         tests = [(exe, ["--include-ignored", "--test-threads=1"]) for exe in executables]
         if args.c_sdk:
             sdk = args.c_sdk.resolve()
+            sdk_libraries = sdk / "lib"
+            if args.target == "aarch64-linux-android" and not sdk_libraries.is_dir():
+                sdk_libraries = sdk / "jniLibs/arm64-v8a"
+            if not (sdk_libraries / "librusttierone.so").is_file():
+                parser.error(f"missing librusttierone.so in {sdk_libraries}")
             linker_env = "CARGO_TARGET_" + args.target.upper().replace("-", "_") + "_LINKER"
             if not env.get(linker_env):
                 parser.error(f"{linker_env} is required to link the C SDK test")
@@ -66,9 +71,9 @@ def main():
             subprocess.run([
                 *shlex.split(env[linker_env]), "-std=c17", "-Wall", "-Wextra", "-Werror", "-pthread",
                 "-I", str(sdk / "include"), str(ROOT / "tests/c-abi.c"),
-                "-L", str(sdk / "lib"), "-lrusttierone", "-o", str(c_test),
+                "-L", str(sdk_libraries), "-lrusttierone", "-o", str(c_test),
             ], cwd=ROOT, check=True)
-            library_path += os.pathsep + str(sdk / "lib")
+            library_path += os.pathsep + str(sdk_libraries)
             tests.append((c_test, []))
         # Bionic's 32-bit pthread mutex ABI requires process IDs below 65536.
         for executable, test_args in tests:
