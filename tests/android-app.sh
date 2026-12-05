@@ -5,8 +5,14 @@ set -euo pipefail
 sdk=${ANDROID_HOME:?set ANDROID_HOME}
 image='system-images;android-36;google_apis;x86_64'
 avd=rusttier-api36
+export ANDROID_USER_HOME="${RUNNER_TEMP:-/tmp}/rusttier-android-user"
+export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+mkdir -p "$ANDROID_AVD_HOME"
 "$sdk/cmdline-tools/latest/bin/sdkmanager" "$image" emulator platform-tools < <(yes)
-printf 'no\n' | "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --force --name "$avd" --package "$image"
+printf 'no\n' | "$sdk/cmdline-tools/latest/bin/avdmanager" create avd \
+    --force --name "$avd" --package "$image" --path "$ANDROID_AVD_HOME/$avd.avd"
+"$sdk/emulator/emulator" -list-avds | grep -Fx "$avd"
 sudo chmod g+rw,o+rw /dev/kvm
 export PATH="$sdk/platform-tools:$PATH"
 log=${RUNNER_TEMP:-/tmp}/rusttier-android-emulator.log

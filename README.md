@@ -12,7 +12,7 @@ RustTierOne combines a Tokio-based Rust host with the protocol core from [ZeroTi
 | `rusttier-one` | Runs the node, configures virtual network interfaces, and serves the local management API. |
 | `rusttier-cli` | Joins networks and manages a running node. It supports the familiar `info`, `listpeers`, and `listnetworks` commands. |
 | `rusttier-idtool` | Works with ZeroTier identities, signatures, and signed Moon and Planet definitions. |
-| `rusttier-desktop-ui` | Manages the Windows service from the system tray and opens SSO sign-in. |
+| `rusttier-desktop-ui` | Shared native window and tray, network policy, peers, sign-in, and diagnostics on Windows, Linux, and macOS. |
 
 ## Quick start on Linux
 
@@ -55,6 +55,7 @@ For a private network, authorize the node address printed by `info` in the netwo
 | --- | --- |
 | [Linux daemon and CLI](docs/daemon.md) | Configuration, CLI and HTTP API, routing, DNS, identity storage, and migration. |
 | [Windows client and SDK](docs/windows.md) | MSI, service, desktop tray, CLI, Wintun, and TAP. |
+| [Desktop app](docs/desktop.md) | Windows x64, Linux x64 and ARM64, and macOS ARM64. |
 | [Apple SDK and utun client](docs/apple.md) | macOS ARM64 foreground client and iOS device and Simulator SDK builds. |
 | [Android app](docs/android.md) | Android ARM64 APK, network profiles, and VPN service integration. |
 | [Architecture](docs/architecture.md) | Data plane, control plane, and the Rust/native split. |

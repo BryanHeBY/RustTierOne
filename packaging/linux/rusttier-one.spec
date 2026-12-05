@@ -41,5 +41,8 @@ fi
 /usr/bin/rusttier-one
 /usr/bin/rusttier-cli
 /usr/bin/rusttier-idtool
+/usr/bin/rusttier-desktop-ui
 /usr/lib/systemd/system/rusttier-one.service
 /usr/lib/sysusers.d/rusttier-one.conf
+/usr/share/applications/org.rusttier.desktop.desktop
+/usr/share/icons/hicolor/scalable/apps/org.rusttier.desktop.svg

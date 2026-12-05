@@ -109,6 +109,47 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     if let Command::Dump { output } = &command {
         return dump::export(&client, &options.state_dir, output.as_deref(), options.json).await;
     }
+    if let Command::Probe {
+        id,
+        address,
+        tcp_port,
+    } = &command
+    {
+        use rusttier_management_client::probe::{ProbeOutcome, ProbeTarget};
+        let reply = client
+            .probe_network(
+                id,
+                ProbeTarget {
+                    address: *address,
+                    port: *tcp_port,
+                },
+            )
+            .await?;
+        if options.json || options.upstream_json {
+            println!("{}", serde_json::to_string(&reply)?);
+        } else {
+            let endpoint = tcp_port.map_or_else(
+                || address.to_string(),
+                |port| std::net::SocketAddr::new(*address, port.get()).to_string(),
+            );
+            print!("{endpoint} {}", reply.outcome);
+            if let Some(interface) = reply.interface {
+                print!(" via {interface}");
+            }
+            if let Some(elapsed) = reply.elapsed_ms {
+                print!(" ({elapsed:.1} ms)");
+            }
+            if let Some(detail) = reply.detail {
+                print!(" ({detail})");
+            }
+            println!();
+        }
+        return Ok(if reply.outcome == ProbeOutcome::Reachable {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
 
     let names = command.requests_peer_names()
         && (!options.upstream_json || options.json || command.forces_name_column());
@@ -151,7 +192,10 @@ fn management_request(
     let (method, endpoint) = match command {
         Command::ApiPath(path) => (Method::GET, path.to_string()),
         Command::Info | Command::Status => (Method::GET, "/status".into()),
-        Command::Dump { .. } | Command::Migrate(_) | Command::Service(_) => unreachable!(),
+        Command::Dump { .. }
+        | Command::Probe { .. }
+        | Command::Migrate(_)
+        | Command::Service(_) => unreachable!(),
         Command::ListPeers | Command::Peers { .. } => (
             Method::GET,
             if names { "/peer?names=true" } else { "/peer" }.into(),

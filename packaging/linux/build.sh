@@ -28,7 +28,7 @@ trap 'rm -rf -- "$work"' EXIT
 payload=$work/tree/payload
 mkdir -p "$payload/usr/bin" "$payload/usr/lib/systemd/system" "$payload/usr/share/licenses/rusttier-one"
 mkdir -p "$payload/usr/lib/sysusers.d"
-for program in rusttier-one rusttier-cli rusttier-idtool; do
+for program in rusttier-one rusttier-cli rusttier-idtool rusttier-desktop-ui; do
     if ! LC_ALL=C readelf -h "$bin/$program" | grep -q "Machine:.*$machine"; then
         printf '%s\n' "$program must be a Linux binary for $(uname -m)." >&2
         exit 1
@@ -38,6 +38,9 @@ for program in rusttier-one rusttier-cli rusttier-idtool; do
 done
 install -m 644 "$here/rusttier-one.service" "$payload/usr/lib/systemd/system/"
 install -m 644 "$here/rusttier-one.conf" "$payload/usr/lib/sysusers.d/"
+install -Dm644 "$here/org.rusttier.desktop.desktop" "$payload/usr/share/applications/org.rusttier.desktop.desktop"
+install -Dm644 "$here/../../docs/assets/rusttierone.svg" \
+    "$payload/usr/share/icons/hicolor/scalable/apps/org.rusttier.desktop.svg"
 install -m 644 "$here/../../LICENSE" "$here/../../vendor/zerotier-one/LICENSE-MPL.txt" \
     "$payload/usr/share/licenses/rusttier-one/"
 

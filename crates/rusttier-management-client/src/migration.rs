@@ -40,6 +40,13 @@ pub struct Report {
 
 /// Find the daemon installed beside the CLI or tray.
 pub fn helper_executable() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        const HELPER: &str = "/Library/PrivilegedHelperTools/org.rusttier.one";
+        if std::path::Path::new(HELPER).is_file() {
+            return Ok(HELPER.into());
+        }
+    }
     Ok(std::env::current_exe()?.with_file_name(if cfg!(windows) {
         "rusttier-one.exe"
     } else {

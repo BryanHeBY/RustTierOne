@@ -26,6 +26,7 @@ mod moons;
 mod mutations;
 mod networks;
 mod peers;
+mod probe;
 mod settings;
 
 pub use mutations::Mutations;
@@ -98,6 +99,7 @@ pub fn router(
         .merge(peers::routes())
         .merge(moons::routes())
         .merge(networks::routes())
+        .merge(probe::routes())
         .layer(from_fn_with_state(
             Arc::<[u8]>::from(token.as_bytes()),
             authenticate,

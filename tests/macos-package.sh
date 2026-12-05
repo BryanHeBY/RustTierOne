@@ -18,6 +18,7 @@ cleanup() {
 test ! -e "$cli"
 test ! -e "$uninstall"
 test ! -e "$state"
+test ! -e /Applications/RustTierOne.app
 trap cleanup EXIT
 
 await_node() {
@@ -36,6 +37,8 @@ await_node() {
 sh packaging/macos/build.sh "$bin" 0.1.0 "$work/first.pkg"
 sh packaging/macos/build.sh "$bin" 0.1.1 "$work/upgrade.pkg"
 sudo -n /usr/sbin/installer -pkg "$work/first.pkg" -target /
+/usr/bin/codesign --verify /Applications/RustTierOne.app
+test -x /Applications/RustTierOne.app/Contents/MacOS/RustTierOne
 node=$(await_node)
 curl -fsS --unix-socket /var/run/rusttier-one/management.sock http://localhost/status |
     jq -e --arg address "$node" '.address == $address'
@@ -53,6 +56,7 @@ test "$(await_node)" = "$node"
 sudo -n "$uninstall"
 test ! -e "$cli"
 test ! -e "$uninstall"
+test ! -e /Applications/RustTierOne.app
 sudo -n test -s "$state/identity.secret"
 ! /usr/sbin/pkgutil --pkg-info org.rusttier.one
 ! /bin/launchctl print system/org.rusttier.one

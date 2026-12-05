@@ -6,7 +6,7 @@ pkgdesc='RustTier One overlay networking client'
 arch=('x86_64' 'aarch64')
 url='https://github.com/BryanHeBY/RustTierOne'
 license=('Apache-2.0' 'MPL-2.0')
-depends=('glibc' 'gcc-libs' 'iproute2' 'systemd')
+depends=('glibc' 'gcc-libs' 'iproute2' 'systemd' 'libxkbcommon' 'libxkbcommon-x11' 'fontconfig')
 install=rusttier-one.install
 options=('!debug' '!strip')
 

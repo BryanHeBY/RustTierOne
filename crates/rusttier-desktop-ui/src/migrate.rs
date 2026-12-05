@@ -14,8 +14,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::w;
 
+use crate::platform::windows::{show_error, wide};
 use crate::strings::Strings;
-use crate::tray::{show_error, wide};
 
 pub(crate) fn run_elevated(
     home: &Path,
@@ -23,10 +23,7 @@ pub(crate) fn run_elevated(
     strings: &Strings,
 ) -> Result<(), Box<dyn Error>> {
     if let Err(error) = preview_and_import(home, source, strings) {
-        show_error(
-            ptr::null_mut(),
-            &format!("{}\n\n{error}", strings.import_failed),
-        );
+        show_error(&format!("{}\n\n{error}", strings.import_failed));
     }
     Ok(())
 }

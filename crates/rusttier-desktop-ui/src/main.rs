@@ -1,79 +1,106 @@
-//! Start the native Windows tray in the logged-in user's desktop session.
+//! Start the shared RustTier desktop application and native elevation helpers.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
 mod credential;
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod desktop;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod management;
 #[cfg(windows)]
 mod migrate;
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod platform;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod strings;
-#[cfg(windows)]
-mod tray;
 
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn main() -> std::process::ExitCode {
     use clap::Parser;
     use std::path::PathBuf;
-    use strings::{LanguageOption, Strings};
+    use strings::LanguageOption;
 
     #[derive(Parser)]
+    #[command(version)]
     struct Options {
         #[arg(short = 'D', long, default_value_os_t = rusttier_management_client::default_state_dir())]
         state_dir: PathBuf,
-        /// UI language. Auto follows the Windows display language.
+        /// UI language. Auto follows the system language.
         #[arg(long, value_enum, ignore_case = true, default_value = "auto")]
         language: LanguageOption,
+        /// Start in the system tray.
+        #[arg(long)]
+        tray: bool,
+        #[cfg(windows)]
         #[arg(long, hide = true, conflicts_with = "import_from")]
         authorize: bool,
+        #[cfg(windows)]
         #[arg(long, hide = true)]
         import_from: Option<PathBuf>,
+        #[cfg(windows)]
+        #[arg(long, hide = true)]
+        service_action: Option<String>,
     }
 
     let options = match Options::try_parse() {
         Ok(options) => options,
-        Err(error) if !error.use_stderr() => {
-            let _ = error.print();
-            return std::process::ExitCode::SUCCESS;
-        }
         Err(error) => {
-            let strings = Strings::for_language(LanguageOption::Auto.resolve());
-            tray::show_error(
-                std::ptr::null_mut(),
-                &format!("{}\n\n{error}", strings.startup_failed),
-            );
-            return std::process::ExitCode::FAILURE;
+            let status = if error.use_stderr() {
+                std::process::ExitCode::FAILURE
+            } else {
+                std::process::ExitCode::SUCCESS
+            };
+            let _ = error.print();
+            return status;
         }
     };
     let language = options.language.resolve();
-    let strings = Strings::for_language(language);
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let state_dir = std::path::absolute(options.state_dir)?;
-        if options.authorize {
-            credential::authorize(&state_dir)?;
+        #[cfg(windows)]
+        {
+            if options.authorize {
+                return credential::authorize(&state_dir);
+            }
+            if let Some(source) = options.import_from {
+                return migrate::run_elevated(
+                    &state_dir,
+                    &source,
+                    strings::Strings::for_language(language),
+                );
+            }
+            if let Some(action) = options.service_action {
+                use rusttier_management_client::service::{self, Operation};
+                let operation = match action.as_str() {
+                    "start" => Operation::Start,
+                    "stop" => Operation::Stop,
+                    "restart" => Operation::Restart,
+                    _ => return Err("invalid service operation".into()),
+                };
+                return Ok(service::operate(operation).map(|_| ())?);
+            }
+        }
+        #[cfg(windows)]
+        let Some(_instance) = platform::windows::Instance::acquire()? else {
             return Ok(());
-        }
-        if let Some(source) = options.import_from {
-            return migrate::run_elevated(&state_dir, &source, strings);
-        }
-        tray::run(state_dir, language)
+        };
+        desktop::run(state_dir, language, options.tray)
     })();
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            tray::show_error(
-                std::ptr::null_mut(),
-                &format!("{}\n\n{error}", strings.startup_failed),
-            );
+            #[cfg(windows)]
+            platform::windows::show_error(&error.to_string());
+            #[cfg(unix)]
+            eprintln!("rusttier-desktop-ui: {error}");
             std::process::ExitCode::FAILURE
         }
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn main() -> std::process::ExitCode {
-    eprintln!("rusttier-desktop-ui requires Windows");
+    eprintln!("rusttier-desktop-ui requires a desktop operating system");
     std::process::ExitCode::FAILURE
 }

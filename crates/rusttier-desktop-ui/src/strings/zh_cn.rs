@@ -1,20 +1,19 @@
-//! Simplified Chinese translations for the native Windows tray.
+//! Simplified Chinese translations for the shared desktop UI.
 
 use super::Strings;
 
 pub(super) const CATALOG: Strings = Strings {
     online: "在线",
     offline: "离线",
-    joining: "加入网络…",
     join_title: "加入 RustTier 网络",
     join_button: "加入",
     join_description: "输入 16 位网络 ID",
     invalid_network_id: "请输入 16 位十六进制网络 ID。",
     connecting: "正在连接 RustTierOne…",
     service_unavailable: "无法连接 RustTierOne 服务",
+    #[cfg(windows)]
     authorize: "授权桌面访问…",
     refresh: "刷新",
-    exit: "退出",
     sign_in: "打开登录页面…",
     managed: "允许托管地址和路由",
     global: "允许全局地址和路由",
@@ -23,17 +22,11 @@ pub(super) const CATALOG: Strings = Strings {
     leave: "离开网络",
     unnamed: "网络",
     busy: "RustTier 服务正忙，请稍后重试。",
-    invalid_state_dir: "RustTier 状态目录无效。",
-    open_failed: "Windows 无法打开所选项目。",
-    dialog_failed: "Windows 无法打开对话框。",
-    command_failed: "RustTierOne 服务未能完成请求。",
-    startup_failed: "无法启动 RustTierOne 桌面应用。",
     import: "从 ZeroTier 导入…",
-    import_offer: "检测到 ZeroTier。点击可预览要导入的节点身份和网络。",
     import_title: "从 ZeroTier 导入",
-    import_hint: "ZeroTier 状态目录",
-    import_button: "预览…",
+    #[cfg(windows)]
     import_ready: "导入以上设置并切换到 RustTierOne？",
+    #[cfg(windows)]
     import_offline_ready: "要在两个服务均已停止时导入以上设置吗？",
     import_failed: "ZeroTier 导入未完成。",
     import_completed: "已导入 ZeroTier 身份和设置。",
@@ -44,7 +37,9 @@ pub(super) const CATALOG: Strings = Strings {
     moons: "Moon",
     global_settings: "全局设置",
     backup: "备份",
+    #[cfg(windows)]
     old_service_running: "ZeroTier 服务正在运行，切换时会停止该服务。",
+    #[cfg(windows)]
     old_service_stopped: "ZeroTier 服务已停止。",
     existing_identity: "目标目录里的身份将先备份，再替换。",
     statuses: [

@@ -163,6 +163,7 @@ fn print_response(
         Command::Leave { .. } => writeln!(out, "200 leave OK")?,
         Command::ApiPath(_)
         | Command::Dump { .. }
+        | Command::Probe { .. }
         | Command::Migrate(_)
         | Command::Service(_)
         | Command::Peer { .. }

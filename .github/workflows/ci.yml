@@ -40,7 +40,7 @@ jobs:
   linux:
     name: Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -56,7 +56,7 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang libclang-dev gdb
+          sudo apt-get install -y build-essential clang libclang-dev gdb libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -110,7 +110,7 @@ jobs:
   linux-packages:
     name: Linux packages ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -127,7 +127,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential clang libclang-dev debhelper rpm makepkg pacman-package-manager libarchive-tools fakeroot zstd
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev xauth xvfb xdotool mesa-vulkan-drivers
           sudo install -d /var/lib/pacman/local
+          sudo pacman-db-upgrade
           rustup toolchain install stable --profile minimal
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -136,12 +138,14 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - name: Build and verify packages
         run: |
-          cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool
+          cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool -p rusttier-desktop-ui
           version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
           for format in deb rpm pacman; do
             sh packaging/linux/build.sh "$format" target/release "$version" target/linux-package
           done
           bash tests/linux-packages.sh target/linux-package
+      - name: Open the Linux desktop window
+        run: xvfb-run -a dbus-run-session -- bash tests/desktop-smoke.sh target/release
       - name: Upload Linux packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -208,11 +212,11 @@ jobs:
           sudo -n env "RUSTTIER_TEST_ZT_PEER=$RUSTTIER_TEST_ZT_PEER" "$test_binary" --ignored --nocapture --test-threads=1
       - name: Check the daemon and CLI
         run: |
-          cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client --all-features
-          cargo clippy --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client --all-targets --all-features -- -D warnings
+          cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-desktop-ui --all-features
+          cargo clippy --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-desktop-ui --all-targets --all-features -- -D warnings
       - name: Build and verify the development package
         run: |
-          cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool
+          cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool -p rusttier-desktop-ui
           sh tests/macos-package.sh target/release
           version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
           sh packaging/macos/build.sh target/release "$version" \

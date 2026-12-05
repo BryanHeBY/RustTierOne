@@ -1,12 +1,14 @@
-//! Keep the Windows tray's labels, messages, and state names in typed catalogs.
+//! Resolve the desktop locale and provide typed English and Chinese labels.
 
 mod en;
 mod zh_cn;
 
+#[cfg(windows)]
 use std::ptr;
 
 use clap::ValueEnum;
 use rusttier_i18n::Language;
+#[cfg(windows)]
 use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -22,14 +24,15 @@ pub(crate) enum LanguageOption {
 impl LanguageOption {
     pub(crate) fn resolve(self) -> Language {
         match self {
-            Self::Auto => windows_language(),
+            Self::Auto => host_language(),
             Self::English => Language::English,
             Self::SimplifiedChinese => Language::SimplifiedChinese,
         }
     }
 }
 
-fn windows_language() -> Language {
+#[cfg(windows)]
+fn host_language() -> Language {
     let mut count = 0;
     let mut size = 0;
     // SAFETY: The size query requires a null buffer and two writable outputs.
@@ -51,19 +54,31 @@ fn windows_language() -> Language {
     Language::preferred(names.split('\0').take(count as usize))
 }
 
+#[cfg(unix)]
+fn host_language() -> Language {
+    let locales: Vec<_> = sys_locale::get_locales().collect();
+    Language::preferred(locales.iter().map(String::as_str))
+}
+
+pub(crate) fn localized(language: Language, en: &'static str, zh: &'static str) -> &'static str {
+    match language {
+        Language::English => en,
+        Language::SimplifiedChinese => zh,
+    }
+}
+
 pub(crate) struct Strings {
     pub online: &'static str,
     pub offline: &'static str,
-    pub joining: &'static str,
     pub join_title: &'static str,
     pub join_button: &'static str,
     pub join_description: &'static str,
     pub invalid_network_id: &'static str,
     pub connecting: &'static str,
     pub service_unavailable: &'static str,
+    #[cfg(windows)]
     pub authorize: &'static str,
     pub refresh: &'static str,
-    pub exit: &'static str,
     pub sign_in: &'static str,
     pub managed: &'static str,
     pub global: &'static str,
@@ -72,17 +87,11 @@ pub(crate) struct Strings {
     pub leave: &'static str,
     pub unnamed: &'static str,
     pub busy: &'static str,
-    pub invalid_state_dir: &'static str,
-    pub open_failed: &'static str,
-    pub dialog_failed: &'static str,
-    pub command_failed: &'static str,
-    pub startup_failed: &'static str,
     pub import: &'static str,
-    pub import_offer: &'static str,
     pub import_title: &'static str,
-    pub import_hint: &'static str,
-    pub import_button: &'static str,
+    #[cfg(windows)]
     pub import_ready: &'static str,
+    #[cfg(windows)]
     pub import_offline_ready: &'static str,
     pub import_failed: &'static str,
     pub import_completed: &'static str,
@@ -93,7 +102,9 @@ pub(crate) struct Strings {
     pub moons: &'static str,
     pub global_settings: &'static str,
     pub backup: &'static str,
+    #[cfg(windows)]
     pub old_service_running: &'static str,
+    #[cfg(windows)]
     pub old_service_stopped: &'static str,
     pub existing_identity: &'static str,
     statuses: [&'static str; 8],

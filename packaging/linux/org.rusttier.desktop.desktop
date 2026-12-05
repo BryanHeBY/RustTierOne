@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RustTierOne
+Comment=Manage RustTier overlay networks
+Comment[zh_CN]=管理 RustTier 虚拟网络
+Exec=rusttier-desktop-ui
+Icon=org.rusttier.desktop
+Terminal=false
+Categories=Network;System;

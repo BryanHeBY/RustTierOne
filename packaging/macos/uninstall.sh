@@ -15,6 +15,7 @@ fi
     /Library/PrivilegedHelperTools/org.rusttier.one \
     /Library/PrivilegedHelperTools/org.rusttier.one.uninstall \
     /usr/local/bin/rusttier-cli /usr/local/bin/rusttier-idtool
+/bin/rm -rf /Applications/RustTierOne.app
 if /usr/sbin/pkgutil --pkg-info org.rusttier.one >/dev/null 2>&1; then
     /usr/sbin/pkgutil --forget org.rusttier.one
 fi

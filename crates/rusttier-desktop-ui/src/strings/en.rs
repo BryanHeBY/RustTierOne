@@ -1,20 +1,19 @@
-//! English translations for the native Windows tray.
+//! English translations for the shared desktop UI.
 
 use super::Strings;
 
 pub(super) const CATALOG: Strings = Strings {
     online: "Online",
     offline: "Offline",
-    joining: "Join Network…",
     join_title: "Join RustTier Network",
     join_button: "Join",
     join_description: "Enter a 16-digit network ID",
     invalid_network_id: "Enter a 16-digit hexadecimal network ID.",
     connecting: "Connecting to RustTierOne…",
     service_unavailable: "Could not connect to the RustTierOne service",
+    #[cfg(windows)]
     authorize: "Authorize Desktop Access…",
     refresh: "Refresh",
-    exit: "Exit",
     sign_in: "Open Sign-In Page…",
     managed: "Allow Managed Addresses and Routes",
     global: "Allow Global Addresses and Routes",
@@ -23,17 +22,11 @@ pub(super) const CATALOG: Strings = Strings {
     leave: "Leave Network",
     unnamed: "Network",
     busy: "The RustTier service is busy. Try again in a moment.",
-    invalid_state_dir: "Invalid RustTier state directory.",
-    open_failed: "Windows could not open the requested item.",
-    dialog_failed: "Windows could not open the dialog.",
-    command_failed: "The RustTierOne service could not complete the request.",
-    startup_failed: "Could not start RustTierOne Desktop.",
     import: "Import from ZeroTier…",
-    import_offer: "ZeroTier was found. Click to preview importing your identity and networks.",
     import_title: "Import from ZeroTier",
-    import_hint: "ZeroTier state directory",
-    import_button: "Preview…",
+    #[cfg(windows)]
     import_ready: "Import these settings and switch to RustTierOne?",
+    #[cfg(windows)]
     import_offline_ready: "Import these settings while both services are stopped?",
     import_failed: "The ZeroTier import did not complete.",
     import_completed: "The ZeroTier identity and settings were imported.",
@@ -44,7 +37,9 @@ pub(super) const CATALOG: Strings = Strings {
     moons: "Moons",
     global_settings: "Global settings",
     backup: "Backup",
+    #[cfg(windows)]
     old_service_running: "The ZeroTier service is running. It will be stopped during the switch.",
+    #[cfg(windows)]
     old_service_stopped: "The ZeroTier service is stopped.",
     existing_identity: "The target identity will be backed up and replaced.",
     statuses: [

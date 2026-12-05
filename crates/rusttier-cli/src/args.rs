@@ -65,6 +65,15 @@ pub(super) enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Test connectivity to one IP through the selected overlay network.
+    Probe {
+        #[arg(value_parser = hex_id::<16>)]
+        id: String,
+        address: IpAddr,
+        /// Attempt a TCP connection to this port. The default is ICMP echo.
+        #[arg(long)]
+        tcp_port: Option<NonZeroU16>,
+    },
     /// List known peers in the legacy script-readable format.
     #[command(name = "listpeers")]
     ListPeers,

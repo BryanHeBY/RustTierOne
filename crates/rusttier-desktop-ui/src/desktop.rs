@@ -1,0 +1,186 @@
+//! Run one shared GPUI window and a native tray for the desktop session.
+
+mod view;
+
+use std::borrow::Cow;
+use std::error::Error;
+use std::path::PathBuf;
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, AssetSource, Bounds, Global, QuitMode, SharedString,
+    TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
+};
+use rusttier_i18n::Language;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use crate::management::{self, Action, View};
+use crate::strings::localized;
+
+const MARK: &str = "rusttier.png";
+const ICON: &[u8] = include_bytes!("../assets/rusttier.png");
+
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if path == MARK {
+            return Ok(Some(Cow::Borrowed(ICON)));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        gpui_kit::assets::Assets.list(path)
+    }
+}
+
+struct Desktop {
+    window: Option<AnyWindowHandle>,
+    state_dir: PathBuf,
+    language: Language,
+    worker: SyncSender<Action>,
+    state: Arc<Mutex<View>>,
+    _tray: Option<TrayIcon>,
+}
+
+impl Global for Desktop {}
+
+pub(super) fn run(
+    state_dir: PathBuf,
+    language: Language,
+    tray_only: bool,
+) -> Result<(), Box<dyn Error>> {
+    let (worker, state) = management::start(state_dir.clone())?;
+    let app = gpui_kit::application().with_assets(Assets);
+    app.on_reopen(show_window);
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        let tray = make_tray(language)
+            .inspect_err(|error| eprintln!("rusttier-desktop-ui tray: {error}"))
+            .ok();
+        let has_tray = tray.is_some();
+        cx.set_quit_mode(if has_tray {
+            QuitMode::Explicit
+        } else {
+            QuitMode::LastWindowClosed
+        });
+        cx.set_global(Desktop {
+            window: None,
+            state_dir,
+            language,
+            worker,
+            state,
+            _tray: tray,
+        });
+        if !tray_only || !has_tray {
+            show_window(cx);
+        }
+        if has_tray {
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    executor.timer(Duration::from_millis(120)).await;
+                    cx.update(|cx| {
+                        while let Ok(event) = MenuEvent::receiver().try_recv() {
+                            match event.id.as_ref() {
+                                "open" => show_window(cx),
+                                "quit" => cx.quit(),
+                                _ => {}
+                            }
+                        }
+                        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+                            if matches!(
+                                event,
+                                TrayIconEvent::Click {
+                                    button: MouseButton::Left,
+                                    button_state: MouseButtonState::Up,
+                                    ..
+                                }
+                            ) {
+                                show_window(cx);
+                            }
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+    });
+    Ok(())
+}
+
+fn show_window(cx: &mut App) {
+    let desktop = cx.global::<Desktop>();
+    if let Some(window) = desktop.window
+        && window
+            .update(cx, |_, window, cx| {
+                cx.activate(true);
+                window.activate_window();
+            })
+            .is_ok()
+    {
+        return;
+    }
+    let desktop = cx.global::<Desktop>();
+    let state_dir = desktop.state_dir.clone();
+    let language = desktop.language;
+    let worker = desktop.worker.clone();
+    let state = desktop.state.clone();
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(940.), px(650.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(590.), px(460.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("RustTierOne".into()),
+            appears_transparent: false,
+            traffic_light_position: Some(point(px(12.), px(10.))),
+        }),
+        ..Default::default()
+    };
+    match gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| view::DesktopView::new(state_dir, language, worker, state, window, cx))
+    }) {
+        Ok((window, _)) => {
+            cx.global_mut::<Desktop>().window = Some(window);
+            cx.activate(true);
+        }
+        Err(error) => {
+            eprintln!("rusttier-desktop-ui: {error}");
+            #[cfg(windows)]
+            crate::platform::windows::show_error(&error.to_string());
+        }
+    }
+}
+
+fn make_tray(language: Language) -> Result<TrayIcon, Box<dyn Error>> {
+    let menu = Menu::new();
+    let open = MenuItem::with_id(
+        "open",
+        localized(language, "Open RustTierOne", "打开 RustTierOne"),
+        true,
+        None,
+    );
+    let quit = MenuItem::with_id(
+        "quit",
+        localized(language, "Quit RustTierOne", "退出 RustTierOne"),
+        true,
+        None,
+    );
+    menu.append_items(&[&open, &quit])?;
+    let rgba = image::load_from_memory_with_format(ICON, image::ImageFormat::Png)?.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    let icon = Icon::from_rgba(rgba.into_raw(), width, height)?;
+    Ok(TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(cfg!(target_os = "macos"))
+        .with_icon(icon)
+        .with_tooltip("RustTierOne")
+        .build()?)
+}

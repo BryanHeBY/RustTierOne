@@ -21,7 +21,7 @@ test "$(bsdtar -xOf "${arch[0]}" .PKGINFO | sed -n 's/^arch = //p')" = "$(uname 
 deb_files=$(dpkg-deb -c "${deb[0]}")
 rpm_files=$(rpm -qpl "${rpm[0]}")
 arch_files=$(bsdtar -tf "${arch[0]}" | sed 's|^\./||')
-for path in usr/bin/{rusttier-one,rusttier-cli,rusttier-idtool} usr/lib/systemd/system/rusttier-one.service; do
+for path in usr/bin/{rusttier-one,rusttier-cli,rusttier-idtool,rusttier-desktop-ui} usr/lib/systemd/system/rusttier-one.service usr/share/applications/org.rusttier.desktop.desktop; do
     grep -Fq "$path" <<<"$deb_files"
     grep -Fxq "/$path" <<<"$rpm_files"
     grep -Fxq "$path" <<<"$arch_files"
@@ -48,9 +48,9 @@ await_node() {
 }
 sudo -n rusttier-cli service start
 address=$(await_node)
-sudo -u nobody -g rusttier curl -fsS --unix-socket /run/rusttier-one/management.sock \
+sudo -n runuser -u nobody -g rusttier -- curl -fsS --unix-socket /run/rusttier-one/management.sock \
     http://localhost/status | jq -e --arg address "$address" '.address == $address'
-if sudo -u nobody -g nogroup curl -fsS --unix-socket /run/rusttier-one/management.sock \
+if sudo -n runuser -u nobody -g nogroup -- curl -fsS --unix-socket /run/rusttier-one/management.sock \
     http://localhost/status; then
     printf '%s\n' 'A user outside the rusttier group connected to management.' >&2
     exit 1

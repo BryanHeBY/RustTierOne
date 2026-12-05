@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ipnet::IpNet;
-#[cfg(any(target_os = "linux", test))]
 use rusttier::{AddressScope, address_scope};
 use rusttier::{StateDirectoryWatch, is_state_alias};
 use serde_json::Value;
@@ -89,7 +88,6 @@ impl NetworkPolicy {
         &self.whitelist
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn allows(&self, network: IpNet) -> bool {
         if !self.managed
             || (!self.whitelist.is_empty()
@@ -364,8 +362,7 @@ impl NetworkPolicies {
         Ok(files.paths.get(&network).cloned().unwrap_or_default())
     }
 
-    #[cfg(test)]
-    fn get(&self, network: u64) -> NetworkPolicy {
+    pub(crate) fn get(&self, network: u64) -> NetworkPolicy {
         self.policies
             .lock()
             .unwrap()
