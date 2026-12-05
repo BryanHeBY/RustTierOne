@@ -306,7 +306,7 @@ fn legacy_registration(home: &Path) -> io::Result<bool> {
 
 fn remove_metadata(home: &Path, name: &str) -> io::Result<()> {
     match fs::remove_file(home.join(name)) {
-        Ok(()) => fs::File::open(home)?.sync_all(),
+        Ok(()) => rusttier::state_files::sync_directory(home),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }

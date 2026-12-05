@@ -564,12 +564,12 @@ impl Journal {
             }
             if write_overflow && overflow.is_empty() {
                 match std::fs::remove_file(&selected) {
-                    Ok(()) => std::fs::File::open(&directory)?.sync_all()?,
+                    Ok(()) => rusttier::state_files::sync_directory(&directory)?,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
                 if std::fs::remove_dir(&directory).is_ok() {
-                    std::fs::File::open(directory.parent().unwrap())?.sync_all()?;
+                    rusttier::state_files::sync_directory(directory.parent().unwrap())?;
                 }
             }
             Ok(JournalEntries {

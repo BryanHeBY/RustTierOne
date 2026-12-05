@@ -1,4 +1,4 @@
-//! Select managed addresses and routes for an authorized foreground IP tunnel.
+//! Select managed addresses and routes for an authorized IP tunnel.
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::{AddressPrefix, AddressScope, NetworkConfig, NetworkStatus, address_scope};
 use ipnet::IpNet;
 
-/// Addresses and non-default routes for a foreground tunnel with its own interface.
+/// Addresses and routes for a managed IP tunnel with its own interface.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedIpPlan {
     /// Maximum IP packet size specified by the controller.
@@ -35,6 +35,16 @@ impl ManagedIpPlan {
     /// Setting `allow_global` admits globally scoped destinations. Default routes
     /// are excluded so the physical sockets can keep using their normal network.
     pub fn from_config(config: &NetworkConfig, allow_global: bool) -> Option<Self> {
+        Self::from_config_with_default_routes(config, allow_global, false)
+    }
+
+    /// Select managed IP configuration, admitting default routes when requested.
+    /// The caller is responsible for keeping the node's underlay off the overlay.
+    pub fn from_config_with_default_routes(
+        config: &NetworkConfig,
+        allow_global: bool,
+        allow_default: bool,
+    ) -> Option<Self> {
         if config.status != NetworkStatus::Ok {
             return None;
         }
@@ -52,8 +62,13 @@ impl ManagedIpPlan {
         let mut routes = config
             .routes
             .iter()
-            .filter(|route| route.target.prefix_len != 0)
-            .filter(|route| allowed(route.target.address, allow_global))
+            .filter(|route| {
+                if route.target.prefix_len == 0 {
+                    allow_default && route.target.address.is_unspecified()
+                } else {
+                    allowed(route.target.address, allow_global)
+                }
+            })
             .filter_map(|route| {
                 let target = IpNet::new(route.target.address, route.target.prefix_len)
                     .ok()?
@@ -344,6 +359,8 @@ mod tests {
                 route("192.168.50.7/32", Some("10.23.0.1"), 7),
                 route("10.23.0.0/24", None, 0),
                 route("fd23::/64", None, 0),
+                route("0.0.0.0/0", Some("10.23.0.1"), 0),
+                route("::/0", Some("fd23::1"), 0),
             ],
             multicast_subscriptions: Vec::new(),
             dns: ManagedDns {
@@ -365,6 +382,23 @@ mod tests {
                 .contains(&prefix("2606:4700::2/64"))
         );
         assert_eq!(plan.routes.len(), 6);
+        let full = ManagedIpPlan::from_config_with_default_routes(&config, false, true).unwrap();
+        let defaults: Vec<_> = full
+            .routes
+            .iter()
+            .filter(|route| route.target.prefix_len() == 0)
+            .collect();
+        assert_eq!(defaults.len(), 2);
+        assert!(
+            defaults
+                .iter()
+                .any(|route| route.gateway == Some("10.23.0.1".parse().unwrap()))
+        );
+        assert!(
+            defaults
+                .iter()
+                .any(|route| route.gateway == Some("fd23::1".parse().unwrap()))
+        );
         let installed = plan.installation_routes();
         assert!(installed[..2].iter().all(|route| route.gateway.is_none()));
         assert_eq!(installed.len(), 4);

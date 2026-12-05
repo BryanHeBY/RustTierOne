@@ -1,8 +1,6 @@
 //! Select eligible underlay addresses and enforce physical and per-peer path policy.
 
-#[cfg(target_os = "linux")]
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(target_os = "linux")]
 use std::fs;
 use std::io;

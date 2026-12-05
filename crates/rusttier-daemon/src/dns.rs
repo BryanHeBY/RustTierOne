@@ -40,36 +40,11 @@ struct SplitDns {
 
 impl SplitDns {
     fn from_network(config: &ManagedDns, allowed: bool) -> Option<Self> {
-        let domain = config.domain.strip_suffix('.').unwrap_or(&config.domain);
-        if !allowed
-            || domain.len() > 253
-            || !domain.split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            })
-        {
+        if !allowed {
             return None;
         }
-        let mut servers = Vec::new();
-        for &ip in &config.servers {
-            if !ip.is_unspecified()
-                && !ip.is_loopback()
-                && !ip.is_multicast()
-                && !matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
-                && !servers.contains(&ip)
-            {
-                servers.push(ip);
-            }
-        }
-        (!servers.is_empty()).then(|| Self {
-            domain: domain.to_ascii_lowercase(),
-            servers,
-        })
+        let ManagedDns { domain, servers } = config.normalized_split_dns()?;
+        Some(Self { domain, servers })
     }
 
     fn addresses(&self) -> DnsAddresses {

@@ -31,4 +31,6 @@ The SDK example forwards IPv4 and IPv6 packets through a single network. Wintun 
 
 The Windows `rusttier-cli` looks under the Windows common application data folder, typically `C:\ProgramData\RustTierOne`. Set `RUSTTIER_HOME` or the ZeroTier-compatible `ZEROTIER_HOME` to override it. `-D` takes precedence over both. In the selected directory the CLI reads `zerotier-one.port` and `authtoken.secret`, or accepts an explicit port and token via `-p` and `-T`.
 
+Use `rusttier-cli.exe set <network-id> allowDefault=1` to accept the controller's default routes. The daemon installs two more-specific routes for each enabled default and pins its physical sockets to their interfaces. Use `allowDNS=1` to install the controller's DNS suffix and nameservers in Windows Name Resolution Policy Table. The daemon removes its routes and DNS rule when you disable the corresponding policy or leave the network.
+
 The Windows CI job tests the SDK and joins an isolated fixture network with signed configurations from a pristine ZeroTier One 1.16.2 core. The Wintun scenario checks direct and managed-route UDP traffic for both address families and confirms that leave removes the interface and its routes. The fixture source and commands are in [the test workflow](../.github/workflows/ci.yml).

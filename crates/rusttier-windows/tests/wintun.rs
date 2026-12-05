@@ -36,6 +36,7 @@ async fn exchanges_dual_stack_udp_and_withdraws_routes_on_leave() {
     let enabled = TunPolicy {
         allow_managed: true,
         allow_global: true,
+        allow_default: false,
         allowed_prefixes: Vec::new(),
     };
     let (policy, updates) = watch::channel(enabled.clone());

@@ -213,6 +213,41 @@ pub struct ManagedDns {
     pub servers: Vec<IpAddr>,
 }
 
+impl ManagedDns {
+    /// Select a valid routing suffix and unique usable nameservers for host split DNS.
+    pub fn normalized_split_dns(&self) -> Option<Self> {
+        let domain = self.domain.strip_suffix('.').unwrap_or(&self.domain);
+        if domain.len() > 253
+            || !domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+        {
+            return None;
+        }
+        let mut servers = Vec::new();
+        for &address in &self.servers {
+            if !address.is_unspecified()
+                && !address.is_loopback()
+                && !address.is_multicast()
+                && !matches!(address, IpAddr::V4(ip) if ip.is_broadcast())
+                && !servers.contains(&address)
+            {
+                servers.push(address);
+            }
+        }
+        (!servers.is_empty()).then(|| Self {
+            domain: domain.to_ascii_lowercase(),
+            servers,
+        })
+    }
+}
+
 /// A multicast group subscribed by this node on a virtual network.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MulticastSubscription {

@@ -8,8 +8,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use ipnet::IpNet;
-use rusttier::NodeHandle;
-use rusttier_windows::{InterfaceState, TunPolicy, serve_managed_tun};
+use rusttier::{NetworkStatus, NodeHandle};
+use rusttier_windows::{DnsRule, InterfaceState, TunPolicy, serve_managed_tun};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
@@ -79,6 +79,9 @@ pub async fn run(
     let mut tasks = JoinSet::new();
     let mut handles: HashMap<u64, AbortHandle> = HashMap::new();
     let dll = Arc::new(dll);
+    let (availability, online) = watch::channel(false);
+    let mut poll = tokio::time::interval(Duration::from_secs(1));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let networks = membership.borrow_and_update().clone();
         handles.retain(|network, task| {
@@ -104,13 +107,21 @@ pub async fn run(
                     network,
                     states.clone(),
                     policies.clone(),
-                    status,
-                    dll.clone(),
+                    (status, online.clone()),
+                    Arc::clone(&dll),
                 ))
             });
         }
         tokio::select! {
             _ = &mut stop => break,
+            _ = poll.tick() => {
+                let Ok(online) = node.is_online().await else { break };
+                availability.send_if_modified(|current| {
+                    let changed = *current != online;
+                    *current = online;
+                    changed
+                });
+            }
             update = membership.changed() => {
                 if update.is_err() {
                     break;
@@ -132,27 +143,62 @@ async fn serve_network(
     network: u64,
     states: TapStates,
     policies: NetworkPolicies,
-    status: watch::Sender<Option<InterfaceState>>,
+    (status, mut online): (watch::Sender<Option<InterfaceState>>, watch::Receiver<bool>),
     dll: Arc<PathBuf>,
 ) {
     let mut membership = node.memberships();
     let mut policy = policies.subscribe(network);
-    let (settings, changes) = watch::channel(tun_policy(&policy.borrow_and_update()));
+    let (settings, changes) = watch::channel(tun_policy(
+        &policy.borrow_and_update(),
+        *online.borrow_and_update(),
+    ));
     while membership.has_changed().is_ok() && membership.borrow_and_update().contains(&network) {
         let result = match node.ip_port_with_local_addresses(network, Vec::new()).await {
             Ok(port) => {
+                let mut network_config = port.configuration();
+                let mut adapter = status.subscribe();
+                let mut dns = DnsRule::new(node.id(), network);
+                let mut dns_error = None;
+                let mut dns_retry = tokio::time::interval(Duration::from_secs(5));
+                dns_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let tunnel =
                     serve_managed_tun(port, Path::new(&*dll), changes.clone(), status.clone());
                 tokio::pin!(tunnel);
                 loop {
+                    let settings_now = policy.borrow_and_update().clone();
+                    let online_now = *online.borrow_and_update();
+                    let next = tun_policy(&settings_now, online_now);
+                    settings.send_if_modified(|current| {
+                        if *current == next {
+                            return false;
+                        }
+                        *current = next;
+                        true
+                    });
+                    let configured = adapter.borrow_and_update().is_some();
+                    let error = {
+                        let config = network_config.borrow_and_update();
+                        let desired = config
+                            .as_ref()
+                            .filter(|config| {
+                                configured && settings_now.dns && config.status == NetworkStatus::Ok
+                            })
+                            .map(|config| &config.dns);
+                        dns.sync(desired).err().map(|error| error.to_string())
+                    };
+                    if error != dns_error {
+                        if let Some(error) = &error {
+                            eprintln!("rusttier-one Windows DNS for {network:016x}: {error}");
+                        }
+                        dns_error = error;
+                    }
                     tokio::select! {
                         result = &mut tunnel => break result,
-                        update = policy.changed() => {
-                            if update.is_err() {
-                                return;
-                            }
-                            settings.send_replace(tun_policy(&policy.borrow_and_update()));
-                        }
+                        _ = dns_retry.tick(), if dns_error.is_some() => {},
+                        Ok(()) = network_config.changed() => {},
+                        Ok(()) = adapter.changed() => {},
+                        Ok(()) = policy.changed() => {},
+                        Ok(()) = online.changed() => {},
                     }
                 }
             }
@@ -173,14 +219,18 @@ async fn serve_network(
         } else {
             states.set_error(network, None);
         }
-        settings.send_replace(tun_policy(&policy.borrow_and_update()));
+        settings.send_replace(tun_policy(
+            &policy.borrow_and_update(),
+            *online.borrow_and_update(),
+        ));
     }
 }
 
-fn tun_policy(policy: &NetworkPolicy) -> TunPolicy {
+fn tun_policy(policy: &NetworkPolicy, online: bool) -> TunPolicy {
     TunPolicy {
         allow_managed: policy.managed,
         allow_global: policy.global,
+        allow_default: policy.default_route && online,
         allowed_prefixes: policy.allowed_prefixes().to_vec(),
     }
 }

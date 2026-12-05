@@ -1,5 +1,6 @@
 //! Expose node health and persist validated changes to local.conf.
 
+#[cfg(unix)]
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -135,6 +136,7 @@ async fn persist_settings(control: Control, mut changes: Map<String, Value>) -> 
         if bytes.len() as u64 > LocalConfig::MAX_FILE_BYTES {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
+        #[cfg(unix)]
         let directory = fs::File::open(control.home_dir.as_path()).map_err(config_error)?;
         let staging = crate::credentials::stage_private(&path, &bytes).map_err(config_error)?;
         if FileVersion::read(&path).map_err(config_error)? != version {
@@ -142,6 +144,7 @@ async fn persist_settings(control: Control, mut changes: Map<String, Value>) -> 
         }
         staging.persist(path).map_err(config_error)?;
         *current = config;
+        #[cfg(unix)]
         directory.sync_all().map_err(config_error)?;
         Ok(Json(json!({})))
     })

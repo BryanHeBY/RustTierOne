@@ -326,6 +326,8 @@ jobs:
           "RUSTTIER_TEST_ZT_PEER=$peer" >> $env:GITHUB_ENV
       - name: Exchange dual-stack packets over a real Wintun adapter
         run: cargo test --locked -p rusttier-windows --test wintun -- --ignored --nocapture --test-threads=1
+      - name: Validate Windows default routes and DNS rule ownership
+        run: cargo test --locked -p rusttier-windows --lib -- --include-ignored --test-threads=1
       - name: Lint the Windows SDK and tools
         if: ${{ !cancelled() }}
         run: |
