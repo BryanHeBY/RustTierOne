@@ -20,7 +20,7 @@ test "$(rpm -qp --queryformat '%{ARCH}' "${rpm[0]}")" = "$(uname -m)"
 test "$(bsdtar -xOf "${arch[0]}" .PKGINFO | sed -n 's/^arch = //p')" = "$(uname -m)"
 deb_files=$(dpkg-deb -c "${deb[0]}")
 rpm_files=$(rpm -qpl "${rpm[0]}")
-arch_files=$(pacman -Qlp "${arch[0]}" | awk '{ sub("^/", "", $2); print $2 }')
+arch_files=$(bsdtar -tf "${arch[0]}" | sed 's|^\./||')
 for path in usr/bin/{rusttier-one,rusttier-cli,rusttier-idtool} usr/lib/systemd/system/rusttier-one.service; do
     grep -Fq "$path" <<<"$deb_files"
     grep -Fxq "/$path" <<<"$rpm_files"

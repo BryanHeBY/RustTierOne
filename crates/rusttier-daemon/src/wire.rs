@@ -392,8 +392,12 @@ impl Interfaces {
                 let IpAddr::V4(local) = site.address else {
                     unreachable!()
                 };
+                #[cfg(not(target_os = "macos"))]
+                let priority = route.metric().unwrap_or_default();
+                #[cfg(target_os = "macos")]
+                let priority = u32::from(route.if_scope());
                 Some((
-                    (route.metric().unwrap_or_default(), index, gateway),
+                    (priority, index, gateway),
                     nat::Target {
                         gateway,
                         local: SocketAddrV4::new(local, port),
