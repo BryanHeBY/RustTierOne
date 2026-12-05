@@ -9,6 +9,11 @@ $state = Join-Path $env:ProgramData 'RustTierOne'
 $install = Join-Path $env:ProgramFiles 'RustTierOne'
 $cli = Join-Path $install 'rusttier-cli.exe'
 $desktop = Join-Path $install 'rusttier-desktop-ui.exe'
+$shortcuts = @(
+    (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'RustTierOne\RustTierOne.lnk')
+    (Join-Path ([Environment]::GetFolderPath('CommonStartup')) 'RustTierOne.lnk')
+)
+$desktopPaths = @($desktop) + $shortcuts
 $original = (Resolve-Path -LiteralPath $OriginalMsi).Path
 $upgrade = (Resolve-Path -LiteralPath $UpgradeMsi).Path
 $active = $null
@@ -37,22 +42,33 @@ if ((Get-Service -Name $service -ErrorAction SilentlyContinue) -or (Test-Path $s
 }
 
 try {
-    Invoke-Installer '/i' $original 'ZTHEADLESS=Yes'
+    Invoke-Installer '/i' $original 'ZTHEADLESS=Yes RUSTTIERADAPTER=tap'
     $active = $original
     $node = Get-RustTierNodeId
-    if (Test-Path $desktop) { throw 'ZTHEADLESS=Yes installed the desktop UI' }
+    if ((Test-Path -LiteralPath $desktopPaths) -contains $true) {
+        throw 'ZTHEADLESS=Yes installed the desktop UI or a desktop shortcut'
+    }
     if (!(Test-Path (Join-Path $install 'wintun.dll'))) { throw 'The installer did not deploy Wintun' }
     if ((Get-Service -Name $service).StartType -ne 'Automatic') { throw 'The Windows service did not register for automatic start' }
 
-    Invoke-Installer '/i' $upgrade
+    Invoke-Installer '/i' $upgrade 'ADDLOCAL=Client,DesktopFeature'
     $active = $upgrade
     if ((Get-RustTierNodeId) -ne $node) { throw 'The MSI upgrade changed node identity' }
-    if (!(Test-Path $desktop)) { throw 'The standard MSI did not install the desktop UI' }
+    if (!(Test-Path $desktop)) { throw 'The MSI upgrade did not install the requested desktop UI' }
+    foreach ($shortcut in $shortcuts) {
+        if (!(Test-Path -LiteralPath $shortcut)) { throw "Missing desktop shortcut: $shortcut" }
+    }
+    $serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$service"
+    if ((Get-ItemPropertyValue $serviceKey -Name ImagePath) -notmatch '--adapter tap$') {
+        throw 'The upgrade changed the previously selected TAP backend'
+    }
 
     Invoke-Installer '/x' $upgrade
     $active = $null
     if (Get-Service -Name $service -ErrorAction SilentlyContinue) { throw 'Uninstall left behind the Windows service' }
-    if (Test-Path $desktop) { throw 'Uninstall left behind the desktop UI' }
+    if ((Test-Path -LiteralPath $desktopPaths) -contains $true) {
+        throw 'Uninstall left behind the desktop UI or a desktop shortcut'
+    }
     if (!(Test-Path (Join-Path $state 'identity.secret'))) { throw 'Uninstall lost the saved node identity' }
 } finally {
     if ($active) { Invoke-Installer '/x' $active }

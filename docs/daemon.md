@@ -1,6 +1,6 @@
 # Linux daemon and CLI
 
-Follow the [quick start](../README.md#quick-start) for a new client. This guide covers Linux host configuration, migration from ZeroTier One, and the local API.
+Follow the [quick start](../README.md#quick-start-on-linux) for a new client. This guide covers Linux host configuration, migration from ZeroTier One, and the local API.
 
 ## Starting and stopping the daemon
 

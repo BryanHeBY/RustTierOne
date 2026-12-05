@@ -31,7 +31,14 @@ The SDK example forwards IPv4 and IPv6 packets through a single network. Wintun 
 
 ## Local management
 
-The Windows `rusttier-cli` looks under the Windows common application data folder, typically `C:\ProgramData\RustTierOne`. Set `RUSTTIER_HOME` or the ZeroTier-compatible `ZEROTIER_HOME` to override it. `-D` takes precedence over both. In the selected directory the CLI reads `zerotier-one.port` and `authtoken.secret`, or accepts an explicit port and token via `-p` and `-T`.
+The daemon, CLI, and tray resolve their state directory in this order.
+
+1. An explicit path. Pass `-D <directory>` to the daemon, CLI, or tray.
+2. `RUSTTIER_HOME`.
+3. ZeroTier-compatible `ZEROTIER_HOME`.
+4. The Windows common application data directory, typically `C:\ProgramData\RustTierOne`.
+
+An environment variable set in your PowerShell session affects programs launched from that shell. For an installed service, set the override in the service's environment. In the selected directory the CLI reads `zerotier-one.port` and `authtoken.secret`. It also accepts an explicit port and token via `-p` and `-T`. [ZeroTier One 1.16.2 state directory lookup](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/osdep/OSUtils.cpp#L404-L450)
 
 Use `rusttier-cli.exe set <network-id> allowDefault=1` to accept the controller's default routes. The daemon installs two more-specific routes for each enabled default and pins its physical sockets to their interfaces. Use `allowDNS=1` to install the controller's DNS suffix and nameservers in Windows Name Resolution Policy Table. The daemon removes its routes and DNS rule when you disable the corresponding policy or leave the network.
 
@@ -51,7 +58,7 @@ The MSI in `target/windows-package` installs the service, CLI, identity tool, Wi
 msiexec /i "RustTierOne-0.1.0-x64.msi" ZTHEADLESS=Yes /qn
 ```
 
-`ZTHEADLESS=Yes` omits the tray and keeps Windows virtual interfaces enabled. Set `RUSTTIERADAPTER=tap` when the signed TAP-Windows6 driver is already installed. Upgrades and uninstallation preserve the node identity in the service state directory.
+`ZTHEADLESS=Yes` omits the tray and keeps Windows virtual interfaces enabled. Set `RUSTTIERADAPTER=tap` when the signed TAP-Windows6 driver is already installed. An upgrade preserves the selected backend unless you pass a new value. It also preserves the installed desktop feature selection. To add the tray during a silent upgrade, pass `ADDLOCAL=Client,DesktopFeature`. Upgrades and uninstallation preserve the node identity in the service state directory.
 
 The Windows Actions job builds the MSI, installs it in service-only mode, upgrades it to the desktop installation, and verifies that uninstall removes the service while retaining its state. It attaches the built unsigned MSI to the workflow run.
 

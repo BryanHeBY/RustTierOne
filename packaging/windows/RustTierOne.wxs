@@ -11,7 +11,15 @@
     <Icon Id="RustTierIcon" SourceFile="$(var.Icon)" />
     <Property Id="ARPPRODUCTICON" Value="RustTierIcon" />
     <Property Id="ZTHEADLESS" Value="No" Secure="yes" />
-    <Property Id="RUSTTIERADAPTER" Value="wintun" Secure="yes" />
+    <Property Id="RUSTTIERADAPTER" Secure="yes" />
+    <Property Id="INSTALLEDRUSTTIERADAPTER">
+      <RegistrySearch Root="HKLM" Key="Software\RustTierOne" Name="Adapter" Type="raw" />
+    </Property>
+    <SetProperty Id="RUSTTIERADAPTER" Action="UsePreviousAdapter"
+                 Value="[INSTALLEDRUSTTIERADAPTER]" After="AppSearch"
+                 Condition="NOT RUSTTIERADAPTER AND INSTALLEDRUSTTIERADAPTER" />
+    <SetProperty Id="RUSTTIERADAPTER" Action="ChooseDefaultAdapter"
+                 Value="wintun" After="UsePreviousAdapter" Condition="NOT RUSTTIERADAPTER" />
     <Launch Condition='Installed OR RUSTTIERADAPTER = "wintun" OR RUSTTIERADAPTER = "tap"'
             Message="RUSTTIERADAPTER must be wintun or tap." />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
@@ -31,6 +39,8 @@
                                   File="DaemonExe" Protocol="udp" Scope="any" />
           <Environment Id="RustTierPath" Name="PATH" Action="set" Part="last"
                        System="yes" Value="[INSTALLFOLDER]" />
+          <RegistryValue Root="HKLM" Key="Software\RustTierOne" Name="Adapter"
+                         Type="string" Value="[RUSTTIERADAPTER]" />
         </Component>
         <Component Id="Cli" Guid="*">
           <File Source="$(var.Binaries)\rusttier-cli.exe" KeyPath="yes" />
