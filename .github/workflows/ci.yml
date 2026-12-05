@@ -343,7 +343,10 @@ jobs:
         run: |
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" < <(yes)
           sh apps/android/build-native.sh "$APP_ABI"
-          apps/android/gradlew -p apps/android --no-daemon "-PrusttierAbi=$APP_ABI" :app:assembleDebug :app:assembleDebugAndroidTest
+          gradle_args=(-p apps/android --no-daemon "-PrusttierAbi=$APP_ABI" :app:assembleDebug :app:assembleDebugAndroidTest)
+          if ! apps/android/gradlew "${gradle_args[@]}"; then
+            apps/android/gradlew "${gradle_args[@]}" --info
+          fi
           unzip -Z1 apps/android/app/build/outputs/apk/debug/app-debug.apk | grep -Fx "lib/$APP_ABI/librusttier_android.so"
       - name: Verify VPN lifecycle on the emulator
         if: matrix.arch == 'x86_64'
