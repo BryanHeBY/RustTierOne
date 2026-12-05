@@ -360,9 +360,13 @@ jobs:
       - name: Validate Windows default routes and DNS rule ownership
         if: ${{ !cancelled() }}
         run: cargo test --locked -p rusttier-windows --lib -- --include-ignored --test-threads=1
+      - name: Build Windows release binaries
+        id: windows-release
+        if: ${{ !cancelled() }}
+        run: cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool -p rusttier-desktop-ui
       - name: Build and test Windows x64 installers
         id: windows-msi
-        if: ${{ !cancelled() && steps.windows-wintun.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.windows-wintun.outcome == 'success' && steps.windows-release.outcome == 'success' }}
         shell: pwsh
         run: |
           $wintunRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $env:RUSTTIER_TEST_WINTUN_DLL))
@@ -370,7 +374,7 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"$').Matches[0].Groups[1].Value
           $next = [Version]::Parse($version)
           $nextVersion = '{0}.{1}.{2}' -f $next.Major, $next.Minor, ($next.Build + 1)
-          ./packaging/windows/build.ps1 -WintunDll $env:RUSTTIER_TEST_WINTUN_DLL -WintunLicense $license -ProductVersion $version
+          ./packaging/windows/build.ps1 -WintunDll $env:RUSTTIER_TEST_WINTUN_DLL -WintunLicense $license -ProductVersion $version -Binaries target/release
           ./packaging/windows/build.ps1 -WintunDll $env:RUSTTIER_TEST_WINTUN_DLL -WintunLicense $license -ProductVersion $nextVersion -Binaries target/release
           ./tests/windows-msi.ps1 -OriginalMsi "target/windows-package/RustTierOne-$version-x64.msi" -UpgradeMsi "target/windows-package/RustTierOne-$nextVersion-x64.msi"
           "RUSTTIER_WINDOWS_MSI=target/windows-package/RustTierOne-$version-x64.msi" >> $env:GITHUB_ENV

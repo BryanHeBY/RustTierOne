@@ -51,7 +51,7 @@
         <Component Id="Wintun" Guid="*">
           <File Name="wintun.dll" Source="$(var.WintunDll)" KeyPath="yes" />
         </Component>
-        <Component Id="Licenses" Guid="*">
+        <Component Id="Licenses" Guid="{E8D95974-5D3B-40AB-9FF6-5F677A97505E}">
           <File Name="LICENSE-RustTierOne.txt" Source="$(var.Repository)\LICENSE" KeyPath="yes" />
           <File Name="LICENSE-ZeroTier-MPL-2.0.txt" Source="$(var.Repository)\vendor\zerotier-one\LICENSE-MPL.txt" />
           <File Name="LICENSE-Wintun.txt" Source="$(var.WintunLicense)" />
@@ -60,9 +60,9 @@
         <Component Id="Desktop" Guid="*">
           <File Id="DesktopExe" Source="$(var.Binaries)\rusttier-desktop-ui.exe" KeyPath="yes">
             <Shortcut Id="OpenRustTier" Name="RustTierOne" Directory="RustTierPrograms"
-                      WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+                      WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="RustTierIcon" />
             <Shortcut Id="StartupRustTier" Name="RustTierOne" Directory="StartupFolder"
-                      WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+                      WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="RustTierIcon" />
           </File>
           <RemoveFolder Id="RemoveRustTierPrograms" Directory="RustTierPrograms" On="uninstall" />
         </Component>
