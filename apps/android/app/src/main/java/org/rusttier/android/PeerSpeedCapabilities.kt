@@ -22,9 +22,10 @@ import org.json.JSONObject
 internal data class SpeedSupportTarget(val peer: String, val network: String)
 
 internal enum class SpeedSupport {
-    Checking, Unconfirmed, Peer, Moon;
+    Checking, Unconfirmed, Unauthorized, Peer, Moon;
 
     fun supports(moon: Boolean): Boolean = this == Moon || (!moon && this == Peer)
+    fun canAttempt(moon: Boolean): Boolean = supports(moon) || (moon && this == Unconfirmed)
 }
 
 internal object PeerSpeedCapabilities {
@@ -36,6 +37,9 @@ internal object PeerSpeedCapabilities {
 
     fun supports(target: SpeedSupportTarget, moon: Boolean): Boolean =
         state.value[target]?.supports(moon) == true
+
+    fun canAttempt(target: SpeedSupportTarget, moon: Boolean): Boolean =
+        state.value[target]?.canAttempt(moon) == true
 
     fun check(target: SpeedSupportTarget, repeat: Boolean = false) {
         if (pending?.target == target || (!repeat && supports(target, moon = false))) return
@@ -59,6 +63,7 @@ internal object PeerSpeedCapabilities {
     fun receive(value: JSONObject) {
         val probe = pending?.takeIf { it.token == value.optString("token") } ?: return
         val support = when {
+            value.optString("error") == "unauthorized" -> SpeedSupport.Unauthorized
             !value.optBoolean("supported") -> SpeedSupport.Unconfirmed
             value.optBoolean("moonEndpoint") -> SpeedSupport.Moon
             else -> SpeedSupport.Peer
@@ -88,19 +93,24 @@ internal fun observeSpeedSupport(target: SpeedSupportTarget?): SpeedSupport? {
 }
 
 @Composable
-internal fun SpeedSupportStatus(target: SpeedSupportTarget?, support: SpeedSupport?, moon: Boolean) {
+internal fun SpeedSupportStatus(
+    target: SpeedSupportTarget?, support: SpeedSupport?, moon: Boolean,
+    missingNetwork: Int = R.string.peer_speed_no_authorization,
+) {
     val resource = when {
-        target == null -> R.string.peer_speed_no_authorization
+        target == null -> missingNetwork
+        support == SpeedSupport.Unauthorized -> R.string.peer_speed_no_authorization
         support == SpeedSupport.Checking -> R.string.peer_speed_support_checking
         support?.supports(moon) == true -> R.string.peer_speed_support_confirmed
         support == SpeedSupport.Peer -> R.string.moon_speed_support_missing
+        moon && support == SpeedSupport.Unconfirmed -> R.string.moon_speed_check_exact
         support == SpeedSupport.Unconfirmed -> R.string.peer_speed_support_unconfirmed
         else -> R.string.peer_speed_support_unknown
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(stringResource(resource), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (target != null && support != null && support != SpeedSupport.Checking) {
+        if (target != null && support != SpeedSupport.Checking) {
             TextButton(onClick = { PeerSpeedCapabilities.check(target, repeat = true) }) {
                 Text(stringResource(R.string.peer_speed_support_retry))
             }

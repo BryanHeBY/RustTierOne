@@ -124,7 +124,15 @@ internal fun NetworkDetails(
                 }
             }
         }
-        items(state.addresses) { Text(it, fontFamily = FontFamily.Monospace) }
+        if (state.status == "OK" || state.addresses.isNotEmpty()) {
+            item { Text(stringResource(R.string.vpn_addresses), style = MaterialTheme.typography.titleMedium) }
+            items(state.addresses) { Text(it, fontFamily = FontFamily.Monospace) }
+            if (state.addresses.isEmpty()) {
+                item {
+                    Text(stringResource(R.string.vpn_no_addresses), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
         item {
             val editable = !connecting && !disconnecting
             Text(stringResource(R.string.routing_policy), style = MaterialTheme.typography.titleMedium)

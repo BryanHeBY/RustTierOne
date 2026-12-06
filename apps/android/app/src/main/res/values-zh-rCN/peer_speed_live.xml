@@ -1,0 +1,19 @@
+<resources>
+    <string name="peer_speed_phase_latency">正在测量延迟</string>
+    <string name="peer_speed_latency_pending">往返延迟 —</string>
+    <string name="peer_speed_live_history">实时网速曲线</string>
+    <string name="peer_speed_live_upload_note">上传实时值为本机发送速率，最终结果以对端接收量为准。</string>
+    <string name="peer_speed_unit_mbps">Mbps</string>
+    <string name="peer_speed_edit_options">测速选项</string>
+    <string name="peer_speed_handshake_rtt">握手往返延迟 %1$.1f ms</string>
+    <string name="peer_speed_graph_description">网速曲线，%1$d 个实测采样点</string>
+    <string name="peer_speed_loaded_rtt">最近一次负载延迟 %1$.1f ms</string>
+    <string name="peer_speed_loaded_rtt_pending">最近一次负载延迟 —</string>
+    <string name="peer_speed_live_cap">本次测速上限：%1$.2f Mbps</string>
+    <string name="peer_speed_ready">准备测速</string>
+    <string name="peer_speed_complete">测速完成</string>
+    <string name="peer_speed_metric_latency">延迟</string>
+    <string name="peer_speed_metric_jitter">抖动</string>
+    <string name="peer_speed_ms_value">%1$.1f ms</string>
+    <string name="peer_speed_phase_progress">%1$s进度</string>
+</resources>

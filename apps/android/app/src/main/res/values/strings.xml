@@ -17,6 +17,9 @@
     <string name="edit_peer_alias">Alias</string>
     <string name="peer_name_limit">Up to 128 UTF-8 bytes</string>
     <string name="peer_ips">Network IP addresses</string>
+    <string name="peer_ips_unknown">No signed network IP addresses received yet.</string>
+    <string name="peer_ips_lookup">Look up IP</string>
+    <string name="peer_ips_lookup_on">Check addresses on %1$s</string>
     <string name="networks">Networks</string>
     <string name="peers">Peers</string>
     <string name="diagnostics">Diagnostics</string>
@@ -63,6 +66,7 @@
     <string name="latency">%1$d ms</string>
     <string name="copy_diagnostics">Copy diagnostics</string>
     <string name="vpn_addresses">VPN addresses</string>
+    <string name="vpn_no_addresses">This network has no configured virtual IP addresses.</string>
     <string name="settings_title">Settings</string>
     <string name="appearance">Appearance</string>
     <string name="theme_system">System</string>
@@ -137,7 +141,7 @@
     <string name="peer_speed_support_unconfirmed">The peer did not confirm speed-test support.</string>
     <string name="peer_speed_running">Negotiating and measuring the connection…</string>
     <string name="peer_speed_unavailable">The peer did not respond to the RustTier speed test.</string>
-    <string name="peer_speed_no_authorization">The nodes need an authorized network in common.</string>
+    <string name="peer_speed_no_authorization">Speed-test authorization for this peer is unverified on this network.</string>
     <string name="peer_speed_busy">A speed test is active. Try again in a moment.</string>
     <string name="peer_speed_timeout">The test timed out.</string>
     <string name="peer_speed_failed">Could not complete the speed test.</string>
@@ -150,7 +154,9 @@
     <string name="moon_speed_endpoint_selected">Selected endpoint</string>
     <string name="moon_speed_configure">Configure test</string>
     <string name="moon_speed_exact_path">Measures only the selected Moon endpoint.</string>
+    <string name="moon_speed_check_exact">Support on the current path is unconfirmed. You can try the selected endpoint directly.</string>
     <string name="moon_speed_support_missing">This root has no endpoint speed-test support.</string>
+    <string name="moon_speed_network_missing">Shared network authorization for this root is unverified. Check that the root and this phone are authorized on the same network.</string>
     <string name="moon_speed_network_changed">The physical network changed. Run the test again on the new connection.</string>
     <string name="moon_selection_automatic">Automatic</string>
     <string name="moon_selection_preferred">Preferred</string>

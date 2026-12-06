@@ -136,6 +136,7 @@ internal class TunnelHost(
                                     PeerIp(entry.getString("networkId"), entry.getString("address"))
                                 }
                             }.orEmpty(),
+                            peer.optJSONArray("speedTestNetworks")?.strings().orEmpty(),
                         )
                     }
                 },

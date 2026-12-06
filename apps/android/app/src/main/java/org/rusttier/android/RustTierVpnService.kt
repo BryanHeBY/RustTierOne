@@ -62,6 +62,7 @@ internal data class PeerIp(val networkId: String, val address: String)
 internal data class Peer(
     val id: String, val name: String?, val role: String, val direct: Boolean, val latency: Int?,
     val networkIps: List<PeerIp>,
+    val speedTestNetworks: List<String>,
 )
 
 class RustTierVpnService : VpnService() {
@@ -137,8 +138,8 @@ class RustTierVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == DISCONNECT) {
         lastStartId = startId
+        if (intent?.action == DISCONNECT) {
             val generation = intent.getLongExtra(GENERATION, 0).takeIf { it != 0L }
             disconnect(generation ?: ++latestSelectionGeneration)
             return START_NOT_STICKY
@@ -147,7 +148,6 @@ class RustTierVpnService : VpnService() {
             if (running == null) stopSelf(startId)
             return START_NOT_STICKY
         }
-        val saved = Profiles(this)
         val generation = intent.getLongExtra(GENERATION, 0)
         if (generation == 0L || latestSelectionGeneration == 0L) {
             // The framework may deliver a queued intent after process death.
@@ -156,6 +156,7 @@ class RustTierVpnService : VpnService() {
             if (running == null && pending == null) stopSelfResult(startId)
             return START_NOT_STICKY
         }
+        val saved = Profiles(this)
         val profiles = intent.getStringArrayListExtra(PROFILES).orEmpty().distinct().mapNotNull(saved::find)
         if (profiles.isEmpty() || prepare(this) != null) {
             disconnect(generation)
@@ -281,9 +282,9 @@ class RustTierVpnService : VpnService() {
     }
 
     private fun stop(session: Running) {
-        session.host.revoke()
         if (session.stopping) return
         session.stopping = true
+        session.host.revoke()
         PeerSpeedTests.clear()
         PeerSpeedCapabilities.reset()
         NativeVpn.stop(session.id)
@@ -303,9 +304,9 @@ class RustTierVpnService : VpnService() {
         }
         if (current != null) {
             stop(current)
-        }
         } else if (latest) {
             stopSelfResult(lastStartId)
+        }
     }
 
     private fun finished(id: Long, error: String?) {
@@ -367,19 +368,19 @@ class RustTierVpnService : VpnService() {
 
     companion object {
         private const val PROFILES = "profiles"
-        private const val CONFIGURE = "org.rusttier.android.CONFIGURE"
         private const val GENERATION = "generation"
+        private const val CONFIGURE = "org.rusttier.android.CONFIGURE"
         private const val DISCONNECT = "org.rusttier.android.DISCONNECT"
         private const val CHANNEL = "rusttier-vpn"
         private const val NOTIFICATION_ID = 42
         private val currentState = MutableStateFlow(ConnectionState())
         internal val connection = currentState.asStateFlow()
         private var peerSession: Long? = null
-        private var peersObserved = false
         @get:androidx.annotation.VisibleForTesting
         internal val nativeSessionIdForTest: Long? get() = peerSession
-
+        private var peersObserved = false
         private var latestSelectionGeneration = 0L
+
         internal fun observePeers(enabled: Boolean) {
             peersObserved = enabled
             peerSession?.let { NativeVpn.observePeers(it, enabled) }
@@ -390,6 +391,13 @@ class RustTierVpnService : VpnService() {
             if (!peersObserved) return false
             NativeVpn.observePeers(session, true)
             return true
+        }
+
+        internal fun requestPeerIps(peer: String, network: String) {
+            val session = peerSession ?: return
+            val peerId = peer.toULongOrNull(16) ?: return
+            val networkId = network.toULongOrNull(16) ?: return
+            NativeVpn.requestPeerIps(session, peerId.toLong(), networkId.toLong())
         }
 
         internal fun updateMoons(edits: String) {
@@ -431,6 +439,7 @@ class RustTierVpnService : VpnService() {
             currentState.value = (primary ?: ConnectionState()).copy(
                 nodeId = current.nodeId,
                 selectedProfiles = ids,
+                selectionGeneration = generation,
                 profiles = profiles,
                 peersObserved = current.peersObserved,
                 peers = current.peers,
@@ -439,7 +448,6 @@ class RustTierVpnService : VpnService() {
         }
 
         internal fun configure(context: Context, ids: Set<String>) {
-                selectionGeneration = generation,
             val generation = ++latestSelectionGeneration
             val intent = Intent(context, RustTierVpnService::class.java).putExtra(GENERATION, generation)
             if (ids.isEmpty()) {

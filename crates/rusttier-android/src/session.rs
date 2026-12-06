@@ -284,6 +284,7 @@ pub(super) struct Signals {
     pub(super) moon_probe: watch::Receiver<String>,
     pub(super) peer_speed: watch::Receiver<String>,
     pub(super) peer_speed_support: watch::Receiver<String>,
+    pub(super) peer_ip_request: watch::Receiver<Option<(u64, u64)>>,
     pub(super) names: watch::Receiver<String>,
     pub(super) profiles: watch::Receiver<String>,
 }
@@ -298,6 +299,7 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
         moon_probe,
         peer_speed,
         peer_speed_support,
+        mut peer_ip_request,
         names,
         profiles,
     } = signals;
@@ -344,6 +346,17 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
             Ok::<(), Box<dyn Error>>(())
         };
         let moon_observation = peers.clone();
+        let request_peer_ips = async {
+            loop {
+                let request = *peer_ip_request.borrow_and_update();
+                if let Some((peer, network)) = request {
+                    let _ = node.request_peer_network_credentials(peer, network).await;
+                }
+                if peer_ip_request.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
         tokio::select! {
             _ = active.wait_for(|active| !*active) => Ok(()),
             _ = node.wait_for_stop() => Ok(()),
@@ -352,6 +365,7 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
             () = super::moons::probe_requests(&host, &node, &moon_streams, bindings.clone(), moon_probe) => Ok(()),
             () = super::peer_speed::run(&host, &node, &moon_streams, bindings.clone(), peer_speed) => Ok(()),
             () = super::peer_speed::check_support(&host, &node, peer_speed_support) => Ok(()),
+            () = request_peer_ips => Ok(()),
             result = super::moon_paths::run(host.clone(), &node, &moon_streams, bindings, moon_preferences, active_streams.clone()) =>
                 result.map_err(Into::into),
             result = super::names::apply_updates(&node, names) => result,
@@ -466,6 +480,7 @@ async fn tunnel(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut buffer = vec![0; u16::MAX as usize];
     let mut previous = Value::Null;
+    let mut refresh_peer_ips = true;
     loop {
         let (selection_generation, desired) = selections(&profiles.borrow_and_update())?;
         if policies != desired {
@@ -519,6 +534,7 @@ async fn tunnel(
             }
         }
         let include_peers = *peers.borrow_and_update();
+        let refresh_addresses = include_peers && std::mem::take(&mut refresh_peer_ips);
         let mut status = session_view(
             node,
             &configs,
@@ -526,8 +542,12 @@ async fn tunnel(
             &conflicts,
             interface_error.as_deref(),
             include_peers,
+            refresh_addresses,
         )
         .await?;
+        // The same set of IDs can be selected again. Echo the exact request
+        // that produced this view even if the policies and installed TUN match.
+        status["selectionGeneration"] = json!(selection_generation);
         if status != previous {
             host.publish(&status.to_string())?;
             previous = status;
@@ -538,6 +558,7 @@ async fn tunnel(
                 _ = changes.recv() => break,
                 changed = peers.changed() => {
                     if changed.is_err() { return Ok(()); }
+                    refresh_peer_ips = true;
                     break;
                 }
                 _ = tick.tick() => break,
@@ -545,9 +566,6 @@ async fn tunnel(
                     match device.as_ref() {
                         Some((tun, _)) => tun.recv(&mut buffer).await,
                         None => std::future::pending().await,
-        // The same set of IDs can be selected again. Echo the exact request
-        // that produced this view even if the policies and installed TUN match.
-        status["selectionGeneration"] = json!(selection_generation);
                     }
                 } => {
                     if profiles.has_changed()? || configs_changed(&overlays) { break; }
@@ -630,6 +648,7 @@ async fn session_view(
     conflicts: &BTreeSet<u64>,
     interface_error: Option<&str>,
     include_peers: bool,
+    refresh_addresses: bool,
 ) -> Result<Value, Box<dyn Error>> {
     let profiles: Vec<_> = configs
         .iter()
@@ -662,6 +681,26 @@ async fn session_view(
         node.peer_network_ips(peers.iter().map(|peer| peer.id.as_u64()).collect())
             .await?
     };
+    let speed_networks = if peers.is_empty() {
+        Default::default()
+    } else {
+        node.peer_speed_test_networks(peers.iter().map(|peer| peer.id.as_u64()).collect())
+            .await?
+    };
+    if refresh_addresses {
+        // Refresh missing addresses for already verified memberships. A lookup
+        // on an unverified network requires the user to select the peer and network.
+        let missing = speed_networks.iter().filter_map(|(&peer, networks)| {
+            let known = addresses.get(&peer);
+            let network = networks.iter().find(|&&network| {
+                !known.is_some_and(|ips| ips.iter().any(|entry| entry.network_id == network))
+            })?;
+            Some((peer, *network))
+        });
+        for (peer, network) in missing.take(8) {
+            let _ = node.request_peer_network_credentials(peer, network).await;
+        }
+    }
     let peers: Vec<_> = peers
         .iter()
         .map(|peer| {
@@ -675,6 +714,8 @@ async fn session_view(
                 "role": format!("{:?}", peer.role),
                 "latency": peer.latency_ms,
                 "direct": preferred.is_some(),
+                "speedTestNetworks": speed_networks.get(&peer.id.as_u64()).into_iter().flatten()
+                    .map(|network| format!("{network:016x}")).collect::<Vec<_>>(),
                 "networkIps": addresses.get(&peer.id.as_u64()).into_iter().flatten().map(|entry| {
                     json!({"networkId": format!("{:016x}", entry.network_id), "address": entry.address})
                 }).collect::<Vec<_>>(),
@@ -694,6 +735,24 @@ async fn session_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_policy_selections_keep_distinct_generations() {
+        let request = |generation| {
+            selections(
+                &json!({
+                    "generation": generation,
+                    "profiles": [{"id": "aabbccddee000001", "flags": 1}],
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let (first, a) = request(1);
+        let (second, b) = request(3);
+        assert_eq!((first, second), (1, 3));
+        assert!(a == b);
+    }
 
     #[test]
     fn shared_tunnel_uses_longest_prefix_and_preserves_address_ownership() {
@@ -736,24 +795,6 @@ mod tests {
 
     #[test]
     fn retains_old_tun_only_while_its_entire_configuration_remains_authorized() {
-    #[test]
-    fn identical_policy_selections_keep_distinct_generations() {
-        let request = |generation| {
-            selections(
-                &json!({
-                    "generation": generation,
-                    "profiles": [{"id": "aabbccddee000001", "flags": 1}],
-                })
-                .to_string(),
-            )
-            .unwrap()
-        };
-        let (first, a) = request(1);
-        let (second, b) = request(3);
-        assert_eq!((first, second), (1, 3));
-        assert!(a == b);
-    }
-
         let default = rusttier::ManagedIpRoute {
             target: "0.0.0.0/0".parse().unwrap(),
             gateway: None,

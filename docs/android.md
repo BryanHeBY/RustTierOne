@@ -8,6 +8,10 @@ When a controller-certified peer address is known, the peer card shows the first
 
 Use **Check support** to verify that a peer supports speed testing on the selected shared authorized network. The handshake sends no measurement traffic. If the peer does not confirm, you can check again. **Deep speed test** reports download, upload, and round-trip latency over the current peer path. Moon details also let you choose a specific UDP or TCP endpoint when the root confirms endpoint test support. The Moon test stops if Android changes the physical network during the measurement.
 
+On peers that accept the newer test plan, the panel first measures idle round-trip latency and jitter, then measures download followed by upload. Jitter is the mean absolute change between consecutive valid idle RTT samples, not one-way packet delay variation; fewer than two samples leave it blank. Up to three authenticated probes use the same peer path (or exact Moon endpoint). Older peers still run the legacy upload-first test and do not report idle jitter. Live upload shows the local send rate; the completed value is based on what the peer confirms it received. The progress lines indicate each transfer's configured duration, not the fraction of total possible connection capacity.
+
+On **Peers**, select **Look up IP** to request a peer's signed address credentials without first sending virtual network traffic. Android queries the only active authorized network when you open the dialog. If several networks are active, select which network to query. Any received controller-certified addresses appear in the dialog and on the peer card.
+
 Android asks for VPN permission on first connect. On Android 13 and later it also offers optional notification permission for the foreground notification and its disconnect action. You can always disconnect in the app. Network profiles and the Rust node's identity are saved in app-private storage.
 
 Legacy HTTPS sign-in links are supported. A network that sends a version 1 OIDC challenge needs the desktop client for sign-in.

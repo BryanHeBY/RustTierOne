@@ -476,8 +476,17 @@ private fun Peers(
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.weight(1f)) {
-                            peer.networkIps.firstOrNull()?.let { entry ->
-                                val readable = stringResource(R.string.peer_ips)
+                            val readable = stringResource(R.string.peer_ips)
+                            val entry = peer.networkIps.firstOrNull()
+                            if (entry == null) {
+                                if (!peer.role.equals("planet", ignoreCase = true) &&
+                                    connection.profiles.values.any { it.status == "OK" }
+                                ) {
+                                    TextButton(onClick = { addressPeer = peer.id }) {
+                                        Text(stringResource(R.string.peer_ips_lookup))
+                                    }
+                                }
+                            } else {
                                 val chipColor = if (colors.surface.luminance() < 0.5f) {
                                     Color(0xFF233A50)
                                 } else {
@@ -520,6 +529,11 @@ private fun Peers(
         }
     }
     connection.peers.firstOrNull { it.id == addressPeer }?.let { peer ->
+        val active = connection.profiles.values.filter { it.status == "OK" }
+        val single = active.singleOrNull()?.profileId
+        LaunchedEffect(peer.id, single) {
+            if (peer.networkIps.isEmpty() && single != null) RustTierVpnService.requestPeerIps(peer.id, single)
+        }
         AlertDialog(
             onDismissRequest = { addressPeer = null },
             title = { Text(stringResource(R.string.peer_ips)) },
@@ -527,10 +541,21 @@ private fun Peers(
                 Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(peer.id, fontFamily = FontFamily.Monospace)
+                    if (peer.networkIps.isEmpty()) {
+                        Text(stringResource(R.string.peer_ips_unknown), color = colors.onSurfaceVariant)
+                    }
                     peer.networkIps.groupBy(PeerIp::networkId).forEach { (network, addresses) ->
                         HorizontalDivider()
                         Text(network, fontFamily = FontFamily.Monospace, color = colors.onSurfaceVariant)
                         addresses.forEach { Text(it.address, fontFamily = FontFamily.Monospace) }
+                    }
+                    active.forEach { network ->
+                        network.profileId?.let { id ->
+                            val name = network.networkName?.takeIf(String::isNotBlank) ?: id
+                            TextButton(onClick = { RustTierVpnService.requestPeerIps(peer.id, id) }) {
+                                Text(stringResource(R.string.peer_ips_lookup_on, name))
+                            }
+                        }
                     }
                 }
             },

@@ -17,6 +17,9 @@
     <string name="edit_peer_alias">别名</string>
     <string name="peer_name_limit">最多 128 个 UTF-8 字节</string>
     <string name="peer_ips">网络内 IP 地址</string>
+    <string name="peer_ips_unknown">尚未收到对端的签名网络 IP 地址。</string>
+    <string name="peer_ips_lookup">查询 IP</string>
+    <string name="peer_ips_lookup_on">在 %1$s 上查询地址</string>
     <string name="networks">网络</string>
     <string name="peers">对端</string>
     <string name="diagnostics">诊断</string>
@@ -63,6 +66,7 @@
     <string name="latency">%1$d 毫秒</string>
     <string name="copy_diagnostics">复制诊断信息</string>
     <string name="vpn_addresses">VPN 地址</string>
+    <string name="vpn_no_addresses">此网络当前没有配置虚拟 IP 地址。</string>
     <string name="settings_title">设置</string>
     <string name="appearance">外观</string>
     <string name="theme_system">跟随系统</string>
@@ -137,7 +141,7 @@
     <string name="peer_speed_support_unconfirmed">对端未确认是否支持测速。</string>
     <string name="peer_speed_running">正在握手和测速…</string>
     <string name="peer_speed_unavailable">对端未响应 RustTier 测速请求。</string>
-    <string name="peer_speed_no_authorization">两个节点需要同属一个已授权网络。</string>
+    <string name="peer_speed_no_authorization">尚未验证对端在当前网络中的测速授权。</string>
     <string name="peer_speed_busy">测速正在进行，请稍后重试。</string>
     <string name="peer_speed_timeout">测速超时。</string>
     <string name="peer_speed_failed">未能完成测速。</string>
@@ -150,7 +154,9 @@
     <string name="moon_speed_endpoint_selected">已选端点</string>
     <string name="moon_speed_configure">配置测速</string>
     <string name="moon_speed_exact_path">仅测量所选 Moon 端点。</string>
+    <string name="moon_speed_check_exact">当前路径未确认支持，可以直接尝试所选端点。</string>
     <string name="moon_speed_support_missing">此根节点不支持指定端点测速。</string>
+    <string name="moon_speed_network_missing">尚未验证此根节点的共享网络授权。请确认根节点和手机已加入并获准使用同一个网络。</string>
     <string name="moon_speed_network_changed">底层网络已切换，请在新连接上重新测速。</string>
     <string name="moon_selection_automatic">自动选择</string>
     <string name="moon_selection_preferred">优先</string>

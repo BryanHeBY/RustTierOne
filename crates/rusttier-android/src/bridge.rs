@@ -20,6 +20,7 @@ struct Controls {
     active: watch::Sender<bool>,
     network: watch::Sender<()>,
     peers: watch::Sender<bool>,
+    peer_ip_request: watch::Sender<Option<(u64, u64)>>,
     moon_edits: watch::Sender<String>,
     moon_preferences: watch::Sender<String>,
     moon_probe: watch::Sender<String>,
@@ -203,6 +204,7 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_create(
             active: watch::Sender::new(true),
             network: watch::Sender::new(()),
             peers: watch::Sender::new(false),
+            peer_ip_request: watch::Sender::new(None),
             moon_edits: watch::Sender::new("[]".to_owned()),
             moon_preferences: watch::Sender::new("[]".to_owned()),
             moon_probe: watch::Sender::new(String::new()),
@@ -349,6 +351,21 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_observePeers(
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_requestPeerIps(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    id: jlong,
+    peer: jlong,
+    network: jlong,
+) {
+    if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
+        controls
+            .peer_ip_request
+            .send_replace(Some((peer as u64, network as u64)));
+    }
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_org_rusttier_android_NativeVpn_refresh(
     _env: JNIEnv<'_>,
     _this: JObject<'_>,
@@ -393,6 +410,7 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_run(
             moon_probe: controls.moon_probe.subscribe(),
             peer_speed: controls.peer_speed.subscribe(),
             peer_speed_support: controls.peer_speed_support.subscribe(),
+            peer_ip_request: controls.peer_ip_request.subscribe(),
             names: controls.names.subscribe(),
             profiles: controls.profiles.subscribe(),
         }

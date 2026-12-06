@@ -131,18 +131,18 @@ pub(super) async fn probe_requests(
                     && !addresses.is_empty()
                 {
                     for address in addresses {
-                        results.push(
-                            probe_address(
-                                host,
-                                node,
-                                streams,
-                                (moon.id, root),
-                                &endpoint,
-                                (binding, address),
-                                deadline,
-                            )
-                            .await,
-                        );
+                        let result = probe_address(
+                            host,
+                            node,
+                            streams,
+                            (moon.id, root),
+                            &endpoint,
+                            (binding, address),
+                            deadline,
+                        )
+                        .await;
+                        results.push(json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(),
+                            "address": address, "outcome": result.status, "elapsedMs": result.elapsed}));
                     }
                 } else {
                     results.push(json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(), "outcome": "dns-failed"}));
@@ -159,7 +159,12 @@ pub(super) async fn probe_requests(
     }
 }
 
-async fn probe_address(
+pub(super) struct AddressProbe {
+    pub(super) status: &'static str,
+    elapsed: Option<u64>,
+}
+
+pub(super) async fn probe_address(
     host: &Host,
     node: &NodeHandle,
     streams: &MoonTcpStreams,
@@ -167,7 +172,7 @@ async fn probe_address(
     endpoint: &MoonEndpoint,
     (binding, address): (i64, SocketAddr),
     deadline: Instant,
-) -> Value {
+) -> AddressProbe {
     let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
     let mut connected = false;
     let outcome = timeout_at(deadline, async {
@@ -195,7 +200,7 @@ async fn probe_address(
         Err(_) => ("timed-out", None),
         Ok(Err(_)) => ("unavailable", None),
     };
-    json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(), "address": address.to_string(), "outcome": status, "elapsedMs": elapsed})
+    AddressProbe { status, elapsed }
 }
 
 pub(super) async fn manage(

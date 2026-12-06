@@ -6,17 +6,17 @@ use std::time::Duration;
 
 use rusttier::{
     MoonEndpoint, MoonSpeedTestTarget, MoonTcpStreams, MoonTransport, NodeHandle,
-    PeerSpeedTestError, PeerSpeedTestOptions, PeerSpeedTestResult, PeerSpeedTestSupport,
+    PeerSpeedTestError, PeerSpeedTestOptions, PeerSpeedTestPhase, PeerSpeedTestProgress,
+    PeerSpeedTestResult, PeerSpeedTestSupport,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use super::bridge::Host;
 use super::moons::hex_id;
 use super::{moon_paths, wire::Binding};
-
-const RATE: u32 = 2 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct Request {
@@ -65,6 +65,7 @@ async fn measure_moon(
     binding: i64,
     request: &MoonRequest,
     (root, network_id, options): (u64, u64, PeerSpeedTestOptions),
+    progress: Option<mpsc::Sender<PeerSpeedTestProgress>>,
 ) -> Result<(PeerSpeedTestResult, Option<SocketAddr>), PeerSpeedTestError> {
     let invalid = |_| PeerSpeedTestError::InvalidOptions;
     let world = hex_id(&request.world, 16).map_err(invalid)?;
@@ -90,30 +91,40 @@ async fn measure_moon(
     .map_err(|_| PeerSpeedTestError::Timeout)?
     .map_err(|_| PeerSpeedTestError::Unavailable)?;
     prioritize_observed(&mut addresses, request.observed_address.as_deref());
-    let (address, tcp) = match endpoint.transport() {
-        MoonTransport::Udp => (
-            *addresses.first().ok_or(PeerSpeedTestError::Unavailable)?,
-            None,
-        ),
-        MoonTransport::Tcp => {
-            let connection = async {
-                for address in addresses {
-                    if let Ok(Ok(stream)) = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        moon_paths::connect(host, binding, address),
-                    )
-                    .await
-                    {
-                        return Some((address, Some(stream)));
-                    }
-                }
-                None
-            };
-            tokio::time::timeout(Duration::from_secs(6), connection)
-                .await
-                .map_err(|_| PeerSpeedTestError::Timeout)?
-                .ok_or(PeerSpeedTestError::Unavailable)?
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut verified = None;
+    for address in addresses {
+        let probe = super::moons::probe_address(
+            host,
+            node,
+            streams,
+            (world, root),
+            &endpoint,
+            (binding, address),
+            deadline,
+        )
+        .await;
+        if probe.status == "verified" {
+            verified = Some(address);
+            break;
         }
+        if Instant::now() >= deadline {
+            return Err(PeerSpeedTestError::Timeout);
+        }
+    }
+    let address = verified.ok_or(PeerSpeedTestError::Unavailable)?;
+    let tcp = if endpoint.transport() == MoonTransport::Tcp {
+        Some(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                moon_paths::connect(host, binding, address),
+            )
+            .await
+            .map_err(|_| PeerSpeedTestError::Timeout)?
+            .map_err(|_| PeerSpeedTestError::Unavailable)?,
+        )
+    } else {
+        None
     };
     let target = MoonSpeedTestTarget {
         world,
@@ -123,12 +134,13 @@ async fn measure_moon(
     };
     let result = if let Some(tcp) = tcp {
         streams
-            .speed_test_moon_path(node, target, Some(tcp), options)
+            .speed_test_moon_path_with_progress(node, target, Some(tcp), options, progress)
             .await?
     } else {
         let path = rusttier::ResolvedMoonEndpoint::udp_on_socket(world, root, address, binding)
             .ok_or(PeerSpeedTestError::Unavailable)?;
-        node.moon_speed_test(path, network_id, options).await?
+        node.moon_speed_test_with_progress(path, network_id, options, progress)
+            .await?
     };
     Ok((result.measurement, Some(result.endpoint.address)))
 }
@@ -136,11 +148,8 @@ async fn measure_moon(
 impl Request {
     fn parse(&self) -> Result<(u64, u64, PeerSpeedTestOptions), PeerSpeedTestError> {
         let (peer, network) = parse_target(&self.peer, &self.network)?;
-        let options = PeerSpeedTestOptions {
-            duration_ms: self.seconds.saturating_mul(1000),
-            max_bytes_per_second: RATE,
-            max_bytes_per_direction: RATE.saturating_mul(self.seconds).min(8 * 1024 * 1024),
-        };
+        let options =
+            PeerSpeedTestOptions::default().with_duration_ms(self.seconds.saturating_mul(1000));
         options.validate()?;
         Ok((peer, network, options))
     }
@@ -158,19 +167,25 @@ pub(super) async fn check_support(
                 let (peer, network) = parse_target(&request.peer, &request.network)?;
                 node.peer_speed_test_support(peer, network).await
             };
-            let moon_endpoint = tokio::select! {
+            let result = tokio::select! {
                 biased;
                 changed = requests.changed() => {
                     if changed.is_err() { return; }
                     continue;
                 }
-                result = probe => match result {
-                    Ok(PeerSpeedTestSupport::Confirmed { moon_endpoint }) => Some(moon_endpoint),
-                    _ => None,
-                },
+                result = probe => result,
             };
-            let report = json!({"kind": "support", "token": request.token,
-                "supported": moon_endpoint.is_some(), "moonEndpoint": moon_endpoint.unwrap_or(false)});
+            let report = match result {
+                Ok(PeerSpeedTestSupport::Confirmed { moon_endpoint }) => json!({
+                    "kind": "support", "token": request.token, "supported": true, "moonEndpoint": moon_endpoint
+                }),
+                Ok(PeerSpeedTestSupport::Unconfirmed) => json!({
+                    "kind": "support", "token": request.token, "supported": false
+                }),
+                Err(error) => json!({
+                    "kind": "support", "token": request.token, "supported": false, "error": error_code(error)
+                }),
+            };
             let _ = host.publish_peer_speed(&report.to_string());
         }
         if requests.changed().await.is_err() {
@@ -202,9 +217,28 @@ fn encode_measurement(
         "downloadMbps": report.download.bits_per_second() / 1_000_000.0,
         "uploadDurationMs": report.upload.duration.as_secs_f64() * 1000.0,
         "downloadDurationMs": report.download.duration.as_secs_f64() * 1000.0,
-        "limitMbps": f64::from(RATE) * 8.0 / 1_000_000.0,
+        "limitMbps": f64::from(PeerSpeedTestOptions::default().max_bytes_per_second) * 8.0 / 1_000_000.0,
         "latencyMs": report.rtt.as_secs_f64() * 1000.0,
         "address": address.map(|address| address.to_string()),
+    })
+}
+
+fn encode_progress(token: &str, progress: PeerSpeedTestProgress) -> Value {
+    let phase = match progress.phase {
+        PeerSpeedTestPhase::Latency => "latency",
+        PeerSpeedTestPhase::Upload => "upload",
+        PeerSpeedTestPhase::Download => "download",
+    };
+    json!({
+        "kind": "progress",
+        "token": token,
+        "phase": phase,
+        "elapsedMs": progress.elapsed.as_millis() as u64,
+        "mbps": progress.bits_per_second.map(|value| value / 1_000_000.0),
+        "latencyMs": progress.rtt.map(|rtt| rtt.as_secs_f64() * 1000.0),
+        "jitterMs": progress.jitter.map(|rtt| rtt.as_secs_f64() * 1000.0),
+        "loadedLatencyMs": progress.loaded_rtt.map(|rtt| rtt.as_secs_f64() * 1000.0),
+        "limitMbps": f64::from(PeerSpeedTestOptions::default().max_bytes_per_second) * 8.0 / 1_000_000.0,
     })
 }
 
@@ -215,33 +249,41 @@ pub(super) async fn run(
     mut bindings: watch::Receiver<Arc<Binding>>,
     mut requests: watch::Receiver<String>,
 ) {
-    loop {
+    'request: loop {
         let request = serde_json::from_str::<Request>(&requests.borrow_and_update());
         if let Ok(request) = request {
             let binding = bindings.borrow_and_update().id();
+            let (progress, mut samples) = mpsc::channel(16);
             let measure = async {
                 let options = request.parse().map_err(error_code)?;
                 if let Some(moon) = &request.moon {
-                    measure_moon(host, node, streams, binding, moon, options)
+                    measure_moon(host, node, streams, binding, moon, options, Some(progress))
                         .await
                         .map_err(error_code)
                 } else {
                     let (peer, network, options) = options;
-                    node.peer_speed_test(peer, network, options)
+                    node.peer_speed_test_with_progress(peer, network, options, Some(progress))
                         .await
                         .map(|report| (report, None))
                         .map_err(error_code)
                 }
             };
-            let result = tokio::select! {
-                biased;
-                changed = requests.changed() => {
-                    if changed.is_err() { return; }
-                    // Dropping the test future cancels the session in the SDK.
-                    continue;
+            tokio::pin!(measure);
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    changed = requests.changed() => {
+                        if changed.is_err() { return; }
+                        // Dropping the test future cancels the session in the SDK.
+                        continue 'request;
+                    }
+                    _ = bindings.changed(), if request.moon.is_some() => break Err("network-changed"),
+                    Some(sample) = samples.recv() => {
+                        let encoded = encode_progress(&request.token, sample);
+                        let _ = host.publish_peer_speed(&encoded.to_string());
+                    }
+                    result = &mut measure => break result,
                 }
-                _ = bindings.changed(), if request.moon.is_some() => Err("network-changed"),
-                result = measure => result,
             };
             let encoded = match result {
                 Ok((report, address)) => encode_measurement(&request.token, report, address),
@@ -273,7 +315,8 @@ mod tests {
         assert_eq!(peer, 0xaabbccddee);
         assert_eq!(network, 0xaabbccddee000001);
         assert_eq!(options.duration_ms, 4_000);
-        assert_eq!(options.max_bytes_per_direction, 8 * 1024 * 1024);
+        assert_eq!(options.max_bytes_per_second, 512 * 1024);
+        assert_eq!(options.max_bytes_per_direction, 2 * 1024 * 1024);
         request.seconds = 0;
         assert!(matches!(
             request.parse(),
@@ -298,6 +341,29 @@ mod tests {
         assert_eq!(addresses, [first, second]);
         prioritize_observed(&mut addresses, Some("[2001:db8::2]:9993"));
         assert_eq!(addresses, [second, first]);
+    }
+
+    #[test]
+    fn progress_is_separate_from_the_final_result_and_contains_measured_values() {
+        let value = encode_progress(
+            "run",
+            PeerSpeedTestProgress {
+                phase: PeerSpeedTestPhase::Download,
+                elapsed: Duration::from_millis(125),
+                bits_per_second: Some(1_500_000.0),
+                rtt: Some(Duration::from_micros(375)),
+                loaded_rtt: Some(Duration::from_micros(830)),
+                jitter: None,
+            },
+        );
+        assert_eq!(value["kind"], "progress");
+        assert_eq!(value["token"], "run");
+        assert_eq!(value["phase"], "download");
+        assert_eq!(value["elapsedMs"], 125);
+        assert_eq!(value["mbps"].as_f64(), Some(1.5));
+        assert_eq!(value["latencyMs"].as_f64(), Some(0.375));
+        assert_eq!(value["loadedLatencyMs"].as_f64(), Some(0.83));
+        assert!(value.get("uploadMbps").is_none());
     }
 
     #[test]

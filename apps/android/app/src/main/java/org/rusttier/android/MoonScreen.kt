@@ -329,7 +329,7 @@ private fun MoonDetail(
                             Text(stringResource(R.string.moon_test_endpoint))
                         }
                         Button(onClick = { speedEndpoint = endpoint.selectionKey },
-                            enabled = verifiedRoot != null) {
+                            enabled = verifiedRoot != null || rootSupport?.canAttempt(moon = true) == true) {
                             Text(stringResource(R.string.peer_speed_test))
                         }
                         if (verifiedRoot == null && rootTargets.isNotEmpty()) {
@@ -339,7 +339,8 @@ private fun MoonDetail(
                         }
                     }
                     if (sessionActive && selectedSpeedEndpoint == null) {
-                        SpeedSupportStatus(checkingRoot, rootSupport, moon = true)
+                        SpeedSupportStatus(checkingRoot, rootSupport, moon = true,
+                            missingNetwork = R.string.moon_speed_network_missing)
                     }
                 }
                 if (!sessionActive) Text(stringResource(R.string.moon_probe_requires_vpn), color = colors.onSurfaceVariant)
@@ -455,7 +456,8 @@ private fun MoonSpeedPicker(
                         }
                     }
                 }
-                if (selectedEndpoint != null) SpeedSupportStatus(target, support, moon = true)
+                if (selectedEndpoint != null) SpeedSupportStatus(target, support, moon = true,
+                    missingNetwork = R.string.moon_speed_network_missing)
             }
         },
         confirmButton = {

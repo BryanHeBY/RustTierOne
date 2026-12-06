@@ -1,0 +1,19 @@
+<resources>
+    <string name="peer_speed_phase_latency">Measuring latency</string>
+    <string name="peer_speed_latency_pending">Round-trip latency —</string>
+    <string name="peer_speed_live_history">Speed over time</string>
+    <string name="peer_speed_live_upload_note">Live upload shows local send rate; the result uses peer receipt.</string>
+    <string name="peer_speed_unit_mbps">Mbps</string>
+    <string name="peer_speed_edit_options">Test options</string>
+    <string name="peer_speed_handshake_rtt">Handshake latency %1$.1f ms</string>
+    <string name="peer_speed_graph_description">Speed chart, %1$d measured samples</string>
+    <string name="peer_speed_loaded_rtt">Latest latency under load %1$.1f ms</string>
+    <string name="peer_speed_loaded_rtt_pending">Latest latency under load —</string>
+    <string name="peer_speed_live_cap">Configured test cap: %1$.2f Mbps</string>
+    <string name="peer_speed_ready">Ready to test</string>
+    <string name="peer_speed_complete">Test complete</string>
+    <string name="peer_speed_metric_latency">Latency</string>
+    <string name="peer_speed_metric_jitter">Jitter</string>
+    <string name="peer_speed_ms_value">%1$.1f ms</string>
+    <string name="peer_speed_phase_progress">%1$s progress</string>
+</resources>

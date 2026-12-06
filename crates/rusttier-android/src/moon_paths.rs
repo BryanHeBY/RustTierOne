@@ -28,7 +28,6 @@ const DNS_STALE: Duration = Duration::from_secs(60);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
 const PATH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ENDPOINTS: usize = 32;
-const ADDRESSES_PER_FAMILY: usize = 4;
 
 #[derive(Deserialize)]
 struct Preference {
@@ -95,24 +94,11 @@ pub(super) async fn resolve_addresses(
     let addresses = tokio::task::spawn_blocking(move || host.resolve_moon(&name, binding))
         .await
         .map_err(io::Error::other)??;
-    let addresses = addresses
-        .into_iter()
-        .map(|address| SocketAddr::new(address, endpoint.port()))
-        .filter(|address| MoonEndpoint::accepts_address(*address))
-        .collect::<BTreeSet<_>>();
-    Ok(addresses
-        .iter()
-        .copied()
-        .filter(SocketAddr::is_ipv4)
-        .take(ADDRESSES_PER_FAMILY)
-        .chain(
-            addresses
-                .iter()
-                .copied()
-                .filter(SocketAddr::is_ipv6)
-                .take(ADDRESSES_PER_FAMILY),
-        )
-        .collect())
+    Ok(MoonEndpoint::diagnostic_addresses(
+        addresses
+            .into_iter()
+            .map(|address| SocketAddr::new(address, endpoint.port())),
+    ))
 }
 
 pub(super) async fn connect(
