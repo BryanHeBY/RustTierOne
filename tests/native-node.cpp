@@ -486,6 +486,18 @@ void controllerCredentialUpdatesInvalidateOlderFrameDecisions()
 	ZT_Node_delete(raw);
 }
 
+void checkPendingMoonHelloTrailer(const ZeroTier::Packet &packet, unsigned int offset, unsigned int count)
+{
+	if (count) {
+		assert(packet.at<uint32_t>(offset) == ZT_RUSTTIER_MOON_ATTACHMENT_MAGIC);
+		offset += sizeof(uint32_t);
+		for (unsigned int i = 0; i < count; ++i) {
+			assert(packet[offset++] == 0);
+		}
+	}
+	assert(offset == packet.size());
+}
+
 void directHelloStaysWithinTheMtuAndRotatesMoonAnnouncements()
 {
 	using namespace ZeroTier;
@@ -528,7 +540,7 @@ void directHelloStaysWithinTheMtuAndRotatesMoonAnnouncements()
 					observed.insert(packet.at<uint64_t>(offset));
 					offset += 2 * sizeof(uint64_t);
 				}
-				assert(offset == packet.size());
+				checkPendingMoonHelloTrailer(packet, offset, count);
 				if (!encrypted && hello == 0) {
 					assert(count == 0);
 					for (uint64_t moon = 1; moon <= 24; ++moon) {
@@ -607,7 +619,7 @@ void helloPagingCoversEachPathAndUsesTheBondBudget()
 				observed.insert(packet.at<uint64_t>(offset));
 				offset += 2 * sizeof(uint64_t);
 			}
-			assert(offset == packet.size());
+			checkPendingMoonHelloTrailer(packet, offset, count);
 		};
 		std::set<uint64_t> v4, v6;
 		for (unsigned int i = 0; i < 12; ++i) {

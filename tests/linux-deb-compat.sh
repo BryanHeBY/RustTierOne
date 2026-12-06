@@ -114,7 +114,7 @@ UNIT
 for image do
     printf 'Testing %s\n' "$image"
     root="$work/root"
-    mkdir "$root"
+    sudo -n install -d -m 0755 -o root -g root "$root"
     container=$(docker create --pull=always "$image")
     docker export "$container" | sudo -n tar --numeric-owner -xf - -C "$root"
     docker rm "$container" >/dev/null

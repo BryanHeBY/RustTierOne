@@ -220,7 +220,7 @@ class World {
 				b.append(static_cast<uint32_t>(ZT_RUSTTIER_MOON_ATTACHMENT_MAGIC));
 				b.append(_attachmentKey.data, sizeof(_attachmentKey.data));
 				b.append(_attachmentSignature.data, sizeof(_attachmentSignature.data));
-				b.append(_moonEndpoints.data(), _moonEndpoints.size());
+				b.append(_moonEndpoints.data(), static_cast<unsigned int>(_moonEndpoints.size()));
 			}
 		}
 
