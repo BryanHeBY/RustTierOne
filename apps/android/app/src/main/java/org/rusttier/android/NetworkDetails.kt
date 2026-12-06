@@ -108,9 +108,10 @@ internal fun NetworkDetails(
             }
             state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             state.nodeId?.let { id ->
+                val clipboardLabel = stringResource(R.string.node_id)
                 TextButton(onClick = {
                     context.getSystemService(ClipboardManager::class.java)
-                        .setPrimaryClip(ClipData.newPlainText(context.getString(R.string.node_id), id))
+                        .setPrimaryClip(ClipData.newPlainText(clipboardLabel, id))
                 }) { Text(stringResource(R.string.copy_node_id)) }
             }
             if (state.status == "AUTHENTICATION_REQUIRED") {

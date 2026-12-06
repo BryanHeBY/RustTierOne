@@ -567,6 +567,7 @@ private fun Peers(
 @Composable
 private fun Diagnostics(connection: ConnectionState, modifier: Modifier) {
     val context = LocalContext.current
+    val clipboardLabel = stringResource(R.string.diagnostics)
     val colors = MaterialTheme.colorScheme
     LazyColumn(
         modifier.fillMaxSize(),
@@ -606,7 +607,7 @@ private fun Diagnostics(connection: ConnectionState, modifier: Modifier) {
                     .put("peerCount", connection.peers.size.takeIf { connection.peersObserved })
                     .toString(2)
                 context.getSystemService(ClipboardManager::class.java)
-                    .setPrimaryClip(ClipData.newPlainText(context.getString(R.string.diagnostics), report))
+                    .setPrimaryClip(ClipData.newPlainText(clipboardLabel, report))
             }) { Text(stringResource(R.string.copy_diagnostics)) }
         }
     }
