@@ -16,7 +16,6 @@ use crate::management::{
     SpeedTestDestination, SpeedTrace,
 };
 
-const RATE_LIMIT: u32 = 524_288;
 const DURATIONS: [u32; 3] = [2, 5, 10];
 
 pub(super) fn authorized_for_speed_test(network: &Network) -> bool {
@@ -194,6 +193,20 @@ impl DesktopView {
                     }))) => Some(report),
                     _ => None,
                 };
+                let rate_scale = display_rate_scale(
+                    trace
+                        .download
+                        .iter()
+                        .chain(&trace.upload)
+                        .map(|sample| sample.bits_per_second)
+                        .chain(
+                            report
+                                .into_iter()
+                                .flat_map(|report| [&report.download, &report.upload])
+                                .filter_map(|result| result.as_ref())
+                                .map(|result| result.bits_per_second),
+                        ),
+                );
                 let theme = cx.theme();
                 let options = PeerSpeedTestRequest {
                     network_id: current.network.clone(),
@@ -256,6 +269,7 @@ impl DesktopView {
                                         report.is_some_and(|r| r.download.is_some()),
                                     ),
                                     color: download_color(cx),
+                                    rate_scale,
                                 },
                                 cx,
                             ))
@@ -271,11 +285,12 @@ impl DesktopView {
                                         report.is_some_and(|r| r.upload.is_some()),
                                     ),
                                     color: theme.muted_foreground,
+                                    rate_scale,
                                 },
                                 cx,
                             )),
                     )
-                    .child(speed_chart(view, trace, duration_ms, cx))
+                    .child(speed_chart(view, trace, duration_ms, rate_scale, cx))
                     .child(
                         div()
                             .text_sm()
@@ -469,16 +484,6 @@ impl DesktopView {
                                     })
                             })),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "{} {:.2} Mbit/s",
-                                view.local("Application throughput cap", "应用层吞吐上限"),
-                                8. * f64::from(RATE_LIMIT) / 1e6,
-                            )),
-                    )
                     .footer(
                         Button::new("run-peer-speed-test")
                             .primary()
@@ -597,12 +602,28 @@ fn direction_progress(
     (trace.phase_elapsed_ms / f64::from(duration_ms.max(1))).clamp(0., 1.) as f32
 }
 
+// A shared display scale, not a traffic cap: both gauges and the trace use
+// rounded steps so the scale only changes when the run crosses one.
+fn display_rate_scale(samples: impl IntoIterator<Item = f64>) -> f64 {
+    let peak = samples
+        .into_iter()
+        .filter(|rate| rate.is_finite())
+        .fold(1_000_000., f64::max);
+    let decade = 10_f64.powf(peak.log10().floor());
+    [1., 2., 5., 10.]
+        .into_iter()
+        .map(|step| step * decade)
+        .find(|maximum| *maximum >= peak && maximum.is_finite())
+        .unwrap_or(peak)
+}
+
 struct GaugeReading<'a> {
     title: &'static str,
     transfer: Option<&'a PeerSpeedTestTransfer>,
     sample: Option<&'a RateSample>,
     progress: f32,
     color: Hsla,
+    rate_scale: f64,
 }
 
 fn gauge(reading: GaugeReading<'_>, cx: &App) -> Div {
@@ -612,13 +633,14 @@ fn gauge(reading: GaugeReading<'_>, cx: &App) -> Div {
         sample,
         progress,
         color,
+        rate_scale,
     } = reading;
     let theme = cx.theme();
     let track = theme.border;
     let rate = transfer
         .map(|value| value.bits_per_second)
         .or_else(|| sample.map(|sample| sample.bits_per_second));
-    let fraction = rate.map_or(0., |value| value / (8. * f64::from(RATE_LIMIT)));
+    let fraction = rate.map_or(0., |value| value / rate_scale);
     let value = rate.map_or_else(|| "—".to_owned(), |value| format!("{:.2}", value / 1e6));
     div()
         .flex_1()
@@ -693,16 +715,17 @@ fn gauge(reading: GaugeReading<'_>, cx: &App) -> Div {
         )
 }
 
-fn speed_chart(view: &DesktopView, trace: &SpeedTrace, duration_ms: u32, cx: &App) -> Div {
+fn speed_chart(
+    view: &DesktopView,
+    trace: &SpeedTrace,
+    duration_ms: u32,
+    vertical_max: f64,
+    cx: &App,
+) -> Div {
     let theme = cx.theme();
     let (upload_color, download_color) = (theme.muted_foreground, download_color(cx));
     let upload = trace.upload.clone();
     let download = trace.download.clone();
-    let rate_limit = 8. * f64::from(RATE_LIMIT);
-    let vertical_max = upload
-        .iter()
-        .chain(&download)
-        .fold(rate_limit, |max, sample| max.max(sample.bits_per_second));
     let horizontal_max = upload
         .back()
         .iter()
@@ -816,7 +839,15 @@ fn speed_arc(
 
 #[cfg(test)]
 mod tests {
-    use super::{PeerSpeedTestPhase, SpeedTrace, direction_progress};
+    use super::{PeerSpeedTestPhase, SpeedTrace, direction_progress, display_rate_scale};
+
+    #[test]
+    fn scale_treats_fast_transfers_as_measurements_not_a_fixed_throughput_ceiling() {
+        assert_eq!(display_rate_scale([]), 1_000_000.);
+        assert_eq!(display_rate_scale([f64::NAN, f64::INFINITY]), 1_000_000.);
+        assert_eq!(display_rate_scale([4_194_304., 298_000_000.]), 500_000_000.);
+        assert_eq!(display_rate_scale([0., 10_000_000.]), 10_000_000.);
+    }
 
     #[test]
     fn both_directions_keep_their_own_progress_in_either_wire_order() {
