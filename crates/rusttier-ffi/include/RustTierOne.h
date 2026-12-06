@@ -391,7 +391,10 @@ RT_API RT_ResultCode RT_CALL RT_Runtime_free(RT_Runtime *runtime);
 
 /* The host first protects, binds and makes the socket available exclusively
  * for SDK packet I/O. The SDK duplicates it, enables nonblocking mode and
- * retires the previous binding. Pass fd -1 to publish an offline generation.
+ * retires the previous binding. The nonblocking flag is shared with the
+ * caller's descriptor. Malformed arguments are rejected before changing it;
+ * later I/O/teardown failures may leave the descriptor nonblocking or the
+ * generation installed. Pass fd -1 to publish an offline generation.
  * Generations must increase and be less than RT_FIRST_MOON_STREAM_SOCKET.
  * Endpoints describe the new socket's local port. An empty list uses getsockname. */
 RT_API RT_ResultCode RT_CALL RT_Runtime_updateUdp(const RT_Runtime *runtime, int32_t fd, uint64_t generation,

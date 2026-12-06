@@ -30,7 +30,7 @@ use crate::types::{
     STATE_ERROR, error_code,
 };
 use crate::{boundary, read_array};
-use underlay::{Binding, Underlay};
+use underlay::{Binding, PendingUdp, Underlay};
 
 const WOULD_BLOCK: RtResult = -12;
 const PORT_CLOSED: RtResult = -13;
@@ -201,17 +201,15 @@ unsafe extern "C" fn RT_Runtime_updateUdp(
             if generation <= host.binding.borrow().generation {
                 return Err(STALE_GENERATION);
             }
-            let next = if fd == -1 {
-                Binding::offline(generation)
-            } else {
-                let _enter = host.executor.enter();
-                Binding::from_udp_fd(generation, fd).map_err(io_status)?
-            };
             let mut endpoints: Vec<_> = read_array(endpoints, count)?
                 .iter()
                 .map(|endpoint| endpoint.socket())
                 .collect::<Result<_, _>>()?;
-            if let Some(local) = next.local_address().map_err(io_status)? {
+            let next = if fd == -1 {
+                Binding::offline(generation)
+            } else {
+                let pending = PendingUdp::from_fd(fd).map_err(io_status)?;
+                let local = pending.local;
                 if endpoints.is_empty() {
                     endpoints.push(local);
                 }
@@ -221,7 +219,9 @@ unsafe extern "C" fn RT_Runtime_updateUdp(
                 {
                     return Err(INVALID_ARGUMENT);
                 }
-            }
+                let _enter = host.executor.enter();
+                pending.register(generation).map_err(io_status)?
+            };
             // Withdraw the previous network's DNS answers before making the new socket usable.
             host.executor
                 .block_on(host.node.replace_moon_endpoints(Vec::new()))

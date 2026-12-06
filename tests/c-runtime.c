@@ -4,6 +4,7 @@
 #include "RustTierOne.h"
 #include <arpa/inet.h>
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,7 +157,22 @@ int main(void)
 	RT_MoonProbe moon_probe;
 	assert(RT_Runtime_probeMoonEndpointAtGeneration(runtime, 1, SEED, SEED, &candidate.remote, -1, 10, &moon_probe) ==
 		   RT_ERROR_STALE_GENERATION);
+	const int flags = fcntl(fd, F_GETFL);
+	assert(flags >= 0 && (flags & O_NONBLOCK) == 0);
+	struct sockaddr_in bound = {0};
+	socklen_t bound_len = sizeof(bound);
+	assert(getsockname(fd, (struct sockaddr *)&bound, &bound_len) == 0);
+	const RT_Endpoint wrong_port = {
+		.family = RT_FAMILY_IPV4,
+		.port = ntohs(bound.sin_port) == 1 ? 2 : 1,
+		.address = {127, 0, 0, 1},
+	};
+	assert(RT_Runtime_updateUdp(runtime, fd, 2, &wrong_port, 1) == RT_ERROR_INVALID_ARGUMENT);
+	assert(fcntl(fd, F_GETFL) == flags);
+	assert(RT_Runtime_updateUdp(runtime, fd, 2, NULL, 1) == RT_ERROR_INVALID_ARGUMENT);
+	assert(fcntl(fd, F_GETFL) == flags);
 	int64_t stream = 0;
+	assert((fcntl(fd, F_GETFL) & O_NONBLOCK) != 0);
 	const RT_MoonSpeedTestTarget old_path = {
 		.generation = 1,
 		.world = SEED,

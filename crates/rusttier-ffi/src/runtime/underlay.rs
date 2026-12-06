@@ -17,6 +17,13 @@ pub(super) struct Binding {
     dual_stack: bool,
 }
 
+/// A validated host socket which has not had its shared flags changed yet.
+pub(super) struct PendingUdp {
+    socket: std::net::UdpSocket,
+    pub(super) local: SocketAddr,
+    dual_stack: bool,
+}
+
 impl Binding {
     pub(super) fn offline(generation: i64) -> Self {
         Self {
@@ -25,9 +32,14 @@ impl Binding {
             dual_stack: false,
         }
     }
+    pub(super) fn local_address(&self) -> io::Result<Option<SocketAddr>> {
+        self.socket.as_ref().map(UdpSocket::local_addr).transpose()
+    }
+}
 
+impl PendingUdp {
     /// The host guarantees the descriptor is live and remains open during this call.
-    pub(super) unsafe fn from_udp_fd(generation: i64, fd: RawFd) -> io::Result<Self> {
+    pub(super) unsafe fn from_fd(fd: RawFd) -> io::Result<Self> {
         // SAFETY: The host has lent us a live descriptor for duplication.
         let fd = unsafe { duplicate(fd, Type::DGRAM, Protocol::UDP) }?;
         let socket = std::net::UdpSocket::from(fd);
@@ -36,16 +48,20 @@ impl Binding {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let dual_stack = local.is_ipv6() && !SockRef::from(&socket).only_v6()?;
-        socket.set_nonblocking(true)?;
         Ok(Self {
-            generation,
-            socket: Some(UdpSocket::from_std(socket)?),
+            socket,
+            local,
             dual_stack,
         })
     }
 
-    pub(super) fn local_address(&self) -> io::Result<Option<SocketAddr>> {
-        self.socket.as_ref().map(UdpSocket::local_addr).transpose()
+    pub(super) fn register(self, generation: i64) -> io::Result<Binding> {
+        self.socket.set_nonblocking(true)?;
+        Ok(Binding {
+            generation,
+            socket: Some(UdpSocket::from_std(self.socket)?),
+            dual_stack: self.dual_stack,
+        })
     }
 }
 
@@ -146,8 +162,14 @@ mod tests {
         let new = open();
         let peer = open();
         // SAFETY: These descriptors remain open for their respective duplicates.
-        let first = unsafe { Binding::from_udp_fd(1, old.as_raw_fd()) }.unwrap();
-        let second = unsafe { Binding::from_udp_fd(2, new.as_raw_fd()) }.unwrap();
+        let first = unsafe { PendingUdp::from_fd(old.as_raw_fd()) }
+            .unwrap()
+            .register(1)
+            .unwrap();
+        let second = unsafe { PendingUdp::from_fd(new.as_raw_fd()) }
+            .unwrap()
+            .register(2)
+            .unwrap();
         let (binding, receiver) = watch::channel(Arc::new(first));
         let transport = Underlay(receiver);
         let queued_diagnostic = transport.send_direct(OutgoingPacket {
