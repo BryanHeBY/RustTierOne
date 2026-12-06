@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rusttier::{
     MoonEndpoint, MoonSpeedTestTarget, MoonTcpStreams, MoonTransport, NodeHandle,
-    PeerSpeedTestError, PeerSpeedTestOptions, PeerSpeedTestResult,
+    PeerSpeedTestError, PeerSpeedTestOptions, PeerSpeedTestResult, PeerSpeedTestSupport,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,6 +33,21 @@ struct MoonRequest {
     world: String,
     endpoint: String,
     observed_address: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SupportRequest {
+    token: String,
+    peer: String,
+    network: String,
+}
+
+fn parse_target(peer: &str, network: &str) -> Result<(u64, u64), PeerSpeedTestError> {
+    let invalid = |_| PeerSpeedTestError::InvalidOptions;
+    Ok((
+        hex_id(peer, 10).map_err(invalid)?,
+        hex_id(network, 16).map_err(invalid)?,
+    ))
 }
 
 fn prioritize_observed(addresses: &mut [SocketAddr], observed: Option<&str>) {
@@ -120,9 +135,7 @@ async fn measure_moon(
 
 impl Request {
     fn parse(&self) -> Result<(u64, u64, PeerSpeedTestOptions), PeerSpeedTestError> {
-        let invalid = |_| PeerSpeedTestError::InvalidOptions;
-        let peer = hex_id(&self.peer, 10).map_err(invalid)?;
-        let network = hex_id(&self.network, 16).map_err(invalid)?;
+        let (peer, network) = parse_target(&self.peer, &self.network)?;
         let options = PeerSpeedTestOptions {
             duration_ms: self.seconds.saturating_mul(1000),
             max_bytes_per_second: RATE,
@@ -130,6 +143,39 @@ impl Request {
         };
         options.validate()?;
         Ok((peer, network, options))
+    }
+}
+
+pub(super) async fn check_support(
+    host: &Host,
+    node: &NodeHandle,
+    mut requests: watch::Receiver<String>,
+) {
+    loop {
+        let request = serde_json::from_str::<SupportRequest>(&requests.borrow_and_update());
+        if let Ok(request) = request {
+            let probe = async {
+                let (peer, network) = parse_target(&request.peer, &request.network)?;
+                node.peer_speed_test_support(peer, network).await
+            };
+            let moon_endpoint = tokio::select! {
+                biased;
+                changed = requests.changed() => {
+                    if changed.is_err() { return; }
+                    continue;
+                }
+                result = probe => match result {
+                    Ok(PeerSpeedTestSupport::Confirmed { moon_endpoint }) => Some(moon_endpoint),
+                    _ => None,
+                },
+            };
+            let report = json!({"kind": "support", "token": request.token,
+                "supported": moon_endpoint.is_some(), "moonEndpoint": moon_endpoint.unwrap_or(false)});
+            let _ = host.publish_peer_speed(&report.to_string());
+        }
+        if requests.changed().await.is_err() {
+            return;
+        }
     }
 }
 

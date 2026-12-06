@@ -6,7 +6,7 @@ Use **Settings → Node display name** to share a name with authenticated RustTi
 
 When a controller-certified peer address is known, the peer card shows the first address with an ellipsis if there are more. Tap the address chip to view all known addresses grouped by network ID.
 
-Use **Deep speed test** to select a shared authorized network and measure download, upload, and round-trip latency. The peer card measures the current peer path. The Moon details let you choose a specific UDP or TCP endpoint. The Moon test stops if Android changes the physical network during the measurement.
+Use **Check support** to verify that a peer supports speed testing on the selected shared authorized network. The handshake sends no measurement traffic. If the peer does not confirm, you can check again. **Deep speed test** reports download, upload, and round-trip latency over the current peer path. Moon details also let you choose a specific UDP or TCP endpoint when the root confirms endpoint test support. The Moon test stops if Android changes the physical network during the measurement.
 
 Android asks for VPN permission on first connect. On Android 13 and later it also offers optional notification permission for the foreground notification and its disconnect action. You can always disconnect in the app. Network profiles and the Rust node's identity are saved in app-private storage.
 

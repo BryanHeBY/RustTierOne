@@ -250,8 +250,15 @@ private fun MoonDetail(
     val selectedSpeedEndpoint = endpoints.firstOrNull { it.selectionKey == speedEndpoint }
     fun networksFor(row: MoonEndpointRow): List<ConnectionState> =
         connection.peers.firstOrNull { it.id == row.root }?.let { speedNetworks(it, connection) }.orEmpty()
+    val capabilities by PeerSpeedCapabilities.view.collectAsState()
+    val rootTargets = endpoint?.let { row ->
+        networksFor(row).mapNotNull { network -> network.profileId?.let { SpeedSupportTarget(row.root, it) } }
+    }.orEmpty()
+    val verifiedRoot = rootTargets.firstOrNull { capabilities[it]?.supports(moon = true) == true }
+    val checkingRoot = (verifiedRoot ?: rootTargets.firstOrNull()).takeUnless { selectedSpeedEndpoint != null }
+    val rootSupport = observeSpeedSupport(checkingRoot)
     if (choosingSpeedEndpoint && endpoint == null) {
-        MoonSpeedPicker(endpoints, canTest = { networksFor(it).isNotEmpty() },
+        MoonSpeedPicker(endpoints, networksFor = ::networksFor,
             dismiss = { choosingSpeedEndpoint = false }) {
             choosingSpeedEndpoint = false
             speedEndpoint = it.selectionKey
@@ -321,9 +328,17 @@ private fun MoonDetail(
                             Text(stringResource(R.string.moon_test_endpoint))
                         }
                         Button(onClick = { speedEndpoint = endpoint.selectionKey },
-                            enabled = networksFor(endpoint).isNotEmpty()) {
+                            enabled = verifiedRoot != null) {
                             Text(stringResource(R.string.peer_speed_test))
                         }
+                        if (verifiedRoot == null && rootTargets.isNotEmpty()) {
+                            OutlinedButton(onClick = { speedEndpoint = endpoint.selectionKey }) {
+                                Text(stringResource(R.string.peer_speed_support_check))
+                            }
+                        }
+                    }
+                    if (sessionActive && selectedSpeedEndpoint == null) {
+                        SpeedSupportStatus(checkingRoot, rootSupport, moon = true)
                     }
                 }
                 if (!sessionActive) Text(stringResource(R.string.moon_probe_requires_vpn), color = colors.onSurfaceVariant)
@@ -398,13 +413,19 @@ private val MoonEndpointRow.selectionKey get() = "$root/$url"
 
 @Composable
 private fun MoonSpeedPicker(
-    endpoints: List<MoonEndpointRow>, canTest: (MoonEndpointRow) -> Boolean,
+    endpoints: List<MoonEndpointRow>, networksFor: (MoonEndpointRow) -> List<ConnectionState>,
     dismiss: () -> Unit, open: (MoonEndpointRow) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val selectedLabel = stringResource(R.string.moon_speed_endpoint_selected)
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     val selectedEndpoint = endpoints.firstOrNull { it.selectionKey == selected }
+    val targets = selectedEndpoint?.let { endpoint ->
+        networksFor(endpoint).mapNotNull { network -> network.profileId?.let { SpeedSupportTarget(endpoint.root, it) } }
+    }.orEmpty()
+    val capabilities by PeerSpeedCapabilities.view.collectAsState()
+    val target = targets.firstOrNull { capabilities[it]?.supports(moon = true) == true } ?: targets.firstOrNull()
+    val support = observeSpeedSupport(target)
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text(stringResource(R.string.peer_speed_test)) },
@@ -430,13 +451,11 @@ private fun MoonSpeedPicker(
                         }
                     }
                 }
-                if (selectedEndpoint != null && !canTest(selectedEndpoint)) {
-                    Text(stringResource(R.string.peer_speed_no_authorization), color = colors.onSurfaceVariant)
-                }
+                if (selectedEndpoint != null) SpeedSupportStatus(target, support, moon = true)
             }
         },
         confirmButton = {
-            Button(onClick = { selectedEndpoint?.let(open) }, enabled = selectedEndpoint?.let(canTest) == true) {
+            Button(onClick = { selectedEndpoint?.let(open) }, enabled = targets.isNotEmpty()) {
                 Text(stringResource(R.string.moon_speed_configure))
             }
         },

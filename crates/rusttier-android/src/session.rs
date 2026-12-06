@@ -274,6 +274,7 @@ pub(super) struct Signals {
     pub(super) moon_preferences: watch::Receiver<String>,
     pub(super) moon_probe: watch::Receiver<String>,
     pub(super) peer_speed: watch::Receiver<String>,
+    pub(super) peer_speed_support: watch::Receiver<String>,
     pub(super) names: watch::Receiver<String>,
     pub(super) profiles: watch::Receiver<String>,
 }
@@ -287,6 +288,7 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
         moon_preferences,
         moon_probe,
         peer_speed,
+        peer_speed_support,
         names,
         profiles,
     } = signals;
@@ -340,6 +342,7 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
             () = super::moons::manage(&host, &node, moon_edits, moon_observation) => Ok(()),
             () = super::moons::probe_requests(&host, &node, &moon_streams, bindings.clone(), moon_probe) => Ok(()),
             () = super::peer_speed::run(&host, &node, &moon_streams, bindings.clone(), peer_speed) => Ok(()),
+            () = super::peer_speed::check_support(&host, &node, peer_speed_support) => Ok(()),
             result = super::moon_paths::run(host.clone(), &node, &moon_streams, bindings, moon_preferences, active_streams.clone()) =>
                 result.map_err(Into::into),
             result = super::names::apply_updates(&node, names) => result,

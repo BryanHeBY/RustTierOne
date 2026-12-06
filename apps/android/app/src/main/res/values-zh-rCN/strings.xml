@@ -128,7 +128,12 @@
     <string name="peer_speed_network">共享网络</string>
     <string name="peer_speed_duration">每个方向的设定时长</string>
     <string name="peer_speed_seconds">%1$d 秒</string>
-    <string name="peer_speed_support_unknown">开始测速后，将通过握手确认对端是否支持测速。</string>
+    <string name="peer_speed_support_unknown">测速前需通过握手确认对端是否支持。</string>
+    <string name="peer_speed_support_check">检查支持情况</string>
+    <string name="peer_speed_support_retry">重新检查</string>
+    <string name="peer_speed_support_checking">正在确认是否支持测速…</string>
+    <string name="peer_speed_support_confirmed">已确认支持测速。</string>
+    <string name="peer_speed_support_unconfirmed">对端未确认是否支持测速。</string>
     <string name="peer_speed_running">正在握手和测速…</string>
     <string name="peer_speed_unavailable">对端未响应 RustTier 测速请求。</string>
     <string name="peer_speed_no_authorization">两个节点需要同属一个已授权网络。</string>
@@ -144,6 +149,7 @@
     <string name="moon_speed_endpoint_selected">已选端点</string>
     <string name="moon_speed_configure">配置测速</string>
     <string name="moon_speed_exact_path">仅测量所选 Moon 端点。</string>
+    <string name="moon_speed_support_missing">此根节点不支持指定端点测速。</string>
     <string name="moon_speed_network_changed">底层网络已切换，请在新连接上重新测速。</string>
     <string name="moon_selection_automatic">自动选择</string>
     <string name="moon_selection_preferred">优先</string>

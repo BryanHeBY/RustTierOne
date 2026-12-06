@@ -420,6 +420,7 @@ private fun Peers(
     val context = LocalContext.current
     val names = remember { PeerNames.get(context) }
     val nameSettings by names.view.collectAsState()
+    val speedCapabilities by PeerSpeedCapabilities.view.collectAsState()
     var aliasPeer by rememberSaveable { mutableStateOf<String?>(null) }
     var addressPeer by rememberSaveable { mutableStateOf<String?>(null) }
     var speedPeer by rememberSaveable { mutableStateOf<String?>(null) }
@@ -428,6 +429,10 @@ private fun Peers(
             Text(stringResource(R.string.no_peers), Modifier.padding(vertical = 10.dp), color = colors.onSurfaceVariant)
         }
         items(connection.peers, key = Peer::id) { peer ->
+            val sharedNetworks = speedNetworks(peer, connection)
+            val speedSupported = sharedNetworks.any { entry ->
+                entry.profileId?.let { speedCapabilities[SpeedSupportTarget(peer.id, it)]?.supports(moon = false) } == true
+            }
             val roleTone = when (peer.role.lowercase()) {
                 "planet" -> StatusTone.Planet
                 "moon" -> StatusTone.Moon
@@ -492,7 +497,12 @@ private fun Peers(
                                 }
                             }
                         }
-                        TextButton(onClick = { speedPeer = peer.id }, enabled = speedNetworks(peer, connection).isNotEmpty()) {
+                        if (!speedSupported && sharedNetworks.isNotEmpty()) {
+                            TextButton(onClick = { speedPeer = peer.id }) {
+                                Text(stringResource(R.string.peer_speed_support_check))
+                            }
+                        }
+                        TextButton(onClick = { speedPeer = peer.id }, enabled = speedSupported) {
                             Text(stringResource(R.string.peer_speed_test))
                         }
                     }

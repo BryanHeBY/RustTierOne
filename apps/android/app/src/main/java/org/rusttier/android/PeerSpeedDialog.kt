@@ -68,6 +68,7 @@ internal object PeerSpeedTests {
 
     fun start(target: String, peer: String, network: String, seconds: Int, moon: MoonSpeedPath?) {
         if (state.value?.running == true) return
+        if (!PeerSpeedCapabilities.supports(SpeedSupportTarget(peer, network), moon != null)) return
         val next = PeerSpeedState(target, UUID.randomUUID().toString())
         state.value = next
         val request = JSONObject().put("peer", peer).put("network", network)
@@ -90,6 +91,10 @@ internal object PeerSpeedTests {
 
     fun receive(encoded: String) {
         val value = JSONObject(encoded)
+        if (value.optString("kind") == "support") {
+            PeerSpeedCapabilities.receive(value)
+            return
+        }
         val current = state.value?.takeIf { it.token == value.getString("token") } ?: return
         val error = value.optString("error").ifBlank { null }
         val measurement = if (error == null) SpeedMeasurement(
@@ -116,9 +121,14 @@ internal fun SpeedTestDialog(
     val state = results?.takeIf { it.target == target }
     val running = state?.running == true
     val colors = MaterialTheme.colorScheme
-    var network by rememberSaveable(target) { mutableStateOf(networks.firstOrNull()?.profileId) }
+    val defaultNetwork = networks.firstOrNull { entry ->
+        entry.profileId?.let { PeerSpeedCapabilities.supports(SpeedSupportTarget(peerId, it), moon != null) } == true
+    } ?: networks.firstOrNull()
+    var network by rememberSaveable(target) { mutableStateOf(defaultNetwork?.profileId) }
     var seconds by rememberSaveable(target) { mutableStateOf(2) }
-    val selected = networks.firstOrNull { it.profileId == network } ?: networks.firstOrNull()
+    val selected = networks.firstOrNull { it.profileId == network } ?: defaultNetwork
+    val supportTarget = selected?.profileId?.let { SpeedSupportTarget(peerId, it) }
+    val support = observeSpeedSupport(supportTarget.takeUnless { running })
     DisposableEffect(target) {
         onDispose { PeerSpeedTests.clear(target) }
     }
@@ -152,10 +162,7 @@ internal fun SpeedTestDialog(
                             enabled = !running, label = { Text(stringResource(R.string.peer_speed_seconds, duration)) })
                     }
                 }
-                if (selected != null && !running && state?.measurement == null) {
-                    Text(stringResource(R.string.peer_speed_support_unknown), color = colors.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall)
-                }
+                if (!running) SpeedSupportStatus(supportTarget, support, moon != null)
                 if (running) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
@@ -191,7 +198,7 @@ internal fun SpeedTestDialog(
         },
         confirmButton = {
             Button(onClick = { selected?.profileId?.let { PeerSpeedTests.start(target, peerId, it, seconds, moon) } },
-                enabled = selected != null && results?.running != true) {
+                enabled = support?.supports(moon != null) == true && results?.running != true) {
                 Text(stringResource(R.string.moon_speed_start))
             }
         },

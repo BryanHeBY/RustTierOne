@@ -24,6 +24,7 @@ struct Controls {
     moon_preferences: watch::Sender<String>,
     moon_probe: watch::Sender<String>,
     peer_speed: watch::Sender<String>,
+    peer_speed_support: watch::Sender<String>,
     names: watch::Sender<String>,
     profiles: watch::Sender<String>,
     started: bool,
@@ -206,6 +207,7 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_create(
             moon_preferences: watch::Sender::new("[]".to_owned()),
             moon_probe: watch::Sender::new(String::new()),
             peer_speed: watch::Sender::new(String::new()),
+            peer_speed_support: watch::Sender::new(String::new()),
             names: watch::Sender::new("{}".to_owned()),
             profiles: watch::Sender::new("[]".to_owned()),
             started: false,
@@ -285,6 +287,21 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_testPeerSpeed(
     };
     if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
         controls.peer_speed.send_replace(request.into());
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_checkPeerSpeedSupport(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    id: jlong,
+    request: JString<'_>,
+) {
+    let Ok(request) = env.get_string(&request) else {
+        return;
+    };
+    if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
+        controls.peer_speed_support.send_replace(request.into());
     }
 }
 
@@ -375,6 +392,7 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_run(
             moon_preferences: controls.moon_preferences.subscribe(),
             moon_probe: controls.moon_probe.subscribe(),
             peer_speed: controls.peer_speed.subscribe(),
+            peer_speed_support: controls.peer_speed_support.subscribe(),
             names: controls.names.subscribe(),
             profiles: controls.profiles.subscribe(),
         }

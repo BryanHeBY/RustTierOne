@@ -129,6 +129,11 @@
     <string name="peer_speed_duration">Requested duration per direction</string>
     <string name="peer_speed_seconds">%1$d s</string>
     <string name="peer_speed_support_unknown">The handshake checks whether the peer supports speed testing.</string>
+    <string name="peer_speed_support_check">Check support</string>
+    <string name="peer_speed_support_retry">Check again</string>
+    <string name="peer_speed_support_checking">Checking speed-test support…</string>
+    <string name="peer_speed_support_confirmed">Speed-test support confirmed.</string>
+    <string name="peer_speed_support_unconfirmed">The peer did not confirm speed-test support.</string>
     <string name="peer_speed_running">Negotiating and measuring the connection…</string>
     <string name="peer_speed_unavailable">The peer did not respond to the RustTier speed test.</string>
     <string name="peer_speed_no_authorization">The nodes need an authorized network in common.</string>
@@ -144,6 +149,7 @@
     <string name="moon_speed_endpoint_selected">Selected endpoint</string>
     <string name="moon_speed_configure">Configure test</string>
     <string name="moon_speed_exact_path">Measures only the selected Moon endpoint.</string>
+    <string name="moon_speed_support_missing">This root has no endpoint speed-test support.</string>
     <string name="moon_speed_network_changed">The physical network changed. Run the test again on the new connection.</string>
     <string name="moon_selection_automatic">Automatic</string>
     <string name="moon_selection_preferred">Preferred</string>

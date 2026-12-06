@@ -47,6 +47,15 @@ class VpnLifecycleTest {
     }
 
     @Test
+    fun peerSpeedSupportDoesNotUnlockMoonEndpointTests() {
+        assertTrue(SpeedSupport.Peer.supports(moon = false))
+        assertTrue(!SpeedSupport.Peer.supports(moon = true))
+        assertTrue(SpeedSupport.Moon.supports(moon = true))
+        assertTrue(!SpeedSupport.Unconfirmed.supports(moon = false))
+        assertTrue(!SpeedSupport.Checking.supports(moon = false))
+    }
+
+    @Test
     fun navigatesMoonEndpointDetailsAndKeepsTabPositions() = runBlocking<Unit> {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext

@@ -144,6 +144,7 @@ class RustTierVpnService : VpnService() {
         running = null
         peerSession = null
         PeerSpeedTests.clear()
+        PeerSpeedCapabilities.reset()
         MoonSettings.get(this).clearProbes()
         worker.shutdown()
         if (observerRegistered) connectivity.unregisterNetworkCallback(callback)
@@ -231,6 +232,7 @@ class RustTierVpnService : VpnService() {
     private fun stop(session: Running) {
         session.host.revoke()
         PeerSpeedTests.clear()
+        PeerSpeedCapabilities.reset()
         NativeVpn.stop(session.id)
     }
 
@@ -251,6 +253,7 @@ class RustTierVpnService : VpnService() {
         running = null
         peerSession = null
         PeerSpeedTests.clear()
+        PeerSpeedCapabilities.reset()
         MoonSettings.get(this).clearProbes()
         val next = pending
         pending = null
@@ -340,6 +343,12 @@ class RustTierVpnService : VpnService() {
         internal fun testPeerSpeed(request: String): Boolean {
             val session = peerSession ?: return false
             NativeVpn.testPeerSpeed(session, request)
+            return true
+        }
+
+        internal fun checkPeerSpeedSupport(request: String): Boolean {
+            val session = peerSession ?: return false
+            NativeVpn.checkPeerSpeedSupport(session, request)
             return true
         }
 
