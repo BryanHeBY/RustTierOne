@@ -25,11 +25,12 @@ pub(super) struct TrainReport {
 impl TrainReport {
     pub fn valid(self, options: PeerSpeedTestOptions) -> bool {
         let Self { sent, elapsed_us } = self;
-        sent <= options.packet_limit()
+        (options.is_unpaced() || sent <= options.packet_limit())
             && (sent == 0) == (elapsed_us == 0)
             && u64::from(elapsed_us) <= u64::from(options.duration_ms) * 1_000
-            && u64::from(sent) * PAYLOAD_BYTES as u64 * 1_000_000
-                <= u64::from(options.max_bytes_per_second) * u64::from(elapsed_us)
+            && (options.is_unpaced()
+                || u64::from(sent) * PAYLOAD_BYTES as u64 * 1_000_000
+                    <= u64::from(options.max_bytes_per_second) * u64::from(elapsed_us))
     }
 
     pub fn duration(self) -> Duration {
@@ -182,8 +183,12 @@ impl Message {
                     duration_ms: read_count()?,
                     max_bytes_per_second: u32::from_be_bytes(tail[4..8].try_into().ok()?),
                     max_bytes_per_direction: u32::from_be_bytes(tail[8..12].try_into().ok()?),
+                };
+                let options = if payload[1] == 23 {
+                    options.validate_measurement()
+                } else {
+                    options.validate()
                 }
-                .validate()
                 .ok()?;
                 match payload[1] {
                     17 => Self::OpenReversed(options),

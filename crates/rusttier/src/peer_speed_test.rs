@@ -89,14 +89,14 @@ impl Reply {
     }
 }
 
-/// Time and payload limits independently applied to each direction of a test.
+/// Time and optional payload limits independently applied to each direction of a test.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerSpeedTestOptions {
     /// Send interval in milliseconds, from 250 through 10,000.
     pub duration_ms: u32,
-    /// Maximum application payload bytes per second, from 16 KiB through 2 MiB.
+    /// Maximum application payload bytes per second, from 16 KiB through 2 MiB when nonzero.
     pub max_bytes_per_second: u32,
-    /// Maximum application payload in each direction, from 1 KiB through 8 MiB.
+    /// Maximum application payload in each direction, from 1 KiB through 8 MiB when nonzero.
     pub max_bytes_per_direction: u32,
 }
 
@@ -111,10 +111,35 @@ impl Default for PeerSpeedTestOptions {
 }
 
 impl PeerSpeedTestOptions {
+    /// Use only the time budget for each independent measurement.
+    pub const fn unpaced(duration_ms: u32) -> Self {
+        Self {
+            duration_ms,
+            max_bytes_per_second: 0,
+            max_bytes_per_direction: 0,
+        }
+    }
+
+    /// Validate an independent measurement (both zero means no artificial rate or byte cap).
+    pub fn validate_measurement(self) -> Result<Self, PeerSpeedTestError> {
+        if self.is_unpaced() && (250..=10_000).contains(&self.duration_ms) {
+            Ok(self)
+        } else {
+            self.validate()
+        }
+    }
+
+    fn is_unpaced(self) -> bool {
+        self.max_bytes_per_second == 0 && self.max_bytes_per_direction == 0
+    }
+
     /// Set the duration and derive a payload budget at the selected rate.
     /// Applications that want an independent byte cap can override it afterward.
     pub fn with_duration_ms(mut self, duration_ms: u32) -> Self {
         self.duration_ms = duration_ms;
+        if self.is_unpaced() {
+            return self;
+        }
         let paced = u64::from(duration_ms) * u64::from(self.max_bytes_per_second) / 1_000;
         self.max_bytes_per_direction = paced.clamp(1_024, 8 * 1_024 * 1_024) as u32;
         self

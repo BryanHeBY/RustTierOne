@@ -21,7 +21,7 @@ use crate::{
 
 pub(super) struct Callbacks<S> {
     pub(super) store: S,
-    host: Box<dyn Host>,
+    pub(super) host: Box<dyn Host>,
     pub(super) error: Option<Error>,
     pub(super) halted: bool,
 }

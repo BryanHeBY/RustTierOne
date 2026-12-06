@@ -1234,7 +1234,10 @@ fn composed_moon_plan_keeps_the_first_authenticated_socket_across_keys() {
         &mut cw,
         endpoint,
         NETWORK,
-        (options(), PeerMeasurementMode::Both),
+        (
+            PeerSpeedTestOptions::unpaced(1_000),
+            PeerMeasurementMode::Both,
+        ),
         (reply, None),
         start,
     );
@@ -1286,6 +1289,57 @@ fn composed_moon_plan_keeps_the_first_authenticated_socket_across_keys() {
     let result = result.try_recv().unwrap().unwrap();
     assert_eq!(result.endpoint, endpoint);
     assert_eq!(result.local_socket, 17);
-    assert!(result.measurement.download.is_some());
-    assert!(result.measurement.upload.is_some());
+    assert_eq!(result.measurement.network_id, NETWORK);
+    assert!(result.measurement.download.unwrap().bytes_received > 8 * 1024 * 1024);
+    assert!(result.measurement.upload.unwrap().bytes_received > 8 * 1024 * 1024);
+}
+
+#[test]
+fn time_only_open_keeps_network_authorization_and_cannot_use_the_legacy_tag() {
+    let options = PeerSpeedTestOptions::unpaced(1_000);
+    let key = Key {
+        session: 32,
+        network: NETWORK,
+    };
+    let pattern = [0u8; PAYLOAD_BYTES];
+    let message = Message::OpenOperation(Operation::Download, options);
+    assert_eq!(
+        Message::decode(&message.encode(key, &pattern)),
+        Some((key, message))
+    );
+    assert!(Message::decode(&Message::Open(options).encode(key, &pattern)).is_none());
+    let one_zero = PeerSpeedTestOptions {
+        max_bytes_per_second: 524_288,
+        ..options
+    };
+    assert!(one_zero.validate_measurement().is_err());
+
+    let mut wire = TestLink::new(CLIENT);
+    let mut server = Engine::default();
+    let now = Instant::now();
+    let wrong_network = Key {
+        network: NETWORK ^ 1,
+        ..key
+    };
+    server.receive_from(
+        &mut wire,
+        CLIENT,
+        Route::Peer,
+        &message.encode(wrong_network, &pattern),
+        now,
+    );
+    assert!(!server.active());
+    assert!(wire.outgoing.is_empty());
+    server.receive_from(
+        &mut wire,
+        CLIENT,
+        Route::Peer,
+        &message.encode(key, &pattern),
+        now + ADMISSION_INTERVAL,
+    );
+    assert!(server.active());
+    assert!(matches!(
+        super::Message::decode(&wire.outgoing[0]),
+        Some((_, Message::ChallengeOperation(Operation::Download, _)))
+    ));
 }

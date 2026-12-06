@@ -224,6 +224,11 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
         self.queue_wire(packet, WireEgress::Ordinary)
     }
 
+    #[cfg(feature = "peer-speed-test")]
+    fn speed_test_egress_ready(&self) -> bool {
+        self.outgoing.capacity() > 8
+    }
+
     fn send_direct_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()> {
         self.queue_wire(packet, WireEgress::Direct)
     }
@@ -477,7 +482,13 @@ async fn drive(
                 node.receive_wire(clock.now()?, packet.socket, packet.remote, payload, &mut deadline)?;
             }
             _ = retired_ports.notified() => state.multicast.release_ports(&mut node, ports.reap_closed())?,
-            _ = tokio::time::sleep(delay) => {}
+            _ = async {
+                if delay.is_zero() {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(delay).await;
+                }
+            } => {}
         }
     }
 }

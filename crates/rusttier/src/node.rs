@@ -254,6 +254,11 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    #[cfg(feature = "peer-speed-test")]
+    pub(crate) fn speed_test_egress_ready(&self) -> bool {
+        self.callbacks.host.speed_test_egress_ready()
+    }
+
     /// Submit a message to the ZeroTier node identified by `destination`.
     /// This uses node-to-node transport without requiring a joined network.
     /// Success means the core accepted the message for sending. Delivery is best effort.

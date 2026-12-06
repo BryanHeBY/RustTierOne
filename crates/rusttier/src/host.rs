@@ -149,6 +149,12 @@ pub trait Host {
     /// Queue a datagram for sending through the indicated physical socket.
     fn send_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()>;
 
+    /// Whether a bulk diagnostic may queue another packet without starving ordinary traffic.
+    #[cfg(feature = "peer-speed-test")]
+    fn speed_test_egress_ready(&self) -> bool {
+        true
+    }
+
     /// Queue a datagram only on the specified underlay, without a relay.
     fn send_direct_wire(&mut self, _packet: WirePacket<'_>) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())

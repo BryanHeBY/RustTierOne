@@ -47,6 +47,9 @@ const PING_BUDGET: Duration = Duration::from_millis(1750);
 const LATENCY_REPLY_INTERVAL: Duration = Duration::from_millis(800);
 
 pub(crate) trait Link {
+    fn bulk_ready(&self) -> bool {
+        true
+    }
     fn authorize(&mut self, peer: u64, network: u64) -> Result<bool, RuntimeError>;
     fn prepare_support(&mut self, _peer: u64, _network: u64) -> Result<bool, RuntimeError> {
         Ok(false)
@@ -55,6 +58,9 @@ pub(crate) trait Link {
 }
 
 impl<S: StateStore> Link for Node<S> {
+    fn bulk_ready(&self) -> bool {
+        self.speed_test_egress_ready()
+    }
     fn authorize(&mut self, peer: u64, network: u64) -> Result<bool, RuntimeError> {
         Ok(self.peer_has_network_credentials(peer, network))
     }
@@ -139,12 +145,18 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
     fn active(&self) -> bool {
         self.session.is_some()
     }
 
     pub(crate) fn delay(&self, now: Instant) -> Option<Duration> {
-        if self.active() {
+        if let Some(session) = self.session.as_ref() {
+            if session.options.is_unpaced()
+                && let Stage::SendUpload(train) | Stage::SendDownload(train) = &session.stage
+            {
+                return Some(train.retry_delay());
+            }
             Some(TICK)
         } else {
             self.support.delay(now)
@@ -286,7 +298,7 @@ impl Engine {
             return;
         }
         let start = (|| {
-            let options = options.validate()?;
+            let options = options.validate_measurement()?;
             if peer == 0 || peer >> 40 != 0 || network == 0 {
                 return Err(PeerSpeedTestError::InvalidOptions);
             }
@@ -1277,11 +1289,17 @@ impl Session {
         let transition = match &mut self.stage {
             Stage::SendUpload(train) => train
                 .send(self.options, now, |sequence| {
+                    if self.options.is_unpaced() && !link.bulk_ready() {
+                        return Ok(false);
+                    }
                     link.send(peer, route, &Message::Upload(sequence).encode(key, pattern))
                 })?
                 .map(|sent| (Stage::WaitUploadReport(sent), Message::UploadDone(sent))),
             Stage::SendDownload(train) => train
                 .send(self.options, now, |sequence| {
+                    if self.options.is_unpaced() && !link.bulk_ready() {
+                        return Ok(false);
+                    }
                     link.send(
                         peer,
                         route,
