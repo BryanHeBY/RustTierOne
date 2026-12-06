@@ -14,12 +14,14 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-LINUX_TARGETS = ("linux-x86_64-gnu", "linux-aarch64-gnu")
+GNU_LINUX_TARGETS = ("linux-x86_64-gnu", "linux-aarch64-gnu")
+MUSL_LINUX_TARGETS = ("linux-x86_64-musl", "linux-aarch64-musl")
+LINUX_TARGETS = (*GNU_LINUX_TARGETS, *MUSL_LINUX_TARGETS)
 PROGRAMS = ("rusttier-one", "rusttier-cli", "rusttier-idtool")
 SDK_LICENSES = ("LICENSE", "LICENSE-MPL.txt", "UPSTREAM.md")
 HEADER = "include/RustTierOne.h"
 LIBRARIES = {
-    **{target: ("lib/librusttierone.so",) for target in LINUX_TARGETS},
+    **{target: ("lib/librusttierone.so",) for target in GNU_LINUX_TARGETS},
     "android-arm64-v8a": ("jniLibs/arm64-v8a/librusttierone.so",),
     "macos-arm64": ("lib/librusttierone.dylib",),
     "windows-x64-msvc": ("bin/rusttierone.dll", "lib/rusttierone.lib"),
@@ -101,9 +103,12 @@ def unpack_sdk(target, directory, output):
 def package_linux(target, binaries, output):
     filename = linux_name(target)
     prefix = filename.removesuffix(".tar.gz")
-    files = {f"bin/{program}": binaries / program for program in PROGRAMS}
+    static = target in MUSL_LINUX_TARGETS
+    programs = ("rusttier-one",) if static else PROGRAMS
+    readme = "musl-tarball-readme.txt" if static else "tarball-readme.txt"
+    files = {f"bin/{program}": binaries / program for program in programs}
     files.update({
-        "README.txt": ROOT / "packaging/linux/tarball-readme.txt",
+        "README.txt": ROOT / "packaging/linux" / readme,
         "LICENSE": ROOT / "LICENSE",
         "LICENSE-MPL.txt": ROOT / "vendor/zerotier-one/LICENSE-MPL.txt",
         "UPSTREAM.md": ROOT / "vendor/zerotier-one/UPSTREAM.md",
