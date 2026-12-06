@@ -328,7 +328,7 @@ impl Adapter {
             return;
         };
         if let Err(error) = port
-            .send_ip_frame(probe.clone(), request.authorization)
+            .send_ip_frame(probe.clone(), request.authorization, None)
             .await
         {
             fail(request.reply, runtime_io(error));
@@ -378,6 +378,7 @@ impl Adapter {
     ) -> Result<(), RuntimeError> {
         let AuthorizedPacket {
             authorization,
+            mtu_budget,
             payload: mut packet,
         } = packet;
         if self.authorization != Some(authorization) {
@@ -493,6 +494,7 @@ impl Adapter {
         }
         let _ = received.try_send(AuthorizedPacket {
             authorization,
+            mtu_budget,
             payload: packet.payload,
         });
         Ok(())
@@ -537,6 +539,7 @@ async fn send_data(port: &FramePort, source: Mac, destination: Mac, protocol: u1
             .send_ip_frame(
                 frame(source, destination, protocol, packet.packet),
                 packet.authorization,
+                Some(packet.mtu_budget),
             )
             .await;
         if let Some(reply) = packet.reply {
@@ -550,7 +553,7 @@ async fn send_control(
     frame: OwnedFrame,
     authorization: Option<u64>,
 ) -> Result<(), RuntimeError> {
-    match port.send_ip_frame(frame, authorization).await {
+    match port.send_ip_frame(frame, authorization, None).await {
         Err(RuntimeError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
         result => result,
     }

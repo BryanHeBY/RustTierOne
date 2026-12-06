@@ -27,7 +27,7 @@ use crate::{
     StateStore, TopologyStatus, WireTransport,
 };
 
-pub(crate) use port::{AuthorizedPacket, PacketDelivery, PortToken, ip_mtu_allows};
+pub(crate) use port::{AuthorizedPacket, IpMtu, PacketDelivery, PortToken, ip_mtu_allows};
 pub use port::{FramePort, FrameSender, OwnedFrame, ReceivedFrame};
 use worker::{Command, Reply, run};
 
@@ -119,7 +119,7 @@ pub enum RuntimeEvent {
 /// requests shutdown. Use [`Self::shutdown`] to await destruction of the native node.
 pub struct NodeRuntime {
     handle: NodeHandle,
-    stop: oneshot::Sender<()>,
+    stop: Option<oneshot::Sender<()>>,
     done: oneshot::Receiver<Result<(), RuntimeError>>,
 }
 
@@ -166,7 +166,7 @@ impl NodeRuntime {
                 commands,
                 events: Arc::new(event_receiver),
             },
-            stop,
+            stop: Some(stop),
             done,
         })
     }
@@ -177,9 +177,21 @@ impl NodeRuntime {
     }
 
     /// Request shutdown and await destruction of the native node.
-    pub async fn shutdown(self) -> Result<(), RuntimeError> {
-        let _ = self.stop.send(());
-        self.done.await.map_err(|_| RuntimeError::Closed)?
+    pub async fn shutdown(mut self) -> Result<(), RuntimeError> {
+        self.request_shutdown();
+        self.wait_for_shutdown().await
+    }
+
+    /// Request shutdown without consuming the handle or waiting for teardown.
+    pub fn request_shutdown(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+
+    /// Await the terminal result once. A canceled wait can be retried.
+    pub async fn wait_for_shutdown(&mut self) -> Result<(), RuntimeError> {
+        (&mut self.done).await.map_err(|_| RuntimeError::Closed)?
     }
 }
 

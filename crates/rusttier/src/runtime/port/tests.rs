@@ -311,6 +311,11 @@ async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
         .unwrap();
     assert_eq!(packet.len(), 64);
 
+    config.mtu = 1800;
+    ports.update(config.clone());
+    assert!(!large.is_deliverable());
+    assert!(small.is_deliverable());
+
     let mut denied = config.clone();
     denied.status = NetworkStatus::AccessDenied;
     ports.update(denied);
@@ -343,6 +348,56 @@ async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn packet_queue_reports_saturation_revocation_and_closure_without_waiting() {
+    let network = 0x123456789a000008;
+    let config = network_config(network);
+    let ports = PortRegistry::default();
+    let channels = ports
+        .open(network, Some(config.clone()), Arc::new(Notify::new()))
+        .unwrap();
+    let (_, memberships) = watch::channel(BTreeSet::from([network]));
+    let (_, events) = broadcast::channel(1);
+    let (commands, _requests) = mpsc::channel(COMMAND_CAPACITY);
+    let node = NodeHandle {
+        id: crate::NodeId(1),
+        memberships,
+        commands,
+        events: Arc::new(events),
+    };
+    let mut port = crate::IpPort::from_frame_port(channels.bind(node, network));
+    let sender = port.sender();
+    // This executor cannot drain the queue until the test next yields.
+    for _ in 0..64 {
+        sender.try_enqueue_authorized(vec![0x45; 20], None).unwrap();
+    }
+    assert_eq!(
+        sender
+            .try_enqueue_authorized(vec![0x45; 20], None)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let mut denied = config;
+    denied.status = NetworkStatus::AccessDenied;
+    ports.update(denied);
+    assert_eq!(
+        sender
+            .try_enqueue_authorized(vec![0x45; 20], None)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    port.request_shutdown();
+    assert_eq!(
+        sender
+            .try_enqueue_authorized(vec![0x45; 20], None)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
 }
 
 #[tokio::test]

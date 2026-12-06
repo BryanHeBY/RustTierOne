@@ -10,8 +10,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -113,6 +113,7 @@ impl FramePort {
                 packet.authorization,
                 &self.sender.token,
                 &self.configuration,
+                None,
             ),
         })
     }
@@ -138,9 +139,10 @@ impl FramePort {
         &self,
         frame: OwnedFrame,
         authorization: Option<u64>,
+        mtu_budget: Option<IpMtu>,
     ) -> Result<(), RuntimeError> {
         self.sender
-            .send_authorized(frame, authorization, true)
+            .send_authorized(frame, authorization, true, mtu_budget)
             .await
     }
 
@@ -201,6 +203,7 @@ pub(crate) struct PacketDelivery {
     generation: u64,
     token: Arc<PortToken>,
     configuration: watch::Receiver<Option<NetworkConfig>>,
+    mtu_budget: Option<IpMtu>,
 }
 
 impl PacketDelivery {
@@ -208,11 +211,13 @@ impl PacketDelivery {
         generation: u64,
         token: &Arc<PortToken>,
         configuration: &watch::Receiver<Option<NetworkConfig>>,
+        mtu_budget: Option<IpMtu>,
     ) -> Self {
         Self {
             generation,
             token: token.clone(),
             configuration: configuration.clone(),
+            mtu_budget,
         }
     }
 
@@ -221,6 +226,11 @@ impl PacketDelivery {
             && ip_length
                 .is_none_or(|length| ip_mtu_allows(self.configuration.borrow().as_ref(), length))
             && self.token.authorization() == Some(self.generation)
+            && ip_length.is_none_or(|length| {
+                self.mtu_budget
+                    .as_ref()
+                    .is_none_or(|budget| budget.allows(length))
+            })
     }
 
     pub(crate) async fn invalidated(&self, ip_length: Option<usize>) {
@@ -260,7 +270,7 @@ impl FrameSender {
     /// Send a frame while the network is authorized. A frame queued before a
     /// change to authorization is discarded if that authorization has expired.
     pub async fn send(&self, frame: OwnedFrame) -> Result<(), RuntimeError> {
-        self.send_authorized(frame, self.token.authorization(), false)
+        self.send_authorized(frame, self.token.authorization(), false, None)
             .await
     }
 
@@ -269,6 +279,7 @@ impl FrameSender {
         frame: OwnedFrame,
         authorization: Option<u64>,
         limit_to_mtu: bool,
+        mtu_budget: Option<IpMtu>,
     ) -> Result<(), RuntimeError> {
         self.node
             .request(|reply| Command::Frame {
@@ -277,6 +288,7 @@ impl FrameSender {
                 authorization,
                 frame,
                 limit_to_mtu,
+                mtu_budget,
                 reply,
             })
             .await
@@ -287,6 +299,7 @@ pub(crate) struct PortToken {
     // Odd generations authorize delivery. Incrementing across a revoke and
     // grant produces a new token value for every queued packet to check.
     generation: AtomicU64,
+    mtu: RwLock<MtuLimits>,
     retired: Notify,
 }
 
@@ -297,6 +310,7 @@ impl PortToken {
     fn new(authorized: bool) -> Self {
         Self {
             generation: AtomicU64::new(u64::from(authorized)),
+            mtu: RwLock::new(MtuLimits::default()),
             retired: Notify::new(),
         }
     }
@@ -327,10 +341,58 @@ impl PortToken {
             self.retired.notify_waiters();
         }
     }
+
+    pub(crate) fn is_retired(&self) -> bool {
+        self.generation.load(Ordering::Acquire) == Self::RETIRED
+    }
+
+    pub(crate) fn mtu_budget(&self) -> IpMtu {
+        IpMtu(self.mtu.read().unwrap().current.clone())
+    }
+
+    fn set_mtu(&self, mtu: u32) {
+        let mut limits = self.mtu.write().unwrap();
+        let previous = std::mem::replace(&mut limits.current, Arc::new(AtomicU32::new(mtu)));
+        previous.fetch_min(mtu, Ordering::Release);
+        limits.previous.retain(|old| {
+            old.upgrade().is_some_and(|old| {
+                old.fetch_min(mtu, Ordering::Release);
+                true
+            })
+        });
+        if Arc::strong_count(&previous) > 1 {
+            limits.previous.push(Arc::downgrade(&previous));
+        }
+    }
+}
+
+// A queued packet keeps the smallest MTU seen since admission. A later
+// increase permits new packets without reviving an oversized old packet.
+pub(crate) struct IpMtu(Arc<AtomicU32>);
+
+impl IpMtu {
+    pub(crate) fn allows(&self, length: usize) -> bool {
+        length <= self.0.load(Ordering::Acquire) as usize
+    }
+}
+
+struct MtuLimits {
+    current: Arc<AtomicU32>,
+    previous: Vec<Weak<AtomicU32>>,
+}
+
+impl Default for MtuLimits {
+    fn default() -> Self {
+        Self {
+            current: Arc::new(AtomicU32::new(u32::MAX)),
+            previous: Vec::new(),
+        }
+    }
 }
 
 pub(crate) struct AuthorizedPacket<T> {
     pub(crate) authorization: u64,
+    pub(crate) mtu_budget: IpMtu,
     pub(crate) payload: T,
 }
 
@@ -391,6 +453,7 @@ impl PortRegistry {
         {
             slot.send(AuthorizedPacket {
                 authorization,
+                mtu_budget: port.token.mtu_budget(),
                 payload: OwnedFrame::from_borrowed(frame),
             });
         }
@@ -421,6 +484,7 @@ impl PortRegistry {
 
     pub(super) fn close(&self, network: u64) {
         if let Some(port) = self.0.borrow_mut().remove(&network) {
+            port.token.retire();
             update_configuration(&port, None);
         }
     }
@@ -456,6 +520,9 @@ impl PortRegistry {
             return Err(RuntimeError::PortInUse(network));
         }
         let token = Arc::new(PortToken::new(is_authorized(config.as_ref())));
+        if let Some(config) = &config {
+            token.set_mtu(config.mtu);
+        }
         let (frames_tx, frames) = mpsc::channel(FRAME_QUEUE_CAPACITY);
         let (config_tx, configuration) = watch::channel(config);
         ports.insert(
@@ -520,6 +587,13 @@ fn update_configuration(port: &PortBinding, next: Option<NetworkConfig>) {
         }
         if is_authorized(current.as_ref()) != is_authorized(next.as_ref()) {
             port.token.advance_authorization();
+        }
+        if let Some(next) = next.as_ref()
+            && current
+                .as_ref()
+                .is_none_or(|current| current.mtu != next.mtu)
+        {
+            port.token.set_mtu(next.mtu);
         }
         *current = next;
         true

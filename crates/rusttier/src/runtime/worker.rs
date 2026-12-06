@@ -99,6 +99,7 @@ pub(super) enum Command {
         authorization: Option<u64>,
         frame: OwnedFrame,
         limit_to_mtu: bool,
+        mtu_budget: Option<super::port::IpMtu>,
         reply: Reply<()>,
     },
 }
@@ -315,6 +316,9 @@ async fn drive(
             }
             packet = transport.receive(&mut buffer) => {
                 let packet = packet?;
+                if !transport.accepts_received(&packet) {
+                    continue;
+                }
                 let payload = buffer
                     .get(..packet.length)
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad wire packet length"))?;
@@ -546,6 +550,7 @@ fn handle_command(
             authorization,
             frame,
             limit_to_mtu,
+            mtu_budget,
             reply,
         } => {
             let result = ports
@@ -556,6 +561,13 @@ fn handle_command(
                     limit_to_mtu.then_some(frame.payload.len()),
                 )
                 .and_then(|()| {
+                    if mtu_budget.is_some_and(|budget| !budget.allows(frame.payload.len())) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "IP MTU decreased while the packet was queued",
+                        )
+                        .into());
+                    }
                     node.send_frame(now, network, frame.as_borrowed(), deadline)
                         .map_err(Into::into)
                 });

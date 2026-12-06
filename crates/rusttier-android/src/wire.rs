@@ -104,4 +104,8 @@ impl WireTransport for Underlay {
     fn allow_path(&self, _peer: Option<NodeId>, socket: i64, _remote: SocketAddr) -> bool {
         socket == -1 || self.0.borrow().id == socket
     }
+
+    fn accepts_received(&self, packet: &IncomingPacket) -> bool {
+        self.allow_path(None, packet.socket, packet.remote)
+    }
 }

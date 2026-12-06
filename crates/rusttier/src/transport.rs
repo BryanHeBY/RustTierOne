@@ -134,6 +134,12 @@ pub trait WireTransport: Send + Sync + 'static {
     /// Send one native datagram through the host's transport.
     fn send(&self, packet: OutgoingPacket) -> impl Future<Output = io::Result<()>> + Send;
 
+    /// Recheck a received datagram before dispatch. Rebinding transports can
+    /// reject late reads on a socket that the host has since retired.
+    fn accepts_received(&self, _packet: &IncomingPacket) -> bool {
+        true
+    }
+
     /// Synchronously filter a physical path. Called on the native owner thread.
     fn allow_path(&self, _peer: Option<NodeId>, _socket: i64, _remote: SocketAddr) -> bool {
         true

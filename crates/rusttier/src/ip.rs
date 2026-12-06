@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::runtime::{AuthorizedPacket, PacketDelivery, PortToken, ip_mtu_allows};
+use crate::runtime::{AuthorizedPacket, IpMtu, PacketDelivery, PortToken, ip_mtu_allows};
 use crate::{AddressPrefix, FramePort, NetworkConfig, RuntimeError};
 use neighbor::link_local;
 
@@ -106,35 +106,64 @@ impl IpPort {
     /// [`Self::receive`].
     pub async fn receive_guarded(&mut self) -> Option<ReceivedIpPacket> {
         let packet = self.receive_authorized().await?;
-        Some(ReceivedIpPacket {
+        Some(self.guard(packet))
+    }
+
+    /// Attempt to read a guarded IP packet without waiting.
+    /// Returns `WouldBlock` for an empty queue and `BrokenPipe` at EOF.
+    pub fn try_receive_guarded(&mut self) -> io::Result<ReceivedIpPacket> {
+        loop {
+            let packet = self.incoming.try_recv().map_err(|error| match error {
+                mpsc::error::TryRecvError::Empty => io::ErrorKind::WouldBlock,
+                mpsc::error::TryRecvError::Disconnected => io::ErrorKind::BrokenPipe,
+            })?;
+            if self.can_receive(&packet) {
+                return Ok(self.guard(packet));
+            }
+        }
+    }
+
+    fn guard(&self, packet: AuthorizedPacket<Vec<u8>>) -> ReceivedIpPacket {
+        ReceivedIpPacket {
             packet: packet.payload,
             delivery: PacketDelivery::new(
                 packet.authorization,
                 &self.sender.token,
                 &self.configuration,
+                Some(packet.mtu_budget),
             ),
-        })
+        }
     }
 
     async fn receive_authorized(&mut self) -> Option<AuthorizedPacket<Vec<u8>>> {
         while let Some(packet) = self.incoming.recv().await {
-            if ip_mtu_allows(self.configuration.borrow().as_ref(), packet.payload.len())
-                && self.sender.token.authorization() == Some(packet.authorization)
-            {
+            if self.can_receive(&packet) {
                 return Some(packet);
             }
         }
         None
     }
 
+    fn can_receive(&self, packet: &AuthorizedPacket<Vec<u8>>) -> bool {
+        ip_mtu_allows(self.configuration.borrow().as_ref(), packet.payload.len())
+            && self.sender.token.authorization() == Some(packet.authorization)
+            && packet.mtu_budget.allows(packet.payload.len())
+    }
+
     /// Release the multicast subscriptions and its frame port. This also
     /// succeeds when leaving the network has already closed the port.
     pub async fn shutdown(mut self) -> Result<(), RuntimeError> {
-        self.close();
+        self.request_shutdown();
+        self.wait_for_shutdown().await
+    }
+
+    /// Await the adapter's terminal result once. A canceled wait can be retried.
+    pub async fn wait_for_shutdown(&mut self) -> Result<(), RuntimeError> {
         (&mut self.task).await.map_err(io::Error::other)?
     }
 
-    fn close(&mut self) {
+    /// Invalidate delivery immediately and request release of the frame port.
+    pub fn request_shutdown(&mut self) {
         if let Some(stop) = self.stop.take() {
             self.sender.token.retire();
             let _ = stop.send(());
@@ -144,7 +173,7 @@ impl IpPort {
 
 impl Drop for IpPort {
     fn drop(&mut self) {
-        self.close();
+        self.request_shutdown();
     }
 }
 
@@ -189,6 +218,7 @@ impl IpSender {
                 packet,
                 via: None,
                 authorization: self.token.authorization(),
+                mtu_budget: self.token.mtu_budget(),
                 reply: Some(reply),
             })
         })
@@ -202,6 +232,7 @@ impl IpSender {
                 packet,
                 via: Some(gateway),
                 authorization: self.token.authorization(),
+                mtu_budget: self.token.mtu_budget(),
                 reply: Some(reply),
             })
         })
@@ -214,11 +245,40 @@ impl IpSender {
     /// stop packets to other destinations. Invalid packets and packets that
     /// cannot be resolved are dropped. Use `send` or `send_via` for feedback.
     pub fn enqueue(&self, packet: Vec<u8>, gateway: Option<IpAddr>) -> io::Result<()> {
+        self.enqueue_with_authorization(packet, gateway, self.token.authorization())
+    }
+
+    /// Offer a packet without waiting, rejecting a port that is already closed
+    /// or unauthorized. Authorization can still expire after successful admission.
+    pub fn try_enqueue_authorized(
+        &self,
+        packet: Vec<u8>,
+        gateway: Option<IpAddr>,
+    ) -> io::Result<()> {
+        let authorization = self.token.authorization();
+        if authorization.is_none() {
+            return Err(if self.token.is_retired() || self.outgoing.is_closed() {
+                io::ErrorKind::BrokenPipe
+            } else {
+                io::ErrorKind::PermissionDenied
+            }
+            .into());
+        }
+        self.enqueue_with_authorization(packet, gateway, authorization)
+    }
+
+    fn enqueue_with_authorization(
+        &self,
+        packet: Vec<u8>,
+        gateway: Option<IpAddr>,
+        authorization: Option<u64>,
+    ) -> io::Result<()> {
         self.outgoing
             .try_send(Command::Send(Packet {
                 packet,
                 via: gateway,
-                authorization: self.token.authorization(),
+                authorization,
+                mtu_budget: self.token.mtu_budget(),
                 reply: None,
             }))
             .map_err(|error| match error {
@@ -300,6 +360,7 @@ struct Packet {
     packet: Vec<u8>,
     via: Option<IpAddr>,
     authorization: Option<u64>,
+    mtu_budget: IpMtu,
     reply: Option<Reply>,
 }
 

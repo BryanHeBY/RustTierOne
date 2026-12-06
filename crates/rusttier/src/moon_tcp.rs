@@ -147,6 +147,14 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
             && self.underlay.allow_path(peer, -1, remote)
     }
 
+    fn accepts_received(&self, packet: &IncomingPacket) -> bool {
+        if packet.socket < FIRST_STREAM_SOCKET {
+            self.underlay.accepts_received(packet)
+        } else {
+            self.allow_path(None, packet.socket, packet.remote)
+        }
+    }
+
     fn path_hint(&self, peer: NodeId, family: PathFamily) -> Option<SocketAddr> {
         self.underlay.path_hint(peer, family)
     }
