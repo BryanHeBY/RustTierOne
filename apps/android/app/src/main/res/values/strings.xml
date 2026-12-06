@@ -82,7 +82,7 @@
     <string name="moon_enter_ids">Enter IDs</string>
     <string name="moon_import_file">Import .moon</string>
     <string name="moon_endpoint_connectivity">Moon endpoint connectivity</string>
-    <string name="moon_probe_test">Test endpoints</string>
+    <string name="moon_probe_test">Check connectivity</string>
     <string name="moon_probe_running">Testing endpoints…</string>
     <string name="moon_probe_requires_vpn">Connect the VPN to test Moon endpoints.</string>
     <string name="moon_probe_verified">Moon verified</string>
@@ -123,5 +123,9 @@
     <string name="moon_verified_short">Verified</string>
     <string name="moon_unverified_short">Unverified</string>
     <string name="moon_tested_at">Tested %1$s</string>
-    <string name="peer_speed_test">Speed test</string>
+    <string name="peer_speed_test">Deep speed test</string>
+    <string name="moon_speed_choose_endpoint">Choose an endpoint</string>
+    <string name="moon_speed_endpoint_selected">Selected endpoint</string>
+    <string name="moon_speed_unavailable">The bandwidth test service is unavailable.</string>
+    <string name="moon_speed_start">Start deep speed test</string>
 </resources>

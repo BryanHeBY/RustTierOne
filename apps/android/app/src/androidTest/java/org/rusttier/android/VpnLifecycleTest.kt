@@ -58,6 +58,15 @@ class VpnLifecycleTest {
             val tabBounds = Rect().also { automation.waitForControl(peers, clickable = false).getBoundsInScreen(it) }
             automation.clickControl(fixture.name)
             automation.waitForControl(context.getString(R.string.moon_endpoint_status), clickable = false)
+            automation.clickControl(context.getString(R.string.peer_speed_test))
+            automation.waitForControl(context.getString(R.string.moon_speed_choose_endpoint), clickable = false)
+            automation.clickControl(endpoint)
+            if (Build.VERSION.SDK_INT >= 30) {
+                automation.waitForControl(context.getString(R.string.moon_speed_endpoint_selected), clickable = false)
+            }
+            val start = automation.waitForControl(context.getString(R.string.moon_speed_start), clickable = false)
+            assertTrue(generateSequence(start) { it.parent }.none { it.isClickable && it.isEnabled })
+            automation.clickControl(context.getString(android.R.string.cancel))
             automation.clickControl("TCP 8443")
             automation.waitForControl(endpoint, clickable = false)
             val detailBounds = Rect().also { automation.waitForControl(peers, clickable = false).getBoundsInScreen(it) }
@@ -261,6 +270,7 @@ private fun AccessibilityNodeInfo.findControl(label: String, clickable: Boolean)
         getChild(index)?.findControl(label, clickable)?.let { return it }
     }
     if (contentDescription?.toString() == label ||
+        (Build.VERSION.SDK_INT >= 30 && stateDescription?.toString() == label) ||
         text?.toString()?.split('\n', ',')?.any { it.trim() == label } == true
     ) {
         return if (clickable) generateSequence(this) { it.parent }.firstOrNull { it.isClickable && it.isEnabled } else this

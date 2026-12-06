@@ -6,6 +6,7 @@ use std::{
     path::PathBuf,
 };
 
+use gpui_kit::base::Selectable;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::dialog::Dialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -272,10 +273,17 @@ impl DesktopView {
                 let id = moon.id.clone();
                 row.child(
                     div()
-                        .pt_2()
+                        .mt_2()
+                        .p_3()
+                        .rounded_md()
+                        .bg(if theme.is_dark() {
+                            rgb(0x32283D)
+                        } else {
+                            rgb(0xF0E7F7)
+                        })
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap_2()
                         .text_sm()
                         .when_some(moon.seed.as_ref(), |detail, seed| {
                             detail.child(format!("{} {seed}", self.local("Seed", "种子节点")))
@@ -287,29 +295,53 @@ impl DesktopView {
                                 self.local("No direct root path observed", "暂未观测到根节点直连")
                             })
                         })
-                        .child(self.moon_endpoint_table(moon, cx))
                         .when_some(moon.timestamp, |detail, revision| {
                             let world = moon.id.clone();
+                            let choice = moon.clone();
+                            let has_endpoints = moon
+                                .roots
+                                .iter()
+                                .any(|root| !root_endpoints(moon, root).is_empty());
                             detail.child(
-                                Button::new(format!("probe-moon-{world}"))
-                                    .small()
-                                    .outline()
-                                    .label(self.local("Test endpoints", "探测端点"))
-                                    .disabled(
-                                        self.data.peers_refreshing || self.data.probing_moons(),
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        Button::new(format!("probe-moon-{world}"))
+                                            .small()
+                                            .outline()
+                                            .label(self.local("Check connectivity", "探测连通性"))
+                                            .disabled(
+                                                !has_endpoints
+                                                    || self.data.peers_refreshing
+                                                    || self.data.probing_moons(),
+                                            )
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.send(
+                                                    Action::ProbeMoon(
+                                                        world.clone(),
+                                                        revision,
+                                                        MoonProbeRequest::default(),
+                                                    ),
+                                                    cx,
+                                                );
+                                            })),
                                     )
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.send(
-                                            Action::ProbeMoon(
-                                                world.clone(),
-                                                revision,
-                                                MoonProbeRequest::default(),
-                                            ),
-                                            cx,
-                                        );
-                                    })),
+                                    .child(
+                                        Button::new(format!("speed-moon-{}", moon.id))
+                                            .small()
+                                            .primary()
+                                            .icon(Icon::default().path("icons/gauge.svg"))
+                                            .label(self.local("Deep speed test", "深度测速"))
+                                            .disabled(!has_endpoints)
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.open_moon_speed_picker(&choice, window, cx);
+                                            })),
+                                    ),
                             )
                         })
+                        .child(self.moon_endpoint_table(moon, cx))
                         .child(
                             Button::new(format!("remove-moon-{id}"))
                                 .small()
@@ -322,6 +354,96 @@ impl DesktopView {
                         ),
                 )
             })
+    }
+
+    fn open_moon_speed_picker(
+        &self,
+        moon: &MoonEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self.local("Deep speed test", "深度测速");
+        let hint = self.local("Choose an endpoint", "选择端点");
+        let start = self.local("Start deep speed test", "开始深度测速");
+        let unavailable = self.local(
+            "The bandwidth test service is unavailable.",
+            "带宽测速服务尚不可用。",
+        );
+        let root_label = self.local("Root node", "根节点");
+        let entries: Vec<_> = moon
+            .roots
+            .iter()
+            .flat_map(|root| {
+                let id = root.identity.split(':').next().unwrap_or(&root.identity);
+                root_endpoints(moon, root)
+                    .into_iter()
+                    .map(move |endpoint| (id.to_owned(), endpoint))
+            })
+            .collect();
+        let selected = cx.new(|_| None::<usize>);
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let current = *selected.read(cx);
+            dialog
+                .title(title)
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(hint),
+                )
+                .child(
+                    div()
+                        .id("deep-speed-test-endpoints")
+                        .max_h(px(280.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(entries.iter().enumerate().map(|(index, (root, endpoint))| {
+                            let selection = selected.clone();
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    Button::new(("moon-speed-target", index))
+                                        .outline()
+                                        .selected(current == Some(index))
+                                        .icon(Icon::default().path(if current == Some(index) {
+                                            "icons/circle-check.svg"
+                                        } else {
+                                            "icons/circle.svg"
+                                        }))
+                                        .label(endpoint.clone())
+                                        .on_click(move |_, window, cx| {
+                                            selection.update(cx, |selected, cx| {
+                                                *selected = Some(index);
+                                                cx.notify();
+                                            });
+                                            window.refresh();
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{root_label} {root}")),
+                                )
+                        })),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(unavailable),
+                )
+                .footer(
+                    Button::new("start-moon-speed")
+                        .primary()
+                        .label(start)
+                        .disabled(true),
+                )
+        });
     }
 
     fn moon_probe_state(&self, moon: &MoonEntry) -> Option<&MoonProbeState> {
@@ -395,6 +517,7 @@ impl DesktopView {
                     .child(
                         div()
                             .rounded_md()
+                            .bg(theme.background)
                             .border_1()
                             .border_color(theme.border)
                             .overflow_hidden()
@@ -427,6 +550,7 @@ impl DesktopView {
                                         .id(format!("moon-endpoint-{}-{id}-{index}", moon.id))
                                         .flex()
                                         .gap_1()
+                                        .relative()
                                         .p_2()
                                         .border_t_1()
                                         .border_color(theme.border)
@@ -453,6 +577,21 @@ impl DesktopView {
                                                 .into_any_element(),
                                         ))
                                         .child(column(1., div().child(elapsed).into_any_element()))
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .right_2()
+                                                .top_0()
+                                                .bottom_0()
+                                                .flex()
+                                                .items_center()
+                                                .text_color(theme.muted_foreground)
+                                                .child(
+                                                    Icon::default()
+                                                        .path("icons/chevron-right.svg")
+                                                        .xsmall(),
+                                                ),
+                                        )
                                 },
                             )),
                     )

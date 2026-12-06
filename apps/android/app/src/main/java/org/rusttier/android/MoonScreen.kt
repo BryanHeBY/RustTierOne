@@ -6,25 +6,36 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -38,10 +49,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -112,6 +128,7 @@ internal fun MoonPeerList(
                 Card(
                     onClick = { navigate(MoonNavigation(moon.id)) },
                     modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = moonDetailColor()),
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -207,13 +224,26 @@ private fun outcomeLabel(outcome: String) = when (outcome) {
 }
 
 @Composable
+private fun moonDetailColor(): Color = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
+    Color(0xFF332641)
+} else {
+    Color(0xFFF0E7F7)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun MoonDetail(
     moon: MoonEntry, endpoint: MoonEndpointRow?, probe: MoonProbeState?, sessionActive: Boolean,
     busy: Boolean, modifier: Modifier, openEndpoint: (MoonEndpointRow) -> Unit, test: () -> Unit, remove: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val monospace = FontFamily.Monospace
-    val canTest = sessionActive && !busy && moon.revision != null && moon.roots.any { it.endpoints.isNotEmpty() }
+    val hasEndpoints = moon.revision != null && moon.roots.any { it.endpoints.isNotEmpty() }
+    val canTest = sessionActive && !busy && hasEndpoints
+    var choosingSpeedEndpoint by rememberSaveable(moon.id) { mutableStateOf(false) }
+    if (choosingSpeedEndpoint && endpoint == null) {
+        MoonSpeedPicker(moon.endpoints()) { choosingSpeedEndpoint = false }
+    }
     LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item(key = "title") {
@@ -234,8 +264,19 @@ private fun MoonDetail(
         }
         item(key = "probe-actions") {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(onClick = test, enabled = canTest) {
-                    Text(stringResource(if (endpoint == null) R.string.moon_probe_test else R.string.moon_test_endpoint))
+                if (endpoint == null) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = test, enabled = canTest) {
+                            Text(stringResource(R.string.moon_probe_test))
+                        }
+                        Button(onClick = { choosingSpeedEndpoint = true }, enabled = hasEndpoints) {
+                            Text(stringResource(R.string.peer_speed_test))
+                        }
+                    }
+                } else {
+                    Button(onClick = test, enabled = canTest) {
+                        Text(stringResource(R.string.moon_test_endpoint))
+                    }
                 }
                 if (!sessionActive) Text(stringResource(R.string.moon_probe_requires_vpn), color = colors.onSurfaceVariant)
                 else if (probe?.running == true) Text(stringResource(R.string.moon_probe_running), color = colors.onSurfaceVariant)
@@ -245,7 +286,8 @@ private fun MoonDetail(
         if (endpoint == null) {
             moon.roots.forEach { root ->
                 item(key = root.id) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(Modifier.fillMaxWidth().background(moonDetailColor(), MaterialTheme.shapes.medium).padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(stringResource(R.string.moon_root, root.id), style = MaterialTheme.typography.titleSmall)
                         if (root.endpoints.isEmpty()) Text(stringResource(R.string.moon_no_endpoints), color = colors.onSurfaceVariant)
                         else OutlinedCard(Modifier.fillMaxWidth()) {
@@ -290,7 +332,8 @@ private fun MoonDetail(
                 item(key = "not-tested") { Text(stringResource(R.string.moon_not_tested), color = colors.onSurfaceVariant) }
             }
             items(rows) { row ->
-                OutlinedCard(Modifier.fillMaxWidth()) {
+                OutlinedCard(Modifier.fillMaxWidth(),
+                    colors = CardDefaults.outlinedCardColors(containerColor = moonDetailColor())) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         row.address?.let { Text(it, fontFamily = monospace) }
                         StatusBadge(stringResource(outcomeLabel(row.outcome)), probeTone(listOf(row), null))
@@ -300,6 +343,46 @@ private fun MoonDetail(
             }
         }
     }
+}
+
+@Composable
+private fun MoonSpeedPicker(endpoints: List<MoonEndpointRow>, dismiss: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val selectedLabel = stringResource(R.string.moon_speed_endpoint_selected)
+    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(stringResource(R.string.peer_speed_test)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.moon_speed_choose_endpoint))
+                Column(Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()).selectableGroup(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    endpoints.forEach { endpoint ->
+                        val key = "${endpoint.root}/${endpoint.url}"
+                        val checked = selected == key
+                        Row(Modifier.fillMaxWidth().selectable(
+                            selected = checked, role = Role.RadioButton, onClick = { selected = key },
+                        ).semantics { if (checked) stateDescription = selectedLabel }
+                            .padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = checked, onClick = null)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(endpoint.url, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                                Text(stringResource(R.string.moon_root, endpoint.root), color = colors.onSurfaceVariant,
+                                    style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+                Text(stringResource(R.string.moon_speed_unavailable), color = colors.onSurfaceVariant)
+            }
+        },
+        confirmButton = {
+            Button(onClick = {}, enabled = false) { Text(stringResource(R.string.moon_speed_start)) }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(android.R.string.cancel)) } },
+    )
 }
 
 @Composable
@@ -315,6 +398,10 @@ private fun EndpointTableRow(port: String, status: String, latency: String, tone
             if (tone == null) Text(status, textAlign = TextAlign.Center, style = style)
             else StatusBadge(status, tone)
         }
-        Text(latency, Modifier.weight(1f), textAlign = TextAlign.Center, style = style)
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            Text(latency, Modifier.padding(horizontal = 12.dp), textAlign = TextAlign.Center, style = style)
+            if (click != null) Icon(painterResource(R.drawable.ic_back_networks), contentDescription = null,
+                modifier = Modifier.align(Alignment.CenterEnd).size(12.dp).rotate(180f), tint = colors.onSurfaceVariant)
+        }
     }
 }

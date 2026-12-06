@@ -357,7 +357,7 @@ impl PeerTable {
                     Button::new("peer-speed-test")
                         .small()
                         .outline()
-                        .label(local("Speed test", "测速"))
+                        .label(local("Deep speed test", "深度测速"))
                         .disabled(true),
                 );
         }
@@ -430,7 +430,11 @@ impl TableDelegate for PeerTable {
         match self.visible_row(row) {
             Some(PeerRow::Detail { expanded, detail }) => item
                 .relative()
-                .bg(cx.theme().muted)
+                .bg(if cx.theme().is_dark() {
+                    rgb(0x203346)
+                } else {
+                    rgb(0xDFEDF8)
+                })
                 .child(div().absolute().inset_0().child(self.detail_line(
                     &self.peers[expanded],
                     detail,
