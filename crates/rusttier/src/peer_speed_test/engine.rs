@@ -25,6 +25,11 @@ use train::{ReceiveTrain, SendTrain};
 const HANDSHAKE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_millis(200);
 const COOLDOWN: Duration = Duration::from_secs(1);
+// A previous one-shot operation can still occupy the remote slot while its
+// terminal message is lost or a diagnostic stream closes. Give the new
+// independently authenticated Open time for remote expiry, cooldown, and retries.
+const OPERATION_OPEN_TIMEOUT: Duration =
+    HANDSHAKE.saturating_add(HANDSHAKE).saturating_add(COOLDOWN);
 const CHECK_AUTHORIZATION: Duration = Duration::from_millis(100);
 const ADMISSION_INTERVAL: Duration = Duration::from_millis(40);
 const TICK: Duration = Duration::from_millis(10);
@@ -294,6 +299,7 @@ impl Engine {
             let mut session = Session::new(peer, key, route, options, Stage::Opening, now)?;
             let operation = ClientPlan::first(mode);
             session.operation = Some(operation);
+            session.expiry = now + OPERATION_OPEN_TIMEOUT;
             session.send(link, Message::OpenOperation(operation, options))?;
             session.retry = Some((Message::OpenOperation(operation, options), now + RETRY));
             Ok(session)
@@ -1153,7 +1159,7 @@ impl Session {
         self.advance(
             Stage::Opening,
             Some(Message::OpenOperation(next, self.options)),
-            2 * HANDSHAKE + COOLDOWN,
+            OPERATION_OPEN_TIMEOUT,
             now,
         );
         Ok(Outcome::Active)

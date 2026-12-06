@@ -1071,7 +1071,7 @@ fn composed_plan_cancels_between_operations_and_never_downgrades() {
     let (key, _) = Message::decode(&cw.outgoing[0]).unwrap();
     let legacy = Message::ChallengeReversed(7).encode(key, &[0; PAYLOAD_BYTES]);
     client.receive_from(&mut cw, SERVER, Route::Peer, &legacy, start + TICK);
-    for tick in 1..=(HANDSHAKE.as_millis() / TICK.as_millis()) as u32 {
+    for tick in 1..=(OPERATION_OPEN_TIMEOUT.as_millis() / TICK.as_millis()) as u32 {
         client.tick(&mut cw, start + TICK * tick);
     }
     assert!(matches!(
@@ -1082,6 +1082,65 @@ fn composed_plan_cancels_between_operations_and_never_downgrades() {
         message(payload),
         Message::OpenOperation(Operation::Ping, _) | Message::Cancel
     )));
+}
+
+#[test]
+fn new_measurement_waits_for_the_previous_responder_slot_after_lost_complete() {
+    let (mut client, mut server) = (Engine::default(), Engine::default());
+    let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
+    let start = Instant::now();
+    let (reply, mut first) = tokio::sync::oneshot::channel();
+    client.measure(
+        &mut cw,
+        SERVER,
+        NETWORK,
+        (options(), PeerMeasurementMode::Upload),
+        (reply, None),
+        start,
+    );
+    let first_finished = (1..400)
+        .find_map(|tick| {
+            let now = start + TICK * tick;
+            for payload in std::mem::take(&mut cw.outgoing) {
+                // Closing a diagnostic stream after the local result can strand its
+                // advisory final packet. The responder must time out independently.
+                if message(&payload) != Message::Complete {
+                    server.receive_from(&mut sw, CLIENT, Route::Peer, &payload, now);
+                }
+            }
+            for payload in std::mem::take(&mut sw.outgoing) {
+                client.receive_from(&mut cw, SERVER, Route::Peer, &payload, now);
+            }
+            client.tick(&mut cw, now);
+            server.tick(&mut sw, now);
+            first.try_recv().ok().map(|result| {
+                result.unwrap();
+                now
+            })
+        })
+        .expect("first upload completed");
+    assert!(server.active());
+    cw.outgoing.clear();
+
+    let second_started = first_finished + COOLDOWN;
+    let (reply, mut second) = tokio::sync::oneshot::channel();
+    client.measure(
+        &mut cw,
+        SERVER,
+        NETWORK,
+        (options(), PeerMeasurementMode::Ping),
+        (reply, None),
+        second_started,
+    );
+    for tick in 1..800 {
+        let now = second_started + TICK * tick;
+        step(now, &mut client, &mut cw, &mut server, &mut sw);
+        if let Ok(result) = second.try_recv() {
+            result.expect("new operation should wait for the previous responder cooldown");
+            return;
+        }
+    }
+    panic!("second measurement did not complete");
 }
 
 #[cfg(feature = "moon-endpoints")]
