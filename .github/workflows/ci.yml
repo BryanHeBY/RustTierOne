@@ -117,6 +117,12 @@ jobs:
           python3 tests/linux-interop.py --stock-moon-seed --upstream "$stock" \
             --rusttier-idtool target/debug/rusttier-idtool
           python3 tests/idtool-interop.py --upstream "$stock"
+      - name: Verify caller-owned TUN with stock ZeroTier
+        if: matrix.arch == 'x64'
+        run: |
+          cargo build --locked -p rusttier --example tun-client
+          python3 tests/linux-interop.py --ip-port target/debug/examples/tun-client \
+            --upstream "$RUNNER_TEMP/stock-zerotier/usr/sbin/zerotier-one"
       - name: Run upstream and RustTier native self-tests
         env:
           MAKEFLAGS: -j2
@@ -550,7 +556,7 @@ jobs:
             exit 1
           fi
           if [[ "$APP_ABI" == arm64-v8a ]]; then
-            python3 tests/android-elf.py apps/android/app/build/rusttier/jniLibs/arm64-v8a/libRustTierOneJNI.so
+            python3 tests/android-elf.py --apk apps/android/app/build/outputs/apk/debug/app-debug.apk
             "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 apps/android/app/build/outputs/apk/debug/app-debug.apk
           fi
       - name: Verify VPN lifecycle on the emulator

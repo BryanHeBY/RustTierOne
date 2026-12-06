@@ -5,7 +5,9 @@ import argparse
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
+from zipfile import ZipFile
 
 
 def check(path: Path, allowed: set[str]) -> None:
@@ -36,11 +38,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path)
     parser.add_argument("--needs-rusttier", action="store_true")
+    parser.add_argument("--apk", action="store_true", help="verify every ARM64 JNI library in an APK")
     args = parser.parse_args()
     allow = {"libc.so", "libdl.so", "libm.so", "liblog.so", "libandroid.so"}
     if args.needs_rusttier:
         allow.add("librusttierone.so")
-    check(args.library, allow)
+    if not args.apk:
+        check(args.library, allow)
+        return
+    with ZipFile(args.library) as archive, tempfile.TemporaryDirectory(prefix="rusttier-elf-") as work:
+        libraries = [name for name in archive.namelist() if re.fullmatch(r"lib/arm64-v8a/[^/]+\.so", name)]
+        if not libraries:
+            raise ValueError(f"{args.library}: no ARM64 JNI libraries")
+        for name in libraries:
+            library = Path(work) / Path(name).name
+            library.write_bytes(archive.read(name))
+            check(library, allow)
 
 
 if __name__ == "__main__":
