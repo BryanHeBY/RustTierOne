@@ -28,7 +28,7 @@ def tool(variable, default):
     """Use an explicit override, then prefer the documented LLVM major."""
     if name := os.environ.get(variable):
         return name
-    return shutil.which(f"{default}-18") or default
+    return shutil.which(f"{default}-20") or default
 
 
 def git(*args):
