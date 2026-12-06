@@ -10,13 +10,13 @@ All jobs treat Clippy warnings as errors for their platform's Rust targets. Wind
 
 ## Native formatting and static analysis
 
-On Linux with GCC development headers and LLVM 20, run the same check as the native CI job.
+On Linux with GCC development headers and LLVM 23, run the same check as the native CI job.
 
 ```sh
 python3 tests/check-native.py
 ```
 
-Use `--format-only` or `--lint-only` to run one check, and `--fix-format` to apply formatting. The script prefers the versioned LLVM 20 executable names. Set `CLANG_FORMAT`, `CLANG_TIDY`, `CLANG`, or `CLANGXX` to use a tool from a different installation.
+Use `--format-only` or `--lint-only` to run one check, and `--fix-format` to apply formatting. The script prefers versioned LLVM 23 tools, then LLVM 20. Set `CLANG_FORMAT`, `CLANG_TIDY`, `CLANG`, or `CLANGXX` to use a different installation. CI also checks formatting with LLVM 20. Distribution packages keep their documented build toolchains and libc baselines.
 
 Clang-format checks the project's C/C++ sources in `crates/`, `examples/`, `packaging/` and `tests/`. In the ZeroTier snapshot it checks added or changed lines against the original import and uses the upstream style. The formatting check needs a Git clone with the vendor import commit in its history. Third-party code under `vendor/zerotier-one/ext/` retains its own formatting.
 
