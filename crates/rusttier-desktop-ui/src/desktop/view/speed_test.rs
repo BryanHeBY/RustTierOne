@@ -1,19 +1,19 @@
 //! Share the traffic controls and gauges between peer and physical Moon tests.
 
-use std::collections::BTreeSet;
-
 use gpui_kit::base::Selectable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_management_client::peer_speed_test::{
-    PeerSpeedTestReply, PeerSpeedTestRequest, PeerSpeedTestSupport, PeerSpeedTestTransfer,
+    PeerSpeedTestPhase, PeerSpeedTestReply, PeerSpeedTestRequest, PeerSpeedTestSupport,
+    PeerSpeedTestTransfer,
 };
 
 use super::DesktopView;
 use crate::management::{
-    Action, Network, Peer, PeerSpeedTestState, SpeedSupportState, SpeedTestDestination,
+    Action, Network, Peer, PeerSpeedTestState, RateSample, SpeedSupportState, SpeedSupportTarget,
+    SpeedTestDestination, SpeedTrace,
 };
 
 const RATE_LIMIT: u32 = 524_288;
@@ -24,7 +24,7 @@ pub(super) fn authorized_for_speed_test(network: &Network) -> bool {
 }
 
 struct Selection {
-    network: String,
+    network: Option<String>,
     seconds: u32,
     endpoint: Option<usize>,
 }
@@ -37,16 +37,36 @@ pub(super) struct SpeedTestChoice {
 
 impl DesktopView {
     pub(super) fn speed_support_state(&self, peer: &str) -> Option<SpeedSupportState> {
-        self.data.speed_support.get(peer).copied()
+        self.data.speed_support_state(&SpeedSupportTarget {
+            peer: peer.to_owned(),
+            network: None,
+        })
     }
 
     pub(super) fn supports_speed_test(&self, peer: &str, exact: bool) -> bool {
-        matches!(self.speed_support_state(peer), Some(SpeedSupportState::Complete(PeerSpeedTestSupport::Confirmed { moon_endpoint })) if !exact || moon_endpoint)
+        self.speed_support_state(peer)
+            .is_some_and(|state| state.supports(exact))
     }
 
     pub(super) fn check_speed_support(
         &mut self,
-        mut peers: Vec<String>,
+        peers: Vec<String>,
+        retry: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = peers
+            .into_iter()
+            .map(|peer| SpeedSupportTarget {
+                peer,
+                network: None,
+            })
+            .collect();
+        self.check_speed_targets(targets, retry, cx);
+    }
+
+    fn check_speed_targets(
+        &mut self,
+        mut targets: Vec<SpeedSupportTarget>,
         retry: bool,
         cx: &mut Context<Self>,
     ) {
@@ -55,19 +75,25 @@ impl DesktopView {
         }) else {
             return;
         };
-        peers.retain(|peer| {
-            peer != &snapshot.status.address
-                && match self.speed_support_state(peer) {
+        targets.retain(|target| {
+            target.peer != snapshot.status.address
+                && target.network.as_ref().is_none_or(|id| {
+                    snapshot
+                        .networks
+                        .iter()
+                        .any(|network| &network.id == id && authorized_for_speed_test(network))
+                })
+                && match self.data.speed_support_state(target) {
                     Some(SpeedSupportState::Checking(_)) => false,
                     Some(SpeedSupportState::Complete(_)) => retry,
                     None => true,
                 }
         });
-        if !peers.is_empty() {
+        if !targets.is_empty() {
             self.send(
                 Action::CheckSpeedSupport {
                     node: snapshot.status.address.clone(),
-                    peers,
+                    targets,
                     retry,
                 },
                 cx,
@@ -81,11 +107,6 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let known: BTreeSet<String> = peer
-            .network_ips
-            .iter()
-            .map(|entry| entry.network_id.clone())
-            .collect();
         let title = peer.display_name.as_ref().map_or_else(
             || peer.address.clone(),
             |name| format!("{name} · {}", peer.address),
@@ -95,14 +116,13 @@ impl DesktopView {
             label: String::new(),
             detail: String::new(),
         };
-        self.open_speed_test(title, vec![choice], known, window, cx);
+        self.open_speed_test(title, vec![choice], window, cx);
     }
 
     pub(super) fn open_speed_test(
         &self,
         title: String,
         choices: Vec<SpeedTestChoice>,
-        known: BTreeSet<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -115,24 +135,25 @@ impl DesktopView {
         let moon = choices
             .first()
             .is_some_and(|choice| matches!(choice.destination, SpeedTestDestination::Moon { .. }));
-        let authorized: Vec<_> = snapshot
+        let mut networks: Vec<_> = snapshot
             .networks
             .iter()
             .filter(|network| authorized_for_speed_test(network))
+            .map(|network| {
+                let caption = if network.name.is_empty() {
+                    network.id.clone()
+                } else {
+                    format!("{} · {}", network.name, network.id)
+                };
+                (Some(network.id.clone()), caption)
+            })
             .collect();
-        let shared = authorized
-            .iter()
-            .any(|network| known.contains(network.id.as_str()));
-        let networks: Vec<_> = authorized
-            .into_iter()
-            .filter(|network| !shared || known.contains(network.id.as_str()))
-            .map(|network| (network.id.clone(), network.name.clone()))
-            .collect();
-        let Some((default, _)) = networks.first() else {
+        if networks.is_empty() {
             return;
-        };
+        }
+        networks.insert(0, (None, self.local("Automatic", "自动选择").to_owned()));
         let selection = cx.new(|_| Selection {
-            network: default.clone(),
+            network: None,
             seconds: DURATIONS[0],
             endpoint: (choices.len() == 1).then_some(0),
         });
@@ -143,18 +164,31 @@ impl DesktopView {
             };
             view.update(cx, |view, cx| {
                 let current = selection.read(cx);
-                let busy = matches!(view.data.speed_test, Some((_, PeerSpeedTestState::Running)));
-                let target = current.endpoint.map(|index| &choices[index].destination);
-                let supported = target.is_some_and(|target| match target {
-                    SpeedTestDestination::Peer(peer) => view.supports_speed_test(peer, false),
-                    SpeedTestDestination::Moon { root, .. } => view.supports_speed_test(root, true),
-                });
-                let status = view
+                let busy = view
                     .data
                     .speed_test
                     .as_ref()
-                    .filter(|(destination, _)| Some(destination) == target)
-                    .map(|(_, status)| status);
+                    .is_some_and(|run| run.state == PeerSpeedTestState::Running);
+                let target = current.endpoint.map(|index| &choices[index].destination);
+                let support_target =
+                    target.map(|target| target.support_target(current.network.clone()));
+                let support = support_target
+                    .as_ref()
+                    .and_then(|target| view.data.speed_support_state(target));
+                let supported = support.is_some_and(|state| state.supports(moon))
+                    || (moon
+                        && support
+                            == Some(SpeedSupportState::Complete(
+                                PeerSpeedTestSupport::Unconfirmed,
+                            )));
+                let run = view.data.speed_test.as_ref().filter(|run| {
+                    Some(&run.destination) == target && run.network == current.network
+                });
+                let status = run.map(|run| &run.state);
+                let empty_trace = SpeedTrace::default();
+                let trace = run.map_or(&empty_trace, |run| &run.trace);
+                let duration_ms = run.map_or(current.seconds * 1000, |run| run.duration_ms);
+                let active = matches!(status, Some(PeerSpeedTestState::Running));
                 let report = match status {
                     Some(PeerSpeedTestState::Complete(Ok(PeerSpeedTestReply::Complete {
                         report,
@@ -163,10 +197,10 @@ impl DesktopView {
                 };
                 let theme = cx.theme();
                 let options = PeerSpeedTestRequest {
-                    network_id: Some(current.network.clone()),
+                    network_id: current.network.clone(),
                     duration_ms: Some(current.seconds * 1000),
-                    max_bytes_per_second: Some(RATE_LIMIT),
-                    max_bytes_per_direction: Some(RATE_LIMIT * current.seconds),
+                    max_bytes_per_second: None,
+                    max_bytes_per_direction: None,
                 };
                 let target = target.cloned();
                 dialog
@@ -201,6 +235,8 @@ impl DesktopView {
                                 .gap_2()
                                 .children(choices.iter().enumerate().map(|(index, choice)| {
                                     let form = selection.clone();
+                                    let auth =
+                                        choice.destination.support_target(current.network.clone());
                                     div()
                                         .flex()
                                         .flex_col()
@@ -212,13 +248,20 @@ impl DesktopView {
                                                 .selected(current.endpoint == Some(index))
                                                 .disabled(busy)
                                                 .label(choice.label.clone())
-                                                .on_click(move |_, window, cx| {
-                                                    form.update(cx, |form, cx| {
-                                                        form.endpoint = Some(index);
-                                                        cx.notify();
-                                                    });
-                                                    window.refresh();
-                                                }),
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        form.update(cx, |form, cx| {
+                                                            form.endpoint = Some(index);
+                                                            cx.notify();
+                                                        });
+                                                        view.check_speed_targets(
+                                                            vec![auth.clone()],
+                                                            false,
+                                                            cx,
+                                                        );
+                                                        window.refresh();
+                                                    },
+                                                )),
                                         )
                                         .child(
                                             div()
@@ -242,29 +285,74 @@ impl DesktopView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .children(networks.iter().enumerate().map(|(index, (id, name))| {
+                            .children(networks.iter().enumerate().map(|(index, (id, caption))| {
                                 let form = selection.clone();
                                 let id = id.clone();
-                                let caption = if name.is_empty() {
-                                    id.clone()
-                                } else {
-                                    format!("{name} · {id}")
-                                };
+                                let auth = target
+                                    .as_ref()
+                                    .map(|target| target.support_target(id.clone()));
                                 Button::new(("speed-network", index))
                                     .small()
                                     .outline()
                                     .selected(id == current.network)
                                     .disabled(busy)
-                                    .label(caption)
-                                    .on_click(move |_, window, cx| {
+                                    .label(caption.clone())
+                                    .on_click(cx.listener(move |view, _, window, cx| {
                                         form.update(cx, |form, cx| {
                                             form.network.clone_from(&id);
                                             cx.notify();
                                         });
+                                        if let Some(auth) = &auth {
+                                            view.check_speed_targets(vec![auth.clone()], false, cx);
+                                        }
                                         window.refresh();
-                                    })
+                                    }))
                             })),
                     )
+                    .when_some(support_target.filter(|_| !supported), |dialog, target| {
+                        let checking = matches!(support, Some(SpeedSupportState::Checking(_)));
+                        let message = match support {
+                            Some(SpeedSupportState::Checking(_)) => {
+                                view.local("Checking support…", "正在确认支持…")
+                            }
+                            Some(SpeedSupportState::Complete(
+                                PeerSpeedTestSupport::Unauthorized
+                                | PeerSpeedTestSupport::SharedNetworkRequired,
+                            )) => view.local(
+                                "Shared network authorization is unverified.",
+                                "尚未验证所选网络的共享授权。",
+                            ),
+                            Some(SpeedSupportState::Complete(
+                                PeerSpeedTestSupport::Confirmed { .. },
+                            )) => view.local(
+                                "The root did not confirm exact endpoint testing.",
+                                "根节点未确认支持指定端点测速。",
+                            ),
+                            _ => view.local("Peer support is unconfirmed.", "对端支持尚未确认。"),
+                        };
+                        dialog.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_sm()
+                                .child(message)
+                                .child(
+                                    Button::new("check-speed-network")
+                                        .small()
+                                        .outline()
+                                        .disabled(busy || checking)
+                                        .label(view.local("Check support", "检查支持情况"))
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.check_speed_targets(
+                                                vec![target.clone()],
+                                                true,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -294,9 +382,54 @@ impl DesktopView {
                         div()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child(view.local(
-                                "Application throughput up to 4.19 Mbit/s",
-                                "应用层吞吐上限 4.19 Mbit/s",
+                            .child(format!(
+                                "{} {:.2} Mbit/s",
+                                view.local("Application throughput cap", "应用层吞吐上限"),
+                                8. * f64::from(RATE_LIMIT) / 1e6,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(test_message(view, status, busy).unwrap_or_else(|| {
+                                if active {
+                                    match trace.phase {
+                                        None => view.local("Connecting…", "正在连接…"),
+                                        Some(PeerSpeedTestPhase::Latency) => view.local(
+                                            "Measuring latency and jitter…",
+                                            "正在测量延迟和抖动…",
+                                        ),
+                                        Some(PeerSpeedTestPhase::Download) => {
+                                            view.local("Measuring download…", "正在测量下载…")
+                                        }
+                                        Some(PeerSpeedTestPhase::Upload) => {
+                                            view.local("Measuring upload…", "正在测量上传…")
+                                        }
+                                    }
+                                } else if report.is_some() {
+                                    view.local("Measurement complete", "测速完成")
+                                } else {
+                                    view.local("Ready to measure", "准备测速")
+                                }
+                                .to_owned()
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_4()
+                            .text_sm()
+                            .child(latency_metric(
+                                view.local("Latency", "延迟"),
+                                report.map(|report| report.rtt_ms).or(trace.rtt_ms),
+                            ))
+                            .child(latency_metric(
+                                view.local("Jitter", "抖动"),
+                                trace.jitter_ms,
+                            ))
+                            .child(latency_metric(
+                                view.local("Latest loaded RTT", "最近一次负载延迟"),
+                                trace.loaded_latency_ms,
                             )),
                     )
                     .child(
@@ -305,40 +438,65 @@ impl DesktopView {
                             .gap_2()
                             .child(gauge(
                                 view,
-                                view.local("Download", "下载"),
-                                report.map(|r| &r.download),
-                                theme.success,
+                                GaugeReading {
+                                    title: view.local("Download", "下载"),
+                                    transfer: report.map(|r| &r.download),
+                                    sample: trace.download.back(),
+                                    progress: direction_progress(
+                                        trace,
+                                        PeerSpeedTestPhase::Download,
+                                        duration_ms,
+                                        report.is_some(),
+                                    ),
+                                    color: theme.success,
+                                },
                                 cx,
                             ))
                             .child(gauge(
                                 view,
-                                view.local("Upload", "上传"),
-                                report.map(|r| &r.upload),
-                                theme.info,
+                                GaugeReading {
+                                    title: view.local("Upload", "上传"),
+                                    transfer: report.map(|r| &r.upload),
+                                    sample: trace.upload.back(),
+                                    progress: direction_progress(
+                                        trace,
+                                        PeerSpeedTestPhase::Upload,
+                                        duration_ms,
+                                        report.is_some(),
+                                    ),
+                                    color: theme.info,
+                                },
                                 cx,
                             )),
                     )
-                    .when_some(report, |dialog, report| {
-                        dialog
-                            .child(div().text_sm().child(format!(
-                                "{} {:.1} ms · {} {}",
-                                view.local("Round trip", "往返延迟"),
-                                report.rtt_ms,
-                                view.local("Network", "网络"),
-                                report.network_id,
-                            )))
-                            .when_some(report.moon_endpoint.as_ref(), |dialog, endpoint| {
-                                dialog.child(
-                                    div().text_sm().child(format!(
-                                        "{} · {}",
-                                        endpoint.endpoint, endpoint.address
-                                    )),
-                                )
-                            })
-                    })
-                    .when_some(test_message(view, status, busy), |dialog, message| {
-                        dialog.child(div().text_sm().child(message))
-                    })
+                    .child(speed_chart(view, trace, duration_ms, cx))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                        if report.is_some() {
+                            view.local("Upload received by peer", "上传为对端实收")
+                        } else {
+                            view.local("Live upload sent locally", "实时上传为本地发送")
+                        },
+                    ))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                        report.map_or_else(
+                            || view.local("Network: —", "网络：—").to_owned(),
+                            |report| {
+                                format!("{}: {}", view.local("Network", "网络"), report.network_id)
+                            },
+                        ),
+                    ))
+                    .child(
+                        div().text_sm().text_color(theme.muted_foreground).child(
+                            report
+                                .and_then(|report| report.moon_endpoint.as_ref())
+                                .map_or_else(
+                                    || "—".to_owned(),
+                                    |endpoint| {
+                                        format!("{} · {}", endpoint.endpoint, endpoint.address)
+                                    },
+                                ),
+                        ),
+                    )
                     .footer(
                         Button::new("run-peer-speed-test")
                             .primary()
@@ -368,9 +526,7 @@ fn test_message(
     let text = match status {
         None if busy => view.local("Another speed test is running…", "另一项测速正在运行…"),
         None | Some(PeerSpeedTestState::Complete(Ok(Reply::Complete { .. }))) => return None,
-        Some(PeerSpeedTestState::Running) => {
-            view.local("Measuring the peer path…", "正在测量对端路径…")
-        }
+        Some(PeerSpeedTestState::Running) => return None,
         Some(PeerSpeedTestState::Complete(Err(error))) => return Some(error.clone()),
         Some(PeerSpeedTestState::Complete(Ok(reply))) => match reply {
             Reply::SharedNetworkRequired | Reply::Unauthorized => view.local(
@@ -393,22 +549,51 @@ fn test_message(
     Some(text.to_owned())
 }
 
-fn gauge(
-    view: &DesktopView,
+fn latency_metric(label: &'static str, sample: Option<f64>) -> Div {
+    div().flex_1().child(format!(
+        "{label}: {}",
+        sample.map_or_else(|| "—".to_owned(), |ms| format!("{ms:.1} ms"))
+    ))
+}
+
+fn direction_progress(
+    trace: &SpeedTrace,
+    direction: PeerSpeedTestPhase,
+    duration_ms: u32,
+    complete: bool,
+) -> f32 {
+    if complete || trace.finished_directions.contains(&direction) {
+        return 1.;
+    }
+    if trace.phase != Some(direction) {
+        return 0.;
+    }
+    (trace.phase_elapsed_ms / f64::from(duration_ms.max(1))).clamp(0., 1.) as f32
+}
+
+struct GaugeReading<'a> {
     title: &'static str,
-    transfer: Option<&PeerSpeedTestTransfer>,
+    transfer: Option<&'a PeerSpeedTestTransfer>,
+    sample: Option<&'a RateSample>,
+    progress: f32,
     color: Hsla,
-    cx: &App,
-) -> Div {
+}
+
+fn gauge(view: &DesktopView, reading: GaugeReading<'_>, cx: &App) -> Div {
+    let GaugeReading {
+        title,
+        transfer,
+        sample,
+        progress,
+        color,
+    } = reading;
     let theme = cx.theme();
     let track = theme.border;
-    let fraction = transfer.map_or(0., |value| {
-        value.bits_per_second / (8. * f64::from(RATE_LIMIT))
-    });
-    let value = transfer.map_or_else(
-        || "—".to_owned(),
-        |value| format!("{:.2}", value.bits_per_second / 1e6),
-    );
+    let rate = transfer
+        .map(|value| value.bits_per_second)
+        .or_else(|| sample.map(|sample| sample.bits_per_second));
+    let fraction = rate.map_or(0., |value| value / (8. * f64::from(RATE_LIMIT)));
+    let value = rate.map_or_else(|| "—".to_owned(), |value| format!("{:.2}", value / 1e6));
     div()
         .flex_1()
         .min_w_0()
@@ -473,19 +658,139 @@ fn gauge(
                         ),
                 ),
         )
-        .when_some(transfer, |gauge, transfer| {
-            gauge.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "{:.1} {} · {:.2} MiB",
-                        transfer.duration_ms / 1000.,
-                        view.local("s", "秒"),
-                        transfer.bytes_received as f64 / 1_048_576.
-                    )),
-            )
-        })
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(3.))
+                .rounded_full()
+                .bg(track)
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .h_full()
+                        .w(relative(progress))
+                        .rounded_full()
+                        .bg(theme.muted_foreground),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(transfer.map_or_else(
+                    || "—".to_owned(),
+                    |transfer| {
+                        format!(
+                            "{:.1} {} · {:.2} MiB",
+                            transfer.duration_ms / 1000.,
+                            view.local("s", "秒"),
+                            transfer.bytes_received as f64 / 1_048_576.
+                        )
+                    },
+                )),
+        )
+}
+
+fn speed_chart(view: &DesktopView, trace: &SpeedTrace, duration_ms: u32, cx: &App) -> Div {
+    let theme = cx.theme();
+    let (upload_color, download_color, border) = (theme.info, theme.success, theme.border);
+    let upload = trace.upload.clone();
+    let download = trace.download.clone();
+    let rate_limit = 8. * f64::from(RATE_LIMIT);
+    let vertical_max = upload
+        .iter()
+        .chain(&download)
+        .fold(rate_limit, |max, sample| max.max(sample.bits_per_second));
+    let horizontal_max = upload
+        .back()
+        .iter()
+        .chain(download.back().iter())
+        .fold(f64::from(duration_ms.max(1)), |max, sample| {
+            max.max(sample.elapsed_ms)
+        });
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .text_xs()
+                .child(view.local("Speed over time", "实时速率曲线"))
+                .child(
+                    div()
+                        .text_color(download_color)
+                        .child(view.local("Download", "下载")),
+                )
+                .child(
+                    div()
+                        .text_color(upload_color)
+                        .child(view.local("Local upload", "本地发送")),
+                ),
+        )
+        .child(
+            div()
+                .relative()
+                .h(px(58.))
+                .w_full()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let pad = px(4.);
+                            let w = bounds.size.width - 2. * pad;
+                            let h = bounds.size.height - 2. * pad;
+                            if w <= px(0.) || h <= px(0.) {
+                                return;
+                            }
+                            for (series, color) in
+                                [(&download, download_color), (&upload, upload_color)]
+                            {
+                                let mut path = PathBuilder::stroke(px(2.));
+                                for (i, sample) in series.iter().enumerate() {
+                                    let x =
+                                        (sample.elapsed_ms / horizontal_max).clamp(0., 1.) as f32;
+                                    let y = (sample.bits_per_second / vertical_max).clamp(0., 1.)
+                                        as f32;
+                                    let p = point(
+                                        bounds.origin.x + pad + x * w,
+                                        bounds.origin.y + pad + (1. - y) * h,
+                                    );
+                                    if series.len() == 1 {
+                                        let radius = px(1.5);
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(p.x - radius, p.y - radius),
+                                                size(2. * radius, 2. * radius),
+                                            ),
+                                            color,
+                                        ));
+                                    } else if i == 0 {
+                                        path.move_to(p)
+                                    } else {
+                                        path.line_to(p)
+                                    }
+                                }
+                                if series.len() > 1
+                                    && let Ok(path) = path.build()
+                                {
+                                    window.paint_path(path, color);
+                                }
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                ),
+        )
 }
 
 fn speed_arc(
@@ -515,5 +820,31 @@ fn speed_arc(
     );
     if let Ok(path) = arc.build() {
         window.paint_path(path, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PeerSpeedTestPhase, SpeedTrace, direction_progress};
+
+    #[test]
+    fn both_directions_keep_their_own_progress_in_either_wire_order() {
+        use PeerSpeedTestPhase::{Download, Upload};
+        let mut trace = SpeedTrace::default();
+        for direction in [Download, Upload] {
+            assert_eq!(direction_progress(&trace, direction, 2_000, false), 0.);
+        }
+        for (first, second) in [(Download, Upload), (Upload, Download)] {
+            trace.phase = Some(first);
+            trace.phase_elapsed_ms = 500.;
+            trace.finished_directions.clear();
+            assert_eq!(direction_progress(&trace, first, 2_000, false), 0.25);
+            assert_eq!(direction_progress(&trace, second, 2_000, false), 0.);
+            trace.finished_directions.push(first);
+            trace.phase = Some(second);
+            assert_eq!(direction_progress(&trace, first, 2_000, false), 1.);
+            assert_eq!(direction_progress(&trace, second, 2_000, false), 0.25);
+            assert_eq!(direction_progress(&trace, second, 2_000, true), 1.);
+        }
     }
 }

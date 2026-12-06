@@ -1,5 +1,6 @@
 //! Select a membership and edit its local policies without changing other networks.
 
+use crate::management::NetworkOperation;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
@@ -63,13 +64,16 @@ impl DesktopView {
                                     .outline()
                                     .label(self.local("Enable all", "全部开启"))
                                     .disabled(
-                                        self.data.network_operation
+                                        self.data.network_operation.is_some()
                                             || networks
                                                 .iter()
                                                 .all(|network| network.enabled == Some(true)),
                                     )
                                     .on_click(cx.listener(|view, _, _, cx| {
-                                        view.send(Action::SetAllNetworksEnabled(true), cx)
+                                        view.change_networks(
+                                            NetworkOperation::All { enabled: true },
+                                            cx,
+                                        )
                                     })),
                             )
                             .child(
@@ -77,13 +81,16 @@ impl DesktopView {
                                     .outline()
                                     .label(self.local("Disable all", "全部关闭"))
                                     .disabled(
-                                        self.data.network_operation
+                                        self.data.network_operation.is_some()
                                             || networks
                                                 .iter()
                                                 .all(|network| network.enabled == Some(false)),
                                     )
                                     .on_click(cx.listener(|view, _, _, cx| {
-                                        view.send(Action::SetAllNetworksEnabled(false), cx)
+                                        view.change_networks(
+                                            NetworkOperation::All { enabled: false },
+                                            cx,
+                                        )
                                     })),
                             ),
                     )
@@ -134,7 +141,7 @@ impl DesktopView {
                             })),
                     )
                     .when_some(network.enabled, |card, enabled| {
-                        let tooltip = if self.data.network_operation {
+                        let tooltip = if self.data.network_operation.is_some() {
                             self.local("Applying…", "正在应用…")
                         } else if enabled {
                             self.local("Pause this network", "暂停此网络")
@@ -245,14 +252,16 @@ impl DesktopView {
         let confirming = self.leaving.as_ref() == Some(&id);
         let leave_id = id.clone();
         let show_diagnostics = network.status == "PORT_ERROR";
-        let status_color = if network.enabled == Some(false) {
+        let status_color = if self.data.network_enabling(network) {
+            theme.warning
+        } else if network.enabled == Some(false) {
             theme.muted_foreground
         } else if network.status == "OK" {
             theme.success
         } else {
             theme.warning
         };
-        let updating = self.data.network_operation;
+        let updating = self.data.network_operation.is_some();
         div().flex().flex_col().gap_3()
             .child(div().flex().flex_wrap().items_center().justify_between().gap_3()
                 .child(div().flex().flex_wrap().items_center().gap_2()
@@ -319,12 +328,16 @@ impl DesktopView {
     ) -> Switch {
         let id = network.id.clone();
         Switch::new(control_id)
-            .checked(enabled)
+            .checked(
+                self.data
+                    .pending_network_enabled(network)
+                    .unwrap_or(enabled),
+            )
             .color(cx.theme().success)
-            .disabled(self.data.network_operation)
+            .disabled(self.data.network_operation.is_some())
             .on_change(cx.listener(move |view, value, _, cx| {
-                view.send(
-                    Action::SetNetworkEnabled {
+                view.change_networks(
+                    NetworkOperation::One {
                         id: id.clone(),
                         enabled: *value,
                     },
@@ -334,7 +347,9 @@ impl DesktopView {
     }
 
     fn network_status_label(&self, network: &Network) -> &'static str {
-        if network.enabled == Some(false) {
+        if self.data.network_enabling(network) {
+            self.local("Waiting to connect", "等待连接")
+        } else if network.enabled == Some(false) {
             self.local("Paused", "已暂停")
         } else {
             self.strings.network_status(&network.status)

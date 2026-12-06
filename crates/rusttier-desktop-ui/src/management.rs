@@ -1,12 +1,13 @@
 //! Keep management I/O off the UI thread and publish typed desktop state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,8 @@ use rusttier_management_client::ManagementClient;
 use rusttier_management_client::moon_probe::{MoonPreference, MoonProbeRequest, MoonProbeResult};
 use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 use rusttier_management_client::peer_speed_test::{
-    MoonSpeedTestRequest, PeerSpeedTestReply, PeerSpeedTestRequest, PeerSpeedTestSupport,
+    MoonSpeedTestRequest, PeerSpeedTestPhase, PeerSpeedTestProgress, PeerSpeedTestReply,
+    PeerSpeedTestRequest, PeerSpeedTestSupport,
 };
 use rusttier_management_client::probe::{ProbeResult, ProbeTarget};
 use rusttier_management_client::service::{self, Operation, Status as ServiceStatus};
@@ -154,12 +156,13 @@ pub(crate) struct View {
     pub startup: Option<service::StartupPolicy>,
     pub probe: Option<Result<ProbeResult, String>>,
     pub moon_probes: BTreeMap<(String, u64), MoonProbeState>,
-    pub speed_test: Option<(SpeedTestDestination, PeerSpeedTestState)>,
-    pub speed_support: BTreeMap<String, SpeedSupportState>,
+    pub speed_test: Option<SpeedTestRun>,
+    pub speed_support: BTreeMap<SpeedSupportTarget, SpeedSupportState>,
     pub peers_refreshing: bool,
     pub administrator_busy: bool,
     pub service_operation: Option<Operation>,
-    pub network_operation: bool,
+    pub network_operation: Option<NetworkOperation>,
+    pub network_revision: u64,
     #[cfg(target_os = "linux")]
     pub grant: Option<Result<(), io::ErrorKind>>,
     #[cfg(target_os = "linux")]
@@ -178,10 +181,115 @@ pub(crate) enum PeerSpeedTestState {
     Complete(Result<PeerSpeedTestReply, String>),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SpeedTestRun {
+    id: u64,
+    pub destination: SpeedTestDestination,
+    pub network: Option<String>,
+    pub state: PeerSpeedTestState,
+    pub duration_ms: u32,
+    pub trace: SpeedTrace,
+}
+
+/// Bounded UI history kept through completion; a final report remains authoritative.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SpeedTrace {
+    pub phase: Option<PeerSpeedTestPhase>,
+    pub rtt_ms: Option<f64>,
+    pub loaded_latency_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub phase_elapsed_ms: f64,
+    pub finished_directions: Vec<PeerSpeedTestPhase>,
+    pub upload: VecDeque<RateSample>,
+    pub download: VecDeque<RateSample>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RateSample {
+    pub elapsed_ms: f64,
+    pub bits_per_second: f64,
+}
+
+impl SpeedTrace {
+    fn absorb(&mut self, sample: PeerSpeedTestProgress) {
+        // Partial and dropped observations are valid; never invent missing samples.
+        if self.phase != Some(sample.phase) {
+            if let Some(phase @ (PeerSpeedTestPhase::Upload | PeerSpeedTestPhase::Download)) =
+                self.phase
+                && !self.finished_directions.contains(&phase)
+            {
+                self.finished_directions.push(phase);
+            }
+            self.phase_elapsed_ms = 0.;
+            self.loaded_latency_ms = None;
+        }
+        if sample.elapsed_ms.is_finite() && sample.elapsed_ms >= 0. {
+            self.phase_elapsed_ms = self.phase_elapsed_ms.max(sample.elapsed_ms);
+        }
+        self.phase = Some(sample.phase);
+        if let Some(jitter) = sample
+            .jitter_ms
+            .filter(|jitter| jitter.is_finite() && *jitter >= 0.)
+        {
+            self.jitter_ms = Some(jitter);
+        }
+        if let Some(loaded) = sample
+            .loaded_latency_ms
+            .filter(|rtt| rtt.is_finite() && *rtt >= 0.)
+        {
+            self.loaded_latency_ms = Some(loaded);
+        }
+        if let Some(rtt) = sample.rtt_ms.filter(|rtt| rtt.is_finite() && *rtt >= 0.) {
+            self.rtt_ms = Some(rtt);
+        }
+        let Some(rate) = sample
+            .bits_per_second
+            .filter(|rate| rate.is_finite() && *rate >= 0.)
+        else {
+            return;
+        };
+        if !sample.elapsed_ms.is_finite() || sample.elapsed_ms < 0. {
+            return;
+        }
+        let series = match sample.phase {
+            PeerSpeedTestPhase::Latency => return,
+            PeerSpeedTestPhase::Upload => &mut self.upload,
+            PeerSpeedTestPhase::Download => &mut self.download,
+        };
+        if series
+            .back()
+            .is_some_and(|last| last.elapsed_ms >= sample.elapsed_ms)
+        {
+            return;
+        }
+        const POINTS_PER_DIRECTION: usize = 128;
+        if series.len() == POINTS_PER_DIRECTION {
+            series.pop_front();
+        }
+        series.push_back(RateSample {
+            elapsed_ms: sample.elapsed_ms,
+            bits_per_second: rate,
+        });
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SpeedSupportState {
     Checking(Instant),
     Complete(PeerSpeedTestSupport),
+}
+
+impl SpeedSupportState {
+    pub(crate) fn supports(self, exact: bool) -> bool {
+        matches!(self, Self::Complete(PeerSpeedTestSupport::Confirmed { moon_endpoint }) if !exact || moon_endpoint)
+    }
+}
+
+/// A capability result applies only to the peer and authorization network checked.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct SpeedSupportTarget {
+    pub peer: String,
+    pub network: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -194,7 +302,65 @@ pub(crate) enum SpeedTestDestination {
     },
 }
 
+impl SpeedTestDestination {
+    pub(crate) fn support_target(&self, network: Option<String>) -> SpeedSupportTarget {
+        let peer = match self {
+            Self::Peer(peer) | Self::Moon { root: peer, .. } => peer.clone(),
+        };
+        SpeedSupportTarget { peer, network }
+    }
+}
+
+/// An acknowledged UI intent temporarily takes precedence over the old snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NetworkOperation {
+    One { id: String, enabled: bool },
+    All { enabled: bool },
+}
+
+impl NetworkOperation {
+    pub(crate) fn pending_enabled(&self, network: &Network) -> Option<bool> {
+        let prior = network.enabled?;
+        match self {
+            Self::One { id, enabled } if id == &network.id && prior != *enabled => Some(*enabled),
+            Self::All { enabled } if prior != *enabled => Some(*enabled),
+            _ => None,
+        }
+    }
+}
+
 impl View {
+    /// Ignore older snapshot publications for an already queued UI operation.
+    pub(crate) fn retain_queued_network_operation(&mut self, previous: &Self) {
+        if self.network_revision < previous.network_revision && previous.network_operation.is_some()
+        {
+            self.network_revision = previous.network_revision;
+            self.network_operation
+                .clone_from(&previous.network_operation);
+        }
+    }
+
+    pub(crate) fn pending_network_enabled(&self, network: &Network) -> Option<bool> {
+        self.network_operation.as_ref()?.pending_enabled(network)
+    }
+
+    pub(crate) fn network_enabling(&self, network: &Network) -> bool {
+        self.pending_network_enabled(network) == Some(true)
+    }
+
+    pub(crate) fn speed_support_state(
+        &self,
+        target: &SpeedSupportTarget,
+    ) -> Option<SpeedSupportState> {
+        self.speed_support.get(target).copied()
+    }
+
+    fn speed_run_mut(&mut self, id: u64) -> Option<&mut SpeedTestRun> {
+        self.speed_test
+            .as_mut()
+            .filter(|run| run.id == id && run.state == PeerSpeedTestState::Running)
+    }
+
     fn node_id(&self) -> Option<&str> {
         self.result
             .as_ref()?
@@ -243,16 +409,15 @@ pub(crate) enum Action {
     TestSpeed(SpeedTestDestination, PeerSpeedTestRequest),
     CheckSpeedSupport {
         node: String,
-        peers: Vec<String>,
+        targets: Vec<SpeedSupportTarget>,
         retry: bool,
     },
     Join(String),
     Leave(String),
-    SetNetworkEnabled {
-        id: String,
-        enabled: bool,
+    ChangeNetworks {
+        revision: u64,
+        operation: NetworkOperation,
     },
-    SetAllNetworksEnabled(bool),
     EditPeerName(PeerNameEdit),
     OrbitMoon {
         seed: String,
@@ -319,6 +484,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
             let mut observation = Observation::None;
             let mut peer_cache = PeerCache::default();
             let mut probe = None;
+            let mut network_revision = 0;
             #[cfg(target_os = "linux")]
             let mut grant = None;
             loop {
@@ -338,12 +504,16 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                         view.service_operation = service_action;
                     });
                 }
-                if matches!(
-                    action,
-                    Action::SetNetworkEnabled { .. } | Action::SetAllNetworksEnabled(_)
-                ) {
+                if let Action::ChangeNetworks {
+                    revision,
+                    operation,
+                } = &action
+                {
+                    network_revision = *revision;
                     published.send_modify(|view| {
-                        Arc::make_mut(view).network_operation = true;
+                        let view = Arc::make_mut(view);
+                        view.network_revision = *revision;
+                        view.network_operation = Some(operation.clone());
                     });
                 }
                 #[cfg(target_os = "linux")]
@@ -385,7 +555,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                 }
                 if let Action::CheckSpeedSupport {
                     ref node,
-                    ref peers,
+                    ref targets,
                     retry,
                 } = action
                 {
@@ -393,7 +563,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                         state.clone(),
                         service,
                         node.clone(),
-                        peers,
+                        targets,
                         retry,
                         published.clone(),
                     );
@@ -456,7 +626,8 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                     peers_refreshing: false,
                     administrator_busy: false,
                     service_operation: None,
-                    network_operation: false,
+                    network_operation: None,
+                    network_revision,
                     #[cfg(target_os = "linux")]
                     grant,
                     #[cfg(target_os = "linux")]
@@ -474,8 +645,8 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                 published.send_if_modified(|previous| {
                     let mut next = next.take().expect("watch calls the updater once");
                     next.moon_probes.clone_from(&previous.moon_probes);
-                    next.speed_test.clone_from(&previous.speed_test);
                     if next.node_id().is_some() && next.node_id() == previous.node_id() {
+                        next.speed_test.clone_from(&previous.speed_test);
                         next.speed_support.clone_from(&previous.speed_support);
                     }
                     if let Some(Ok(snapshot)) = &next.result
@@ -507,7 +678,7 @@ fn start_speed_support(
     state: PathBuf,
     service: Option<ServiceStatus>,
     node: String,
-    peers: &[String],
+    targets: &[SpeedSupportTarget],
     retry: bool,
     published: watch::Sender<Arc<View>>,
 ) {
@@ -527,25 +698,25 @@ fn start_speed_support(
                 .filter(|state| matches!(state, SpeedSupportState::Checking(_)))
                 .count(),
         );
-        for peer in peers {
+        for target in targets {
             if available == 0 {
                 break;
             }
-            if matches!(checks.get(peer), Some(SpeedSupportState::Checking(_)))
-                || (!retry && checks.contains_key(peer))
+            if matches!(checks.get(target), Some(SpeedSupportState::Checking(_)))
+                || (!retry && checks.contains_key(target))
             {
                 continue;
             }
             if checks.len() == MAX_CACHED
-                && !checks.contains_key(peer)
+                && !checks.contains_key(target)
                 && let Some(expired) = checks.iter().find_map(|(id, state)| {
                     matches!(state, SpeedSupportState::Complete(_)).then(|| id.clone())
                 })
             {
                 checks.remove(&expired);
             }
-            checks.insert(peer.clone(), pending);
-            queued.push(peer.clone());
+            checks.insert(target.clone(), pending);
+            queued.push(target.clone());
             available -= 1;
         }
         !queued.is_empty()
@@ -561,10 +732,10 @@ fn start_speed_support(
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build();
-            for peer in jobs {
+            for target in jobs {
                 let observed = host.borrow();
                 if observed.node_id() != Some(requester.as_str())
-                    || observed.speed_support.get(&peer) != Some(&pending)
+                    || observed.speed_support.get(&target) != Some(&pending)
                 {
                     continue;
                 }
@@ -576,7 +747,10 @@ fn start_speed_support(
                         runtime.block_on(async {
                             tokio::time::timeout(DEADLINE, async {
                                 connect(&state, service)?
-                                    .peer_speed_test_support(&peer, None)
+                                    .peer_speed_test_support(
+                                        &target.peer,
+                                        target.network.as_deref(),
+                                    )
                                     .await
                             })
                             .await
@@ -585,16 +759,16 @@ fn start_speed_support(
                         })
                     })
                     .unwrap_or(PeerSpeedTestSupport::Unconfirmed);
-                finish_speed_support(&host, &requester, &peer, pending, support);
+                finish_speed_support(&host, &requester, &target, pending, support);
             }
         })
         .is_err()
     {
-        for peer in queued {
+        for target in queued {
             finish_speed_support(
                 &published,
                 &node,
-                &peer,
+                &target,
                 pending,
                 PeerSpeedTestSupport::Unconfirmed,
             );
@@ -605,17 +779,17 @@ fn start_speed_support(
 fn finish_speed_support(
     published: &watch::Sender<Arc<View>>,
     requester: &str,
-    peer: &str,
+    target: &SpeedSupportTarget,
     pending: SpeedSupportState,
     support: PeerSpeedTestSupport,
 ) {
     published.send_if_modified(|view| {
-        if view.node_id() != Some(requester) || view.speed_support.get(peer) != Some(&pending) {
+        if view.node_id() != Some(requester) || view.speed_support.get(target) != Some(&pending) {
             return false;
         }
         Arc::make_mut(view)
             .speed_support
-            .insert(peer.to_owned(), SpeedSupportState::Complete(support));
+            .insert(target.clone(), SpeedSupportState::Complete(support));
         true
     });
 }
@@ -627,17 +801,31 @@ fn start_speed_test(
     options: PeerSpeedTestRequest,
     published: watch::Sender<Arc<View>>,
 ) {
+    static NEXT_SPEED_RUN: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_SPEED_RUN.fetch_add(1, Ordering::Relaxed);
     if !published.send_if_modified(|view| {
-        if matches!(view.speed_test, Some((_, PeerSpeedTestState::Running))) {
+        if view.node_id().is_none()
+            || view
+                .speed_test
+                .as_ref()
+                .is_some_and(|run| run.state == PeerSpeedTestState::Running)
+        {
             return false;
         }
-        Arc::make_mut(view).speed_test = Some((target.clone(), PeerSpeedTestState::Running));
+        Arc::make_mut(view).speed_test = Some(SpeedTestRun {
+            id,
+            destination: target.clone(),
+            network: options.network_id.clone(),
+            state: PeerSpeedTestState::Running,
+            duration_ms: options.duration_ms.unwrap_or(2_000),
+            trace: SpeedTrace::default(),
+        });
         true
     }) {
         return;
     }
     let response = published.clone();
-    let destination = target.clone();
+    let destination = target;
     let worker = std::thread::Builder::new()
         .name("rusttier-desktop-peer-speed".into())
         .spawn(move || {
@@ -649,9 +837,14 @@ fn start_speed_test(
                     runtime
                         .block_on(async {
                             let client = connect(&state, service)?;
+                            let on_progress = |sample| {
+                                update_speed_run(&response, id, |run| run.trace.absorb(sample));
+                            };
                             match &destination {
                                 SpeedTestDestination::Peer(peer) => {
-                                    client.peer_speed_test(peer, &options).await
+                                    client
+                                        .peer_speed_test_with_progress(peer, &options, on_progress)
+                                        .await
                                 }
                                 SpeedTestDestination::Moon {
                                     world,
@@ -659,7 +852,7 @@ fn start_speed_test(
                                     endpoint,
                                 } => {
                                     client
-                                        .moon_speed_test(
+                                        .moon_speed_test_with_progress(
                                             world,
                                             &MoonSpeedTestRequest {
                                                 root: root.clone(),
@@ -667,6 +860,7 @@ fn start_speed_test(
                                                 address: None,
                                                 options,
                                             },
+                                            on_progress,
                                         )
                                         .await
                                 }
@@ -674,17 +868,32 @@ fn start_speed_test(
                         })
                         .map_err(|error| error.to_string())
                 });
-            response.send_modify(|view| {
-                Arc::make_mut(view).speed_test =
-                    Some((destination, PeerSpeedTestState::Complete(result)));
+            update_speed_run(&response, id, |run| {
+                run.state = PeerSpeedTestState::Complete(result);
             });
         });
     if let Err(error) = worker {
-        published.send_modify(|view| {
-            Arc::make_mut(view).speed_test =
-                Some((target, PeerSpeedTestState::Complete(Err(error.to_string()))));
+        update_speed_run(&published, id, |run| {
+            run.state = PeerSpeedTestState::Complete(Err(error.to_string()));
         });
     }
+}
+
+/// An old callback must not overwrite the new node's or a replacement run's state.
+fn update_speed_run(
+    publisher: &watch::Sender<Arc<View>>,
+    id: u64,
+    update: impl FnOnce(&mut SpeedTestRun),
+) {
+    let mut update = Some(update);
+    publisher.send_if_modified(|view| {
+        if let Some(run) = Arc::make_mut(view).speed_run_mut(id) {
+            update.take().expect("watch calls the updater once")(run);
+            true
+        } else {
+            false
+        }
+    });
 }
 
 fn moon_probe_targets(moons: &[MoonEntry]) -> Vec<(String, u64)> {
@@ -1004,7 +1213,10 @@ async fn change(client: &ManagementClient, action: Action) -> Result<(), Box<dyn
         }
         Action::Join(id) => (Method::POST, id, None),
         Action::Leave(id) => (Method::DELETE, id, None),
-        Action::SetNetworkEnabled { id, enabled } => {
+        Action::ChangeNetworks {
+            operation: NetworkOperation::One { id, enabled },
+            ..
+        } => {
             if !is_network_id(&id) {
                 return Err("Enter a 16-digit hexadecimal network ID.".into());
             }
@@ -1017,7 +1229,10 @@ async fn change(client: &ManagementClient, action: Action) -> Result<(), Box<dyn
             .await?;
             return Ok(());
         }
-        Action::SetAllNetworksEnabled(enabled) => {
+        Action::ChangeNetworks {
+            operation: NetworkOperation::All { enabled },
+            ..
+        } => {
             request::<Value>(
                 client,
                 Method::PUT,
@@ -1060,6 +1275,42 @@ pub(crate) fn is_network_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speed_support_does_not_cross_authorization_networks() {
+        let destination = SpeedTestDestination::Moon {
+            world: "000000123456789a".into(),
+            root: "123456789a".into(),
+            endpoint: "tcp://moon.example.net:18443".into(),
+        };
+        let automatic = destination.support_target(None);
+        let authorized = destination.support_target(Some("123456789a000001".into()));
+        let unauthorized = destination.support_target(Some("123456789a000002".into()));
+        assert_eq!(automatic.peer, "123456789a");
+        let confirmed = SpeedSupportState::Complete(PeerSpeedTestSupport::Confirmed {
+            moon_endpoint: true,
+        });
+        let mut view = View::default();
+        view.speed_support.insert(automatic.clone(), confirmed);
+        assert_eq!(view.speed_support_state(&authorized), None);
+        view.speed_support.insert(authorized.clone(), confirmed);
+        view.speed_support.insert(
+            unauthorized.clone(),
+            SpeedSupportState::Complete(PeerSpeedTestSupport::Unauthorized),
+        );
+        assert!(view.speed_support_state(&automatic).unwrap().supports(true));
+        assert!(
+            view.speed_support_state(&authorized)
+                .unwrap()
+                .supports(true)
+        );
+        assert!(
+            !view
+                .speed_support_state(&unauthorized)
+                .unwrap()
+                .supports(true)
+        );
+    }
 
     #[test]
     fn missing_default_endpoint_reports_the_service_state() {
@@ -1163,5 +1414,139 @@ mod tests {
         cache.update("node-a", Some(Ok(vec![peer("9876543210")])));
         cache.update("node-b", Some(Err("timed out".into())));
         assert!(cache.peers.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod live_desktop_tests {
+    use super::*;
+
+    fn network(id: &str, enabled: bool) -> Network {
+        Network {
+            enabled: Some(enabled),
+            id: id.into(),
+            name: String::new(),
+            status: if enabled {
+                "OK"
+            } else {
+                "REQUESTING_CONFIGURATION"
+            }
+            .into(),
+            port_device_name: String::new(),
+            assigned_addresses: Vec::new(),
+            login_url: None,
+            allow_managed: false,
+            allow_global: false,
+            allow_default: false,
+            allow_dns: false,
+        }
+    }
+
+    #[test]
+    fn enabling_target_replaces_stale_snapshot_without_touching_other_networks() {
+        let target = network("a", false);
+        let other = network("b", false);
+        let confirmed = network("a", true);
+        let mut view = View {
+            network_operation: Some(NetworkOperation::One {
+                id: target.id.clone(),
+                enabled: true,
+            }),
+            network_revision: 1,
+            ..View::default()
+        };
+        assert!(view.network_enabling(&target));
+        assert!(!view.network_enabling(&other));
+        assert!(!view.network_enabling(&confirmed));
+        let mut stale = View::default();
+        stale.retain_queued_network_operation(&view);
+        assert!(stale.network_enabling(&target));
+        let mut acknowledged = View {
+            network_revision: 1,
+            ..View::default()
+        };
+        acknowledged.retain_queued_network_operation(&view);
+        assert!(!acknowledged.network_enabling(&target));
+        view.network_operation = Some(NetworkOperation::All { enabled: true });
+        assert!(view.network_enabling(&other));
+        assert!(!view.network_enabling(&confirmed));
+        view.network_operation = None;
+        assert!(!view.network_enabling(&target));
+    }
+
+    #[test]
+    fn old_speed_callback_cannot_modify_replaced_or_completed_run() {
+        let (published, _) = watch::channel(Arc::new(View {
+            speed_test: Some(SpeedTestRun {
+                id: 42,
+                destination: SpeedTestDestination::Peer("peer".into()),
+                network: None,
+                state: PeerSpeedTestState::Running,
+                duration_ms: 2_000,
+                trace: SpeedTrace::default(),
+            }),
+            ..View::default()
+        }));
+        update_speed_run(&published, 41, |_| panic!("stale update"));
+        update_speed_run(&published, 42, |run| {
+            run.state = PeerSpeedTestState::Complete(Ok(PeerSpeedTestReply::Cancelled));
+        });
+        update_speed_run(&published, 42, |_| panic!("late progress"));
+        assert!(matches!(
+            published.borrow().speed_test.as_ref().unwrap().state,
+            PeerSpeedTestState::Complete(Ok(PeerSpeedTestReply::Cancelled))
+        ));
+    }
+
+    #[test]
+    fn speed_trace_is_bounded_and_never_invents_latency_or_rate() {
+        let mut trace = SpeedTrace::default();
+        trace.absorb(PeerSpeedTestProgress {
+            phase: PeerSpeedTestPhase::Latency,
+            elapsed_ms: 0.,
+            bits_per_second: None,
+            rtt_ms: None,
+            loaded_latency_ms: None,
+            jitter_ms: None,
+        });
+        assert_eq!(trace.rtt_ms, None);
+        assert_eq!(trace.jitter_ms, None);
+        assert!(trace.upload.is_empty());
+        for i in 1..=140 {
+            trace.absorb(PeerSpeedTestProgress {
+                phase: PeerSpeedTestPhase::Upload,
+                elapsed_ms: f64::from(i) * 200.,
+                bits_per_second: Some(1_000.),
+                rtt_ms: Some(23.),
+                loaded_latency_ms: None,
+                jitter_ms: None,
+            });
+        }
+        trace.absorb(PeerSpeedTestProgress {
+            phase: PeerSpeedTestPhase::Upload,
+            elapsed_ms: 28_003.,
+            bits_per_second: None,
+            rtt_ms: None,
+            loaded_latency_ms: Some(33.),
+            jitter_ms: Some(2.),
+        });
+        assert_eq!(trace.loaded_latency_ms, Some(33.));
+        trace.absorb(PeerSpeedTestProgress {
+            phase: PeerSpeedTestPhase::Download,
+            elapsed_ms: 200.,
+            bits_per_second: Some(2_000.),
+            rtt_ms: None,
+            loaded_latency_ms: None,
+            jitter_ms: None,
+        });
+        assert_eq!(trace.rtt_ms, Some(23.));
+        assert_eq!(trace.jitter_ms, Some(2.));
+        assert_eq!(trace.loaded_latency_ms, None);
+        assert_eq!(trace.finished_directions, [PeerSpeedTestPhase::Upload]);
+        assert_eq!(trace.phase_elapsed_ms, 200.);
+        assert_eq!(trace.phase, Some(PeerSpeedTestPhase::Download));
+        assert_eq!(trace.upload.len(), 128);
+        assert_eq!(trace.upload.back().unwrap().bits_per_second, 1_000.);
+        assert_eq!(trace.download.back().unwrap().bits_per_second, 2_000.);
     }
 }

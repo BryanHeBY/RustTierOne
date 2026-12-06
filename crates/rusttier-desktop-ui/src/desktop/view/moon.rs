@@ -320,6 +320,7 @@ impl DesktopView {
                         .when_some(moon.timestamp, |detail, revision| {
                             let world = moon.id.clone();
                             let choice = moon.clone();
+                            let check_choice = moon.clone();
                             let has_endpoints = moon
                                 .roots
                                 .iter()
@@ -371,11 +372,11 @@ impl DesktopView {
                                     .when(speed_enabled && !unconfirmed.is_empty(), |row| {
                                         row.child(Button::new(format!("check-moon-speed-{}", moon.id))
                                             .small().outline()
-                                            .label(if checking { self.local("Checking support…", "正在确认支持…") } else { self.local("Unconfirmed · Retry", "尚未确认 · 重试") })
+                                            .label(if checking { self.local("Checking support…", "正在确认支持…") } else { self.local("Check support", "检查支持情况") })
                                             .disabled(checking)
                                             .tooltip(self.local("Check which Moon roots support exact endpoint speed tests", "确认哪些 Moon 根节点支持指定端点测速"))
-                                            .on_click(cx.listener(move |view, _, _, cx| {
-                                                view.check_speed_support(unconfirmed.clone(), true, cx);
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.open_moon_speed_picker(&check_choice, window, cx);
                                             })))
                                     }),
                             )
@@ -449,10 +450,6 @@ impl DesktopView {
         let entries: Vec<_> = moon
             .roots
             .iter()
-            .filter(|root| {
-                let id = root.identity.split(':').next().unwrap_or(&root.identity);
-                self.supports_speed_test(id, true)
-            })
             .flat_map(|root| {
                 let id = root.identity.split(':').next().unwrap_or(&root.identity);
                 root_endpoints(moon, root)
@@ -473,7 +470,7 @@ impl DesktopView {
         } else {
             format!("{} · {}", moon.name, moon.id)
         };
-        self.open_speed_test(title, entries, BTreeSet::new(), window, cx);
+        self.open_speed_test(title, entries, window, cx);
     }
 
     fn moon_probe_state(&self, moon: &MoonEntry) -> Option<&MoonProbeState> {

@@ -364,7 +364,7 @@ impl PeerTable {
             let peer_to_test = peer.clone();
             let speed_view = view.clone();
             let retry_view = view.clone();
-            let retry_id = id.clone();
+            let peer_to_check = peer.clone();
             let alias_label = if names.is_some_and(|names| names.peer_aliases.contains_key(&id)) {
                 local("Edit local alias", "编辑本地别名")
             } else {
@@ -414,14 +414,14 @@ impl PeerTable {
                             .label(if checking {
                                 local("Checking support…", "正在确认支持…")
                             } else {
-                                local("Unconfirmed · Retry", "尚未确认 · 重试")
+                                local("Check support", "检查支持情况")
                             })
                             .disabled(checking)
                             .tooltip(support_hint)
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
                                 let _ = retry_view.update(cx, |view, cx| {
-                                    view.check_speed_support(vec![retry_id.clone()], true, cx)
+                                    view.open_peer_speed_test(peer_to_check.clone(), window, cx);
                                 });
                             }),
                     )

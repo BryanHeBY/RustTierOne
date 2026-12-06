@@ -23,7 +23,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_i18n::Language;
 
-use crate::management::{Action, Observation, Snapshot, View, ViewUpdates};
+use crate::management::{Action, NetworkOperation, Observation, Snapshot, View, ViewUpdates};
 use crate::strings::{Strings, localized};
 use peers::PeerTable;
 
@@ -103,9 +103,12 @@ impl DesktopView {
         .detach();
         let updates = cx.spawn(async move |view, cx| {
             while published.changed().await.is_ok() {
-                let current = published.borrow_and_update().clone();
+                let mut current = published.borrow_and_update().clone();
                 if view
                     .update(cx, |view, cx| {
+                        if current.network_revision < view.data.network_revision {
+                            Arc::make_mut(&mut current).retain_queued_network_operation(&view.data);
+                        }
                         view.data = current;
                         cx.notify();
                     })
@@ -172,6 +175,25 @@ impl DesktopView {
             .err()
             .map(|_| self.strings.busy.to_owned());
         cx.notify();
+    }
+
+    fn change_networks(&mut self, operation: NetworkOperation, cx: &mut Context<Self>) {
+        if self.data.network_operation.is_some() {
+            return;
+        }
+        let revision = self.data.network_revision + 1;
+        self.send(
+            Action::ChangeNetworks {
+                revision,
+                operation: operation.clone(),
+            },
+            cx,
+        );
+        if self.feedback.is_none() {
+            let view = Arc::make_mut(&mut self.data);
+            view.network_revision = revision;
+            view.network_operation = Some(operation);
+        }
     }
 
     fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
