@@ -40,10 +40,13 @@ class VpnLifecycleTest {
         val endpoint = "tcp://moon.example.net:8443"
         val fixture = MoonEntry(id, name = "Endpoint table fixture", waiting = false, revision = 123L,
             roots = listOf(MoonRoot("aabbccddee", listOf(endpoint, "udp://192.0.2.1:9993"))))
-        instrumentation.runOnMainSync {
-            settings.receive(org.json.JSONObject().put("entries", org.json.JSONArray(listOf(fixture.json())))
-                .put("results", org.json.JSONObject()).toString())
+        fun publish(entries: List<MoonEntry>) {
+            instrumentation.runOnMainSync {
+                settings.receive(org.json.JSONObject().put("entries", org.json.JSONArray(entries.map(MoonEntry::json)))
+                    .put("results", org.json.JSONObject()).toString())
+            }
         }
+        publish(listOf(fixture))
         val activity = instrumentation.startActivitySync(
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
@@ -65,14 +68,15 @@ class VpnLifecycleTest {
             automation.waitForControl(context.getString(R.string.moon_orbits), clickable = false)
             automation.clickControl("TCP 8443")
             automation.waitForControl(endpoint, clickable = false)
-            automation.clickControl(back)
+            publish(listOf(fixture.copy(revision = 124L, roots = fixture.roots.map { root ->
+                root.copy(endpoints = root.endpoints - endpoint)
+            })))
             automation.waitForControl(context.getString(R.string.moon_endpoint_status), clickable = false)
+            automation.clickControl(back)
+            automation.waitForControl(context.getString(R.string.moon_orbits), clickable = false)
         } finally {
-            instrumentation.runOnMainSync {
-                activity.finish()
-                settings.receive(org.json.JSONObject().put("entries", org.json.JSONArray(previous.map(MoonEntry::json)))
-                    .put("results", org.json.JSONObject()).toString())
-            }
+            instrumentation.runOnMainSync { activity.finish() }
+            publish(previous)
         }
     }
 

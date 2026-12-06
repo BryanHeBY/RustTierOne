@@ -64,10 +64,11 @@ internal fun MoonPeerList(
     var removing by rememberSaveable { mutableStateOf<String?>(null) }
     val scrollState = rememberLazyListState()
     val viewedMoon = entries.find { it.id == navigation.world }
-    LaunchedEffect(navigation.world, viewedMoon) {
-        if (navigation.world != null && viewedMoon == null) navigate(MoonNavigation())
-    }
     val endpoint = viewedMoon?.endpoints()?.find { it.root == navigation.root && it.url == navigation.url }
+    LaunchedEffect(navigation, viewedMoon, endpoint) {
+        if (navigation.world != null && viewedMoon == null) navigate(MoonNavigation())
+        else if (navigation.url != null && endpoint == null) navigate(navigation.parent())
+    }
     if (viewedMoon != null) {
         val probe = probes[viewedMoon.id].takeIf { sessionActive }
         MoonDetail(
