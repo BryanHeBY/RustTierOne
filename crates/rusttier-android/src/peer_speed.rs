@@ -161,10 +161,14 @@ async fn measure_moon(
 impl Request {
     fn parse(&self) -> Result<(u64, u64, PeerSpeedTestOptions), PeerSpeedTestError> {
         let (peer, network) = parse_target(&self.peer, &self.network)?;
-        let options =
-            PeerSpeedTestOptions::default().with_duration_ms(self.seconds.saturating_mul(1000));
-        options.validate()?;
-        Ok((peer, network, options))
+        if !(1..=10).contains(&self.seconds) {
+            return Err(PeerSpeedTestError::InvalidOptions);
+        }
+        Ok((
+            peer,
+            network,
+            PeerSpeedTestOptions::unpaced(self.seconds * 1_000),
+        ))
     }
 }
 
@@ -231,7 +235,6 @@ fn encode_measurement(
         "downloadMbps": report.download.map(|direction| direction.bits_per_second() / 1_000_000.0),
         "uploadDurationMs": report.upload.map(|direction| direction.duration.as_secs_f64() * 1000.0),
         "downloadDurationMs": report.download.map(|direction| direction.duration.as_secs_f64() * 1000.0),
-        "limitMbps": f64::from(PeerSpeedTestOptions::default().max_bytes_per_second) * 8.0 / 1_000_000.0,
         "latencyMs": report.rtt.as_secs_f64() * 1000.0,
         "jitterMs": report.jitter.map(|jitter| jitter.as_secs_f64() * 1000.0),
         "address": address.map(|address| address.to_string()),
@@ -253,7 +256,6 @@ fn encode_progress(token: &str, progress: PeerSpeedTestProgress) -> Value {
         "latencyMs": progress.rtt.map(|rtt| rtt.as_secs_f64() * 1000.0),
         "jitterMs": progress.jitter.map(|rtt| rtt.as_secs_f64() * 1000.0),
         "loadedLatencyMs": progress.loaded_rtt.map(|rtt| rtt.as_secs_f64() * 1000.0),
-        "limitMbps": f64::from(PeerSpeedTestOptions::default().max_bytes_per_second) * 8.0 / 1_000_000.0,
     })
 }
 
@@ -324,7 +326,7 @@ mod tests {
     use rusttier::PeerSpeedTestDirection;
 
     #[test]
-    fn speed_requests_validate_ids_and_cap_payload() {
+    fn independent_speed_requests_validate_ids_and_leave_throughput_uncapped() {
         let mut request = Request {
             token: "test".to_owned(),
             peer: "aabbccddee".to_owned(),
@@ -336,9 +338,14 @@ mod tests {
         assert_eq!(peer, 0xaabbccddee);
         assert_eq!(network, 0xaabbccddee000001);
         assert_eq!(options.duration_ms, 4_000);
-        assert_eq!(options.max_bytes_per_second, 512 * 1024);
-        assert_eq!(options.max_bytes_per_direction, 2 * 1024 * 1024);
+        assert_eq!(options.max_bytes_per_second, 0);
+        assert_eq!(options.max_bytes_per_direction, 0);
         request.seconds = 0;
+        assert!(matches!(
+            request.parse(),
+            Err(PeerSpeedTestError::InvalidOptions)
+        ));
+        request.seconds = 11;
         assert!(matches!(
             request.parse(),
             Err(PeerSpeedTestError::InvalidOptions)
@@ -385,6 +392,7 @@ mod tests {
         assert_eq!(value["latencyMs"].as_f64(), Some(0.375));
         assert_eq!(value["loadedLatencyMs"].as_f64(), Some(0.83));
         assert!(value.get("uploadMbps").is_none());
+        assert!(value.get("limitMbps").is_none());
     }
 
     #[test]
@@ -403,6 +411,7 @@ mod tests {
             download: Some(direction(896_750)),
         };
         let value = encode_measurement("test", report, None);
+        assert!(value.get("limitMbps").is_none());
         assert_eq!(value["uploadDurationMs"].as_f64(), Some(125.25));
         assert_eq!(value["downloadDurationMs"].as_f64(), Some(896.75));
         assert_eq!(value["latencyMs"].as_f64(), Some(0.375));

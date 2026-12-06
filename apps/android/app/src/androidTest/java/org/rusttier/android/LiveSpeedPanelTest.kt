@@ -51,6 +51,15 @@ class LiveSpeedPanelTest {
     }
 
     @Test
+    fun uncappedMeasurementsScaleBothGaugesToRealThroughput() {
+        val download = SpeedLive().update(sample("download", 20, 452.0))
+        val upload = download.update(sample("upload", 20, 31.0))
+        assertEquals(452.0, upload.peakMbps, 0.0)
+        assertTrue(speedGaugeScale(upload.peakMbps) > 452.0)
+        assertEquals(10.0, speedGaugeScale(0.0), 0.0)
+    }
+
+    @Test
     fun visiblePanelUpdatesGaugeLatencyAndChartWhileTestIsRunning() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
@@ -111,7 +120,7 @@ class LiveSpeedPanelTest {
             assertEquals(idle, layout(2))
             instrumentation.runOnMainSync {
                 running.value = false
-                result.value = SpeedMeasurement(1.1, 3.4, 4.194304, 2000.0, 2000.0, 15.3, 0L, null)
+                result.value = SpeedMeasurement(1.1, 3.4, 2000.0, 2000.0, 15.3, 0L, null)
             }
             bounds(text(R.string.peer_speed_complete))
             bounds(text(R.string.peer_speed_mbps_value, 3.4))

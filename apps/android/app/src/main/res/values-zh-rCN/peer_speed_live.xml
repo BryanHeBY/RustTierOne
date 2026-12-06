@@ -9,7 +9,6 @@
     <string name="peer_speed_graph_description">网速曲线，%1$d 个实测采样点</string>
     <string name="peer_speed_loaded_rtt">最近一次负载延迟 %1$.1f ms</string>
     <string name="peer_speed_loaded_rtt_pending">最近一次负载延迟 —</string>
-    <string name="peer_speed_live_cap">本次测速上限：%1$.2f Mbps</string>
     <string name="peer_speed_ready">准备测速</string>
     <string name="peer_speed_complete">测速完成</string>
     <string name="peer_speed_metric_latency">延迟</string>

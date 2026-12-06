@@ -64,7 +64,7 @@ internal fun speedNetworks(peer: Peer, connection: ConnectionState): List<Connec
 }
 
 internal data class SpeedMeasurement(
-    val uploadMbps: Double, val downloadMbps: Double, val limitMbps: Double,
+    val uploadMbps: Double, val downloadMbps: Double,
     val uploadDurationMs: Double, val downloadDurationMs: Double,
     val latencyMs: Double, val testedAt: Long, val address: String?,
 )
@@ -79,7 +79,7 @@ internal data class SpeedLive(
     val mbps: Double? = null,
     val latencyMs: Double? = null,
     val loadedLatencyMs: Double? = null,
-    val limitMbps: Double = 4.194304,
+    val peakMbps: Double = 0.0,
     val samples: List<SpeedSample> = emptyList(),
     val jitterMs: Double? = null,
     val elapsedMs: Long = 0,
@@ -109,7 +109,7 @@ internal data class SpeedLive(
             jitterMs = value.optDouble("jitterMs").takeIf { it.isFinite() && it >= 0 } ?: jitterMs,
             elapsedMs = elapsed.coerceAtLeast(if (next == phase) elapsedMs else 0),
             transferOrder = if (next != SpeedPhase.Latency && next !in transferOrder) transferOrder + next else transferOrder,
-            limitMbps = value.optDouble("limitMbps").takeIf { it.isFinite() && it > 0 } ?: limitMbps,
+            peakMbps = if (next == SpeedPhase.Latency) peakMbps else maxOf(peakMbps, rate ?: 0.0),
             samples = nextSamples,
         )
     }
@@ -163,7 +163,6 @@ internal object PeerSpeedTests {
         val measurement = if (error == null) SpeedMeasurement(
             uploadMbps = value.getDouble("uploadMbps"),
             downloadMbps = value.getDouble("downloadMbps"),
-            limitMbps = value.getDouble("limitMbps"),
             uploadDurationMs = value.getDouble("uploadDurationMs"),
             downloadDurationMs = value.getDouble("downloadDurationMs"),
             latencyMs = value.getDouble("latencyMs"),
@@ -282,7 +281,9 @@ internal fun LiveSpeedPanel(
         live.phase == SpeedPhase.Download -> R.string.peer_speed_download
         else -> R.string.peer_speed_phase_latency
     }
-    val limit = result?.limitMbps ?: live.limitMbps
+    val peak = maxOf(live.peakMbps, result?.uploadMbps ?: 0.0, result?.downloadMbps ?: 0.0)
+    // Scale the drawings, not the traffic. Shared bands keep the two gauges comparable.
+    val gaugeScale = speedGaugeScale(peak)
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -302,7 +303,7 @@ internal fun LiveSpeedPanel(
                 SpeedGauge(
                     stringResource(if (upload) R.string.peer_speed_upload else R.string.peer_speed_download),
                     finalRate ?: (if (active) live.mbps else lastRate),
-                    limit,
+                    gaugeScale,
                     when {
                         done -> 1f
                         active -> (live.elapsedMs / (seconds.coerceAtLeast(1) * 1000f)).coerceIn(0f, 1f)
@@ -315,7 +316,7 @@ internal fun LiveSpeedPanel(
         }
         Text(stringResource(label), maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-        SpeedHistory(live, seconds)
+        SpeedHistory(live, seconds, gaugeScale)
     }
 }
 
@@ -340,14 +341,13 @@ private fun SpeedMetric(label: String, ms: Double?, modifier: Modifier) {
 }
 
 @Composable
-private fun SpeedHistory(live: SpeedLive, seconds: Int) {
+private fun SpeedHistory(live: SpeedLive, seconds: Int, scaleMbps: Double) {
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(stringResource(R.string.peer_speed_live_history), style = MaterialTheme.typography.labelLarge)
         val graphDescription = stringResource(R.string.peer_speed_graph_description, live.samples.size)
         Canvas(Modifier.fillMaxWidth().height(64.dp).semantics { contentDescription = graphDescription }) {
             val length = seconds * 1000L
-            val peak = maxOf(live.limitMbps, live.samples.maxOfOrNull { it.mbps } ?: 0.0)
             val scaleMs = maxOf(length * 2, live.samples.maxOfOrNull {
                 it.elapsedMs + if (it.phase == live.transferOrder.getOrNull(1)) length else 0L
             } ?: 0L)
@@ -358,7 +358,7 @@ private fun SpeedHistory(live: SpeedLive, seconds: Int) {
                 for (sample in live.samples.filter { it.phase == phase }) {
                     val point = Offset(
                         ((start + sample.elapsedMs).toDouble() / scaleMs).toFloat() * size.width,
-                        (1 - sample.mbps / peak).toFloat() * (size.height - 4.dp.toPx()) + 2.dp.toPx(),
+                        (1 - sample.mbps / scaleMbps).toFloat() * (size.height - 4.dp.toPx()) + 2.dp.toPx(),
                     )
                     last?.let { drawLine(color, it, point, 2.dp.toPx(), StrokeCap.Round) }
                         ?: drawCircle(color, radius = 2.dp.toPx(), center = point)
@@ -375,14 +375,20 @@ private fun SpeedHistory(live: SpeedLive, seconds: Int) {
     }
 }
 
+internal fun speedGaugeScale(peakMbps: Double): Double {
+    if (!peakMbps.isFinite() || peakMbps < 10.0) return 10.0
+    val scale = Math.scalb(10.0, (kotlin.math.log2(peakMbps / 10.0).toInt() + 1))
+    return if (scale.isFinite()) scale else Double.MAX_VALUE
+}
+
 @Composable
 private fun SpeedGauge(
-    label: String, mbps: Double?, limitMbps: Double, progress: Float,
+    label: String, mbps: Double?, scaleMbps: Double, progress: Float,
     tint: androidx.compose.ui.graphics.Color, modifier: Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     val progressDescription = stringResource(R.string.peer_speed_phase_progress, label)
-    val fill = ((mbps ?: 0.0) / limitMbps).coerceIn(0.0, 1.0).toFloat()
+    val fill = ((mbps ?: 0.0) / scaleMbps).coerceIn(0.0, 1.0).toFloat()
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Text(label, style = MaterialTheme.typography.bodyLarge)
         BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 3.dp),

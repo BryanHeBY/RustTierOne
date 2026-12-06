@@ -9,7 +9,6 @@
     <string name="peer_speed_graph_description">Speed chart, %1$d measured samples</string>
     <string name="peer_speed_loaded_rtt">Latest latency under load %1$.1f ms</string>
     <string name="peer_speed_loaded_rtt_pending">Latest latency under load —</string>
-    <string name="peer_speed_live_cap">Configured test cap: %1$.2f Mbps</string>
     <string name="peer_speed_ready">Ready to test</string>
     <string name="peer_speed_complete">Test complete</string>
     <string name="peer_speed_metric_latency">Latency</string>
