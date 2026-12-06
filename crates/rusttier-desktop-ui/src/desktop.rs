@@ -78,6 +78,8 @@ struct Desktop {
     worker: SyncSender<Action>,
     state: ViewUpdates,
     tray: Option<TrayIcon>,
+    #[cfg(windows)]
+    instance: crate::platform::windows::Instance,
 }
 
 impl Global for Desktop {}
@@ -86,6 +88,7 @@ pub(super) fn run(
     state_dir: PathBuf,
     language: Language,
     tray_only: bool,
+    #[cfg(windows)] instance: crate::platform::windows::Instance,
 ) -> Result<(), Box<dyn Error>> {
     let (worker, state) = management::start(state_dir.clone())?;
     let app = gpui_kit::application().with_assets(Assets);
@@ -111,16 +114,22 @@ pub(super) fn run(
             worker,
             state,
             tray,
+            #[cfg(windows)]
+            instance,
         });
         if !tray_only || !has_tray {
             show_window(cx);
         }
-        if has_tray {
+        if has_tray || cfg!(windows) {
             let executor = cx.background_executor().clone();
             cx.spawn(async move |cx| {
                 loop {
                     executor.timer(Duration::from_millis(120)).await;
                     cx.update(|cx| {
+                        #[cfg(windows)]
+                        if cx.global::<Desktop>().instance.take_open_request() {
+                            show_window(cx);
+                        }
                         while let Ok(event) = MenuEvent::receiver().try_recv() {
                             match event.id.as_ref() {
                                 "open" => show_window(cx),

@@ -6,4 +6,8 @@
   <String Id="ServiceDescription" Value="RustTierOne virtual network service" />
   <String Id="ClientFeature" Value="RustTierOne Service and Command-Line Tools" />
   <String Id="DesktopFeature" Value="RustTierOne Desktop and Tray" />
+  <String Id="ServiceAutoStart" Value="Start the system service at boot" />
+  <String Id="DesktopShortcut" Value="Create a desktop shortcut" />
+  <String Id="DesktopSetupHint" Value="Open RustTierOne from Start to choose whether its tray opens at sign-in." />
+  <String Id="DesktopSetupWithImportHint" Value="Existing ZeroTier settings found. Open RustTierOne from Start and choose Import from ZeroTier." />
 </WixLocalization>

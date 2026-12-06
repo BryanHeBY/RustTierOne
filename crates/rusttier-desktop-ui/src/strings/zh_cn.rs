@@ -23,6 +23,15 @@ pub(super) const CATALOG: Strings = Strings {
     unnamed: "网络",
     busy: "RustTier 服务正忙，请稍后重试。",
     import: "从 ZeroTier 导入…",
+    #[cfg(windows)]
+    import_summary: "将导入的内容",
+    #[cfg(windows)]
+    import_switch_action: "导入并切换服务",
+    #[cfg(windows)]
+    import_start_action: "开始导入",
+    #[cfg(windows)]
+    import_cancel: "取消",
+    #[cfg(windows)]
     import_title: "从 ZeroTier 导入",
     #[cfg(windows)]
     import_ready: "导入以上设置并切换到 RustTierOne？",

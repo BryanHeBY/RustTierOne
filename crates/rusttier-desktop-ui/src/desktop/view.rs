@@ -2,6 +2,7 @@
 
 mod access;
 mod diagnostics;
+mod import_offer;
 mod moon;
 mod networks;
 mod peers;
@@ -51,6 +52,9 @@ pub(super) struct DesktopView {
     probe_port: Entity<InputState>,
     moon: moon::MoonForm,
     feedback: Option<String>,
+    import_offer: bool,
+    login_offer: bool,
+    desktop_startup: Result<crate::platform::autostart::Status, String>,
     #[cfg(unix)]
     migration: Option<rusttier_management_client::migration::Report>,
     #[cfg(unix)]
@@ -67,6 +71,13 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Self {
         let data = published.borrow_and_update().clone();
+        cx.observe_window_activation(window, |view, _, cx| {
+            if view.page == Page::Settings {
+                view.refresh_desktop_startup();
+                cx.notify();
+            }
+        })
+        .detach();
         let peer_table = cx.new(|cx| {
             TableState::new(PeerTable::new(language), window, cx)
                 .col_movable(false)
@@ -120,6 +131,11 @@ impl DesktopView {
             let _ = view.requests.try_send(Action::Observe(Observation::None));
         })
         .detach();
+        let import_offer = import_offer::available(&state_dir);
+        let desktop_startup =
+            crate::platform::autostart::status().map_err(|error| error.to_string());
+        let login_offer = desktop_startup == Ok(crate::platform::autostart::Status::Off)
+            && settings::login_offer_available();
         Self {
             state_dir,
             language,
@@ -151,6 +167,9 @@ impl DesktopView {
             }),
             moon: moon::MoonForm::new(language, window, cx),
             feedback: None,
+            import_offer,
+            login_offer,
+            desktop_startup,
             #[cfg(unix)]
             migration: None,
             #[cfg(unix)]
@@ -169,6 +188,9 @@ impl DesktopView {
 
     fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        if page == Page::Settings {
+            self.refresh_desktop_startup();
+        }
         self.content_scroll.set_offset(point(px(0.), px(0.)));
         self.send(
             Action::Observe(match page {
@@ -347,6 +369,12 @@ impl Render for DesktopView {
                                     .then(|| self.connection_panel(cx))
                                     .flatten(),
                             )
+                            .when(self.import_offer, |page| {
+                                page.child(self.import_offer_panel(cx))
+                            })
+                            .when(self.login_offer && !self.import_offer, |page| {
+                                page.child(self.login_offer_panel(cx))
+                            })
                             .child(content),
                     ),
             )

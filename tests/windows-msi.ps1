@@ -13,9 +13,10 @@ $idtool = Join-Path $install 'rusttier-idtool.exe'
 $desktop = Join-Path $install 'rusttier-desktop-ui.exe'
 $shortcuts = @(
     (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'RustTierOne\RustTierOne.lnk')
-    (Join-Path ([Environment]::GetFolderPath('CommonStartup')) 'RustTierOne.lnk')
+    (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'RustTierOne.lnk')
 )
-$desktopPaths = @($desktop) + $shortcuts
+$commonStartup = Join-Path ([Environment]::GetFolderPath('CommonStartup')) 'RustTierOne.lnk'
+$desktopPaths = @($desktop, $commonStartup) + $shortcuts
 $original = (Resolve-Path -LiteralPath $OriginalMsi).Path
 $upgrade = (Resolve-Path -LiteralPath $UpgradeMsi).Path
 $active = $null
@@ -84,7 +85,7 @@ if ((Get-Service -Name $service -ErrorAction SilentlyContinue) -or (Test-Path $s
 }
 
 try {
-    Invoke-Installer '/i' $original 'ZTHEADLESS=Yes RUSTTIERADAPTER=tap'
+    Invoke-Installer '/i' $original 'ZTHEADLESS=Yes RUSTTIERADAPTER=tap RUSTTIERSERVICEAUTO=0'
     $active = $original
     $node = Get-RustTierNodeId
     Assert-RegisteredProduct $original
@@ -92,7 +93,9 @@ try {
         throw 'ZTHEADLESS=Yes installed the desktop UI or a desktop shortcut'
     }
     if (!(Test-Path (Join-Path $install 'wintun.dll'))) { throw 'The installer did not deploy Wintun' }
-    if ((Get-Service -Name $service).StartType -ne 'Automatic') { throw 'The Windows service did not register for automatic start' }
+    if ((Get-Service -Name $service).StartType -ne 'Manual') { throw 'The installer ignored manual boot policy' }
+    & $cli service enable | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not enable automatic boot for the service' }
 
     New-Item -ItemType Directory -Force -Path (Join-Path $legacy 'networks.d') | Out-Null
     $secret = Join-Path $legacy 'identity.secret'
@@ -181,12 +184,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not start the service before the version upgrade' }
     & $cli service disable | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not select manual startup before the version upgrade' }
-    Invoke-Installer '/i' $upgrade 'ADDLOCAL=Client,DesktopFeature'
+    Invoke-Installer '/i' $upgrade 'ADDLOCAL=Client,DesktopFeature,DesktopShortcutFeature'
     $active = $upgrade
     Assert-RegisteredProduct $upgrade
     if ((Get-RustTierNodeId) -ne $node) { throw 'The MSI upgrade changed node identity' }
     if ((Get-Service -Name $service).StartType -ne 'Manual') { throw 'The upgrade reset the administrator startup policy' }
     if (!(Test-Path $desktop)) { throw 'The MSI upgrade did not install the requested desktop UI' }
+    if (Test-Path -LiteralPath $commonStartup) { throw 'The MSI created a shared desktop login item' }
     foreach ($shortcut in $shortcuts) {
         if (!(Test-Path -LiteralPath $shortcut)) { throw "Missing desktop shortcut: $shortcut" }
     }

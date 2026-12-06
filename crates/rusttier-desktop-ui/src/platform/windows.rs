@@ -12,17 +12,37 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::{
     Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, GetCurrentProcess, OpenProcessToken, SetEvent, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL,
 };
 use windows_sys::core::w;
 
-pub(crate) struct Instance(HANDLE);
+pub(crate) struct Instance {
+    _mutex: Handle,
+    show_window: Handle,
+}
+
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: The wrapper owns the handle.
+        unsafe { CloseHandle(self.0) };
+    }
+}
 
 impl Instance {
-    pub(crate) fn acquire() -> io::Result<Option<Self>> {
+    pub(crate) fn acquire(tray_only: bool) -> io::Result<Option<Self>> {
+        // SAFETY: A named auto-reset event delivers normal launches to the running tray.
+        let event = unsafe { CreateEventW(ptr::null(), 0, 0, w!("Local\\RustTierOneShowWindow")) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let show_window = Handle(event);
         // SAFETY: The mutex name has static lifetime and the returned handle is owned.
         let handle = unsafe { CreateMutexW(ptr::null(), 0, w!("Local\\RustTierOneDesktop")) };
         if handle.is_null() {
@@ -30,14 +50,23 @@ impl Instance {
         }
         // SAFETY: No Windows call has changed the last error since CreateMutexW.
         let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        Ok((!already_running).then_some(Self(handle)))
+        let mutex = Handle(handle);
+        if already_running {
+            // SAFETY: The event remains live for the call.
+            if !tray_only && unsafe { SetEvent(show_window.0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            _mutex: mutex,
+            show_window,
+        }))
     }
-}
 
-impl Drop for Instance {
-    fn drop(&mut self) {
-        // SAFETY: The wrapper owns the handle.
-        unsafe { CloseHandle(self.0) };
+    pub(crate) fn take_open_request(&self) -> bool {
+        // SAFETY: Both handles remain owned by the instance; the wait never blocks.
+        unsafe { WaitForSingleObject(self.show_window.0, 0) == 0 }
     }
 }
 

@@ -32,6 +32,9 @@ fn main() -> std::process::ExitCode {
         /// Start in the system tray.
         #[arg(long)]
         tray: bool,
+        #[cfg(target_os = "macos")]
+        #[arg(long, hide = true)]
+        launch_login_app: bool,
         #[cfg(windows)]
         #[arg(long, hide = true, conflicts_with = "import_from")]
         authorize: Option<String>,
@@ -57,6 +60,10 @@ fn main() -> std::process::ExitCode {
     };
     let language = options.language.resolve();
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(target_os = "macos")]
+        if options.launch_login_app {
+            return Ok(platform::autostart::launch_tray()?);
+        }
         let state_dir = std::path::absolute(options.state_dir)?;
         #[cfg(windows)]
         {
@@ -91,10 +98,16 @@ fn main() -> std::process::ExitCode {
             }
         }
         #[cfg(windows)]
-        let Some(_instance) = platform::windows::Instance::acquire()? else {
+        let Some(instance) = platform::windows::Instance::acquire(options.tray)? else {
             return Ok(());
         };
-        desktop::run(state_dir, language, options.tray)
+        desktop::run(
+            state_dir,
+            language,
+            options.tray,
+            #[cfg(windows)]
+            instance,
+        )
     })();
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,

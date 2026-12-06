@@ -23,6 +23,15 @@ pub(super) const CATALOG: Strings = Strings {
     unnamed: "Network",
     busy: "The RustTier service is busy. Try again in a moment.",
     import: "Import from ZeroTier…",
+    #[cfg(windows)]
+    import_summary: "What will be imported",
+    #[cfg(windows)]
+    import_switch_action: "Import and switch services",
+    #[cfg(windows)]
+    import_start_action: "Start import",
+    #[cfg(windows)]
+    import_cancel: "Cancel",
+    #[cfg(windows)]
     import_title: "Import from ZeroTier",
     #[cfg(windows)]
     import_ready: "Import these settings and switch to RustTierOne?",

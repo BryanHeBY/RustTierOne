@@ -12,6 +12,8 @@
     <Property Id="ARPPRODUCTICON" Value="RustTierIcon" />
     <Property Id="ZTHEADLESS" Value="No" Secure="yes" />
     <Property Id="RUSTTIERADAPTER" Secure="yes" />
+    <Property Id="RUSTTIERSERVICEAUTO" Secure="yes" />
+    <Property Id="RUSTTIERDESKTOPSHORTCUT" Secure="yes" />
     <Property Id="INSTALLEDRUSTTIERADAPTER">
       <RegistrySearch Root="HKLM" Key="Software\RustTierOne" Name="Adapter" Type="raw" />
     </Property>
@@ -25,6 +27,17 @@
                  Value="wintun" After="UsePreviousAdapter" Condition="NOT RUSTTIERADAPTER" />
     <Launch Condition='Installed OR RUSTTIERADAPTER = "wintun" OR RUSTTIERADAPTER = "tap"'
             Message="!(loc.InvalidAdapter)" />
+    <Property Id="ZEROTIERMIGRATIONSOURCE">
+      <DirectorySearch Id="ZeroTierProgramData" Path="[CommonAppDataFolder]ZeroTier\One">
+        <FileSearch Id="ZeroTierPublicIdentity" Name="identity.public" />
+      </DirectorySearch>
+    </Property>
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT" Action="DesktopSetupHint"
+                 Value="!(loc.DesktopSetupHint)" Sequence="ui" Before="ExecuteAction"
+                 Condition='NOT Installed AND &amp;DesktopFeature = 3 AND NOT ZEROTIERMIGRATIONSOURCE' />
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT" Action="DesktopSetupWithImportHint"
+                 Value="!(loc.DesktopSetupWithImportHint)" Sequence="ui" After="DesktopSetupHint"
+                 Condition='NOT Installed AND &amp;DesktopFeature = 3 AND ZEROTIERMIGRATIONSOURCE' />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
     <ui:WixUI Id="WixUI_FeatureTree" />
     <UIRef Id="WixUI_ErrorProgressText" />
@@ -43,7 +56,7 @@
       <Custom Action="ReadPreviousServiceState" Before="InstallInitialize"
               Condition='WIX_UPGRADE_DETECTED OR (Installed AND REMOVE &lt;&gt; "ALL")' />
       <Custom Action="RestoreManualStartup" After="InstallServices"
-              Condition='$Daemon = 3 AND INSTALLEDRUSTTIERSTART = "#3"' />
+              Condition='$Daemon = 3 AND (INSTALLEDRUSTTIERSTART = "#3" OR (NOT Installed AND NOT WIX_UPGRADE_DETECTED AND $AutomaticStartup &lt;&gt; 3))' />
       <Custom Action="RestoreDisabledStartup" After="RestoreManualStartup"
               Condition='$Daemon = 3 AND INSTALLEDRUSTTIERSTART = "#4"' />
       <Custom Action="StartInstalledService" After="RestoreDisabledStartup"
@@ -86,8 +99,6 @@
           <File Id="DesktopExe" Source="$(var.Binaries)\rusttier-desktop-ui.exe" KeyPath="yes">
             <Shortcut Id="OpenRustTier" Name="RustTierOne" Directory="RustTierPrograms"
                       WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="RustTierIcon" />
-            <Shortcut Id="StartupRustTier" Name="RustTierOne" Directory="StartupFolder"
-                      WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="RustTierIcon" />
           </File>
           <RemoveFolder Id="RemoveRustTierPrograms" Directory="RustTierPrograms" On="uninstall" />
         </Component>
@@ -96,7 +107,20 @@
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="RustTierPrograms" Name="RustTierOne" />
     </StandardDirectory>
-    <StandardDirectory Id="StartupFolder" />
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="{34D0FF51-3C4A-4081-A060-FFD017BAA2EE}">
+        <Shortcut Id="RustTierDesktopShortcut" Name="RustTierOne" Target="[#DesktopExe]"
+                  WorkingDirectory="INSTALLFOLDER" Icon="RustTierIcon" />
+        <RegistryValue Root="HKLM" Key="Software\RustTierOne" Name="DesktopShortcut"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="AutomaticStartup" Guid="{E148AF0C-FABE-4DF8-A964-A5060C5294E4}">
+        <RegistryValue Root="HKLM" Key="Software\RustTierOne" Name="InstallerAutoStart"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
     <StandardDirectory Id="CommonAppDataFolder">
       <Directory Id="RustTierState" Name="RustTierOne">
         <Component Id="ServiceState" Guid="{09427B98-07CB-4D64-B2FA-A20207132BCB}" Permanent="yes">
@@ -116,9 +140,17 @@
       <ComponentRef Id="Wintun" />
       <ComponentRef Id="Licenses" />
       <ComponentRef Id="ServiceState" />
+      <Feature Id="ServiceAutoStart" Title="!(loc.ServiceAutoStart)" Level="1">
+        <Level Value="0" Condition='RUSTTIERSERVICEAUTO = "0"' />
+        <ComponentRef Id="AutomaticStartup" />
+      </Feature>
       <Feature Id="DesktopFeature" Title="!(loc.DesktopFeature)" Level="1">
         <Level Value="0" Condition='ZTHEADLESS = "Yes"' />
         <ComponentRef Id="Desktop" />
+        <Feature Id="DesktopShortcutFeature" Title="!(loc.DesktopShortcut)" Level="2">
+          <Level Value="1" Condition='RUSTTIERDESKTOPSHORTCUT = "1"' />
+          <ComponentRef Id="DesktopShortcut" />
+        </Feature>
       </Feature>
     </Feature>
   </Package>

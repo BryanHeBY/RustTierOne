@@ -9,6 +9,7 @@ use std::path::Path;
 use rusttier_i18n::Language;
 use rusttier_management_client::service::{self, Operation};
 
+pub(crate) mod autostart;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_access;
 #[cfg(unix)]

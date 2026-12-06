@@ -1,0 +1,2 @@
+"ManualServiceTitle" = "手动启动系统服务";
+"ManualServiceDescription" = "系统重启后，可以按需手动启动 RustTierOne 服务。";

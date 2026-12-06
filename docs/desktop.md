@@ -6,7 +6,7 @@ Peers lists discovered node IDs and display names. Names may be shared by severa
 
 The Diagnostics tab shows the local service and overlay state, saves or copies a JSON report, and runs a single connectivity test through a selected overlay interface. A report omits authentication links. Without a TCP port, the test sends one ICMP echo. With a TCP port, it attempts one connection.
 
-Use the running switch and **Restart service** in Diagnostics for immediate service operations. Settings shows the boot policy and allows changing it on Linux and Windows. macOS displays the launchd policy. The boot policy is independent of the tray's login startup.
+Use the running switch and **Restart service** in Diagnostics for immediate service operations. Settings → System service controls the machine’s boot policy. Settings → Desktop app controls whether RustTierOne starts in the tray when the current account signs in. You can choose this at first launch. Linux writes an XDG Autostart file, Windows adds a current-user Startup shortcut, and macOS uses a Login Item that may need approval in System Settings.
 
 Settings also contains appearance and desktop authorization. Choose the system, light or dark theme without changing network state. Moon orbits sit above the discovered peer table, with a shortcut from Settings. To orbit a Moon, enter its seed node ID first. Leave the optional Moon ID empty to use the same numeric ID as the seed, or enter the full custom Moon ID. You can import a trusted signed `.moon` file instead. Pending orbit requests survive daemon restarts.
 
@@ -25,4 +25,4 @@ Linux tray visibility depends on the desktop session's support for StatusNotifie
 
 ## Import ZeroTier settings
 
-Use **Import from ZeroTier** under **Settings → Migration** to preview the source address, networks, and settings. A different target identity must be backed up before replacement. Windows can switch between services during the import. On Linux and macOS, stop both daemons before applying the preview.
+If a recognizable ZeroTier installation is found, the app offers **Import from ZeroTier…**. You can also open it from **Settings → Migration** to review the source address, networks, and settings. A different target identity must be backed up before replacement. Windows can switch between services during the import. On Linux and macOS, stop both daemons before applying the preview.

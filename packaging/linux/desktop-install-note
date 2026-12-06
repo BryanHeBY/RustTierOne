@@ -4,3 +4,9 @@ case ${LC_ALL:-${LC_MESSAGES:-${LANG:-C}}} in
     zh*) printf '%s\n' 'RustTierOne 桌面端需要本机管理权限。首次打开 App 时选择「授权桌面访问」，经管理员确认后请注销桌面会话并重新登录。' ;;
     *) printf '%s\n' 'RustTierOne desktop needs local management access. Select Authorize desktop access in the app. Sign out of the desktop session and back in after approval.' ;;
 esac
+if [ -s /var/lib/zerotier-one/identity.public ] && [ -f /var/lib/zerotier-one/identity.secret ]; then
+    case ${LC_ALL:-${LC_MESSAGES:-${LANG:-C}}} in
+        zh*) printf '%s\n' '检测到旧的 ZeroTier 配置。打开 RustTierOne 后可选择「从 ZeroTier 导入」。' ;;
+        *) printf '%s\n' 'Existing ZeroTier settings found. Open RustTierOne and choose Import from ZeroTier.' ;;
+    esac
+fi

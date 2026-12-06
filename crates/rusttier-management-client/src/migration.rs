@@ -10,7 +10,7 @@ pub fn default_source_dir() -> PathBuf {
 }
 
 /// An offline import preview or the result of applying the same import.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Report {
     /// Selected ZeroTier state directory.
     pub source: PathBuf,

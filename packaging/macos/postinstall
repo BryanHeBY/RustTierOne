@@ -1,13 +1,17 @@
 #!/bin/sh
-# Register the new daemon after installer has replaced the payload.
+# Restore the boot policy and restart only a service that should be running.
 set -eu
 
 [ "$3" = "/" ] || exit 0
 cli=/usr/local/bin/rusttier-cli
 snapshot=/var/run/org.rusttier.one.pkg-state
-read -r state <"$snapshot"
+read -r startup running <"$snapshot"
 /bin/rm -f "$snapshot"
-startup=$("$cli" service startup)
-if [ "$state" = start ] && [ "$startup" = automatic ]; then
+case $startup in
+    automatic) "$cli" service enable ;;
+    manual) "$cli" service disable ;;
+    disabled) exit 0 ;;
+esac
+if [ "$running" = start ]; then
     "$cli" service restart
 fi

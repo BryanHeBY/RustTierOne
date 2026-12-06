@@ -19,7 +19,7 @@ esac
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 root=$work/payload
-mkdir -p "$root/Library/PrivilegedHelperTools" "$root/Library/LaunchDaemons" \
+mkdir -p "$root/Library/PrivilegedHelperTools" \
     "$root/usr/local/bin" "$work/scripts" "$(dirname -- "$output")"
 
 for tool in rusttier-one rusttier-cli rusttier-idtool rusttier-desktop-ui; do
@@ -29,12 +29,15 @@ install -m 755 "$bin/rusttier-one" "$root/Library/PrivilegedHelperTools/org.rust
 install -m 755 "$bin/rusttier-cli" "$root/usr/local/bin/"
 install -m 755 "$bin/rusttier-idtool" "$root/usr/local/bin/"
 install -m 755 "$here/uninstall.sh" "$root/Library/PrivilegedHelperTools/org.rusttier.one.uninstall"
-install -m 644 "$here/org.rusttier.one.plist" "$root/Library/LaunchDaemons/"
+install -m 644 "$here/org.rusttier.one.plist" "$root/Library/PrivilegedHelperTools/"
 install -m 755 "$here/preinstall" "$here/postinstall" "$work/scripts/"
-/usr/bin/plutil -lint "$root/Library/LaunchDaemons/org.rusttier.one.plist"
+/usr/bin/plutil -lint "$root/Library/PrivilegedHelperTools/org.rusttier.one.plist"
 
 app="$root/Applications/RustTierOne.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/RustTierOne.iconset"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" \
+    "$app/Contents/Library/LaunchAgents" "$work/RustTierOne.iconset"
+install -m 644 "$here/org.rusttier.desktop.login.plist" "$app/Contents/Library/LaunchAgents/"
+/usr/bin/plutil -lint "$app/Contents/Library/LaunchAgents/org.rusttier.desktop.login.plist"
 install -m 755 "$bin/rusttier-desktop-ui" "$app/Contents/MacOS/RustTierOne"
 install -m 644 "$here/Info.plist" "$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundleVersion -string "$version" "$app/Contents/Info.plist"
@@ -51,4 +54,11 @@ done
 /usr/bin/plutil -replace 0.BundleIsRelocatable -bool NO "$work/components.plist"
 /usr/bin/pkgbuild --root "$root" --scripts "$work/scripts" --install-location / \
     --component-plist "$work/components.plist" \
-    --identifier org.rusttier.one --version "$version" --ownership recommended "$output"
+    --identifier org.rusttier.one --version "$version" --ownership recommended "$work/client.pkg"
+mkdir -p "$work/manual"
+install -m 755 "$here/manual-service-postinstall" "$work/manual/postinstall"
+/usr/bin/pkgbuild --nopayload --scripts "$work/manual" --identifier org.rusttier.one.manual \
+    --version "$version" "$work/manual.pkg"
+sed "s/@VERSION@/$version/g" "$here/Distribution.xml" >"$work/Distribution.xml"
+/usr/bin/productbuild --distribution "$work/Distribution.xml" --package-path "$work" \
+    --resources "$here/resources" "$output"

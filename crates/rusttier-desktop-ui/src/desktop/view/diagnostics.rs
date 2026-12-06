@@ -289,12 +289,10 @@ impl DesktopView {
             .gap_2()
             .text_sm()
             .child(label);
-        if cfg!(any(target_os = "linux", windows))
-            && matches!(
-                policy,
-                Some(StartupPolicy::Automatic | StartupPolicy::Manual)
-            )
-        {
+        if matches!(
+            policy,
+            Some(StartupPolicy::Automatic | StartupPolicy::Manual)
+        ) {
             row = row.child(
                 Switch::new("service-startup")
                     .small()
@@ -517,12 +515,20 @@ impl DesktopView {
         Button::new("import-profile")
             .outline()
             .label(self.strings.import)
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.feedback = crate::platform::import(&view.state_dir, view.language, None)
-                    .err()
-                    .map(|error| error.to_string());
-                cx.notify();
-            }))
+            .on_click(cx.listener(|view, _, _, cx| view.begin_import(cx)))
+    }
+
+    pub(super) fn begin_import(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_import_offer();
+        #[cfg(windows)]
+        {
+            self.feedback = crate::platform::import(&self.state_dir, self.language, None)
+                .err()
+                .map(|error| error.to_string());
+            cx.notify();
+        }
+        #[cfg(unix)]
+        self.import(false, None, cx);
     }
 
     fn choose_import_source(&mut self, cx: &mut Context<Self>) {
@@ -565,7 +571,7 @@ impl DesktopView {
                     .outline()
                     .label(self.strings.import)
                     .disabled(self.importing)
-                    .on_click(cx.listener(|view, _, _, cx| view.import(false, None, cx))),
+                    .on_click(cx.listener(|view, _, _, cx| view.begin_import(cx))),
             );
         };
         let target_running =
@@ -575,7 +581,7 @@ impl DesktopView {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.strings.import_title),
+                    .child(self.local("What will be imported", "将导入的内容")),
             )
             .child(property(
                 self.strings.source_directory,
@@ -614,7 +620,7 @@ impl DesktopView {
                     .child(
                         Button::new("import-apply")
                             .outline()
-                            .label(self.local("Apply import", "应用导入"))
+                            .label(self.local("Start import", "开始导入"))
                             .disabled(report.source_running || target_running || self.importing)
                             .on_click(cx.listener(|view, _, _, cx| view.import(true, None, cx))),
                     )
@@ -637,7 +643,7 @@ impl DesktopView {
         if self.importing {
             return;
         }
-        let previous = apply.then(|| self.migration.take()).flatten();
+        let previous = apply.then(|| self.migration.clone()).flatten();
         let state_dir = self.state_dir.clone();
         self.importing = true;
         cx.notify();
@@ -653,6 +659,7 @@ impl DesktopView {
                 view.importing = false;
                 match result {
                     Ok(report) if report.applied => {
+                        view.migration = None;
                         view.feedback = Some(report.backup.as_ref().map_or_else(
                             || view.strings.import_completed.to_owned(),
                             |backup| {

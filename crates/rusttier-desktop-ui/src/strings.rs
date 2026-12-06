@@ -88,6 +88,15 @@ pub(crate) struct Strings {
     pub unnamed: &'static str,
     pub busy: &'static str,
     pub import: &'static str,
+    #[cfg(windows)]
+    pub import_summary: &'static str,
+    #[cfg(windows)]
+    pub import_switch_action: &'static str,
+    #[cfg(windows)]
+    pub import_start_action: &'static str,
+    #[cfg(windows)]
+    pub import_cancel: &'static str,
+    #[cfg(windows)]
     pub import_title: &'static str,
     #[cfg(windows)]
     pub import_ready: &'static str,

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>RustTierOne</title>
+  <options customize="allow" hostArchitectures="arm64"/>
+  <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+  <choices-outline>
+    <line choice="client"/>
+    <line choice="manual"/>
+  </choices-outline>
+  <choice id="client" title="RustTierOne" visible="false">
+    <pkg-ref id="org.rusttier.one"/>
+  </choice>
+  <choice id="manual" title="ManualServiceTitle" start_selected="false"
+          description="ManualServiceDescription">
+    <pkg-ref id="org.rusttier.one.manual"/>
+  </choice>
+  <pkg-ref id="org.rusttier.one" version="@VERSION@">client.pkg</pkg-ref>
+  <pkg-ref id="org.rusttier.one.manual" version="@VERSION@">manual.pkg</pkg-ref>
+</installer-gui-script>

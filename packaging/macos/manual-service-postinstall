@@ -1,0 +1,8 @@
+#!/bin/sh
+# Apply the Installer's optional manual boot policy to the installed service.
+set -eu
+
+[ "$3" = "/" ] || exit 0
+if [ "$(/usr/local/bin/rusttier-cli service startup)" = automatic ]; then
+    /usr/local/bin/rusttier-cli service disable
+fi

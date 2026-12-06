@@ -14,4 +14,8 @@
   <String Id="WixExecFirewallExceptionsInstall" Value="正在添加 Windows 防火墙规则" />
   <String Id="WixRollbackFirewallExceptionsUninstall" Value="正在恢复 Windows 防火墙规则" />
   <String Id="WixExecFirewallExceptionsUninstall" Value="正在移除 Windows 防火墙规则" />
+  <String Id="ServiceAutoStart" Value="系统启动时运行服务" />
+  <String Id="DesktopShortcut" Value="创建桌面快捷方式" />
+  <String Id="DesktopSetupHint" Value="从开始菜单打开 RustTierOne，即可选择是否在登录时启动托盘。" />
+  <String Id="DesktopSetupWithImportHint" Value="检测到旧的 ZeroTier 配置。请从开始菜单打开 RustTierOne，选择「从 ZeroTier 导入」。" />
 </WixLocalization>

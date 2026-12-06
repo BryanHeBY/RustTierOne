@@ -1,0 +1,2 @@
+"ManualServiceTitle" = "Start the system service manually";
+"ManualServiceDescription" = "Keep RustTierOne available for manual start after each reboot.";

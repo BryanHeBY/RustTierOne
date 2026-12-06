@@ -1,5 +1,8 @@
 # Windows x64 client and SDK
 
+The MSI can configure automatic service startup and add a desktop shortcut. A normal installation keeps the Start menu entry. First launch offers current-user login startup for the tray and can detect an existing ZeroTier identity. To select manual service startup in an unattended fresh install, pass `RUSTTIERSERVICEAUTO=0`. To add the desktop shortcut, pass `RUSTTIERDESKTOPSHORTCUT=1`.
+
+
 Build on Windows with Rust's `x86_64-pc-windows-msvc` toolchain, the Visual Studio C++ build tools, and LLVM's `libclang.dll`. Set `LIBCLANG_PATH` to its directory if bindgen cannot locate it. Extract the `amd64` DLL from the official [Wintun download](https://www.wintun.net/).
 
 ## Run the client

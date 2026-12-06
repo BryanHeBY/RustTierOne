@@ -54,9 +54,11 @@ sh packaging/macos/build.sh "$bin" 0.1.0 "$work/first.pkg"
 sh packaging/macos/build.sh "$bin" 0.1.1 "$work/upgrade.pkg"
 sh packaging/macos/build.sh "$bin" 0.1.2 "$work/stopped-upgrade.pkg"
 sh packaging/macos/build.sh "$bin" 0.1.3 "$work/disabled-upgrade.pkg"
+sh packaging/macos/build.sh "$bin" 0.1.4 "$work/manual-boot.pkg"
 sudo -n /usr/sbin/installer -pkg "$work/first.pkg" -target /
 /usr/bin/codesign --verify /Applications/RustTierOne.app
 test -x /Applications/RustTierOne.app/Contents/MacOS/RustTierOne
+/usr/bin/plutil -lint /Applications/RustTierOne.app/Contents/Library/LaunchAgents/org.rusttier.desktop.login.plist
 node=$(await_node)
 network=ff5f645f65000000
 sudo -n "$cli" join "$network"
@@ -82,6 +84,21 @@ sudo -n "$cli" --json service status | jq -e '.status == "stopped" and .startup 
 sudo -n /bin/launchctl enable system/org.rusttier.one
 sudo -n "$cli" service start
 test "$(await_node)" = "$node"
+cat >"$work/manual-choice.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><array><dict>
+    <key>choiceIdentifier</key><string>manual</string>
+    <key>choiceAttribute</key><string>selected</string>
+    <key>attributeSetting</key><integer>1</integer>
+</dict></array></plist>
+EOF
+sudo -n /usr/sbin/installer -pkg "$work/manual-boot.pkg" -target / -applyChoiceChangesXML "$work/manual-choice.plist"
+sudo -n "$cli" --json service status | jq -e '.status == "running" and .startup == "manual"'
+sudo -n "$cli" service stop
+sudo -n "$cli" service start
+test "$(await_node)" = "$node"
+sudo -n "$cli" service enable
+sudo -n "$cli" --json service status | jq -e '.status == "running" and .startup == "automatic"'
 sudo -n "$uninstall"
 test ! -e "$cli"
 test ! -e "$uninstall"

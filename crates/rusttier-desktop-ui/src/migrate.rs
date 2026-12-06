@@ -9,9 +9,10 @@ use std::ptr;
 
 use rusttier_management_client::migration::{Report, helper_executable};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_OK, MB_YESNO, MessageBoxW,
+use windows_sys::Win32::UI::Controls::{
+    TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDF_ALLOW_DIALOG_CANCELLATION, TaskDialogIndirect,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDYES, MB_OK, MessageBoxW};
 use windows_sys::core::w;
 
 use crate::platform::windows::{show_error, wide};
@@ -72,18 +73,18 @@ fn preview_and_import(home: &Path, source: &Path, strings: &Strings) -> Result<(
     } else {
         strings.import_offline_ready
     });
-    let prompt = wide(&question);
-    let title = wide(strings.import_title);
-    // SAFETY: Both strings remain live and NUL-terminated throughout the modal dialog.
-    if unsafe {
-        MessageBoxW(
-            ptr::null_mut(),
-            prompt.as_ptr(),
-            title.as_ptr(),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-        )
-    } != IDYES
-    {
+    let action = if preview.can_activate {
+        strings.import_switch_action
+    } else {
+        strings.import_start_action
+    };
+    if !confirm_import(
+        strings.import_title,
+        strings.import_summary,
+        &question,
+        action,
+        strings.import_cancel,
+    )? {
         return Ok(());
     }
     let mut command = command();
@@ -106,6 +107,51 @@ fn preview_and_import(home: &Path, source: &Path, strings: &Strings) -> Result<(
     // SAFETY: The message buffer remains live while the dialog is displayed.
     unsafe { MessageBoxW(ptr::null_mut(), message.as_ptr(), w!("RustTierOne"), MB_OK) };
     Ok(())
+}
+
+fn confirm_import(
+    title: &str,
+    summary: &str,
+    details: &str,
+    action: &str,
+    cancel: &str,
+) -> io::Result<bool> {
+    let title = wide(title);
+    let summary = wide(summary);
+    let details = wide(details);
+    let action = wide(action);
+    let cancel = wide(cancel);
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: IDYES,
+            pszButtonText: action.as_ptr(),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: IDCANCEL,
+            pszButtonText: cancel.as_ptr(),
+        },
+    ];
+    let config = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: title.as_ptr(),
+        pszMainInstruction: summary.as_ptr(),
+        pszContent: details.as_ptr(),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDCANCEL,
+        ..Default::default()
+    };
+    let mut selected = 0;
+    // SAFETY: The dialog borrows live UTF-16 strings and writes only to selected.
+    let result =
+        unsafe { TaskDialogIndirect(&config, &mut selected, ptr::null_mut(), ptr::null_mut()) };
+    if result < 0 {
+        return Err(io::Error::other(format!(
+            "could not open the import confirmation ({result:#x})"
+        )));
+    }
+    Ok(selected == IDYES)
 }
 
 fn report(command: &mut Command) -> Result<Report, Box<dyn Error>> {
