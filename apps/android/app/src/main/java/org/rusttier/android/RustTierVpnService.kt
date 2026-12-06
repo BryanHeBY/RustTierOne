@@ -57,6 +57,11 @@ internal fun ConnectionState.withConnectionHistory(previous: ConnectionState): C
 internal fun ConnectionState.acceptsSnapshot(snapshot: ConnectionState): Boolean =
     selectionGeneration == snapshot.selectionGeneration && selectedProfiles == snapshot.selectedProfiles
 
+// Called when the queued callback runs on main, not when it is posted:
+// the same native session may still be registered during teardown.
+internal fun acceptsLiveVpnCallback(sourceId: Long, activeId: Long?, stopping: Boolean): Boolean =
+    sourceId == activeId && !stopping
+
 internal data class PeerIp(val networkId: String, val address: String)
 
 internal data class Peer(
@@ -92,6 +97,11 @@ class RustTierVpnService : VpnService() {
         val host: TunnelHost,
         var stopping: Boolean = false,
     )
+
+    private fun acceptsLiveCallback(id: Long): Boolean {
+        val session = running ?: return false
+        return acceptsLiveVpnCallback(id, session.id, session.stopping)
+    }
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
@@ -236,9 +246,8 @@ class RustTierVpnService : VpnService() {
         val host = TunnelHost(this, onStatus = { state ->
             main.post {
                 // Ignore results for an earlier selection and callbacks after revoke.
-                val session = running
                 val previous = currentState.value
-                if (session?.id == id && !session.stopping &&
+                if (acceptsLiveCallback(id) &&
                     state.selectionGeneration == latestSelectionGeneration &&
                     previous.acceptsSnapshot(state)
                 ) {
@@ -247,12 +256,12 @@ class RustTierVpnService : VpnService() {
             }
         }, onMoons = { status ->
             main.post {
-                if (running?.id == id && moons.receive(status)) {
+                if (acceptsLiveCallback(id) && moons.receive(status)) {
                     NativeVpn.updateMoons(id, moons.pendingJson())
                 }
             }
         }, onMoonProbe = { status ->
-            main.post { if (running?.id == id) moons.receiveProbe(status) }
+            main.post { if (acceptsLiveCallback(id)) moons.receiveProbe(status) }
         }, onPeerSpeed = { status ->
             main.post { if (running?.id == id) PeerSpeedTests.receive(status) }
         })
