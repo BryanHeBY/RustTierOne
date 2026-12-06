@@ -48,6 +48,8 @@ ABI 1.7 adds `RT_Runtime_peerSpeedTestSupport` for a bounded capability check be
 
 ABI 1.8 adds `RT_Node_requestPeerNetworkCredentials` and `RT_Runtime_requestPeerNetworkCredentials`. Request a known peer's signed credentials on an active local network and read the results through the existing peer IP snapshot. The Node variant requires the host to continue driving packet I/O. `RT_Runtime_selectPeerSpeedTestNetwork` uses the same automatic network choice as the daemon. Rust exposes these operations through `NodeHandle::request_peer_network_credentials` and `NodeHandle::select_peer_speed_test_network`.
 
+ABI 1.9 adds `RT_Runtime_startPeerMeasurement` and `RT_Runtime_startMoonMeasurement`. Use mode `PING`, `DOWNLOAD`, `UPLOAD`, or `BOTH`. The initiating SDK runs `BOTH` in the order latency/jitter, download, upload. `PING` measures the authenticated peer path, not ICMP; leave transfer limits zero. Check the result's `available` bits before reading jitter or transfer counters. Keep each handle until it completes, or cancel and free it. The Moon path is pinned through all requested operations. Unsupported peers return `RT_ERROR_MEASUREMENT_UNCONFIRMED` without a second request using the older protocol. The older ABI symbols preserve their original two-way compatibility behavior.
+
 | Target | Shared library | Release SDK architecture |
 | --- | --- | --- |
 | Linux | `librusttierone.so` | x64 and ARM64 |

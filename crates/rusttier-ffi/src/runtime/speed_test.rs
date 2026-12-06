@@ -3,8 +3,9 @@
 use std::{future::Future, net::TcpStream, time::Duration};
 
 use rusttier::{
-    MoonEndpoint, MoonSpeedTestTarget, PeerSpeedTestDirection, PeerSpeedTestError,
-    PeerSpeedTestOptions, PeerSpeedTestResult, PeerSpeedTestSupport,
+    MoonEndpoint, MoonSpeedTestTarget, PeerMeasurementMode, PeerMeasurementResult,
+    PeerSpeedTestDirection, PeerSpeedTestError, PeerSpeedTestOptions, PeerSpeedTestResult,
+    PeerSpeedTestSupport,
 };
 use socket2::{Protocol, Type};
 use tokio::sync::watch;
@@ -20,12 +21,107 @@ use super::{
 };
 
 const CANCELLED: RtResult = -17;
+const MEASUREMENT_UNCONFIRMED: RtResult = -18;
 const SUPPORT_PEER_PATH: u32 = 1;
 const SUPPORT_MOON_ENDPOINT: u32 = 2;
 
-pub struct RtPeerSpeedTest {
+pub struct RtTestHandle<T> {
     cancel: watch::Sender<bool>,
-    status: watch::Receiver<Option<Result<RtPeerSpeedTestResult, RtResult>>>,
+    status: watch::Receiver<Option<Result<T, RtResult>>>,
+}
+
+pub type RtPeerSpeedTest = RtTestHandle<RtPeerSpeedTestResult>;
+pub type RtPeerMeasurement = RtTestHandle<RtPeerMeasurementResult>;
+
+#[repr(C)]
+pub struct RtPeerMeasurementOptions {
+    struct_size: u32,
+    mode: u32,
+    duration_ms: u32,
+    max_bytes_per_second: u32,
+    max_bytes_per_direction: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RtPeerMeasurementResult {
+    peer: u64,
+    network: u64,
+    rtt_us: u64,
+    jitter_us: u64,
+    upload: RtPeerSpeedTestDirection,
+    download: RtPeerSpeedTestDirection,
+    available: u32,
+    reserved: u32,
+}
+
+const MEASUREMENT_JITTER: u32 = 1 << 0;
+const MEASUREMENT_DOWNLOAD: u32 = 1 << 1;
+const MEASUREMENT_UPLOAD: u32 = 1 << 2;
+
+impl From<PeerMeasurementResult> for RtPeerMeasurementResult {
+    fn from(result: PeerMeasurementResult) -> Self {
+        let mut measured = Self {
+            peer: result.peer_id,
+            network: result.network_id,
+            rtt_us: micros(result.rtt),
+            ..Self::default()
+        };
+        if let Some(jitter) = result.jitter {
+            measured.jitter_us = micros(jitter);
+            measured.available |= MEASUREMENT_JITTER;
+        }
+        if let Some(transfer) = result.download {
+            measured.download = transfer.into();
+            measured.available |= MEASUREMENT_DOWNLOAD;
+        }
+        if let Some(transfer) = result.upload {
+            measured.upload = transfer.into();
+            measured.available |= MEASUREMENT_UPLOAD;
+        }
+        measured
+    }
+}
+
+impl RtPeerMeasurementOptions {
+    /// The first word must be readable for any non-null pointer. A short
+    /// version is rejected before obtaining a reference to the full prefix.
+    unsafe fn parse(
+        input: *const Self,
+    ) -> Result<(PeerMeasurementMode, PeerSpeedTestOptions), RtResult> {
+        let mut limits = PeerSpeedTestOptions::default();
+        if input.is_null() {
+            return Ok((PeerMeasurementMode::Both, limits));
+        }
+        // SAFETY: The caller provides an aligned, live input of the declared size.
+        let size = unsafe { input.cast::<u32>().read() } as usize;
+        if size < std::mem::size_of::<Self>() {
+            return Err(INVALID_ARGUMENT);
+        }
+        let input = unsafe { &*input };
+        let mode = match input.mode {
+            0 => PeerMeasurementMode::Both,
+            1 => PeerMeasurementMode::Ping,
+            2 => PeerMeasurementMode::Download,
+            3 => PeerMeasurementMode::Upload,
+            _ => return Err(INVALID_ARGUMENT),
+        };
+        if matches!(mode, PeerMeasurementMode::Ping)
+            && (input.duration_ms | input.max_bytes_per_second | input.max_bytes_per_direction) != 0
+        {
+            return Err(INVALID_ARGUMENT);
+        }
+        if input.duration_ms != 0 {
+            limits.duration_ms = input.duration_ms;
+        }
+        if input.max_bytes_per_second != 0 {
+            limits.max_bytes_per_second = input.max_bytes_per_second;
+        }
+        if input.max_bytes_per_direction != 0 {
+            limits.max_bytes_per_direction = input.max_bytes_per_direction;
+        }
+        Ok((mode, limits.validate().map_err(test_status)?))
+    }
 }
 
 #[repr(C)]
@@ -94,10 +190,17 @@ fn test_status(error: PeerSpeedTestError) -> RtResult {
         PeerSpeedTestError::InvalidOptions => INVALID_ARGUMENT,
         PeerSpeedTestError::Unauthorized => NOT_AUTHORIZED,
         PeerSpeedTestError::Busy => BUSY,
-        PeerSpeedTestError::Unavailable => NOT_FOUND,
+        PeerSpeedTestError::Unavailable | PeerSpeedTestError::MeasurementUnconfirmed => NOT_FOUND,
         PeerSpeedTestError::Timeout => TIMED_OUT,
         PeerSpeedTestError::Cancelled => CANCELLED,
         PeerSpeedTestError::Runtime(error) => runtime_status(error),
+    }
+}
+
+fn measurement_status(error: PeerSpeedTestError) -> RtResult {
+    match error {
+        PeerSpeedTestError::MeasurementUnconfirmed => MEASUREMENT_UNCONFIRMED,
+        error => test_status(error),
     }
 }
 
@@ -173,10 +276,10 @@ unsafe extern "C" fn RT_Runtime_selectPeerSpeedTestNetwork(
     }
 }
 
-impl RtPeerSpeedTest {
-    fn start(
+impl<T: Copy + Send + Sync + 'static> RtTestHandle<T> {
+    fn start<R: Into<T>>(
         host: &RtRuntime,
-        operation: impl Future<Output = Result<PeerSpeedTestResult, RtResult>> + Send + 'static,
+        operation: impl Future<Output = Result<R, RtResult>> + Send + 'static,
     ) -> Self {
         let (cancel, mut cancel_request) = watch::channel(false);
         let (report, status) = watch::channel(None);
@@ -222,6 +325,33 @@ unsafe extern "C" fn RT_Runtime_startPeerSpeedTest(
     }
 }
 
+unsafe fn prepare_moon(
+    target: &RtMoonSpeedTestTarget,
+) -> Result<(MoonSpeedTestTarget, Option<TcpStream>), RtResult> {
+    moon_paths::validate_ids(target.world, target.root)?;
+    let address = target.remote.socket()?;
+    if target.network == 0 || target.tcp_fd < -1 || !MoonEndpoint::accepts_address(address) {
+        return Err(INVALID_ARGUMENT);
+    }
+    let tcp = if target.tcp_fd >= 0 {
+        // SAFETY: The caller keeps its borrowed descriptor live until start returns.
+        let fd = unsafe { underlay::duplicate(target.tcp_fd, Type::STREAM, Protocol::TCP) }
+            .map_err(io_status)?;
+        let stream = TcpStream::from(fd);
+        stream.set_nonblocking(true).map_err(io_status)?;
+        Some(stream)
+    } else {
+        None
+    };
+    let target = MoonSpeedTestTarget {
+        world: target.world,
+        root: target.root,
+        address,
+        network_id: target.network,
+    };
+    Ok((target, tcp))
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn RT_Runtime_startMoonSpeedTest(
     handle: *const RtRuntime,
@@ -238,27 +368,7 @@ unsafe extern "C" fn RT_Runtime_startMoonSpeedTest(
             let mut generation = host.binding.subscribe();
             let socket = target.generation as i64;
             let options = limits(options.as_ref())?;
-            moon_paths::validate_ids(target.world, target.root)?;
-            let address = target.remote.socket()?;
-            if target.network == 0 || target.tcp_fd < -1 || !MoonEndpoint::accepts_address(address)
-            {
-                return Err(INVALID_ARGUMENT);
-            }
-            let tcp = if target.tcp_fd >= 0 {
-                let fd = underlay::duplicate(target.tcp_fd, Type::STREAM, Protocol::TCP)
-                    .map_err(io_status)?;
-                let stream = TcpStream::from(fd);
-                stream.set_nonblocking(true).map_err(io_status)?;
-                Some(stream)
-            } else {
-                None
-            };
-            let target = MoonSpeedTestTarget {
-                world: target.world,
-                root: target.root,
-                address,
-                network_id: target.network,
-            };
+            let (target, tcp) = prepare_moon(target)?;
             let node = host.node.clone();
             let streams = host.streams.clone();
             Ok(RtPeerSpeedTest::start(host, async move {
@@ -296,13 +406,18 @@ unsafe extern "C" fn RT_PeerSpeedTest_poll(
     test: *const RtPeerSpeedTest,
     output: *mut RtPeerSpeedTestResult,
 ) -> RtResult {
+    // SAFETY: The caller supplies a live test and writable output.
+    unsafe { poll(test, output) }
+}
+
+unsafe fn poll<T: Copy + Default>(test: *const RtTestHandle<T>, output: *mut T) -> RtResult {
     if output.is_null() {
         return INVALID_ARGUMENT;
     }
     boundary(|| {
         // SAFETY: The caller supplies a live test and writable output.
         unsafe {
-            output.write(RtPeerSpeedTestResult::default());
+            output.write(T::default());
             let status = &test.as_ref().ok_or(INVALID_ARGUMENT)?.status;
             let closed = status.has_changed().is_err();
             if let Some(result) = *status.borrow() {
@@ -337,6 +452,120 @@ unsafe extern "C" fn RT_PeerSpeedTest_free(test: *mut RtPeerSpeedTest) {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Runtime_startPeerMeasurement(
+    handle: *const RtRuntime,
+    peer: u64,
+    network: u64,
+    options: *const RtPeerMeasurementOptions,
+    output: *mut *mut RtPeerMeasurement,
+) -> RtResult {
+    // SAFETY: The caller keeps the runtime and options live and supplies writable output.
+    unsafe {
+        query(output, || {
+            let (mode, options) = RtPeerMeasurementOptions::parse(options)?;
+            let host = handle.as_ref().ok_or(INVALID_ARGUMENT)?;
+            if peer == 0 || peer >> 40 != 0 || network == 0 {
+                return Err(INVALID_ARGUMENT);
+            }
+            let session = host.session.try_lock().map_err(lock_status)?;
+            if session.stopping || host.node.memberships().has_changed().is_err() {
+                return Err(HALTED);
+            }
+            let node = host.node.clone();
+            Ok(RtPeerMeasurement::start(host, async move {
+                node.peer_measurement_with_progress(peer, network, options, mode, None)
+                    .await
+                    .map_err(measurement_status)
+            }))
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Runtime_startMoonMeasurement(
+    handle: *const RtRuntime,
+    target: *const RtMoonSpeedTestTarget,
+    options: *const RtPeerMeasurementOptions,
+    output: *mut *mut RtPeerMeasurement,
+) -> RtResult {
+    // SAFETY: The caller keeps the runtime, inputs and any TCP descriptor live.
+    unsafe {
+        query(output, || {
+            let (mode, options) = RtPeerMeasurementOptions::parse(options)?;
+            let host = handle.as_ref().ok_or(INVALID_ARGUMENT)?;
+            let target = target.as_ref().ok_or(INVALID_ARGUMENT)?;
+            let _session = host.moon_session(target.generation)?;
+            let mut generation = host.binding.subscribe();
+            let socket = target.generation as i64;
+            let (target, tcp) = prepare_moon(target)?;
+            let node = host.node.clone();
+            let streams = host.streams.clone();
+            Ok(RtPeerMeasurement::start(host, async move {
+                let measure = async {
+                    let result = if let Some(tcp) = tcp {
+                        let tcp = tokio::net::TcpStream::from_std(tcp).map_err(io_status)?;
+                        streams
+                            .measurement_moon_path(&node, target, Some(tcp), options, mode, None)
+                            .await
+                    } else {
+                        let endpoint = rusttier::ResolvedMoonEndpoint::udp_on_socket(
+                            target.world,
+                            target.root,
+                            target.address,
+                            socket,
+                        )
+                        .ok_or(INVALID_ARGUMENT)?;
+                        node.moon_measurement_with_progress(
+                            endpoint,
+                            target.network_id,
+                            options,
+                            mode,
+                            None,
+                        )
+                        .await
+                    };
+                    result
+                        .map(|result| result.measurement)
+                        .map_err(measurement_status)
+                };
+                tokio::select! {
+                    biased;
+                    _ = generation.changed() => Err(STALE_GENERATION),
+                    result = measure => result,
+                }
+            }))
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_PeerMeasurement_poll(
+    test: *const RtPeerMeasurement,
+    output: *mut RtPeerMeasurementResult,
+) -> RtResult {
+    // SAFETY: The caller supplies a live test and writable output.
+    unsafe { poll(test, output) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_PeerMeasurement_cancel(test: *const RtPeerMeasurement) -> RtResult {
+    boundary(|| {
+        // SAFETY: The caller keeps the test live.
+        let test = unsafe { test.as_ref() }.ok_or(INVALID_ARGUMENT)?;
+        test.cancel.send_replace(true);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_PeerMeasurement_free(test: *mut RtPeerMeasurement) {
+    if !test.is_null() {
+        // SAFETY: The caller provides unique ownership with no concurrent calls.
+        drop(unsafe { Box::from_raw(test) });
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn RT_Runtime_setPeerSpeedTestResponder(
     handle: *const RtRuntime,
     enabled: u8,
@@ -351,5 +580,38 @@ unsafe extern "C" fn RT_Runtime_setPeerSpeedTestResponder(
                 .block_on(host.node.set_peer_speed_test_responder(enabled == 1))
                 .map_err(runtime_status)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measurement_availability_distinguishes_omitted_from_zero() {
+        let result = RtPeerMeasurementResult::from(PeerMeasurementResult {
+            peer_id: 1,
+            network_id: 2,
+            rtt: Duration::from_millis(3),
+            jitter: Some(Duration::ZERO),
+            download: Some(PeerSpeedTestDirection {
+                bytes_sent: 8,
+                bytes_received: 0,
+                duration: Duration::from_millis(4),
+            }),
+            upload: None,
+        });
+        assert_eq!(result.rtt_us, 3000);
+        assert_eq!(result.jitter_us, 0);
+        assert_eq!(result.download.bytes_received, 0);
+        assert_eq!(result.available, MEASUREMENT_JITTER | MEASUREMENT_DOWNLOAD);
+        assert_eq!(
+            measurement_status(PeerSpeedTestError::MeasurementUnconfirmed),
+            MEASUREMENT_UNCONFIRMED
+        );
+        assert_eq!(
+            measurement_status(PeerSpeedTestError::Unavailable),
+            NOT_FOUND
+        );
     }
 }

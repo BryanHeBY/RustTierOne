@@ -32,7 +32,7 @@ use types::{
     RtResult, WRONG_THREAD, error_code, sized_field,
 };
 
-const ABI_VERSION: u32 = 0x0001_0008;
+const ABI_VERSION: u32 = 0x0001_0009;
 
 #[repr(C)]
 pub struct RtNodeConfig {

@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define RT_ABI_VERSION UINT32_C(0x00010008)
+#define RT_ABI_VERSION UINT32_C(0x00010009)
 #define RT_FIRST_MOON_STREAM_SOCKET INT64_C(4611686018427387904)
 
 typedef struct RT_Node RT_Node;
@@ -47,6 +47,7 @@ enum {
 	RT_ERROR_TIMED_OUT = -15,
 	RT_ERROR_STALE_GENERATION = -16,
 	RT_ERROR_CANCELLED = -17,
+	RT_ERROR_MEASUREMENT_UNCONFIRMED = -18,
 };
 
 typedef struct RT_Version {
@@ -551,7 +552,9 @@ typedef struct RT_MoonSpeedTestTarget {
 	int32_t tcp_fd; /* -1 for UDP, otherwise a protected and connected TCP descriptor. */
 } RT_MoonSpeedTestTarget;
 
-/* Start a bounded test along the current authenticated overlay peer path.
+/* Legacy compatibility entry point. New callers should use
+ * RT_Runtime_startPeerMeasurement for client-controlled measurements.
+ * Start a bounded test along the current authenticated overlay peer path.
  * Both nodes must have verifiable authorization for network. NULL uses SDK
  * defaults of 2 seconds, 512 KiB/s, and 1 MiB per direction.
  * Limits count application payload without protocol overhead. The caller
@@ -559,7 +562,9 @@ typedef struct RT_MoonSpeedTestTarget {
 RT_API RT_ResultCode RT_CALL RT_Runtime_startPeerSpeedTest(const RT_Runtime *runtime, uint64_t peer, uint64_t network,
 														   const RT_PeerSpeedTestOptions *options,
 														   RT_PeerSpeedTest **out);
-/* Test the exact resolved Moon route in both directions. Changing the UDP
+/* Legacy compatibility entry point. New callers should use
+ * RT_Runtime_startMoonMeasurement for client-controlled measurements.
+ * Test the exact resolved Moon route in both directions. Changing the UDP
  * generation invalidates the test. The SDK duplicates tcp_fd and sets the
  * connection nonblocking. The caller can close its descriptor after start
  * and leaves the connection's I/O to the SDK. Poll, cancel and free the owned
@@ -578,6 +583,60 @@ RT_API RT_ResultCode RT_CALL RT_PeerSpeedTest_cancel(const RT_PeerSpeedTest *tes
 RT_API void RT_CALL RT_PeerSpeedTest_free(RT_PeerSpeedTest *test);
 /* Enable (1) or disable (0) the local responder. Defaults to enabled. */
 RT_API RT_ResultCode RT_CALL RT_Runtime_setPeerSpeedTestResponder(const RT_Runtime *runtime, uint8_t enabled);
+
+/* ABI 1.9. Client-selected authenticated path measurements, not ICMP.
+ * BOTH measures latency/jitter, then download, then upload. The responder
+ * does not choose the order. No automatic fallback to a legacy responder. */
+typedef struct RT_PeerMeasurement RT_PeerMeasurement;
+enum {
+	RT_PEER_MEASUREMENT_BOTH = 0,
+	RT_PEER_MEASUREMENT_PING = 1,
+	RT_PEER_MEASUREMENT_DOWNLOAD = 2,
+	RT_PEER_MEASUREMENT_UPLOAD = 3,
+};
+typedef struct RT_PeerMeasurementOptions {
+	uint32_t struct_size; /* Initialize to sizeof(RT_PeerMeasurementOptions). */
+	uint32_t mode;		  /* A RT_PEER_MEASUREMENT_* mode above. */
+	/* Zero selects the default; limits must be zero in PING mode.
+	 * Units and bounds match RT_PeerSpeedTestOptions. */
+	uint32_t duration_ms;
+	uint32_t max_bytes_per_second;
+	uint32_t max_bytes_per_direction;
+} RT_PeerMeasurementOptions;
+
+enum {
+	RT_PEER_MEASUREMENT_HAS_JITTER = 1u << 0,
+	RT_PEER_MEASUREMENT_HAS_DOWNLOAD = 1u << 1,
+	RT_PEER_MEASUREMENT_HAS_UPLOAD = 1u << 2,
+};
+typedef struct RT_PeerMeasurementResult {
+	uint64_t peer;
+	uint64_t network;
+	uint64_t rtt_us;
+	uint64_t jitter_us;
+	RT_PeerSpeedTestDirection upload;
+	RT_PeerSpeedTestDirection download;
+	uint32_t available; /* Check HAS_* bits before reading optional fields. */
+	uint32_t reserved;	/* Ignore. */
+} RT_PeerMeasurementResult;
+
+/* NULL options select BOTH and default limits. Both nodes must be authorized
+ * for network. The caller owns the returned handle. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_startPeerMeasurement(const RT_Runtime *runtime, uint64_t peer, uint64_t network,
+															 const RT_PeerMeasurementOptions *options,
+															 RT_PeerMeasurement **out);
+/* Same exact route, descriptor ownership, and generation requirements as
+ * RT_Runtime_startMoonSpeedTest; the route is pinned across the measurement. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_startMoonMeasurement(const RT_Runtime *runtime,
+															 const RT_MoonSpeedTestTarget *target,
+															 const RT_PeerMeasurementOptions *options,
+															 RT_PeerMeasurement **out);
+/* Same polling and ownership rules as RT_PeerSpeedTest.
+ * RT_ERROR_MEASUREMENT_UNCONFIRMED means the authenticated peer did not
+ * confirm the independent measurement protocol; no legacy retry occurred. */
+RT_API RT_ResultCode RT_CALL RT_PeerMeasurement_poll(const RT_PeerMeasurement *test, RT_PeerMeasurementResult *out);
+RT_API RT_ResultCode RT_CALL RT_PeerMeasurement_cancel(const RT_PeerMeasurement *test);
+RT_API void RT_CALL RT_PeerMeasurement_free(RT_PeerMeasurement *test);
 RT_API RT_Bytes RT_CALL RT_Buffer_bytes(const RT_Buffer *buffer);
 RT_API void RT_CALL RT_Buffer_free(RT_Buffer *buffer);
 #endif

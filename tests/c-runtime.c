@@ -78,6 +78,12 @@ static void check_buffer(RT_Buffer *buffer, const char *expected)
 	RT_Buffer_free(buffer);
 }
 
+_Static_assert(sizeof(RT_PeerSpeedTestOptions) == 12, "Legacy options layout changed");
+_Static_assert(sizeof(RT_PeerSpeedTestResult) == 72, "Legacy result layout changed");
+_Static_assert(sizeof(RT_PeerMeasurementOptions) == 20, "Measurement options layout changed");
+_Static_assert(sizeof(RT_PeerMeasurementResult) == 88, "Measurement result layout changed");
+_Static_assert(offsetof(RT_PeerMeasurementResult, available) == 80, "Measurement flags moved");
+
 int main(void)
 {
 	const char *temporary = getenv("TMPDIR");
@@ -108,6 +114,32 @@ int main(void)
 	assert(RT_Runtime_startPeerSpeedTest(runtime, SEED, FIRST, &invalid_limits, &speed) == RT_ERROR_INVALID_ARGUMENT);
 	assert(speed == NULL);
 	assert(RT_Runtime_setPeerSpeedTestResponder(runtime, 2) == RT_ERROR_INVALID_ARGUMENT);
+
+	RT_PeerMeasurement *planned = NULL;
+	RT_PeerMeasurementOptions measure_options = {0};
+	measure_options.struct_size = sizeof(uint32_t);
+	assert(RT_Runtime_startPeerMeasurement(runtime, SEED, FIRST, &measure_options, &planned) ==
+		   RT_ERROR_INVALID_ARGUMENT);
+	assert(planned == NULL);
+	measure_options.struct_size = sizeof(measure_options);
+	measure_options.mode = UINT32_MAX;
+	assert(RT_Runtime_startPeerMeasurement(runtime, SEED, FIRST, &measure_options, &planned) ==
+		   RT_ERROR_INVALID_ARGUMENT);
+	assert(planned == NULL);
+	measure_options.mode = RT_PEER_MEASUREMENT_PING;
+	measure_options.duration_ms = 250;
+	assert(RT_Runtime_startPeerMeasurement(runtime, SEED, FIRST, &measure_options, &planned) ==
+		   RT_ERROR_INVALID_ARGUMENT);
+	measure_options.duration_ms = 0;
+	assert(RT_Runtime_startPeerMeasurement(runtime, SEED, FIRST, &measure_options, &planned) == RT_OK);
+	assert(planned != NULL);
+	RT_PeerMeasurementResult measured = {0};
+	const RT_ResultCode planned_status = RT_PeerMeasurement_poll(planned, &measured);
+	assert(planned_status == RT_ERROR_WOULD_BLOCK || planned_status == RT_ERROR_NOT_AUTHORIZED ||
+		   planned_status == RT_ERROR_NOT_FOUND);
+	assert(measured.available == 0);
+	assert(RT_PeerMeasurement_cancel(planned) == RT_OK);
+	RT_PeerMeasurement_free(planned);
 	assert(RT_Runtime_setPeerSpeedTestResponder(runtime, 0) == RT_OK);
 	assert(RT_Runtime_setPeerSpeedTestResponder(runtime, 1) == RT_OK);
 	uint32_t support = 99;
