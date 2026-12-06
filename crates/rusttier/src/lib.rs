@@ -87,6 +87,7 @@ pub use peer_speed_test::{MoonSpeedTestResult, MoonSpeedTestTarget};
 #[cfg(feature = "peer-speed-test")]
 pub use peer_speed_test::{
     PeerSpeedTestDirection, PeerSpeedTestError, PeerSpeedTestOptions, PeerSpeedTestResult,
+    PeerSpeedTestSupport,
 };
 pub use runtime::{
     FramePort, FrameSender, NodeHandle, NodeRuntime, OwnedFrame, ReceivedFrame, RuntimeError,

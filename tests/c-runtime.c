@@ -102,6 +102,9 @@ int main(void)
 	assert(RT_Runtime_setPeerSpeedTestResponder(runtime, 2) == RT_ERROR_INVALID_ARGUMENT);
 	assert(RT_Runtime_setPeerSpeedTestResponder(runtime, 0) == RT_OK);
 	assert(RT_Runtime_setPeerSpeedTestResponder(runtime, 1) == RT_OK);
+	uint32_t support = 99;
+	assert(RT_Runtime_peerSpeedTestSupport(runtime, SEED, FIRST, &support) == RT_ERROR_NOT_AUTHORIZED);
+	assert(support == RT_SPEED_TEST_SUPPORT_UNCONFIRMED);
 	assert(RT_Runtime_startPeerSpeedTest(runtime, SEED, FIRST, NULL, &speed) == RT_OK);
 	RT_PeerSpeedTestResult measurement;
 	RT_ResultCode test_status = RT_ERROR_WOULD_BLOCK;

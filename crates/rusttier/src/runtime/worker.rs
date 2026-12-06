@@ -53,6 +53,12 @@ pub(super) enum Command {
         options: crate::PeerSpeedTestOptions,
         reply: crate::peer_speed_test::PeerReply,
     },
+    #[cfg(feature = "peer-speed-test")]
+    CheckPeerSpeedTestSupport {
+        peer_id: u64,
+        network_id: u64,
+        reply: crate::peer_speed_test::SupportReply,
+    },
     #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
     StartMoonSpeedTest {
         endpoint: crate::ResolvedMoonEndpoint,
@@ -420,11 +426,7 @@ async fn drive(
         }
         let delay = Duration::from_millis(deadline.saturating_sub(now).clamp(0, 1000) as u64);
         #[cfg(feature = "peer-speed-test")]
-        let delay = if state.speed.active() {
-            delay.min(crate::peer_speed_test::TICK)
-        } else {
-            delay
-        };
+        let delay = delay.min(state.speed.delay(Instant::now()).unwrap_or(delay));
         tokio::select! {
             request = requests.recv() => {
                 let Some(request) = request else { return Ok(()) };
@@ -563,6 +565,16 @@ fn handle_command(
             state
                 .speed
                 .start(node, peer_id, network_id, options, reply, Instant::now());
+        }
+        #[cfg(feature = "peer-speed-test")]
+        Command::CheckPeerSpeedTestSupport {
+            peer_id,
+            network_id,
+            reply,
+        } => {
+            state
+                .speed
+                .check_support(node, peer_id, network_id, reply, Instant::now());
         }
         #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
         Command::StartMoonSpeedTest {

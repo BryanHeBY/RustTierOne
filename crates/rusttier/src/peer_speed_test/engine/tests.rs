@@ -431,3 +431,155 @@ fn moon_responder_reuses_the_challenged_route_for_every_reply() {
     assert_eq!(message(&wire.outgoing.pop().unwrap()), Message::Ready);
     assert!(matches!(wire.routes.pop(), Some(Route::DirectReply(actual)) if actual == path));
 }
+
+#[test]
+fn capability_checks_verify_identity_and_nonce_during_active_measurements() {
+    use crate::PeerSpeedTestSupport;
+
+    let start = Instant::now();
+    let mut client = Engine::default();
+    let mut server = Engine::default();
+    let mut client_wire = TestLink::new(SERVER);
+    let mut server_wire = TestLink::new(CLIENT);
+    let (active, _measurement) = tokio::sync::oneshot::channel();
+    client.start(&mut client_wire, SERVER, NETWORK, options(), active, start);
+    let (reply, mut support) = tokio::sync::oneshot::channel();
+    client.check_support(&mut client_wire, SERVER, NETWORK, reply, start);
+    let query = client_wire.outgoing.pop().unwrap();
+    let open = client_wire.outgoing.pop().unwrap();
+    let (key, opcode) = Message::decode(&query).unwrap();
+    assert_eq!(opcode, Message::CapabilityQuery);
+
+    server.receive_from(&mut server_wire, CLIENT, Route::Peer, &open, start + TICK);
+    server.receive_from(&mut server_wire, CLIENT, Route::Peer, &query, start + TICK);
+    assert!(client.active());
+    assert!(server.active());
+    let reply = server_wire.outgoing.pop().unwrap();
+    assert!(reply.len() <= query.len());
+    let (_, opcode) = Message::decode(&reply).unwrap();
+    let moon_endpoint = cfg!(feature = "moon-endpoints");
+    assert_eq!(opcode, Message::CapabilityReply { moon_endpoint });
+
+    let wrong_key = Key {
+        session: key.session.wrapping_add(1).max(1),
+        ..key
+    };
+    let wrong = opcode.encode(wrong_key, &[0; PAYLOAD_BYTES]);
+    client.receive_from(
+        &mut client_wire,
+        SERVER,
+        Route::Peer,
+        &wrong,
+        start + TICK * 2,
+    );
+    client.receive_from(
+        &mut client_wire,
+        SERVER + 1,
+        Route::Peer,
+        &reply,
+        start + TICK * 2,
+    );
+    assert!(matches!(
+        support.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    client.receive_from(
+        &mut client_wire,
+        SERVER,
+        Route::Peer,
+        &reply,
+        start + TICK * 2,
+    );
+    assert!(matches!(
+        support.try_recv().unwrap().unwrap(),
+        PeerSpeedTestSupport::Confirmed { moon_endpoint: value } if value == moon_endpoint
+    ));
+    assert!(client.active());
+    assert!(server.active());
+}
+
+#[test]
+fn capability_checks_can_retry_after_a_disabled_responder_or_missing_authorization() {
+    use crate::PeerSpeedTestSupport;
+
+    let start = Instant::now();
+    let mut client = Engine::default();
+    let mut server = Engine::default();
+    let mut client_wire = TestLink::new(SERVER);
+    let mut server_wire = TestLink::new(CLIENT);
+    server.set_respondent(&mut server_wire, false, start);
+    client_wire.authorized = false;
+    let (reply, mut denied) = tokio::sync::oneshot::channel();
+    client.check_support(&mut client_wire, SERVER, NETWORK, reply, start);
+    assert!(matches!(
+        denied.try_recv().unwrap(),
+        Err(PeerSpeedTestError::Unauthorized)
+    ));
+    assert!(client_wire.outgoing.is_empty());
+    client_wire.authorized = true;
+
+    let (reply, mut support) = tokio::sync::oneshot::channel();
+    client.check_support(&mut client_wire, SERVER, NETWORK, reply, start);
+    server.receive_from(
+        &mut server_wire,
+        CLIENT,
+        Route::Peer,
+        &client_wire.outgoing.pop().unwrap(),
+        start,
+    );
+    assert!(server_wire.outgoing.is_empty());
+    client.tick(&mut client_wire, start + Duration::from_millis(400));
+    assert_eq!(
+        message(&client_wire.outgoing.pop().unwrap()),
+        Message::CapabilityQuery
+    );
+    let retry_at = start + Duration::from_secs(2);
+    client.tick(&mut client_wire, retry_at);
+    assert_eq!(
+        support.try_recv().unwrap().unwrap(),
+        PeerSpeedTestSupport::Unconfirmed
+    );
+    assert!(!client.active());
+    assert!(!server.active());
+
+    server.set_respondent(&mut server_wire, true, retry_at);
+    let (reply, mut support) = tokio::sync::oneshot::channel();
+    client.check_support(&mut client_wire, SERVER, NETWORK, reply, retry_at);
+    let query = client_wire.outgoing.pop().unwrap();
+    server_wire.authorized = false;
+    server.receive_from(&mut server_wire, CLIENT, Route::Peer, &query, retry_at);
+    assert!(server_wire.outgoing.is_empty());
+    let authorized_at = retry_at + Duration::from_millis(400);
+    server_wire.authorized = true;
+    server.receive_from(&mut server_wire, CLIENT, Route::Peer, &query, authorized_at);
+    server.receive_from(&mut server_wire, CLIENT, Route::Peer, &query, authorized_at);
+    assert_eq!(server_wire.outgoing.len(), 1, "response rate limit");
+    let reply = server_wire.outgoing.pop().unwrap();
+    client.receive_from(&mut client_wire, SERVER, Route::Peer, &reply, authorized_at);
+    assert!(matches!(
+        support.try_recv().unwrap().unwrap(),
+        PeerSpeedTestSupport::Confirmed { .. }
+    ));
+}
+
+#[test]
+fn capability_check_concurrency_has_a_fixed_bound() {
+    let mut client = Engine::default();
+    let mut wire = TestLink::new(SERVER);
+    let now = Instant::now();
+    let checks: Vec<_> = (0..8)
+        .map(|_| {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            client.check_support(&mut wire, SERVER, NETWORK, reply, now);
+            result
+        })
+        .collect();
+    let (reply, mut ninth) = tokio::sync::oneshot::channel();
+    client.check_support(&mut wire, SERVER, NETWORK, reply, now);
+    assert!(matches!(
+        ninth.try_recv().unwrap(),
+        Err(PeerSpeedTestError::Busy)
+    ));
+    assert_eq!(wire.outgoing.len(), checks.len());
+    assert!(!client.active());
+}

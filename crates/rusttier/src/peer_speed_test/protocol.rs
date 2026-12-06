@@ -51,6 +51,8 @@ pub(super) enum Message {
     DownloadDone(TrainReport),
     Complete,
     Cancel,
+    CapabilityQuery,
+    CapabilityReply { moon_endpoint: bool },
 }
 
 impl Message {
@@ -68,6 +70,8 @@ impl Message {
             Self::DownloadDone(_) => (10, 8),
             Self::Complete => (11, 0),
             Self::Cancel => (12, 0),
+            Self::CapabilityQuery => (13, 1),
+            Self::CapabilityReply { .. } => (14, 1),
         };
         let mut output = Vec::with_capacity(HEADER + len);
         output.extend([VERSION, tag]);
@@ -89,6 +93,8 @@ impl Message {
                 output.extend(report.elapsed_us.to_be_bytes());
             }
             Self::UploadReport(count) => output.extend(count.to_be_bytes()),
+            Self::CapabilityQuery => output.push(0),
+            Self::CapabilityReply { moon_endpoint } => output.push(u8::from(moon_endpoint)),
             Self::Ready | Self::StartDownload | Self::Complete | Self::Cancel => {}
         }
         output
@@ -133,6 +139,10 @@ impl Message {
             (10, 8) => Self::DownloadDone(read_report()?),
             (11, 0) => Self::Complete,
             (12, 0) => Self::Cancel,
+            (13, 1) if tail[0] == 0 => Self::CapabilityQuery,
+            (14, 1) => Self::CapabilityReply {
+                moon_endpoint: tail[0] & 1 == 1,
+            },
             _ => return None,
         };
         Some((key, message))

@@ -10,10 +10,11 @@ use tokio::sync::oneshot;
 
 use crate::RuntimeError;
 
-pub(crate) use engine::{Engine, TICK};
+pub(crate) use engine::Engine;
 pub(crate) use protocol::{MAX_MESSAGE, TYPE_ID};
 
 pub(crate) type PeerReply = oneshot::Sender<Result<PeerSpeedTestResult, PeerSpeedTestError>>;
+pub(crate) type SupportReply = oneshot::Sender<Result<PeerSpeedTestSupport, PeerSpeedTestError>>;
 #[cfg(feature = "moon-endpoints")]
 pub(crate) type MoonReply = oneshot::Sender<Result<MoonSpeedTestResult, PeerSpeedTestError>>;
 
@@ -129,6 +130,18 @@ pub struct PeerSpeedTestResult {
     pub download: PeerSpeedTestDirection,
 }
 
+/// Authenticated response to a capability check that sends no throughput data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerSpeedTestSupport {
+    /// The peer has enabled its responder and verified the caller's network authorization.
+    Confirmed {
+        /// The responder includes exact Moon endpoint tests. An individual endpoint may be unavailable.
+        moon_endpoint: bool,
+    },
+    /// No valid reply arrived within the deadline. A later check may succeed.
+    Unconfirmed,
+}
+
 /// Select a physical Moon address and the shared network that authorizes a speed test.
 #[cfg(feature = "moon-endpoints")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,7 +175,7 @@ pub enum PeerSpeedTestError {
     InvalidOptions,
     /// Either node lacks the locally verifiable shared-network authorization.
     Unauthorized,
-    /// The local node already has an active test or is inside its cooldown.
+    /// The local measurement slot or capability request budget is unavailable.
     Busy,
     /// The peer did not negotiate the test protocol before the handshake timed out.
     Unavailable,

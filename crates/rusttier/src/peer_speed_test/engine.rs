@@ -1,6 +1,7 @@
 //! Pace two one-way transfers and admit only controller-authorized peers.
 
 mod route;
+mod support;
 mod train;
 
 #[cfg(test)]
@@ -14,7 +15,7 @@ use crate::{Node, NodeId, RuntimeError, StateStore};
 use super::protocol::{Key, Message, PAYLOAD_BYTES, TYPE_ID, TrainReport, direction};
 use super::{
     PeerReply, PeerSpeedTestDirection, PeerSpeedTestError, PeerSpeedTestOptions,
-    PeerSpeedTestResult, Reply,
+    PeerSpeedTestResult, Reply, SupportReply,
 };
 
 use route::Route;
@@ -25,7 +26,7 @@ const RETRY: Duration = Duration::from_millis(200);
 const COOLDOWN: Duration = Duration::from_secs(1);
 const CHECK_AUTHORIZATION: Duration = Duration::from_millis(100);
 const ADMISSION_INTERVAL: Duration = Duration::from_millis(40);
-pub(crate) const TICK: Duration = Duration::from_millis(10);
+const TICK: Duration = Duration::from_millis(10);
 
 pub(crate) trait Link {
     fn authorize(&mut self, peer: u64, network: u64) -> Result<bool, RuntimeError>;
@@ -67,6 +68,7 @@ pub(crate) struct Engine {
     session: Option<Session>,
     cooldown: Option<Instant>,
     next_admission: Option<Instant>,
+    support: support::Checks,
 }
 
 impl Default for Engine {
@@ -76,13 +78,33 @@ impl Default for Engine {
             session: None,
             cooldown: None,
             next_admission: None,
+            support: support::Checks::default(),
         }
     }
 }
 
 impl Engine {
-    pub(crate) fn active(&self) -> bool {
+    fn active(&self) -> bool {
         self.session.is_some()
+    }
+
+    pub(crate) fn delay(&self, now: Instant) -> Option<Duration> {
+        if self.active() {
+            Some(TICK)
+        } else {
+            self.support.delay(now)
+        }
+    }
+
+    pub(crate) fn check_support(
+        &mut self,
+        link: &mut impl Link,
+        peer: u64,
+        network: u64,
+        reply: SupportReply,
+        now: Instant,
+    ) {
+        self.support.start(link, peer, network, reply, now);
     }
 
     pub(crate) fn set_respondent(&mut self, link: &mut impl Link, enabled: bool, now: Instant) {
@@ -229,6 +251,21 @@ impl Engine {
         let Some((key, message)) = Message::decode(bytes) else {
             return;
         };
+        match message {
+            Message::CapabilityQuery => {
+                if self.respondent && matches!(source, Route::Peer) {
+                    self.support.respond(link, peer, key, now);
+                }
+                return;
+            }
+            Message::CapabilityReply { moon_endpoint } => {
+                if matches!(source, Route::Peer) {
+                    self.support.confirm(link, peer, key, moon_endpoint, now);
+                }
+                return;
+            }
+            _ => {}
+        }
         if let Some(session) = self.session.as_mut() {
             if session.key == key && session.peer == peer && session.route.accepts(source) {
                 #[cfg(feature = "moon-endpoints")]
@@ -271,6 +308,7 @@ impl Engine {
     }
 
     pub(crate) fn tick(&mut self, link: &mut impl Link, now: Instant) {
+        self.support.tick(link, now);
         if let Some(session) = self.session.as_mut() {
             let outcome = session.tick(link, now);
             if outcome.is_err() || matches!(outcome, Ok(Outcome::Dropped)) {

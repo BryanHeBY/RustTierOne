@@ -4,7 +4,7 @@ use std::{future::Future, net::TcpStream, time::Duration};
 
 use rusttier::{
     MoonEndpoint, MoonSpeedTestTarget, PeerSpeedTestDirection, PeerSpeedTestError,
-    PeerSpeedTestOptions, PeerSpeedTestResult,
+    PeerSpeedTestOptions, PeerSpeedTestResult, PeerSpeedTestSupport,
 };
 use socket2::{Protocol, Type};
 use tokio::sync::watch;
@@ -20,6 +20,8 @@ use super::{
 };
 
 const CANCELLED: RtResult = -17;
+const SUPPORT_PEER_PATH: u32 = 1;
+const SUPPORT_MOON_ENDPOINT: u32 = 2;
 
 pub struct RtPeerSpeedTest {
     cancel: watch::Sender<bool>,
@@ -110,6 +112,38 @@ fn limits(input: Option<&RtPeerSpeedTestOptions>) -> Result<PeerSpeedTestOptions
         })
         .validate()
         .map_err(test_status)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Runtime_peerSpeedTestSupport(
+    handle: *const RtRuntime,
+    peer: u64,
+    network: u64,
+    output: *mut u32,
+) -> RtResult {
+    if output.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: The caller keeps the runtime live and supplies a writable output.
+    unsafe {
+        output.write(0);
+        with_runtime(handle, |host| {
+            let support = host
+                .executor
+                .block_on(host.node.peer_speed_test_support(peer, network))
+                .map_err(test_status)?;
+            if let PeerSpeedTestSupport::Confirmed { moon_endpoint } = support {
+                let paths = SUPPORT_PEER_PATH
+                    | if moon_endpoint {
+                        SUPPORT_MOON_ENDPOINT
+                    } else {
+                        0
+                    };
+                output.write(paths);
+            }
+            Ok(())
+        })
+    }
 }
 
 impl RtPeerSpeedTest {

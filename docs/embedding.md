@@ -42,6 +42,8 @@ ABI 1.6 adds `RT_Runtime_startPeerSpeedTest` and `RT_Runtime_startMoonSpeedTest`
 
 Tests use at most 2 MiB/s and 8 MiB per direction. Defaults are 512 KiB/s and 1 MiB per direction over two seconds. Freeing a test requests cancellation. Hosts can use `RT_Runtime_setPeerSpeedTestResponder` to disable inbound tests in their runtime. Async Rust hosts use `NodeHandle::peer_speed_test` under `peer-speed-test` and additionally enable `moon-endpoints` for `NodeHandle::moon_speed_test`.
 
+ABI 1.7 adds `RT_Runtime_peerSpeedTestSupport` for a bounded capability check before starting a test. The check exchanges only small authenticated messages. An unanswered query reports unconfirmed, and a confirmed Moon flag indicates protocol support independently of the reachability of any individual endpoint. Rust hosts use `NodeHandle::peer_speed_test_support`.
+
 | Target | Shared library | Release SDK architecture |
 | --- | --- | --- |
 | Linux | `librusttierone.so` | x64 and ARM64 |

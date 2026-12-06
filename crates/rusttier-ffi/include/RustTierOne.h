@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define RT_ABI_VERSION UINT32_C(0x00010006)
+#define RT_ABI_VERSION UINT32_C(0x00010007)
 #define RT_FIRST_MOON_STREAM_SOCKET INT64_C(4611686018427387904)
 
 typedef struct RT_Node RT_Node;
@@ -491,6 +491,19 @@ RT_API RT_ResultCode RT_CALL RT_Runtime_probeMoonEndpointAtGeneration(const RT_R
 																	  uint32_t timeout_ms, RT_MoonProbe *out);
 
 typedef struct RT_PeerSpeedTest RT_PeerSpeedTest;
+
+enum {
+	RT_SPEED_TEST_SUPPORT_UNCONFIRMED = 0,
+	RT_SPEED_TEST_SUPPORT_PEER_PATH = 1,
+	RT_SPEED_TEST_SUPPORT_MOON_ENDPOINT = 2,
+};
+
+/* Read the authenticated responder's supported path flags without transferring
+ * bulk data. This bounded query can block. Invoke on a control worker.
+ * An unanswered query returns RT_OK with UNCONFIRMED. A Moon endpoint flag
+ * confirms protocol support. It carries no physical reachability result. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_peerSpeedTestSupport(const RT_Runtime *runtime, uint64_t peer, uint64_t network,
+															 uint32_t *out);
 
 typedef struct RT_PeerSpeedTestOptions {
 	uint32_t duration_ms;			  /* Per direction, 250 through 10000. */

@@ -349,6 +349,32 @@ impl NodeHandle {
         result.await.map_err(|_| RuntimeError::Closed)?
     }
 
+    /// Check whether an authorized peer can respond to a speed test.
+    ///
+    /// The check exchanges only small authenticated capability messages and
+    /// can run while a measurement is active. A missing response is
+    /// [crate::PeerSpeedTestSupport::Unconfirmed]. Check again to retry.
+    #[cfg(feature = "peer-speed-test")]
+    pub async fn peer_speed_test_support(
+        &self,
+        peer_id: u64,
+        network_id: u64,
+    ) -> Result<crate::PeerSpeedTestSupport, crate::PeerSpeedTestError> {
+        if peer_id == self.id.as_u64() {
+            return Err(crate::PeerSpeedTestError::InvalidOptions);
+        }
+        let (reply, result) = oneshot::channel();
+        self.commands
+            .send(Command::CheckPeerSpeedTestSupport {
+                peer_id,
+                network_id,
+                reply,
+            })
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        result.await.map_err(|_| RuntimeError::Closed)?
+    }
+
     /// Measure both directions on a specific physical Moon address and transport.
     ///
     /// The endpoint must belong to a locally installed Moon root, and both nodes
