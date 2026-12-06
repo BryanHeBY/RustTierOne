@@ -85,6 +85,13 @@ pub(super) enum Command {
         #[command(flatten)]
         limits: SpeedTestLimits,
     },
+    /// Show or persist whether this daemon responds to incoming speed tests.
+    #[cfg(feature = "peer-speed-test")]
+    SpeedTestResponder {
+        /// Set true or false, or omit to read the setting.
+        #[arg(value_parser = parse_setting_value)]
+        enabled: Option<bool>,
+    },
     /// Check whether an authorized peer responds to speed test requests.
     #[cfg(feature = "peer-speed-test")]
     SpeedTestSupport {
@@ -624,6 +631,25 @@ mod tests {
 mod speed_test_modes {
     use super::{Command, Options, SpeedTestMode};
     use clap::Parser;
+
+    #[test]
+    fn speed_test_responder_reads_or_sets_a_boolean() {
+        for (value, expected) in [
+            (None, None),
+            (Some("true"), Some(true)),
+            (Some("false"), Some(false)),
+        ] {
+            let mut args = vec!["rusttier-cli", "speed-test-responder"];
+            args.extend(value);
+            assert!(matches!(
+                Options::try_parse_from(args).unwrap().command,
+                Some(Command::SpeedTestResponder { enabled }) if enabled == expected
+            ));
+        }
+        assert!(
+            Options::try_parse_from(["rusttier-cli", "speed-test-responder", "maybe"]).is_err()
+        );
+    }
 
     #[test]
     fn speed_test_mode_defaults_and_standalone_operations_parse() {

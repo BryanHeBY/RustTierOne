@@ -268,6 +268,21 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         return output::speed_test(reply, options.json || options.upstream_json, mode);
     }
     #[cfg(feature = "peer-speed-test")]
+    if let Command::SpeedTestResponder { enabled } = &command {
+        let setting = match enabled {
+            Some(enabled) => client.set_peer_speed_test_responder(*enabled).await?,
+            None => client.peer_speed_test_responder().await?.ok_or(
+                "This daemon does not support a persistent speed-test responder setting; update the daemon",
+            )?,
+        };
+        if options.json || options.upstream_json {
+            println!("{}", serde_json::to_string(&setting)?);
+        } else {
+            println!("{}", setting.enabled);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    #[cfg(feature = "peer-speed-test")]
     if let Command::SpeedTestSupport { peer, network } = &command {
         let reply = client
             .peer_speed_test_support(peer, network.as_deref())
@@ -422,7 +437,9 @@ fn management_request(
         #[cfg(feature = "network-probe")]
         Command::Probe { .. } => unreachable!(),
         #[cfg(feature = "peer-speed-test")]
-        Command::SpeedTest { .. } | Command::SpeedTestSupport { .. } => unreachable!(),
+        Command::SpeedTest { .. }
+        | Command::SpeedTestResponder { .. }
+        | Command::SpeedTestSupport { .. } => unreachable!(),
         #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
         Command::SpeedTestMoon { .. } => unreachable!(),
         Command::ApiPath(path) => (Method::GET, path.to_string()),

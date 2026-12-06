@@ -9,7 +9,47 @@ use hyper::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, StatusCode, body::Bytes};
 use serde::{Deserialize, Serialize};
 
-use crate::ManagementClient;
+use crate::{ManagementClient, success_body};
+
+const RESPONDER_PATH: &str = "/config/peer-speed-test-responder";
+
+/// Persistent local policy for accepting incoming speed tests.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeedTestResponderSetting {
+    /// Permit incoming tests subject to shared-network authentication and limits.
+    pub enabled: bool,
+}
+
+impl ManagementClient {
+    /// Read the local responder policy, or return none for an older daemon.
+    pub async fn peer_speed_test_responder(
+        &self,
+    ) -> Result<Option<SpeedTestResponderSetting>, Box<dyn Error>> {
+        let response = self
+            .send(self.request(Method::GET, RESPONDER_PATH, None)?)
+            .await?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            return Ok(None);
+        }
+        let body = success_body(response).await?;
+        Ok(Some(serde_json::from_slice(&body)?))
+    }
+
+    /// Persist and apply the local responder policy without changing network credentials.
+    pub async fn set_peer_speed_test_responder(
+        &self,
+        enabled: bool,
+    ) -> Result<SpeedTestResponderSetting, Box<dyn Error>> {
+        let body = Bytes::from(serde_json::to_vec(&SpeedTestResponderSetting { enabled })?);
+        let request = self.request(Method::PATCH, RESPONDER_PATH, Some(body))?;
+        let body = self.request_success(request).await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+}
 
 /// A peer speed test and optional limits overriding the service defaults.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

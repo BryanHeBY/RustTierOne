@@ -12,6 +12,8 @@ use axum::{Json, Router};
 use rusttier_management_client::capabilities::Capabilities;
 #[cfg(feature = "peer-display-names")]
 use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
+#[cfg(feature = "peer-speed-test")]
+use rusttier_management_client::peer_speed_test::SpeedTestResponderSetting;
 use serde_json::{Map, Value, json};
 
 use crate::config::LocalConfig;
@@ -32,6 +34,11 @@ pub(super) fn routes() -> Router<Control> {
         );
     #[cfg(feature = "peer-display-names")]
     let routes = routes.route("/config/peer-names", get(peer_names).patch(edit_peer_names));
+    #[cfg(feature = "peer-speed-test")]
+    let routes = routes.route(
+        "/config/peer-speed-test-responder",
+        get(speed_test_responder).patch(edit_speed_test_responder),
+    );
     routes
 }
 
@@ -186,6 +193,31 @@ fn apply_peer_name_edit(
     Ok(())
 }
 
+#[cfg(feature = "peer-speed-test")]
+async fn speed_test_responder(State(control): State<Control>) -> Result {
+    let config = LocalConfig::from_source(control.local_config.lock().await.clone())
+        .map_err(config_error)?;
+    Ok(Json(json!(SpeedTestResponderSetting {
+        enabled: config.settings.peer_speed_test_responder(),
+    })))
+}
+
+#[cfg(feature = "peer-speed-test")]
+async fn edit_speed_test_responder(
+    State(control): State<Control>,
+    Json(setting): Json<SpeedTestResponderSetting>,
+) -> Result {
+    let _ = write_settings(control, move |config| {
+        settings_mut(config)?.insert(
+            "peerSpeedTestResponder".into(),
+            Value::Bool(setting.enabled),
+        );
+        Ok(())
+    })
+    .await?;
+    Ok(Json(json!(setting)))
+}
+
 fn settings_mut(
     config: &mut Map<String, Value>,
 ) -> std::result::Result<&mut Map<String, Value>, StatusCode> {
@@ -212,7 +244,9 @@ async fn persist_settings(
     edit: impl FnOnce(&mut Map<String, Value>) -> std::result::Result<(), StatusCode> + Send + 'static,
 ) -> Result {
     let mut current = control.local_config.clone().lock_owned().await;
-    Ok(tokio::task::spawn_blocking(move || {
+    #[cfg(feature = "peer-speed-test")]
+    let node = control.node.clone();
+    let (current, parsed) = tokio::task::spawn_blocking(move || {
         let path = control.home_dir.join("local.conf");
         let version = FileVersion::read(&path).map_err(config_error)?;
         // Merge into the latest on-disk state, including edits made between poll ticks.
@@ -243,10 +277,20 @@ async fn persist_settings(
         *current = config;
         #[cfg(unix)]
         directory.sync_all().map_err(config_error)?;
-        Ok(Json(json!({})))
+        Ok::<_, StatusCode>((current, parsed))
     })
     .await
-    .map_err(config_error)??)
+    .map_err(config_error)??;
+    // Keep the same source lock as the reload loop. A concurrent reload cannot
+    // apply an older value after the authenticated settings edit has returned.
+    #[cfg(feature = "peer-speed-test")]
+    node.set_peer_speed_test_responder(parsed.settings.peer_speed_test_responder())
+        .await
+        .map_err(node_error)?;
+    #[cfg(not(feature = "peer-speed-test"))]
+    let _ = parsed;
+    drop(current);
+    Ok(Json(json!({})))
 }
 
 fn config_error(error: impl std::fmt::Display) -> StatusCode {

@@ -366,7 +366,9 @@ fn print_response(
         #[cfg(feature = "network-probe")]
         Command::Probe { .. } => unreachable!(),
         #[cfg(feature = "peer-speed-test")]
-        Command::SpeedTest { .. } | Command::SpeedTestSupport { .. } => unreachable!(),
+        Command::SpeedTest { .. }
+        | Command::SpeedTestResponder { .. }
+        | Command::SpeedTestSupport { .. } => unreachable!(),
         #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
         Command::SpeedTestMoon { .. } => unreachable!(),
         Command::ApiPath(_)

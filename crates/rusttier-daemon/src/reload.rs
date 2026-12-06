@@ -133,12 +133,20 @@ impl Reload {
                 .map_err(io::Error::other)?;
             self.bonding = next.bonding;
         }
-        if next.options != self.options || next.paths != self.paths {
+        // The responder switch belongs to the Rust runtime, not native
+        // underlay configuration. A responder-only edit must not reset paths.
+        #[cfg(feature = "peer-speed-test")]
+        let native_options = NodeOptions {
+            peer_speed_test_responder: self.options.peer_speed_test_responder,
+            ..next.options
+        };
+        #[cfg(not(feature = "peer-speed-test"))]
+        let native_options = next.options;
+        if native_options != self.options || next.paths != self.paths {
             self.node
                 .configure_local(next.options, next.paths.clone())
                 .await
                 .map_err(io::Error::other)?;
-            self.options = next.options;
             self.paths = next.paths;
         }
         #[cfg(feature = "peer-display-names")]
@@ -146,6 +154,12 @@ impl Reload {
             .configure_peer_display_names(next.peer_display_names)
             .await
             .map_err(io::Error::other)?;
+        #[cfg(feature = "peer-speed-test")]
+        self.node
+            .set_peer_speed_test_responder(next.options.peer_speed_test_responder)
+            .await
+            .map_err(io::Error::other)?;
+        self.options = next.options;
         self.transport.set_policy(next.underlay);
         self.transport
             .set_transport(next.transport.with_bonding(self.bonding.is_enabled()));

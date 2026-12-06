@@ -50,6 +50,9 @@ struct VirtualPeer {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
+    #[cfg(feature = "peer-speed-test")]
+    #[serde(deserialize_with = "deserialize_speed_test_responder")]
+    peer_speed_test_responder: Option<bool>,
     #[cfg(feature = "peer-display-names")]
     display_name: Option<String>,
     #[cfg(feature = "peer-display-names")]
@@ -125,6 +128,13 @@ where
     }
 }
 
+#[cfg(feature = "peer-speed-test")]
+fn deserialize_speed_test_responder<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(input).map(Some)
+}
+
 fn deserialize_number<'de, D, T>(input: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -188,6 +198,13 @@ fn deserialize_optional_config_bool<'de, D: Deserializer<'de>>(
             )),
         })
         .transpose()
+}
+
+#[cfg(feature = "peer-speed-test")]
+impl Settings {
+    pub fn peer_speed_test_responder(&self) -> bool {
+        self.peer_speed_test_responder.unwrap_or(true)
+    }
 }
 
 impl LocalConfig {
@@ -377,6 +394,8 @@ impl Settings {
 
     pub fn node(&self) -> NodeOptions {
         NodeOptions {
+            #[cfg(feature = "peer-speed-test")]
+            peer_speed_test_responder: self.peer_speed_test_responder(),
             encrypted_hello: self.encrypted_hello_enabled,
             low_bandwidth_mode: self.low_bandwidth_mode,
         }

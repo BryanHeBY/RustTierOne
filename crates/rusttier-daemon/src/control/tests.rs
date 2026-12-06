@@ -441,6 +441,65 @@ async fn control_serializes_settings_updates_and_reports_write_errors() {
             json!({"abcdef1235": "Desk"})
         );
     }
+    #[cfg(feature = "peer-speed-test")]
+    {
+        let path = "/config/peer-speed-test-responder";
+        for method in ["GET", "PATCH"] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"enabled":false}"#))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            call(&app, "GET", path, "").await,
+            (StatusCode::OK, Some(json!({"enabled": true})))
+        );
+        for invalid in [
+            r#"{}"#,
+            r#"{"enabled": "false"}"#,
+            r#"{"enabled": null}"#,
+            r#"{"enabled": true, "other": 0}"#,
+        ] {
+            assert_eq!(
+                call(&app, "PATCH", path, invalid).await.0,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+        assert_eq!(
+            call(&app, "PATCH", path, r#"{"enabled":false}"#).await,
+            (StatusCode::OK, Some(json!({"enabled": false})))
+        );
+        assert_eq!(
+            call(&app, "GET", path, "").await,
+            (StatusCode::OK, Some(json!({"enabled": false})))
+        );
+        let (reopened, disk) = crate::config::LocalConfig::load(dir.path(), None).unwrap();
+        assert_eq!(
+            disk["settings"]["extension"],
+            expected["settings"]["extension"]
+        );
+        assert_eq!(disk["settings"]["peerSpeedTestResponder"], false);
+        assert!(!reopened.settings.peer_speed_test_responder());
+        let startup = crate::reload::LiveSettings::parse(&reopened, dir.path(), None).unwrap();
+        assert!(!startup.options.peer_speed_test_responder);
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/config/settings",
+                r#"{"peerSpeedTestResponder":null}"#
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
     let limit = crate::config::LocalConfig::MAX_FILE_BYTES as usize;
     let near_limit = format!("{{\"extension\":\"{}\"}}", "a".repeat(limit - 128));
     fs::write(&file, near_limit).unwrap();
