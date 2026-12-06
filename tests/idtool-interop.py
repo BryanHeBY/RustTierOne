@@ -74,8 +74,10 @@ def test_worlds(directory, rust, stock):
     assert compatible["roots"][0]["stableEndpoints"] == ["192.0.2.1/9993", "2001:db8::1/9993"]
     assert compatible["signingKey_SECRET"] == extended["signingKey_SECRET"]
     assert "moonEndpoints" not in compatible
-    run(stock, "genmoon", projected, cwd=stock_dir)
-    assert (stock_dir / f"{int(compatible['id'], 16):016x}.moon").is_file()
+    stock_projection_dir = directory / "stock-projected"
+    stock_projection_dir.mkdir()
+    run(stock, "genmoon", projected, cwd=stock_projection_dir)
+    assert (stock_projection_dir / f"{int(compatible['id'], 16):016x}.moon").is_file()
 
     published = rust_dir / filename
     before = published.read_bytes()

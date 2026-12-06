@@ -84,7 +84,7 @@ The test creates a signed Moon and two clients in private Linux network namespac
 
 Run `sh tests/linux-legacy-tun.sh --upstream /path/to/zerotier-one` to repeat the baseline with only `/dev/tun` exposed in a private mount namespace.
 
-Run `python3 tests/linux-interop.py --stock-moon-seed --upstream /path/to/zerotier-one` to check that an unmodified ZeroTier client fetches the same signed Moon bytes over the numeric UDP path from a RustTier seed with its TCP listener enabled. This scenario does not join a network or create a TAP interface.
+Run `python3 tests/linux-interop.py --stock-moon-seed --upstream /path/to/zerotier-one` to check that an unmodified ZeroTier client accepts a newer signed Moon and caches the exact bytes over the numeric UDP path from a RustTier seed with its TCP listener enabled. This scenario does not join a network or create a TAP interface.
 
 Run `python3 tests/idtool-interop.py --upstream /path/to/zerotier-one` to cross-validate identities, signatures, and Moon and Planet templates. Pass `--rusttier-idtool target/debug/rusttier-idtool` to the Linux interop test to generate its Moon identity and signed definition with RustTier.
 

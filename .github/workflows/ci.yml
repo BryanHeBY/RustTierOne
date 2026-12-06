@@ -104,6 +104,19 @@ jobs:
         run: |
           cargo build --locked -p rusttier-daemon -p rusttier-cli -p rusttier-idtool
           python3 tests/linux-interop.py --moon-endpoints --rusttier-idtool target/debug/rusttier-idtool
+      - name: Test signed Moon updates and exported templates with stock ZeroTier
+        if: matrix.arch == 'x64'
+        run: |
+          archive="$RUNNER_TEMP/zerotier-one_1.16.2_amd64.deb"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://download.zerotier.com/dist/debian/noble/zerotier-one_1.16.2_amd64.deb -o "$archive"
+          printf '%s  %s\n' fe78e8d3b03fe77d1607bffd67dcd6723e2bacc4ac063afb5e311400fda12ea6 "$archive" |
+            sha256sum --check
+          dpkg-deb --extract "$archive" "$RUNNER_TEMP/stock-zerotier"
+          stock="$RUNNER_TEMP/stock-zerotier/usr/sbin/zerotier-one"
+          python3 tests/linux-interop.py --stock-moon-seed --upstream "$stock" \
+            --rusttier-idtool target/debug/rusttier-idtool
+          python3 tests/idtool-interop.py --upstream "$stock"
       - name: Run upstream and RustTier native self-tests
         env:
           MAKEFLAGS: -j2

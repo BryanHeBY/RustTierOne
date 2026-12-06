@@ -1813,13 +1813,24 @@ def test_moon_management(directory, rust, stock, stock_cli, moon_id):
 def test_stock_import_from_rusttier_moon(directory, args, cleanup, root, stock, moon_id, root_address):
     world_id = f"{int(moon_id, 16):016x}"
     stock_cache = stock.home / "moons.d" / f"{world_id}.moon"
-    definition = directory / stock_cache.name
-    # Keep the signed identity and numeric UDP endpoint while switching the seed
-    # from upstream to RustTier and making its extension available separately.
+    previous = stock_cache.read_bytes()
+
+    # Sign a new revision with the original key. The stock client keeps its
+    # older record, so it still knows the numeric endpoint and trusts updates.
+    update = directory / "moon-update"
+    update.mkdir()
+    idtool = args.rusttier_idtool or (directory / "zerotier-idtool")
+    run(idtool, "genmoon", directory / "moon.json", cwd=update)
+    definition = (update / stock_cache.name).read_bytes()
+    if int.from_bytes(definition[9:17], "big") <= int.from_bytes(previous[9:17], "big"):
+        raise RuntimeError("the replacement Moon did not have a newer timestamp")
+
     if hasattr(root, "process"):
         stop(root.process)
+    stop(stock.process)
     root.rust = True
     root.cli = args.rusttier_cli
+    (root.home / "moons.d" / stock_cache.name).write_bytes(definition)
     tcp_host = f"[{root_address}]" if ":" in root_address else root_address
     (root.home / "local.conf").write_text(json.dumps({"settings": {
         "moonTcpListen": [f"{tcp_host}:18443"],
@@ -1828,22 +1839,17 @@ def test_stock_import_from_rusttier_moon(directory, args, cleanup, root, stock, 
         "portMappingEnabled": False,
     }}), encoding="utf-8")
     root.start(cleanup, args.rusttier_one, headless=True)
-    until("RustTier seed to load the signed Moon", lambda: root.request("moon", world_id))
+    until("RustTier seed to load the newer signed Moon", lambda: root.request("moon", world_id))
+    until("the extended Moon TCP listener",
+          lambda: run(*root.prefix, "ss", "-H", "-ltn", "sport", "=", ":18443").stdout.strip())
     root_id = (root.home / "identity.public").read_text().split(":", 1)[0]
-    until("stock ZeroTier to contact the seed over its signed UDP endpoint",
-          lambda: (preferred_path(stock, root_id) or "").startswith(f"{root_address}/"))
-    stock.command("deorbit", moon_id)
-    if stock_cache.exists():
-        raise RuntimeError("stock deorbit left the cached definition in place")
-    stock.command("orbit", moon_id, root_id)
+    stock.start(cleanup, args.upstream)
 
-    def standard_moon():
-        return stock_cache.is_file() and stock_cache.read_bytes() == definition.read_bytes()
-
-    until("stock ZeroTier to fetch the original signed Moon from RustTier", standard_moon, seconds=75)
+    until("stock ZeroTier to accept the newer signed Moon from RustTier",
+          lambda: stock_cache.read_bytes() == definition, seconds=75)
     until("stock ZeroTier to use the Moon's numeric UDP path",
           lambda: (preferred_path(stock, root_id) or "").startswith(f"{root_address}/"))
-    print("Stock ZeroTier received the exact signed Moon over UDP from a RustTier root with TCP enabled", flush=True)
+    print("Stock ZeroTier accepted the exact signed Moon update over UDP from a RustTier root with TCP enabled", flush=True)
 
 
 def configure_relay(rust, address, forced, peer):
