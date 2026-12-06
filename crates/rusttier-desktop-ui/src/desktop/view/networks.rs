@@ -95,10 +95,7 @@ impl DesktopView {
                 div()
                     .id(SharedString::from(id.clone()))
                     .flex()
-                    .flex_col()
-                    .cursor_pointer()
-                    .gap_1()
-                    .p_3()
+                    .items_center()
                     .rounded_md()
                     .border_1()
                     .border_color(if active { theme.primary } else { theme.border })
@@ -107,20 +104,55 @@ impl DesktopView {
                     } else {
                         theme.background
                     })
-                    .child(network_title(network, self.strings.unnamed))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(network.id.clone()),
+                            .id("select-network")
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .cursor_pointer()
+                            .gap_1()
+                            .p_3()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .child(network_title(network, self.strings.unnamed)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(network.id.clone()),
+                            )
+                            .child(div().text_sm().child(self.network_status_label(network)))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.selected_network = Some(id.clone());
+                                view.leaving = None;
+                                view.joining = false;
+                                cx.notify();
+                            })),
                     )
-                    .child(div().text_sm().child(self.network_status_label(network)))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.selected_network = Some(id.clone());
-                        view.leaving = None;
-                        view.joining = false;
-                        cx.notify();
-                    }))
+                    .when_some(network.enabled, |card, enabled| {
+                        let tooltip = if self.data.network_operation {
+                            self.local("Applying…", "正在应用…")
+                        } else if enabled {
+                            self.local("Pause this network", "暂停此网络")
+                        } else {
+                            self.local("Enable this network", "启用此网络")
+                        };
+                        card.child(
+                            div().flex_shrink_0().pr_3().child(
+                                self.network_switch("network-list-switch", network, enabled, cx)
+                                    .accessibility_label(format!(
+                                        "{} · {}",
+                                        self.local("Enable network", "启用网络"),
+                                        network.id,
+                                    ))
+                                    .tooltip(tooltip),
+                            ),
+                        )
+                    })
             }));
         let detail = if self.joining {
             self.join_form(cx).into_any_element()
@@ -227,14 +259,8 @@ impl DesktopView {
                     .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(network_title(network, self.strings.unnamed)))
                     .child(status_badge(self.network_status_label(network), status_color, theme.foreground)))
                 .when_some(network.enabled, |row, enabled| {
-                    let network_id = id.clone();
-                    row.child(Switch::new("enable-network")
-                        .label(if updating { self.local("Applying…", "正在应用…") } else { self.local("Enable this network", "启用此网络") })
-                        .checked(enabled)
-                        .disabled(updating)
-                        .on_change(cx.listener(move |view, value, _, cx| view.send(Action::SetNetworkEnabled {
-                            id: network_id.clone(), enabled: *value,
-                        }, cx))))
+                    row.child(self.network_switch("enable-network", network, enabled, cx)
+                        .label(if updating { self.local("Applying…", "正在应用…") } else { self.local("Enable this network", "启用此网络") }))
                 }))
             .child(div().text_sm().text_color(theme.muted_foreground).child(id.clone()))
             .when(network.port_device_name != "-", |pane| pane.child(div().text_sm().child(network.port_device_name.clone())))
@@ -282,6 +308,29 @@ impl DesktopView {
                     })))
                 .when(confirming, |row| row.child(Button::new("leave-cancel").ghost().label(self.local("Cancel", "取消"))
                     .on_click(cx.listener(|view, _, _, cx| { view.leaving = None; cx.notify(); })))))
+    }
+
+    fn network_switch(
+        &self,
+        control_id: &'static str,
+        network: &Network,
+        enabled: bool,
+        cx: &Context<Self>,
+    ) -> Switch {
+        let id = network.id.clone();
+        Switch::new(control_id)
+            .checked(enabled)
+            .color(cx.theme().success)
+            .disabled(self.data.network_operation)
+            .on_change(cx.listener(move |view, value, _, cx| {
+                view.send(
+                    Action::SetNetworkEnabled {
+                        id: id.clone(),
+                        enabled: *value,
+                    },
+                    cx,
+                );
+            }))
     }
 
     fn network_status_label(&self, network: &Network) -> &'static str {
