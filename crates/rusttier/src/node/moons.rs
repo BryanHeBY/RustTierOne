@@ -1,15 +1,198 @@
 //! Install signed Moon definitions and manage their native roots and endpoint candidates.
 
-use std::ptr;
+use std::collections::BTreeMap;
+use std::{io, ptr};
 
 use rusttier_sys as ffi;
 
 use crate::moon::{WORLD_MAX_SIZE, collect_moon, moon_id};
-use crate::{Moon, StateKey, StateStore};
+use crate::{ManagedMoon, Moon, StateKey, StateStore, default_moon_id};
 
 use super::{Error, Node};
 
+const MAX_NAME_BYTES: usize = 256;
+const ORBIT_MAX_BYTES: usize = 11 + MAX_NAME_BYTES;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Orbit {
+    seed: Option<u64>,
+    name: String,
+}
+
+impl Orbit {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > ORBIT_MAX_BYTES {
+            return None;
+        }
+        let (seed, name) = std::str::from_utf8(bytes).ok()?.split_once('\n')?;
+        let seed = if seed.is_empty() {
+            None
+        } else {
+            Some(default_moon_id(u64::from_str_radix(seed, 16).ok()?)?)
+        };
+        valid_name(name).then(|| Self {
+            seed,
+            name: name.to_owned(),
+        })
+    }
+
+    fn encode(&self) -> String {
+        let seed = self
+            .seed
+            .map_or_else(String::new, |seed| format!("{seed:010x}"));
+        format!("{seed}\n{}", self.name)
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    name.len() <= MAX_NAME_BYTES && !name.chars().any(char::is_control)
+}
+
 impl<S: StateStore> Node<S> {
+    pub(crate) fn restore_moon_orbits(&mut self) -> Result<(), Error> {
+        let store = &mut self.callbacks.store;
+        for id in store.remembered_moon_orbits().map_err(Error::State)? {
+            let Some(bytes) = store
+                .load_prefix(StateKey::MoonOrbit(id), ORBIT_MAX_BYTES + 1)
+                .map_err(Error::State)?
+            else {
+                continue;
+            };
+            let orbit = Orbit::decode(&bytes).ok_or_else(|| {
+                Error::State(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid Moon orbit record {id:016x}"),
+                ))
+            })?;
+            self.moon_orbits.insert(id, orbit);
+        }
+        let seeds: Vec<_> = self
+            .moon_orbits
+            .iter()
+            .filter_map(|(&world, orbit)| orbit.seed.map(|seed| (world, seed)))
+            .collect();
+        for (world, seed) in seeds {
+            self.orbit(world, Some(seed))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn configure_moon(
+        &mut self,
+        world: u64,
+        seed: Option<u64>,
+        name: Option<String>,
+        encoded: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        if world == 0
+            || seed.is_some_and(|address| default_moon_id(address).is_none())
+            || name.as_deref().is_some_and(|name| !valid_name(name.trim()))
+        {
+            return Err(Error::Core(ffi::ZT_RESULT_ERROR_BAD_PARAMETER));
+        }
+        if self.callbacks.halted {
+            return Err(Error::Halted);
+        }
+        if let Some(encoded) = encoded {
+            self.install_moon(world, encoded)?;
+        }
+        if seed.is_none() && name.is_none() {
+            return self.orbit(world, None);
+        }
+        let previous = self.moon_orbits.get(&world).cloned();
+        let mut orbit = previous.clone().unwrap_or_default();
+        if let Some(seed) = seed {
+            orbit.seed = Some(seed);
+        }
+        if let Some(name) = name {
+            orbit.name = name.trim().to_owned();
+        }
+        let changed = previous.as_ref() != Some(&orbit);
+        if changed {
+            self.persist_moon_orbit(world, Some(&orbit))?;
+        }
+        if let Err(error) = self.orbit(world, orbit.seed) {
+            if changed {
+                self.persist_moon_orbit(world, previous.as_ref())?;
+            }
+            return Err(error);
+        }
+        self.moon_orbits.insert(world, orbit);
+        Ok(())
+    }
+
+    fn persist_moon_orbit(&mut self, world: u64, orbit: Option<&Orbit>) -> Result<(), Error> {
+        let encoded = orbit.map(Orbit::encode);
+        self.callbacks
+            .store
+            .save(
+                StateKey::MoonOrbit(world),
+                encoded.as_deref().map(str::as_bytes),
+            )
+            .map_err(Error::State)
+    }
+
+    pub(crate) fn managed_moons(&self) -> Result<Vec<ManagedMoon>, Error> {
+        let mut definitions: BTreeMap<_, _> = self
+            .moons()?
+            .into_iter()
+            .map(|moon| (moon.id, Some(moon)))
+            .collect();
+        for &id in self.moon_orbits.keys() {
+            definitions.entry(id).or_default();
+        }
+        definitions
+            .into_iter()
+            .map(|(id, definition)| {
+                let orbit = self.moon_orbits.get(&id);
+                let mut direct_root_path = false;
+                for root in definition.iter().flat_map(|moon| &moon.roots) {
+                    let Some(address) = root
+                        .public_identity
+                        .split(':')
+                        .next()
+                        .and_then(|id| u64::from_str_radix(id, 16).ok())
+                    else {
+                        continue;
+                    };
+                    if self.peer(address)?.is_some_and(|peer| {
+                        peer.paths
+                            .iter()
+                            .any(|path| path.last_receive != 0 && !path.expired)
+                    }) {
+                        direct_root_path = true;
+                        break;
+                    }
+                }
+                Ok(ManagedMoon {
+                    id,
+                    seed: orbit.and_then(|orbit| orbit.seed),
+                    name: orbit.map_or_else(String::new, |orbit| orbit.name.clone()),
+                    definition,
+                    direct_root_path,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn remove_managed_moon(&mut self, world: u64) -> Result<(), Error> {
+        if self.callbacks.halted {
+            return Err(Error::Halted);
+        }
+        let previous = self.moon_orbits.get(&world).cloned();
+        if previous.is_some() {
+            self.persist_moon_orbit(world, None)?;
+        }
+        if let Err(error) = self.deorbit(world) {
+            if let Some(previous) = previous.as_ref() {
+                self.persist_moon_orbit(world, Some(previous))?;
+            }
+            return Err(error);
+        }
+        self.moon_orbits.remove(&world);
+        Ok(())
+    }
+
     /// Save an approved `.moon` trust anchor for a subsequent call to [`Self::orbit`].
     /// Keep an existing definition for the ID, including authenticated updates.
     /// To replace the trust anchor explicitly, call [`Self::deorbit`] first.

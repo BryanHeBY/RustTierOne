@@ -1,16 +1,16 @@
 //! Show daemon and overlay health and export a report without login credentials.
 
 use gpui_kit::base::Disableable;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, Sizable};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_management_client::probe::{ProbeOutcome, ProbeTarget};
 use rusttier_management_client::service::{Operation, StartupPolicy, Status};
 
-use super::{DesktopView, status_badge};
+use super::{DesktopView, Page, status_badge};
 use crate::management::Action;
 
 impl DesktopView {
@@ -110,6 +110,13 @@ impl DesktopView {
                     ),
             )
             .child(self.probe_controls(cx))
+    }
+
+    pub(super) fn migration_section(&self, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
             .child(self.migration_controls(cx))
             .child(
                 div().flex().child(
@@ -165,6 +172,7 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         div()
@@ -182,92 +190,132 @@ impl DesktopView {
                                 theme.foreground,
                             )),
                     )
-                    .when(
-                        active && self.data.startup != Some(StartupPolicy::Disabled),
-                        |row| {
-                            row.child(
-                                Button::new("restart-service")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Switch::new("service-running")
                                     .small()
-                                    .ghost()
-                                    .label(self.local("Restart", "重启"))
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.send(Action::Service(Operation::Restart), cx)
+                                    .color(theme.success)
+                                    .label(self.local("Run service now", "当前运行服务"))
+                                    .checked(active)
+                                    .disabled(busy || !(active || startable))
+                                    .on_change(cx.listener(|view, enabled, _, cx| {
+                                        view.send(
+                                            Action::Service(if *enabled {
+                                                Operation::Start
+                                            } else {
+                                                Operation::Stop
+                                            }),
+                                            cx,
+                                        );
                                     })),
                             )
-                        },
+                            .child(self.restart_control(active, cx)),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .flex_wrap()
-                    .gap_x_5()
-                    .gap_y_2()
+                    .gap_2()
+                    .text_sm()
+                    .child(self.local("Start at boot", "开机启动"))
+                    .child(self.startup_status())
                     .child(
-                        Switch::new("service-running")
+                        Button::new("manage-startup")
                             .small()
-                            .color(theme.success)
-                            .label(self.local("Run service now", "当前运行服务"))
-                            .checked(active)
-                            .disabled(busy || !(active || startable))
-                            .on_change(cx.listener(|view, enabled, _, cx| {
-                                let operation = if *enabled {
-                                    Operation::Start
-                                } else {
-                                    Operation::Stop
-                                };
-                                view.send(Action::Service(operation), cx);
-                            })),
-                    )
-                    .child(self.startup_control(cx)),
+                            .link()
+                            .label(self.local("Manage in Settings", "前往设置"))
+                            .on_click(
+                                cx.listener(|view, _, _, cx| view.select_page(Page::Settings, cx)),
+                            ),
+                    ),
             )
     }
 
-    fn startup_control(&self, cx: &Context<Self>) -> Div {
+    fn restart_control(&self, active: bool, cx: &Context<Self>) -> Button {
+        let accent: Hsla = if cx.theme().is_dark() {
+            rgb(0xff9f89).into()
+        } else {
+            rgb(0xa43d29).into()
+        };
+        let restart_style = ButtonCustomVariant::new(cx)
+            .color(accent)
+            .foreground(accent)
+            .hover(accent.opacity(0.18))
+            .active(accent.opacity(0.24));
+        let restarting = self.data.service_operation == Some(Operation::Restart);
+        Button::new("restart-service")
+            .small()
+            .custom(restart_style)
+            .outline()
+            .icon(Icon::default().path("icons/rotate-cw.svg"))
+            .label(if restarting {
+                self.local("Restarting…", "重启中…")
+            } else {
+                self.local("Restart service", "重启服务")
+            })
+            .disabled(
+                self.data.administrator_busy
+                    || !active
+                    || self.data.startup == Some(StartupPolicy::Disabled),
+            )
+            .on_click(
+                cx.listener(|view, _, _, cx| view.send(Action::Service(Operation::Restart), cx)),
+            )
+    }
+
+    fn startup_status(&self) -> &'static str {
+        match self.data.startup {
+            Some(StartupPolicy::Automatic) => self.local("Enabled", "已开启"),
+            Some(StartupPolicy::Manual) => self.local("Disabled", "已关闭"),
+            Some(StartupPolicy::Disabled) => self.local("Disabled by the system", "已被系统禁用"),
+            Some(StartupPolicy::NotInstalled) => self.local("Not installed", "未安装"),
+            _ => self.local("Unknown", "未知"),
+        }
+    }
+
+    pub(super) fn startup_control(&self, cx: &Context<Self>) -> Div {
         let policy = self.data.startup;
         let label = self.local("Start at boot", "开机启动");
+        let mut row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .text_sm()
+            .child(label);
         if cfg!(any(target_os = "linux", windows))
             && matches!(
                 policy,
                 Some(StartupPolicy::Automatic | StartupPolicy::Manual)
             )
         {
-            return div().child(
+            row = row.child(
                 Switch::new("service-startup")
                     .small()
+                    .label(self.startup_status())
                     .disabled(self.data.administrator_busy)
-                    .label(label)
                     .checked(policy == Some(StartupPolicy::Automatic))
                     .on_change(cx.listener(|view, enabled, _, cx| {
-                        let operation = if *enabled {
-                            Operation::Enable
-                        } else {
-                            Operation::Disable
-                        };
-                        view.send(Action::Service(operation), cx);
+                        view.send(
+                            Action::Service(if *enabled {
+                                Operation::Enable
+                            } else {
+                                Operation::Disable
+                            }),
+                            cx,
+                        );
                     })),
             );
+        } else {
+            row = row.child(self.startup_status());
         }
-        let status = match policy {
-            Some(StartupPolicy::Automatic) => self.local("Automatic", "自动"),
-            Some(StartupPolicy::Manual) => self.local("Manual", "手动"),
-            Some(StartupPolicy::Disabled) => self.local("Disabled by the system", "已被系统禁用"),
-            Some(StartupPolicy::NotInstalled) => self.local("Not installed", "未安装"),
-            _ => self.local("Unknown", "未知"),
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_sm()
-            .child(label)
-            .child(status_badge(
-                status,
-                cx.theme().muted_foreground,
-                cx.theme().foreground,
-            ))
+        row
     }
 
     fn metric(&self, label: &'static str, value: impl IntoElement, cx: &Context<Self>) -> Div {

@@ -14,6 +14,8 @@ Use `NodeRuntime` with an async application that owns its sockets and storage. T
 
 `rusttier-ffi` exposes the synchronous node interface through [RustTierOne.h](../crates/rusttier-ffi/include/RustTierOne.h). The shared library exports `RT_Node_*` and reports its ABI version through `RT_abiVersion()`. The upper 16 bits identify the ABI major version. Check it before using a library found at runtime. `RT_coreVersion()` reports the linked ZeroTier core separately.
 
+ABI 1.1 adds `RT_Node_setNetworkEnabled` and `RT_Node_getNetworkEnabled`. Existing structures and function signatures are unchanged. An existing membership may be paused or reenabled, while the regular join and leave operations create and remove memberships. Use the `RT_STATE_PAUSED_NETWORKS` storage callback kind to keep paused memberships across node restarts. In asynchronous Rust use `NodeHandle::set_network_enabled` and `NodeHandle::network_memberships`. Pausing closes the active frame and IP ports. Reopening the membership requests fresh controller authorization.
+
 | Target | Shared library | Release SDK architecture |
 | --- | --- | --- |
 | Linux | `librusttierone.so` | x64 and ARM64 |

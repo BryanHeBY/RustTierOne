@@ -23,6 +23,8 @@ pub(super) fn legacy_name(command: &Command) -> Option<&str> {
         Command::ListMoons => Some("listmoons"),
         Command::Join { .. } => Some("join"),
         Command::Leave { .. } => Some("leave"),
+        Command::Enable { .. } => Some("enable"),
+        Command::Disable { .. } => Some("disable"),
         Command::Set { .. } => Some("set"),
         Command::Orbit { .. } => Some("orbit"),
         Command::Deorbit { .. } => Some("deorbit"),
@@ -166,6 +168,8 @@ fn print_response(
         Command::Orbit { id, seed: None } => writeln!(out, "Orbiting Moon {id}")?,
         Command::Deorbit { .. } => writeln!(out, "200 deorbit OK")?,
         Command::Leave { .. } => writeln!(out, "200 leave OK")?,
+        Command::Enable { .. } => writeln!(out, "200 enable OK")?,
+        Command::Disable { .. } => writeln!(out, "200 disable OK")?,
         Command::ApiPath(_)
         | Command::Dump { .. }
         | Command::Probe { .. }

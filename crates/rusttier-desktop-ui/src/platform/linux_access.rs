@@ -14,6 +14,10 @@ pub(crate) fn access() -> Access {
     inspect().unwrap_or(Access::Denied)
 }
 
+pub(crate) fn pending_group_membership() -> Option<Access> {
+    inspect().filter(|access| *access != Access::Denied)
+}
+
 fn inspect() -> Option<Access> {
     let group = command("/usr/bin/getent", &["group", "rusttier"])?;
     let gid: u32 = group.split(':').nth(2)?.parse().ok()?;

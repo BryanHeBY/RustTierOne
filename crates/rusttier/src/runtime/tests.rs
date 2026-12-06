@@ -1,4 +1,4 @@
-//! Runtime lifecycle tests for importing and restoring Moon definitions.
+//! Exercise persisted Moon and network membership state across runtime restarts.
 
 use std::future::pending;
 
@@ -15,6 +15,42 @@ impl WireTransport for NoWire {
     async fn send(&self, _: OutgoingPacket) -> io::Result<()> {
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn pending_named_orbit_survives_restart_and_deorbit_discards_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let open = || {
+        NodeRuntime::start(
+            crate::DirectoryStateStore::open(directory.path()).unwrap(),
+            NoWire,
+            NodeOptions::default(),
+        )
+    };
+    let seed = 0x00a2_b3c4_d5e6;
+    let world = crate::default_moon_id(seed).unwrap();
+    let runtime = open().await.unwrap();
+    let node = runtime.handle();
+    node.configure_moon(world, Some(seed), Some("Office".into()), None)
+        .await
+        .unwrap();
+    runtime.shutdown().await.unwrap();
+
+    let runtime = open().await.unwrap();
+    let node = runtime.handle();
+    assert!(node.moons().await.unwrap().is_empty());
+    let moons = node.managed_moons().await.unwrap();
+    assert_eq!(moons.len(), 1);
+    assert_eq!(moons[0].id, world);
+    assert_eq!(moons[0].seed, Some(seed));
+    assert_eq!(moons[0].name, "Office");
+    assert!(moons[0].definition.is_none());
+    node.deorbit(world).await.unwrap();
+    runtime.shutdown().await.unwrap();
+
+    let runtime = open().await.unwrap();
+    assert!(runtime.handle().managed_moons().await.unwrap().is_empty());
+    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -110,5 +146,43 @@ async fn imported_moon_preserves_cached_updates_and_can_be_retired_before_orbit(
     assert!(node.moons().await.unwrap().is_empty());
     node.deorbit(world).await.unwrap();
     assert!(!cache.exists());
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn paused_membership_retires_its_port_and_survives_restart() {
+    const ID: u64 = 0xff00_00ff_ff00_0000;
+    let directory = tempfile::tempdir().unwrap();
+    let open = || {
+        NodeRuntime::start(
+            crate::DirectoryStateStore::open(directory.path()).unwrap(),
+            NoWire,
+            NodeOptions::default(),
+        )
+    };
+    let runtime = open().await.unwrap();
+    let node = runtime.handle();
+    node.join(ID).await.unwrap();
+    let mut old_port = node
+        .ip_port_with_local_addresses(ID, Vec::new())
+        .await
+        .unwrap();
+    node.set_network_enabled(ID, false).await.unwrap();
+    assert!(old_port.receive_guarded().await.is_none());
+    assert!(!node.memberships().borrow().contains(&ID));
+    assert!(!node.network_memberships().await.unwrap()[0].enabled);
+    runtime.shutdown().await.unwrap();
+
+    let runtime = open().await.unwrap();
+    let node = runtime.handle();
+    assert!(node.network(ID).await.unwrap().is_none());
+    assert_eq!(node.network_memberships().await.unwrap()[0].id, ID);
+    assert!(!node.network_memberships().await.unwrap()[0].enabled);
+    node.set_network_enabled(ID, true).await.unwrap();
+    assert!(node.memberships().borrow().contains(&ID));
+    assert!(node.network_memberships().await.unwrap()[0].enabled);
+    node.set_network_enabled(ID, false).await.unwrap();
+    node.leave(ID).await.unwrap();
+    assert!(node.network_memberships().await.unwrap().is_empty());
     runtime.shutdown().await.unwrap();
 }

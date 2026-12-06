@@ -6922,8 +6922,10 @@ dependencies = [
 name = "rusttier-android"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "jni",
  "rusttier",
+ "serde",
  "serde_json",
  "socket2",
  "tokio",
@@ -7005,8 +7007,10 @@ name = "rusttier-desktop-ui"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "dirs 6.0.0",
  "find-msvc-tools",
  "gpui-kit",
+ "hex",
  "hyper",
  "image",
  "open",
@@ -7015,6 +7019,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sys-locale",
+ "tempfile",
  "tokio",
  "tray-icon",
  "url",

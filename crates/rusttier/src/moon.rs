@@ -12,7 +12,28 @@ use crate::{Error, identity::collect_output, net};
 
 /// Byte length of a native world public or private key.
 pub const WORLD_KEY_SIZE: usize = ffi::ZT_RUSTTIER_WORLD_KEY_SIZE as usize;
-pub(crate) const WORLD_MAX_SIZE: usize = ffi::ZT_RUSTTIER_WORLD_MAX_SIZE as usize;
+/// Maximum size of a serialized Moon or Planet definition in bytes.
+pub const WORLD_MAX_SIZE: usize = ffi::ZT_RUSTTIER_WORLD_MAX_SIZE as usize;
+
+/// Local orbit metadata and the signed definition, when it is loaded.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagedMoon {
+    /// The 64-bit Moon world ID.
+    pub id: u64,
+    /// Seed address supplied when requesting the definition.
+    pub seed: Option<u64>,
+    /// Optional local display name, independent of the signed definition.
+    pub name: String,
+    /// The verified or explicitly installed signed definition.
+    pub definition: Option<Moon>,
+    /// At least one root has a non-expired direct path with received traffic.
+    pub direct_root_path: bool,
+}
+
+/// Derive the default Moon ID from a nonzero 40-bit seed node address.
+pub fn default_moon_id(seed: u64) -> Option<u64> {
+    (1..=0xff_ffff_ffff).contains(&seed).then_some(seed)
+}
 
 /// Read the ID of a binary `.moon` file after checking its format and public root identities.
 /// The caller establishes trust in an initial definition before installing it.

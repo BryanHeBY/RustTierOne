@@ -1,12 +1,14 @@
 # Desktop app
 
-The same RustTierOne interface is available on Windows x64, Linux x64 and ARM64, and macOS ARM64. Open a network to see its assigned addresses, local policies, and sign-in state. Multiple networks can stay joined while you view a single network. Leaving a network removes that membership and its saved policies.
+The same RustTierOne interface is available on Windows x64, Linux x64 and ARM64, and macOS ARM64. Open a network to see its assigned addresses, local policies, and sign-in state. Use **Enable this network** to pause or resume a saved membership while keeping its local policies. **Enable all** and **Disable all** appear when at least two networks are saved. Leaving a network removes that membership and its saved policies.
 
 Peers lists discovered node IDs and display names. Names may be shared by several nodes. Drag a header divider to change its column width, or double-click it to fit the content. A row without a preferred direct path does not establish that the peer is currently reachable by relay.
 
 The Diagnostics tab shows the local service and overlay state, saves or copies a JSON report, and runs a single connectivity test through a selected overlay interface. A report omits authentication links. Without a TCP port, the test sends one ICMP echo. With a TCP port, it attempts one connection.
 
-The service controls are available when the daemon is stopped. On Linux and Windows, **Start service at boot** changes the system service's startup policy while leaving its current running state alone. macOS displays the policy and offers manual service controls. Starting the system service at boot is independent of opening the tray when a user signs in.
+Use the running switch and **Restart service** in Diagnostics for immediate service operations. Settings shows the boot policy and allows changing it on Linux and Windows. macOS displays the launchd policy. The boot policy is independent of the tray's login startup.
+
+Settings also contains appearance and desktop authorization. Choose the system, light or dark theme without changing network state. Moon orbits sit above the discovered peer table, with a shortcut from Settings. To orbit a Moon, enter its seed node ID first. Leave the optional Moon ID empty to use the same numeric ID as the seed, or enter the full custom Moon ID. You can import a trusted signed `.moon` file instead. Pending orbit requests survive daemon restarts.
 
 ```sh
 rusttier-cli probe 8056c2e21c000001 192.168.50.20
@@ -23,4 +25,4 @@ Linux tray visibility depends on the desktop session's support for StatusNotifie
 
 ## Import ZeroTier settings
 
-Use **Import from ZeroTier** in Diagnostics to preview the source address, networks, and settings. A different target identity must be backed up before replacement. Windows can switch between services during the import. On Linux and macOS, stop both daemons before applying the preview.
+Use **Import from ZeroTier** under **Settings → Migration** to preview the source address, networks, and settings. A different target identity must be backed up before replacement. Windows can switch between services during the import. On Linux and macOS, stop both daemons before applying the preview.

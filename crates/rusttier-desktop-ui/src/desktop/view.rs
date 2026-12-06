@@ -2,13 +2,16 @@
 
 mod access;
 mod diagnostics;
+mod moon;
 mod networks;
 mod peers;
+mod settings;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 
+use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::table::{TableEvent, TableState};
@@ -17,7 +20,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_i18n::Language;
 
-use crate::management::{Action, Snapshot, View, ViewUpdates};
+use crate::management::{Action, Observation, Snapshot, View, ViewUpdates};
 use crate::strings::{Strings, localized};
 use peers::PeerTable;
 
@@ -26,6 +29,7 @@ enum Page {
     Networks,
     Peers,
     Diagnostics,
+    Settings,
 }
 
 pub(super) struct DesktopView {
@@ -39,11 +43,13 @@ pub(super) struct DesktopView {
     selected_network: Option<String>,
     selected_peer: Option<String>,
     peer_table: Entity<TableState<PeerTable>>,
+    content_scroll: ScrollHandle,
     leaving: Option<String>,
     joining: bool,
     join_id: Entity<InputState>,
     probe_address: Entity<InputState>,
     probe_port: Entity<InputState>,
+    moon: moon::MoonForm,
     feedback: Option<String>,
     #[cfg(unix)]
     migration: Option<rusttier_management_client::migration::Report>,
@@ -83,12 +89,15 @@ impl DesktopView {
                     view.selected_peer = None;
                     cx.notify();
                 }
-                TableEvent::ColumnWidthsChanged(widths) => table.update(cx, |table, cx| {
-                    if table.delegate_mut().remember_widths(widths) {
-                        table.refresh(cx);
+                TableEvent::ColumnWidthsChanged(widths) => {
+                    table.update(cx, |table, cx| {
+                        if table.delegate_mut().remember_widths(widths) {
+                            table.refresh(cx);
+                        }
                         cx.notify();
-                    }
-                }),
+                    });
+                    cx.notify();
+                }
                 _ => {}
             },
         )
@@ -108,7 +117,7 @@ impl DesktopView {
             }
         });
         cx.on_release(|view, _| {
-            let _ = view.requests.try_send(Action::Peers(false));
+            let _ = view.requests.try_send(Action::Observe(Observation::None));
         })
         .detach();
         Self {
@@ -122,6 +131,7 @@ impl DesktopView {
             selected_network: None,
             selected_peer: None,
             peer_table,
+            content_scroll: ScrollHandle::new(),
             leaving: None,
             joining: false,
             join_id: cx.new(|cx| InputState::new(window, cx).placeholder("8056c2e21c000001")),
@@ -139,6 +149,7 @@ impl DesktopView {
                     "TCP 端口（可选）",
                 ))
             }),
+            moon: moon::MoonForm::new(language, window, cx),
             feedback: None,
             #[cfg(unix)]
             migration: None,
@@ -156,6 +167,19 @@ impl DesktopView {
         cx.notify();
     }
 
+    fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        self.content_scroll.set_offset(point(px(0.), px(0.)));
+        self.send(
+            Action::Observe(match page {
+                Page::Peers => Observation::Peers,
+                Page::Settings => Observation::Settings,
+                _ => Observation::None,
+            }),
+            cx,
+        );
+    }
+
     fn local(&self, en: &'static str, zh: &'static str) -> &'static str {
         localized(self.language, en, zh)
     }
@@ -169,7 +193,7 @@ impl DesktopView {
 }
 
 impl Render for DesktopView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let node = self
             .snapshot()
@@ -187,12 +211,29 @@ impl Render for DesktopView {
             None => (self.strings.connecting, theme.muted_foreground),
         };
         let navigation = [
-            (Page::Networks, "networks", self.local("Networks", "网络")),
-            (Page::Peers, "peers", self.local("Peers", "对端")),
+            (
+                Page::Networks,
+                "networks",
+                self.local("Networks", "网络"),
+                "navigation/network.svg",
+            ),
+            (
+                Page::Peers,
+                "peers",
+                self.local("Peers", "对端"),
+                "navigation/peers.svg",
+            ),
             (
                 Page::Diagnostics,
                 "diagnostics",
                 self.local("Diagnostics", "诊断"),
+                "navigation/diagnostics.svg",
+            ),
+            (
+                Page::Settings,
+                "settings",
+                self.local("Settings", "设置"),
+                "navigation/settings.svg",
             ),
         ];
         let notice = self
@@ -204,22 +245,31 @@ impl Render for DesktopView {
             .flex()
             .items_center()
             .gap_2()
-            .children(navigation.into_iter().map(|(page, id, label)| {
-                let button = Button::new(id).small().label(label);
+            .children(navigation.into_iter().map(|(page, id, label, icon)| {
+                let button = Button::new(id)
+                    .small()
+                    .icon(Icon::default().path(icon))
+                    .label(label);
                 let button = if self.page == page {
                     button.primary()
                 } else {
                     button.ghost()
                 };
                 button.on_click(cx.listener(move |view, _, _, cx| {
-                    view.page = page;
-                    view.send(Action::Peers(page == Page::Peers), cx);
+                    view.select_page(page, cx);
                 }))
             }));
         let content = match self.page {
             Page::Networks => self.networks(cx).into_any_element(),
-            Page::Peers => self.peers(window, cx).into_any_element(),
+            Page::Peers => div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(self.moon_section(cx))
+                .child(self.peers(cx))
+                .into_any_element(),
             Page::Diagnostics => self.diagnostics(cx).into_any_element(),
+            Page::Settings => self.settings(cx).into_any_element(),
         };
         div()
             .size_full()
@@ -285,13 +335,18 @@ impl Render for DesktopView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.content_scroll)
                     .p_4()
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .children(self.connection_panel(cx))
+                            .children(
+                                (self.page != Page::Settings || !self.access_issue())
+                                    .then(|| self.connection_panel(cx))
+                                    .flatten(),
+                            )
                             .child(content),
                     ),
             )

@@ -14,10 +14,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
 use crate::{
-    AddressPrefix, BondConfig, BondPolicy, Error, EthernetFrame, Host, Moon, NetworkConfig, Node,
-    NodeEvent, NodeId, NodeOptions, NodeStatus, OutgoingPacket, PathFamily, PeerInfo,
-    PhysicalPathConfig, PortOperation, RemoteTrace, SocketInfo, StateStore, TopologyStatus,
-    UserMessage, WirePacket, WireTransport,
+    AddressPrefix, BondConfig, BondPolicy, Error, EthernetFrame, Host, ManagedMoon, Moon,
+    NetworkConfig, Node, NodeEvent, NodeId, NodeOptions, NodeStatus, OutgoingPacket, PathFamily,
+    PeerInfo, PhysicalPathConfig, PortOperation, RemoteTrace, SocketInfo, StateStore,
+    TopologyStatus, UserMessage, WirePacket, WireTransport,
 };
 
 use super::multicast::MulticastSubscriptions;
@@ -54,6 +54,8 @@ pub(super) enum Command {
     ),
     Join(u64, Reply<()>),
     Leave(u64, Reply<()>),
+    SetNetworkEnabled(u64, bool, Reply<()>),
+    NetworkMemberships(Reply<Vec<crate::NetworkMembership>>),
     SendUserMessage(u64, u64, Vec<u8>, Reply<()>),
     RequestConfiguration(u64, Reply<()>),
     ConfigureLocal(
@@ -65,10 +67,17 @@ pub(super) enum Command {
     Network(u64, Reply<Option<NetworkConfig>>),
     Networks(Reply<Vec<NetworkConfig>>),
     Moons(Reply<Vec<Moon>>),
+    ManagedMoons(Reply<Vec<ManagedMoon>>),
     #[cfg(feature = "moon-endpoints")]
     MoonRoots(u64, Reply<(u64, Vec<(u64, u64)>)>),
     InstallMoon(u64, Vec<u8>, Reply<()>),
-    Orbit(u64, Option<u64>, Reply<()>),
+    Orbit {
+        world: u64,
+        seed: Option<u64>,
+        name: Option<String>,
+        encoded: Option<Vec<u8>>,
+        reply: Reply<()>,
+    },
     #[cfg(feature = "moon-endpoints")]
     ReplaceMoonEndpoints(Vec<crate::ResolvedMoonEndpoint>, Reply<()>),
     #[cfg(feature = "moon-endpoints")]
@@ -210,13 +219,18 @@ pub(super) async fn run(
     let networks = store.remembered_networks()?;
     let moons = store.remembered_moons()?;
     let mut node = Node::with_host(store, host, options, unix_ms()?)?;
-    for &network in &networks {
-        node.join(network)?;
+    node.load_paused_networks()?;
+    let mut joined = BTreeSet::new();
+    for network in networks {
+        if node.restore_network(network)? {
+            joined.insert(network);
+        }
     }
     for moon in moons {
         node.orbit(moon, None)?;
     }
-    let (memberships, current) = watch::channel(networks.into_iter().collect());
+    node.restore_moon_orbits()?;
+    let (memberships, current) = watch::channel(joined);
     let retired_ports = Arc::new(Notify::new());
     if ready
         .send(RuntimeReady {
@@ -403,6 +417,22 @@ fn handle_command(
             }
             let _ = reply.send(result.map_err(Into::into));
         }
+        Command::SetNetworkEnabled(network, enabled, reply) => {
+            let result = node.set_network_enabled(network, enabled);
+            if result.is_ok() {
+                if enabled {
+                    memberships.send_if_modified(|members| members.insert(network));
+                } else {
+                    ports.close(network);
+                    memberships.send_if_modified(|members| members.remove(&network));
+                    multicast.forget_network(network);
+                }
+            }
+            let _ = reply.send(result.map_err(Into::into));
+        }
+        Command::NetworkMemberships(reply) => {
+            let _ = reply.send(node.network_memberships().map_err(Into::into));
+        }
         Command::SendUserMessage(destination, type_id, payload, reply) => {
             let _ = reply.send(
                 node.send_user_message(destination, type_id, &payload)
@@ -430,8 +460,17 @@ fn handle_command(
         Command::InstallMoon(world, encoded, reply) => {
             let _ = reply.send(node.install_moon(world, &encoded).map_err(Into::into));
         }
-        Command::Orbit(world, seed, reply) => {
-            let _ = reply.send(node.orbit(world, seed).map_err(Into::into));
+        Command::Orbit {
+            world,
+            seed,
+            name,
+            encoded,
+            reply,
+        } => {
+            let _ = reply.send(
+                node.configure_moon(world, seed, name, encoded.as_deref())
+                    .map_err(Into::into),
+            );
         }
         #[cfg(feature = "moon-endpoints")]
         Command::ReplaceMoonEndpoints(endpoints, reply) => {
@@ -454,12 +493,15 @@ fn handle_command(
         Command::Moons(reply) => {
             let _ = reply.send(node.moons().map_err(Into::into));
         }
+        Command::ManagedMoons(reply) => {
+            let _ = reply.send(node.managed_moons().map_err(Into::into));
+        }
         #[cfg(feature = "moon-endpoints")]
         Command::MoonRoots(revision, reply) => {
             let _ = reply.send(Ok(node.moon_roots(revision)));
         }
         Command::Deorbit(world, reply) => {
-            let _ = reply.send(node.deorbit(world).map_err(Into::into));
+            let _ = reply.send(node.remove_managed_moon(world).map_err(Into::into));
         }
         Command::OpenPort(network, reply) => {
             multicast.release_ports(node, ports.reap_closed())?;

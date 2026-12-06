@@ -172,6 +172,8 @@ Bond commands use the ZeroTier text tables and acknowledgements. A rejected bond
 
 ## Management CLI and HTTP API
 
+Pause or resume a saved network with `rusttier-cli disable <network-id>` or `rusttier-cli enable <network-id>`. Use `all` in place of the ID for every saved network. The management API accepts `{"enabled":false}` or `{"enabled":true}` at `PUT /network/{id}/enabled` and `PUT /network/enabled`. Paused memberships show `PAUSED` in the list and retain their local policies.
+
 In another terminal, use the Rust CLI with the same state directory.
 
 ```sh

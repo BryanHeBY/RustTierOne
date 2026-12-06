@@ -12,8 +12,8 @@ import org.json.JSONObject
 @Keep
 internal class TunnelHost(
     private val service: RustTierVpnService,
-    private val profile: Profile,
     private val onStatus: (ConnectionState) -> Unit,
+    private val onMoons: (String) -> Unit,
 ) {
     private val permitted = AtomicBoolean(true)
 
@@ -42,7 +42,7 @@ internal class TunnelHost(
         val addresses = plan.getJSONArray("addresses").strings()
         val routes = plan.getJSONArray("routes").strings()
         val builder = service.Builder()
-            .setSession(profile.title.ifBlank { profile.id })
+            .setSession(service.getString(R.string.app_name))
             .setMtu(plan.getInt("mtu"))
             .setBlocking(false)
         service.underlying?.let { builder.setUnderlyingNetworks(arrayOf(it)) }
@@ -67,18 +67,34 @@ internal class TunnelHost(
     fun publishStatus(encoded: String) {
         if (!permitted.get()) return
         val status = JSONObject(encoded)
+        val nodeId = status.getString("nodeId")
+        val online = status.optBoolean("online")
+        val profiles = status.getJSONArray("profiles").let { entries ->
+            (0 until entries.length()).associate { index ->
+                val network = entries.getJSONObject(index)
+                val id = network.getString("id")
+                val error = network.text("error")
+                id to ConnectionState(
+                    profileId = id,
+                    status = network.getString("state"),
+                    nodeId = nodeId,
+                    interfaceReady = network.optBoolean("hasInterface"),
+                    online = online,
+                    networkName = network.text("name"),
+                    authUrl = network.text("authenticationUrl"),
+                    hostedOidcRequired = network.optBoolean("hostedOidcRequired"),
+                    error = if (error == "ROUTE_CONFLICT") service.getString(R.string.vpn_route_conflict) else error,
+                    addresses = network.getJSONArray("addresses").strings(),
+                )
+            }
+        }
+        val primary = profiles.values.firstOrNull { it.interfaceReady } ?: profiles.values.firstOrNull()
         onStatus(
-            ConnectionState(
-                profileId = profile.id,
-                status = status.getString("state"),
-                nodeId = status.getString("nodeId"),
+            (primary ?: ConnectionState()).copy(
+                nodeId = nodeId,
                 interfaceReady = status.optBoolean("hasInterface"),
-                online = status.optBoolean("online"),
-                networkName = status.text("name"),
-                authUrl = status.text("authenticationUrl"),
-                hostedOidcRequired = status.optBoolean("hostedOidcRequired"),
-                error = status.text("error"),
-                addresses = status.getJSONArray("addresses").strings(),
+                online = online,
+                addresses = profiles.values.flatMap { it.addresses },
                 peersObserved = status.optBoolean("peersObserved"),
                 peers = status.getJSONArray("peers").let { peers ->
                     List(peers.length()) { index ->
@@ -92,8 +108,14 @@ internal class TunnelHost(
                         )
                     }
                 },
+                selectedProfiles = profiles.keys,
+                profiles = profiles,
             ),
         )
+    }
+
+    fun publishMoons(encoded: String) {
+        if (permitted.get()) onMoons(encoded)
     }
 }
 

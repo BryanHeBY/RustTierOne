@@ -12,16 +12,22 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -35,14 +41,18 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Tab
 import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Switch
+import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,9 +66,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,10 +87,20 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            val colors = if (isSystemInDarkTheme()) darkColorScheme(primary = Color(0xFFFF947F))
-            else lightColorScheme(primary = Color(0xFFA52D1D))
+            var appearance by remember { mutableStateOf(Appearance.load(this)) }
+            val dark = appearance == Appearance.Dark || (appearance == Appearance.System && isSystemInDarkTheme())
+            LaunchedEffect(dark) {
+                val bars = if (dark) SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                else SystemBarStyle.light(android.graphics.Color.TRANSPARENT, 0x8019191B.toInt())
+                enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
+            }
+            val colors = if (dark) darkRustTierColors
+            else lightColorScheme(primary = Color(0xFFA52D1D), onPrimary = Color(0xFFFFF9F6), background = Color(0xFFFBFAF8))
             MaterialTheme(colorScheme = colors) {
-                RustTierApp { showPeers ->
+                RustTierApp(appearance, { choice ->
+                    choice.save(this)
+                    appearance = choice
+                }) { showPeers ->
                     peerPage = showPeers
                     RustTierVpnService.observePeers(visible && peerPage)
                 }
@@ -98,9 +121,8 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun RustTierApp(onPeerPage: (Boolean) -> Unit) {
+private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -> Unit, onPeerPage: (Boolean) -> Unit) {
     val context = LocalContext.current
     val profiles = remember { Profiles(context) }
     val list by profiles.entries.collectAsState()
@@ -109,11 +131,11 @@ private fun RustTierApp(onPeerPage: (Boolean) -> Unit) {
     LaunchedEffect(tab) { onPeerPage(tab == 1 || tab == 2) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var showAdd by rememberSaveable { mutableStateOf(false) }
-    var pendingConsent by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingConsent by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-    val startVpn: (String) -> Unit = { id ->
-        RustTierVpnService.start(context, id)
-        if (Build.VERSION.SDK_INT >= 33 &&
+    val startVpn: (Set<String>) -> Unit = { ids ->
+        RustTierVpnService.configure(context, ids)
+        if (ids.isNotEmpty() && Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             val prompts = context.getSharedPreferences("permissions", Context.MODE_PRIVATE)
@@ -124,21 +146,37 @@ private fun RustTierApp(onPeerPage: (Boolean) -> Unit) {
         }
     }
     val consent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val id = pendingConsent
+        val ids = pendingConsent
         pendingConsent = null
-        if (result.resultCode == Activity.RESULT_OK && id != null) {
-            startVpn(id)
+        if (result.resultCode == Activity.RESULT_OK && ids != null) {
+            startVpn(ids.toSet())
         }
     }
-    val connect: (String) -> Unit = { id ->
-        val request = VpnService.prepare(context)
-        if (request == null) startVpn(id)
+    val configure: (Set<String>) -> Unit = { ids ->
+        val request = if (ids.isEmpty()) null else VpnService.prepare(context)
+        if (request == null) startVpn(ids)
         else {
-            pendingConsent = id
+            pendingConsent = ArrayList(ids)
             consent.launch(request)
         }
     }
-    val active = connection.profileId?.takeUnless { connection.status in setOf("ERROR", "DISCONNECTED") }
+    val active = connection.selectedProfiles
+    val canChangeVpn = pendingConsent == null && connection.status != "DISCONNECTING"
+    val changeVpn: (String, Boolean) -> Unit = { id, checked ->
+        val current = RustTierVpnService.connection.value.selectedProfiles
+        if (canChangeVpn && checked != (id in current)) {
+            configure(if (checked) current + id else current - id)
+        }
+    }
+    val selectedProfile = list.firstOrNull { it.id == selected }
+    val inNetworkDetails = tab == 0 && selectedProfile != null
+    val returnToNetworks: () -> Unit = {
+        selected = null
+        tab = 0
+    }
+    val canReturnToNetworks = tab != 0 || inNetworkDetails
+    BackHandler(enabled = canReturnToNetworks, onBack = returnToNetworks)
+
     Scaffold(
         topBar = {
             Column(Modifier.statusBarsPadding()) {
@@ -153,32 +191,26 @@ private fun RustTierApp(onPeerPage: (Boolean) -> Unit) {
                         ConnectionBadge(connection)
                     }
                 }
-                PrimaryTabRow(selectedTabIndex = tab) {
-                    listOf(R.string.networks, R.string.peers, R.string.diagnostics).forEachIndexed { index, label ->
-                        Tab(selected = tab == index, onClick = { tab = index }, text = { Text(stringResource(label)) })
-                    }
-                }
+                AppTabs(tab, { tab = it }, inNetworkDetails, returnToNetworks.takeIf { canReturnToNetworks })
             }
         },
     ) { inset ->
         when (tab) {
             0 -> {
-                val profile = list.firstOrNull { it.id == selected }
+                val profile = selectedProfile
                 if (profile != null) {
                     NetworkDetails(
                         profile = profile,
-                        live = connection.takeIf { it.profileId == profile.id },
-                        otherActive = active != null && active != profile.id,
-                        consentPending = pendingConsent != null,
-                        close = { selected = null },
-                        disconnect = { RustTierVpnService.disconnect(context) },
-                        connect = { connect(profile.id) },
+                        live = connection.profiles[profile.id],
+                        vpnActive = profile.id in active,
+                        canChangeVpn = canChangeVpn,
+                        changeVpn = { changeVpn(profile.id, it) },
                         update = {
                             profiles.save(it)
-                            if (active == it.id && it.flags != profile.flags) connect(it.id)
+                            if (it.id in active && it.flags != profile.flags) configure(active)
                         },
                         remove = {
-                            if (active == profile.id) RustTierVpnService.disconnect(context)
+                            if (profile.id in active) configure(active - profile.id)
                             profiles.remove(profile.id)
                             selected = null
                         },
@@ -194,17 +226,42 @@ private fun RustTierApp(onPeerPage: (Boolean) -> Unit) {
                                 Text(stringResource(R.string.add_network))
                             }
                         }
+                        if (list.size > 1) item {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilledTonalButton(
+                                    onClick = { configure(list.mapTo(HashSet(), Profile::id)) },
+                                    enabled = canChangeVpn && list.any { it.id !in active },
+                                ) { Text(stringResource(R.string.enable_all_networks)) }
+                                OutlinedButton(
+                                    onClick = { configure(emptySet()) },
+                                    enabled = canChangeVpn && active.isNotEmpty(),
+                                ) { Text(stringResource(R.string.disable_all_networks)) }
+                            }
+                        }
                         if (list.isEmpty()) item { Text(stringResource(R.string.empty_networks)) }
                         items(list, key = Profile::id) { profile ->
                             Card(onClick = { selected = profile.id }, modifier = Modifier.fillMaxWidth()) {
-                                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    val live = connection.takeIf { it.profileId == profile.id }
-                                    val title = profile.title.ifBlank { live?.networkName ?: profile.id }
-                                    Text(title, style = MaterialTheme.typography.titleMedium)
-                                    if (title != profile.id) {
-                                        Text(profile.id, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                                val live = connection.profiles[profile.id]
+                                val title = profile.title.ifBlank { live?.networkName ?: profile.id }
+                                Row(
+                                    Modifier.fillMaxWidth().padding(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(title, style = MaterialTheme.typography.titleMedium)
+                                        if (title != profile.id) {
+                                            Text(profile.id, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                                        }
+                                        ConnectionBadge(live ?: ConnectionState())
                                     }
-                                    ConnectionBadge(live ?: ConnectionState())
+                                    val label = stringResource(R.string.profile_vpn_connection, title)
+                                    Switch(
+                                        checked = profile.id in active,
+                                        enabled = canChangeVpn,
+                                        onCheckedChange = { changeVpn(profile.id, it) },
+                                        modifier = Modifier.semantics { contentDescription = label },
+                                    )
                                 }
                             }
                         }
@@ -212,7 +269,8 @@ private fun RustTierApp(onPeerPage: (Boolean) -> Unit) {
                 }
             }
             1 -> Peers(connection, Modifier.padding(inset))
-            2 -> Diagnostics(connection, active, Modifier.padding(inset))
+            2 -> Diagnostics(connection, Modifier.padding(inset))
+            3 -> SettingsScreen(appearance, changeAppearance, openMoons = { tab = 1 }, modifier = Modifier.padding(inset))
         }
     }
     if (showAdd) {
@@ -226,6 +284,73 @@ private fun RustTierApp(onPeerPage: (Boolean) -> Unit) {
             },
         )
     }
+}
+
+private val navigationTabs = listOf(
+    R.string.networks to R.drawable.ic_tab_network,
+    R.string.peers to R.drawable.ic_tab_peers,
+    R.string.diagnostics to R.drawable.ic_tab_diagnostics,
+    R.string.settings_title to R.drawable.ic_tab_settings,
+)
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun AppTabs(selected: Int, selectTab: (Int) -> Unit, inNetworkDetails: Boolean, backToNetworks: (() -> Unit)?) {
+    Row(
+        Modifier.fillMaxWidth().background(TabRowDefaults.primaryContainerColor),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (backToNetworks != null) {
+            IconButton(onClick = backToNetworks, modifier = Modifier.size(48.dp)) {
+                Icon(
+                    painterResource(if (inNetworkDetails) R.drawable.ic_back_networks else R.drawable.ic_network_home),
+                    contentDescription = stringResource(if (inNetworkDetails) R.string.back_networks else R.string.network_home),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            }
+        } else {
+            Spacer(Modifier.size(48.dp))
+        }
+        BoxWithConstraints(Modifier.weight(1f)) {
+            val configuration = LocalConfiguration.current
+            val requiredWidth = if (configuration.locales[0].language == "zh") 320 else 380
+            val compact = maxWidth.value / configuration.fontScale < requiredWidth
+            val tabWidth = maxWidth / navigationTabs.size
+            val indicatorInset = minOf(16.dp, tabWidth / 4)
+            val indicatorWidth = tabWidth - indicatorInset * 2
+            PrimaryTabRow(
+                selectedTabIndex = selected,
+                divider = {},
+                indicator = {
+                    Box(
+                        Modifier.tabIndicatorOffset(selected, matchContentSize = false),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TabRowDefaults.PrimaryIndicator(width = indicatorWidth)
+                    }
+                },
+            ) {
+                navigationTabs.forEachIndexed { index, (label, icon) ->
+                    Tab(selected = selected == index, onClick = { selectTab(index) }) {
+                        val content: @Composable () -> Unit = {
+                            Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(16.dp))
+                            Text(stringResource(label), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium)
+                        }
+                        val padding = Modifier.padding(vertical = 10.dp, horizontal = 2.dp)
+                        if (compact) {
+                            Column(padding, horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(3.dp), content = { content() })
+                        } else {
+                            Row(padding, verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp), content = { content() })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    HorizontalDivider()
 }
 
 @Composable
@@ -268,11 +393,7 @@ private fun AddNetwork(existing: Set<String>, dismiss: () -> Unit, save: (Profil
 @Composable
 private fun Peers(connection: ConnectionState, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
-    LazyColumn(
-        modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
+    MoonPeerList(connection.selectedProfiles.isNotEmpty(), modifier) {
         if (connection.peers.isEmpty()) item {
             Text(stringResource(R.string.no_peers), Modifier.padding(vertical = 10.dp), color = colors.onSurfaceVariant)
         }
@@ -321,7 +442,7 @@ private fun Peers(connection: ConnectionState, modifier: Modifier) {
 }
 
 @Composable
-private fun Diagnostics(connection: ConnectionState, active: String?, modifier: Modifier) {
+private fun Diagnostics(connection: ConnectionState, modifier: Modifier) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     LazyColumn(
@@ -335,12 +456,12 @@ private fun Diagnostics(connection: ConnectionState, active: String?, modifier: 
                 ConnectionBadge(connection)
             }
         }
-        if (connection.nodeId != null || active != null || connection.addresses.isNotEmpty()) {
+        if (connection.nodeId != null || connection.selectedProfiles.isNotEmpty() || connection.addresses.isNotEmpty()) {
             item {
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         connection.nodeId?.let { DiagnosticValue(R.string.node_id, it) }
-                        active?.let { DiagnosticValue(R.string.network_id, it) }
+                        connection.selectedProfiles.sorted().forEach { DiagnosticValue(R.string.network_id, it) }
                         if (connection.addresses.isNotEmpty()) {
                             HorizontalDivider(color = colors.outlineVariant)
                             DiagnosticValue(R.string.vpn_addresses, connection.addresses.joinToString("\n"))
@@ -354,7 +475,8 @@ private fun Diagnostics(connection: ConnectionState, active: String?, modifier: 
             FilledTonalButton(onClick = {
                 val report = JSONObject()
                     .put("nodeId", connection.nodeId)
-                    .put("networkId", active)
+                    .put("networkId", connection.selectedProfiles.singleOrNull())
+                    .put("networkIds", JSONArray(connection.selectedProfiles.sorted()))
                     .put("status", connection.status)
                     .put("online", connection.online)
                     .put("addresses", JSONArray(connection.addresses))

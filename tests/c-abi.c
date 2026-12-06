@@ -18,6 +18,8 @@ struct host {
 	RT_Node *node;
 	uint8_t identity[512];
 	size_t identity_size;
+	uint8_t paused[256];
+	size_t paused_size;
 	uint32_t have_identity;
 	uint32_t fail_read;
 	uint32_t up;
@@ -31,6 +33,15 @@ static RT_ResultCode RT_CALL state_get(void *user, uint32_t kind, uint64_t id, u
 {
 	const struct host *host = user;
 	(void)id;
+	if (kind == RT_STATE_PAUSED_NETWORKS) {
+		if (!host->paused_size)
+			return RT_ERROR_NOT_FOUND;
+		const size_t size = capacity < host->paused_size ? capacity : host->paused_size;
+		if (size)
+			memcpy(buffer, host->paused, size);
+		*out_size = host->paused_size;
+		return RT_OK;
+	}
 	if (kind != RT_STATE_IDENTITY_SECRET)
 		return RT_ERROR_NOT_FOUND;
 	if (host->fail_read)
@@ -54,6 +65,12 @@ static RT_ResultCode RT_CALL state_put(void *user, uint32_t kind, uint64_t id, u
 			memcpy(host->identity, value.data, value.size);
 		host->identity_size = value.size;
 		host->have_identity = present;
+	}
+	else if (kind == RT_STATE_PAUSED_NETWORKS) {
+		assert(value.size <= sizeof(host->paused));
+		if (present && value.size)
+			memcpy(host->paused, value.data, value.size);
+		host->paused_size = present ? value.size : 0;
 	}
 	return RT_OK;
 }
@@ -196,6 +213,20 @@ int main(void)
 	assert(RT_Node_peers(host.node, &peers) == RT_OK);
 	assert(RT_PeerList_at(peers, RT_PeerList_count(peers)) == NULL);
 	RT_PeerList_free(peers);
+	uint8_t enabled = 0;
+	assert(RT_Node_getNetworkEnabled(host.node, NETWORK, &enabled) == RT_OK && enabled == 1);
+	assert(RT_Node_setNetworkEnabled(host.node, NETWORK, 2) == RT_ERROR_INVALID_ARGUMENT);
+	assert(RT_Node_setNetworkEnabled(host.node, NETWORK, 0) == RT_OK);
+	assert(RT_Node_setNetworkEnabled(host.node, NETWORK, 0) == RT_OK);
+	assert(RT_Node_getNetworkEnabled(host.node, NETWORK, &enabled) == RT_OK && enabled == 0);
+	assert(RT_Node_processVirtualNetworkFrame(host.node, now, NETWORK, &frame, &deadline) == RT_ERROR_NOT_FOUND);
+	assert(RT_Node_delete(host.node) == RT_OK && host.paused_size > 0);
+	host.node = NULL;
+	assert(RT_Node_new(&host.node, &config, &host, &callbacks, now) == RT_OK);
+	assert(RT_Node_getNetworkEnabled(host.node, NETWORK, &enabled) == RT_OK && enabled == 0);
+	assert(RT_Node_setNetworkEnabled(host.node, NETWORK, 1) == RT_OK);
+	assert(RT_Node_getNetworkEnabled(host.node, NETWORK, &enabled) == RT_OK && enabled == 1);
+	assert(host.paused_size == 0);
 	assert(RT_Node_leave(host.node, NETWORK) == RT_OK);
 	assert(RT_Node_join(host.node, NETWORK) == RT_OK);
 	assert(RT_Node_requestNetworkConfiguration(host.node, NETWORK) == RT_OK);
@@ -217,7 +248,7 @@ int main(void)
 	assert(RT_Node_new(&host.node, NULL, &host, &callbacks, now) == RT_OK);
 	uint64_t restarted_address = 0;
 	assert(RT_Node_address(host.node, &restarted_address) == RT_OK);
-	assert(restarted_address == address && host.up == 1);
+	assert(restarted_address == address && host.up == 2);
 	assert(RT_Node_delete(host.node) == RT_OK);
 	host.node = NULL;
 	host.fail_read = 1;

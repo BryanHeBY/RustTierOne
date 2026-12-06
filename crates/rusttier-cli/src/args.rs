@@ -135,6 +135,16 @@ pub(super) enum Command {
         #[arg(default_value = "")]
         id: String,
     },
+    /// Enable one saved network, or all saved networks.
+    Enable {
+        #[arg(value_name = "NETWORK|all", value_parser = membership_target)]
+        target: String,
+    },
+    /// Pause one saved network, or all saved networks.
+    Disable {
+        #[arg(value_name = "NETWORK|all", value_parser = membership_target)]
+        target: String,
+    },
     /// List loaded Moon definitions and their stable endpoints.
     #[command(name = "listmoons", visible_alias = "moons")]
     ListMoons,
@@ -285,6 +295,14 @@ fn parse_setting_value(value: &str) -> Result<bool, &'static str> {
         "1" | "true" | "t" => Ok(true),
         "0" | "false" | "f" => Ok(false),
         _ => Err("expected true, false, 1, or 0"),
+    }
+}
+
+fn membership_target(target: &str) -> Result<String, String> {
+    if target.eq_ignore_ascii_case("all") {
+        Ok("all".to_owned())
+    } else {
+        hex_id::<16>(target)
     }
 }
 

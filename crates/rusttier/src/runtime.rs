@@ -22,9 +22,9 @@ use std::thread;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
-    AddressPrefix, BondConfig, BondPolicy, Error, IpPort, Moon, NetworkConfig, NodeEvent, NodeId,
-    NodeOptions, NodeStatus, PeerInfo, PhysicalPathConfig, StateStore, TopologyStatus,
-    WireTransport,
+    AddressPrefix, BondConfig, BondPolicy, Error, IpPort, ManagedMoon, Moon, NetworkConfig,
+    NetworkMembership, NodeEvent, NodeId, NodeOptions, NodeStatus, PeerInfo, PhysicalPathConfig,
+    StateStore, TopologyStatus, WireTransport,
 };
 
 pub(crate) use port::{AuthorizedPacket, PacketDelivery, PortToken, ip_mtu_allows};
@@ -330,6 +330,22 @@ impl NodeHandle {
         self.request(|reply| Command::Leave(network, reply)).await
     }
 
+    /// Enable or pause a saved membership while keeping it in the local membership list.
+    /// Pausing closes the network's existing frame and IP ports.
+    pub async fn set_network_enabled(
+        &self,
+        network: u64,
+        enabled: bool,
+    ) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::SetNetworkEnabled(network, enabled, reply))
+            .await
+    }
+
+    /// List active and paused local memberships.
+    pub async fn network_memberships(&self) -> Result<Vec<NetworkMembership>, RuntimeError> {
+        self.request(Command::NetworkMemberships).await
+    }
+
     /// Submit a best-effort application message. Subscribe with [`Self::events`] to receive
     /// [`RuntimeEvent::UserMessage`] events. See
     /// [`Node::send_user_message`](crate::Node::send_user_message) for send semantics.
@@ -388,8 +404,31 @@ impl NodeHandle {
 
     /// Load a remembered Moon or request a definition through the supplied seed node.
     pub async fn orbit(&self, world: u64, seed: Option<u64>) -> Result<(), RuntimeError> {
-        self.request(|reply| Command::Orbit(world, seed, reply))
-            .await
+        self.configure_moon(world, seed, None, None).await
+    }
+
+    /// Add a Moon through its seed or install a trusted signed definition.
+    /// A supplied display name is local. Pass an empty name to clear an existing one.
+    pub async fn configure_moon(
+        &self,
+        world: u64,
+        seed: Option<u64>,
+        name: Option<String>,
+        encoded: Option<Vec<u8>>,
+    ) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::Orbit {
+            world,
+            seed,
+            name,
+            encoded,
+            reply,
+        })
+        .await
+    }
+
+    /// Return loaded Moon definitions and locally requested orbits that are still pending.
+    pub async fn managed_moons(&self) -> Result<Vec<ManagedMoon>, RuntimeError> {
+        self.request(Command::ManagedMoons).await
     }
 
     /// Replace endpoint candidates for installed Moons without changing their signed definitions.

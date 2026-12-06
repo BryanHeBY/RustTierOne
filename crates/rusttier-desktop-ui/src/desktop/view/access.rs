@@ -41,6 +41,49 @@ impl DesktopView {
 
     pub(super) fn connection_panel(&self, cx: &Context<Self>) -> Option<Div> {
         let failure = self.data.result.as_ref()?.as_ref().err()?;
+        Some(self.connection_panel_for(failure, cx))
+    }
+
+    pub(super) fn access_issue(&self) -> bool {
+        match self
+            .data
+            .result
+            .as_ref()
+            .and_then(|result| result.as_ref().err())
+        {
+            #[cfg(target_os = "linux")]
+            Some(ConnectionFailure::LinuxAccess(_)) => true,
+            #[cfg(target_os = "macos")]
+            Some(ConnectionFailure::MacAccess) => true,
+            #[cfg(windows)]
+            Some(ConnectionFailure::WindowsAccess) => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn access_settings(&self, cx: &Context<Self>) -> Div {
+        if self.access_issue()
+            && let Some(panel) = self.connection_panel(cx)
+        {
+            return panel;
+        }
+        #[cfg(target_os = "linux")]
+        if self.snapshot().is_none()
+            && let Some(access) = self.data.pending_group
+        {
+            return self.connection_panel_for(&ConnectionFailure::LinuxAccess(access), cx);
+        }
+        div().text_sm().child(if self.snapshot().is_some() {
+            self.local("Desktop access is available", "桌面访问权限可用")
+        } else {
+            self.local(
+                "Access is checked when the service is available",
+                "服务运行后会检查访问权限",
+            )
+        })
+    }
+
+    fn connection_panel_for(&self, failure: &ConnectionFailure, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let detail = match failure {
             ConnectionFailure::Custom(detail) => detail,
@@ -149,7 +192,7 @@ impl DesktopView {
                 )
             },
         );
-        Some(panel)
+        panel
     }
 
     #[cfg(target_os = "linux")]

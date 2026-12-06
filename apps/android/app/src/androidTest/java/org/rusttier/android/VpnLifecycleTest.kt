@@ -1,16 +1,26 @@
 // Run the real network-selection and foreground service lifecycle on Android.
 package org.rusttier.android
 
+import android.Manifest
+import android.app.UiAutomation
 import android.content.Intent
+import android.graphics.Rect
 import android.graphics.drawable.AdaptiveIconDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.view.KeyEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.net.InetAddress
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -21,7 +31,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class VpnLifecycleTest {
     @Test
-    fun switchesProfilesAndStopsCleanly() = runBlocking {
+    fun sharesOneVpnAcrossProfilesAndStopsCleanly() = runBlocking {
         // A validated fallback outranks both captive Wi-Fi and unvalidated Wi-Fi.
         val validatedCellular = underlayRank(1, validated = true, captive = false)
         assertTrue(validatedCellular > underlayRank(3, validated = false, captive = true))
@@ -42,38 +52,158 @@ class VpnLifecycleTest {
         val activity = instrumentation.startActivitySync(
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
+        val moons = MoonSettings.get(context)
+        val automation = instrumentation.uiAutomation
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        val firstSwitch = context.getString(R.string.profile_vpn_connection, first.title)
+        val secondSwitch = context.getString(R.string.profile_vpn_connection, second.title)
+        val back = context.getString(R.string.back_networks)
+        val seed = "a2b3c4d5e6"
+        val world = checkNotNull(defaultMoonId(" A2B3C4D5E6 "))
+        assertEquals("000000a2b3c4d5e6", world)
+        assertEquals("ab223344556677cd", moonId(" aB223344556677Cd "))
+        assertNull(defaultMoonId("0000000000"))
 
         try {
-            instrumentation.uiAutomation.executeShellCommand(
+            instrumentation.runOnMainSync { moons.add(world, seed, "Moon fixture", null) }
+            assertTrue(moons.view.value.any { it.id == world && it.queued })
+            automation.executeShellCommand(
                 "appops set ${context.packageName} ACTIVATE_VPN allow",
             ).let { descriptor ->
                 ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { it.readBytes() }
             }
             assertNull(VpnService.prepare(context))
-            RustTierVpnService.start(context, first.id)
+            if (Build.VERSION.SDK_INT >= 33) {
+                automation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+            }
+            automation.clickControl(firstSwitch)
             val initial = withTimeout(30_000) {
                 RustTierVpnService.connection.first { it.profileId == first.id && it.interfaceReady }
             }
             assertNotNull(initial.nodeId)
             assertTrue(initial.addresses.any { it.startsWith("fc") })
-
-            RustTierVpnService.start(context, second.id)
-            val switched = withTimeout(30_000) {
-                RustTierVpnService.connection.first { it.profileId == second.id && it.interfaceReady }
+            withTimeout(15_000) {
+                moons.view.first { entries -> entries.any { it.id == world && !it.queued && it.waiting } }
             }
-            assertEquals(initial.nodeId, switched.nodeId)
-            assertTrue(switched.addresses.any { it.startsWith("fc") && it !in initial.addresses })
 
-            RustTierVpnService.disconnect(context)
+            val networksTab = context.getString(R.string.networks)
+            val networksBounds = Rect().also { automation.waitForControl(networksTab, clickable = false).getBoundsInScreen(it) }
+            automation.clickControl(first.title)
+            automation.waitForControl(back)
+            val detailBounds = Rect().also { automation.waitForControl(networksTab, clickable = false).getBoundsInScreen(it) }
+            assertEquals(networksBounds, detailBounds)
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            automation.waitForControl(firstSwitch)
+            assertEquals(first.id, RustTierVpnService.connection.value.profileId)
+            automation.clickControl(first.title)
+            automation.clickControl(back)
+            automation.clickControl(context.getString(R.string.peers))
+            automation.clickControl(context.getString(R.string.network_home))
+            automation.waitForControl(secondSwitch)
+
+            automation.clickControl(secondSwitch)
+            val shared = withTimeout(30_000) {
+                RustTierVpnService.connection.first {
+                    it.profiles[first.id]?.interfaceReady == true && it.profiles[second.id]?.interfaceReady == true
+                }
+            }
+            assertEquals(initial.nodeId, shared.nodeId)
+            assertEquals(setOf(first.id, second.id), shared.selectedProfiles)
+            assertTrue(shared.addresses.containsAll(initial.addresses))
+            assertTrue(shared.addresses.any { it.startsWith("fc") && it !in initial.addresses })
+            connectivity.waitForVpnAddresses(shared.addresses)
+            assertTrue(moons.view.value.any { it.id == world && it.seed == seed })
+            instrumentation.runOnMainSync { moons.remove(world) }
+
+            automation.clickControl(firstSwitch)
+            val remaining = withTimeout(15_000) {
+                RustTierVpnService.connection.first {
+                    it.selectedProfiles == setOf(second.id) && it.profiles[second.id]?.interfaceReady == true
+                }
+            }
+            assertEquals(initial.nodeId, remaining.nodeId)
+            assertTrue(remaining.addresses.none { it in initial.addresses })
+            connectivity.waitForVpnAddresses(remaining.addresses, absent = initial.addresses)
+
+            automation.clickControl(context.getString(R.string.disable_all_networks))
             withTimeout(15_000) {
                 RustTierVpnService.connection.first { it.status == "DISCONNECTED" }
             }
+
+            automation.clickControl(context.getString(R.string.enable_all_networks))
+            withTimeout(30_000) {
+                RustTierVpnService.connection.first {
+                    it.selectedProfiles.size == 2 && it.profiles.values.all(ConnectionState::interfaceReady)
+                }
+            }
+            automation.clickControl(context.getString(R.string.disable_all_networks))
+            withTimeout(15_000) {
+                RustTierVpnService.connection.first { it.status == "DISCONNECTED" && it.selectedProfiles.isEmpty() }
+            }
+            connectivity.waitForVpnAddresses(emptyList())
             assertEquals(listOf(first, second), Profiles(context).entries.value)
         } finally {
+            instrumentation.runOnMainSync { moons.remove(world) }
             RustTierVpnService.disconnect(context)
             profiles.remove(first.id)
             profiles.remove(second.id)
             instrumentation.runOnMainSync { activity.finish() }
         }
     }
+}
+
+@Suppress("DEPRECATION") // Use a snapshot to find each VPN network independently of the default route.
+private suspend fun ConnectivityManager.waitForVpnAddresses(
+    present: List<String>,
+    absent: List<String> = emptyList(),
+) {
+    fun parse(prefix: String) =
+        InetAddress.getByName(prefix.substringBefore('/')) to prefix.substringAfter('/').toInt()
+    val required = present.map(::parse)
+    val withdrawn = absent.map(::parse)
+    var observed = emptyMap<String?, List<Pair<InetAddress, Int>>>()
+    val ready = withTimeoutOrNull(10_000) {
+        var matches = false
+        while (!matches) {
+            observed = allNetworks
+                .filter { getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true }
+                .mapNotNull(::getLinkProperties)
+                .associate { link ->
+                    link.interfaceName to link.linkAddresses.map { it.address to it.prefixLength }
+                }
+            val installed = observed.values.singleOrNull()
+            matches = if (required.isEmpty()) observed.isEmpty()
+                else installed != null && installed.containsAll(required) && withdrawn.none { it in installed }
+            if (!matches) delay(100)
+        }
+        true
+    }
+    assertEquals("Expected one VPN with $present and without $absent (observed $observed)", true, ready)
+}
+
+private suspend fun UiAutomation.clickControl(label: String) {
+    assertTrue("Could not click $label", waitForControl(label).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+}
+
+private suspend fun UiAutomation.waitForControl(label: String, clickable: Boolean = true): AccessibilityNodeInfo {
+    return withTimeoutOrNull(10_000) {
+        var node = rootInActiveWindow?.findControl(label, clickable)
+        while (node == null) {
+            delay(50)
+            node = rootInActiveWindow?.findControl(label, clickable)
+        }
+        node
+    } ?: error("Could not locate control: $label")
+}
+
+private fun AccessibilityNodeInfo.findControl(label: String, clickable: Boolean): AccessibilityNodeInfo? {
+    for (index in 0 until childCount) {
+        getChild(index)?.findControl(label, clickable)?.let { return it }
+    }
+    if (contentDescription?.toString() == label ||
+        text?.toString()?.split('\n', ',')?.any { it.trim() == label } == true
+    ) {
+        return if (clickable) generateSequence(this) { it.parent }.firstOrNull { it.isClickable && it.isEnabled } else this
+    }
+    return null
 }

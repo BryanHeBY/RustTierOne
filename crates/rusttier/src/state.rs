@@ -37,10 +37,14 @@ pub enum StateKey {
     Planet,
     /// A signed Moon definition, keyed by world ID.
     Moon(u64),
+    /// Local orbit request metadata, keyed by Moon world ID.
+    MoonOrbit(u64),
     /// Cached path and identity state for a peer node address.
     Peer(u64),
     /// A remembered network configuration, keyed by network ID.
     Network(u64),
+    /// Local network memberships suspended by the host.
+    PausedNetworks,
 }
 
 impl StateKey {
@@ -84,6 +88,11 @@ pub trait StateStore {
 
     /// List Moon IDs the runtime should load at startup.
     fn remembered_moons(&mut self) -> io::Result<Vec<u64>> {
+        Ok(Vec::new())
+    }
+
+    /// List world IDs with saved local orbit requests.
+    fn remembered_moon_orbits(&mut self) -> io::Result<Vec<u64>> {
         Ok(Vec::new())
     }
 }
@@ -289,8 +298,10 @@ impl DirectoryStateStore {
             StateKey::IdentitySecret => self.root.join("identity.secret"),
             StateKey::Planet => self.root.join("planet"),
             StateKey::Moon(id) => self.root.join("moons.d").join(format!("{id:016x}.moon")),
+            StateKey::MoonOrbit(id) => self.root.join("moons.d").join(format!("{id:016x}.orbit")),
             StateKey::Peer(id) => self.root.join("peers.d").join(format!("{id:010x}.peer")),
             StateKey::Network(id) => self.root.join("networks.d").join(format!("{id:016x}.conf")),
+            StateKey::PausedNetworks => self.root.join("networks.d").join("paused"),
         }
     }
 
@@ -370,6 +381,10 @@ impl StateStore for DirectoryStateStore {
 
     fn remembered_moons(&mut self) -> io::Result<Vec<u64>> {
         saved_ids(&self.root.join("moons.d"), ".moon")
+    }
+
+    fn remembered_moon_orbits(&mut self) -> io::Result<Vec<u64>> {
+        saved_ids(&self.root.join("moons.d"), ".orbit")
     }
 }
 

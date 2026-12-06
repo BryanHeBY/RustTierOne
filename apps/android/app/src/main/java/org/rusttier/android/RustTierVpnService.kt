@@ -1,4 +1,4 @@
-// Own one foreground VPN session and serialize connect, switch, revoke and stop.
+// Own the foreground VPN session and reconcile its selected network profiles.
 package org.rusttier.android
 
 import android.app.Notification
@@ -19,6 +19,8 @@ import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 
 internal data class ConnectionState(
     val profileId: String? = null,
@@ -33,6 +35,8 @@ internal data class ConnectionState(
     val addresses: List<String> = emptyList(),
     val peersObserved: Boolean = false,
     val peers: List<Peer> = emptyList(),
+    val selectedProfiles: Set<String> = emptySet(),
+    val profiles: Map<String, ConnectionState> = emptyMap(),
 )
 
 internal data class Peer(val id: String, val name: String?, val role: String, val direct: Boolean, val latency: Int?)
@@ -43,7 +47,7 @@ class RustTierVpnService : VpnService() {
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val available = LinkedHashMap<Network, Int>()
     private var observerRegistered = false
-    private var pending: Profile? = null
+    private var pending: List<Profile>? = null
     private var running: Running? = null
     private var destroyed = false
 
@@ -55,7 +59,7 @@ class RustTierVpnService : VpnService() {
     internal var underlying: Network? = null
         private set
 
-    private data class Running(val id: Long, val profile: Profile, val host: TunnelHost)
+    private data class Running(val id: Long, var profiles: List<Profile>, val host: TunnelHost)
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
@@ -106,13 +110,18 @@ class RustTierVpnService : VpnService() {
             disconnect()
             return START_NOT_STICKY
         }
-        val profile = intent?.getStringExtra(PROFILE)?.let { Profiles(this).find(it) }
-        if (profile == null || prepare(this) != null) {
+        if (intent?.action != CONFIGURE) {
             if (running == null) stopSelf(startId)
             return START_NOT_STICKY
         }
-        startForeground(NOTIFICATION_ID, notification(profile))
-        connect(profile)
+        val saved = Profiles(this)
+        val profiles = intent.getStringArrayListExtra(PROFILES).orEmpty().distinct().mapNotNull(saved::find)
+        if (profiles.isEmpty() || prepare(this) != null) {
+            disconnect()
+            return START_NOT_STICKY
+        }
+        startForeground(NOTIFICATION_ID, notification(profiles))
+        connect(profiles)
         return START_NOT_STICKY
     }
 
@@ -156,32 +165,53 @@ class RustTierVpnService : VpnService() {
             .mapNotNull { it.address.hostAddress?.substringBefore('%') }
     }
 
-    private fun connect(profile: Profile) {
+    private fun connect(profiles: List<Profile>) {
         val current = running
         if (current != null) {
-            if (pending == null && current.profile.id == profile.id && current.profile.flags == profile.flags) {
+            if (currentState.value.status == "DISCONNECTING") {
+                pending = profiles
                 return
             }
-            pending = profile
-            currentState.value = ConnectionState(profile.id, "CONNECTING")
-            stop(current)
+            current.profiles = profiles
+            sendProfiles(current.id, profiles)
             return
         }
         val id = NativeVpn.create()
-        val host = TunnelHost(this, profile) { state ->
-            main.post { if (running?.id == id && pending == null) currentState.value = state }
-        }
-        running = Running(id, profile, host)
+        val moons = MoonSettings.get(this)
+        val host = TunnelHost(this, onStatus = { state ->
+            main.post {
+                // Ignore results for an earlier selection and callbacks after revoke.
+                if (running?.id == id && currentState.value.status != "DISCONNECTING" &&
+                    state.selectedProfiles == currentState.value.selectedProfiles
+                ) {
+                    currentState.value = state
+                }
+            }
+        }, onMoons = { status ->
+            main.post {
+                if (running?.id == id && moons.receive(status)) {
+                    NativeVpn.updateMoons(id, moons.pendingJson())
+                }
+            }
+        })
+        running = Running(id, profiles, host)
         peerSession = id
         NativeVpn.observePeers(id, peersObserved)
-        currentState.value = ConnectionState(profile.id, "CONNECTING")
+        NativeVpn.updateMoons(id, moons.pendingJson())
+        sendProfiles(id, profiles)
         worker.execute {
             val home = File(noBackupFilesDir, "node").absolutePath
             val error = runCatching {
-                NativeVpn.run(id, host, home, profile.id, profile.flags)
+                NativeVpn.run(id, host, home)
             }.getOrElse { it.message ?: it.javaClass.simpleName }
             main.post { finished(id, error) }
         }
+    }
+
+    private fun sendProfiles(id: Long, profiles: List<Profile>) {
+        NativeVpn.updateProfiles(id, JSONArray(profiles.map { profile ->
+            JSONObject().put("id", profile.id).put("flags", profile.flags)
+        }).toString())
     }
 
     private fun stop(session: Running) {
@@ -196,7 +226,7 @@ class RustTierVpnService : VpnService() {
             currentState.value = ConnectionState()
             stopSelf()
         } else {
-            currentState.value = ConnectionState(current.profile.id, "DISCONNECTING")
+            currentState.value = ConnectionState(status = "DISCONNECTING", nodeId = currentState.value.nodeId)
             stop(current)
         }
     }
@@ -214,13 +244,13 @@ class RustTierVpnService : VpnService() {
         currentState.value = if (error == null || currentState.value.status == "DISCONNECTING") {
             ConnectionState(nodeId = currentState.value.nodeId)
         } else {
-            ConnectionState(profileId = current.profile.id, status = "ERROR", error = error)
+            ConnectionState(profileId = current.profiles.firstOrNull()?.id, status = "ERROR", error = error)
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun notification(profile: Profile): Notification {
+    private fun notification(profiles: List<Profile>): Notification {
         val manager = getSystemService(NotificationManager::class.java)
         val builder = if (Build.VERSION.SDK_INT >= 26) {
             manager.createNotificationChannel(
@@ -238,8 +268,10 @@ class RustTierVpnService : VpnService() {
             this, 1, Intent(this, RustTierVpnService::class.java).setAction(DISCONNECT),
             PendingIntent.FLAG_IMMUTABLE,
         )
+        val title = profiles.singleOrNull()?.let { it.title.ifBlank { it.id } }
+            ?: resources.getQuantityString(R.plurals.vpn_network_count, profiles.size, profiles.size)
         return builder.setContentTitle(getString(R.string.app_name))
-            .setContentText(getString(R.string.vpn_notification, profile.title.ifBlank { profile.id }))
+            .setContentText(getString(R.string.vpn_notification, title))
             .setSmallIcon(R.drawable.ic_notification)
             .setOngoing(true)
             .setContentIntent(open)
@@ -248,7 +280,8 @@ class RustTierVpnService : VpnService() {
     }
 
     companion object {
-        private const val PROFILE = "profile"
+        private const val PROFILES = "profiles"
+        private const val CONFIGURE = "org.rusttier.android.CONFIGURE"
         private const val DISCONNECT = "org.rusttier.android.DISCONNECT"
         private const val CHANNEL = "rusttier-vpn"
         private const val NOTIFICATION_ID = 42
@@ -262,8 +295,37 @@ class RustTierVpnService : VpnService() {
             peerSession?.let { NativeVpn.observePeers(it, enabled) }
         }
 
-        internal fun start(context: Context, id: String) {
-            val intent = Intent(context, RustTierVpnService::class.java).putExtra(PROFILE, id)
+        internal fun updateMoons(edits: String) {
+            peerSession?.let { NativeVpn.updateMoons(it, edits) }
+        }
+
+        private fun publishSelection(ids: Set<String>) {
+            val current = currentState.value
+            val profiles = ids.associateWith { id ->
+                current.profiles[id] ?: ConnectionState(id, "CONNECTING", nodeId = current.nodeId)
+            }
+            val primary = profiles.values.firstOrNull { it.interfaceReady } ?: profiles.values.firstOrNull()
+            currentState.value = (primary ?: ConnectionState()).copy(
+                nodeId = current.nodeId,
+                selectedProfiles = ids,
+                profiles = profiles,
+                peersObserved = current.peersObserved,
+                peers = current.peers,
+                addresses = profiles.values.flatMap { it.addresses },
+            )
+        }
+
+        internal fun configure(context: Context, ids: Set<String>) {
+            val intent = Intent(context, RustTierVpnService::class.java)
+            if (ids.isEmpty()) {
+                currentState.value = ConnectionState(status = "DISCONNECTING", nodeId = currentState.value.nodeId)
+                disconnect(context)
+                return
+            }
+            // Reflect the requested state immediately so rapid changes to two
+            // different switches build on the same selection.
+            publishSelection(ids)
+            intent.setAction(CONFIGURE).putStringArrayListExtra(PROFILES, ArrayList(ids))
             if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
             else context.startService(intent)
         }

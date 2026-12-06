@@ -98,8 +98,10 @@ fn state_id(key: StateKey) -> (u32, u64) {
         StateKey::IdentitySecret => (2, 0),
         StateKey::Planet => (3, 0),
         StateKey::Moon(id) => (4, id),
+        StateKey::MoonOrbit(id) => (7, id),
         StateKey::Peer(id) => (5, id),
         StateKey::Network(id) => (6, id),
+        StateKey::PausedNetworks => (8, 0),
     }
 }
 

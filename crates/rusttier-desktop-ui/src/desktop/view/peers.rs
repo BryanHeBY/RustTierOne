@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gpui_kit::base::ElementExt;
 use gpui_kit::component::Size;
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
@@ -36,7 +37,7 @@ enum PeerColumn {
 pub(super) struct PeerTable {
     language: Language,
     pub(super) peers: Arc<Vec<Peer>>,
-    show_names: bool,
+    longest_name: Option<usize>,
     viewport: Pixels,
     widths: [Pixels; 5],
     resized: [Option<Pixels>; 5],
@@ -47,7 +48,7 @@ impl PeerTable {
         Self {
             language,
             peers: Arc::new(Vec::new()),
-            show_names: false,
+            longest_name: None,
             viewport: px(0.),
             widths: MIN_WIDTHS.map(px),
             resized: [None; 5],
@@ -55,50 +56,81 @@ impl PeerTable {
     }
 
     fn columns(&self) -> &'static [PeerColumn] {
-        &COLUMNS[usize::from(!self.show_names)..]
+        &COLUMNS[usize::from(self.longest_name.is_none())..]
     }
 
     fn update_layout(&mut self, viewport: Pixels) -> bool {
-        let show_names = self.peers.iter().any(|peer| peer.display_name.is_some());
-        if viewport == self.viewport && show_names == self.show_names {
-            return false;
-        }
-        self.viewport = viewport;
-        self.show_names = show_names;
-        self.distribute_widths();
-        true
-    }
-
-    fn distribute_widths(&mut self) {
         let longest_name = self
             .peers
             .iter()
             .filter_map(|peer| peer.display_name.as_ref())
             .map(|name| name.chars().count())
-            .max()
-            .unwrap_or_default();
+            .max();
+        if viewport == self.viewport && longest_name == self.longest_name {
+            return false;
+        }
+        self.viewport = viewport;
+        self.longest_name = longest_name;
+        self.distribute_widths();
+        true
+    }
+
+    fn preferred_width(&self, column: PeerColumn) -> Pixels {
+        let index = column as usize;
+        self.resized[index].unwrap_or(px(MIN_WIDTHS[index]))
+    }
+
+    fn preferred_table_width(&self) -> Pixels {
+        self.columns()
+            .iter()
+            .map(|&column| self.preferred_width(column))
+            .sum()
+    }
+
+    pub(super) fn horizontally_overflows(&self) -> bool {
+        self.viewport > px(0.) && self.preferred_table_width() > self.viewport
+    }
+
+    fn distribute_widths(&mut self) {
         let weights = [
-            (longest_name as f32 / 16.).clamp(1.15, 1.8),
+            (self.longest_name.unwrap_or_default() as f32 / 16.).clamp(1.15, 1.8),
             1.0,
             0.88,
             1.26,
             0.86,
         ];
-        let visible = usize::from(!self.show_names)..COLUMNS.len();
-        let minimum: Pixels = visible
-            .clone()
-            .map(|index| self.resized[index].unwrap_or(px(MIN_WIDTHS[index])))
+        let columns = self.columns();
+        let all_resized = columns
+            .iter()
+            .all(|&column| self.resized[column as usize].is_some());
+        // Once every column has a manual width, spread any extra space in
+        // proportion to those widths so the table still grows with the window.
+        let flex_weights = COLUMNS.map(|column| {
+            let index = column as usize;
+            if all_resized {
+                self.preferred_width(column) / px(1.)
+            } else if self.resized[index].is_none() {
+                weights[index]
+            } else {
+                0.
+            }
+        });
+        let mut remaining = (self.viewport - self.preferred_table_width()).max(px(0.));
+        let mut remaining_weight: f32 = columns
+            .iter()
+            .map(|&column| flex_weights[column as usize])
             .sum();
-        let free_width = (self.viewport - minimum).max(px(0.));
-        let total_weight: f32 = visible
-            .clone()
-            .filter(|&index| self.resized[index].is_none())
-            .map(|index| weights[index])
-            .sum();
-        for index in visible {
-            self.widths[index] = self.resized[index].unwrap_or_else(|| {
-                px(MIN_WIDTHS[index]) + free_width * (weights[index] / total_weight)
-            });
+        for &column in columns {
+            let index = column as usize;
+            let weight = flex_weights[index];
+            let mut width = self.preferred_width(column);
+            if weight > 0. && remaining_weight > 0. {
+                let extra = remaining * (weight / remaining_weight).min(1.);
+                width += extra;
+                remaining -= extra;
+                remaining_weight -= weight;
+            }
+            self.widths[index] = width;
         }
     }
 
@@ -110,9 +142,11 @@ impl PeerTable {
                 self.resized[index] = Some(width);
             }
         }
-        let dragged = self.widths;
         self.distribute_widths();
-        self.widths != dragged
+        self.columns()
+            .iter()
+            .map(|&column| self.widths[column as usize])
+            .ne(widths.iter().copied())
     }
 
     fn title(&self, column: PeerColumn) -> &'static str {
@@ -169,6 +203,23 @@ impl TableDelegate for PeerTable {
             .map(|peer| self.cell_text(peer, self.columns()[column]))
     }
 
+    fn render_header(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        div().id("header").text_color(cx.theme().muted_foreground)
+    }
+
+    fn render_last_empty_col(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        // The table's default trailing spacer would scroll past fitted columns.
+        div().w_0().flex_none()
+    }
+
     fn render_td(
         &mut self,
         row: usize,
@@ -207,7 +258,7 @@ impl TableDelegate for PeerTable {
                 .text_center()
                 .truncate()
                 .when(matches!(column, PeerColumn::NodeId), |cell| {
-                    cell.font_family("monospace")
+                    cell.font_family(theme.mono_font_family.clone())
                 })
                 .child(label)
                 .into_any_element()
@@ -263,7 +314,7 @@ fn direct(peer: &Peer) -> bool {
 }
 
 impl DesktopView {
-    pub(super) fn peers(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn peers(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme().clone();
         let snapshot = self.snapshot();
         let peers = snapshot
@@ -275,25 +326,21 @@ impl DesktopView {
             .as_ref()
             .and_then(|id| peers.iter().position(|peer| &peer.address == id));
         if !peers.is_empty() {
-            let viewport = (window.viewport_size().width - px(36.)).min(px(998.));
             self.peer_table.update(cx, |table, cx| {
                 let delegate = table.delegate_mut();
                 let peers_changed = !Arc::ptr_eq(&delegate.peers, &peers);
                 if peers_changed {
                     delegate.peers = peers.clone();
-                }
-                let layout_changed = delegate.update_layout(viewport);
-                if layout_changed {
-                    table.refresh(cx);
-                }
-                if peers_changed && selected != table.selected_row() {
-                    if let Some(index) = selected {
-                        table.set_selected_row(index, cx);
-                    } else {
-                        table.clear_selection(cx);
+                    if delegate.update_layout(delegate.viewport) {
+                        table.refresh(cx);
                     }
-                }
-                if peers_changed || layout_changed {
+                    if selected != table.selected_row() {
+                        if let Some(index) = selected {
+                            table.set_selected_row(index, cx);
+                        } else {
+                            table.clear_selection(cx);
+                        }
+                    }
                     cx.notify();
                 }
             });
@@ -302,7 +349,7 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap_2()
-            .max_w(px(1000.))
+            .w_full()
             .child(
                 div()
                     .text_lg()
@@ -338,14 +385,59 @@ impl DesktopView {
             .when(!peers.is_empty(), |page| {
                 let height =
                     Size::Small.table_row_height() * (peers.len().min(13) + 1) as f32 + px(6.);
+                let horizontal_scroll =
+                    self.peer_table.read(cx).delegate().horizontally_overflows();
+                let table = self.peer_table.clone();
+                let page_view = cx.weak_entity();
                 page.child(
-                    div().w_full().h(height).child(
-                        DataTable::new(&self.peer_table)
-                            .small()
-                            .stripe(true)
-                            .scrollbar_mode(ScrollbarMode::Always)
-                            .accessibility_label(self.local("Discovered peers", "已知对端")),
-                    ),
+                    div()
+                        .w_full()
+                        .h(height)
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .relative()
+                                .size_full()
+                                .on_prepaint(move |bounds, window, cx| {
+                                    let viewport = bounds.size.width;
+                                    if viewport == table.read(cx).delegate().viewport {
+                                        return;
+                                    }
+                                    // The header is laid out before the virtual rows.
+                                    // Apply both widths together on the next render.
+                                    window.defer(cx, move |_, cx| {
+                                        let changed = table.update(cx, |table, cx| {
+                                            if !table.delegate_mut().update_layout(viewport) {
+                                                return false;
+                                            }
+                                            if !table.delegate().horizontally_overflows() {
+                                                table
+                                                    .horizontal_scroll_handle
+                                                    .set_offset(point(px(0.), px(0.)));
+                                            }
+                                            table.refresh(cx);
+                                            cx.notify();
+                                            true
+                                        });
+                                        if changed {
+                                            let _ = page_view.update(cx, |_, cx| cx.notify());
+                                        }
+                                    });
+                                })
+                                .child(
+                                    DataTable::new(&self.peer_table)
+                                        .small()
+                                        .stripe(true)
+                                        .bordered(false)
+                                        .scrollbar_mode(ScrollbarMode::Always)
+                                        .scrollbar_visible(true, horizontal_scroll)
+                                        .accessibility_label(
+                                            self.local("Discovered peers", "已知对端"),
+                                        ),
+                                ),
+                        ),
                 )
             })
             .when_some(selected.and_then(|index| peers.get(index)), |page, peer| {
@@ -431,5 +523,28 @@ mod tests {
         assert!(table.update_layout(px(740.)));
         assert_eq!(table.columns().len(), 4);
         assert_eq!(table.widths[id], px(188.));
+    }
+
+    #[test]
+    fn wide_table_fills_its_viewport_and_scrolls_only_below_its_preferred_width() {
+        let mut table = PeerTable::new(Language::English);
+        assert!(table.update_layout(px(1240.)));
+        let total: Pixels = table.widths[1..].iter().copied().sum();
+        assert!((total - px(1240.)).abs() < px(0.01));
+        assert!(!table.horizontally_overflows());
+
+        let dragged = [px(190.), px(140.), px(230.), px(100.)];
+        assert!(table.remember_widths(&dragged));
+        assert!(table.resized[1..].iter().all(Option::is_some));
+        let total: Pixels = table.widths[1..].iter().copied().sum();
+        assert!((total - px(1240.)).abs() < px(0.01));
+        assert!(!table.horizontally_overflows());
+
+        assert!(table.update_layout(px(600.)));
+        assert_eq!(table.widths[1..], dragged);
+        assert!(table.horizontally_overflows());
+        assert!(table.update_layout(px(660.)));
+        assert_eq!(table.widths[1..], dragged);
+        assert!(!table.horizontally_overflows());
     }
 }

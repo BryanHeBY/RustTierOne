@@ -25,7 +25,7 @@ use types::{
     RtResult, WRONG_THREAD, error_code, sized_field,
 };
 
-const ABI_VERSION: u32 = 0x0001_0000;
+const ABI_VERSION: u32 = 0x0001_0001;
 
 #[repr(C)]
 pub struct RtNodeConfig {
@@ -201,6 +201,49 @@ unsafe extern "C" fn RT_Node_join(node: *mut RtNode, network: u64) -> RtResult {
 unsafe extern "C" fn RT_Node_leave(node: *mut RtNode, network: u64) -> RtResult {
     // SAFETY: The caller guarantees the lifetime of the node.
     unsafe { call_node(node, |node| node.leave(network).map_err(error_code)) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Node_setNetworkEnabled(
+    node: *mut RtNode,
+    network: u64,
+    enabled: u8,
+) -> RtResult {
+    if enabled > 1 {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: The caller supplies a live node on its owner thread.
+    unsafe {
+        call_node(node, |node| {
+            if node.network_enabled(network).map_err(error_code)?.is_none() {
+                return Err(NOT_FOUND);
+            }
+            node.set_network_enabled(network, enabled != 0)
+                .map_err(error_code)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Node_getNetworkEnabled(
+    node: *mut RtNode,
+    network: u64,
+    enabled: *mut u8,
+) -> RtResult {
+    if enabled.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: The caller supplies a live node and writable output storage.
+    unsafe {
+        call_node(node, |node| {
+            let state = node
+                .network_enabled(network)
+                .map_err(error_code)?
+                .ok_or(NOT_FOUND)?;
+            enabled.write(u8::from(state));
+            Ok(())
+        })
+    }
 }
 
 #[unsafe(no_mangle)]

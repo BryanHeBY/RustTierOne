@@ -10,8 +10,11 @@ internal object NativeVpn {
     }
 
     external fun create(): Long
-    external fun run(session: Long, host: TunnelHost, directory: String, network: String, flags: Int): String?
+    external fun run(session: Long, host: TunnelHost, directory: String): String?
     external fun refresh(session: Long)
     external fun observePeers(session: Long, enabled: Boolean)
+    external fun inspectMoon(definition: ByteArray): String?
+    external fun updateProfiles(session: Long, profiles: String)
+    external fun updateMoons(session: Long, edits: String)
     external fun stop(session: Long)
 }

@@ -2,12 +2,14 @@
 
 mod bonding;
 mod callbacks;
+mod memberships;
 mod moons;
 mod snapshots;
 
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::ffi::{c_int, c_uint};
 use std::fmt;
 use std::io;
@@ -17,6 +19,7 @@ use std::ptr::{self, NonNull};
 use rusttier_sys as ffi;
 
 use callbacks::Callbacks;
+pub use memberships::NetworkMembership;
 
 use crate::host::{Detached, encode_mac};
 use crate::{AddressPrefix, EthernetFrame, Host, PhysicalPathConfig, StateStore, net};
@@ -130,6 +133,8 @@ impl std::error::Error for Error {
 pub struct Node<S: StateStore> {
     raw: NonNull<ffi::ZT_Node>,
     callbacks: Box<Callbacks<S>>,
+    moon_orbits: BTreeMap<u64, moons::Orbit>,
+    paused_networks: Option<BTreeMap<u64, String>>,
 }
 
 impl<S: StateStore> Node<S> {
@@ -182,6 +187,8 @@ impl<S: StateStore> Node<S> {
         Ok(Self {
             raw: raw.ok_or(Error::NullNode)?,
             callbacks: state,
+            moon_orbits: BTreeMap::new(),
+            paused_networks: None,
         })
     }
 
@@ -197,6 +204,14 @@ impl<S: StateStore> Node<S> {
 
     /// Request membership. The network may still be waiting for authorization.
     pub fn join(&mut self, network: u64) -> Result<(), Error> {
+        self.load_paused_networks()?;
+        if self.is_paused(network) {
+            return self.set_network_enabled(network, true);
+        }
+        self.join_native(network)
+    }
+
+    fn join_native(&mut self, network: u64) -> Result<(), Error> {
         self.call(|node| {
             // SAFETY: The node is exclusively owned for this call and the
             // optional pointers are unused.
@@ -206,6 +221,18 @@ impl<S: StateStore> Node<S> {
 
     /// Leave the network and retire its persisted membership.
     pub fn leave(&mut self, network: u64) -> Result<(), Error> {
+        self.load_paused_networks()?;
+        if self.is_paused(network) {
+            self.leave_native(network)?;
+            self.discard_network_cache(network)?;
+            let mut paused = self.paused_networks.clone().unwrap_or_default();
+            paused.remove(&network);
+            return self.save_paused_networks(paused);
+        }
+        self.leave_native(network)
+    }
+
+    fn leave_native(&mut self, network: u64) -> Result<(), Error> {
         self.call(|node| {
             // SAFETY: The node is exclusively owned for this call.
             unsafe { ffi::ZT_Node_leave(node, network, ptr::null_mut(), ptr::null_mut()) }

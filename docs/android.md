@@ -1,12 +1,14 @@
 # Android app
 
-RustTierOne for Android keeps multiple saved networks and connects one at a time. Open a profile to connect, view its node and network status, or change its route policies. The Peers tab shows discovered node IDs and available display names. Diagnostics can copy a JSON report without sign-in links.
+RustTierOne for Android lets you enable saved networks independently from the list or from network details. With two or more saved networks, the list also offers **Enable all** and **Disable all**. The foreground VPN runs while at least one network is enabled. Active networks share a single Android TUN and the same node identity. The Peers tab shows discovered node IDs and available display names. Diagnostics can copy a JSON report without sign-in links.
 
 Android asks for VPN permission on first connect. On Android 13 and later it also offers optional notification permission for the foreground notification and its disconnect action. You can always disconnect in the app. Network profiles and the Rust node's identity are saved in app-private storage.
 
 Legacy HTTPS sign-in links are supported. A network that sends a version 1 OIDC challenge needs the desktop client for sign-in.
 
-The app can apply controller DNS to a full tunnel. Android's `VpnService` resolver settings apply to the entire VPN. The app exposes this option only when the profile accepts controller default routes.
+Settings offers system, light and dark appearance and links to **Peers → Moon orbits**. Moons are shared across saved VPN profiles. Enter the seed node ID first and leave the Moon ID empty to use the same numeric ID. Enter a custom Moon ID when needed, or import a trusted signed `.moon` file. Changes made while disconnected apply when a VPN session starts.
+
+Android installs the selected networks’ addresses and routes together and forwards by longest destination prefix. If two networks claim the same non-default prefix or local address, the lower network ID takes precedence and the other reports a conflict. The first eligible network by ID owns the default routes and can supply VPN-wide controller DNS.
 
 ## Build
 
@@ -18,7 +20,7 @@ sh apps/android/build-native.sh arm64-v8a
 apps/android/gradlew -p apps/android :app:assembleDebug
 ```
 
-The APK is at `apps/android/app/build/outputs/apk/debug/app-debug.apk`. The ARM64 CI job builds the same APK. The x86-64 APK is used for emulator testing of profile switching, identity persistence, and foreground service shutdown.
+The APK is at `apps/android/app/build/outputs/apk/debug/app-debug.apk`. The ARM64 CI job builds the same APK. The x86-64 APK is used for emulator testing of concurrent networks, individual and bulk switches, identity persistence, and foreground service shutdown.
 
 ## Integration
 

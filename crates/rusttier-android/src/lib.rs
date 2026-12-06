@@ -7,5 +7,6 @@
 #![cfg(target_os = "android")]
 
 mod bridge;
+mod moons;
 mod session;
 mod wire;

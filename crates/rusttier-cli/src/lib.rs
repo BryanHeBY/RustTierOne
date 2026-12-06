@@ -246,6 +246,14 @@ fn management_request(
         Command::Network { id } => (Method::GET, format!("/network/{id}")),
         Command::Join { id } | Command::Set { id, .. } => (Method::POST, format!("/network/{id}")),
         Command::Leave { id } => (Method::DELETE, format!("/network/{id}")),
+        Command::Enable { target } | Command::Disable { target } => (
+            Method::PUT,
+            if target == "all" {
+                "/network/enabled".into()
+            } else {
+                format!("/network/{target}/enabled")
+            },
+        ),
         Command::ListMoons => (Method::GET, "/moon".into()),
         Command::Moon { id } => (Method::GET, moon_path(id)),
         Command::Orbit { id, .. } => (Method::POST, moon_path(id)),
@@ -264,6 +272,10 @@ fn management_request(
             ) => Bytes::from(serde_json::to_vec(&serde_json::json!({ "seed": seed }))?),
             _ => Bytes::from_static(b"{}"),
         })
+    } else if method == Method::PUT {
+        Some(Bytes::from(serde_json::to_vec(&serde_json::json!({
+            "enabled": matches!(command, Command::Enable { .. }),
+        }))?))
     } else {
         None
     };

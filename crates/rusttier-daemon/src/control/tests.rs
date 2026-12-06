@@ -109,6 +109,28 @@ async fn control_authenticates_and_manages_native_membership() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(probe.unwrap()["outcome"], "unavailable");
+    let (status, paused) = call(
+        &app,
+        "PUT",
+        &format!("{NETWORK}/enabled"),
+        r#"{"enabled":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let paused = paused.unwrap();
+    assert_eq!(paused["status"], "PAUSED");
+    assert_eq!(paused["enabled"], false);
+    assert!(node.memberships().borrow().is_empty());
+    let (_, policy) = call(&app, "POST", NETWORK, r#"{"allowDefault":true}"#).await;
+    let policy = policy.unwrap();
+    assert_eq!(policy["enabled"], false);
+    assert_eq!(policy["allowDefault"], true);
+    let (status, resumed) = call(&app, "PUT", "/network/enabled", r#"{"enabled":true}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resumed.unwrap()[0]["enabled"], true);
+    let (status, paused) = call(&app, "PUT", "/network/enabled", r#"{"enabled":false}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(paused.unwrap()[0]["status"], "PAUSED");
     assert_eq!(
         call(&app, "DELETE", NETWORK, "").await,
         (StatusCode::OK, Some(json!({"result": true})))
@@ -242,6 +264,83 @@ async fn moon_operations_report_pending_seed_requests() {
     let value = value.unwrap();
     assert_eq!(value["waiting"], true);
     assert_eq!(value["id"], "0000000123456789");
+    let managed = "/moon/managed";
+    let (status, derived) = call(
+        &app,
+        "POST",
+        managed,
+        r#"{"seed":"A2B3C4D5E6","name":"Office"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let derived = derived.unwrap();
+    assert_eq!(derived["id"], "000000a2b3c4d5e6");
+    assert_eq!(derived["seed"], "a2b3c4d5e6");
+    assert_eq!(derived["name"], "Office");
+    assert_eq!(derived["waiting"], true);
+    let (status, overridden) = call(
+        &app,
+        "POST",
+        managed,
+        r#"{"id":"aB223344556677Cd","seed":"A2b3C4d5E6"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let overridden = overridden.unwrap();
+    assert_eq!(overridden["id"], "ab223344556677cd");
+    assert_eq!(overridden["seed"], "a2b3c4d5e6");
+    assert_eq!(
+        call(&app, "POST", managed, r#"{"seed":"0000000000"}"#)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&app, "POST", managed, r#"{"definition":"aabb"}"#)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&app, "GET", managed, "")
+            .await
+            .1
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(call(&app, "GET", "/moon", "").await.1, Some(json!([])));
+    let root = rusttier::Identity::generate(None).unwrap();
+    let world = root.address().as_u64();
+    let key = rusttier::WorldSigningKey::generate().unwrap();
+    let definition = rusttier::sign_world(
+        rusttier::WorldType::Moon,
+        world,
+        1,
+        &key,
+        key.public_key(),
+        &[rusttier::MoonRoot {
+            public_identity: root.public_string().unwrap(),
+            stable_endpoints: vec!["192.0.2.9:9993".parse().unwrap()],
+        }],
+    )
+    .unwrap();
+    let request = json!({"definition": hex::encode(definition), "name": "Testing Moon"});
+    let (status, imported) = call(&app, "POST", managed, &request.to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    let imported = imported.unwrap();
+    assert_eq!(imported["id"], format!("{world:016x}"));
+    assert_eq!(imported["name"], "Testing Moon");
+    assert_eq!(imported["waiting"], false);
+    assert_eq!(imported["directRootPath"], false);
+    assert_eq!(
+        imported["roots"][0]["stableEndpoints"],
+        json!(["192.0.2.9/9993"])
+    );
+    let (_, definitions) = call(&app, "GET", "/moon", "").await;
+    assert_eq!(definitions.unwrap()[0]["id"], imported["id"]);
     assert_eq!(
         call(&app, "DELETE", "/moon/0000000123456789", "").await,
         (StatusCode::OK, Some(json!({"result": true})))

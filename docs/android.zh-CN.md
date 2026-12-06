@@ -1,8 +1,10 @@
 # RustTierOne Android 端
 
-Android App 可以保存多个网络，每次连接一个。进入网络详情后可以连接、查看节点 ID 和授权状态，或调整本机路由及 DNS 策略。「对端」保留节点 ID 和可读名称。「诊断」可复制 JSON 报告，报告会隐去登录链接。
+Android App 可在列表或详情页独立启用和暂停网络。保存两个及以上网络时，列表提供「全部开启」和「全部关闭」。至少有一个网络启用时，前台 VPN 服务才运行。所有已连接网络共用一张 Android TUN 和同一个节点身份。「对端」保留节点 ID 和可读名称。「诊断」可复制 JSON 报告，报告会隐去登录链接。
 
-首次连接需要系统 VPN 授权。Android 13 及以上还会询问通知权限，授予后可在前台通知中断开。App 内的断开按钮始终可用。网络配置和 Rust 节点身份保存在应用私有目录。Android 的 VPN DNS 设置对整个 VPN 生效，只有网络下发了默认路由时，App 才会应用控制器 DNS。
+首次连接需要系统 VPN 授权。Android 13 及以上还会询问通知权限，授予后可在前台通知中断开。App 内的网络开关始终可用。网络配置和 Rust 节点身份保存在应用私有目录。Android 按最长目的前缀选择网络。两个网络声明相同的非默认前缀或本地地址时，ID 较小的网络优先，另一个显示冲突。默认路由由 ID 顺序中第一个符合条件的网络提供，控制器 DNS 仅可由这个网络提供，并对整个 VPN 生效。
+
+「设置」提供跟随系统、浅色和深色主题，并提供前往对端页管理 Moon 的入口。Moon 入轨位于「对端」顶部，所有网络共用。先填写种子节点 ID，Moon ID 留空时使用同一个数值。自定义 Moon 可单独填 ID，也可以导入信任的已签名 `.moon`。断开 VPN 时保存的改动会在下次连接时应用。
 
 Android 支持旧式 HTTPS 授权链接。使用版本 1 OIDC 挑战的网络需要通过桌面客户端登录。
 
@@ -16,7 +18,7 @@ sh apps/android/build-native.sh arm64-v8a
 apps/android/gradlew -p apps/android :app:assembleDebug
 ```
 
-调试 APK 位于 `apps/android/app/build/outputs/apk/debug/app-debug.apk`。CI 上传 ARM64 APK，使用 x86-64 模拟器验收网络切换、身份保留和服务关闭。
+调试 APK 位于 `apps/android/app/build/outputs/apk/debug/app-debug.apk`。CI 上传 ARM64 APK，使用 x86-64 模拟器验收多网络共享 TUN、单独及批量开关、身份保留和服务关闭。
 
 ## 嵌入
 

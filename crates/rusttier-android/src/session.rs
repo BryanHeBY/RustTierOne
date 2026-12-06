@@ -1,22 +1,23 @@
-//! Drive the selected overlay, its installed TUN, and protected socket replacement.
+//! Drive the selected overlays, a shared TUN, and protected socket replacement.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::time::Duration;
 
 use rusttier::{DirectoryStateStore, ManagedIpPlan, NetworkConfig, NetworkStatus, NodeHandle};
-use rusttier::{NodeOptions, NodeRuntime};
+use rusttier::{IpSender, NodeOptions, NodeRuntime, ReceivedIpPacket};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tun_rs::AsyncDevice;
 
 use super::bridge::Host;
 use super::wire::{Binding, Underlay};
 
-#[derive(Clone, Copy)]
-pub(super) struct Policy {
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Policy {
     managed: bool,
     global: bool,
     default_route: bool,
@@ -24,7 +25,7 @@ pub(super) struct Policy {
 }
 
 impl Policy {
-    pub(super) fn from_flags(flags: i32) -> Self {
+    fn from_flags(flags: i32) -> Self {
         Self {
             managed: flags & 1 != 0,
             global: flags & 2 != 0,
@@ -45,11 +46,17 @@ impl TunnelPlan {
         if !policy.managed {
             return None;
         }
-        let ip = ManagedIpPlan::from_config_with_default_routes(
+        let mut ip = ManagedIpPlan::from_config_with_default_routes(
             config,
             policy.global,
             policy.default_route,
         )?;
+        // A local subnet may not install an implicit default route.
+        ip.addresses.retain(|address| address.prefix_len() != 0);
+        if ip.addresses.is_empty() {
+            return None;
+        }
+        ip.routes = ip.installation_routes();
         // VpnService DNS is VPN-wide. Only use controller DNS when the VPN
         // is taking default traffic and all configured servers are on a route.
         let dns = (policy.dns && ip.routes.iter().any(|route| route.target.prefix_len() == 0))
@@ -77,43 +84,202 @@ impl TunnelPlan {
                 .iter()
                 .all(|route| next.ip.routes.contains(route))
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct SharedTunnel(BTreeMap<u64, TunnelPlan>);
+
+impl SharedTunnel {
+    /// Give equal non-default prefixes a single owner. A competing profile
+    /// remains joined, with a port error, until its local routes can be installed.
+    fn select<'a>(
+        candidates: impl Iterator<Item = (u64, &'a NetworkConfig, Policy)>,
+    ) -> (Self, BTreeSet<u64>) {
+        let mut plans = BTreeMap::new();
+        let mut seen_addresses = BTreeSet::new();
+        let mut seen_prefixes = BTreeSet::new();
+        let mut conflicts = BTreeSet::new();
+        let mut default_owner = None;
+        for (id, config, policy) in candidates {
+            let Some(mut plan) = TunnelPlan::select(config, policy) else {
+                continue;
+            };
+            let prefixes = plan
+                .ip
+                .addresses
+                .iter()
+                .map(|address| address.trunc())
+                .chain(plan.ip.routes.iter().map(|route| route.target))
+                .filter(|prefix| prefix.prefix_len() > 0)
+                .collect::<BTreeSet<_>>();
+            if !prefixes.is_disjoint(&seen_prefixes)
+                || plan
+                    .ip
+                    .addresses
+                    .iter()
+                    .any(|address| seen_addresses.contains(&address.addr()))
+            {
+                conflicts.insert(id);
+                continue;
+            }
+            seen_addresses.extend(plan.ip.addresses.iter().map(|address| address.addr()));
+            seen_prefixes.extend(prefixes);
+            // Android's resolver is global to the VPN. Keep both defaults
+            // and controller DNS on the same overlay.
+            if default_owner.is_some() {
+                plan.ip
+                    .routes
+                    .retain(|route| route.target.prefix_len() != 0);
+                plan.dns = None;
+            } else if plan
+                .ip
+                .routes
+                .iter()
+                .any(|route| route.target.prefix_len() == 0)
+            {
+                default_owner = Some(id);
+            }
+            plans.insert(id, plan);
+        }
+        (Self(plans), conflicts)
+    }
+
+    fn remains_authorized_by(&self, next: &Self) -> bool {
+        self.0.iter().all(|(id, current)| {
+            next.0
+                .get(id)
+                .is_some_and(|next| current.remains_authorized_by(next))
+        })
+    }
 
     fn json(&self) -> Value {
-        let addresses: Vec<_> = self.ip.addresses.iter().map(ToString::to_string).collect();
+        let addresses: BTreeSet<_> = self
+            .0
+            .values()
+            .flat_map(|plan| &plan.ip.addresses)
+            .map(ToString::to_string)
+            .collect();
         let routes: BTreeSet<_> = self
-            .ip
-            .addresses
-            .iter()
-            .map(|address| address.trunc())
-            .chain(
-                self.ip
-                    .installation_routes()
-                    .into_iter()
-                    .map(|route| route.target),
-            )
+            .0
+            .values()
+            .flat_map(|plan| {
+                plan.ip
+                    .addresses
+                    .iter()
+                    .map(|address| address.trunc())
+                    .chain(plan.ip.routes.iter().map(|route| route.target))
+            })
             .map(|route| route.to_string())
             .collect();
+        let mtu = self
+            .0
+            .values()
+            .map(|plan| plan.ip.mtu)
+            .min()
+            .expect("nonempty tunnel");
+        let dns = self.0.values().find_map(|plan| plan.dns.as_ref());
         json!({
-            "mtu": self.ip.mtu,
+            "mtu": mtu,
             "addresses": addresses,
             "routes": routes,
-            "dns": self.dns.as_ref().map(|dns| json!({
-                "servers": dns.servers,
-                "domain": dns.domain,
-            })),
+            "dns": dns.map(|dns| json!({ "servers": dns.servers, "domain": dns.domain })),
         })
+    }
+
+    fn route(&self, packet: &[u8]) -> Option<(u64, Option<IpAddr>)> {
+        let (source, destination) = packet_endpoints(packet)?;
+        let (id, _, gateway) = self
+            .0
+            .iter()
+            .flat_map(|(&id, plan)| {
+                plan.ip
+                    .addresses
+                    .iter()
+                    .map(move |address| (id, address.trunc(), None))
+                    .chain(
+                        plan.ip
+                            .routes
+                            .iter()
+                            .map(move |route| (id, route.target, route.gateway)),
+                    )
+            })
+            .filter(|(_, prefix, _)| prefix.contains(&destination))
+            .max_by_key(|(_, prefix, _)| prefix.prefix_len())?;
+        self.accepts_local_address(id, source)
+            .then_some((id, gateway))
+    }
+
+    /// Preserve address ownership in both directions when overlays share a TUN.
+    fn accepts_local_address(&self, id: u64, local: IpAddr) -> bool {
+        self.0.contains_key(&id)
+            && !self.0.iter().any(|(&owner, plan)| {
+                owner != id
+                    && plan
+                        .ip
+                        .addresses
+                        .iter()
+                        .any(|address| address.addr() == local)
+            })
     }
 }
 
-pub(super) async fn run(
-    host: Host,
-    home: &Path,
-    network: u64,
-    policy: Policy,
-    mut active: watch::Receiver<bool>,
-    mut network_changes: watch::Receiver<()>,
-    peers: watch::Receiver<bool>,
-) -> Result<(), Box<dyn Error>> {
+fn packet_endpoints(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
+    match packet.first()? >> 4 {
+        4 => {
+            let address = |start| {
+                <[u8; 4]>::try_from(packet.get(start..start + 4)?)
+                    .ok()
+                    .map(|bytes| IpAddr::from(Ipv4Addr::from(bytes)))
+            };
+            Some((address(12)?, address(16)?))
+        }
+        6 => {
+            let address = |start| {
+                <[u8; 16]>::try_from(packet.get(start..start + 16)?)
+                    .ok()
+                    .map(|bytes| IpAddr::from(Ipv6Addr::from(bytes)))
+            };
+            Some((address(8)?, address(24)?))
+        }
+        _ => None,
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Selection {
+    id: String,
+    flags: i32,
+}
+
+fn selections(encoded: &str) -> Result<BTreeMap<u64, Policy>, Box<dyn Error>> {
+    serde_json::from_str::<Vec<Selection>>(encoded)?
+        .into_iter()
+        .map(|profile| {
+            let id = u64::from_str_radix(&profile.id, 16)?;
+            if id == 0 || profile.id.len() != 16 {
+                return Err("invalid network ID".into());
+            }
+            Ok((id, Policy::from_flags(profile.flags)))
+        })
+        .collect()
+}
+
+pub(super) struct Signals {
+    pub(super) active: watch::Receiver<bool>,
+    pub(super) network_changes: watch::Receiver<()>,
+    pub(super) peers: watch::Receiver<bool>,
+    pub(super) moon_edits: watch::Receiver<String>,
+    pub(super) profiles: watch::Receiver<String>,
+}
+
+pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(), Box<dyn Error>> {
+    let Signals {
+        mut active,
+        mut network_changes,
+        peers,
+        moon_edits,
+        profiles,
+    } = signals;
     if !*active.borrow() {
         return Ok(());
     }
@@ -125,13 +291,6 @@ pub(super) async fn run(
     let result = async {
         publish_binding(&node, &first, Vec::new()).await?;
         drop(first);
-        let previous = node.memberships().borrow().clone();
-        for joined in previous {
-            if joined != network {
-                node.leave(joined).await?;
-            }
-        }
-        node.join(network).await?;
         let update_binding = async {
             let mut next_id = 2;
             let mut retry = false;
@@ -160,7 +319,8 @@ pub(super) async fn run(
             _ = active.wait_for(|active| !*active) => Ok(()),
             _ = node.wait_for_stop() => Ok(()),
             result = update_binding => result,
-            result = tunnel(&host, &node, network, policy, peers) => result,
+            () = super::moons::manage(&host, &node, moon_edits) => Ok(()),
+            result = tunnel(&host, &node, profiles, peers) => result,
         }
     }
     .await;
@@ -179,28 +339,114 @@ async fn publish_binding(
     Ok(())
 }
 
+struct Overlay {
+    sender: IpSender,
+    config: watch::Receiver<Option<NetworkConfig>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+async fn reconcile(
+    node: &NodeHandle,
+    overlays: &mut BTreeMap<u64, Overlay>,
+    desired: &BTreeMap<u64, Policy>,
+    packets: &mpsc::Sender<(u64, ReceivedIpPacket)>,
+    changes: &mpsc::Sender<()>,
+) -> Result<(), Box<dyn Error>> {
+    for membership in node.network_memberships().await? {
+        if membership.enabled && !desired.contains_key(&membership.id) {
+            node.set_network_enabled(membership.id, false).await?;
+            overlays.remove(&membership.id);
+        }
+    }
+    for &id in desired.keys() {
+        if overlays.contains_key(&id) {
+            continue;
+        }
+        node.join(id).await?;
+        let mut port = node.ip_port_with_local_addresses(id, Vec::new()).await?;
+        let config = port.configuration();
+        let sender = port.sender();
+        let mut updates = config.clone();
+        let packets = packets.clone();
+        let changes = changes.clone();
+        let reader = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    update = updates.changed() => {
+                        if update.is_err() { break; }
+                        let _ = changes.try_send(());
+                    }
+                    packet = port.receive_guarded() => {
+                        let Some(packet) = packet else { break; };
+                        let _ = packets.try_send((id, packet));
+                    }
+                }
+            }
+        });
+        overlays.insert(
+            id,
+            Overlay {
+                config,
+                sender,
+                reader,
+            },
+        );
+    }
+    Ok(())
+}
+
+async fn apply_addresses(
+    overlays: &BTreeMap<u64, Overlay>,
+    plan: Option<&SharedTunnel>,
+) -> io::Result<()> {
+    for (&id, overlay) in overlays {
+        let addresses = plan
+            .and_then(|plan| plan.0.get(&id))
+            .map(|plan| plan.ip.neighbor_addresses())
+            .unwrap_or_default();
+        overlay.sender.set_local_addresses(Some(addresses)).await?;
+    }
+    Ok(())
+}
+
 async fn tunnel(
     host: &Host,
     node: &NodeHandle,
-    network: u64,
-    policy: Policy,
+    mut profiles: watch::Receiver<String>,
     mut peers: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut port = node
-        .ip_port_with_local_addresses(network, Vec::new())
-        .await?;
-    let sender = port.sender();
-    let mut configs = port.configuration();
-    let mut device: Option<(AsyncDevice, TunnelPlan)> = None;
+    let mut overlays = BTreeMap::<u64, Overlay>::new();
+    let mut policies = BTreeMap::new();
+    let (packet_tx, mut packets) = mpsc::channel(64);
+    let (change_tx, mut changes) = mpsc::channel(1);
+    let mut device: Option<(AsyncDevice, SharedTunnel)> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut buffer = vec![0; u16::MAX as usize];
     let mut previous = Value::Null;
     loop {
-        let config = configs.borrow_and_update().clone();
-        let desired = config
-            .as_ref()
-            .and_then(|config| TunnelPlan::select(config, policy));
+        let desired = selections(&profiles.borrow_and_update())?;
+        if policies != desired {
+            reconcile(node, &mut overlays, &desired, &packet_tx, &change_tx).await?;
+            policies = desired;
+        }
+        let configs: BTreeMap<_, _> = overlays
+            .iter_mut()
+            .map(|(&id, overlay)| (id, overlay.config.borrow_and_update().clone()))
+            .collect();
+        let (plan, conflicts) = SharedTunnel::select(
+            configs
+                .iter()
+                .filter_map(|(&id, config)| Some((id, config.as_ref()?, policies[&id]))),
+        );
+        let desired = (!plan.0.is_empty()).then_some(plan);
         let mut interface_error = None;
         if device.as_ref().map(|(_, plan)| plan) != desired.as_ref() {
             if let Some((_, installed)) = &device
@@ -208,8 +454,8 @@ async fn tunnel(
                     .as_ref()
                     .is_some_and(|next| installed.remains_authorized_by(next))
             {
-                sender.set_local_addresses(Some(Vec::new())).await?;
                 device = None;
+                apply_addresses(&overlays, None).await?;
             }
             if let Some(plan) = desired {
                 match host.establish(&plan.json().to_string()) {
@@ -218,19 +464,17 @@ async fn tunnel(
                         device = None;
                         // SAFETY: VpnService detached and transferred this nonblocking descriptor.
                         let tun = unsafe { AsyncDevice::from_fd(fd) };
-                        if configs.has_changed()? {
-                            sender.set_local_addresses(Some(Vec::new())).await?;
+                        if profiles.has_changed()? || configs_changed(&overlays) {
+                            apply_addresses(&overlays, None).await?;
                             continue;
                         }
                         match tun {
                             Ok(tun) => {
-                                sender
-                                    .set_local_addresses(Some(plan.ip.neighbor_addresses()))
-                                    .await?;
+                                apply_addresses(&overlays, Some(&plan)).await?;
                                 device = Some((tun, plan));
                             }
                             Err(error) => {
-                                sender.set_local_addresses(Some(Vec::new())).await?;
+                                apply_addresses(&overlays, None).await?;
                                 interface_error = Some(error.to_string());
                             }
                         }
@@ -240,11 +484,12 @@ async fn tunnel(
             }
         }
         let include_peers = *peers.borrow_and_update();
-        let status = network_view(
-            &config,
+        let status = session_view(
             node,
+            &configs,
             device.as_ref().map(|(_, plan)| plan),
-            interface_error,
+            &conflicts,
+            interface_error.as_deref(),
             include_peers,
         )
         .await?;
@@ -254,11 +499,8 @@ async fn tunnel(
         }
         loop {
             tokio::select! {
-                biased;
-                changed = configs.changed() => {
-                    changed?;
-                    break;
-                }
+                changed = profiles.changed() => { changed?; break; }
+                _ = changes.recv() => break,
                 changed = peers.changed() => {
                     if changed.is_err() { return Ok(()); }
                     break;
@@ -270,18 +512,23 @@ async fn tunnel(
                         None => std::future::pending().await,
                     }
                 } => {
-                    let (.., plan) = device.as_ref().expect("read requires an installed TUN");
+                    if profiles.has_changed()? || configs_changed(&overlays) { break; }
+                    let (_, plan) = device.as_ref().expect("read requires an installed TUN");
                     let packet = &buffer[..received?];
-                    match sender.enqueue(packet.to_vec(), plan.ip.gateway(packet)) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(error) => return Err(error.into()),
+                    if let Some((id, gateway)) = plan.route(packet) {
+                        match overlays[&id].sender.enqueue(packet.to_vec(), gateway) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(error) => return Err(error.into()),
+                        }
                     }
                 }
-                packet = port.receive_guarded() => {
-                    let Some(packet) = packet else { return Ok(()) };
-                    if let Some((tun, _)) = &device
+                Some((id, packet)) = packets.recv() => {
+                    if profiles.has_changed()? || configs_changed(&overlays) { break; }
+                    if let Some((tun, plan)) = &device
                         && packet.is_deliverable()
+                        && packet_endpoints(packet.packet())
+                            .is_some_and(|(_, destination)| plan.accepts_local_address(id, destination))
                     {
                         match tun.try_send(packet.packet()) {
                             Ok(size) if size == packet.packet().len() => {}
@@ -296,13 +543,18 @@ async fn tunnel(
     }
 }
 
-async fn network_view(
+fn configs_changed(overlays: &BTreeMap<u64, Overlay>) -> bool {
+    overlays
+        .values()
+        .any(|overlay| overlay.config.has_changed().unwrap_or(true))
+}
+
+fn network_view(
+    id: u64,
     config: &Option<NetworkConfig>,
-    node: &NodeHandle,
     installed: Option<&TunnelPlan>,
-    interface_error: Option<String>,
-    include_peers: bool,
-) -> Result<Value, Box<dyn Error>> {
+    interface_error: Option<&str>,
+) -> Value {
     let state = match config.as_ref().map(|config| config.status) {
         None | Some(NetworkStatus::RequestingConfiguration) => "REQUESTING_CONFIGURATION",
         Some(NetworkStatus::Ok) if interface_error.is_some() && installed.is_none() => "PORT_ERROR",
@@ -314,6 +566,47 @@ async fn network_view(
         Some(NetworkStatus::AuthenticationRequired) => "AUTHENTICATION_REQUIRED",
         Some(NetworkStatus::Unknown(_)) => "UNKNOWN",
     };
+    let addresses: Vec<_> = installed
+        .into_iter()
+        .flat_map(|plan| &plan.ip.addresses)
+        .map(ToString::to_string)
+        .collect();
+    json!({
+        "id": format!("{id:016x}"),
+        "state": state,
+        "name": config.as_ref().map(|config| &config.name),
+        "authenticationUrl": config.as_ref().filter(|_| state == "AUTHENTICATION_REQUIRED")
+            .map(|config| &config.authentication_url),
+        "hostedOidcRequired": state == "AUTHENTICATION_REQUIRED" && config.as_ref()
+            .is_some_and(|config| config.sso.as_ref().is_some_and(|sso| sso.oidc.is_some())),
+        "hasInterface": installed.is_some(),
+        "addresses": addresses,
+        "error": interface_error,
+    })
+}
+
+async fn session_view(
+    node: &NodeHandle,
+    configs: &BTreeMap<u64, Option<NetworkConfig>>,
+    installed: Option<&SharedTunnel>,
+    conflicts: &BTreeSet<u64>,
+    interface_error: Option<&str>,
+    include_peers: bool,
+) -> Result<Value, Box<dyn Error>> {
+    let profiles: Vec<_> = configs
+        .iter()
+        .map(|(&id, config)| {
+            let plan = installed.and_then(|installed| installed.0.get(&id));
+            let error = if conflicts.contains(&id) {
+                Some("ROUTE_CONFLICT")
+            } else if plan.is_none() {
+                interface_error
+            } else {
+                None
+            };
+            network_view(id, config, plan, error)
+        })
+        .collect();
     let peers = if include_peers {
         node.peers().await?
     } else {
@@ -341,31 +634,58 @@ async fn network_view(
             })
         })
         .collect();
-    let addresses: Vec<_> = installed
-        .into_iter()
-        .flat_map(|plan| &plan.ip.addresses)
-        .map(ToString::to_string)
-        .collect();
     Ok(json!({
         "nodeId": node.id().to_string(),
         "online": node.is_online().await?,
-        "state": state,
-        "name": config.as_ref().map(|config| &config.name),
-        "authenticationUrl": config.as_ref().filter(|_| state == "AUTHENTICATION_REQUIRED")
-            .map(|config| &config.authentication_url),
-        "hostedOidcRequired": state == "AUTHENTICATION_REQUIRED" && config.as_ref()
-            .is_some_and(|config| config.sso.as_ref().is_some_and(|sso| sso.oidc.is_some())),
         "hasInterface": installed.is_some(),
-        "addresses": addresses,
+        "profiles": profiles,
         "peersObserved": include_peers,
         "peers": peers,
-        "error": interface_error,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_tunnel_uses_longest_prefix_and_preserves_address_ownership() {
+        let gateway: IpAddr = "10.2.0.1".parse().unwrap();
+        let broad = TunnelPlan {
+            ip: ManagedIpPlan {
+                mtu: 1400,
+                addresses: vec!["10.1.0.2/16".parse().unwrap()],
+                routes: Vec::new(),
+            },
+            dns: None,
+        };
+        let narrow = TunnelPlan {
+            ip: ManagedIpPlan {
+                mtu: 1280,
+                addresses: vec!["10.2.0.2/24".parse().unwrap()],
+                routes: vec![rusttier::ManagedIpRoute {
+                    target: "10.1.3.0/24".parse().unwrap(),
+                    gateway: Some(gateway),
+                    metric: 0,
+                }],
+            },
+            dns: None,
+        };
+        let tunnel = SharedTunnel(BTreeMap::from([(1, broad), (2, narrow)]));
+        assert_eq!(tunnel.json()["mtu"], 1280);
+        assert_eq!(tunnel.json()["addresses"].as_array().unwrap().len(), 2);
+        assert_eq!(tunnel.json()["routes"].as_array().unwrap().len(), 3);
+
+        let mut packet = [0; 20];
+        packet[0] = 0x45;
+        packet[12..20].copy_from_slice(&[10, 2, 0, 2, 10, 1, 3, 4]);
+        assert_eq!(tunnel.route(&packet), Some((2, Some(gateway))));
+        packet[12..16].copy_from_slice(&[10, 1, 0, 2]);
+        assert_eq!(tunnel.route(&packet), None);
+        assert!(!tunnel.accepts_local_address(2, "10.1.0.2".parse().unwrap()));
+        packet[16..20].copy_from_slice(&[10, 1, 4, 5]);
+        assert_eq!(tunnel.route(&packet), Some((1, None)));
+    }
 
     #[test]
     fn retains_old_tun_only_while_its_entire_configuration_remains_authorized() {

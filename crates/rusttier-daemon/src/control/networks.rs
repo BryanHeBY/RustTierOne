@@ -3,9 +3,10 @@
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, put};
 use axum::{Json, Router};
-use rusttier::{AddressPrefix, NetworkConfig, NetworkStatus};
+use rusttier::{AddressPrefix, NetworkConfig, NetworkMembership, NetworkStatus};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::policy::PolicyUpdate;
@@ -15,20 +16,32 @@ use super::mutations::Key;
 use super::{ApiError, Control, Result, hex_id, node_error};
 
 pub(super) fn routes() -> Router<Control> {
-    Router::new().route("/network", get(networks)).route(
-        "/network/{id}",
-        get(network).post(join).put(join).delete(leave),
-    )
+    Router::new()
+        .route("/network", get(networks))
+        .route("/network/enabled", put(set_all_enabled))
+        .route("/network/{id}/enabled", put(set_enabled))
+        .route(
+            "/network/{id}",
+            get(network).post(join).put(join).delete(leave),
+        )
 }
 
 async fn networks(State(control): State<Control>) -> Result {
-    let networks = control.node.networks().await.map_err(node_error)?;
-    Ok(Json(Value::Array(
-        networks
-            .into_iter()
-            .map(|network| network_json(network, &control))
-            .collect(),
-    )))
+    let mut networks = std::collections::BTreeMap::new();
+    for network in control.node.networks().await.map_err(node_error)? {
+        networks.insert(network.id, network_json(network, &control));
+    }
+    for membership in control
+        .node
+        .network_memberships()
+        .await
+        .map_err(node_error)?
+    {
+        if !membership.enabled {
+            networks.insert(membership.id, paused_json(membership, &control));
+        }
+    }
+    Ok(Json(Value::Array(networks.into_values().collect())))
 }
 
 async fn network(State(control): State<Control>, Path(id): Path<String>) -> Result {
@@ -42,13 +55,16 @@ async fn join(State(control): State<Control>, Path(id): Path<String>, body: Byte
         .mutations
         .clone()
         .run(Key::Network(id), async move {
-            let first_join = update.is_empty()
+            let paused = paused_membership(&control, id).await?;
+            let first_join = paused.is_none()
+                && update.is_empty()
                 && control
                     .node
                     .network(id)
                     .await
                     .map_err(node_error)?
                     .is_none();
+            let join = paused.is_none() || update.is_empty();
             let policies = control.policies.clone();
             tokio::task::spawn_blocking(move || {
                 if first_join {
@@ -60,7 +76,9 @@ async fn join(State(control): State<Control>, Path(id): Path<String>, body: Byte
             .await
             .map_err(task_error)?
             .map_err(policy_error)?;
-            control.node.join(id).await.map_err(node_error)?;
+            if join {
+                control.node.join(id).await.map_err(node_error)?;
+            }
             network_snapshot(&control, id).await
         })
         .await?
@@ -72,12 +90,13 @@ async fn leave(State(control): State<Control>, Path(id): Path<String>) -> Result
         .mutations
         .clone()
         .run(Key::Network(id), async move {
-            let joined = control
-                .node
-                .network(id)
-                .await
-                .map_err(node_error)?
-                .is_some();
+            let joined = paused_membership(&control, id).await?.is_some()
+                || control
+                    .node
+                    .network(id)
+                    .await
+                    .map_err(node_error)?
+                    .is_some();
             control.node.leave(id).await.map_err(node_error)?;
             if let Some(sso) = &control.sso {
                 sso.forget(id);
@@ -95,7 +114,80 @@ async fn leave(State(control): State<Control>, Path(id): Path<String>) -> Result
         .await?
 }
 
+#[derive(Deserialize)]
+struct NetworkEnableRequest {
+    enabled: bool,
+}
+
+async fn set_enabled(
+    State(control): State<Control>,
+    Path(id): Path<String>,
+    Json(request): Json<NetworkEnableRequest>,
+) -> Result {
+    let id = hex_id(&id, 16)?;
+    apply_enabled(&control, id, request.enabled).await?;
+    network_snapshot(&control, id).await
+}
+
+async fn set_all_enabled(
+    State(control): State<Control>,
+    Json(request): Json<NetworkEnableRequest>,
+) -> Result {
+    for membership in control
+        .node
+        .network_memberships()
+        .await
+        .map_err(node_error)?
+    {
+        if membership.enabled != request.enabled {
+            apply_enabled(&control, membership.id, request.enabled).await?;
+        }
+    }
+    networks(State(control)).await
+}
+
+async fn apply_enabled(
+    control: &Control,
+    id: u64,
+    enabled: bool,
+) -> std::result::Result<(), ApiError> {
+    let control = control.clone();
+    control
+        .mutations
+        .clone()
+        .run(Key::Network(id), async move {
+            let _ = network_snapshot(&control, id).await?;
+            control
+                .node
+                .set_network_enabled(id, enabled)
+                .await
+                .map_err(node_error)?;
+            if !enabled && let Some(sso) = &control.sso {
+                sso.forget(id);
+            }
+            Ok(())
+        })
+        .await?
+}
+
+async fn paused_membership(
+    control: &Control,
+    id: u64,
+) -> std::result::Result<Option<NetworkMembership>, ApiError> {
+    let memberships = control
+        .node
+        .network_memberships()
+        .await
+        .map_err(node_error)?;
+    Ok(memberships
+        .into_iter()
+        .find(|network| network.id == id && !network.enabled))
+}
+
 async fn network_snapshot(control: &Control, id: u64) -> Result {
+    if let Some(membership) = paused_membership(control, id).await? {
+        return Ok(Json(paused_json(membership, control)));
+    }
     control
         .node
         .network(id)
@@ -103,6 +195,19 @@ async fn network_snapshot(control: &Control, id: u64) -> Result {
         .map_err(node_error)?
         .map(|config| Json(network_json(config, control)))
         .ok_or(ApiError::Empty(StatusCode::NOT_FOUND))
+}
+
+fn paused_json(membership: NetworkMembership, control: &Control) -> Value {
+    let id = format!("{:016x}", membership.id);
+    let policy = control.policies.flags(membership.id);
+    json!({
+        "id": id, "nwid": id,
+        "name": membership.name, "status": "PAUSED", "enabled": false,
+        "portDeviceName": "-", "mac": "-", "type": "-",
+        "allowManaged": policy.managed, "allowGlobal": policy.global,
+        "allowDefault": policy.default_route, "allowDNS": policy.dns,
+        "assignedAddresses": [], "routes": [], "multicastSubscriptions": [],
+    })
 }
 
 fn policy_error(error: std::io::Error) -> StatusCode {
@@ -155,6 +260,7 @@ fn network_json(config: NetworkConfig, control: &Control) -> Value {
         "mac": mac_text(config.mac),
         "name": config.name,
         "status": status,
+        "enabled": true,
         "type": if config.public { "PUBLIC" } else { "PRIVATE" },
         "mtu": config.mtu,
         "dhcp": config.dhcp,

@@ -16,7 +16,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -57,11 +61,9 @@ internal fun statusLabel(live: ConnectionState): Int = when (live.status) {
 internal fun NetworkDetails(
     profile: Profile,
     live: ConnectionState?,
-    otherActive: Boolean,
-    consentPending: Boolean,
-    close: () -> Unit,
-    disconnect: () -> Unit,
-    connect: () -> Unit,
+    vpnActive: Boolean,
+    canChangeVpn: Boolean,
+    changeVpn: (Boolean) -> Unit,
     update: (Profile) -> Unit,
     remove: () -> Unit,
     modifier: Modifier = Modifier,
@@ -73,22 +75,20 @@ internal fun NetworkDetails(
     val state = live ?: ConnectionState()
     val connecting = state.status == "CONNECTING"
     val disconnecting = state.status == "DISCONNECTING"
-    val running = live != null && state.status !in setOf("DISCONNECTED", "ERROR")
     val title = profile.title.ifBlank { state.networkName ?: profile.id }
     LazyColumn(
         modifier.fillMaxSize().padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(bottom = 16.dp),
+        contentPadding = PaddingValues(top = 16.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
-            TextButton(onClick = close) { Text(stringResource(R.string.back_networks)) }
             Text(title, style = MaterialTheme.typography.headlineSmall)
             if (title != profile.id) {
                 Text(profile.id, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
             }
         }
         item {
-            val connectionLabel = stringResource(if (otherActive) R.string.switch_network else R.string.vpn_connection)
+            val connectionLabel = stringResource(R.string.enable_this_network)
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -99,9 +99,9 @@ internal fun NetworkDetails(
                     ConnectionBadge(state)
                 }
                 Switch(
-                    checked = running,
-                    enabled = !disconnecting && !consentPending,
-                    onCheckedChange = { enabled -> if (enabled) connect() else disconnect() },
+                    checked = vpnActive,
+                    enabled = canChangeVpn,
+                    onCheckedChange = changeVpn,
                     modifier = Modifier.semantics { contentDescription = connectionLabel },
                 )
             }
@@ -135,31 +135,39 @@ internal fun NetworkDetails(
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         item {
-            if (editingLabel) {
-                OutlinedTextField(
-                    value = label,
-                    onValueChange = { label = it.take(80) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text(stringResource(R.string.local_label)) },
-                )
-                Row {
-                    TextButton(onClick = { editingLabel = false }) { Text(stringResource(R.string.cancel)) }
-                    TextButton(onClick = {
-                        update(profile.copy(title = label.trim()))
-                        editingLabel = false
-                    }) { Text(stringResource(R.string.save_label)) }
+            Column(Modifier.fillMaxWidth().padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (editingLabel) {
+                    OutlinedTextField(
+                        value = label,
+                        onValueChange = { label = it.take(80) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(stringResource(R.string.local_label)) },
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                        TextButton(onClick = { editingLabel = false }) { Text(stringResource(R.string.cancel)) }
+                        Button(onClick = {
+                            update(profile.copy(title = label.trim()))
+                            editingLabel = false
+                        }) { Text(stringResource(R.string.save_label)) }
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = {
+                            label = profile.title
+                            editingLabel = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(stringResource(R.string.edit_label)) }
                 }
-            } else {
-                TextButton(onClick = {
-                    label = profile.title
-                    editingLabel = true
-                }) { Text(stringResource(R.string.edit_label)) }
-            }
-        }
-        item {
-            TextButton(onClick = { confirmRemove = true }) {
-                Text(stringResource(R.string.remove_network), color = MaterialTheme.colorScheme.error)
+                FilledTonalButton(
+                    onClick = { confirmRemove = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    ),
+                ) { Text(stringResource(R.string.remove_network)) }
             }
         }
     }
@@ -169,7 +177,15 @@ internal fun NetworkDetails(
             title = { Text(stringResource(R.string.remove_network)) },
             text = { Text(stringResource(R.string.remove_network_hint)) },
             dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text(stringResource(R.string.cancel)) } },
-            confirmButton = { TextButton(onClick = remove) { Text(stringResource(R.string.remove)) } },
+            confirmButton = {
+                Button(
+                    onClick = remove,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) { Text(stringResource(R.string.remove)) }
+            },
         )
     }
 }

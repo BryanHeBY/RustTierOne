@@ -1,13 +1,13 @@
 //! Select a membership and edit its local policies without changing other networks.
 
-use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme, Disableable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::DesktopView;
+use super::{DesktopView, status_badge};
 use crate::management::{self, Action, Network};
 
 impl DesktopView {
@@ -50,6 +50,45 @@ impl DesktopView {
                             })),
                     ),
             )
+            .when(
+                networks.len() > 1 && networks.iter().all(|network| network.enabled.is_some()),
+                |list| {
+                    list.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("enable-all-networks")
+                                    .outline()
+                                    .label(self.local("Enable all", "全部开启"))
+                                    .disabled(
+                                        self.data.network_operation
+                                            || networks
+                                                .iter()
+                                                .all(|network| network.enabled == Some(true)),
+                                    )
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.send(Action::SetAllNetworksEnabled(true), cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("disable-all-networks")
+                                    .outline()
+                                    .label(self.local("Disable all", "全部关闭"))
+                                    .disabled(
+                                        self.data.network_operation
+                                            || networks
+                                                .iter()
+                                                .all(|network| network.enabled == Some(false)),
+                                    )
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.send(Action::SetAllNetworksEnabled(false), cx)
+                                    })),
+                            ),
+                    )
+                },
+            )
             .children(networks.iter().map(|network| {
                 let id = network.id.clone();
                 let active = selected.is_some_and(|selected| selected.id == network.id);
@@ -75,11 +114,7 @@ impl DesktopView {
                             .text_color(theme.muted_foreground)
                             .child(network.id.clone()),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(self.strings.network_status(&network.status)),
-                    )
+                    .child(div().text_sm().child(self.network_status_label(network)))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.selected_network = Some(id.clone());
                         view.leaving = None;
@@ -90,9 +125,9 @@ impl DesktopView {
         let detail = if self.joining {
             self.join_form(cx).into_any_element()
         } else if let Some(network) = selected {
-            let competing_default = networks
-                .iter()
-                .any(|other| other.id != network.id && other.allow_default);
+            let competing_default = networks.iter().any(|other| {
+                other.id != network.id && other.enabled != Some(false) && other.allow_default
+            });
             self.network_detail(network, competing_default, cx)
                 .into_any_element()
         } else {
@@ -178,10 +213,29 @@ impl DesktopView {
         let confirming = self.leaving.as_ref() == Some(&id);
         let leave_id = id.clone();
         let show_diagnostics = network.status == "PORT_ERROR";
+        let status_color = if network.enabled == Some(false) {
+            theme.muted_foreground
+        } else if network.status == "OK" {
+            theme.success
+        } else {
+            theme.warning
+        };
+        let updating = self.data.network_operation;
         div().flex().flex_col().gap_3()
-            .child(div().flex().items_center().justify_between().gap_2()
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(network_title(network, self.strings.unnamed)))
-                .child(div().text_sm().child(self.strings.network_status(&network.status))))
+            .child(div().flex().flex_wrap().items_center().justify_between().gap_3()
+                .child(div().flex().flex_wrap().items_center().gap_2()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(network_title(network, self.strings.unnamed)))
+                    .child(status_badge(self.network_status_label(network), status_color, theme.foreground)))
+                .when_some(network.enabled, |row, enabled| {
+                    let network_id = id.clone();
+                    row.child(Switch::new("enable-network")
+                        .label(if updating { self.local("Applying…", "正在应用…") } else { self.local("Enable this network", "启用此网络") })
+                        .checked(enabled)
+                        .disabled(updating)
+                        .on_change(cx.listener(move |view, value, _, cx| view.send(Action::SetNetworkEnabled {
+                            id: network_id.clone(), enabled: *value,
+                        }, cx))))
+                }))
             .child(div().text_sm().text_color(theme.muted_foreground).child(id.clone()))
             .when(network.port_device_name != "-", |pane| pane.child(div().text_sm().child(network.port_device_name.clone())))
             .children(network.assigned_addresses.iter().cloned().map(|address| div().text_sm().child(address)))
@@ -228,6 +282,14 @@ impl DesktopView {
                     })))
                 .when(confirming, |row| row.child(Button::new("leave-cancel").ghost().label(self.local("Cancel", "取消"))
                     .on_click(cx.listener(|view, _, _, cx| { view.leaving = None; cx.notify(); })))))
+    }
+
+    fn network_status_label(&self, network: &Network) -> &'static str {
+        if network.enabled == Some(false) {
+            self.local("Paused", "已暂停")
+        } else {
+            self.strings.network_status(&network.status)
+        }
     }
 }
 

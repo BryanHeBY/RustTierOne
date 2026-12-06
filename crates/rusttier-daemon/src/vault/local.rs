@@ -324,4 +324,8 @@ impl StateStore for SessionStore {
     fn remembered_moons(&mut self) -> io::Result<Vec<u64>> {
         self.disk.remembered_moons()
     }
+
+    fn remembered_moon_orbits(&mut self) -> io::Result<Vec<u64>> {
+        self.disk.remembered_moon_orbits()
+    }
 }

@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define RT_ABI_VERSION UINT32_C(0x00010000)
+#define RT_ABI_VERSION UINT32_C(0x00010001)
 
 typedef struct RT_Node RT_Node;
 typedef struct RT_StatusSnapshot RT_StatusSnapshot;
@@ -207,6 +207,8 @@ enum {
 	RT_STATE_MOON = 4,
 	RT_STATE_PEER = 5,
 	RT_STATE_NETWORK = 6,
+	RT_STATE_MOON_ORBIT = 7,
+	RT_STATE_PAUSED_NETWORKS = 8,
 };
 
 enum {
@@ -279,6 +281,11 @@ RT_API RT_ResultCode RT_CALL RT_Node_delete(RT_Node *node);
 RT_API RT_ResultCode RT_CALL RT_Node_address(RT_Node *node, uint64_t *out_address);
 RT_API RT_ResultCode RT_CALL RT_Node_join(RT_Node *node, uint64_t network);
 RT_API RT_ResultCode RT_CALL RT_Node_leave(RT_Node *node, uint64_t network);
+/* Enable or pause an existing local membership (0 or 1). Use state callbacks
+ * that support RT_STATE_PAUSED_NETWORKS to retain pauses across node restarts.
+ * Query a remembered ID before rejoining it to honor a saved pause. */
+RT_API RT_ResultCode RT_CALL RT_Node_setNetworkEnabled(RT_Node *node, uint64_t network, uint8_t enabled);
+RT_API RT_ResultCode RT_CALL RT_Node_getNetworkEnabled(RT_Node *node, uint64_t network, uint8_t *enabled);
 RT_API RT_ResultCode RT_CALL RT_Node_requestNetworkConfiguration(RT_Node *node, uint64_t network);
 RT_API RT_ResultCode RT_CALL RT_Node_installMoon(RT_Node *node, uint64_t world, RT_Bytes encoded);
 RT_API RT_ResultCode RT_CALL RT_Node_orbit(RT_Node *node, uint64_t world, uint64_t seed);

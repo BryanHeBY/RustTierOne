@@ -1,5 +1,6 @@
 //! Run one shared GPUI window and a native tray for the desktop session.
 
+mod appearance;
 mod typography;
 mod view;
 
@@ -17,11 +18,31 @@ use rusttier_i18n::Language;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use appearance::Appearance;
+
 use crate::management::{self, Action, ViewUpdates};
 use crate::strings::localized;
 
 const MARK: &str = "rusttier.png";
 const ICON: &[u8] = include_bytes!("../assets/rusttier.png");
+const NAVIGATION_ICONS: &[(&str, &[u8])] = &[
+    (
+        "navigation/network.svg",
+        include_bytes!("../../../branding/navigation/network.svg"),
+    ),
+    (
+        "navigation/peers.svg",
+        include_bytes!("../../../branding/navigation/peers.svg"),
+    ),
+    (
+        "navigation/diagnostics.svg",
+        include_bytes!("../../../branding/navigation/diagnostics.svg"),
+    ),
+    (
+        "navigation/settings.svg",
+        include_bytes!("../../../branding/navigation/settings.svg"),
+    ),
+];
 
 struct Assets;
 
@@ -30,11 +51,21 @@ impl AssetSource for Assets {
         if path == MARK {
             return Ok(Some(Cow::Borrowed(ICON)));
         }
+        if let Some((_, svg)) = NAVIGATION_ICONS.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(svg)));
+        }
         gpui_kit::assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
-        gpui_kit::assets::Assets.list(path)
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(
+            NAVIGATION_ICONS
+                .iter()
+                .filter(|(name, _)| name.starts_with(path))
+                .map(|(name, _)| SharedString::from(*name)),
+        );
+        Ok(paths)
     }
 }
 
@@ -43,6 +74,7 @@ struct Desktop {
     state_dir: PathBuf,
     language: Language,
     font: Font,
+    appearance: Appearance,
     worker: SyncSender<Action>,
     state: ViewUpdates,
     tray: Option<TrayIcon>,
@@ -75,6 +107,7 @@ pub(super) fn run(
             state_dir,
             language,
             font,
+            appearance: Appearance::load(),
             worker,
             state,
             tray,
@@ -149,6 +182,14 @@ fn show_window(cx: &mut App) {
         ..Default::default()
     };
     match cx.open_window(options, |window, cx| {
+        cx.global::<Desktop>().appearance.apply(window, cx);
+        window
+            .observe_window_appearance(|window, cx| {
+                if cx.global::<Desktop>().appearance == Appearance::System {
+                    Appearance::System.apply(window, cx);
+                }
+            })
+            .detach();
         let view =
             cx.new(|cx| view::DesktopView::new(state_dir, language, worker, state, window, cx));
         cx.new(|cx| Root::new(view, window, cx).font(font))

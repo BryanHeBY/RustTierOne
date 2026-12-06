@@ -9,17 +9,19 @@ use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-use jni::objects::{GlobalRef, JObject, JString, JValue};
-use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
+use jni::sys::{jboolean, jlong, jstring};
 use jni::{JNIEnv, JavaVM};
 use tokio::sync::watch;
 
-use super::session::{self, Policy};
+use super::session::{self, Signals};
 
 struct Controls {
     active: watch::Sender<bool>,
     network: watch::Sender<()>,
     peers: watch::Sender<bool>,
+    moon_edits: watch::Sender<String>,
+    profiles: watch::Sender<String>,
     started: bool,
 }
 
@@ -97,6 +99,19 @@ impl Host {
             .v()
         })
     }
+
+    pub(super) fn publish_moons(&self, status: &str) -> io::Result<()> {
+        self.call(|env, service| {
+            let status = env.new_string(status)?;
+            env.call_method(
+                service,
+                "publishMoons",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(status.as_ref())],
+            )?
+            .v()
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -111,10 +126,56 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_create(
             active: watch::Sender::new(true),
             network: watch::Sender::new(()),
             peers: watch::Sender::new(false),
+            moon_edits: watch::Sender::new("[]".to_owned()),
+            profiles: watch::Sender::new("[]".to_owned()),
             started: false,
         },
     );
     id
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_inspectMoon(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    definition: JByteArray<'_>,
+) -> jstring {
+    let id = env
+        .convert_byte_array(definition)
+        .ok()
+        .and_then(|bytes| rusttier::moon_id(&bytes).ok());
+    id.and_then(|id| env.new_string(format!("{id:016x}")).ok())
+        .map_or(std::ptr::null_mut(), JString::into_raw)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_updateMoons(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    id: jlong,
+    edits: JString<'_>,
+) {
+    let Ok(edits) = env.get_string(&edits) else {
+        return;
+    };
+    if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
+        controls.moon_edits.send_replace(edits.into());
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_updateProfiles(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    id: jlong,
+    profiles: JString<'_>,
+) {
+    let Ok(profiles) = env.get_string(&profiles) else {
+        return;
+    };
+    if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
+        controls.profiles.send_replace(profiles.into());
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -163,29 +224,24 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_run(
     id: jlong,
     service: JObject<'_>,
     home: JString<'_>,
-    network: JString<'_>,
-    policy: jint,
 ) -> jstring {
-    let (active, network_changes, peers) = {
+    let signals = {
         let mut sessions = SESSIONS.lock().unwrap();
         let Some(controls) = sessions.get_mut(&id).filter(|controls| !controls.started) else {
             return std::ptr::null_mut();
         };
         controls.started = true;
-        (
-            controls.active.subscribe(),
-            controls.network.subscribe(),
-            controls.peers.subscribe(),
-        )
+        Signals {
+            active: controls.active.subscribe(),
+            network_changes: controls.network.subscribe(),
+            peers: controls.peers.subscribe(),
+            moon_edits: controls.moon_edits.subscribe(),
+            profiles: controls.profiles.subscribe(),
+        }
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> Result<(), Box<dyn Error>> {
             let home: String = env.get_string(&home)?.into();
-            let network: String = env.get_string(&network)?.into();
-            if network.len() != 16 || !network.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err("invalid network ID".into());
-            }
-            let network = u64::from_str_radix(&network, 16)?;
             let host = Host {
                 vm: env.get_java_vm()?,
                 service: env.new_global_ref(service)?,
@@ -193,15 +249,7 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_run(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(session::run(
-                    host,
-                    Path::new(&home),
-                    network,
-                    Policy::from_flags(policy),
-                    active,
-                    network_changes,
-                    peers,
-                ))
+                .block_on(session::run(host, Path::new(&home), signals))
         },
     ));
     SESSIONS.lock().unwrap().remove(&id);

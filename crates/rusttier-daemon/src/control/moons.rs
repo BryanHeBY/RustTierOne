@@ -5,20 +5,109 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
-use rusttier::{Moon, NodeHandle};
+use rusttier::{ManagedMoon, Moon, NodeHandle, WORLD_MAX_SIZE, default_moon_id};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Control, Result, hex_id, node_error};
 
 pub(super) fn routes() -> Router<Control> {
-    Router::new().route("/moon", get(moons)).route(
-        "/moon/{id}",
-        get(moon)
-            .post(orbit)
-            .put(orbit)
-            .delete(deorbit)
-            .layer(DefaultBodyLimit::max(4096)),
-    )
+    Router::new()
+        .route("/moon", get(moons))
+        .route(
+            "/moon/managed",
+            get(managed_moons)
+                .post(add_managed_moon)
+                .layer(DefaultBodyLimit::max(WORLD_MAX_SIZE * 2 + 2048)),
+        )
+        .route(
+            "/moon/{id}",
+            get(moon)
+                .post(orbit)
+                .put(orbit)
+                .delete(deorbit)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+}
+
+#[derive(Deserialize)]
+struct AddMoon {
+    id: Option<String>,
+    seed: Option<String>,
+    name: Option<String>,
+    definition: Option<String>,
+}
+
+async fn managed_moons(State(control): State<Control>) -> Result {
+    let moons = control.node.managed_moons().await.map_err(node_error)?;
+    Ok(Json(Value::Array(
+        moons.into_iter().map(managed_moon_json).collect(),
+    )))
+}
+
+async fn add_managed_moon(State(control): State<Control>, Json(input): Json<AddMoon>) -> Result {
+    let bad_request = || StatusCode::BAD_REQUEST;
+    let seed = input
+        .seed
+        .as_deref()
+        .map(|seed| hex_id(seed, 10).map_err(|_| bad_request()))
+        .transpose()?;
+    let requested = input
+        .id
+        .as_deref()
+        .map(|id| moon_id(id).map_err(|_| bad_request()))
+        .transpose()?;
+    let encoded = input
+        .definition
+        .map(hex::decode)
+        .transpose()
+        .map_err(|_| bad_request())?;
+    let id = if let Some(bytes) = encoded.as_deref() {
+        let world = rusttier::moon_id(bytes).map_err(|_| bad_request())?;
+        if seed.is_some() || requested.is_some_and(|id| id != world) {
+            return Err(StatusCode::BAD_REQUEST.into());
+        }
+        world
+    } else {
+        let default = seed
+            .and_then(default_moon_id)
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        requested.unwrap_or(default)
+    };
+    if input
+        .name
+        .as_deref()
+        .is_some_and(|name| name.trim().len() > 256 || name.trim().chars().any(char::is_control))
+    {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    control
+        .mutations
+        .clone()
+        .run(super::mutations::Key::Moon(id), async move {
+            control
+                .node
+                .configure_moon(id, seed, input.name, encoded)
+                .await
+                .map_err(node_error)?;
+            let moons = control.node.managed_moons().await.map_err(node_error)?;
+            let moon = moons
+                .into_iter()
+                .find(|moon| moon.id == id)
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            Ok(Json(managed_moon_json(moon)))
+        })
+        .await?
+}
+
+fn managed_moon_json(moon: ManagedMoon) -> Value {
+    let mut value = moon.definition.map(moon_json).unwrap_or_else(
+        || json!({"id": format!("{:016x}", moon.id), "roots": [], "waiting": true}),
+    );
+    value["seed"] = json!(moon.seed.map(|id| format!("{id:010x}")));
+    value["name"] = json!(moon.name);
+    value["directRootPath"] = json!(moon.direct_root_path);
+    value
 }
 
 async fn moons(State(control): State<Control>) -> Result {

@@ -1,7 +1,8 @@
 //! Keep management I/O off the UI thread and publish typed desktop state.
 
 use std::error::Error;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +29,8 @@ pub(crate) struct Status {
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Network {
+    #[serde(default)]
+    pub enabled: Option<bool>,
     pub id: String,
     pub name: String,
     pub status: String,
@@ -62,12 +65,31 @@ pub(crate) struct PeerPath {
     pub last_receive: u64,
 }
 
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MoonEntry {
+    pub id: String,
+    pub name: String,
+    pub seed: Option<String>,
+    pub waiting: bool,
+    pub direct_root_path: bool,
+    pub roots: Vec<MoonRoot>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MoonRoot {
+    pub identity: String,
+    pub stable_endpoints: Vec<String>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Snapshot {
     pub status: Status,
     pub networks: Vec<Network>,
     pub peers: Arc<Vec<Peer>>,
     pub peer_error: Option<String>,
+    pub moons: Option<Result<Vec<MoonEntry>, String>>,
 }
 
 impl Snapshot {
@@ -106,8 +128,12 @@ pub(crate) struct View {
     pub startup: Option<service::StartupPolicy>,
     pub probe: Option<Result<ProbeResult, String>>,
     pub administrator_busy: bool,
+    pub service_operation: Option<Operation>,
+    pub network_operation: bool,
     #[cfg(target_os = "linux")]
     pub grant: Option<Result<(), io::ErrorKind>>,
+    #[cfg(target_os = "linux")]
+    pub pending_group: Option<crate::platform::linux_access::Access>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,16 +149,38 @@ pub(crate) enum ConnectionFailure {
     Custom(String),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Observation {
+    None,
+    Peers,
+    Settings,
+}
+
 #[derive(Clone)]
 pub(crate) enum Action {
     Refresh,
-    Peers(bool),
+    Observe(Observation),
     Service(Operation),
     #[cfg(target_os = "linux")]
     GrantDesktopAccess,
     Probe(String, ProbeTarget),
     Join(String),
     Leave(String),
+    SetNetworkEnabled {
+        id: String,
+        enabled: bool,
+    },
+    SetAllNetworksEnabled(bool),
+    OrbitMoon {
+        seed: String,
+        id: Option<String>,
+        name: String,
+    },
+    ImportMoon {
+        path: PathBuf,
+        name: String,
+    },
+    RemoveMoon(String),
     Set {
         id: String,
         key: &'static str,
@@ -184,7 +232,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
         .name("rusttier-desktop-management".into())
         .spawn(move || {
             let mut action = Action::Refresh;
-            let mut include_peers = false;
+            let mut observation = Observation::None;
             let mut peer_cache = PeerCache::default();
             let mut probe = None;
             #[cfg(target_os = "linux")]
@@ -200,7 +248,19 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                 #[cfg(not(target_os = "linux"))]
                 let granting = false;
                 if service_action.is_some() || granting {
-                    published.send_modify(|view| Arc::make_mut(view).administrator_busy = true);
+                    published.send_modify(|view| {
+                        let view = Arc::make_mut(view);
+                        view.administrator_busy = true;
+                        view.service_operation = service_action;
+                    });
+                }
+                if matches!(
+                    action,
+                    Action::SetNetworkEnabled { .. } | Action::SetAllNetworksEnabled(_)
+                ) {
+                    published.send_modify(|view| {
+                        Arc::make_mut(view).network_operation = true;
+                    });
                 }
                 #[cfg(target_os = "linux")]
                 if granting {
@@ -221,14 +281,14 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                         .map_err(|error| error.to_string());
                     probe = Some(result);
                 }
-                if let Action::Peers(enabled) = action {
-                    include_peers = enabled;
+                if let Action::Observe(next) = action {
+                    observation = next;
                 }
                 let (result, notice) = runtime.block_on(operate(
                     &state,
                     service,
                     action,
-                    include_peers,
+                    matches!(observation, Observation::Peers),
                     &mut peer_cache,
                 ));
                 #[cfg(target_os = "linux")]
@@ -241,6 +301,16 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                 ) {
                     grant = None;
                 }
+                #[cfg(target_os = "linux")]
+                let pending_group = if matches!(observation, Observation::Settings)
+                    && result.is_err()
+                    && !matches!(result, Err(ConnectionFailure::LinuxAccess(_)))
+                    && state == rusttier_management_client::default_state_dir()
+                {
+                    crate::platform::linux_access::pending_group_membership()
+                } else {
+                    None
+                };
                 let next = View {
                     result: Some(result),
                     notice: service_error.or(notice),
@@ -248,8 +318,12 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                     startup,
                     probe: probe.clone(),
                     administrator_busy: false,
+                    service_operation: None,
+                    network_operation: false,
                     #[cfg(target_os = "linux")]
                     grant,
+                    #[cfg(target_os = "linux")]
+                    pending_group,
                 };
                 published.send_if_modified(|previous| {
                     if **previous == next {
@@ -384,11 +458,21 @@ async fn operate(
             None
         };
         peer_cache.update(&status.address, response);
+        let moons = if include_peers {
+            Some(
+                request(&client, Method::GET, "/moon/managed", None)
+                    .await
+                    .map_err(|error| error.to_string()),
+            )
+        } else {
+            None
+        };
         Ok::<_, Box<dyn Error>>(Snapshot {
             status,
             networks,
             peers: peer_cache.peers.clone(),
             peer_error: peer_cache.error.clone(),
+            moons,
         })
     }
     .await
@@ -403,11 +487,66 @@ async fn change(client: &ManagementClient, action: Action) -> Result<(), Box<dyn
     let (method, id, body) = match action {
         #[cfg(target_os = "linux")]
         Action::GrantDesktopAccess => return Ok(()),
-        Action::Refresh | Action::Peers(_) | Action::Service(_) | Action::Probe(_, _) => {
+        Action::Refresh | Action::Observe(_) | Action::Service(_) | Action::Probe(_, _) => {
+            return Ok(());
+        }
+        Action::OrbitMoon { seed, id, name } => {
+            request::<Value>(
+                client,
+                Method::POST,
+                "/moon/managed",
+                Some(json!({"seed": seed, "id": id, "name": name})),
+            )
+            .await?;
+            return Ok(());
+        }
+        Action::ImportMoon { path, name } => {
+            let mut encoded = Vec::new();
+            File::open(path)?.take(32_769).read_to_end(&mut encoded)?;
+            if encoded.len() > 32_768 {
+                return Err("Moon definition is too large".into());
+            }
+            request::<Value>(
+                client,
+                Method::POST,
+                "/moon/managed",
+                Some(json!({"definition": hex::encode(encoded), "name": name})),
+            )
+            .await?;
+            return Ok(());
+        }
+        Action::RemoveMoon(id) => {
+            if !is_network_id(&id) {
+                return Err("Invalid Moon ID".into());
+            }
+            request::<Value>(client, Method::DELETE, &format!("/moon/{id}"), None).await?;
             return Ok(());
         }
         Action::Join(id) => (Method::POST, id, None),
         Action::Leave(id) => (Method::DELETE, id, None),
+        Action::SetNetworkEnabled { id, enabled } => {
+            if !is_network_id(&id) {
+                return Err("Enter a 16-digit hexadecimal network ID.".into());
+            }
+            request::<Value>(
+                client,
+                Method::PUT,
+                &format!("/network/{id}/enabled"),
+                Some(json!({"enabled": enabled})),
+            )
+            .await?;
+            return Ok(());
+        }
+        Action::SetAllNetworksEnabled(enabled) => {
+            request::<Value>(
+                client,
+                Method::PUT,
+                "/network/enabled",
+                Some(json!({"enabled": enabled})),
+            )
+            .await?;
+            return Ok(());
+        }
         Action::Set { id, key, value } => (Method::POST, id, Some(json!({ (key): value }))),
     };
     if !is_network_id(&id) {
