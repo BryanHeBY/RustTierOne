@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
+use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use clap::Parser;
@@ -18,6 +19,9 @@ use windows_service::service_control_handler::{
 };
 use windows_service::service_dispatcher;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, HANDLE};
+use windows_sys::Win32::System::EventLog::{
+    DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW,
+};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -26,6 +30,7 @@ use super::DiscoveryOwner;
 use crate::Options;
 
 const SERVICE_NAME: &str = rusttier_management_client::service::WINDOWS_SERVICE_NAME;
+const SERVICE_FAILURE_EVENT: u32 = 1001;
 
 pub struct Startup(Option<ServiceStatusHandle>);
 
@@ -61,7 +66,7 @@ pub fn start_service() -> io::Result<()> {
 
 fn service_main(_arguments: Vec<OsString>) {
     if let Err(error) = run_registered_service() {
-        eprintln!("rusttier-one service failed: {error}");
+        report_failure(error.as_ref());
     }
 }
 
@@ -94,14 +99,53 @@ fn run_registered_service() -> Result<(), Box<dyn Error>> {
             let _ = report(status, ServiceState::StopPending, ServiceExitCode::Win32(0));
         }))
     })();
-    let exit = if result.is_ok() {
-        ServiceExitCode::Win32(0)
-    } else {
-        ServiceExitCode::ServiceSpecific(1)
+    let exit = match result {
+        Ok(()) => ServiceExitCode::Win32(0),
+        Err(error) => {
+            // Preserve the reason before SCM or the installer reacts to Stopped.
+            report_failure(error.as_ref());
+            ServiceExitCode::ServiceSpecific(1)
+        }
     };
-    let stopped = report(status, ServiceState::Stopped, exit);
-    result?;
-    Ok(stopped?)
+    Ok(report(status, ServiceState::Stopped, exit)?)
+}
+
+fn report_failure(error: &dyn Error) {
+    let message = format!("rusttier-one service failed: {error}");
+    eprintln!("{message}");
+    let sanitized: String = message
+        .chars()
+        .take(2048)
+        .map(|character| {
+            if character == '\0' {
+                '\u{fffd}'
+            } else {
+                character
+            }
+        })
+        .collect();
+    let message: Vec<u16> = sanitized.encode_utf16().chain([0]).collect();
+    let source: Vec<u16> = SERVICE_NAME.encode_utf16().chain([0]).collect();
+    let strings = [message.as_ptr()];
+    // SAFETY: Both UTF-16 inputs are NUL-terminated and remain live. The handle
+    // is closed after the write, and the event has one insertion and no raw data.
+    unsafe {
+        let handle = RegisterEventSourceW(null(), source.as_ptr());
+        if !handle.is_null() {
+            ReportEventW(
+                handle,
+                EVENTLOG_ERROR_TYPE,
+                0,
+                SERVICE_FAILURE_EVENT,
+                null_mut(),
+                1,
+                0,
+                strings.as_ptr(),
+                null(),
+            );
+            DeregisterEventSource(handle);
+        }
+    }
 }
 
 fn report(

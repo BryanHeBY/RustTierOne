@@ -1,4 +1,4 @@
-# Exercise a fresh headless install, a desktop upgrade, and removal on a clean runner.
+# Exercise fresh headless and default desktop installs, upgrades, and removal on a clean runner.
 param(
     [Parameter(Mandatory = $true)] [string] $OriginalMsi,
     [Parameter(Mandatory = $true)] [string] $ChineseMsi,
@@ -20,6 +20,9 @@ $desktopPaths = @($desktop, $commonStartup) + $shortcuts
 $original = (Resolve-Path -LiteralPath $OriginalMsi).Path
 $upgrade = (Resolve-Path -LiteralPath $UpgradeMsi).Path
 $active = $null
+$defaultTcp = $null
+$defaultUdp = $null
+$preservedState = $null
 $legacy = Join-Path $env:RUNNER_TEMP ('zerotier-import-' + [Guid]::NewGuid().ToString('N'))
 Add-Type @'
 using System.Runtime.InteropServices;
@@ -64,7 +67,7 @@ foreach ($package in @($chinese, $upgrade)) {
 function Invoke-Installer([string] $operation, [string] $package, [string] $properties = '') {
     $log = Join-Path $env:RUNNER_TEMP "rusttier-msi-$([Guid]::NewGuid().ToString('N')).log"
     $arguments = '{0} "{1}" /qn /norestart {2} /L*v "{3}"' -f $operation, $package, $properties, $log
-    $process = Start-Process -FilePath msiexec.exe -ArgumentList $arguments -PassThru -Wait
+    $process = Start-Process -FilePath msiexec.exe -ArgumentList $arguments -PassThru -Wait -WindowStyle Hidden
     if ($process.ExitCode -notin @(0, 3010)) {
         Get-Content -LiteralPath $log -Tail 120
         throw "MSI command $operation exited with $($process.ExitCode)"
@@ -206,8 +209,47 @@ try {
         throw 'Uninstall left behind the desktop UI or a desktop shortcut'
     }
     if (!(Test-Path (Join-Path $state 'identity.secret'))) { throw 'Uninstall lost the saved node identity' }
+
+    # Start with a blank state directory so no persisted TAP/backend or port choice
+    # can mask a default desktop installation. Hold both ports, as a stock
+    # ZeroTier service would, without installing or controlling ZeroTier.
+    $preservedState = Join-Path $env:ProgramData ('RustTierOne-msi-test-' + [Guid]::NewGuid().ToString('N'))
+    Move-Item -LiteralPath $state -Destination $preservedState
+    $defaultTcp = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Any, 9993)
+    $defaultTcp.ExclusiveAddressUse = $true
+    $defaultTcp.Start()
+    $defaultUdp = [Net.Sockets.UdpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
+    $defaultUdp.ExclusiveAddressUse = $true
+    $defaultUdp.Client.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Any, 9993))
+
+    # Do not pass RUSTTIERADAPTER, ZTHEADLESS or startup-policy overrides.
+    Invoke-Installer '/i' $original
+    $active = $original
+    Assert-RegisteredProduct $original
+    $null = Get-RustTierNodeId
+    $port = [int](Get-Content -Raw -LiteralPath (Join-Path $state 'rusttier-one.port'))
+    if ($port -le 0 -or $port -eq 9993) {
+        throw "Default desktop service did not choose a port other than 9993 (selected $port)"
+    }
+    if ((Get-ItemPropertyValue $serviceKey -Name ImagePath) -notmatch '--adapter wintun$') {
+        throw 'Fresh default installation did not select Wintun'
+    }
+    if (!(Test-Path -LiteralPath $desktop) -or !(Test-Path -LiteralPath (Join-Path $install 'wintun.dll'))) {
+        throw 'Fresh default installation omitted the desktop UI or Wintun'
+    }
+
+    Invoke-Installer '/x' $original
+    $active = $null
+    if (Get-Service -Name $service -ErrorAction SilentlyContinue) { throw 'Default install uninstall left behind the service' }
 } finally {
-    if ($active) { Invoke-Installer '/x' $active }
-    Remove-Item Env:ZEROTIER_HOME -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath @($state, $legacy) -Recurse -Force -ErrorAction SilentlyContinue
+    try {
+        if ($active) { Invoke-Installer '/x' $active }
+    } finally {
+        if ($defaultUdp) { $defaultUdp.Dispose() }
+        if ($defaultTcp) { $defaultTcp.Stop() }
+        Remove-Item Env:ZEROTIER_HOME -ErrorAction SilentlyContinue
+        $fixtures = @($state, $legacy)
+        if ($preservedState) { $fixtures += $preservedState }
+        Remove-Item -LiteralPath $fixtures -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }

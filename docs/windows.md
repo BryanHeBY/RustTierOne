@@ -48,6 +48,18 @@ Build the optional native tray with `cargo build --locked --release -p rusttier-
 
 The tray follows the Windows display language for English and Simplified Chinese. Pass `--language en` or `--language zh-CN` to select a language explicitly. RustTier's local sign-in result page follows the browser language.
 
+## Service startup diagnostics
+
+The Windows service tries TCP and UDP port 9993 by default. If a port conflict prevents binding, as when ZeroTier is running, the service selects an available port and records it in `rusttier-one.port` for CLI and tray discovery. An explicit `settings.primaryPort` in `local.conf` or `--port` keeps its configured behavior. Use a fixed nonconflicting port when other nodes need a stable public endpoint.
+
+If initialization fails, SCM reports service-specific code 1. Read the detailed reason from Application log event 1001. The first event property contains the original message and remains available after an MSI rollback.
+
+```powershell
+Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1001; StartTime=(Get-Date).AddHours(-1)} |
+    Where-Object ProviderName -eq RustTierOneService |
+    Select-Object TimeCreated, @{Name='Reason'; Expression={$_.Properties[0].Value}}
+```
+
 ## Import from ZeroTier
 
 Choose **Import from ZeroTier** or **从 ZeroTier 导入** in the tray. The source defaults to `C:\ProgramData\ZeroTier\One` or the path in `ZEROTIER_HOME`. A one-time tray notification offers an import when the tray first detects a local ZeroTier state directory. The preview shows the source node address, saved networks, and whether a source service is running. A different target identity is backed up before replacement.

@@ -487,13 +487,13 @@ impl Interfaces {
                     Err(error) => {
                         failures.insert(
                             binding.port,
-                            io::Error::new(
-                                error.kind(),
+                            crate::session::port_error_context(
                                 format!(
-                                    "could not bind {} on {}: {error}",
+                                    "could not bind {} on {}",
                                     SocketAddr::new(binding.site.address, binding.port),
                                     binding.site.name,
                                 ),
+                                error,
                             ),
                         );
                     }

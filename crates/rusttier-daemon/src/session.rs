@@ -14,6 +14,75 @@ use crate::{
 };
 
 const AUTOMATIC_PORT_ATTEMPTS: usize = 256;
+const DEFAULT_PRIMARY_PORT: u16 = 9993;
+
+// Preserve which operation produced an OS error even through address diagnostics.
+#[derive(Debug)]
+pub(super) struct SocketBindError(io::Error);
+
+impl std::fmt::Display for SocketBindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Error for SocketBindError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+pub(super) fn mark_socket_bind_error(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), SocketBindError(error))
+}
+
+#[derive(Debug)]
+struct PortErrorContext {
+    context: String,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for PortErrorContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.context, self.cause)
+    }
+}
+
+impl Error for PortErrorContext {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+pub(super) fn port_error_context(context: String, cause: io::Error) -> io::Error {
+    io::Error::new(cause.kind(), PortErrorContext { context, cause })
+}
+
+pub(super) fn is_port_conflict(error: &io::Error) -> bool {
+    is_port_conflict_on(error, cfg!(windows))
+}
+
+fn is_port_conflict_on(mut error: &io::Error, windows: bool) -> bool {
+    if error.kind() == io::ErrorKind::AddrInUse {
+        return true;
+    }
+    if !windows {
+        return false;
+    }
+    // An exclusive socket or UDP port exclusion can produce WSAEACCES.
+    // Only treat it as a conflict when the failing operation was bind().
+    while let Some(cause) = error.get_ref() {
+        if let Some(bind) = cause.downcast_ref::<SocketBindError>() {
+            const WSAEACCES: i32 = 10013;
+            return bind.0.raw_os_error() == Some(WSAEACCES);
+        }
+        let Some(context) = cause.downcast_ref::<PortErrorContext>() else {
+            break;
+        };
+        error = &context.cause;
+    }
+    false
+}
 
 struct BoundService {
     interfaces: wire::Interfaces,
@@ -24,50 +93,60 @@ struct BoundService {
 
 fn bind_service(
     underlay: wire::Underlay,
-    requested_port: u16,
+    configured_port: Option<u16>,
     transport_options: wire::TransportOptions,
     management: &management::Access,
 ) -> io::Result<BoundService> {
-    let mut attempts = if requested_port == 0 {
-        AUTOMATIC_PORT_ATTEMPTS
-    } else {
-        1
-    };
+    bind_with_port_retry(configured_port, is_port_conflict, |requested_port| {
+        // Keep the TCP listeners open while reserving the same port for UDP.
+        let http = management::Listeners::bind(requested_port, management).map_err(|error| {
+            port_error_context(
+                format!("could not bind management TCP port {requested_port}"),
+                error,
+            )
+        })?;
+        let port = http.port();
+        let auxiliary = [
+            transport_options.ports.secondary,
+            transport_options.ports.mapped,
+        ];
+        if requested_port == 0 && auxiliary.contains(&Some(port)) {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("automatic primary port {port} conflicts with a configured auxiliary port"),
+            ));
+        }
+        let (interfaces, transport, transport_status) =
+            wire::Interfaces::bind(underlay.clone(), port, transport_options)?;
+        Ok(BoundService {
+            interfaces,
+            transport,
+            transport_status,
+            http,
+        })
+    })
+}
+
+fn bind_with_port_retry<T>(
+    configured_port: Option<u16>,
+    is_conflict: impl Fn(&io::Error) -> bool,
+    mut bind: impl FnMut(u16) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut requested_port = configured_port.unwrap_or(DEFAULT_PRIMARY_PORT);
+    let mut attempts = AUTOMATIC_PORT_ATTEMPTS;
     loop {
-        let result = (|| {
-            // Keep the TCP listeners open while reserving the same port for UDP.
-            let http =
-                management::Listeners::bind(requested_port, management).map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("could not bind management TCP port {requested_port}: {error}"),
-                    )
-                })?;
-            let port = http.port();
-            let auxiliary = [
-                transport_options.ports.secondary,
-                transport_options.ports.mapped,
-            ];
-            if requested_port == 0 && auxiliary.contains(&Some(port)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!(
-                        "automatic primary port {port} conflicts with a configured auxiliary port"
-                    ),
-                ));
+        match bind(requested_port) {
+            Err(error)
+                if configured_port.is_none()
+                    && requested_port == DEFAULT_PRIMARY_PORT
+                    && is_conflict(&error) =>
+            {
+                eprintln!("rusttier-one is selecting another primary port after: {error}");
+                requested_port = 0;
             }
-            let (interfaces, transport, transport_status) =
-                wire::Interfaces::bind(underlay.clone(), port, transport_options)?;
-            Ok(BoundService {
-                interfaces,
-                transport,
-                transport_status,
-                http,
-            })
-        })();
-        attempts -= 1;
-        match result {
-            Err(error) if attempts > 0 && error.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(error) if requested_port == 0 && attempts > 1 && is_conflict(&error) => {
+                attempts -= 1;
+            }
             result => return result,
         }
     }
@@ -154,6 +233,11 @@ pub(super) async fn run(
     #[cfg(any(windows, target_os = "macos"))]
     let taps = tap::TapStates::default();
     let underlay = wire::Underlay::new(live.underlay, taps.clone());
+    let configured_port = options.port.or(settings.primary_port);
+    #[cfg(windows)]
+    let use_fixed_default = !options.service;
+    #[cfg(not(windows))]
+    let use_fixed_default = true;
     let BoundService {
         interfaces,
         transport,
@@ -161,7 +245,7 @@ pub(super) async fn run(
         http,
     } = bind_service(
         underlay.clone(),
-        options.port.or(settings.primary_port).unwrap_or(9993),
+        configured_port.or(use_fixed_default.then_some(DEFAULT_PRIMARY_PORT)),
         live.transport.with_bonding(bonding_enabled),
         &management,
     )?;
@@ -399,5 +483,71 @@ async fn log_native_trace(mut events: tokio::sync::broadcast::Receiver<rusttier:
             Ok(_) | Err(RecvError::Lagged(_)) => {}
             Err(RecvError::Closed) => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod port_retry_tests {
+    use super::*;
+
+    fn win_bind_conflict() -> io::Error {
+        port_error_context(
+            "could not bind 192.0.2.1:49152 on test interface".into(),
+            mark_socket_bind_error(io::Error::from_raw_os_error(10013)),
+        )
+    }
+
+    #[test]
+    fn windows_conflict_on_ephemeral_candidate_retries() {
+        let mut requested = Vec::new();
+        let port = bind_with_port_retry(
+            None,
+            |error| is_port_conflict_on(error, true),
+            |port| {
+                requested.push(port);
+                match requested.len() {
+                    1 => Err(io::ErrorKind::AddrInUse.into()),
+                    2 => Err(win_bind_conflict()),
+                    _ => Ok(49153),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(port, 49153);
+        assert_eq!(requested, [9993, 0, 0]);
+    }
+
+    #[test]
+    fn windows_bind_retry_is_bounded_and_fixed_port_is_strict() {
+        for (configured, expected_attempts) in
+            [(None, 1 + AUTOMATIC_PORT_ATTEMPTS), (Some(9993), 1)]
+        {
+            let mut attempts = 0;
+            let err = bind_with_port_retry(
+                configured,
+                |error| is_port_conflict_on(error, true),
+                |_| {
+                    attempts += 1;
+                    Err::<(), _>(win_bind_conflict())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(attempts, expected_attempts);
+            assert!(err.to_string().contains("192.0.2.1:49152"));
+        }
+    }
+
+    #[test]
+    fn only_windows_bind_wsaeacces_is_a_conflict() {
+        let unrelated = port_error_context(
+            "interface option".into(),
+            io::Error::from_raw_os_error(10013),
+        );
+        assert!(!is_port_conflict_on(&unrelated, true));
+        assert!(!is_port_conflict_on(&win_bind_conflict(), false));
+        assert!(!is_port_conflict_on(
+            &mark_socket_bind_error(io::ErrorKind::PermissionDenied.into()),
+            true
+        ));
     }
 }

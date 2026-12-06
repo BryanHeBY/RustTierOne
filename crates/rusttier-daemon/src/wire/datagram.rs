@@ -114,7 +114,9 @@ pub(super) fn bind_socket(binding: &Binding, port: u16) -> io::Result<UdpSocket>
     }
     let index = NonZeroU32::new(binding.index).ok_or(io::ErrorKind::AddrNotAvailable)?;
     bind_egress(&socket, binding, index)?;
-    socket.bind(&addr.into())?;
+    socket
+        .bind(&addr.into())
+        .map_err(crate::session::mark_socket_bind_error)?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket.into())
 }

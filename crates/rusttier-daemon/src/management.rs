@@ -77,7 +77,7 @@ impl Listeners {
             Ok(listener) => (Some(listener), None),
             Err(error)
                 if listen_v6.ip().is_loopback()
-                    && !(automatic_port && error.kind() == io::ErrorKind::AddrInUse) =>
+                    && !(automatic_port && crate::session::is_port_conflict(&error)) =>
             {
                 let last_error =
                     (!ipv6_unavailable(&error)).then(|| format!("{listen_v6}: {error}"));
@@ -201,7 +201,9 @@ fn bind(address: SocketAddr) -> io::Result<TcpListener> {
     #[cfg(windows)]
     rusttier_windows::socket::reserve_exclusive_address(&socket)?;
     socket.set_nonblocking(true)?;
-    socket.bind(&address.into())?;
+    socket
+        .bind(&address.into())
+        .map_err(crate::session::mark_socket_bind_error)?;
     socket.listen(1024)?;
     TcpListener::from_std(socket.into())
 }
