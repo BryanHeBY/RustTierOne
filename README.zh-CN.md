@@ -44,6 +44,7 @@ sudo ./target/release/rusttier-cli -D "$RUSTTIER_STATE_DIR" listnetworks
 ## 功能与文档
 
 - **Linux 守护进程**支持双栈 overlay、TAP、托管路由、Moon 和 Planet、多链路 bonding、TCP 中继回退、路由器端口映射和控制器 SSO。可迁移已有的 ZeroTier One 客户端状态目录。开启 `allowDNS` 后，可通过 `systemd-resolved` 应用按接口的 split DNS。[运维与迁移指南](docs/daemon.md)
+- **OpenWrt 服务包**提供 24.10 的 IPK 和 25.12 的 APK，复用静态 musl 守护进程，由 procd 管理。[安装说明](docs/openwrt.md)
 - **Rust 与原生核心的分工**覆盖数据平面、协议控制消息和本地管理面。托管网络的成员授权与配置由外部控制器负责。[架构](docs/architecture.md)
 - **嵌入式 SDK**提供异步 `NodeRuntime` 和同步 `Node`。用 `FramePort` 收发二层帧，或用 `IpPort` 接入宿主已持有的 TUN，例如 MeowZ 的设备。C 和 C++ 应用可以使用 [C SDK](docs/embedding.md#c-sdk)。[嵌入指南](docs/embedding.md)
 - **Linux x86_64 与 ARM64** 跑原生 CI。SDK 保留 ARMv7、RISC-V 交叉编译路径，以及 Android SDK 和 QEMU/Bionic 验证。[交叉编译](docs/cross-compilation.md)

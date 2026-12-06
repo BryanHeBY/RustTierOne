@@ -56,6 +56,7 @@ For a private network, authorize the node address printed by `info` in the netwo
 | Guide | Covers |
 | --- | --- |
 | [Linux daemon and CLI](docs/daemon.md) | Configuration, CLI and HTTP API, routing, DNS, identity storage, and migration. |
+| [OpenWrt service](docs/openwrt.md) | Native IPK and APK packages, procd, and retained node state. |
 | [Windows client and SDK](docs/windows.md) | MSI, service, desktop tray, CLI, Wintun, and TAP. |
 | [Desktop app](docs/desktop.md) · [简体中文](docs/desktop.zh-CN.md) | Windows x64, Linux x64 and ARM64, and macOS ARM64. |
 | [Apple SDK and utun client](docs/apple.md) | macOS ARM64 foreground client and iOS device and Simulator SDK builds. |

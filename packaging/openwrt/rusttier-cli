@@ -1,0 +1,4 @@
+#!/bin/sh
+# Use the built-in CLI with the OpenWrt daemon's state directory.
+export RUSTTIER_HOME="${RUSTTIER_HOME:-/etc/rusttier-one}"
+exec /usr/bin/rusttier-one -q "$@"

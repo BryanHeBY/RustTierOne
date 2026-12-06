@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 GNU_LINUX_TARGETS = ("linux-x86_64-gnu", "linux-aarch64-gnu")
 MUSL_LINUX_TARGETS = ("linux-x86_64-musl", "linux-aarch64-musl")
 LINUX_TARGETS = (*GNU_LINUX_TARGETS, *MUSL_LINUX_TARGETS)
+OPENWRT_ARCHES = ("x86_64", "aarch64_generic", "aarch64_cortex-a53")
 PROGRAMS = ("rusttier-one", "rusttier-cli", "rusttier-idtool")
 SDK_LICENSES = ("LICENSE", "LICENSE-MPL.txt", "UPSTREAM.md")
 HEADER = "include/RustTierOne.h"
@@ -128,7 +129,13 @@ def collect(incoming, output, tag):
     if tag is not None and tag != f"v{version()}":
         raise ValueError(f"tag {tag} must match workspace version v{version()}")
     targets = {sdk_name(target): target for target in LIBRARIES}
-    expected = targets.keys() | {linux_name(target) for target in LINUX_TARGETS}
+    package_version = f"{version()}-r1"
+    openwrt = {
+        name
+        for arch in OPENWRT_ARCHES
+        for name in (f"rusttier-one_{package_version}_{arch}.ipk", f"rusttier-one-{package_version}-{arch}.apk")
+    }
+    expected = targets.keys() | {linux_name(target) for target in LINUX_TARGETS} | openwrt
     found = {}
     for path in incoming.rglob("*"):
         if path.is_file():
