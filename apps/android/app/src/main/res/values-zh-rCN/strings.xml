@@ -122,13 +122,15 @@
     <string name="moon_no_endpoints">未发布端点</string>
     <string name="moon_port">协议 / 端口</string>
     <string name="moon_endpoint_status">连通性</string>
+    <string name="moon_endpoint_action">操作</string>
+    <string name="moon_endpoint_speed_description">测速：%1$s，根节点 %2$s</string>
     <string name="moon_endpoint_row_description">%1$s，根节点 %2$s，%3$s</string>
     <string name="moon_endpoint_latency">延迟</string>
     <string name="moon_not_tested">未探测</string>
     <string name="moon_verified_short">已验证</string>
     <string name="moon_unverified_short">未验证</string>
     <string name="moon_tested_at">探测于 %1$s</string>
-    <string name="peer_speed_test">深度测速</string>
+    <string name="peer_speed_test">测速</string>
     <string name="peer_speed_current_path">测量当前到该对端的路径。</string>
     <string name="peer_speed_network">共享网络</string>
     <string name="peer_speed_duration">每个方向的设定时长</string>
@@ -144,6 +146,7 @@
     <string name="peer_speed_no_authorization">尚未验证对端在当前网络中的测速授权。</string>
     <string name="peer_speed_busy">测速正在进行，请稍后重试。</string>
     <string name="peer_speed_timeout">测速超时。</string>
+    <string name="peer_speed_measurement_unconfirmed">未能确认对端支持独立测速。请升级对端或重试。</string>
     <string name="peer_speed_failed">未能完成测速。</string>
     <string name="peer_speed_upload">上传</string>
     <string name="peer_speed_download">下载</string>
@@ -163,5 +166,5 @@
     <string name="moon_selection_fallback">优先端点不可达时，RustTier 会尝试其他路径。</string>
     <string name="moon_prefer_endpoint">优先使用此端点</string>
     <string name="moon_restore_automatic">恢复自动选择</string>
-    <string name="moon_speed_start">开始深度测速</string>
+    <string name="moon_speed_start">开始测速</string>
 </resources>

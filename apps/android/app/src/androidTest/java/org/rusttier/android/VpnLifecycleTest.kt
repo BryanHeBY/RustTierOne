@@ -13,6 +13,12 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.net.InetAddress
@@ -76,6 +82,50 @@ class VpnLifecycleTest {
         assertTrue(SpeedSupport.Moon.supports(moon = true))
         assertTrue(!SpeedSupport.Unconfirmed.supports(moon = false))
         assertTrue(!SpeedSupport.Checking.supports(moon = false))
+    }
+
+    @Test
+    fun compactMoonTableHasIndependentExactSpeedActions() = runBlocking<Unit> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val root = "aabbccddee"
+        val first = "tcp://first.example.net:9993"
+        val second = "tcp://second.example.net:9993"
+        val moon = MoonEntry("000000aabbccddee", name = "Moon", waiting = false, revision = 123L,
+            roots = listOf(MoonRoot(root, listOf(first, second))))
+        val activity = instrumentation.startActivitySync(
+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        ) as MainActivity
+        val automation = instrumentation.uiAutomation
+        var openedDetails: MoonEndpointRow? = null
+        try {
+            instrumentation.runOnMainSync {
+                activity.setContent {
+                    MaterialTheme {
+                        Box(Modifier.width(320.dp)) {
+                            MoonDetail(moon, null, null, ConnectionState(selectedProfiles = setOf("aabbccddee000001")),
+                                false, Modifier, openEndpoint = { openedDetails = it }, test = {}, remove = {}, prefer = {})
+                        }
+                    }
+                }
+            }
+            val header = context.getString(R.string.moon_endpoint_action)
+            val firstLabel = context.getString(R.string.moon_endpoint_speed_description, first, root)
+            val secondLabel = context.getString(R.string.moon_endpoint_speed_description, second, root)
+            val rowLabel = context.getString(R.string.moon_endpoint_row_description, first, root,
+                context.getString(R.string.moon_not_tested))
+            automation.waitForControl(header, clickable = false)
+            val row = Rect().also { automation.waitForControl(rowLabel).getBoundsInScreen(it) }
+            val firstButton = Rect().also { automation.waitForControl(firstLabel).getBoundsInScreen(it) }
+            assertTrue("Speed action must be a separate rightmost control", firstButton.left >= row.right)
+            assertTrue("Speed action must have a 48dp touch target",
+                firstButton.height() >= (48 * context.resources.displayMetrics.density).toInt() - 1)
+            automation.clickScrollableControl(secondLabel, header, "opening exact speed test")
+            automation.waitForControl(second, clickable = false)
+            assertNull("Speed action must not open endpoint details", openedDetails)
+        } finally {
+            instrumentation.runOnMainSync { activity.finish() }
+        }
     }
 
     @Test

@@ -122,13 +122,15 @@
     <string name="moon_no_endpoints">No endpoints published</string>
     <string name="moon_port">Protocol / port</string>
     <string name="moon_endpoint_status">Connectivity</string>
+    <string name="moon_endpoint_action">Action</string>
+    <string name="moon_endpoint_speed_description">Speed test: %1$s, root %2$s</string>
     <string name="moon_endpoint_row_description">%1$s, root %2$s, %3$s</string>
     <string name="moon_endpoint_latency">Latency</string>
     <string name="moon_not_tested">Not tested</string>
     <string name="moon_verified_short">Verified</string>
     <string name="moon_unverified_short">Unverified</string>
     <string name="moon_tested_at">Tested %1$s</string>
-    <string name="peer_speed_test">Deep speed test</string>
+    <string name="peer_speed_test">Speed test</string>
     <string name="peer_speed_current_path">Measures the current path to this peer.</string>
     <string name="peer_speed_network">Shared network</string>
     <string name="peer_speed_duration">Requested duration per direction</string>
@@ -144,6 +146,7 @@
     <string name="peer_speed_no_authorization">Speed-test authorization for this peer is unverified on this network.</string>
     <string name="peer_speed_busy">A speed test is active. Try again in a moment.</string>
     <string name="peer_speed_timeout">The test timed out.</string>
+    <string name="peer_speed_measurement_unconfirmed">Could not confirm that the peer supports independent measurements. Update the peer or try again.</string>
     <string name="peer_speed_failed">Could not complete the speed test.</string>
     <string name="peer_speed_upload">Upload</string>
     <string name="peer_speed_download">Download</string>
@@ -163,5 +166,5 @@
     <string name="moon_selection_fallback">If the preferred endpoint cannot be reached, RustTier tries other paths.</string>
     <string name="moon_prefer_endpoint">Prefer this endpoint</string>
     <string name="moon_restore_automatic">Restore automatic selection</string>
-    <string name="moon_speed_start">Start deep speed test</string>
+    <string name="moon_speed_start">Start speed test</string>
 </resources>

@@ -230,6 +230,7 @@ internal fun SpeedTestDialog(
                         "busy" -> R.string.peer_speed_busy
                         "timeout" -> R.string.peer_speed_timeout
                         "network-changed" -> R.string.moon_speed_network_changed
+                        "measurement-unconfirmed" -> R.string.peer_speed_measurement_unconfirmed
                         else -> R.string.peer_speed_failed
                     }
                     Text(stringResource(message), color = colors.error)

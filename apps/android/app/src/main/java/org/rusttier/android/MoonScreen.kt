@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -31,6 +32,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -235,7 +237,7 @@ private fun moonDetailColor(): Color = if (MaterialTheme.colorScheme.surface.lum
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MoonDetail(
+internal fun MoonDetail(
     moon: MoonEntry, endpoint: MoonEndpointRow?, probe: MoonProbeState?, connection: ConnectionState,
     busy: Boolean, modifier: Modifier, openEndpoint: (MoonEndpointRow) -> Unit, test: () -> Unit,
     remove: () -> Unit, prefer: (MoonEndpointRow?) -> Unit,
@@ -319,19 +321,14 @@ private fun MoonDetail(
                         OutlinedButton(onClick = test, enabled = canTest) {
                             Text(stringResource(R.string.moon_probe_test))
                         }
-                        Button(onClick = { choosingSpeedEndpoint = true }, enabled = hasEndpoints) {
-                            Text(stringResource(R.string.peer_speed_test))
-                        }
+                        MoonSpeedButton(onClick = { choosingSpeedEndpoint = true }, enabled = hasEndpoints)
                     }
                 } else {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = test, enabled = canTest) {
                             Text(stringResource(R.string.moon_test_endpoint))
                         }
-                        Button(onClick = { speedEndpoint = endpoint.selectionKey },
-                            enabled = verifiedRoot != null || rootSupport?.canAttempt(moon = true) == true) {
-                            Text(stringResource(R.string.peer_speed_test))
-                        }
+                        MoonSpeedButton(onClick = { speedEndpoint = endpoint.selectionKey }, enabled = sessionActive)
                         if (verifiedRoot == null && rootTargets.isNotEmpty()) {
                             OutlinedButton(onClick = { speedEndpoint = endpoint.selectionKey }) {
                                 Text(stringResource(R.string.peer_speed_support_check))
@@ -374,8 +371,21 @@ private fun MoonDetail(
                                 val latency = elapsed?.let { stringResource(R.string.latency, it) }
                                 val details = listOfNotNull(status, latency).joinToString(", ")
                                 val description = stringResource(R.string.moon_endpoint_row_description, row.url, root.id, details)
-                                EndpointTableRow("${row.protocol.uppercase()} ${row.port}", status, latency ?: "—",
-                                    tone, preferred = moon.preferred == row, description = description) { openEndpoint(row) }
+                                val speedDescription = stringResource(R.string.moon_endpoint_speed_description, row.url, root.id)
+                                EndpointTableRow(
+                                    "${row.protocol.uppercase()} ${row.port}", status, latency ?: "—",
+                                    tone, preferred = moon.preferred == row, description = description,
+                                    openDetails = { openEndpoint(row) },
+                                    speedAction = {
+                                        MoonSpeedButton(
+                                            onClick = { speedEndpoint = row.selectionKey },
+                                            enabled = sessionActive,
+                                            description = speedDescription,
+                                            modifier = Modifier.fillMaxWidth(),
+                                            compact = true,
+                                        )
+                                    },
+                                )
                             }
                         }
                     }
@@ -470,33 +480,68 @@ private fun MoonSpeedPicker(
 }
 
 @Composable
+private fun MoonSpeedButton(
+    onClick: () -> Unit, enabled: Boolean, description: String? = null,
+    modifier: Modifier = Modifier, compact: Boolean = false,
+) {
+    val colors = MaterialTheme.colorScheme
+    val accessible = if (description == null) modifier else modifier.semantics { contentDescription = description }
+    FilledTonalButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = accessible.heightIn(min = 48.dp),
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = colors.primaryContainer,
+            contentColor = colors.onPrimaryContainer,
+        ),
+        contentPadding = if (compact) PaddingValues(horizontal = 5.dp, vertical = 4.dp) else ButtonDefaults.ContentPadding,
+    ) {
+        Text(
+            stringResource(R.string.peer_speed_test),
+            style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
 private fun EndpointTableRow(
     port: String, status: String, latency: String, tone: StatusTone? = null,
-    preferred: Boolean = false, description: String? = null, click: (() -> Unit)? = null,
+    preferred: Boolean = false, description: String? = null, openDetails: (() -> Unit)? = null,
+    speedAction: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val style = MaterialTheme.typography.labelMedium
-    val modifier = if (click == null) Modifier.background(colors.surfaceContainerHigh) else {
-        Modifier.clickable(role = Role.Button, onClick = click).semantics {
+    val isHeading = openDetails == null
+    val background = if (isHeading) Modifier.background(colors.surfaceContainerHigh) else Modifier
+    val detail = if (openDetails == null) Modifier else {
+        Modifier.clickable(role = Role.Button, onClick = openDetails).semantics {
             description?.let { contentDescription = it }
         }
     }
-    Row(modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 10.dp),
+    Row(background.fillMaxWidth().padding(horizontal = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(port, textAlign = TextAlign.Center, style = style,
-                fontFamily = if (click == null) null else FontFamily.Monospace)
-            if (preferred) StatusBadge(stringResource(R.string.moon_selection_preferred), StatusTone.Moon)
+        Row(detail.weight(1f).heightIn(min = if (isHeading) 0.dp else 48.dp).padding(vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(port, textAlign = TextAlign.Center, style = style,
+                    fontFamily = if (isHeading) null else FontFamily.Monospace)
+                if (preferred) StatusBadge(stringResource(R.string.moon_selection_preferred), StatusTone.Moon)
+            }
+            Box(Modifier.weight(1.45f), contentAlignment = Alignment.Center) {
+                if (tone == null) Text(status, textAlign = TextAlign.Center, style = style)
+                else StatusBadge(status, tone)
+            }
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Text(latency, Modifier.weight(1f), textAlign = TextAlign.Center, style = style)
+                if (!isHeading) Icon(painterResource(R.drawable.ic_back_networks), contentDescription = null,
+                    modifier = Modifier.size(12.dp).rotate(180f), tint = colors.onSurfaceVariant)
+            }
         }
-        Box(Modifier.weight(1.45f), contentAlignment = Alignment.Center) {
-            if (tone == null) Text(status, textAlign = TextAlign.Center, style = style)
-            else StatusBadge(status, tone)
-        }
-        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-            Text(latency, Modifier.padding(horizontal = 12.dp), textAlign = TextAlign.Center, style = style)
-            if (click != null) Icon(painterResource(R.drawable.ic_back_networks), contentDescription = null,
-                modifier = Modifier.align(Alignment.CenterEnd).size(12.dp).rotate(180f), tint = colors.onSurfaceVariant)
+        Box(Modifier.width(76.dp), contentAlignment = Alignment.Center) {
+            if (speedAction != null) speedAction()
+            else Text(stringResource(R.string.moon_endpoint_action), textAlign = TextAlign.Center, style = style)
         }
     }
 }

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use rusttier::{
     MoonEndpoint, MoonSpeedTestTarget, MoonTcpStreams, MoonTransport, NodeHandle,
-    PeerSpeedTestError, PeerSpeedTestOptions, PeerSpeedTestPhase, PeerSpeedTestProgress,
-    PeerSpeedTestResult, PeerSpeedTestSupport,
+    PeerMeasurementMode, PeerMeasurementResult, PeerSpeedTestError, PeerSpeedTestOptions,
+    PeerSpeedTestPhase, PeerSpeedTestProgress, PeerSpeedTestSupport,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -66,7 +66,7 @@ async fn measure_moon(
     request: &MoonRequest,
     (root, network_id, options): (u64, u64, PeerSpeedTestOptions),
     progress: Option<mpsc::Sender<PeerSpeedTestProgress>>,
-) -> Result<(PeerSpeedTestResult, Option<SocketAddr>), PeerSpeedTestError> {
+) -> Result<(PeerMeasurementResult, Option<SocketAddr>), PeerSpeedTestError> {
     let invalid = |_| PeerSpeedTestError::InvalidOptions;
     let world = hex_id(&request.world, 16).map_err(invalid)?;
     let endpoint = request
@@ -134,13 +134,26 @@ async fn measure_moon(
     };
     let result = if let Some(tcp) = tcp {
         streams
-            .speed_test_moon_path_with_progress(node, target, Some(tcp), options, progress)
+            .measurement_moon_path(
+                node,
+                target,
+                Some(tcp),
+                options,
+                PeerMeasurementMode::Both,
+                progress,
+            )
             .await?
     } else {
         let path = rusttier::ResolvedMoonEndpoint::udp_on_socket(world, root, address, binding)
             .ok_or(PeerSpeedTestError::Unavailable)?;
-        node.moon_speed_test_with_progress(path, network_id, options, progress)
-            .await?
+        node.moon_measurement_with_progress(
+            path,
+            network_id,
+            options,
+            PeerMeasurementMode::Both,
+            progress,
+        )
+        .await?
     };
     Ok((result.measurement, Some(result.endpoint.address)))
 }
@@ -200,6 +213,7 @@ fn error_code(error: PeerSpeedTestError) -> &'static str {
         PeerSpeedTestError::Unauthorized => "unauthorized",
         PeerSpeedTestError::Busy => "busy",
         PeerSpeedTestError::Unavailable => "unavailable",
+        PeerSpeedTestError::MeasurementUnconfirmed => "measurement-unconfirmed",
         PeerSpeedTestError::Timeout => "timeout",
         PeerSpeedTestError::Cancelled => "cancelled",
         PeerSpeedTestError::Runtime(_) => "service",
@@ -208,17 +222,18 @@ fn error_code(error: PeerSpeedTestError) -> &'static str {
 
 fn encode_measurement(
     token: &str,
-    report: PeerSpeedTestResult,
+    report: PeerMeasurementResult,
     address: Option<SocketAddr>,
 ) -> Value {
     json!({
         "token": token,
-        "uploadMbps": report.upload.bits_per_second() / 1_000_000.0,
-        "downloadMbps": report.download.bits_per_second() / 1_000_000.0,
-        "uploadDurationMs": report.upload.duration.as_secs_f64() * 1000.0,
-        "downloadDurationMs": report.download.duration.as_secs_f64() * 1000.0,
+        "uploadMbps": report.upload.map(|direction| direction.bits_per_second() / 1_000_000.0),
+        "downloadMbps": report.download.map(|direction| direction.bits_per_second() / 1_000_000.0),
+        "uploadDurationMs": report.upload.map(|direction| direction.duration.as_secs_f64() * 1000.0),
+        "downloadDurationMs": report.download.map(|direction| direction.duration.as_secs_f64() * 1000.0),
         "limitMbps": f64::from(PeerSpeedTestOptions::default().max_bytes_per_second) * 8.0 / 1_000_000.0,
         "latencyMs": report.rtt.as_secs_f64() * 1000.0,
+        "jitterMs": report.jitter.map(|jitter| jitter.as_secs_f64() * 1000.0),
         "address": address.map(|address| address.to_string()),
     })
 }
@@ -262,10 +277,16 @@ pub(super) async fn run(
                         .map_err(error_code)
                 } else {
                     let (peer, network, options) = options;
-                    node.peer_speed_test_with_progress(peer, network, options, Some(progress))
-                        .await
-                        .map(|report| (report, None))
-                        .map_err(error_code)
+                    node.peer_measurement_with_progress(
+                        peer,
+                        network,
+                        options,
+                        PeerMeasurementMode::Both,
+                        Some(progress),
+                    )
+                    .await
+                    .map(|report| (report, None))
+                    .map_err(error_code)
                 }
             };
             tokio::pin!(measure);
@@ -373,12 +394,13 @@ mod tests {
             bytes_received: 1024,
             duration: Duration::from_micros(micros),
         };
-        let report = PeerSpeedTestResult {
+        let report = PeerMeasurementResult {
             peer_id: 1,
             network_id: 2,
             rtt: Duration::from_micros(375),
-            upload: direction(125_250),
-            download: direction(896_750),
+            jitter: None,
+            upload: Some(direction(125_250)),
+            download: Some(direction(896_750)),
         };
         let value = encode_measurement("test", report, None);
         assert_eq!(value["uploadDurationMs"].as_f64(), Some(125.25));
