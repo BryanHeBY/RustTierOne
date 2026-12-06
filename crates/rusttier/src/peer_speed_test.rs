@@ -18,6 +18,36 @@ pub(crate) type SupportReply = oneshot::Sender<Result<PeerSpeedTestSupport, Peer
 #[cfg(feature = "moon-endpoints")]
 pub(crate) type MoonReply = oneshot::Sender<Result<MoonSpeedTestResult, PeerSpeedTestError>>;
 
+/// Phase of a running, authenticated peer speed test.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerSpeedTestPhase {
+    /// Waiting for the transfer handshake.
+    Latency,
+    /// Measuring payload accepted by the local upload path.
+    Upload,
+    /// Measuring unique payload received by the local download path.
+    Download,
+}
+
+/// Bounded local progress telemetry; it does not change the wire protocol.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerSpeedTestProgress {
+    /// The current test phase.
+    pub phase: PeerSpeedTestPhase,
+    /// Actual elapsed time in this phase.
+    pub elapsed: Duration,
+    /// Local payload bits per second in the last measurement window.
+    pub bits_per_second: Option<f64>,
+    /// Handshake RTT, absent until measured.
+    pub rtt: Option<Duration>,
+    /// Most recent matched RTT under load in this direction, absent for legacy peers.
+    pub loaded_rtt: Option<Duration>,
+    /// Mean absolute change between consecutive authenticated idle RTT samples.
+    pub jitter: Option<Duration>,
+}
+
+pub(crate) type ProgressSender = Option<tokio::sync::mpsc::Sender<PeerSpeedTestProgress>>;
+
 pub(crate) enum Reply {
     Peer(PeerReply),
     #[cfg(feature = "moon-endpoints")]
@@ -68,6 +98,15 @@ impl Default for PeerSpeedTestOptions {
 }
 
 impl PeerSpeedTestOptions {
+    /// Set the duration and derive a payload budget at the selected rate.
+    /// Applications that want an independent byte cap can override it afterward.
+    pub fn with_duration_ms(mut self, duration_ms: u32) -> Self {
+        self.duration_ms = duration_ms;
+        let paced = u64::from(duration_ms) * u64::from(self.max_bytes_per_second) / 1_000;
+        self.max_bytes_per_direction = paced.clamp(1_024, 8 * 1_024 * 1_024) as u32;
+        self
+    }
+
     /// Check that a request fits the protocol's time, rate, and volume limits.
     pub fn validate(self) -> Result<Self, PeerSpeedTestError> {
         if (250..=10_000).contains(&self.duration_ms)

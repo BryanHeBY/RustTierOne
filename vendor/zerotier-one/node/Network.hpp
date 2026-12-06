@@ -297,6 +297,8 @@ class Network {
 
 	/** Visit a peer's controller-certified IPs while both network memberships are authorized. */
 	void visitPeerIps(const Peer& peer, void* user, ZT_RustTier_PeerIpFunction visitor);
+	/** Check membership without requiring an assigned address on private networks. */
+	bool peerHasNetworkCredentials(const Peer& peer);
 
 	/**
 	 * Do periodic cleanup and housekeeping tasks
@@ -408,6 +410,9 @@ class Network {
 	inline void peerRequestedCredentials(void* tPtr, const Address& to, const int64_t now)
 	{
 		Mutex::Lock _l(_lock);
+		if (! _permitsFrames()) {
+			return;
+		}
 		Membership& m = _membership(to);
 		const int64_t lastPushed = m.lastPushedCredentials();
 		if ((lastPushed < _lastConfigUpdate) || ((now - lastPushed) > ZT_PEER_CREDENTIALS_REQUEST_RATE_LIMIT)) {

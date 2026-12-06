@@ -47,7 +47,7 @@ pub(super) fn speed_test(
                 println!("Specify a shared authorized network with --network.")
             }
             Reply::Unauthorized => {
-                println!("Both peers need verified address credentials for the shared network.")
+                println!("Could not verify both peers' credentials on the selected network.")
             }
             Reply::Unavailable => {
                 println!("The selected path or speed test responder is unavailable.")
@@ -89,7 +89,7 @@ pub(super) fn speed_test_support(
                 Support::SharedNetworkRequired =>
                     "Specify a shared authorized network with --network.",
                 Support::Unauthorized =>
-                    "Both peers need verified address credentials for the shared network.",
+                    "Could not verify both peers' credentials on the selected network.",
                 Support::Busy => "The support check is busy.",
             }
         );

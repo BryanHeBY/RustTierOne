@@ -238,6 +238,8 @@ int main(void)
 	const uint64_t invalid_peer = UINT64_C(1) << 40;
 	assert(RT_Node_peerNetworkIps(host.node, &invalid_peer, 1, &peer_ips) == RT_ERROR_INVALID_ARGUMENT);
 	assert(peer_ips == NULL);
+	assert(RT_Node_requestPeerNetworkCredentials(host.node, invalid_peer, NETWORK) == RT_ERROR_INVALID_ARGUMENT);
+	assert(RT_Node_requestPeerNetworkCredentials(host.node, address, NETWORK) == RT_ERROR_NOT_FOUND);
 	uint8_t enabled = 0;
 	assert(RT_Node_getNetworkEnabled(host.node, NETWORK, &enabled) == RT_OK && enabled == 1);
 	assert(RT_Node_setNetworkEnabled(host.node, NETWORK, 2) == RT_ERROR_INVALID_ARGUMENT);

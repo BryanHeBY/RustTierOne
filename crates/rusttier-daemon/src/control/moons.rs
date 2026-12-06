@@ -52,53 +52,58 @@ pub(super) fn routes() -> Router<Control> {
 async fn speed_test(
     State(control): State<Control>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<rusttier_management_client::peer_speed_test::MoonSpeedTestRequest>,
-) -> Result {
-    use super::peer_speed_test::{limits, network_for_test, reply};
+) -> super::peer_speed_test::MeasurementResponse {
+    use super::peer_speed_test::{limits, network_for_test, reply, respond};
     use rusttier_management_client::peer_speed_test::{MoonSpeedTestEndpoint, PeerSpeedTestReply};
 
     let id = moon_id(&id)?;
-    let moon = current_moon(&control.node, id)
-        .await?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let service = control.moon_probe.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let choice = crate::moon_preferences::parse(MoonPreference {
-        root: request.root,
-        endpoint: request.endpoint,
+    respond(&headers, move |progress| async move {
+        let moon = current_moon(&control.node, id)
+            .await?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let service = control.moon_probe.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let choice = crate::moon_preferences::parse(MoonPreference {
+            root: request.root,
+            endpoint: request.endpoint,
+        })
+        .map_err(|error| super::ApiError::MoonProbe(error.to_string()))?;
+        if !service.has_candidate(&moon, &choice) {
+            return Err(super::ApiError::MoonProbe(
+                "endpoint is not configured for this Moon root".into(),
+            ));
+        }
+        let (root, endpoint) = choice;
+        let Some(network) =
+            network_for_test(&control.node, root, request.options.network_id.as_deref()).await?
+        else {
+            return Ok(PeerSpeedTestReply::SharedNetworkRequired);
+        };
+        let label = endpoint.to_string();
+        match service
+            .speed_test(
+                &control.node,
+                (id, root, endpoint),
+                request.address,
+                network,
+                limits(&request.options, progress.is_some()),
+                progress,
+            )
+            .await
+        {
+            Ok(result) => reply(
+                Ok(result.measurement),
+                Some(MoonSpeedTestEndpoint {
+                    moon_id: format!("{id:016x}"),
+                    endpoint: label,
+                    address: result.endpoint.address,
+                }),
+            ),
+            Err(error) => reply(Err(error), None),
+        }
     })
-    .map_err(|error| super::ApiError::MoonProbe(error.to_string()))?;
-    if !service.has_candidate(&moon, &choice) {
-        return Err(super::ApiError::MoonProbe(
-            "endpoint is not configured for this Moon root".into(),
-        ));
-    }
-    let (root, endpoint) = choice;
-    let Some(network) =
-        network_for_test(&control.node, root, request.options.network_id.as_deref()).await?
-    else {
-        return Ok(Json(json!(PeerSpeedTestReply::SharedNetworkRequired)));
-    };
-    let label = endpoint.to_string();
-    match service
-        .speed_test(
-            &control.node,
-            (id, root, endpoint),
-            request.address,
-            network,
-            limits(&request.options),
-        )
-        .await
-    {
-        Ok(result) => reply(
-            Ok(result.measurement),
-            Some(MoonSpeedTestEndpoint {
-                moon_id: format!("{id:016x}"),
-                endpoint: label,
-                address: result.endpoint.address,
-            }),
-        ),
-        Err(error) => reply(Err(error), None),
-    }
+    .await
 }
 
 #[cfg(feature = "moon-endpoints")]

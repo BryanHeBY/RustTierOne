@@ -93,6 +93,9 @@ class Node : public NetworkController::Sender {
 	ZT_VirtualNetworkConfig* networkConfig(uint64_t nwid) const;
 	ZT_VirtualNetworkList* networks() const;
 	void visitPeerIps(const uint64_t* peers, size_t count, void* user, ZT_RustTier_PeerIpFunction visitor) const;
+	bool peerHasNetworkCredentials(uint64_t peer, uint64_t network) const;
+	bool preparePeerSpeedTest(void* tPtr, uint64_t peer, uint64_t network);
+	bool requestPeerNetworkCredentials(void* tPtr, uint64_t peer, uint64_t network);
 	void freeQueryResult(void* qr);
 	int addLocalInterfaceAddress(const struct sockaddr_storage* addr);
 	void clearLocalInterfaceAddresses();

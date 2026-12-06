@@ -161,6 +161,43 @@ async fn control_authenticates_and_manages_native_membership() {
     );
     #[cfg(feature = "peer-speed-test")]
     {
+        use rusttier_management_client::peer_speed_test::{
+            PeerSpeedTestEvent, PeerSpeedTestReply, SPEED_TEST_STREAM_CONTENT_TYPE,
+        };
+        for token in [None, Some(TOKEN)] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/peer/123456789a/speed-test")
+                .header("content-type", "application/json")
+                .header("accept", SPEED_TEST_STREAM_CONTENT_TYPE);
+            if let Some(token) = token {
+                request = request.header("x-zt1-auth", token);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::from("{}")).unwrap())
+                .await
+                .unwrap();
+            if token.is_none() {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response.headers()["content-type"],
+                    SPEED_TEST_STREAM_CONTENT_TYPE
+                );
+                let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<PeerSpeedTestEvent>(&bytes).unwrap(),
+                    PeerSpeedTestEvent::Result {
+                        reply: PeerSpeedTestReply::SharedNetworkRequired
+                    }
+                );
+            }
+        }
+    }
+    #[cfg(feature = "peer-speed-test")]
+    {
         let path = "/peer/123456789a/speed-test/support";
         assert_eq!(
             call(&app, "POST", path, "{}").await,

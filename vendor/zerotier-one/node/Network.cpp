@@ -1683,6 +1683,23 @@ void Network::visitPeerIps(const Peer& peer, void* user, ZT_RustTier_PeerIpFunct
 	}
 }
 
+bool Network::peerHasNetworkCredentials(const Peer& peer)
+{
+	Mutex::Lock lock(_lock);
+	auto* member = _memberships.get(peer.address());
+	if (! _permitsFrames() || ! member || ! member->isAllowedOnNetwork(*_config, peer.identity())) {
+		return false;
+	}
+	if (! _config->isPublic()) {
+		return true;
+	}
+	// Public network forwarding admits any peer. Require a controller credential
+	// before using a publicly joinable network to authorize measurement traffic.
+	bool hasOwnedIp = false;
+	member->visitOwnedIps(*_config, [&](const InetAddress&) { hasOwnedIp = true; });
+	return hasOwnedIp;
+}
+
 void Network::clean()
 {
 	const int64_t now = RR->node->now();

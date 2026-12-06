@@ -1,5 +1,6 @@
 //! Parse configured Moon endpoints and resolve their hostnames off the node thread.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
@@ -119,6 +120,24 @@ impl MoonEndpoint {
     pub fn accepts_address(address: SocketAddr) -> bool {
         // SAFETY: The converted socket address is live for the synchronous query.
         unsafe { ffi::ZT_RustTier_isMoonEndpointAddress(&net::to_native(address)) != 0 }
+    }
+
+    /// Filter and deduplicate resolved addresses for bounded Moon diagnostics.
+    /// Return up to four usable addresses per IP family, in socket address order.
+    pub fn diagnostic_addresses(
+        addresses: impl IntoIterator<Item = SocketAddr>,
+    ) -> Vec<SocketAddr> {
+        let addresses: BTreeSet<_> = addresses
+            .into_iter()
+            .filter(|address| Self::accepts_address(*address))
+            .collect();
+        addresses
+            .iter()
+            .filter(|address| address.is_ipv4())
+            .take(4)
+            .chain(addresses.iter().filter(|address| address.is_ipv6()).take(4))
+            .copied()
+            .collect()
     }
 
     /// Return the configured physical transport.

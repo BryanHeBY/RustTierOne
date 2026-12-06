@@ -163,10 +163,12 @@ jobs:
       - name: Test authorized peer and exact Moon speed measurements
         if: matrix.arch == 'x64'
         run: |
-          python3 tests/linux-interop.py --peer-speed-test \
-            --rusttier-idtool target/debug/rusttier-idtool \
-            --private-controller "$RUNNER_TEMP/private-controller" \
-            --upstream "$RUNNER_TEMP/stock-zerotier/usr/sbin/zerotier-one"
+          for underlay in 4 6; do
+            python3 tests/linux-interop.py --peer-speed-test --underlay-family "$underlay" \
+              --rusttier-idtool target/debug/rusttier-idtool \
+              --private-controller "$RUNNER_TEMP/private-controller" \
+              --upstream "$RUNNER_TEMP/stock-zerotier/usr/sbin/zerotier-one"
+          done
       - name: Run upstream and RustTier native self-tests
         env:
           MAKEFLAGS: -j2

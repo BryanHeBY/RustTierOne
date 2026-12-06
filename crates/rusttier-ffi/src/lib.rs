@@ -32,7 +32,7 @@ use types::{
     RtResult, WRONG_THREAD, error_code, sized_field,
 };
 
-const ABI_VERSION: u32 = 0x0001_0007;
+const ABI_VERSION: u32 = 0x0001_0008;
 
 #[repr(C)]
 pub struct RtNodeConfig {
@@ -423,6 +423,26 @@ unsafe extern "C" fn RT_Node_peerNetworkIps(
             node.peer_network_ips(read_peer_ids(peers, count)?)
                 .map(RtPeerNetworkIpList::from)
                 .map_err(error_code)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Node_requestPeerNetworkCredentials(
+    node: *mut RtNode,
+    peer: u64,
+    network: u64,
+) -> RtResult {
+    if peer == 0 || peer >> 40 != 0 || network == 0 {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: The caller keeps the node live and calls from its owner thread.
+    unsafe {
+        call_node(node, |node| {
+            node.request_peer_network_credentials(peer, network)
+                .map_err(error_code)?
+                .then_some(())
+                .ok_or(NOT_FOUND)
         })
     }
 }

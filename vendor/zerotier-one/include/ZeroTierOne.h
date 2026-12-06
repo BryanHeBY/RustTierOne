@@ -2263,6 +2263,13 @@ ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryPeer(ZT_Node* node, uint64_t addr
 typedef void (*ZT_RustTier_PeerIpFunction)(void* user, uint64_t peer, uint64_t network, const struct sockaddr_storage* address);
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryPeerIps(ZT_Node* node, const uint64_t* peers, size_t count, void* user, ZT_RustTier_PeerIpFunction visitor);
 
+/** Check current shared-network credentials for an authenticated peer. */
+ZT_SDK_API int ZT_RustTier_peerHasNetworkCredentials(ZT_Node* node, uint64_t peer, uint64_t network);
+/** Refresh membership proofs for a known peer before a lightweight speed capability check. */
+ZT_SDK_API int ZT_RustTier_preparePeerSpeedTest(ZT_Node* node, void* thread, uint64_t peer, uint64_t network);
+/** Ask a known peer for signed credentials on one active local network. */
+ZT_SDK_API int ZT_RustTier_requestPeerNetworkCredentials(ZT_Node* node, void* thread, uint64_t peer, uint64_t network);
+
 /**
  * Get the status of a virtual network
  *

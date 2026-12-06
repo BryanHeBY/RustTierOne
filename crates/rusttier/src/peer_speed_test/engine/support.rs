@@ -7,6 +7,8 @@ use crate::peer_speed_test::{PeerSpeedTestSupport, SupportReply};
 
 const TIMEOUT: Duration = Duration::from_millis(1_200);
 const RETRY_AFTER: Duration = Duration::from_millis(350);
+const PROOF_TIMEOUT: Duration = Duration::from_secs(2);
+const PROOF_POLL: Duration = Duration::from_millis(100);
 const RESPONSE_INTERVAL: Duration = Duration::from_millis(40);
 const REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_PENDING: usize = 8;
@@ -23,6 +25,7 @@ struct Check {
     key: Key,
     expires: Instant,
     retry: Option<Instant>,
+    awaiting_proof: bool,
     reply: SupportReply,
 }
 
@@ -54,22 +57,30 @@ impl Checks {
             if self.pending.len() >= MAX_PENDING || !self.admit(now) {
                 return Err(PeerSpeedTestError::Busy);
             }
-            if !link.authorize(peer, network)? {
+            let authorized = link.authorize(peer, network)?;
+            let preparing = link.prepare_support(peer, network)?;
+            if !authorized && !preparing {
                 return Err(PeerSpeedTestError::Unauthorized);
             }
             let key = Key {
                 session: nonce()?,
                 network,
             };
-            send(link, peer, key, Message::CapabilityQuery)?;
-            Ok(key)
+            let (timeout, retry) = if authorized {
+                send(link, peer, key, Message::CapabilityQuery)?;
+                (TIMEOUT, RETRY_AFTER)
+            } else {
+                (PROOF_TIMEOUT, PROOF_POLL)
+            };
+            Ok((key, timeout, retry, !authorized))
         })();
         match key {
-            Ok(key) => self.pending.push(Check {
+            Ok((key, timeout, retry, awaiting_proof)) => self.pending.push(Check {
                 peer,
                 key,
-                expires: now + TIMEOUT,
-                retry: Some(now + RETRY_AFTER),
+                expires: now + timeout,
+                retry: Some(now + retry),
+                awaiting_proof,
                 reply,
             }),
             Err(error) => {
@@ -121,6 +132,7 @@ impl Checks {
         let Some(index) = self.pending.iter().position(|check| {
             check.peer == peer
                 && check.key == key
+                && !check.awaiting_proof
                 && now < check.expires
                 && !check.reply.is_closed()
         }) else {
@@ -144,15 +156,30 @@ impl Checks {
             }
             if now >= check.expires {
                 let check = self.pending.swap_remove(index);
-                let _ = check.reply.send(Ok(PeerSpeedTestSupport::Unconfirmed));
+                let result = if check.awaiting_proof {
+                    Err(PeerSpeedTestError::Unauthorized)
+                } else {
+                    Ok(PeerSpeedTestSupport::Unconfirmed)
+                };
+                let _ = check.reply.send(result);
                 continue;
             }
             if check.retry.is_some_and(|retry| now >= retry) {
                 check.retry = None;
-                if link
+                let authorized = link
                     .authorize(check.peer, check.key.network)
-                    .unwrap_or(false)
-                {
+                    .unwrap_or(false);
+                if check.awaiting_proof {
+                    let _ = link.prepare_support(check.peer, check.key.network);
+                    if authorized {
+                        check.awaiting_proof = false;
+                        check.expires = now + TIMEOUT;
+                        check.retry = Some(now + RETRY_AFTER);
+                    } else {
+                        check.retry = Some(now + PROOF_POLL);
+                    }
+                }
+                if authorized {
                     let _ = send(link, check.peer, check.key, Message::CapabilityQuery);
                 }
             }

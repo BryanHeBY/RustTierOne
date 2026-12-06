@@ -225,18 +225,20 @@ class FixtureController : public NetworkController {
 		if (!config.com.sign(signer)) {
 			std::abort();
 		}
-		const auto number = std::to_string(member.host);
-		config.staticIpCount = 2;
-		config.staticIps[0] = InetAddress(("172.28.5." + number + "/24").c_str());
-		config.staticIps[1] = InetAddress(("fd28:5::" + number + "/64").c_str());
-		auto &owned = config.certificatesOfOwnership[0];
-		owned = CertificateOfOwnership(private_network, config.timestamp, peer, 1);
-		owned.addThing(config.staticIps[0]);
-		owned.addThing(config.staticIps[1]);
-		if (!owned.sign(signer)) {
-			std::abort();
+		if (!std::filesystem::is_regular_file(home / "omit-private-ips")) {
+			const auto number = std::to_string(member.host);
+			config.staticIpCount = 2;
+			config.staticIps[0] = InetAddress(("172.28.5." + number + "/24").c_str());
+			config.staticIps[1] = InetAddress(("fd28:5::" + number + "/64").c_str());
+			auto &owned = config.certificatesOfOwnership[0];
+			owned = CertificateOfOwnership(private_network, config.timestamp, peer, 1);
+			owned.addThing(config.staticIps[0]);
+			owned.addThing(config.staticIps[1]);
+			if (!owned.sign(signer)) {
+				std::abort();
+			}
+			config.certificateOfOwnershipCount = 1;
 		}
-		config.certificateOfOwnershipCount = 1;
 		if (private_revision == 4 || private_revision == 6) {
 			for (const auto &[address, participant] : private_members) {
 				if (participant.host == 2) {

@@ -46,11 +46,15 @@ pub(super) enum Command {
     Peers(Reply<Vec<PeerInfo>>),
     Peer(u64, Reply<Option<PeerInfo>>),
     PeerNetworkIps(Vec<u64>, Reply<BTreeMap<u64, Vec<crate::PeerNetworkIp>>>),
+    RequestPeerNetworkCredentials(u64, u64, Reply<bool>),
+    #[cfg(feature = "peer-speed-test")]
+    PeerSpeedTestNetworks(Vec<u64>, Reply<BTreeMap<u64, Vec<u64>>>),
     #[cfg(feature = "peer-speed-test")]
     StartPeerSpeedTest {
         peer_id: u64,
         network_id: u64,
         options: crate::PeerSpeedTestOptions,
+        progress: crate::peer_speed_test::ProgressSender,
         reply: crate::peer_speed_test::PeerReply,
     },
     #[cfg(feature = "peer-speed-test")]
@@ -64,6 +68,7 @@ pub(super) enum Command {
         endpoint: crate::ResolvedMoonEndpoint,
         network_id: u64,
         options: crate::PeerSpeedTestOptions,
+        progress: crate::peer_speed_test::ProgressSender,
         reply: crate::peer_speed_test::MoonReply,
     },
     #[cfg(feature = "peer-speed-test")]
@@ -555,16 +560,45 @@ fn handle_command(
         Command::PeerNetworkIps(peers, reply) => {
             let _ = reply.send(node.peer_network_ips(&peers).map_err(Into::into));
         }
+        Command::RequestPeerNetworkCredentials(peer, network, reply) => {
+            let _ = reply.send(
+                node.request_peer_network_credentials(peer, network)
+                    .map_err(Into::into),
+            );
+        }
+        #[cfg(feature = "peer-speed-test")]
+        Command::PeerSpeedTestNetworks(peers, reply) => {
+            let result = node.networks().map(|networks| {
+                peers
+                    .into_iter()
+                    .map(|peer| {
+                        let shared = networks
+                            .iter()
+                            .map(|network| network.id)
+                            .filter(|network| node.peer_has_network_credentials(peer, *network))
+                            .collect();
+                        (peer, shared)
+                    })
+                    .collect()
+            });
+            let _ = reply.send(result.map_err(Into::into));
+        }
         #[cfg(feature = "peer-speed-test")]
         Command::StartPeerSpeedTest {
             peer_id,
             network_id,
             options,
+            progress,
             reply,
         } => {
-            state
-                .speed
-                .start(node, peer_id, network_id, options, reply, Instant::now());
+            state.speed.start(
+                node,
+                peer_id,
+                network_id,
+                options,
+                (reply, progress),
+                Instant::now(),
+            );
         }
         #[cfg(feature = "peer-speed-test")]
         Command::CheckPeerSpeedTestSupport {
@@ -581,11 +615,17 @@ fn handle_command(
             endpoint,
             network_id,
             options,
+            progress,
             reply,
         } => {
-            state
-                .speed
-                .start_moon(node, endpoint, network_id, options, reply, Instant::now());
+            state.speed.start_moon(
+                node,
+                endpoint,
+                network_id,
+                options,
+                (reply, progress),
+                Instant::now(),
+            );
         }
         #[cfg(feature = "peer-speed-test")]
         Command::SetPeerSpeedTestResponder(enabled, reply) => {

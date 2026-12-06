@@ -620,6 +620,48 @@ void Node::visitPeerIps(const uint64_t* peers, size_t count, void* user, ZT_Rust
 	}
 }
 
+bool Node::peerHasNetworkCredentials(uint64_t peer, uint64_t networkId) const
+{
+	const auto joined = network(networkId);
+	const auto known = RR->topology->getPeerNoCache(Address(peer));
+	return joined && known && joined->peerHasNetworkCredentials(*known);
+}
+
+bool Node::preparePeerSpeedTest(void* tPtr, uint64_t peer, uint64_t networkId)
+{
+	const auto joined = network(networkId);
+	const auto known = RR->topology->getPeerNoCache(Address(peer));
+	if (! joined || ! known || ! joined->permitsFrames()) {
+		return false;
+	}
+	const auto time = now();
+	if (joined->peerHasNetworkCredentials(*known)) {
+		joined->peerRequestedCredentials(tPtr, known->address(), time);
+		return true;
+	}
+	return requestPeerNetworkCredentials(tPtr, peer, networkId);
+}
+
+bool Node::requestPeerNetworkCredentials(void* tPtr, uint64_t peer, uint64_t networkId)
+{
+	const auto joined = network(networkId);
+	const auto known = RR->topology->getPeerNoCache(Address(peer));
+	if (! joined || ! known || ! joined->permitsFrames() || ! joined->config()->com) {
+		return false;
+	}
+	if (known->rateGateRequestCredentials(now())) {
+		// Use the existing credential request used by the normal frame path.
+		// This message carries the network ID and no local credentials.
+		Packet request(known->address(), RR->identity.address(), Packet::VERB_ERROR);
+		request.append(static_cast<uint8_t>(Packet::VERB_USER_MESSAGE));
+		request.append(static_cast<uint64_t>(0));
+		request.append(static_cast<uint8_t>(Packet::ERROR_NEED_MEMBERSHIP_CERTIFICATE));
+		request.append(networkId);
+		RR->sw->send(tPtr, request, true, 0, ZT_QOS_NO_FLOW);
+	}
+	return true;
+}
+
 ZT_PeerList* Node::peers() const
 {
 	std::vector<std::pair<Address, SharedPtr<Peer> > > peers(RR->topology->allPeers());
@@ -1797,6 +1839,45 @@ enum ZT_ResultCode ZT_RustTier_queryPeerIps(ZT_Node* node, const uint64_t* peers
 	}
 	catch (...) {
 		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
+int ZT_RustTier_peerHasNetworkCredentials(ZT_Node* node, uint64_t peer, uint64_t network)
+{
+	if (! node || ! peer || peer > 0xffffffffffULL || ! network) {
+		return 0;
+	}
+	try {
+		return reinterpret_cast<ZeroTier::Node*>(node)->peerHasNetworkCredentials(peer, network) ? 1 : 0;
+	}
+	catch (...) {
+		return 0;
+	}
+}
+
+int ZT_RustTier_preparePeerSpeedTest(ZT_Node* node, void* thread, uint64_t peer, uint64_t network)
+{
+	if (! node || ! peer || peer > 0xffffffffffULL || ! network) {
+		return 0;
+	}
+	try {
+		return reinterpret_cast<ZeroTier::Node*>(node)->preparePeerSpeedTest(thread, peer, network) ? 1 : 0;
+	}
+	catch (...) {
+		return 0;
+	}
+}
+
+int ZT_RustTier_requestPeerNetworkCredentials(ZT_Node* node, void* thread, uint64_t peer, uint64_t network)
+{
+	if (! node || ! peer || peer > 0xffffffffffULL || ! network) {
+		return 0;
+	}
+	try {
+		return reinterpret_cast<ZeroTier::Node*>(node)->requestPeerNetworkCredentials(thread, peer, network) ? 1 : 0;
+	}
+	catch (...) {
+		return 0;
 	}
 }
 

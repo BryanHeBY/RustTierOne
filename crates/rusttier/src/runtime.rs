@@ -320,10 +320,57 @@ impl NodeHandle {
             .await
     }
 
+    /// Request signed credentials for a known peer on one active local network.
+    /// A successful request does not imply the peer owns a controller-certified IP.
+    pub async fn request_peer_network_credentials(
+        &self,
+        peer: u64,
+        network: u64,
+    ) -> Result<bool, RuntimeError> {
+        self.request(|reply| Command::RequestPeerNetworkCredentials(peer, network, reply))
+            .await
+    }
+
+    /// List locally verified speed-test networks for the requested peers.
+    /// The peer still needs to confirm support before measurement traffic starts.
+    #[cfg(feature = "peer-speed-test")]
+    pub async fn peer_speed_test_networks(
+        &self,
+        peers: Vec<u64>,
+    ) -> Result<BTreeMap<u64, Vec<u64>>, RuntimeError> {
+        self.request(|reply| Command::PeerSpeedTestNetworks(peers, reply))
+            .await
+    }
+
+    /// Select the lowest shared network ID already verified for this peer.
+    /// With no verified membership, use the only locally authorized network
+    /// if one exists, so the test can request the peer's credentials.
+    #[cfg(feature = "peer-speed-test")]
+    pub async fn select_peer_speed_test_network(
+        &self,
+        peer: u64,
+    ) -> Result<Option<u64>, RuntimeError> {
+        let networks = self.peer_speed_test_networks(vec![peer]).await?;
+        if let Some(known) = networks
+            .get(&peer)
+            .and_then(|ids| ids.iter().copied().min())
+        {
+            return Ok(Some(known));
+        }
+        let networks = self.networks().await?;
+        let mut eligible = networks
+            .iter()
+            .filter(|network| network.status == crate::NetworkStatus::Ok);
+        let first = eligible.next();
+        Ok(first
+            .filter(|_| eligible.next().is_none())
+            .map(|network| network.id))
+    }
+
     /// Measure application throughput in both directions over the current peer path.
     ///
-    /// Both nodes need a current controller-signed address claim for the other on
-    /// the selected network. The native core may change routes during the test.
+    /// Both nodes must verify each other's credentials for the selected network.
+    /// The native core may change routes during the test.
     /// Dropping the returned future cancels the run.
     #[cfg(feature = "peer-speed-test")]
     pub async fn peer_speed_test(
@@ -332,16 +379,34 @@ impl NodeHandle {
         network_id: u64,
         options: crate::PeerSpeedTestOptions,
     ) -> Result<crate::PeerSpeedTestResult, crate::PeerSpeedTestError> {
+        self.peer_speed_test_with_progress(peer_id, network_id, options, None)
+            .await
+    }
+
+    /// Run the same test with optional best-effort local telemetry.
+    ///
+    /// A full channel drops progress samples without delaying network traffic.
+    #[cfg(feature = "peer-speed-test")]
+    pub async fn peer_speed_test_with_progress(
+        &self,
+        peer_id: u64,
+        network_id: u64,
+        options: crate::PeerSpeedTestOptions,
+        progress: Option<mpsc::Sender<crate::PeerSpeedTestProgress>>,
+    ) -> Result<crate::PeerSpeedTestResult, crate::PeerSpeedTestError> {
         if peer_id == self.id.as_u64() {
             return Err(crate::PeerSpeedTestError::InvalidOptions);
         }
         let options = options.validate()?;
+        self.ensure_speed_test_credentials(peer_id, network_id)
+            .await?;
         let (reply, result) = oneshot::channel();
         self.commands
             .send(Command::StartPeerSpeedTest {
                 peer_id,
                 network_id,
                 options,
+                progress,
                 reply,
             })
             .await
@@ -375,10 +440,33 @@ impl NodeHandle {
         result.await.map_err(|_| RuntimeError::Closed)?
     }
 
+    #[cfg(feature = "peer-speed-test")]
+    async fn ensure_speed_test_credentials(
+        &self,
+        peer: u64,
+        network: u64,
+    ) -> Result<(), crate::PeerSpeedTestError> {
+        let verified = || async {
+            Ok::<_, RuntimeError>(
+                self.peer_speed_test_networks(vec![peer])
+                    .await?
+                    .get(&peer)
+                    .is_some_and(|memberships| memberships.contains(&network)),
+            )
+        };
+        if !verified().await? {
+            self.peer_speed_test_support(peer, network).await?;
+            if !verified().await? {
+                return Err(crate::PeerSpeedTestError::Unauthorized);
+            }
+        }
+        Ok(())
+    }
+
     /// Measure both directions on a specific physical Moon address and transport.
     ///
     /// The endpoint must belong to a locally installed Moon root, and both nodes
-    /// need current controller-signed address claims on `network_id`. The test
+    /// need to verify each other's credentials on `network_id`. The test
     /// stays on its authenticated physical socket. Dropping the future cancels it.
     #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
     pub async fn moon_speed_test(
@@ -387,17 +475,35 @@ impl NodeHandle {
         network_id: u64,
         options: crate::PeerSpeedTestOptions,
     ) -> Result<crate::MoonSpeedTestResult, crate::PeerSpeedTestError> {
+        self.moon_speed_test_with_progress(endpoint, network_id, options, None)
+            .await
+    }
+
+    /// Run the same test with optional best-effort local telemetry.
+    ///
+    /// A full channel drops progress samples without delaying network traffic.
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    pub async fn moon_speed_test_with_progress(
+        &self,
+        endpoint: crate::ResolvedMoonEndpoint,
+        network_id: u64,
+        options: crate::PeerSpeedTestOptions,
+        progress: Option<mpsc::Sender<crate::PeerSpeedTestProgress>>,
+    ) -> Result<crate::MoonSpeedTestResult, crate::PeerSpeedTestError> {
         if endpoint.root == self.id.as_u64() || endpoint.world == 0 || endpoint.address.port() == 0
         {
             return Err(crate::PeerSpeedTestError::InvalidOptions);
         }
         let options = options.validate()?;
+        self.ensure_speed_test_credentials(endpoint.root, network_id)
+            .await?;
         let (reply, result) = oneshot::channel();
         self.commands
             .send(Command::StartMoonSpeedTest {
                 endpoint,
                 network_id,
                 options,
+                progress,
                 reply,
             })
             .await

@@ -82,4 +82,6 @@ Adaptive paths sample ECHO round trips on both active and idle links. Successful
 
 `per_max` uses decoding failures on authenticated packets. MAC failures still count in peer diagnostics. Background ping, update, and configuration-refresh timers read the same `lowBandwidthMode` option exposed through the C ABI.
 
+RustTier's peer credential queries check the active network and known peer before requesting a refresh. The refresh uses the core's existing, rate-limited membership request; it does not grant authorization or replace the credential verifier. The Rust host uses current verified membership when selecting a speed-test network and uses signed address ownership for public networks.
+
 See [LICENSE.txt](LICENSE.txt) for the upstream license boundary and [LICENSE-MPL.txt](LICENSE-MPL.txt) for the core. Files under `ext/` retain their original terms and notices.

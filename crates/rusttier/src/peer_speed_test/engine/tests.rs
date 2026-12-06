@@ -57,7 +57,26 @@ fn step(
     server: &mut Engine,
     server_wire: &mut TestLink,
 ) {
+    step_interop(now, client, client_wire, server, server_wire, false);
+}
+
+fn step_interop(
+    now: Instant,
+    client: &mut Engine,
+    client_wire: &mut TestLink,
+    server: &mut Engine,
+    server_wire: &mut TestLink,
+    legacy_peer: bool,
+) {
     for payload in std::mem::take(&mut client_wire.outgoing) {
+        if legacy_peer
+            && matches!(
+                message(&payload),
+                Message::LatencyProbe(_) | Message::OpenReversed(_)
+            )
+        {
+            continue; // Legacy v2 recognizes no optional RTT tags.
+        }
         if message(&payload) != Message::Upload(3) {
             server.receive_from(server_wire, CLIENT, Route::Peer, &payload, now);
         }
@@ -83,14 +102,22 @@ fn measures_two_directions_with_loss_duplicates_and_strict_volume_limits() {
     let mut server_wire = TestLink::new(CLIENT);
     let start = Instant::now();
     let (reply, mut result) = tokio::sync::oneshot::channel();
-    client.start(&mut client_wire, SERVER, NETWORK, options(), reply, start);
+    let (progress, mut samples) = tokio::sync::mpsc::channel(16);
+    client.start(
+        &mut client_wire,
+        SERVER,
+        NETWORK,
+        options(),
+        (reply, Some(progress)),
+        start,
+    );
 
     // Drop the initial Challenge response to check retransmission without amplification.
     let open = std::mem::take(&mut client_wire.outgoing).pop().unwrap();
     server.receive_from(&mut server_wire, CLIENT, Route::Peer, &open, start + TICK);
     assert!(matches!(
         message(&server_wire.outgoing.pop().unwrap()),
-        Message::Challenge(_)
+        Message::ChallengeReversed(_)
     ));
 
     for tick in 1..300 {
@@ -108,7 +135,7 @@ fn measures_two_directions_with_loss_duplicates_and_strict_volume_limits() {
     let result = result.try_recv().unwrap().unwrap();
     assert_eq!(result.peer_id, SERVER);
     assert_eq!(result.network_id, NETWORK);
-    assert!(result.rtt >= RETRY);
+    assert!(result.rtt >= PLAN_RETRY);
     assert_eq!(result.upload.bytes_sent, 10 * 1024);
     assert_eq!(result.upload.bytes_received, 9 * 1024);
     assert_eq!(result.download.bytes_sent, 10 * 1024);
@@ -117,6 +144,145 @@ fn measures_two_directions_with_loss_duplicates_and_strict_volume_limits() {
     assert_eq!(result.download.duration, Duration::from_millis(320));
     assert_eq!(result.download.bits_per_second(), 8_192.0 * 8.0 / 0.32);
     assert!(!server.active());
+
+    let samples: Vec<_> = std::iter::from_fn(|| samples.try_recv().ok()).collect();
+    assert_eq!(samples[0].phase, PeerSpeedTestPhase::Latency);
+    assert_eq!(samples[0].rtt, Some(result.rtt));
+    assert_eq!(samples[0].bits_per_second, None);
+    for phase in [PeerSpeedTestPhase::Upload, PeerSpeedTestPhase::Download] {
+        let observed: Vec<_> = samples
+            .iter()
+            .filter(|sample| sample.phase == phase)
+            .collect();
+        assert_eq!(observed[0].elapsed, Duration::ZERO);
+        assert_eq!(observed[0].bits_per_second, None);
+        assert!(
+            observed
+                .iter()
+                .skip(1)
+                .any(|sample| sample.bits_per_second.is_some_and(|rate| rate > 0.0))
+        );
+        let rates: Vec<_> = observed
+            .iter()
+            .filter(|sample| sample.bits_per_second.is_some())
+            .collect();
+        assert!(
+            rates
+                .windows(2)
+                .all(|pair| pair[0].elapsed < pair[1].elapsed)
+        );
+    }
+}
+
+#[test]
+fn optional_loaded_latency_is_measured_and_legacy_peer_still_completes() {
+    let mut reports = Vec::new();
+    for legacy_peer in [false, true] {
+        let mut client = Engine::default();
+        let mut server = Engine::default();
+        let mut cw = TestLink::new(SERVER);
+        let mut sw = TestLink::new(CLIENT);
+        let start = Instant::now();
+        let (reply, mut result) = tokio::sync::oneshot::channel();
+        let (progress, mut samples) = tokio::sync::mpsc::channel(64);
+        let load = PeerSpeedTestOptions {
+            max_bytes_per_second: 32 * 1024,
+            ..PeerSpeedTestOptions::default()
+        }
+        .with_duration_ms(1_500);
+        client.start(
+            &mut cw,
+            SERVER,
+            NETWORK,
+            load,
+            (reply, Some(progress)),
+            start,
+        );
+        // Lose the first proposal entirely. A modern peer still sees the second
+        // proposal before compatibility fallback; a legacy peer ignores both.
+        assert!(matches!(
+            message(&cw.outgoing.pop().unwrap()),
+            Message::OpenReversed(_)
+        ));
+        for tick in 1..600 {
+            step_interop(
+                start + TICK * tick,
+                &mut client,
+                &mut cw,
+                &mut server,
+                &mut sw,
+                legacy_peer,
+            );
+        }
+        let result = result.try_recv().unwrap().unwrap();
+        reports.push((result.upload, result.download));
+        let samples: Vec<_> = std::iter::from_fn(|| samples.try_recv().ok()).collect();
+        let mut phases: Vec<_> = samples.iter().map(|sample| sample.phase).collect();
+        phases.dedup();
+        use PeerSpeedTestPhase::{Download, Latency, Upload};
+        if legacy_peer {
+            assert_eq!(phases, [Latency, Upload, Download]);
+            assert!(samples.iter().all(|sample| sample.jitter.is_none()));
+        } else {
+            assert_eq!(phases, [Latency, Download, Upload]);
+            assert!(
+                samples
+                    .iter()
+                    .any(|sample| sample.phase == Latency && sample.jitter == Some(Duration::ZERO))
+            );
+        }
+        let active: Vec<_> = samples
+            .iter()
+            .filter(|sample| sample.bits_per_second.is_none() && sample.loaded_rtt.is_some())
+            .collect();
+        if legacy_peer {
+            assert!(active.is_empty());
+        } else {
+            for phase in [PeerSpeedTestPhase::Upload, PeerSpeedTestPhase::Download] {
+                assert!(
+                    active
+                        .iter()
+                        .any(|sample| sample.phase == phase && sample.loaded_rtt == Some(TICK))
+                );
+            }
+            assert!(active.len() <= 4);
+        }
+    }
+    assert_eq!(reports[0], reports[1]);
+}
+
+#[test]
+fn undrained_progress_does_not_stall_the_measurement() {
+    let mut client = Engine::default();
+    let mut server = Engine::default();
+    let mut cw = TestLink::new(SERVER);
+    let mut sw = TestLink::new(CLIENT);
+    let start = Instant::now();
+    let (reply, mut result) = tokio::sync::oneshot::channel();
+    let (progress, mut samples) = tokio::sync::mpsc::channel(1);
+    client.start(
+        &mut cw,
+        SERVER,
+        NETWORK,
+        options(),
+        (reply, Some(progress)),
+        start,
+    );
+    for tick in 1..200 {
+        step(
+            start + TICK * tick,
+            &mut client,
+            &mut cw,
+            &mut server,
+            &mut sw,
+        );
+    }
+    assert!(result.try_recv().unwrap().is_ok());
+    assert_eq!(
+        samples.try_recv().unwrap().phase,
+        PeerSpeedTestPhase::Latency
+    );
+    assert!(samples.try_recv().is_err());
 }
 
 #[test]
@@ -170,7 +336,14 @@ fn drops_an_abandoned_test_and_enforces_authorization_before_supported_download(
     let mut server_wire = TestLink::new(CLIENT);
     let start = Instant::now();
     let (reply, result) = tokio::sync::oneshot::channel();
-    client.start(&mut client_wire, SERVER, NETWORK, options(), reply, start);
+    client.start(
+        &mut client_wire,
+        SERVER,
+        NETWORK,
+        options(),
+        (reply, None),
+        start,
+    );
     for tick in 1..10 {
         step(
             start + TICK * tick,
@@ -200,7 +373,14 @@ fn drops_an_abandoned_test_and_enforces_authorization_before_supported_download(
 
     let start = start + TICK * 11 + COOLDOWN;
     let (reply, mut result) = tokio::sync::oneshot::channel();
-    client.start(&mut client_wire, SERVER, NETWORK, options(), reply, start);
+    client.start(
+        &mut client_wire,
+        SERVER,
+        NETWORK,
+        options(),
+        (reply, None),
+        start,
+    );
     let mut saw_download_request = false;
     for tick in 1..200 {
         if client_wire
@@ -327,7 +507,15 @@ fn moon_test_binds_only_authenticated_packets_from_the_selected_port_and_socket(
         let mut client = Engine::default();
         let mut wire = TestLink::new(SERVER);
         let (reply, _result) = tokio::sync::oneshot::channel();
-        client.start_moon(&mut wire, endpoint, NETWORK, options(), reply, start);
+        let (progress, mut samples) = tokio::sync::mpsc::channel(16);
+        client.start_moon(
+            &mut wire,
+            endpoint,
+            NETWORK,
+            options(),
+            (reply, Some(progress)),
+            start,
+        );
         let (key, _) = Message::decode(&wire.outgoing.pop().unwrap()).unwrap();
         assert!(matches!(
             wire.routes.pop(),
@@ -360,9 +548,13 @@ fn moon_test_binds_only_authenticated_packets_from_the_selected_port_and_socket(
         }
         client.tick(&mut wire, start + TICK);
         assert!(wire.outgoing.is_empty());
+        assert!(samples.try_recv().is_err());
 
         client.receive_direct(&mut wire, actual, &challenge, start + TICK * 2);
         client.tick(&mut wire, start + TICK * 2);
+        let ping = samples.try_recv().unwrap();
+        assert_eq!(ping.phase, PeerSpeedTestPhase::Latency);
+        assert_eq!(ping.rtt, Some(TICK * 2));
         assert_eq!(message(&wire.outgoing.pop().unwrap()), Message::Confirm(39));
         assert!(matches!(
             wire.routes.pop(),
@@ -383,10 +575,33 @@ fn moon_test_binds_only_authenticated_packets_from_the_selected_port_and_socket(
         assert!(wire.outgoing.is_empty());
         client.receive_direct(&mut wire, actual, &ready, start + TICK * 9);
         client.tick(&mut wire, start + TICK * 13);
+        let upload = samples.try_recv().unwrap();
+        assert_eq!(upload.phase, PeerSpeedTestPhase::Upload);
+        assert_eq!(upload.bits_per_second, None);
         assert_eq!(message(&wire.outgoing.pop().unwrap()), Message::Upload(0));
         assert!(
             matches!(wire.routes.pop(), Some(Route::Moon { socket: Some(bound), .. }) if bound == actual.socket)
         );
+        let now = start + TICK * 9 + FIRST_LATENCY_SAMPLE;
+        client.tick(&mut wire, now);
+        let probe = wire
+            .outgoing
+            .iter()
+            .find_map(|packet| match message(packet) {
+                Message::LatencyProbe(nonce) => Some(nonce),
+                _ => None,
+            })
+            .expect("upload probe");
+        while samples.try_recv().is_ok() {}
+        let pong = Message::LatencyReply(probe).encode(key, &pattern);
+        let wrong_nonce = Message::LatencyReply(probe ^ 1).encode(key, &pattern);
+        client.receive_direct(&mut wire, wrong_port, &pong, now + TICK);
+        client.receive_direct(&mut wire, actual, &wrong_nonce, now + TICK);
+        assert!(samples.try_recv().is_err());
+        client.receive_direct(&mut wire, actual, &pong, now + TICK * 2);
+        assert_eq!(samples.try_recv().unwrap().loaded_rtt, Some(TICK * 2));
+        client.receive_direct(&mut wire, actual, &pong, now + TICK * 3);
+        assert!(samples.try_recv().is_err());
     }
 }
 
@@ -430,6 +645,23 @@ fn moon_responder_reuses_the_challenged_route_for_every_reply() {
     responder.tick(&mut wire, start + TICK * 2);
     assert_eq!(message(&wire.outgoing.pop().unwrap()), Message::Ready);
     assert!(matches!(wire.routes.pop(), Some(Route::DirectReply(actual)) if actual == path));
+    // Two probes sent one second apart can arrive closer together if the path gets
+    // faster. The 150 ms reduction should not lose the second measurement.
+    let arrivals = [(300, 1, true), (350, 1, false), (1150, 2, true)];
+    for (ms, nonce, expect_reply) in arrivals {
+        let request = Message::LatencyProbe(nonce).encode(key, &pattern);
+        responder.receive_direct(&mut wire, path, &request, start + Duration::from_millis(ms));
+        if expect_reply {
+            let response = wire.outgoing.pop().unwrap();
+            assert_eq!(message(&response), Message::LatencyReply(nonce));
+            assert_eq!(response.len(), request.len());
+            assert!(
+                matches!(wire.routes.pop(), Some(Route::DirectReply(actual)) if actual == path)
+            );
+        } else {
+            assert!(wire.outgoing.is_empty());
+        }
+    }
 }
 
 #[test]
@@ -442,7 +674,14 @@ fn capability_checks_verify_identity_and_nonce_during_active_measurements() {
     let mut client_wire = TestLink::new(SERVER);
     let mut server_wire = TestLink::new(CLIENT);
     let (active, _measurement) = tokio::sync::oneshot::channel();
-    client.start(&mut client_wire, SERVER, NETWORK, options(), active, start);
+    client.start(
+        &mut client_wire,
+        SERVER,
+        NETWORK,
+        options(),
+        (active, None),
+        start,
+    );
     let (reply, mut support) = tokio::sync::oneshot::channel();
     client.check_support(&mut client_wire, SERVER, NETWORK, reply, start);
     let query = client_wire.outgoing.pop().unwrap();
@@ -582,4 +821,96 @@ fn capability_check_concurrency_has_a_fixed_bound() {
     ));
     assert_eq!(wire.outgoing.len(), checks.len());
     assert!(!client.active());
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn negotiated_idle_probe_requires_same_proven_path_and_stops_at_cancel() {
+    use crate::DirectUserMessagePath;
+    let start = Instant::now();
+    let path = DirectUserMessagePath {
+        origin: NodeId(CLIENT),
+        socket: 5,
+        remote: "192.0.2.10:59312".parse().unwrap(),
+    };
+    let wrong = DirectUserMessagePath { socket: 6, ..path };
+    let key = Key {
+        session: 17,
+        network: NETWORK,
+    };
+    let pattern = [0; PAYLOAD_BYTES];
+    let mut engine = Engine::default();
+    let mut link = TestLink::new(CLIENT);
+    let probe = Message::PrepProbe(23).encode(key, &pattern);
+    engine.receive_direct(
+        &mut link,
+        path,
+        &Message::OpenReversed(options()).encode(key, &pattern),
+        start,
+    );
+    let Message::ChallengeReversed(proof) = message(&link.outgoing.pop().unwrap()) else {
+        panic!("missing negotiated challenge")
+    };
+    engine.receive_direct(&mut link, path, &probe, start + TICK);
+    assert!(
+        link.outgoing.is_empty(),
+        "unconfirmed session must not echo"
+    );
+    engine.receive_direct(
+        &mut link,
+        path,
+        &Message::Confirm(proof).encode(key, &pattern),
+        start + TICK * 2,
+    );
+    engine.tick(&mut link, start + TICK * 2);
+    assert_eq!(message(&link.outgoing.pop().unwrap()), Message::Ready);
+    engine.receive_direct(&mut link, wrong, &probe, start + TICK * 3);
+    assert!(link.outgoing.is_empty(), "wrong path must not echo");
+    engine.receive_direct(&mut link, path, &probe, start + TICK * 3);
+    let response = link.outgoing.pop().unwrap();
+    assert_eq!(message(&response), Message::PrepReply(23));
+    assert_eq!(response.len(), probe.len());
+    assert!(matches!(link.routes.pop(), Some(Route::DirectReply(actual)) if actual == path));
+    engine.receive_direct(&mut link, path, &probe, start + TICK * 30);
+    assert!(
+        link.outgoing.is_empty(),
+        "same nonce cannot consume further echoes"
+    );
+    engine.receive_direct(
+        &mut link,
+        path,
+        &Message::Cancel.encode(key, &pattern),
+        start + TICK * 31,
+    );
+    assert!(!engine.active());
+    engine.receive_direct(
+        &mut link,
+        path,
+        &Message::PrepProbe(24).encode(key, &pattern),
+        start + TICK * 32,
+    );
+    assert!(link.outgoing.is_empty(), "cancelled sessions cannot echo");
+}
+
+#[test]
+fn idle_jitter_uses_only_valid_consecutive_round_trips() {
+    let start = Instant::now();
+    let mut prep = Prep::new(start);
+    prep.pending = Some((1, start));
+    assert_eq!(prep.observe(2, start + Duration::from_millis(8)), None);
+    assert_eq!(prep.observe(1, start + Duration::from_millis(15)), None);
+    prep.pending = Some((2, start + PREP_INTERVAL));
+    assert_eq!(
+        prep.observe(2, start + PREP_INTERVAL + Duration::from_millis(23)),
+        Some(Duration::from_millis(8))
+    );
+    prep.pending = Some((3, start + PREP_INTERVAL * 2));
+    assert_eq!(
+        prep.observe(3, start + PREP_INTERVAL * 2 + Duration::from_millis(19)),
+        Some(Duration::from_millis(6))
+    );
+    assert_eq!(
+        prep.observe(3, start + PREP_INTERVAL * 2 + Duration::from_millis(20)),
+        None
+    );
 }

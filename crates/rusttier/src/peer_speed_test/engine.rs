@@ -15,7 +15,8 @@ use crate::{Node, NodeId, RuntimeError, StateStore};
 use super::protocol::{Key, Message, PAYLOAD_BYTES, TYPE_ID, TrainReport, direction};
 use super::{
     PeerReply, PeerSpeedTestDirection, PeerSpeedTestError, PeerSpeedTestOptions,
-    PeerSpeedTestResult, Reply, SupportReply,
+    PeerSpeedTestPhase, PeerSpeedTestProgress, PeerSpeedTestResult, ProgressSender, Reply,
+    SupportReply,
 };
 
 use route::Route;
@@ -27,18 +28,33 @@ const COOLDOWN: Duration = Duration::from_secs(1);
 const CHECK_AUTHORIZATION: Duration = Duration::from_millis(100);
 const ADMISSION_INTERVAL: Duration = Duration::from_millis(40);
 const TICK: Duration = Duration::from_millis(10);
+const FIRST_LATENCY_SAMPLE: Duration = Duration::from_millis(250);
+const LATENCY_INTERVAL: Duration = Duration::from_secs(1);
+// Permit modest compression of receive intervals when path delay decreases.
+// Origins still emit at most one probe per second.
+const PLAN_RETRY: Duration = Duration::from_millis(175);
+const PLAN_FALLBACK: Duration = Duration::from_millis(350);
+const PREP_INTERVAL: Duration = Duration::from_millis(240);
+const PREP_BUDGET: Duration = Duration::from_millis(900);
+const PREP_COUNT: u32 = 3;
+const LATENCY_REPLY_INTERVAL: Duration = Duration::from_millis(800);
 
 pub(crate) trait Link {
     fn authorize(&mut self, peer: u64, network: u64) -> Result<bool, RuntimeError>;
+    fn prepare_support(&mut self, _peer: u64, _network: u64) -> Result<bool, RuntimeError> {
+        Ok(false)
+    }
     fn send(&mut self, peer: u64, route: Route, payload: &[u8]) -> Result<bool, RuntimeError>;
 }
 
 impl<S: StateStore> Link for Node<S> {
     fn authorize(&mut self, peer: u64, network: u64) -> Result<bool, RuntimeError> {
-        Ok(self
-            .peer_network_ips(&[peer])?
-            .get(&peer)
-            .is_some_and(|claims| claims.iter().any(|claim| claim.network_id == network)))
+        Ok(self.peer_has_network_credentials(peer, network))
+    }
+
+    fn prepare_support(&mut self, peer: u64, network: u64) -> Result<bool, RuntimeError> {
+        self.prepare_peer_speed_test(peer, network)
+            .map_err(Into::into)
     }
 
     fn send(&mut self, peer: u64, route: Route, payload: &[u8]) -> Result<bool, RuntimeError> {
@@ -128,7 +144,7 @@ impl Engine {
         peer: u64,
         network: u64,
         options: PeerSpeedTestOptions,
-        reply: PeerReply,
+        (reply, progress): (PeerReply, ProgressSender),
         now: Instant,
     ) {
         self.begin(
@@ -139,7 +155,7 @@ impl Engine {
                 route: Route::Peer,
             },
             options,
-            Reply::Peer(reply),
+            (Reply::Peer(reply), progress),
             now,
         );
     }
@@ -151,7 +167,7 @@ impl Engine {
         endpoint: crate::ResolvedMoonEndpoint,
         network: u64,
         options: PeerSpeedTestOptions,
-        reply: super::MoonReply,
+        (reply, progress): (super::MoonReply, ProgressSender),
         now: Instant,
     ) {
         self.begin(
@@ -162,7 +178,7 @@ impl Engine {
                 route: Route::moon(endpoint),
             },
             options,
-            Reply::Moon(reply),
+            (Reply::Moon(reply), progress),
             now,
         );
     }
@@ -176,7 +192,7 @@ impl Engine {
             route,
         }: Target,
         options: PeerSpeedTestOptions,
-        reply: Reply,
+        (reply, progress): (Reply, ProgressSender),
         now: Instant,
     ) {
         if reply.is_closed() {
@@ -198,13 +214,24 @@ impl Engine {
                 network,
             };
             let session = Session::new(peer, key, route, options, Stage::Opening, now)?;
-            session.send(link, Message::Open(options))?;
+            let message = if progress.is_some() {
+                Message::OpenReversed(options)
+            } else {
+                Message::Open(options)
+            };
+            session.send(link, message)?;
             Ok(session)
         })();
         match start {
             Ok(mut session) => {
-                session.retry = Some((Message::Open(options), now + RETRY));
+                session.proposed_plan = progress.is_some();
+                session.retry = Some(if session.proposed_plan {
+                    (Message::OpenReversed(options), now + PLAN_RETRY)
+                } else {
+                    (Message::Open(options), now + RETRY)
+                });
                 session.reply = Some(reply);
+                session.progress = progress.map(ProgressTap::new);
                 self.session = Some(session);
             }
             Err(error) => {
@@ -271,6 +298,9 @@ impl Engine {
                 #[cfg(feature = "moon-endpoints")]
                 if matches!(session.stage, Stage::Opening)
                     && matches!(message, Message::Challenge(proof) if proof != 0)
+                    || matches!(session.stage, Stage::Opening)
+                        && session.proposed_plan
+                        && matches!(message, Message::ChallengeReversed(proof) if proof != 0)
                 {
                     session.route.bind(source);
                 }
@@ -283,8 +313,10 @@ impl Engine {
             }
             return;
         }
-        let Message::Open(options) = message else {
-            return;
+        let (options, reversed) = match message {
+            Message::Open(options) => (options, false),
+            Message::OpenReversed(options) => (options, true),
+            _ => return,
         };
         if !self.respondent
             || !self.available(now)
@@ -299,11 +331,13 @@ impl Engine {
         let Ok(proof) = nonce() else {
             return;
         };
-        if let Ok(session) =
+        if let Ok(mut session) =
             Session::new(peer, key, source, options, Stage::Unconfirmed(proof), now)
-            && matches!(session.send(link, Message::Challenge(proof)), Ok(true))
         {
-            self.session = Some(session);
+            session.reversed = reversed;
+            if matches!(session.send(link, session.challenge(proof)), Ok(true)) {
+                self.session = Some(session);
+            }
         }
     }
 
@@ -385,6 +419,157 @@ enum Stage {
     SendDownload(SendTrain),
     ReceiveDownload(ReceiveTrain),
     WaitComplete,
+    Preparing(Prep),
+    WaitUploadStart,
+    AwaitUploadReady,
+    WaitReverseComplete,
+}
+
+struct Prep {
+    started: Instant,
+    next: Instant,
+    probes: u32,
+    pending: Option<(u64, Instant)>,
+    previous: Option<Duration>,
+    delta_sum: Duration,
+    deltas: u32,
+}
+
+impl Prep {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            next: now,
+            probes: 0,
+            pending: None,
+            previous: None,
+            delta_sum: Duration::ZERO,
+            deltas: 0,
+        }
+    }
+
+    fn observe(&mut self, reply: u64, now: Instant) -> Option<Duration> {
+        let (nonce, sent) = self.pending?;
+        if nonce != reply || now >= sent + PREP_INTERVAL {
+            return None;
+        }
+        self.pending = None;
+        let sample = now.saturating_duration_since(sent);
+        if let Some(previous) = self.previous.replace(sample) {
+            self.delta_sum += previous.abs_diff(sample);
+            self.deltas += 1;
+        }
+        self.delta_sum.checked_div(self.deltas)
+    }
+}
+
+struct ProgressTap {
+    sender: tokio::sync::mpsc::Sender<PeerSpeedTestProgress>,
+    phase: PeerSpeedTestPhase,
+    started: Option<Instant>,
+    last: Option<(Instant, u32)>,
+    probe_at: Option<Instant>,
+    pending_probe: Option<(u64, Instant, PeerSpeedTestPhase)>,
+    loaded_rtt: Option<Duration>,
+    jitter: Option<Duration>,
+}
+
+impl ProgressTap {
+    fn new(sender: tokio::sync::mpsc::Sender<PeerSpeedTestProgress>) -> Self {
+        Self {
+            sender,
+            phase: PeerSpeedTestPhase::Latency,
+            started: None,
+            last: None,
+            probe_at: None,
+            pending_probe: None,
+            loaded_rtt: None,
+            jitter: None,
+        }
+    }
+
+    fn ping(&self, rtt: Duration) {
+        let _ = self.sender.try_send(PeerSpeedTestProgress {
+            phase: PeerSpeedTestPhase::Latency,
+            elapsed: Duration::ZERO,
+            bits_per_second: None,
+            rtt: Some(rtt),
+            loaded_rtt: None,
+            jitter: self.jitter,
+        });
+    }
+
+    fn sample(&mut self, phase: PeerSpeedTestPhase, packets: u32, rtt: Duration, now: Instant) {
+        if self.phase != phase {
+            self.phase = phase;
+            self.started = Some(now);
+            self.last = Some((now, packets));
+            self.probe_at.get_or_insert(now + FIRST_LATENCY_SAMPLE);
+            self.pending_probe = None;
+            self.loaded_rtt = None;
+            let _ = self.sender.try_send(PeerSpeedTestProgress {
+                phase,
+                elapsed: Duration::ZERO,
+                bits_per_second: None,
+                rtt: Some(rtt),
+                loaded_rtt: None,
+                jitter: self.jitter,
+            });
+            return;
+        }
+        let (Some(started), Some((last, previous))) = (self.started, self.last) else {
+            return;
+        };
+        let span = now.saturating_duration_since(last);
+        if span < Duration::from_millis(125) {
+            return;
+        }
+        self.last = Some((now, packets));
+        let bits = f64::from(packets.saturating_sub(previous)) * (PAYLOAD_BYTES as f64) * 8.0;
+        let _ = self.sender.try_send(PeerSpeedTestProgress {
+            phase,
+            elapsed: now.saturating_duration_since(started),
+            bits_per_second: Some(bits / span.as_secs_f64()),
+            rtt: Some(rtt),
+            loaded_rtt: self.loaded_rtt,
+            jitter: self.jitter,
+        });
+    }
+
+    fn prepare_probe(&mut self, now: Instant) -> Option<u64> {
+        if now < self.probe_at? {
+            return None;
+        }
+        self.probe_at = Some(now + LATENCY_INTERVAL);
+        self.pending_probe = None;
+        let nonce = nonce().ok()?;
+        self.pending_probe = Some((nonce, now, self.phase));
+        Some(nonce)
+    }
+
+    fn lookup_reply(&mut self, reply: u64, rtt: Duration, now: Instant) {
+        let Some((nonce, sent, phase)) = self.pending_probe else {
+            return;
+        };
+        if nonce != reply
+            || phase != self.phase
+            || now.saturating_duration_since(sent) >= LATENCY_INTERVAL
+        {
+            return;
+        }
+        let Some(started) = self.started else { return };
+        self.pending_probe = None;
+        let loaded_rtt = now.saturating_duration_since(sent);
+        self.loaded_rtt = Some(loaded_rtt);
+        let _ = self.sender.try_send(PeerSpeedTestProgress {
+            phase,
+            elapsed: now.saturating_duration_since(started),
+            bits_per_second: None,
+            rtt: Some(rtt),
+            loaded_rtt: Some(loaded_rtt),
+            jitter: self.jitter,
+        });
+    }
 }
 
 struct Session {
@@ -401,6 +586,13 @@ struct Session {
     stage: Stage,
     reply: Option<Reply>,
     upload: Option<PeerSpeedTestDirection>,
+    download: Option<PeerSpeedTestDirection>,
+    proposed_plan: bool,
+    reversed: bool,
+    prep_nonces: [u64; PREP_COUNT as usize],
+    legacy_opened: Option<Instant>,
+    progress: Option<ProgressTap>,
+    last_latency_reply: Option<Instant>,
 }
 
 impl Session {
@@ -428,7 +620,22 @@ impl Session {
             stage,
             reply: None,
             upload: None,
+            download: None,
+            proposed_plan: false,
+            reversed: false,
+            prep_nonces: [0; PREP_COUNT as usize],
+            legacy_opened: None,
+            progress: None,
+            last_latency_reply: None,
         })
+    }
+
+    fn challenge(&self, nonce: u64) -> Message {
+        if self.reversed {
+            Message::ChallengeReversed(nonce)
+        } else {
+            Message::Challenge(nonce)
+        }
     }
 
     fn send(&self, link: &mut impl Link, message: Message) -> Result<bool, RuntimeError> {
@@ -446,6 +653,16 @@ impl Session {
     }
 
     fn advance(&mut self, stage: Stage, retry: Option<Message>, timeout: Duration, now: Instant) {
+        if let Some(progress) = &mut self.progress {
+            let phase = match stage {
+                Stage::SendUpload(_) => Some(PeerSpeedTestPhase::Upload),
+                Stage::ReceiveDownload(_) => Some(PeerSpeedTestPhase::Download),
+                _ => None,
+            };
+            if let Some(phase) = phase {
+                progress.sample(phase, 0, self.rtt, now);
+            }
+        }
         self.stage = stage;
         self.retry = retry.map(|message| (message, now));
         self.expiry = now + timeout;
@@ -471,11 +688,78 @@ impl Session {
         if now >= self.expiry || self.reply.as_ref().is_some_and(Reply::is_closed) {
             return Ok(Outcome::Active);
         }
+        // Route, nonce key, identity, and session were checked by receive_from.
+        // Optional probes neither extend the session deadline nor change a result.
+        match message {
+            Message::PrepProbe(probe)
+                if self.reversed
+                    && self.reply.is_none()
+                    && matches!(self.stage, Stage::WaitDownloadStart)
+                    && self.prep_nonces.contains(&0)
+                    && !self.prep_nonces.contains(&probe)
+                    && self
+                        .last_latency_reply
+                        .is_none_or(|last| now >= last + Duration::from_millis(180)) =>
+            {
+                self.check(link, now)?;
+                if let Some(slot) = self.prep_nonces.iter_mut().find(|nonce| **nonce == 0) {
+                    *slot = probe;
+                }
+                self.last_latency_reply = Some(now);
+                let _ = self.send(link, Message::PrepReply(probe));
+                return Ok(Outcome::Active);
+            }
+            Message::PrepReply(reply) => {
+                if let Stage::Preparing(prep) = &mut self.stage
+                    && now < prep.started + PREP_BUDGET
+                    && let Some(jitter) = prep.observe(reply, now)
+                    && let Some(progress) = &mut self.progress
+                {
+                    progress.jitter = Some(jitter);
+                    progress.ping(self.rtt);
+                }
+                return Ok(Outcome::Active);
+            }
+            Message::LatencyProbe(probe)
+                if self.reply.is_none()
+                    && matches!(self.stage, Stage::ReceiveUpload(_) | Stage::SendDownload(_))
+                    && self
+                        .last_latency_reply
+                        .is_none_or(|last| now >= last + LATENCY_REPLY_INTERVAL) =>
+            {
+                self.check(link, now)?;
+                self.last_latency_reply = Some(now);
+                let _ = self.send(link, Message::LatencyReply(probe));
+                return Ok(Outcome::Active);
+            }
+            Message::LatencyReply(reply)
+                if matches!(self.stage, Stage::SendUpload(_) | Stage::ReceiveDownload(_)) =>
+            {
+                if let Some(progress) = &mut self.progress {
+                    progress.lookup_reply(reply, self.rtt, now);
+                }
+                return Ok(Outcome::Active);
+            }
+            _ => {}
+        }
         let transfer_timeout = self.options.duration() + HANDSHAKE;
         match (&mut self.stage, message) {
-            (Stage::Opening, Message::Challenge(proof)) if proof != 0 => {
+            (Stage::Opening, Message::Challenge(proof) | Message::ChallengeReversed(proof))
+                if proof != 0
+                    && (!matches!(message, Message::ChallengeReversed(_))
+                        || self.proposed_plan) =>
+            {
+                self.reversed = matches!(message, Message::ChallengeReversed(_));
                 self.check(link, now)?;
-                self.rtt = now.saturating_duration_since(self.opened);
+                let opened = if self.reversed {
+                    self.opened
+                } else {
+                    self.legacy_opened.unwrap_or(self.opened)
+                };
+                self.rtt = now.saturating_duration_since(opened);
+                if let Some(progress) = &self.progress {
+                    progress.ping(self.rtt);
+                }
                 self.advance(
                     Stage::Confirming,
                     Some(Message::Confirm(proof)),
@@ -483,18 +767,24 @@ impl Session {
                     now,
                 );
             }
-            (Stage::Unconfirmed(proof), Message::Open(_)) if now >= self.opened + RETRY => {
+            (Stage::Unconfirmed(proof), Message::Open(_) | Message::OpenReversed(_))
+                if now >= self.opened + if self.reversed { PLAN_RETRY } else { RETRY } =>
+            {
                 // A repeated Open can recover one lost Challenge. Each such response
                 // is smaller than its request, and no response is sent from a timer.
                 let proof = *proof;
                 self.check(link, now)?;
                 self.opened = now;
-                self.send(link, Message::Challenge(proof))?;
+                self.send(link, self.challenge(proof))?;
             }
             (Stage::Unconfirmed(proof), Message::Confirm(answer)) if *proof == answer => {
                 self.check(link, now)?;
                 self.advance(
-                    Stage::ReceiveUpload(ReceiveTrain::new(self.options, now)),
+                    if self.reversed {
+                        Stage::WaitDownloadStart
+                    } else {
+                        Stage::ReceiveUpload(ReceiveTrain::new(self.options, now))
+                    },
                     Some(Message::Ready),
                     transfer_timeout,
                     now,
@@ -503,7 +793,11 @@ impl Session {
             (Stage::Confirming, Message::Ready) => {
                 self.check(link, now)?;
                 self.advance(
-                    Stage::SendUpload(SendTrain::new(now)),
+                    if self.reversed {
+                        Stage::Preparing(Prep::new(now))
+                    } else {
+                        Stage::SendUpload(SendTrain::new(now))
+                    },
                     None,
                     transfer_timeout,
                     now,
@@ -525,6 +819,12 @@ impl Session {
                 }
                 let upload = direction(*report, received);
                 self.check(link, now)?;
+                if let Some(download) = self.download {
+                    if !self.send(link, Message::Complete)? {
+                        return Err(PeerSpeedTestError::Timeout);
+                    }
+                    return Ok(Outcome::Completed(self.measurement(upload, download)));
+                }
                 self.upload = Some(upload);
                 self.advance(
                     Stage::ReceiveDownload(ReceiveTrain::new(self.options, now)),
@@ -535,6 +835,7 @@ impl Session {
             }
             (Stage::WaitDownloadStart, Message::StartDownload) => {
                 self.check(link, now)?;
+                self.last_latency_reply = None;
                 self.advance(
                     Stage::SendDownload(SendTrain::new(now)),
                     None,
@@ -542,10 +843,44 @@ impl Session {
                     now,
                 );
             }
-            (Stage::WaitComplete, Message::Complete) => return Ok(Outcome::RemoteCompleted),
+            (Stage::WaitUploadStart, Message::StartUpload) => {
+                self.check(link, now)?;
+                self.advance(
+                    Stage::ReceiveUpload(ReceiveTrain::new(self.options, now)),
+                    Some(Message::ReadyUpload),
+                    transfer_timeout,
+                    now,
+                );
+            }
+            (Stage::AwaitUploadReady, Message::ReadyUpload) => {
+                self.check(link, now)?;
+                self.advance(
+                    Stage::SendUpload(SendTrain::new(now)),
+                    None,
+                    transfer_timeout,
+                    now,
+                );
+            }
+            (Stage::WaitComplete | Stage::WaitReverseComplete, Message::Complete) => {
+                return Ok(Outcome::RemoteCompleted);
+            }
             _ => {}
         }
         Ok(Outcome::Active)
+    }
+
+    fn measurement(
+        &self,
+        upload: PeerSpeedTestDirection,
+        download: PeerSpeedTestDirection,
+    ) -> PeerSpeedTestResult {
+        PeerSpeedTestResult {
+            peer_id: self.peer,
+            network_id: self.key.network,
+            rtt: self.rtt,
+            upload,
+            download,
+        }
     }
 
     fn tick(&mut self, link: &mut impl Link, now: Instant) -> Result<Outcome, PeerSpeedTestError> {
@@ -567,8 +902,43 @@ impl Session {
         if let Some((message, retry)) = self.retry
             && now >= retry
         {
-            self.send(link, message)?;
-            self.retry = Some((message, now + RETRY));
+            if let Message::OpenReversed(options) = message {
+                let fallback = self.opened + PLAN_FALLBACK;
+                if now < fallback {
+                    self.send(link, message)?;
+                    self.retry = Some((Message::Open(options), fallback));
+                } else {
+                    self.legacy_opened = Some(now);
+                    self.send(link, Message::Open(options))?;
+                    self.retry = Some((Message::Open(options), now + RETRY));
+                }
+            } else {
+                if self.proposed_plan && matches!(message, Message::Open(_)) {
+                    self.legacy_opened.get_or_insert(now);
+                }
+                self.send(link, message)?;
+                self.retry = Some((message, now + RETRY));
+            }
+        }
+
+        if let Stage::Preparing(prep) = &mut self.stage {
+            if now >= prep.started + PREP_BUDGET
+                || (prep.probes == PREP_COUNT && (prep.pending.is_none() || now >= prep.next))
+            {
+                self.advance(
+                    Stage::ReceiveDownload(ReceiveTrain::new(self.options, now)),
+                    Some(Message::StartDownload),
+                    self.options.duration() + HANDSHAKE,
+                    now,
+                );
+            } else if prep.probes < PREP_COUNT && now >= prep.next {
+                let probe = nonce()?;
+                prep.probes += 1;
+                prep.next = now + PREP_INTERVAL;
+                prep.pending = Some((probe, now));
+                self.send(link, Message::PrepProbe(probe))?;
+            }
+            return Ok(Outcome::Active);
         }
 
         let peer = self.peer;
@@ -589,33 +959,73 @@ impl Session {
                         &Message::Download(sequence).encode(key, pattern),
                     )
                 })?
-                .map(|sent| (Stage::WaitComplete, Message::DownloadDone(sent))),
-            Stage::ReceiveUpload(train) => train
-                .result(now)
-                .map(|(_, received)| (Stage::WaitDownloadStart, Message::UploadReport(received))),
+                .map(|sent| {
+                    (
+                        if self.reversed {
+                            Stage::WaitUploadStart
+                        } else {
+                            Stage::WaitComplete
+                        },
+                        Message::DownloadDone(sent),
+                    )
+                }),
+            Stage::ReceiveUpload(train) => train.result(now).map(|(_, received)| {
+                (
+                    if self.reversed {
+                        Stage::WaitReverseComplete
+                    } else {
+                        Stage::WaitDownloadStart
+                    },
+                    Message::UploadReport(received),
+                )
+            }),
             Stage::ReceiveDownload(train) => {
                 if let Some((report, received)) = train.result(now) {
                     if report.sent == 0 {
                         return Err(PeerSpeedTestError::Timeout);
                     }
                     self.check(link, now)?;
-                    if !self.send(link, Message::Complete)? {
-                        return Err(PeerSpeedTestError::Timeout);
+                    let download = direction(report, received);
+                    if self.reversed {
+                        self.download = Some(download);
+                        Some((Stage::AwaitUploadReady, Message::StartUpload))
+                    } else {
+                        if !self.send(link, Message::Complete)? {
+                            return Err(PeerSpeedTestError::Timeout);
+                        }
+                        return Ok(Outcome::Completed(
+                            self.measurement(
+                                self.upload
+                                    .expect("legacy download follows acknowledged upload"),
+                                download,
+                            ),
+                        ));
                     }
-                    return Ok(Outcome::Completed(PeerSpeedTestResult {
-                        peer_id: self.peer,
-                        network_id: self.key.network,
-                        rtt: self.rtt,
-                        upload: self
-                            .upload
-                            .expect("download follows an acknowledged upload"),
-                        download: direction(report, received),
-                    }));
+                } else {
+                    None
                 }
-                None
             }
             _ => None,
         };
+        if let Some(progress) = &mut self.progress {
+            use PeerSpeedTestPhase::{Download, Upload};
+            match &self.stage {
+                Stage::SendUpload(train) => progress.sample(Upload, train.sent, self.rtt, now),
+                Stage::ReceiveDownload(train) => {
+                    progress.sample(Download, train.unique, self.rtt, now)
+                }
+                _ => {}
+            }
+        }
+        // Emit optional probes only while data is flowing, and after the paced payload.
+        if transition.is_none()
+            && matches!(self.stage, Stage::SendUpload(_) | Stage::ReceiveDownload(_))
+            && let Some(probe) = self.progress.as_mut().and_then(|p| p.prepare_probe(now))
+            && !matches!(self.send(link, Message::LatencyProbe(probe)), Ok(true))
+            && let Some(progress) = &mut self.progress
+        {
+            progress.pending_probe = None;
+        }
         if let Some((stage, message)) = transition {
             self.check(link, now)?;
             self.advance(stage, Some(message), HANDSHAKE, now);

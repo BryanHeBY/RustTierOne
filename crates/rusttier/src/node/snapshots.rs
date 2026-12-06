@@ -13,6 +13,12 @@ use crate::{NetworkConfig, PeerInfo, PeerNetworkIp, StateStore, net};
 use super::{Error, Node, NodeId, NodeStatus, TopologyStatus};
 
 impl<S: StateStore> Node<S> {
+    #[cfg(feature = "peer-speed-test")]
+    pub(crate) fn peer_has_network_credentials(&self, peer: u64, network: u64) -> bool {
+        // SAFETY: This synchronous query borrows the live node and retains no pointers.
+        unsafe { ffi::ZT_RustTier_peerHasNetworkCredentials(self.raw.as_ptr(), peer, network) != 0 }
+    }
+
     /// Report whether the native engine considers this node online.
     pub fn is_online(&self) -> bool {
         self.raw_status().online != 0

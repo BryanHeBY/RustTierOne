@@ -53,6 +53,15 @@ pub(super) enum Message {
     Cancel,
     CapabilityQuery,
     CapabilityReply { moon_endpoint: bool },
+    // Optional v2 extension; legacy decoders ignore these tags without affecting a test.
+    LatencyProbe(u64),
+    LatencyReply(u64),
+    OpenReversed(PeerSpeedTestOptions),
+    ChallengeReversed(u64),
+    StartUpload,
+    ReadyUpload,
+    PrepProbe(u64),
+    PrepReply(u64),
 }
 
 impl Message {
@@ -72,18 +81,32 @@ impl Message {
             Self::Cancel => (12, 0),
             Self::CapabilityQuery => (13, 1),
             Self::CapabilityReply { .. } => (14, 1),
+            Self::LatencyProbe(_) => (15, 8),
+            Self::LatencyReply(_) => (16, 8),
+            Self::OpenReversed(_) => (17, 12),
+            Self::ChallengeReversed(_) => (18, 8),
+            Self::StartUpload => (19, 0),
+            Self::ReadyUpload => (20, 0),
+            Self::PrepProbe(_) => (21, 8),
+            Self::PrepReply(_) => (22, 8),
         };
         let mut output = Vec::with_capacity(HEADER + len);
         output.extend([VERSION, tag]);
         output.extend(key.session.to_be_bytes());
         output.extend(key.network.to_be_bytes());
         match self {
-            Self::Open(options) => {
+            Self::Open(options) | Self::OpenReversed(options) => {
                 output.extend(options.duration_ms.to_be_bytes());
                 output.extend(options.max_bytes_per_second.to_be_bytes());
                 output.extend(options.max_bytes_per_direction.to_be_bytes());
             }
-            Self::Challenge(nonce) | Self::Confirm(nonce) => output.extend(nonce.to_be_bytes()),
+            Self::Challenge(nonce)
+            | Self::Confirm(nonce)
+            | Self::LatencyProbe(nonce)
+            | Self::ChallengeReversed(nonce)
+            | Self::PrepProbe(nonce)
+            | Self::PrepReply(nonce)
+            | Self::LatencyReply(nonce) => output.extend(nonce.to_be_bytes()),
             Self::Upload(sequence) | Self::Download(sequence) => {
                 output.extend(sequence.to_be_bytes());
                 output.extend(pattern);
@@ -95,7 +118,12 @@ impl Message {
             Self::UploadReport(count) => output.extend(count.to_be_bytes()),
             Self::CapabilityQuery => output.push(0),
             Self::CapabilityReply { moon_endpoint } => output.push(u8::from(moon_endpoint)),
-            Self::Ready | Self::StartDownload | Self::Complete | Self::Cancel => {}
+            Self::Ready
+            | Self::StartDownload
+            | Self::StartUpload
+            | Self::ReadyUpload
+            | Self::Complete
+            | Self::Cancel => {}
         }
         output
     }
@@ -119,15 +147,20 @@ impl Message {
             })
         };
         let message = match (payload[1], tail.len()) {
-            (1, 12) => Self::Open(
-                PeerSpeedTestOptions {
+            (1 | 17, 12) => {
+                let options = PeerSpeedTestOptions {
                     duration_ms: read_count()?,
                     max_bytes_per_second: u32::from_be_bytes(tail[4..8].try_into().ok()?),
                     max_bytes_per_direction: u32::from_be_bytes(tail[8..12].try_into().ok()?),
                 }
                 .validate()
-                .ok()?,
-            ),
+                .ok()?;
+                if payload[1] == 17 {
+                    Self::OpenReversed(options)
+                } else {
+                    Self::Open(options)
+                }
+            }
             (2, 8) => Self::Challenge(u64::from_be_bytes(tail.try_into().ok()?)),
             (3, 8) => Self::Confirm(u64::from_be_bytes(tail.try_into().ok()?)),
             (4, 0) => Self::Ready,
@@ -143,6 +176,21 @@ impl Message {
             (14, 1) => Self::CapabilityReply {
                 moon_endpoint: tail[0] & 1 == 1,
             },
+            (18, 8) => Self::ChallengeReversed(u64::from_be_bytes(tail.try_into().ok()?)),
+            (19, 0) => Self::StartUpload,
+            (20, 0) => Self::ReadyUpload,
+            (15 | 16 | 21 | 22, 8) => {
+                let nonce = u64::from_be_bytes(tail.try_into().ok()?);
+                if nonce == 0 {
+                    return None;
+                }
+                match payload[1] {
+                    15 => Self::LatencyProbe(nonce),
+                    16 => Self::LatencyReply(nonce),
+                    21 => Self::PrepProbe(nonce),
+                    _ => Self::PrepReply(nonce),
+                }
+            }
             _ => return None,
         };
         Some((key, message))

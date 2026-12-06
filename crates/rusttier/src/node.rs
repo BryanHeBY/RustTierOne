@@ -270,6 +270,42 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    #[cfg(feature = "peer-speed-test")]
+    pub(crate) fn prepare_peer_speed_test(
+        &mut self,
+        peer: u64,
+        network: u64,
+    ) -> Result<bool, Error> {
+        let mut prepared = false;
+        self.call(|node| {
+            // SAFETY: The live node is exclusively owned and the call retains no pointers.
+            prepared = unsafe {
+                ffi::ZT_RustTier_preparePeerSpeedTest(node, ptr::null_mut(), peer, network) != 0
+            };
+            ffi::ZT_RESULT_OK
+        })?;
+        Ok(prepared)
+    }
+
+    /// Ask a known peer for signed membership and address credentials on an active local network.
+    /// Read the asynchronous result with [Self::peer_network_ips].
+    pub fn request_peer_network_credentials(
+        &mut self,
+        peer: u64,
+        network: u64,
+    ) -> Result<bool, Error> {
+        let mut requested = false;
+        self.call(|node| {
+            // SAFETY: The live node is exclusively owned and the call retains no pointers.
+            requested = unsafe {
+                ffi::ZT_RustTier_requestPeerNetworkCredentials(node, ptr::null_mut(), peer, network)
+                    != 0
+            };
+            ffi::ZT_RESULT_OK
+        })?;
+        Ok(requested)
+    }
+
     /// Ask the controller of a joined network for fresh configuration.
     pub fn request_network_configuration(&mut self, network: u64) -> Result<(), Error> {
         self.call(|node| {

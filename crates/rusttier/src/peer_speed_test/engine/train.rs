@@ -68,6 +68,7 @@ impl SendTrain {
 
 pub(super) struct ReceiveTrain {
     received: Vec<bool>,
+    pub(super) unique: u32,
     started: Instant,
     finished: Option<(TrainReport, Instant)>,
 }
@@ -76,14 +77,18 @@ impl ReceiveTrain {
     pub(super) fn new(options: PeerSpeedTestOptions, now: Instant) -> Self {
         Self {
             received: vec![false; options.packet_limit() as usize],
+            unique: 0,
             started: now,
             finished: None,
         }
     }
 
     pub(super) fn receive(&mut self, sequence: u32) {
-        if let Some(packet) = self.received.get_mut(sequence as usize) {
+        if let Some(packet) = self.received.get_mut(sequence as usize)
+            && !*packet
+        {
             *packet = true;
+            self.unique += 1;
         }
     }
 

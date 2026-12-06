@@ -1,20 +1,34 @@
 //! Measure a peer's current ZeroTier path through the authenticated management API.
 
+use std::{convert::Infallible, future::Future};
+
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, header};
+use axum::response::{IntoResponse, Response};
+use tokio::sync::mpsc;
+
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::routing::post;
 use axum::{Json, Router};
 use rusttier::{
     NodeHandle, PeerSpeedTestDirection, PeerSpeedTestError, PeerSpeedTestOptions,
-    PeerSpeedTestResult, PeerSpeedTestSupport as SdkSupport,
+    PeerSpeedTestPhase, PeerSpeedTestProgress, PeerSpeedTestResult,
+    PeerSpeedTestSupport as SdkSupport,
 };
 use rusttier_management_client::peer_speed_test::{
-    MoonSpeedTestEndpoint, PeerSpeedTestReply, PeerSpeedTestReport, PeerSpeedTestRequest,
-    PeerSpeedTestSupport, PeerSpeedTestTransfer,
+    MoonSpeedTestEndpoint, PeerSpeedTestEvent, PeerSpeedTestPhase as WirePhase,
+    PeerSpeedTestProgress as WireProgress, PeerSpeedTestReply, PeerSpeedTestReport,
+    PeerSpeedTestRequest, PeerSpeedTestSupport, PeerSpeedTestTransfer,
+    SPEED_TEST_STREAM_CONTENT_TYPE,
 };
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Control, Result, hex_id, node_error};
+use super::{ApiError, Control, Result, hex_id, node_error};
+
+pub(super) type Progress = Option<mpsc::Sender<PeerSpeedTestProgress>>;
+pub(super) type Reply = std::result::Result<PeerSpeedTestReply, ApiError>;
+pub(super) type MeasurementResponse = std::result::Result<Response, ApiError>;
 
 pub(super) fn routes() -> Router<Control> {
     Router::new()
@@ -31,18 +45,120 @@ pub(super) fn routes() -> Router<Control> {
 async fn test_speed(
     State(control): State<Control>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<PeerSpeedTestRequest>,
-) -> Result {
+) -> MeasurementResponse {
     let id = hex_id(&id, 10)?;
-    let Some(network) = network_for_test(&control.node, id, request.network_id.as_deref()).await?
-    else {
-        return Ok(Json(json!(PeerSpeedTestReply::SharedNetworkRequired)));
-    };
-    let result = control
-        .node
-        .peer_speed_test(id, network, limits(&request))
-        .await;
-    reply(result, None)
+    respond(&headers, move |progress| async move {
+        let Some(network) =
+            network_for_test(&control.node, id, request.network_id.as_deref()).await?
+        else {
+            return Ok(PeerSpeedTestReply::SharedNetworkRequired);
+        };
+        let result = control
+            .node
+            .peer_speed_test_with_progress(
+                id,
+                network,
+                limits(&request, progress.is_some()),
+                progress,
+            )
+            .await;
+        reply(result, None)
+    })
+    .await
+}
+
+/// Offer progress without changing the legacy JSON shape or rerunning the test.
+pub(super) async fn respond<F>(
+    headers: &HeaderMap,
+    measure: impl FnOnce(Progress) -> F,
+) -> MeasurementResponse
+where
+    F: Future<Output = Reply> + Send + 'static,
+{
+    if headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        != Some(SPEED_TEST_STREAM_CONTENT_TYPE)
+    {
+        return Ok(Json(measure(None).await?).into_response());
+    }
+
+    let (progress, mut samples) = mpsc::channel(16);
+    let (frames, receive) = mpsc::channel(16);
+    let measurement = measure(Some(progress));
+    tokio::spawn(async move {
+        tokio::pin!(measurement);
+        let mut open = true;
+        let result = loop {
+            tokio::select! {
+                // Dropping the measurement releases its cancellation-aware SDK reply.
+                biased;
+                () = frames.closed() => return,
+                sample = samples.recv(), if open => {
+                    if let Some(sample) = sample {
+                        publish_sample(&frames, sample);
+                    } else {
+                        open = false;
+                    }
+                }
+                result = &mut measurement => break result,
+            }
+        };
+        // The measurement can send its last sample and return in the same poll.
+        // Drain at most the fixed-size sample queue before writing the terminal reply.
+        while let Ok(sample) = samples.try_recv() {
+            publish_sample(&frames, sample);
+        }
+        let terminal = match result {
+            Ok(reply) => PeerSpeedTestEvent::Result { reply },
+            Err(error) => PeerSpeedTestEvent::Error {
+                status: error.into_response().status().as_u16(),
+            },
+        };
+        if let Some(frame) = encode(&terminal) {
+            let _ = frames.send(frame).await;
+        }
+    });
+    let stream = futures_util::stream::unfold(receive, |mut receive| async {
+        let frame = receive.recv().await?;
+        Some((Ok::<_, Infallible>(frame), receive))
+    });
+    Ok((
+        [(header::CONTENT_TYPE, SPEED_TEST_STREAM_CONTENT_TYPE)],
+        Body::from_stream(stream),
+    )
+        .into_response())
+}
+
+fn publish_sample(frames: &mpsc::Sender<Bytes>, sample: PeerSpeedTestProgress) {
+    if let Some(frame) = encode(&PeerSpeedTestEvent::Progress {
+        sample: wire_progress(sample),
+    }) {
+        let _ = frames.try_send(frame);
+    }
+}
+
+fn encode(event: &PeerSpeedTestEvent) -> Option<Bytes> {
+    let mut bytes = serde_json::to_vec(event).ok()?;
+    bytes.push(b'\n');
+    Some(Bytes::from(bytes))
+}
+
+fn wire_progress(sample: PeerSpeedTestProgress) -> WireProgress {
+    WireProgress {
+        phase: match sample.phase {
+            PeerSpeedTestPhase::Latency => WirePhase::Latency,
+            PeerSpeedTestPhase::Upload => WirePhase::Upload,
+            PeerSpeedTestPhase::Download => WirePhase::Download,
+        },
+        elapsed_ms: sample.elapsed.as_secs_f64() * 1000.,
+        bits_per_second: sample.bits_per_second,
+        rtt_ms: sample.rtt.map(|rtt| rtt.as_secs_f64() * 1000.),
+        loaded_latency_ms: sample.loaded_rtt.map(|rtt| rtt.as_secs_f64() * 1000.),
+        jitter_ms: sample.jitter.map(|jitter| jitter.as_secs_f64() * 1000.),
+    }
 }
 
 #[derive(Deserialize)]
@@ -89,32 +205,32 @@ pub(super) async fn network_for_test(
     if let Some(network) = network {
         return hex_id(network, 16).map(Some);
     }
-    let networks = node
-        .peer_network_ips(vec![peer])
+    node.select_peer_speed_test_network(peer)
         .await
-        .map_err(node_error)?;
-    Ok(networks
-        .get(&peer)
-        .and_then(|entries| entries.iter().map(|entry| entry.network_id).min()))
+        .map_err(node_error)
 }
 
-pub(super) fn limits(request: &PeerSpeedTestRequest) -> PeerSpeedTestOptions {
+pub(super) fn limits(request: &PeerSpeedTestRequest, live: bool) -> PeerSpeedTestOptions {
     let defaults = PeerSpeedTestOptions::default();
-    PeerSpeedTestOptions {
-        duration_ms: request.duration_ms.unwrap_or(defaults.duration_ms),
+    let mut options = PeerSpeedTestOptions {
         max_bytes_per_second: request
             .max_bytes_per_second
             .unwrap_or(defaults.max_bytes_per_second),
-        max_bytes_per_direction: request
-            .max_bytes_per_direction
-            .unwrap_or(defaults.max_bytes_per_direction),
+        ..defaults
     }
+    .with_duration_ms(request.duration_ms.unwrap_or(defaults.duration_ms));
+    options.max_bytes_per_direction = request.max_bytes_per_direction.unwrap_or(if live {
+        options.max_bytes_per_direction
+    } else {
+        defaults.max_bytes_per_direction
+    });
+    options
 }
 
 pub(super) fn reply(
     result: std::result::Result<PeerSpeedTestResult, PeerSpeedTestError>,
     moon_endpoint: Option<MoonSpeedTestEndpoint>,
-) -> Result {
+) -> Reply {
     let result = match result {
         Ok(result) => PeerSpeedTestReply::Complete {
             report: PeerSpeedTestReport {
@@ -134,7 +250,7 @@ pub(super) fn reply(
         Err(PeerSpeedTestError::InvalidOptions) => PeerSpeedTestReply::InvalidOptions,
         Err(PeerSpeedTestError::Runtime(error)) => return Err(node_error(error).into()),
     };
-    Ok(Json(json!(result)))
+    Ok(result)
 }
 
 fn summarize(direction: PeerSpeedTestDirection) -> PeerSpeedTestTransfer {
@@ -143,5 +259,119 @@ fn summarize(direction: PeerSpeedTestDirection) -> PeerSpeedTestTransfer {
         bytes_sent: direction.bytes_sent,
         duration_ms: direction.duration.as_secs_f64() * 1000.,
         bits_per_second: direction.bits_per_second(),
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use std::future::pending;
+    use std::time::Duration;
+
+    use super::*;
+    use tokio::sync::oneshot;
+
+    fn streaming() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            header::HeaderValue::from_static(SPEED_TEST_STREAM_CONTENT_TYPE),
+        );
+        headers
+    }
+
+    #[test]
+    fn omitted_byte_budget_keeps_legacy_json_cap() {
+        let mut request = PeerSpeedTestRequest {
+            duration_ms: Some(8_000),
+            ..PeerSpeedTestRequest::default()
+        };
+        assert_eq!(limits(&request, false).max_bytes_per_direction, 1024 * 1024);
+        assert!(limits(&request, true).max_bytes_per_direction > 1024 * 1024);
+        request.max_bytes_per_direction = Some(2 * 1024 * 1024);
+        for live in [false, true] {
+            assert_eq!(
+                limits(&request, live).max_bytes_per_direction,
+                2 * 1024 * 1024
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn streams_real_samples_before_the_existing_reply() {
+        let response = respond(&streaming(), |progress| async move {
+            progress
+                .unwrap()
+                .send(PeerSpeedTestProgress {
+                    phase: PeerSpeedTestPhase::Upload,
+                    elapsed: Duration::from_millis(200),
+                    bits_per_second: Some(2304.),
+                    rtt: Some(Duration::from_millis(21)),
+                    loaded_rtt: None,
+                    jitter: Some(Duration::from_millis(2)),
+                })
+                .await
+                .unwrap();
+            Ok(PeerSpeedTestReply::Busy)
+        })
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            SPEED_TEST_STREAM_CONTENT_TYPE
+        );
+        let data = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let events: Vec<PeerSpeedTestEvent> = std::str::from_utf8(&data)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                PeerSpeedTestEvent::Progress {
+                    sample: WireProgress {
+                        phase: WirePhase::Upload,
+                        bits_per_second: Some(2304.),
+                        ..
+                    }
+                },
+                PeerSpeedTestEvent::Result {
+                    reply: PeerSpeedTestReply::Busy
+                },
+            ]
+        ));
+    }
+
+    #[tokio::test]
+    async fn disconnect_drops_measurement_without_waiting_for_completion() {
+        struct OnDrop(Option<oneshot::Sender<()>>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+        let (dropped, observed) = oneshot::channel();
+        let guard = OnDrop(Some(dropped));
+        let (start, running) = oneshot::channel();
+        let response = respond(&streaming(), |_| async move {
+            let _guard = guard;
+            let _ = start.send(());
+            pending().await
+        })
+        .await
+        .ok()
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(1), observed)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

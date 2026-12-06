@@ -146,6 +146,33 @@ unsafe extern "C" fn RT_Runtime_peerSpeedTestSupport(
     }
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Runtime_selectPeerSpeedTestNetwork(
+    handle: *const RtRuntime,
+    peer: u64,
+    output: *mut u64,
+) -> RtResult {
+    if output.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: The caller keeps the runtime live and supplies a writable output.
+    unsafe {
+        output.write(0);
+        with_runtime(handle, |host| {
+            if peer == 0 || peer >> 40 != 0 {
+                return Err(INVALID_ARGUMENT);
+            }
+            let network = host
+                .executor
+                .block_on(host.node.select_peer_speed_test_network(peer))
+                .map_err(runtime_status)?
+                .ok_or(NOT_FOUND)?;
+            output.write(network);
+            Ok(())
+        })
+    }
+}
+
 impl RtPeerSpeedTest {
     fn start(
         host: &RtRuntime,

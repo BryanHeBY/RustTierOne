@@ -2,6 +2,8 @@
 
 Use the `rusttier` crate to host a ZeroTier node in your own process. See [architecture](architecture.md) for the responsibilities of the Rust host and the native core.
 
+For the upstream core API and libzt, see [porting a ZeroTier host to RustTier](zerotier-compatibility.md).
+
 ## Node, transport, and state
 
 The `rusttier` crate provides a single-owner native node and an async `NodeRuntime`. The caller supplies a `WireTransport` and a state store. A `FramePort` delivers Ethernet frames and network configuration updates for a joined network.
@@ -38,11 +40,13 @@ ABI 1.6 exposes Moon path candidates through `RT_Node_replaceMoonEndpoints` and 
 
 Refresh candidate paths periodically with `RT_Node_refreshMoonEndpoint` or `RT_Runtime_refreshMoonEndpoint`. A preferred path takes priority while it has fresh authenticated direct replies, then automatic routing resumes. The candidate list is live state. The host stores its own preference and rebuilds the list when the active network, Moon definition or DNS answers change. When probing separately, use `RT_Runtime_probeMoonEndpointAtGeneration` with the generation the host used for DNS and connection setup. Rust hosts use `ResolvedMoonEndpoint::with_preference`, `NodeHandle::replace_moon_endpoints` and `NodeHandle::probe_moon_endpoint`.
 
-ABI 1.6 adds `RT_Runtime_startPeerSpeedTest` and `RT_Runtime_startMoonSpeedTest` on Android and Linux. Poll, cancel and free the returned handle. A peer test measures the current overlay route, which can include a relay. A Moon test binds both transfer directions to an exact physical endpoint and generation. Both sides need current controller-signed address credentials for the test's network. The reported duration is measured from the sender's pacing window start to its last submitted payload. Throughput counts the payload bytes received by the other node.
+ABI 1.6 adds `RT_Runtime_startPeerSpeedTest` and `RT_Runtime_startMoonSpeedTest` on Android and Linux. Poll, cancel and free the returned handle. A peer test measures the current overlay route, which can include a relay. A Moon test binds both transfer directions to an exact physical endpoint and generation. Both sides verify the other node's signed membership certificate on a private network or signed address ownership on a public network. The reported duration is measured from the sender's pacing window start to its last submitted payload. Throughput counts the payload bytes received by the other node.
 
 Tests use at most 2 MiB/s and 8 MiB per direction. Defaults are 512 KiB/s and 1 MiB per direction over two seconds. Freeing a test requests cancellation. Hosts can use `RT_Runtime_setPeerSpeedTestResponder` to disable inbound tests in their runtime. Async Rust hosts use `NodeHandle::peer_speed_test` under `peer-speed-test` and additionally enable `moon-endpoints` for `NodeHandle::moon_speed_test`.
 
 ABI 1.7 adds `RT_Runtime_peerSpeedTestSupport` for a bounded capability check before starting a test. The check exchanges only small authenticated messages. An unanswered query reports unconfirmed, and a confirmed Moon flag indicates protocol support independently of the reachability of any individual endpoint. Rust hosts use `NodeHandle::peer_speed_test_support`.
+
+ABI 1.8 adds `RT_Node_requestPeerNetworkCredentials` and `RT_Runtime_requestPeerNetworkCredentials`. Request a known peer's signed credentials on an active local network and read the results through the existing peer IP snapshot. The Node variant requires the host to continue driving packet I/O. `RT_Runtime_selectPeerSpeedTestNetwork` uses the same automatic network choice as the daemon. Rust exposes these operations through `NodeHandle::request_peer_network_credentials` and `NodeHandle::select_peer_speed_test_network`.
 
 | Target | Shared library | Release SDK architecture |
 | --- | --- | --- |

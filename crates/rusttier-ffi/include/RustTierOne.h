@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define RT_ABI_VERSION UINT32_C(0x00010007)
+#define RT_ABI_VERSION UINT32_C(0x00010008)
 #define RT_FIRST_MOON_STREAM_SOCKET INT64_C(4611686018427387904)
 
 typedef struct RT_Node RT_Node;
@@ -358,6 +358,11 @@ RT_API RT_ResultCode RT_CALL RT_Node_peers(RT_Node *node, RT_PeerList **out);
  * Request explicit 40-bit peer IDs. Zero peers returns an empty snapshot. */
 RT_API RT_ResultCode RT_CALL RT_Node_peerNetworkIps(RT_Node *node, const uint64_t *peers, size_t count,
 													RT_PeerNetworkIpList **out);
+/* ABI 1.8. Request signed credentials from a known peer on an active local
+ * network. RT_OK means the request was accepted. Drive the node and read
+ * RT_Node_peerNetworkIps for results. RT_ERROR_NOT_FOUND means no eligible
+ * peer or network was found. */
+RT_API RT_ResultCode RT_CALL RT_Node_requestPeerNetworkCredentials(RT_Node *node, uint64_t peer, uint64_t network);
 
 RT_API const RT_NodeStatus *RT_CALL RT_StatusSnapshot_view(const RT_StatusSnapshot *snapshot);
 RT_API void RT_CALL RT_StatusSnapshot_free(RT_StatusSnapshot *snapshot);
@@ -408,6 +413,10 @@ RT_API RT_ResultCode RT_CALL RT_Runtime_network(const RT_Runtime *runtime, uint6
 RT_API RT_ResultCode RT_CALL RT_Runtime_peers(const RT_Runtime *runtime, RT_PeerList **out);
 RT_API RT_ResultCode RT_CALL RT_Runtime_peerNetworkIps(const RT_Runtime *runtime, const uint64_t *peers, size_t count,
 													   RT_PeerNetworkIpList **out);
+/* ABI 1.8. Asynchronously request signed peer credentials. Read
+ * RT_Runtime_peerNetworkIps for the resulting controller-certified addresses. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_requestPeerNetworkCredentials(const RT_Runtime *runtime, uint64_t peer,
+																	  uint64_t network);
 /* ABI 1.4. Names are UTF-8, up to 128 bytes. An empty span clears the name.
  * The host persists these preferences and reapplies them after creating a runtime. */
 RT_API RT_ResultCode RT_CALL RT_Runtime_setDisplayName(const RT_Runtime *runtime, RT_Bytes name);
@@ -507,6 +516,11 @@ enum {
  * confirms protocol support. It carries no physical reachability result. */
 RT_API RT_ResultCode RT_CALL RT_Runtime_peerSpeedTestSupport(const RT_Runtime *runtime, uint64_t peer, uint64_t network,
 															 uint32_t *out);
+/* ABI 1.8. Select the lowest verified shared network ID or the only locally
+ * authorized network. RT_ERROR_NOT_FOUND means the caller must select a
+ * network explicitly. On failure, a supplied output is set to zero. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_selectPeerSpeedTestNetwork(const RT_Runtime *runtime, uint64_t peer,
+																   uint64_t *out);
 
 typedef struct RT_PeerSpeedTestOptions {
 	uint32_t duration_ms;			  /* Per direction, 250 through 10000. */

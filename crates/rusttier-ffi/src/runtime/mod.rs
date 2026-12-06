@@ -422,6 +422,27 @@ unsafe extern "C" fn RT_Runtime_peerNetworkIps(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Runtime_requestPeerNetworkCredentials(
+    handle: *const RtRuntime,
+    peer: u64,
+    network: u64,
+) -> RtResult {
+    if peer == 0 || peer >> 40 != 0 || network == 0 {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: The caller keeps the runtime handle live.
+    unsafe {
+        with_runtime(handle, |host| {
+            host.executor
+                .block_on(host.node.request_peer_network_credentials(peer, network))
+                .map_err(runtime_status)?
+                .then_some(())
+                .ok_or(NOT_FOUND)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn RT_Runtime_network(
     handle: *const RtRuntime,
     network: u64,

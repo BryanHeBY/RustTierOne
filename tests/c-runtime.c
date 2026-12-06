@@ -96,6 +96,13 @@ int main(void)
 	RT_PeerNetworkIpList_free(peer_ips);
 	assert(RT_Runtime_peerNetworkIps(runtime, NULL, 1, &peer_ips) == RT_ERROR_INVALID_ARGUMENT);
 	assert(peer_ips == NULL);
+	assert(RT_Runtime_requestPeerNetworkCredentials(runtime, 0, FIRST) == RT_ERROR_INVALID_ARGUMENT);
+	assert(RT_Runtime_requestPeerNetworkCredentials(runtime, SEED, FIRST) == RT_ERROR_NOT_FOUND);
+	uint64_t speed_network = 100;
+	assert(RT_Runtime_selectPeerSpeedTestNetwork(runtime, SEED, &speed_network) == RT_ERROR_NOT_FOUND);
+	assert(speed_network == 0);
+	assert(RT_Runtime_selectPeerSpeedTestNetwork(runtime, 0, &speed_network) == RT_ERROR_INVALID_ARGUMENT);
+	assert(RT_Runtime_selectPeerSpeedTestNetwork(runtime, SEED, NULL) == RT_ERROR_INVALID_ARGUMENT);
 	RT_PeerSpeedTest *speed = NULL;
 	const RT_PeerSpeedTestOptions invalid_limits = {.duration_ms = 1};
 	assert(RT_Runtime_startPeerSpeedTest(runtime, SEED, FIRST, &invalid_limits, &speed) == RT_ERROR_INVALID_ARGUMENT);
@@ -150,13 +157,6 @@ int main(void)
 	candidate.socket = RT_FIRST_MOON_STREAM_SOCKET;
 	assert(RT_Runtime_replaceMoonEndpoints(runtime, 1, &candidate, 1) == RT_ERROR_NOT_FOUND);
 	fd = udp_socket();
-	assert(RT_Runtime_updateUdp(runtime, fd, 2, NULL, 0) == RT_OK);
-	assert(close(fd) == 0);
-	assert(RT_Runtime_replaceMoonEndpoints(runtime, 1, NULL, 0) == RT_ERROR_STALE_GENERATION);
-	assert(RT_Runtime_replaceMoonEndpoints(runtime, 2, NULL, 0) == RT_OK);
-	RT_MoonProbe moon_probe;
-	assert(RT_Runtime_probeMoonEndpointAtGeneration(runtime, 1, SEED, SEED, &candidate.remote, -1, 10, &moon_probe) ==
-		   RT_ERROR_STALE_GENERATION);
 	const int flags = fcntl(fd, F_GETFL);
 	assert(flags >= 0 && (flags & O_NONBLOCK) == 0);
 	struct sockaddr_in bound = {0};
@@ -171,8 +171,15 @@ int main(void)
 	assert(fcntl(fd, F_GETFL) == flags);
 	assert(RT_Runtime_updateUdp(runtime, fd, 2, NULL, 1) == RT_ERROR_INVALID_ARGUMENT);
 	assert(fcntl(fd, F_GETFL) == flags);
-	int64_t stream = 0;
+	assert(RT_Runtime_updateUdp(runtime, fd, 2, NULL, 0) == RT_OK);
 	assert((fcntl(fd, F_GETFL) & O_NONBLOCK) != 0);
+	assert(close(fd) == 0);
+	assert(RT_Runtime_replaceMoonEndpoints(runtime, 1, NULL, 0) == RT_ERROR_STALE_GENERATION);
+	assert(RT_Runtime_replaceMoonEndpoints(runtime, 2, NULL, 0) == RT_OK);
+	RT_MoonProbe moon_probe;
+	assert(RT_Runtime_probeMoonEndpointAtGeneration(runtime, 1, SEED, SEED, &candidate.remote, -1, 10, &moon_probe) ==
+		   RT_ERROR_STALE_GENERATION);
+	int64_t stream = 0;
 	const RT_MoonSpeedTestTarget old_path = {
 		.generation = 1,
 		.world = SEED,
