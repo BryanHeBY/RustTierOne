@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define RT_ABI_VERSION UINT32_C(0x00010004)
+#define RT_ABI_VERSION UINT32_C(0x00010005)
 #define RT_FIRST_MOON_STREAM_SOCKET INT64_C(4611686018427387904)
 
 typedef struct RT_Node RT_Node;
@@ -25,6 +25,7 @@ typedef struct RT_StatusSnapshot RT_StatusSnapshot;
 typedef struct RT_NetworkSnapshot RT_NetworkSnapshot;
 typedef struct RT_NetworkList RT_NetworkList;
 typedef struct RT_PeerList RT_PeerList;
+typedef struct RT_PeerNetworkIpList RT_PeerNetworkIpList;
 
 typedef int32_t RT_ResultCode;
 enum {
@@ -196,6 +197,12 @@ typedef struct RT_PeerInfo {
 	size_t path_count;
 } RT_PeerInfo;
 
+typedef struct RT_PeerNetworkIp {
+	uint64_t peer;
+	uint64_t network;
+	RT_Endpoint address; /* Network IP address with port zero. */
+} RT_PeerNetworkIp;
+
 enum {
 	RT_NODE_ENCRYPTED_HELLO = 1u << 0,
 	RT_NODE_LOW_BANDWIDTH = 1u << 1,
@@ -328,6 +335,10 @@ RT_API RT_ResultCode RT_CALL RT_Node_status(RT_Node *node, RT_StatusSnapshot **o
 RT_API RT_ResultCode RT_CALL RT_Node_networkConfig(RT_Node *node, uint64_t network, RT_NetworkSnapshot **out);
 RT_API RT_ResultCode RT_CALL RT_Node_networks(RT_Node *node, RT_NetworkList **out);
 RT_API RT_ResultCode RT_CALL RT_Node_peers(RT_Node *node, RT_PeerList **out);
+/* ABI 1.5. Query controller-certified IP ownership on authorized networks.
+ * Request explicit 40-bit peer IDs. Zero peers returns an empty snapshot. */
+RT_API RT_ResultCode RT_CALL RT_Node_peerNetworkIps(RT_Node *node, const uint64_t *peers, size_t count,
+													RT_PeerNetworkIpList **out);
 
 RT_API const RT_NodeStatus *RT_CALL RT_StatusSnapshot_view(const RT_StatusSnapshot *snapshot);
 RT_API void RT_CALL RT_StatusSnapshot_free(RT_StatusSnapshot *snapshot);
@@ -339,6 +350,9 @@ RT_API void RT_CALL RT_NetworkList_free(RT_NetworkList *list);
 RT_API size_t RT_CALL RT_PeerList_count(const RT_PeerList *list);
 RT_API const RT_PeerInfo *RT_CALL RT_PeerList_at(const RT_PeerList *list, size_t index);
 RT_API void RT_CALL RT_PeerList_free(RT_PeerList *list);
+RT_API size_t RT_CALL RT_PeerNetworkIpList_count(const RT_PeerNetworkIpList *list);
+RT_API const RT_PeerNetworkIp *RT_CALL RT_PeerNetworkIpList_at(const RT_PeerNetworkIpList *list, size_t index);
+RT_API void RT_CALL RT_PeerNetworkIpList_free(RT_PeerNetworkIpList *list);
 
 #if defined(__linux__) || defined(__ANDROID__)
 typedef struct RT_Runtime RT_Runtime;
@@ -370,6 +384,8 @@ RT_API RT_ResultCode RT_CALL RT_Runtime_requestNetworkConfiguration(const RT_Run
 RT_API RT_ResultCode RT_CALL RT_Runtime_status(const RT_Runtime *runtime, RT_StatusSnapshot **out);
 RT_API RT_ResultCode RT_CALL RT_Runtime_network(const RT_Runtime *runtime, uint64_t network, RT_NetworkSnapshot **out);
 RT_API RT_ResultCode RT_CALL RT_Runtime_peers(const RT_Runtime *runtime, RT_PeerList **out);
+RT_API RT_ResultCode RT_CALL RT_Runtime_peerNetworkIps(const RT_Runtime *runtime, const uint64_t *peers, size_t count,
+													   RT_PeerNetworkIpList **out);
 /* ABI 1.4. Names are UTF-8, up to 128 bytes. An empty span clears the name.
  * The host persists these preferences and reapplies them after creating a runtime. */
 RT_API RT_ResultCode RT_CALL RT_Runtime_setDisplayName(const RT_Runtime *runtime, RT_Bytes name);

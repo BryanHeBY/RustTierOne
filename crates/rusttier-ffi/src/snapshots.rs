@@ -1,8 +1,10 @@
 //! Own ABI snapshots and present immutable C views with stable backing storage.
 
+use std::collections::BTreeMap;
+
 use rusttier::{
     AddressPrefix, MulticastSubscription, NetworkConfig, NetworkStatus, NodeStatus, PeerInfo,
-    PeerRole,
+    PeerNetworkIp, PeerRole,
 };
 
 use crate::types::{RtBytes, RtEndpoint, array_ptr};
@@ -288,6 +290,32 @@ impl PeerSnapshot {
 
 pub struct RtPeerList(pub(crate) Vec<PeerSnapshot>);
 
+#[repr(C)]
+pub struct RtPeerNetworkIp {
+    peer: u64,
+    network: u64,
+    address: RtEndpoint,
+}
+
+pub struct RtPeerNetworkIpList(Vec<RtPeerNetworkIp>);
+
+impl From<BTreeMap<u64, Vec<PeerNetworkIp>>> for RtPeerNetworkIpList {
+    fn from(addresses: BTreeMap<u64, Vec<PeerNetworkIp>>) -> Self {
+        Self(
+            addresses
+                .into_iter()
+                .flat_map(|(peer, ips)| {
+                    ips.into_iter().map(move |ip| RtPeerNetworkIp {
+                        peer,
+                        network: ip.network_id,
+                        address: ip.address.into(),
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn RT_StatusSnapshot_view(
     snapshot: *const RtStatusSnapshot,
@@ -335,6 +363,23 @@ unsafe extern "C" fn RT_PeerList_at(list: *const RtPeerList, index: usize) -> *c
         .map_or(std::ptr::null(), |snapshot| &snapshot.view)
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_PeerNetworkIpList_count(list: *const RtPeerNetworkIpList) -> usize {
+    // SAFETY: A non-null list must be live until the caller frees it.
+    unsafe { list.as_ref() }.map_or(0, |list| list.0.len())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_PeerNetworkIpList_at(
+    list: *const RtPeerNetworkIpList,
+    index: usize,
+) -> *const RtPeerNetworkIp {
+    // SAFETY: A non-null list must be live until the caller frees it.
+    unsafe { list.as_ref() }
+        .and_then(|list| list.0.get(index))
+        .map_or(std::ptr::null(), std::ptr::from_ref)
+}
+
 macro_rules! export_free {
     ($name:ident, $ty:ty) => {
         #[unsafe(no_mangle)]
@@ -351,3 +396,4 @@ export_free!(RT_StatusSnapshot_free, RtStatusSnapshot);
 export_free!(RT_NetworkSnapshot_free, RtNetworkSnapshot);
 export_free!(RT_NetworkList_free, RtNetworkList);
 export_free!(RT_PeerList_free, RtPeerList);
+export_free!(RT_PeerNetworkIpList_free, RtPeerNetworkIpList);

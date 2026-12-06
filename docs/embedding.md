@@ -32,6 +32,8 @@ Use `RT_Runtime_diagnostics` for safe diagnostic output. The runtime's network s
 
 ABI 1.4 adds `RT_Runtime_setDisplayName`, `RT_Runtime_setPeerAlias`, `RT_Runtime_peerNameSettings` and `RT_Runtime_peerDisplayNames` on Android and Linux. Names are optional and limited to 128 UTF-8 bytes. Peer aliases stay local and override the reported name. The host saves naming preferences and reapplies them when creating a runtime. Rust hosts can use the matching `NodeHandle` operations with the `peer-display-names` feature.
 
+
+ABI 1.5 adds `RT_Node_peerNetworkIps` and `RT_Runtime_peerNetworkIps`. Pass the node IDs to query and free the returned snapshot with `RT_PeerNetworkIpList_free`. Each entry identifies the peer and network and contains one controller-certified IP address with port zero. An empty list means the node has no applicable address claims for the requested peers.
 | Target | Shared library | Release SDK architecture |
 | --- | --- | --- |
 | Linux | `librusttierone.so` | x64 and ARM64 |

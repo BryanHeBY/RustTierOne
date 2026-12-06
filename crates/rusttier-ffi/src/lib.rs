@@ -21,13 +21,16 @@ use std::{ptr, slice};
 use rusttier::{Node, NodeOptions};
 
 use callbacks::{CallbackStore, RtNodeCallbacks, read_callbacks};
-use snapshots::{PeerSnapshot, RtNetworkList, RtNetworkSnapshot, RtPeerList, RtStatusSnapshot};
+use snapshots::{
+    PeerSnapshot, RtNetworkList, RtNetworkSnapshot, RtPeerList, RtPeerNetworkIpList,
+    RtStatusSnapshot,
+};
 use types::{
     BUSY, HALTED, INTERNAL_ERROR, INVALID_ARGUMENT, NOT_FOUND, OK, RtBytes, RtEndpoint, RtFrame,
     RtResult, WRONG_THREAD, error_code, sized_field,
 };
 
-const ABI_VERSION: u32 = 0x0001_0004;
+const ABI_VERSION: u32 = 0x0001_0005;
 
 #[repr(C)]
 pub struct RtNodeConfig {
@@ -391,6 +394,33 @@ unsafe extern "C" fn RT_Node_peers(node: *mut RtNode, output: *mut *mut RtPeerLi
             Ok(RtPeerList(
                 peers.into_iter().map(PeerSnapshot::new).collect(),
             ))
+        })
+    }
+}
+
+/// Read a caller-owned array of valid, nonzero peer IDs.
+unsafe fn read_peer_ids<'a>(peers: *const u64, count: usize) -> Result<&'a [u64], RtResult> {
+    // SAFETY: The caller supplies the array and guarantees its lifetime.
+    let peers = unsafe { read_array(peers, count)? };
+    if peers.iter().any(|peer| *peer == 0 || *peer >> 40 != 0) {
+        return Err(INVALID_ARGUMENT);
+    }
+    Ok(peers)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Node_peerNetworkIps(
+    node: *mut RtNode,
+    peers: *const u64,
+    count: usize,
+    output: *mut *mut RtPeerNetworkIpList,
+) -> RtResult {
+    // SAFETY: The node and peer array are live and the output is writable.
+    unsafe {
+        query(node, output, |node| {
+            node.peer_network_ips(read_peer_ids(peers, count)?)
+                .map(RtPeerNetworkIpList::from)
+                .map_err(error_code)
         })
     }
 }

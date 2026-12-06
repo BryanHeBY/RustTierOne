@@ -20,7 +20,9 @@ use rusttier::{
 use serde_json::json;
 use tokio::{runtime::Runtime, sync::watch};
 
-use crate::snapshots::{PeerSnapshot, RtNetworkSnapshot, RtPeerList, RtStatusSnapshot};
+use crate::snapshots::{
+    PeerSnapshot, RtNetworkSnapshot, RtPeerList, RtPeerNetworkIpList, RtStatusSnapshot,
+};
 use crate::types::{
     BUSY, HALTED, INTERNAL_ERROR, INVALID_ARGUMENT, NOT_FOUND, OK, RtBytes, RtEndpoint, RtResult,
     STATE_ERROR, error_code,
@@ -381,6 +383,26 @@ unsafe extern "C" fn RT_Runtime_peers(
             Ok(RtPeerList(
                 peers.into_iter().map(PeerSnapshot::new).collect(),
             ))
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Runtime_peerNetworkIps(
+    handle: *const RtRuntime,
+    peers: *const u64,
+    count: usize,
+    output: *mut *mut RtPeerNetworkIpList,
+) -> RtResult {
+    // SAFETY: The handle and peer array are live and the output is writable.
+    unsafe {
+        query(output, || {
+            let host = handle.as_ref().ok_or(INVALID_ARGUMENT)?;
+            let peers = crate::read_peer_ids(peers, count)?.to_vec();
+            host.executor
+                .block_on(host.node.peer_network_ips(peers))
+                .map(RtPeerNetworkIpList::from)
+                .map_err(runtime_status)
         })
     }
 }

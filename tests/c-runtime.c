@@ -89,6 +89,12 @@ int main(void)
 	RT_Runtime *runtime = NULL;
 	assert(RT_Runtime_new(bytes(home), &runtime) == RT_OK);
 	uint64_t saved = identity(runtime);
+	RT_PeerNetworkIpList *peer_ips = NULL;
+	assert(RT_Runtime_peerNetworkIps(runtime, &saved, 1, &peer_ips) == RT_OK);
+	assert(RT_PeerNetworkIpList_count(peer_ips) == 0);
+	RT_PeerNetworkIpList_free(peer_ips);
+	assert(RT_Runtime_peerNetworkIps(runtime, NULL, 1, &peer_ips) == RT_ERROR_INVALID_ARGUMENT);
+	assert(peer_ips == NULL);
 	assert(RT_Runtime_waitStopped(runtime, 0) == RT_ERROR_TIMED_OUT);
 	assert(RT_Runtime_setDisplayName(runtime, bytes("Office")) == RT_OK);
 	assert(RT_Runtime_setPeerAlias(runtime, SEED, bytes("Office")) == RT_OK);

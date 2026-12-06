@@ -218,6 +218,14 @@ int main(void)
 	assert(RT_Node_peers(host.node, &peers) == RT_OK);
 	assert(RT_PeerList_at(peers, RT_PeerList_count(peers)) == NULL);
 	RT_PeerList_free(peers);
+	RT_PeerNetworkIpList *peer_ips = NULL;
+	assert(RT_Node_peerNetworkIps(host.node, &address, 1, &peer_ips) == RT_OK);
+	assert(RT_PeerNetworkIpList_count(peer_ips) == 0);
+	assert(RT_PeerNetworkIpList_at(peer_ips, 0) == NULL);
+	RT_PeerNetworkIpList_free(peer_ips);
+	const uint64_t invalid_peer = UINT64_C(1) << 40;
+	assert(RT_Node_peerNetworkIps(host.node, &invalid_peer, 1, &peer_ips) == RT_ERROR_INVALID_ARGUMENT);
+	assert(peer_ips == NULL);
 	uint8_t enabled = 0;
 	assert(RT_Node_getNetworkEnabled(host.node, NETWORK, &enabled) == RT_OK && enabled == 1);
 	assert(RT_Node_setNetworkEnabled(host.node, NETWORK, 2) == RT_ERROR_INVALID_ARGUMENT);
