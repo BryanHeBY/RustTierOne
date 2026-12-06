@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, Read};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
@@ -56,6 +56,15 @@ pub(crate) struct Peer {
     pub role: String,
     pub latency: i64,
     pub paths: Vec<PeerPath>,
+    #[serde(default)]
+    pub network_ips: Vec<PeerIp>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PeerIp {
+    pub network_id: String,
+    pub address: IpAddr,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq)]
@@ -603,7 +612,7 @@ async fn operate(
         networks.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
         let response = if include_peers {
             Some(
-                request(&client, Method::GET, "/peer?names=true", None)
+                request(&client, Method::GET, "/peer?names=true&ips=true", None)
                     .await
                     .map_err(|error| error.to_string()),
             )
@@ -833,6 +842,7 @@ mod tests {
             role: "LEAF".into(),
             latency: -1,
             paths: Vec::new(),
+            network_ips: Vec::new(),
         };
         cache.update("node-a", Some(Ok(vec![peer("0123456789")])));
         let first = Arc::clone(&cache.peers);

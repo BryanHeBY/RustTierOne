@@ -6,6 +6,8 @@ Peers lists discovered node IDs and display names. Names may be shared by severa
 
 Set the name your node reports from **Settings → Node display name**. Select a peer and choose **Set local alias** for a label visible only on this device. Clear an alias to use the peer's reported name again.
 
+**Network IP** shows the first known controller-certified address. An ellipsis indicates additional addresses. Select the address chip to see the full addresses and their network IDs. A blank entry means the client has no currently valid address credential for that peer.
+
 The Diagnostics tab shows the local service and overlay state, saves or copies a JSON report, and runs a single connectivity test through a selected overlay interface. A report omits authentication links. Without a TCP port, the test sends one ICMP echo. With a TCP port, it attempts one connection.
 
 The Peers tab shows Moon endpoint badges alongside each orbit. Select a badge to inspect its configured URL, resolved addresses, and most recent result. A green badge requires an authenticated reply from the expected root. A yellow badge indicates either a running test or a TCP connection whose Moon identity was not verified. Gray indicates that no result is available. **Refresh** updates both lists and tests the endpoints of loaded Moon definitions. The endpoint dialog can test a single Moon. Android offers the same controls while its VPN service is running. Ordinary peer latency reflects the latest measured path round trip.

@@ -626,6 +626,12 @@ async fn session_view(
         node.peer_display_names(peers.iter().map(|peer| peer.id).collect())
             .await?
     };
+    let addresses = if peers.is_empty() {
+        Default::default()
+    } else {
+        node.peer_network_ips(peers.iter().map(|peer| peer.id.as_u64()).collect())
+            .await?
+    };
     let peers: Vec<_> = peers
         .iter()
         .map(|peer| {
@@ -639,6 +645,9 @@ async fn session_view(
                 "role": format!("{:?}", peer.role),
                 "latency": peer.latency_ms,
                 "direct": preferred.is_some(),
+                "networkIps": addresses.get(&peer.id.as_u64()).into_iter().flatten().map(|entry| {
+                    json!({"networkId": format!("{:016x}", entry.network_id), "address": entry.address})
+                }).collect::<Vec<_>>(),
             })
         })
         .collect();

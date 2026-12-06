@@ -29,11 +29,14 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -49,6 +52,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Tab
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -401,6 +405,7 @@ private fun Peers(connection: ConnectionState, modifier: Modifier) {
     val names = remember { PeerNames.get(context) }
     val nameSettings by names.view.collectAsState()
     var aliasPeer by rememberSaveable { mutableStateOf<String?>(null) }
+    var addressPeer by rememberSaveable { mutableStateOf<String?>(null) }
     MoonPeerList(connection.selectedProfiles.isNotEmpty(), modifier) {
         if (connection.peers.isEmpty()) item {
             Text(stringResource(R.string.no_peers), Modifier.padding(vertical = 10.dp), color = colors.onSurfaceVariant)
@@ -446,6 +451,17 @@ private fun Peers(connection: ConnectionState, modifier: Modifier) {
                         androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
                         TextButton(onClick = { aliasPeer = peer.id }) { Text(stringResource(R.string.edit_peer_alias)) }
                     }
+                    peer.networkIps.firstOrNull()?.let { entry ->
+                        val first = entry.address + if (peer.networkIps.size > 1) " …" else ""
+                        val readable = stringResource(R.string.peer_ips)
+                        Surface(onClick = { addressPeer = peer.id },
+                            modifier = Modifier.semantics { contentDescription = "$readable · $first" },
+                            shape = MaterialTheme.shapes.small, color = colors.secondaryContainer) {
+                            Text(first, Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                 }
             }
         }
@@ -455,6 +471,24 @@ private fun Peers(connection: ConnectionState, modifier: Modifier) {
             names.save(id, name)
             aliasPeer = null
         }
+    }
+    connection.peers.firstOrNull { it.id == addressPeer }?.let { peer ->
+        AlertDialog(
+            onDismissRequest = { addressPeer = null },
+            title = { Text(stringResource(R.string.peer_ips)) },
+            text = {
+                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(peer.id, fontFamily = FontFamily.Monospace)
+                    peer.networkIps.groupBy(PeerIp::networkId).forEach { (network, addresses) ->
+                        HorizontalDivider()
+                        Text(network, fontFamily = FontFamily.Monospace, color = colors.onSurfaceVariant)
+                        addresses.forEach { Text(it.address, fontFamily = FontFamily.Monospace) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { addressPeer = null }) { Text(stringResource(android.R.string.ok)) } },
+        )
     }
 }
 

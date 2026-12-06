@@ -16,6 +16,7 @@
     <string name="peer_local_alias_help">Only this device sees the alias. Clear it to use the peer’s reported name.</string>
     <string name="edit_peer_alias">Alias</string>
     <string name="peer_name_limit">Up to 128 UTF-8 bytes</string>
+    <string name="peer_ips">Network IP addresses</string>
     <string name="networks">Networks</string>
     <string name="peers">Peers</string>
     <string name="diagnostics">Diagnostics</string>

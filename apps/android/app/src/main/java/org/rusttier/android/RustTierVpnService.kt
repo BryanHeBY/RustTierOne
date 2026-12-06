@@ -39,7 +39,12 @@ internal data class ConnectionState(
     val profiles: Map<String, ConnectionState> = emptyMap(),
 )
 
-internal data class Peer(val id: String, val name: String?, val role: String, val direct: Boolean, val latency: Int?)
+internal data class PeerIp(val networkId: String, val address: String)
+
+internal data class Peer(
+    val id: String, val name: String?, val role: String, val direct: Boolean, val latency: Int?,
+    val networkIps: List<PeerIp>,
+)
 
 class RustTierVpnService : VpnService() {
     private val main = Handler(Looper.getMainLooper())

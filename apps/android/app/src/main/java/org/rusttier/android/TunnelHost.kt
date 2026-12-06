@@ -106,6 +106,12 @@ internal class TunnelHost(
                             peer.getString("role"),
                             peer.getBoolean("direct"),
                             if (peer.isNull("latency")) null else peer.getInt("latency"),
+                            peer.optJSONArray("networkIps")?.let { addresses ->
+                                List(addresses.length()) { row ->
+                                    val entry = addresses.getJSONObject(row)
+                                    PeerIp(entry.getString("networkId"), entry.getString("address"))
+                                }
+                            }.orEmpty(),
                         )
                     }
                 },

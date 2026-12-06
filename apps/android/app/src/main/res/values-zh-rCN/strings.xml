@@ -16,6 +16,7 @@
     <string name="peer_local_alias_help">别名仅在本机可见。清空后使用对端自报名称。</string>
     <string name="edit_peer_alias">别名</string>
     <string name="peer_name_limit">最多 128 个 UTF-8 字节</string>
+    <string name="peer_ips">网络内 IP 地址</string>
     <string name="networks">网络</string>
     <string name="peers">对端</string>
     <string name="diagnostics">诊断</string>
