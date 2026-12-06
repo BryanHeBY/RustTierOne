@@ -131,7 +131,7 @@ jobs:
   linux-packages:
     name: Linux packages ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -152,6 +152,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential clang libclang-dev debhelper rpm makepkg pacman-package-manager libarchive-tools fakeroot zstd
+          sudo apt-get install -y clang-20 libclang-20-dev systemd-container
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev xauth xvfb xdotool mesa-vulkan-drivers fontconfig pkexec
           sudo install -d /var/lib/pacman/local
           sudo pacman-db-upgrade
@@ -161,17 +162,37 @@ jobs:
         with:
           key: linux-packages-${{ matrix.arch }}
           save-if: ${{ github.event_name == 'push' }}
+      - name: Build the Debian service and desktop against glibc 2.31
+        shell: bash
+        env:
+          LIBCLANG_PATH: /usr/lib/llvm-20/lib
+        run: |
+          docker build --tag rusttier-deb-focal --file packaging/linux/debian/compat.Dockerfile packaging/linux/debian
+          sysroot=$(mktemp -d "$RUNNER_TEMP/deb-sysroot.XXXXXX")
+          container=$(docker create rusttier-deb-focal)
+          trap 'docker rm "$container" >/dev/null || true; rm -rf -- "$sysroot"' EXIT
+          docker export "$container" | tar -xf - -C "$sysroot" --no-same-owner --no-same-permissions
+          bash packaging/linux/debian/build-client.sh "$sysroot" target/debian-bin
       - name: Build and verify packages
         run: |
           cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool -p rusttier-desktop-ui
           version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
-          for format in deb rpm pacman; do
+          for format in rpm pacman; do
             sh packaging/linux/build.sh "$format" target/release "$version" target/linux-package
           done
-          sh packaging/linux/build.sh deb target/release "$version.1" target/linux-package-upgrade
+          build_debian_packages() {
+            mkdir -p "$3"
+            docker run --rm --network none --mount "type=bind,source=$PWD,target=/source,readonly" \
+              --mount "type=bind,source=$PWD/$3,target=/output" rusttier-deb-focal \
+              sh /source/packaging/linux/build.sh "$1" /source/target/debian-bin "$2" /output
+          }
+          build_debian_packages deb "$version" target/linux-package
+          build_debian_packages deb-service "$version.1" target/linux-package-upgrade
           bash tests/linux-packages.sh target/linux-package target/linux-package-upgrade
           python3 packaging/release.py linux "$RELEASE_TARGET" target/release target/linux-tar
           sh tests/linux-tarball.sh target/linux-tar/*.tar.gz "$version"
+      - name: Verify Debian service and desktop packages across distributions
+        run: bash tests/linux-deb-compat.sh target/linux-package/rusttier-one_*.deb target/linux-package/rusttier-desktop_*.deb
       - name: Open the Linux desktop window
         run: xvfb-run -a dbus-run-session -- bash tests/desktop-smoke.sh target/release
       - name: Build and link the Linux C SDK
