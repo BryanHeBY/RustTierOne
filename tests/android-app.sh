@@ -36,7 +36,8 @@ adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
 adb install -r apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 result=$(adb shell am instrument -w org.rusttier.android.test/androidx.test.runner.AndroidJUnitRunner)
 printf '%s\n' "$result"
-if ! grep -q 'OK (1 test)' <<<"$result"; then
+# JUnit uses the singular for one test and the plural as the suite grows.
+if ! grep -Eq '^OK \([1-9][0-9]* tests?\)[[:space:]]*$' <<<"$result"; then
     adb logcat -d -s AndroidRuntime RustTierOne >&2
     exit 1
 fi
