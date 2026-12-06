@@ -893,17 +893,20 @@ fn negotiated_idle_probe_requires_same_proven_path_and_stops_at_cancel() {
 }
 
 #[test]
-fn idle_jitter_uses_only_valid_consecutive_round_trips() {
+fn idle_mean_and_jitter_use_only_valid_consecutive_round_trips() {
     let start = Instant::now();
     let mut prep = Prep::new(start);
     prep.pending = Some((1, start));
     assert_eq!(prep.observe(2, start + Duration::from_millis(8)), None);
+    assert_eq!(prep.mean_rtt(), None);
     assert_eq!(prep.observe(1, start + Duration::from_millis(15)), None);
+    assert_eq!(prep.mean_rtt(), Some(Duration::from_millis(15)));
     prep.pending = Some((2, start + PREP_INTERVAL));
     assert_eq!(
         prep.observe(2, start + PREP_INTERVAL + Duration::from_millis(23)),
         Some(Duration::from_millis(8))
     );
+    assert_eq!(prep.mean_rtt(), Some(Duration::from_millis(19)));
     prep.pending = Some((3, start + PREP_INTERVAL * 2));
     assert_eq!(
         prep.observe(3, start + PREP_INTERVAL * 2 + Duration::from_millis(19)),
@@ -913,6 +916,32 @@ fn idle_jitter_uses_only_valid_consecutive_round_trips() {
         prep.observe(3, start + PREP_INTERVAL * 2 + Duration::from_millis(20)),
         None
     );
+}
+
+#[test]
+fn transfer_progress_keeps_ping_mean_separate_from_loaded_rtt() {
+    let start = Instant::now();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let mut tap = ProgressTap::new(tx);
+    let mean = Duration::from_millis(19);
+    let jitter = Duration::from_millis(6);
+    tap.idle_rtt = Some(mean);
+    tap.jitter = Some(jitter);
+    tap.ping(mean);
+    for phase in [PeerSpeedTestPhase::Download, PeerSpeedTestPhase::Upload] {
+        tap.sample(phase, 0, Duration::from_millis(80), start);
+    }
+    for phase in [
+        PeerSpeedTestPhase::Latency,
+        PeerSpeedTestPhase::Download,
+        PeerSpeedTestPhase::Upload,
+    ] {
+        let sample = rx.try_recv().unwrap();
+        assert_eq!(sample.phase, phase);
+        assert_eq!(sample.rtt, Some(mean));
+        assert_eq!(sample.jitter, Some(jitter));
+        assert_eq!(sample.loaded_rtt, None);
+    }
 }
 
 #[test]

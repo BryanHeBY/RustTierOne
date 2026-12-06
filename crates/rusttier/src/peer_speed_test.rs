@@ -38,7 +38,7 @@ pub struct PeerSpeedTestProgress {
     pub elapsed: Duration,
     /// Local payload bits per second in the last measurement window.
     pub bits_per_second: Option<f64>,
-    /// Handshake RTT, absent until measured.
+    /// Running mean idle RTT after independent Ping samples; otherwise handshake RTT.
     pub rtt: Option<Duration>,
     /// Most recent matched RTT under load in this direction, absent for legacy peers.
     pub loaded_rtt: Option<Duration>,
@@ -187,7 +187,7 @@ pub struct PeerMeasurementResult {
     pub peer_id: u64,
     /// Network used for authorization.
     pub network_id: u64,
-    /// Authenticated round-trip latency.
+    /// Mean authenticated idle RTT for Ping or Both; handshake RTT for transfer-only modes.
     pub rtt: Duration,
     /// Idle jitter when enough valid ping samples were collected.
     pub jitter: Option<Duration>,

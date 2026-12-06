@@ -595,6 +595,8 @@ struct Prep {
     probes: u32,
     pending: Option<(u64, Instant)>,
     previous: Option<Duration>,
+    rtt_sum: Duration,
+    samples: u32,
     delta_sum: Duration,
     deltas: u32,
 }
@@ -612,9 +614,15 @@ impl Prep {
             probes: 0,
             pending: None,
             previous: None,
+            rtt_sum: Duration::ZERO,
+            samples: 0,
             delta_sum: Duration::ZERO,
             deltas: 0,
         }
+    }
+
+    fn mean_rtt(&self) -> Option<Duration> {
+        self.rtt_sum.checked_div(self.samples)
     }
 
     fn jitter(&self) -> Option<Duration> {
@@ -628,6 +636,8 @@ impl Prep {
         }
         self.pending = None;
         let sample = now.saturating_duration_since(sent);
+        self.rtt_sum += sample;
+        self.samples += 1;
         if let Some(previous) = self.previous.replace(sample) {
             self.delta_sum += previous.abs_diff(sample);
             self.deltas += 1;
@@ -644,6 +654,7 @@ struct ProgressTap {
     probe_at: Option<Instant>,
     pending_probe: Option<(u64, Instant, PeerSpeedTestPhase)>,
     loaded_rtt: Option<Duration>,
+    idle_rtt: Option<Duration>,
     jitter: Option<Duration>,
 }
 
@@ -657,6 +668,7 @@ impl ProgressTap {
             probe_at: None,
             pending_probe: None,
             loaded_rtt: None,
+            idle_rtt: None,
             jitter: None,
         }
     }
@@ -666,7 +678,7 @@ impl ProgressTap {
             phase: PeerSpeedTestPhase::Latency,
             elapsed: Duration::ZERO,
             bits_per_second: None,
-            rtt: Some(rtt),
+            rtt: Some(self.idle_rtt.unwrap_or(rtt)),
             loaded_rtt: None,
             jitter: self.jitter,
         });
@@ -684,7 +696,7 @@ impl ProgressTap {
                 phase,
                 elapsed: Duration::ZERO,
                 bits_per_second: None,
-                rtt: Some(rtt),
+                rtt: Some(self.idle_rtt.unwrap_or(rtt)),
                 loaded_rtt: None,
                 jitter: self.jitter,
             });
@@ -703,7 +715,7 @@ impl ProgressTap {
             phase,
             elapsed: now.saturating_duration_since(started),
             bits_per_second: Some(bits / span.as_secs_f64()),
-            rtt: Some(rtt),
+            rtt: Some(self.idle_rtt.unwrap_or(rtt)),
             loaded_rtt: self.loaded_rtt,
             jitter: self.jitter,
         });
@@ -738,7 +750,7 @@ impl ProgressTap {
             phase,
             elapsed: now.saturating_duration_since(started),
             bits_per_second: None,
-            rtt: Some(rtt),
+            rtt: Some(self.idle_rtt.unwrap_or(rtt)),
             loaded_rtt: Some(loaded_rtt),
             jitter: self.jitter,
         });
@@ -916,8 +928,9 @@ impl Session {
                     let jitter = prep.observe(reply, now);
                     if matched && let Some(progress) = &mut self.progress {
                         if self.operation == Some(Operation::Ping) {
-                            if let Some(rtt) = prep.previous {
-                                progress.jitter = jitter.or(progress.jitter);
+                            if let Some(rtt) = prep.mean_rtt() {
+                                progress.idle_rtt = Some(rtt);
+                                progress.jitter = jitter;
                                 progress.ping(rtt);
                             }
                         } else if let Some(jitter) = jitter {
@@ -1232,7 +1245,7 @@ impl Session {
             {
                 if self.operation == Some(Operation::Ping) {
                     let ping = (
-                        prep.previous.ok_or(PeerSpeedTestError::Timeout)?,
+                        prep.mean_rtt().ok_or(PeerSpeedTestError::Timeout)?,
                         prep.jitter(),
                     );
                     return self.complete_operation(link, Operation::Ping, None, Some(ping), now);
