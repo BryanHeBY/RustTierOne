@@ -17,6 +17,8 @@ internal object NativeVpn {
     external fun updateProfiles(session: Long, profiles: String)
     external fun updatePeerNames(session: Long, settings: String)
     external fun updateMoons(session: Long, edits: String)
+    external fun updateMoonPreferences(session: Long, choices: String)
     external fun probeMoon(session: Long, world: String)
+    external fun testPeerSpeed(session: Long, request: String)
     external fun stop(session: Long)
 }

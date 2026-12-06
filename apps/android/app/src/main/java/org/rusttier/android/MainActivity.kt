@@ -422,7 +422,8 @@ private fun Peers(
     val nameSettings by names.view.collectAsState()
     var aliasPeer by rememberSaveable { mutableStateOf<String?>(null) }
     var addressPeer by rememberSaveable { mutableStateOf<String?>(null) }
-    MoonPeerList(connection.selectedProfiles.isNotEmpty(), modifier, moonNavigation, navigate) {
+    var speedPeer by rememberSaveable { mutableStateOf<String?>(null) }
+    MoonPeerList(connection, modifier, moonNavigation, navigate) {
         if (connection.peers.isEmpty()) item {
             Text(stringResource(R.string.no_peers), Modifier.padding(vertical = 10.dp), color = colors.onSurfaceVariant)
         }
@@ -491,11 +492,16 @@ private fun Peers(
                                 }
                             }
                         }
-                        TextButton(onClick = {}, enabled = false) { Text(stringResource(R.string.peer_speed_test)) }
+                        TextButton(onClick = { speedPeer = peer.id }, enabled = speedNetworks(peer, connection).isNotEmpty()) {
+                            Text(stringResource(R.string.peer_speed_test))
+                        }
                     }
                 }
             }
         }
+    }
+    connection.peers.firstOrNull { it.id == speedPeer }?.let { peer ->
+        SpeedTestDialog(peer.id, peer.name, speedNetworks(peer, connection)) { speedPeer = null }
     }
     aliasPeer?.let { id ->
         PeerNameDialog(id, nameSettings.peerAliases[id], dismiss = { aliasPeer = null }) { name ->

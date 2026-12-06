@@ -7,7 +7,9 @@
 #![cfg(target_os = "android")]
 
 mod bridge;
+mod moon_paths;
 mod moons;
 mod names;
+mod peer_speed;
 mod session;
 mod wire;

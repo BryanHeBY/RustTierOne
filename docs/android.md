@@ -6,11 +6,15 @@ Use **Settings → Node display name** to share a name with authenticated RustTi
 
 When a controller-certified peer address is known, the peer card shows the first address with an ellipsis if there are more. Tap the address chip to view all known addresses grouped by network ID.
 
+Use **Deep speed test** to select a shared authorized network and measure download, upload, and round-trip latency. The peer card measures the current peer path. The Moon details let you choose a specific UDP or TCP endpoint. The Moon test stops if Android changes the physical network during the measurement.
+
 Android asks for VPN permission on first connect. On Android 13 and later it also offers optional notification permission for the foreground notification and its disconnect action. You can always disconnect in the app. Network profiles and the Rust node's identity are saved in app-private storage.
 
 Legacy HTTPS sign-in links are supported. A network that sends a version 1 OIDC challenge needs the desktop client for sign-in.
 
 Settings offers system, light and dark appearance and links to **Peers → Moon orbits**. Moons are shared across saved VPN profiles. Enter the seed node ID first and leave the Moon ID empty to use the same numeric ID. Enter a custom Moon ID when needed, or import a trusted signed `.moon` file. Changes made while disconnected apply when a VPN session starts.
+
+Selection is automatic by default. Open an endpoint and choose **Prefer this endpoint** to try it first while it remains authenticated and reachable. Android retains the preference across sessions and falls back to other available paths after a failure. Use **Restore automatic selection** to clear the preference.
 
 Android installs the selected networks’ addresses and routes together and forwards by longest destination prefix. If two networks claim the same non-default prefix or local address, the lower network ID takes precedence and the other reports a conflict. The first eligible network by ID owns the default routes and can supply VPN-wide controller DNS.
 

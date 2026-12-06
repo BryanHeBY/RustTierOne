@@ -143,6 +143,7 @@ class RustTierVpnService : VpnService() {
         }
         running = null
         peerSession = null
+        PeerSpeedTests.clear()
         MoonSettings.get(this).clearProbes()
         worker.shutdown()
         if (observerRegistered) connectivity.unregisterNetworkCallback(callback)
@@ -202,11 +203,14 @@ class RustTierVpnService : VpnService() {
             }
         }, onMoonProbe = { status ->
             main.post { if (running?.id == id) moons.receiveProbe(status) }
+        }, onPeerSpeed = { status ->
+            main.post { if (running?.id == id) PeerSpeedTests.receive(status) }
         })
         running = Running(id, profiles, host)
         peerSession = id
         NativeVpn.observePeers(id, peersObserved)
         NativeVpn.updateMoons(id, moons.pendingJson())
+        NativeVpn.updateMoonPreferences(id, moons.preferencesJson())
         NativeVpn.updatePeerNames(id, PeerNames.get(this).encoded())
         sendProfiles(id, profiles)
         worker.execute {
@@ -226,6 +230,7 @@ class RustTierVpnService : VpnService() {
 
     private fun stop(session: Running) {
         session.host.revoke()
+        PeerSpeedTests.clear()
         NativeVpn.stop(session.id)
     }
 
@@ -245,6 +250,7 @@ class RustTierVpnService : VpnService() {
         val current = running?.takeIf { it.id == id } ?: return
         running = null
         peerSession = null
+        PeerSpeedTests.clear()
         MoonSettings.get(this).clearProbes()
         val next = pending
         pending = null
@@ -317,6 +323,10 @@ class RustTierVpnService : VpnService() {
             peerSession?.let { NativeVpn.updateMoons(it, edits) }
         }
 
+        internal fun updateMoonPreferences(choices: String) {
+            peerSession?.let { NativeVpn.updateMoonPreferences(it, choices) }
+        }
+
         internal fun updatePeerNames(settings: String) {
             peerSession?.let { NativeVpn.updatePeerNames(it, settings) }
         }
@@ -324,6 +334,12 @@ class RustTierVpnService : VpnService() {
         internal fun probeMoon(world: String): Boolean {
             val session = peerSession ?: return false
             NativeVpn.probeMoon(session, world)
+            return true
+        }
+
+        internal fun testPeerSpeed(request: String): Boolean {
+            val session = peerSession ?: return false
+            NativeVpn.testPeerSpeed(session, request)
             return true
         }
 

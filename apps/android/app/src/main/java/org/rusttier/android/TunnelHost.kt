@@ -2,10 +2,12 @@
 package org.rusttier.android
 
 import android.net.VpnService
+import android.net.Network
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import androidx.annotation.Keep
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -15,26 +17,47 @@ internal class TunnelHost(
     private val onStatus: (ConnectionState) -> Unit,
     private val onMoons: (String) -> Unit,
     private val onMoonProbe: (String) -> Unit,
+    private val onPeerSpeed: (String) -> Unit,
 ) {
     private val permitted = AtomicBoolean(true)
+    private data class WireBinding(val id: Long, val network: Network?)
+    private val wire = AtomicReference<WireBinding?>()
 
     fun revoke() {
         permitted.set(false)
     }
 
-    fun protectSocket(fd: Int): String? {
+    fun protectSocket(fd: Int, id: Long): String? {
         if (!permitted.get()) return null
         return runCatching {
             if (!service.protect(fd)) return null
             val candidates = service.underlays
-            val bound = candidates.firstOrNull { network ->
-                ParcelFileDescriptor.fromFd(fd).use { copy ->
-                    runCatching { network.bindSocket(copy.fileDescriptor) }.isSuccess
-                }
-            }
+            val bound = candidates.firstOrNull { network -> runCatching { bind(fd, network) }.isSuccess }
             if (candidates.isNotEmpty() && bound == null) return null
-            JSONArray(service.socketBound(bound)).toString()
+            val addresses = JSONArray(service.socketBound(bound)).toString()
+            wire.set(WireBinding(id, bound))
+            addresses
         }.getOrNull()
+    }
+
+    private fun bind(fd: Int, network: Network) {
+        ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) }
+    }
+
+    fun protectMoonSocket(fd: Int, id: Long): Boolean {
+        val current = wire.get()?.takeIf { it.id == id } ?: return false
+        val network = current.network ?: return false
+        return permitted.get() && service.protect(fd) &&
+            runCatching { bind(fd, network) }.isSuccess && wire.get() === current
+    }
+
+    fun resolveMoonHost(host: String, id: Long): String? {
+        val current = wire.get()?.takeIf { it.id == id } ?: return null
+        val network = current.network ?: return null
+        if (!permitted.get()) return null
+        val addresses = runCatching { network.getAllByName(host) }.getOrNull() ?: return null
+        if (!permitted.get() || wire.get() !== current) return null
+        return JSONArray(addresses.mapNotNull { it.hostAddress?.substringBefore('%') }).toString()
     }
 
     fun establishTunnel(encoded: String): Int {
@@ -127,6 +150,10 @@ internal class TunnelHost(
 
     fun publishMoonProbe(encoded: String) {
         if (permitted.get()) onMoonProbe(encoded)
+    }
+
+    fun publishPeerSpeed(encoded: String) {
+        if (permitted.get()) onPeerSpeed(encoded)
     }
 }
 

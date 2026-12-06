@@ -31,6 +31,22 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class VpnLifecycleTest {
     @Test
+    fun speedTestListsOnlyAuthorizedNetworksWithLearnedPeerAddresses() {
+        val shared = "aabbccddee000001"
+        val denied = "aabbccddee000002"
+        val unrelated = "aabbccddee000003"
+        val peer = Peer("1122334455", null, "LEAF", true, null, listOf(
+            PeerIp(shared, "192.0.2.4"), PeerIp(shared, "fd00::4"), PeerIp(denied, "192.0.2.5"),
+        ))
+        val connection = ConnectionState(profiles = mapOf(
+            shared to ConnectionState(profileId = shared, status = "OK"),
+            denied to ConnectionState(profileId = denied, status = "ACCESS_DENIED"),
+            unrelated to ConnectionState(profileId = unrelated, status = "OK"),
+        ))
+        assertEquals(listOf(shared), speedNetworks(peer, connection).map { it.profileId })
+    }
+
+    @Test
     fun navigatesMoonEndpointDetailsAndKeepsTabPositions() = runBlocking<Unit> {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
@@ -64,11 +80,21 @@ class VpnLifecycleTest {
             if (Build.VERSION.SDK_INT >= 30) {
                 automation.waitForControl(context.getString(R.string.moon_speed_endpoint_selected), clickable = false)
             }
-            val start = automation.waitForControl(context.getString(R.string.moon_speed_start), clickable = false)
+            val start = automation.waitForControl(context.getString(R.string.moon_speed_configure), clickable = false)
             assertTrue(generateSequence(start) { it.parent }.none { it.isClickable && it.isEnabled })
             automation.clickControl(context.getString(android.R.string.cancel))
             automation.clickControl("TCP 8443")
             automation.waitForControl(endpoint, clickable = false)
+            automation.clickControl(context.getString(R.string.moon_prefer_endpoint))
+            automation.waitForControl(context.getString(R.string.moon_restore_automatic))
+            assertEquals(MoonEndpointRow("aabbccddee", endpoint), settings.view.value.single().preferred)
+            val saved = context.getSharedPreferences("moon-orbits", 0).getString("endpoint-preferences", null)
+            assertTrue(saved.orEmpty().contains("moon.example.net"))
+            automation.clickControl(context.getString(R.string.moon_restore_automatic))
+            automation.waitForControl(context.getString(R.string.moon_prefer_endpoint))
+            assertNull(settings.view.value.single().preferred)
+            val cleared = context.getSharedPreferences("moon-orbits", 0).getString("endpoint-preferences", null)
+            assertTrue(!cleared.orEmpty().contains(endpoint))
             val detailBounds = Rect().also { automation.waitForControl(peers, clickable = false).getBoundsInScreen(it) }
             assertEquals(tabBounds, detailBounds)
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
@@ -84,7 +110,10 @@ class VpnLifecycleTest {
             automation.clickControl(back)
             automation.waitForControl(context.getString(R.string.moon_orbits), clickable = false)
         } finally {
-            instrumentation.runOnMainSync { activity.finish() }
+            instrumentation.runOnMainSync {
+                settings.prefer(id, null)
+                activity.finish()
+            }
             publish(previous)
         }
     }

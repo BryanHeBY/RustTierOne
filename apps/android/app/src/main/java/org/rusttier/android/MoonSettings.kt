@@ -51,6 +51,7 @@ internal data class MoonEntry(
     val queued: Boolean = false,
     val error: String? = null,
     val revision: Long? = null,
+    val preferred: MoonEndpointRow? = null,
 ) {
     fun endpoints() = roots.flatMap { root -> root.endpoints.map { MoonEndpointRow(root.id, it) } }
 
@@ -97,6 +98,12 @@ internal class MoonSettings private constructor(context: Context) {
     private val preferences = context.getSharedPreferences("moon-orbits", Context.MODE_PRIVATE)
     private var applied = load("applied").mapNotNull(MoonEntry::parse)
     private var edits = load("edits").mapNotNull(MoonEdit::parse)
+    private var choices = load("endpoint-preferences").mapNotNull { value ->
+        val world = moonId(value.optString("world")) ?: return@mapNotNull null
+        val root = nodeId(value.optString("root")) ?: return@mapNotNull null
+        val endpoint = value.optional("endpoint") ?: return@mapNotNull null
+        world to MoonEndpointRow(root, endpoint)
+    }.toMap()
     private var failures = emptyMap<String, String>()
     private val state = MutableStateFlow(entries())
     val view = state.asStateFlow()
@@ -172,8 +179,21 @@ internal class MoonSettings private constructor(context: Context) {
     }
 
     fun remove(id: String) {
+        prefer(id, null)
         replace(MoonEdit(UUID.randomUUID().toString(), id, null, "", null, true))
     }
+
+    fun prefer(id: String, endpoint: MoonEndpointRow?) {
+        if (endpoint != null && applied.find { it.id == id }?.endpoints()?.contains(endpoint) != true) return
+        choices = if (endpoint == null) choices - id else choices + (id to endpoint)
+        preferences.edit().putString("endpoint-preferences", preferencesJson()).apply()
+        state.value = entries()
+        RustTierVpnService.updateMoonPreferences(preferencesJson())
+    }
+
+    fun preferencesJson() = JSONArray(choices.map { (world, endpoint) ->
+        JSONObject().put("world", world).put("root", endpoint.root).put("endpoint", endpoint.url)
+    }).toString()
 
     fun pendingJson() = JSONArray(edits.map(MoonEdit::json)).toString()
 
@@ -233,7 +253,7 @@ internal class MoonSettings private constructor(context: Context) {
             val entry = rows[edit.id] ?: MoonEntry(edit.id, edit.seed, edit.name.orEmpty())
             rows[edit.id] = entry.copy(queued = true, error = failure)
         }
-        return rows.values.toList()
+        return rows.values.map { it.copy(preferred = choices[it.id]) }
     }
 
     companion object {

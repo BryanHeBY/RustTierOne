@@ -101,6 +101,16 @@ impl WireTransport for Underlay {
         packet.send_udp(&binding.socket).await
     }
 
+    async fn send_direct(&self, packet: OutgoingPacket) -> io::Result<()> {
+        let mut bindings = self.0.clone();
+        bindings.borrow_and_update();
+        tokio::select! {
+            biased;
+            _ = bindings.changed() => Err(io::ErrorKind::AddrNotAvailable.into()),
+            result = self.send(packet) => result,
+        }
+    }
+
     fn allow_path(&self, _peer: Option<NodeId>, socket: i64, _remote: SocketAddr) -> bool {
         socket == -1 || self.0.borrow().id == socket
     }

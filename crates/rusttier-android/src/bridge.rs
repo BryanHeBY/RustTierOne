@@ -21,7 +21,9 @@ struct Controls {
     network: watch::Sender<()>,
     peers: watch::Sender<bool>,
     moon_edits: watch::Sender<String>,
+    moon_preferences: watch::Sender<String>,
     moon_probe: watch::Sender<String>,
+    peer_speed: watch::Sender<String>,
     names: watch::Sender<String>,
     profiles: watch::Sender<String>,
     started: bool,
@@ -51,14 +53,14 @@ impl Host {
         result.map_err(io::Error::other)
     }
 
-    pub(super) fn protect(&self, fd: RawFd) -> io::Result<Vec<IpAddr>> {
+    pub(super) fn protect(&self, fd: RawFd, binding: i64) -> io::Result<Vec<IpAddr>> {
         let addresses = self.call(|env, service| {
             let value = env
                 .call_method(
                     service,
                     "protectSocket",
-                    "(I)Ljava/lang/String;",
-                    &[JValue::Int(fd)],
+                    "(IJ)Ljava/lang/String;",
+                    &[JValue::Int(fd), JValue::Long(binding)],
                 )?
                 .l()?;
             if value.is_null() {
@@ -69,6 +71,52 @@ impl Host {
         })?;
         let addresses = addresses
             .ok_or_else(|| io::Error::other("could not protect the RustTier transport socket"))?;
+        serde_json::from_str(&addresses).map_err(io::Error::other)
+    }
+
+    pub(super) fn protect_moon(&self, fd: RawFd, binding: i64) -> io::Result<()> {
+        let protected = self.call(|env, service| {
+            env.call_method(
+                service,
+                "protectMoonSocket",
+                "(IJ)Z",
+                &[JValue::Int(fd), JValue::Long(binding)],
+            )?
+            .z()
+        })?;
+        if protected {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the Android Moon transport binding is unavailable",
+            ))
+        }
+    }
+
+    pub(super) fn resolve_moon(&self, name: &str, binding: i64) -> io::Result<Vec<IpAddr>> {
+        let addresses = self.call(|env, service| {
+            let name = env.new_string(name)?;
+            let value = env
+                .call_method(
+                    service,
+                    "resolveMoonHost",
+                    "(Ljava/lang/String;J)Ljava/lang/String;",
+                    &[JValue::Object(name.as_ref()), JValue::Long(binding)],
+                )?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let value = JString::from(value);
+            Ok(Some(String::from(env.get_string(&value)?)))
+        })?;
+        let addresses = addresses.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "DNS lookup on the Android transport binding failed",
+            )
+        })?;
         serde_json::from_str(&addresses).map_err(io::Error::other)
     }
 
@@ -127,6 +175,19 @@ impl Host {
             .v()
         })
     }
+
+    pub(super) fn publish_peer_speed(&self, status: &str) -> io::Result<()> {
+        self.call(|env, service| {
+            let status = env.new_string(status)?;
+            env.call_method(
+                service,
+                "publishPeerSpeed",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(status.as_ref())],
+            )?
+            .v()
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -142,7 +203,9 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_create(
             network: watch::Sender::new(()),
             peers: watch::Sender::new(false),
             moon_edits: watch::Sender::new("[]".to_owned()),
+            moon_preferences: watch::Sender::new("[]".to_owned()),
             moon_probe: watch::Sender::new(String::new()),
+            peer_speed: watch::Sender::new(String::new()),
             names: watch::Sender::new("{}".to_owned()),
             profiles: watch::Sender::new("[]".to_owned()),
             started: false,
@@ -181,6 +244,21 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_updateMoons(
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_updateMoonPreferences(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    id: jlong,
+    preferences: JString<'_>,
+) {
+    let Ok(preferences) = env.get_string(&preferences) else {
+        return;
+    };
+    if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
+        controls.moon_preferences.send_replace(preferences.into());
+    }
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_org_rusttier_android_NativeVpn_probeMoon(
     mut env: JNIEnv<'_>,
     _this: JObject<'_>,
@@ -192,6 +270,21 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_probeMoon(
     };
     if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
         controls.moon_probe.send_replace(world.into());
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_testPeerSpeed(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    id: jlong,
+    request: JString<'_>,
+) {
+    let Ok(request) = env.get_string(&request) else {
+        return;
+    };
+    if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
+        controls.peer_speed.send_replace(request.into());
     }
 }
 
@@ -279,7 +372,9 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_run(
             network_changes: controls.network.subscribe(),
             peers: controls.peers.subscribe(),
             moon_edits: controls.moon_edits.subscribe(),
+            moon_preferences: controls.moon_preferences.subscribe(),
             moon_probe: controls.moon_probe.subscribe(),
+            peer_speed: controls.peer_speed.subscribe(),
             names: controls.names.subscribe(),
             profiles: controls.profiles.subscribe(),
         }
@@ -291,10 +386,14 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_run(
                 vm: env.get_java_vm()?,
                 service: env.new_global_ref(service)?,
             };
-            tokio::runtime::Builder::new_current_thread()
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .build()?
-                .block_on(session::run(host, Path::new(&home), signals))
+                .build()?;
+            let result = runtime.block_on(session::run(host, Path::new(&home), signals));
+            // Network.getAllByName is a blocking Android API and may still be
+            // unwinding a canceled lookup after the node has stopped.
+            runtime.shutdown_background();
+            result
         },
     ));
     SESSIONS.lock().unwrap().remove(&id);

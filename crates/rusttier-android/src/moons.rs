@@ -2,18 +2,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::time::Duration;
 
-use rusttier::{
-    Moon, MoonEndpoint, MoonTcpStreams, MoonTransport, NodeHandle, ResolvedMoonEndpoint,
-};
+use rusttier::{MoonDiagnosticError, MoonEndpoint, MoonTcpStreams, MoonTransport, NodeHandle};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
 use super::bridge::Host;
+use super::{moon_paths, wire::Binding};
 
 #[derive(Deserialize)]
 struct Edit {
@@ -47,7 +46,7 @@ impl Edit {
     }
 }
 
-fn hex_id(value: &str, width: usize) -> Result<u64, String> {
+pub(super) fn hex_id(value: &str, width: usize) -> Result<u64, String> {
     if value.len() == width
         && value.bytes().all(|byte| byte.is_ascii_hexdigit())
         && let Ok(id) = u64::from_str_radix(value, 16)
@@ -56,27 +55,6 @@ fn hex_id(value: &str, width: usize) -> Result<u64, String> {
         return Ok(id);
     }
     Err("invalid Moon or seed ID".to_owned())
-}
-
-fn candidates(moon: &Moon) -> BTreeSet<(u64, MoonEndpoint)> {
-    moon.roots
-        .iter()
-        .filter_map(|root| root.node_address().map(|id| (id, root)))
-        .flat_map(|(id, root)| {
-            root.stable_endpoints
-                .iter()
-                .copied()
-                .map(MoonEndpoint::udp)
-                .chain(
-                    moon.extended_endpoints
-                        .get(&id)
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
-                )
-                .map(move |endpoint| (id, endpoint))
-        })
-        .collect()
 }
 
 #[derive(Deserialize)]
@@ -102,9 +80,10 @@ impl ProbeRequest {
 }
 
 pub(super) async fn probe_requests(
-    host: &Host,
+    host: &Arc<Host>,
     node: &NodeHandle,
     streams: &MoonTcpStreams,
+    mut bindings: watch::Receiver<Arc<Binding>>,
     mut requests: watch::Receiver<String>,
 ) {
     while requests.changed().await.is_ok() {
@@ -126,7 +105,7 @@ pub(super) async fn probe_requests(
             );
             continue;
         };
-        let mut endpoints = candidates(&moon);
+        let mut endpoints = moon.endpoint_candidates();
         let target = request.target();
         if let Ok(Some(target)) = &target {
             // Restrict network requests to the signed definition for this exact root.
@@ -138,41 +117,45 @@ pub(super) async fn probe_requests(
             );
             continue;
         }
+        let binding = bindings.borrow_and_update().id();
         let deadline = Instant::now() + Duration::from_secs(24);
-        let mut results = Vec::new();
-        for (root, endpoint) in endpoints {
-            let addresses = timeout_at(deadline, endpoint.resolve()).await;
-            let Ok(Ok(addresses)) = addresses else {
-                results.push(json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(), "outcome": "dns-failed"}));
-                continue;
-            };
-            let addresses: BTreeSet<_> = addresses.into_iter().collect();
-            if addresses.is_empty() {
-                results.push(json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(), "outcome": "dns-failed"}));
+        let measure = async {
+            let mut results = Vec::new();
+            for (root, endpoint) in endpoints {
+                let addresses = timeout_at(
+                    deadline,
+                    moon_paths::resolve_addresses(host, binding, &endpoint),
+                )
+                .await;
+                if let Ok(Ok(addresses)) = addresses
+                    && !addresses.is_empty()
+                {
+                    for address in addresses {
+                        results.push(
+                            probe_address(
+                                host,
+                                node,
+                                streams,
+                                (moon.id, root),
+                                &endpoint,
+                                (binding, address),
+                                deadline,
+                            )
+                            .await,
+                        );
+                    }
+                } else {
+                    results.push(json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(), "outcome": "dns-failed"}));
+                }
             }
-            for address in addresses
-                .iter()
-                .filter(|address| address.is_ipv4())
-                .take(4)
-                .chain(addresses.iter().filter(|address| address.is_ipv6()).take(4))
-            {
-                results.push(
-                    probe_address(
-                        host,
-                        node,
-                        streams,
-                        (moon.id, root),
-                        &endpoint,
-                        *address,
-                        deadline,
-                    )
-                    .await,
-                );
-            }
-        }
-        let _ = host.publish_moon_probe(
-            &json!({"id": world, "revision": moon.timestamp, "results": results}).to_string(),
-        );
+            json!({"id": world, "revision": moon.timestamp, "results": results})
+        };
+        let result = tokio::select! {
+            biased;
+            _ = bindings.changed() => json!({"id": world, "revision": moon.timestamp, "results": [], "unavailable": true}),
+            result = measure => result,
+        };
+        let _ = host.publish_moon_probe(&result.to_string());
     }
 }
 
@@ -182,44 +165,30 @@ async fn probe_address(
     streams: &MoonTcpStreams,
     (world, root): (u64, u64),
     endpoint: &MoonEndpoint,
-    address: SocketAddr,
+    (binding, address): (i64, SocketAddr),
     deadline: Instant,
 ) -> Value {
     let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
     let mut connected = false;
-    let mut socket = None;
     let outcome = timeout_at(deadline, async {
-        let resolved = if endpoint.transport() == MoonTransport::Tcp {
-            let tcp = if address.is_ipv4() {
-                tokio::net::TcpSocket::new_v4()
-            } else {
-                tokio::net::TcpSocket::new_v6()
-            }?;
-            host.protect(tcp.as_raw_fd())?;
-            let stream = tcp.connect(address).await?;
+        if endpoint.transport() == MoonTransport::Tcp {
+            let stream = moon_paths::connect(host, binding, address).await?;
             connected = true;
-            let resolved = streams.connect(stream, world, root).await?;
-            socket = resolved.stream_socket();
-            resolved
+            streams
+                .probe_moon_path(node, world, root, address, Some(stream))
+                .await
         } else {
-            ResolvedMoonEndpoint::udp(world, root, address)
-        };
-        let id = node
-            .start_moon_diagnostic(resolved)
-            .await
-            .map_err(std::io::Error::other)?
-            .ok_or_else(|| std::io::Error::other("Moon probe unavailable on this path"))?;
-        node.wait_for_moon_diagnostic(id)
-            .await
-            .map_err(std::io::Error::other)
+            let path = rusttier::ResolvedMoonEndpoint::udp_on_socket(world, root, address, binding)
+                .ok_or(MoonDiagnosticError::Unavailable)?;
+            node.probe_moon_path(path).await
+        }
     })
     .await;
-    if let Some(socket) = socket {
-        streams.close(socket);
-    }
     let (status, elapsed) = match outcome {
         Ok(Ok(elapsed)) => ("verified", Some(elapsed)),
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+        Ok(Err(MoonDiagnosticError::Transport(error)))
+            if error.kind() == std::io::ErrorKind::ConnectionRefused =>
+        {
             ("refused", None)
         }
         _ if connected => ("unverified", None),

@@ -64,12 +64,13 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 internal fun MoonPeerList(
-    sessionActive: Boolean,
+    connection: ConnectionState,
     modifier: Modifier,
     navigation: MoonNavigation,
     navigate: (MoonNavigation) -> Unit,
     peers: LazyListScope.() -> Unit,
 ) {
+    val sessionActive = connection.selectedProfiles.isNotEmpty()
     val context = LocalContext.current
     val settings = remember { MoonSettings.get(context) }
     val entries by settings.view.collectAsState()
@@ -88,10 +89,11 @@ internal fun MoonPeerList(
     if (viewedMoon != null) {
         val probe = probes[viewedMoon.id].takeIf { sessionActive }
         MoonDetail(
-            viewedMoon, endpoint, probe, sessionActive, busy, modifier,
+            viewedMoon, endpoint, probe, connection, busy, modifier,
             openEndpoint = { navigate(MoonNavigation(viewedMoon.id, it.root, it.url)) },
             test = { settings.probe(viewedMoon.id, endpoint) },
             remove = { removing = viewedMoon.id },
+            prefer = { settings.prefer(viewedMoon.id, it) },
         )
     } else {
         LazyColumn(
@@ -233,16 +235,34 @@ private fun moonDetailColor(): Color = if (MaterialTheme.colorScheme.surface.lum
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MoonDetail(
-    moon: MoonEntry, endpoint: MoonEndpointRow?, probe: MoonProbeState?, sessionActive: Boolean,
-    busy: Boolean, modifier: Modifier, openEndpoint: (MoonEndpointRow) -> Unit, test: () -> Unit, remove: () -> Unit,
+    moon: MoonEntry, endpoint: MoonEndpointRow?, probe: MoonProbeState?, connection: ConnectionState,
+    busy: Boolean, modifier: Modifier, openEndpoint: (MoonEndpointRow) -> Unit, test: () -> Unit,
+    remove: () -> Unit, prefer: (MoonEndpointRow?) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val monospace = FontFamily.Monospace
+    val sessionActive = connection.selectedProfiles.isNotEmpty()
     val hasEndpoints = moon.revision != null && moon.roots.any { it.endpoints.isNotEmpty() }
     val canTest = sessionActive && !busy && hasEndpoints
     var choosingSpeedEndpoint by rememberSaveable(moon.id) { mutableStateOf(false) }
+    var speedEndpoint by rememberSaveable(moon.id) { mutableStateOf<String?>(null) }
+    val endpoints = moon.endpoints()
+    val selectedSpeedEndpoint = endpoints.firstOrNull { it.selectionKey == speedEndpoint }
+    fun networksFor(row: MoonEndpointRow): List<ConnectionState> =
+        connection.peers.firstOrNull { it.id == row.root }?.let { speedNetworks(it, connection) }.orEmpty()
     if (choosingSpeedEndpoint && endpoint == null) {
-        MoonSpeedPicker(moon.endpoints()) { choosingSpeedEndpoint = false }
+        MoonSpeedPicker(endpoints, canTest = { networksFor(it).isNotEmpty() },
+            dismiss = { choosingSpeedEndpoint = false }) {
+            choosingSpeedEndpoint = false
+            speedEndpoint = it.selectionKey
+        }
+    }
+    selectedSpeedEndpoint?.let { selected ->
+        val verifiedAddress = probe.rowsFor(selected).filter { it.outcome == "verified" && it.address != null }
+            .minByOrNull { it.elapsedMs ?: Long.MAX_VALUE }?.address
+        SpeedTestDialog(selected.root, null, networksFor(selected), MoonSpeedPath(moon.id, selected, verifiedAddress)) {
+            speedEndpoint = null
+        }
     }
     LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -262,6 +282,28 @@ private fun MoonDetail(
                 moon.error?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodySmall) }
             }
         }
+        item(key = "path-preference") {
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val selected = moon.preferred
+                    if (endpoint == null || selected == endpoint) {
+                        StatusBadge(
+                            stringResource(if (selected == null) R.string.moon_selection_automatic else R.string.moon_selection_preferred),
+                            if (selected == null) StatusTone.Neutral else StatusTone.Moon,
+                        )
+                        selected?.let { Text(it.url, fontFamily = monospace, style = MaterialTheme.typography.bodySmall) }
+                    }
+                    Text(stringResource(R.string.moon_selection_fallback), color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall)
+                    if (endpoint != null && selected != endpoint) {
+                        OutlinedButton(onClick = { prefer(endpoint) }) { Text(stringResource(R.string.moon_prefer_endpoint)) }
+                    }
+                    if (selected != null && (endpoint == null || selected == endpoint)) {
+                        OutlinedButton(onClick = { prefer(null) }) { Text(stringResource(R.string.moon_restore_automatic)) }
+                    }
+                }
+            }
+        }
         item(key = "probe-actions") {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (endpoint == null) {
@@ -274,8 +316,14 @@ private fun MoonDetail(
                         }
                     }
                 } else {
-                    Button(onClick = test, enabled = canTest) {
-                        Text(stringResource(R.string.moon_test_endpoint))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = test, enabled = canTest) {
+                            Text(stringResource(R.string.moon_test_endpoint))
+                        }
+                        Button(onClick = { speedEndpoint = endpoint.selectionKey },
+                            enabled = networksFor(endpoint).isNotEmpty()) {
+                            Text(stringResource(R.string.peer_speed_test))
+                        }
                     }
                 }
                 if (!sessionActive) Text(stringResource(R.string.moon_probe_requires_vpn), color = colors.onSurfaceVariant)
@@ -306,7 +354,8 @@ private fun MoonDetail(
                                 }
                                 val elapsed = results.filter { it.outcome == "verified" }.mapNotNull { it.elapsedMs }.minOrNull()
                                 EndpointTableRow("${row.protocol.uppercase()} ${row.port}", stringResource(label),
-                                    elapsed?.let { stringResource(R.string.latency, it) } ?: "—", tone) { openEndpoint(row) }
+                                    elapsed?.let { stringResource(R.string.latency, it) } ?: "—",
+                                    tone, preferred = moon.preferred == row) { openEndpoint(row) }
                             }
                         }
                     }
@@ -345,11 +394,17 @@ private fun MoonDetail(
     }
 }
 
+private val MoonEndpointRow.selectionKey get() = "$root/$url"
+
 @Composable
-private fun MoonSpeedPicker(endpoints: List<MoonEndpointRow>, dismiss: () -> Unit) {
+private fun MoonSpeedPicker(
+    endpoints: List<MoonEndpointRow>, canTest: (MoonEndpointRow) -> Boolean,
+    dismiss: () -> Unit, open: (MoonEndpointRow) -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val selectedLabel = stringResource(R.string.moon_speed_endpoint_selected)
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedEndpoint = endpoints.firstOrNull { it.selectionKey == selected }
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text(stringResource(R.string.peer_speed_test)) },
@@ -359,7 +414,7 @@ private fun MoonSpeedPicker(endpoints: List<MoonEndpointRow>, dismiss: () -> Uni
                 Column(Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()).selectableGroup(),
                     verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     endpoints.forEach { endpoint ->
-                        val key = "${endpoint.root}/${endpoint.url}"
+                        val key = endpoint.selectionKey
                         val checked = selected == key
                         Row(Modifier.fillMaxWidth().selectable(
                             selected = checked, role = Role.RadioButton, onClick = { selected = key },
@@ -375,25 +430,36 @@ private fun MoonSpeedPicker(endpoints: List<MoonEndpointRow>, dismiss: () -> Uni
                         }
                     }
                 }
-                Text(stringResource(R.string.moon_speed_unavailable), color = colors.onSurfaceVariant)
+                if (selectedEndpoint != null && !canTest(selectedEndpoint)) {
+                    Text(stringResource(R.string.peer_speed_no_authorization), color = colors.onSurfaceVariant)
+                }
             }
         },
         confirmButton = {
-            Button(onClick = {}, enabled = false) { Text(stringResource(R.string.moon_speed_start)) }
+            Button(onClick = { selectedEndpoint?.let(open) }, enabled = selectedEndpoint?.let(canTest) == true) {
+                Text(stringResource(R.string.moon_speed_configure))
+            }
         },
         dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(android.R.string.cancel)) } },
     )
 }
 
 @Composable
-private fun EndpointTableRow(port: String, status: String, latency: String, tone: StatusTone? = null, click: (() -> Unit)? = null) {
+private fun EndpointTableRow(
+    port: String, status: String, latency: String, tone: StatusTone? = null,
+    preferred: Boolean = false, click: (() -> Unit)? = null,
+) {
     val colors = MaterialTheme.colorScheme
     val style = MaterialTheme.typography.labelMedium
     val modifier = if (click == null) Modifier.background(colors.surfaceContainerHigh) else Modifier.clickable(onClick = click)
     Row(modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(port, Modifier.weight(1f), textAlign = TextAlign.Center, style = style,
-            fontFamily = if (click == null) null else FontFamily.Monospace)
+        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(port, textAlign = TextAlign.Center, style = style,
+                fontFamily = if (click == null) null else FontFamily.Monospace)
+            if (preferred) StatusBadge(stringResource(R.string.moon_selection_preferred), StatusTone.Moon)
+        }
         Box(Modifier.weight(1.45f), contentAlignment = Alignment.Center) {
             if (tone == null) Text(status, textAlign = TextAlign.Center, style = style)
             else StatusBadge(status, tone)

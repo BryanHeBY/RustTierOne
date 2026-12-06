@@ -5,6 +5,8 @@ use std::error::Error;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusttier::{DirectoryStateStore, ManagedIpPlan, NetworkConfig, NetworkStatus, NodeHandle};
@@ -269,7 +271,9 @@ pub(super) struct Signals {
     pub(super) network_changes: watch::Receiver<()>,
     pub(super) peers: watch::Receiver<bool>,
     pub(super) moon_edits: watch::Receiver<String>,
+    pub(super) moon_preferences: watch::Receiver<String>,
     pub(super) moon_probe: watch::Receiver<String>,
+    pub(super) peer_speed: watch::Receiver<String>,
     pub(super) names: watch::Receiver<String>,
     pub(super) profiles: watch::Receiver<String>,
 }
@@ -280,17 +284,21 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
         mut network_changes,
         peers,
         moon_edits,
+        moon_preferences,
         moon_probe,
+        peer_speed,
         names,
         profiles,
     } = signals;
     if !*active.borrow() {
         return Ok(());
     }
-    let first = Binding::open(1, |fd| host.protect(fd))?;
+    let host = Arc::new(host);
+    let first = Binding::open(1, |fd| host.protect(fd, 1))?;
     let (binding, bindings) = watch::channel(first.clone());
     let store = DirectoryStateStore::open(home)?;
-    let (transport, moon_streams) = rusttier::MoonTcpTransport::new(Underlay(bindings));
+    let (transport, moon_streams) = rusttier::MoonTcpTransport::new(Underlay(bindings.clone()));
+    let active_streams = Rc::new(super::moon_paths::ActiveStreams::default());
     let runtime = NodeRuntime::start(store, transport, NodeOptions::default()).await?;
     let node = runtime.handle();
     let result = async {
@@ -308,11 +316,15 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
                     }
                     _ = tokio::time::sleep(Duration::from_secs(2)), if retry => {},
                 }
-                match Binding::open(next_id, |fd| host.protect(fd)) {
+                match Binding::open(next_id, |fd| host.protect(fd, next_id)) {
                     Ok(next) => {
                         next_id += 1;
+                        let retired_streams = active_streams.retire(&moon_streams);
                         let retired = binding.send_replace(next.clone()).id();
                         publish_binding(&node, &next, vec![retired]).await?;
+                        if !retired_streams.is_empty() {
+                            node.retire_moon_streams(retired_streams).await?;
+                        }
                         retry = false;
                     }
                     Err(_) => retry = true,
@@ -326,7 +338,10 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
             _ = node.wait_for_stop() => Ok(()),
             result = update_binding => result,
             () = super::moons::manage(&host, &node, moon_edits, moon_observation) => Ok(()),
-            () = super::moons::probe_requests(&host, &node, &moon_streams, moon_probe) => Ok(()),
+            () = super::moons::probe_requests(&host, &node, &moon_streams, bindings.clone(), moon_probe) => Ok(()),
+            () = super::peer_speed::run(&host, &node, &moon_streams, bindings.clone(), peer_speed) => Ok(()),
+            result = super::moon_paths::run(host.clone(), &node, &moon_streams, bindings, moon_preferences, active_streams.clone()) =>
+                result.map_err(Into::into),
             result = super::names::apply_updates(&node, names) => result,
             result = tunnel(&host, &node, profiles, peers) => result,
         }
