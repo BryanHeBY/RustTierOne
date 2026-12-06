@@ -1,4 +1,4 @@
-//! Expose bounded peer bandwidth tests as owned, cancellable C handles.
+//! Expose authenticated peer bandwidth tests as owned, cancellable C handles.
 
 use std::{future::Future, net::TcpStream, time::Duration};
 
@@ -91,7 +91,10 @@ impl RtPeerMeasurementOptions {
     ) -> Result<(PeerMeasurementMode, PeerSpeedTestOptions), RtResult> {
         let mut limits = PeerSpeedTestOptions::default();
         if input.is_null() {
-            return Ok((PeerMeasurementMode::Both, limits));
+            return Ok((
+                PeerMeasurementMode::Both,
+                PeerSpeedTestOptions::unpaced(limits.duration_ms),
+            ));
         }
         // SAFETY: The caller provides an aligned, live input of the declared size.
         let size = unsafe { input.cast::<u32>().read() } as usize;
@@ -120,7 +123,42 @@ impl RtPeerMeasurementOptions {
         if input.max_bytes_per_direction != 0 {
             limits.max_bytes_per_direction = input.max_bytes_per_direction;
         }
-        Ok((mode, limits.validate().map_err(test_status)?))
+        if input.max_bytes_per_second == 0 && input.max_bytes_per_direction == 0 {
+            limits = PeerSpeedTestOptions::unpaced(limits.duration_ms);
+        }
+        Ok((mode, limits.validate_measurement().map_err(test_status)?))
+    }
+}
+
+#[cfg(test)]
+mod measurement_options_tests {
+    use super::*;
+
+    #[test]
+    fn independent_measurement_defaults_are_unpaced_and_explicit_caps_still_work() {
+        let (_, default) = unsafe { RtPeerMeasurementOptions::parse(std::ptr::null()) }.unwrap();
+        assert_eq!(default.max_bytes_per_second, 0);
+        assert_eq!(default.max_bytes_per_direction, 0);
+        let mut input = RtPeerMeasurementOptions {
+            struct_size: std::mem::size_of::<RtPeerMeasurementOptions>() as u32,
+            mode: 2,
+            duration_ms: 5_000,
+            max_bytes_per_second: 0,
+            max_bytes_per_direction: 0,
+        };
+        let (_, custom) = unsafe { RtPeerMeasurementOptions::parse(&input) }.unwrap();
+        assert_eq!(custom.duration_ms, 5_000);
+        assert_eq!(custom.max_bytes_per_second, 0);
+        assert_eq!(custom.max_bytes_per_direction, 0);
+        input.max_bytes_per_second = 32 * 1024;
+        let (_, explicit) = unsafe { RtPeerMeasurementOptions::parse(&input) }.unwrap();
+        assert_eq!(explicit.max_bytes_per_second, input.max_bytes_per_second);
+        assert_eq!(
+            explicit.max_bytes_per_direction,
+            PeerSpeedTestOptions::default().max_bytes_per_direction
+        );
+        input.duration_ms = 10_001;
+        assert!(unsafe { RtPeerMeasurementOptions::parse(&input) }.is_err());
     }
 }
 

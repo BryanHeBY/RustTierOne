@@ -597,8 +597,10 @@ enum {
 typedef struct RT_PeerMeasurementOptions {
 	uint32_t struct_size; /* Initialize to sizeof(RT_PeerMeasurementOptions). */
 	uint32_t mode;		  /* A RT_PEER_MEASUREMENT_* mode above. */
-	/* Zero selects the default; limits must be zero in PING mode.
-	 * Units and bounds match RT_PeerSpeedTestOptions. */
+	/* Zero duration selects the default. Both traffic limits zero measure without
+	 * an application rate or byte cap. With one positive traffic limit, a zero
+	 * counterpart takes its bounded default. Nonzero values use the legacy
+	 * units and bounds. All three fields must be zero in PING mode. */
 	uint32_t duration_ms;
 	uint32_t max_bytes_per_second;
 	uint32_t max_bytes_per_direction;

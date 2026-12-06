@@ -59,9 +59,9 @@ pub struct PeerSpeedTestRequest {
     pub network_id: Option<String>,
     /// Desired transfer duration in milliseconds for each direction.
     pub duration_ms: Option<u32>,
-    /// Maximum transfer rate per direction, in bytes per second.
+    /// Optional transfer-rate cap in bytes per second. With both caps omitted, independent tests are unpaced.
     pub max_bytes_per_second: Option<u32>,
-    /// Maximum bytes transferred in one direction.
+    /// Optional cap on the number of payload bytes transferred in one direction.
     pub max_bytes_per_direction: Option<u32>,
 }
 

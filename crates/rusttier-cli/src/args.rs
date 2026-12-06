@@ -77,7 +77,7 @@ pub(super) enum Command {
         #[arg(long)]
         tcp_port: Option<NonZeroU16>,
     },
-    /// Measure latency and bounded transfer rates on the current path to a RustTier peer.
+    /// Measure latency and transfer rates on the current path to a RustTier peer.
     #[cfg(feature = "peer-speed-test")]
     SpeedTest {
         #[arg(value_parser = hex_id::<10>)]
@@ -289,10 +289,10 @@ pub(super) struct SpeedTestLimits {
     /// Transfer duration per direction, in milliseconds (250–10000).
     #[arg(long, value_parser = clap::value_parser!(u32).range(250..=10000))]
     duration_ms: Option<u32>,
-    /// Application payload rate limit per direction, in bytes per second (16384–2097152).
+    /// Optional per-direction application rate cap in bytes per second (16384–2097152).
     #[arg(long, value_parser = clap::value_parser!(u32).range(16384..=2097152))]
     max_bytes_per_second: Option<u32>,
-    /// Total application payload byte limit per direction (1024–8388608).
+    /// Optional per-direction application payload cap in bytes (1024–8388608).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1024..=8388608))]
     max_bytes_per_direction: Option<u32>,
 }
@@ -649,6 +649,32 @@ mod speed_test_modes {
         assert!(
             Options::try_parse_from(["rusttier-cli", "speed-test-responder", "maybe"]).is_err()
         );
+    }
+
+    #[test]
+    fn speed_test_does_not_request_caps_unless_explicit() {
+        for (args, cap) in [
+            (&[][..], None),
+            (&["--max-bytes-per-second", "65536"][..], Some(65_536)),
+        ] {
+            let mut command = vec![
+                "rusttier-cli",
+                "speed-test",
+                "123456789a",
+                "--duration-ms",
+                "5000",
+            ];
+            command.extend_from_slice(args);
+            let Some(Command::SpeedTest { limits, .. }) =
+                Options::try_parse_from(command).unwrap().command
+            else {
+                panic!("expected speed-test command");
+            };
+            let request = limits.request();
+            assert_eq!(request.duration_ms, Some(5_000));
+            assert_eq!(request.max_bytes_per_second, cap);
+            assert_eq!(request.max_bytes_per_direction, None);
+        }
     }
 
     #[test]

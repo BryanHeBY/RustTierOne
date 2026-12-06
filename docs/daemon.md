@@ -12,7 +12,7 @@ Official packages use the default client features. Source builds can disable ext
 | `peer-display-names` | Publish a display name, manage local peer aliases, and show peer names |
 | `peer-network-ips` | Request and show learned peer addresses from joined networks |
 | `network-probe` | Run overlay ICMP echo and TCP connection tests |
-| `peer-speed-test` | Measure bounded bidirectional throughput and latency on authorized peer paths |
+| `peer-speed-test` | Measure bidirectional throughput and latency on authorized peer paths |
 | `linux-split-dns` | Apply per-network DNS policy through systemd-resolved on Linux |
 
 For example, build the daemon and CLI with only Moon endpoint extensions enabled.
@@ -222,7 +222,7 @@ Run `rusttier-cli speed-test <peer-id> --network <network-id>` to measure the cu
 
 Use `--mode ping|download|upload|both`; the default is `both`. The initiating node runs an authenticated latency/jitter measurement, then download, then upload. The responder executes one requested operation at a time and does not select the next phase. Ping here measures the authenticated RustTier path, not system ICMP. A result omits directions that were not requested and jitter when there are not enough samples.
 
-Transfers default to two seconds at 512 KiB/s. Use `--duration-ms` and `--max-bytes-per-second` to adjust duration and rate. The byte budget derives from these values up to 8 MiB unless set explicitly with `--max-bytes-per-direction`. The responder requires shared-network credentials and enforces its own traffic limits.
+Independent transfers default to two seconds per direction with no fixed application rate or byte cap; `--duration-ms` controls the measurement window. The responder still requires authenticated shared-network credentials, limits concurrent sessions and rejects work outside the session deadline. Effective throughput still depends on the selected path and transport. `--max-bytes-per-second` and `--max-bytes-per-direction` are opt-in caps for existing callers; setting either uses the bounded mode. The legacy speed-test endpoints retain their prior traffic caps.
 
 Use `--json` or authenticated `POST /peer/{id}/measurement` for structured results. Send `{"mode":"both","request":{"networkId":"0123456789abcdef"}}`, with optional `durationMs`, `maxBytesPerSecond`, and `maxBytesPerDirection` inside `request`. For live progress, use `Accept: application/x-ndjson`. The bounded stream sends best-effort observations followed by a terminal result or HTTP error frame. Disconnecting cancels pending work. For pre-existing callers the old `/speed-test` routes keep their original request and response contract.
 

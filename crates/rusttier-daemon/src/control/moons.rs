@@ -64,7 +64,9 @@ async fn measurement(
         >,
     >,
 ) -> super::peer_speed_test::MeasurementResponse {
-    use super::peer_speed_test::{limits, measurement_reply, network_for_test, respond, sdk_mode};
+    use super::peer_speed_test::{
+        measurement_limits, measurement_reply, network_for_test, respond, sdk_mode,
+    };
     use rusttier_management_client::peer_speed_test::{
         MoonSpeedTestEndpoint, PeerMeasurementReply,
     };
@@ -95,7 +97,7 @@ async fn measurement(
                 (id, root, endpoint),
                 request.address,
                 network,
-                limits(&request.options, true),
+                measurement_limits(&request.options),
                 (sdk_mode(mode), progress),
             )
             .await

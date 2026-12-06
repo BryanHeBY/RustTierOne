@@ -80,7 +80,7 @@ async fn measurement(
             .peer_measurement_with_progress(
                 id,
                 network,
-                limits(&request, true),
+                measurement_limits(&request),
                 sdk_mode(mode),
                 progress,
             )
@@ -284,6 +284,21 @@ pub(super) async fn network_for_test(
         .map_err(node_error)
 }
 
+pub(super) fn measurement_limits(request: &PeerSpeedTestRequest) -> PeerSpeedTestOptions {
+    if request.max_bytes_per_second.unwrap_or_default() == 0
+        && request.max_bytes_per_direction.unwrap_or_default() == 0
+    {
+        return PeerSpeedTestOptions::unpaced(
+            request
+                .duration_ms
+                .unwrap_or(PeerSpeedTestOptions::default().duration_ms),
+        );
+    }
+    // A positive explicit cap requests the historic bounded operation. An
+    // omitted counterpart inherits that operation's former default/derived cap.
+    limits(request, true)
+}
+
 pub(super) fn limits(request: &PeerSpeedTestRequest, live: bool) -> PeerSpeedTestOptions {
     let defaults = PeerSpeedTestOptions::default();
     let mut options = PeerSpeedTestOptions {
@@ -353,6 +368,29 @@ mod progress_tests {
             header::HeaderValue::from_static(SPEED_TEST_STREAM_CONTENT_TYPE),
         );
         headers
+    }
+
+    #[test]
+    fn independent_measurements_default_to_unpaced_without_changing_explicit_caps() {
+        let mut request = PeerSpeedTestRequest {
+            duration_ms: Some(8_000),
+            ..PeerSpeedTestRequest::default()
+        };
+        let options = measurement_limits(&request).validate_measurement().unwrap();
+        assert_eq!(options.duration_ms, 8_000);
+        assert_eq!(options.max_bytes_per_second, 0);
+        assert_eq!(options.max_bytes_per_direction, 0);
+        request.max_bytes_per_second = Some(0);
+        request.max_bytes_per_direction = Some(0);
+        assert!(measurement_limits(&request).validate_measurement().is_ok());
+        request.max_bytes_per_second = Some(32 * 1024);
+        assert!(measurement_limits(&request).validate_measurement().is_err());
+        request.max_bytes_per_direction = None;
+        let options = measurement_limits(&request).validate_measurement().unwrap();
+        assert_eq!(options.max_bytes_per_second, 32 * 1024);
+        assert_eq!(options.max_bytes_per_direction, 8 * 32 * 1024);
+        request.duration_ms = Some(10_001);
+        assert!(measurement_limits(&request).validate_measurement().is_err());
     }
 
     #[test]
