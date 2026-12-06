@@ -881,7 +881,8 @@ jobs:
         run: |
           args=()
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
-          python3 packaging/release.py collect incoming dist "${args[@]}"
+          python3 -B -m unittest discover -s packaging -p test_release.py
+          python3 packaging/release.py collect incoming dist --source-commit "$GITHUB_SHA" "${args[@]}"
           (cd dist && sha256sum --check SHA256SUMS)
           echo "source=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Upload the verified release bundle

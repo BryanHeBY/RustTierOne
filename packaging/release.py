@@ -49,9 +49,29 @@ def linux_name(target):
     return f"rusttier-one-v{version()}-{target}.tar.gz"
 
 
-def manifest(target, files):
-    header = files[HEADER].decode("utf-8")
-    abi_value = int(re.search(r"^#define RT_ABI_VERSION UINT32_C\((0x[0-9a-fA-F]+)\)", header, re.M)[1], 16)
+def header_abi(header):
+    match = re.search(rb"^#define RT_ABI_VERSION UINT32_C\((0x[0-9a-fA-F]{1,8})\)", header, re.M)
+    if not match:
+        raise ValueError("missing or invalid RT_ABI_VERSION in SDK header")
+    value = int(match[1], 16)
+    return f"{value >> 16}.{value & 0xffff}"
+
+
+def matches_source_header(header):
+    # Cross-platform checkouts can materialize different line endings.
+    source = (ROOT / "crates/rusttier-ffi" / HEADER).read_bytes()
+    return header.replace(b"\r\n", b"\n") == source.replace(b"\r\n", b"\n")
+
+
+def require_clean_source(expected):
+    if revision() != expected:
+        raise ValueError("SDK checkout HEAD does not match the expected source commit")
+    # Generated artifacts may be untracked; any staged/unstaged source changes are not allowed.
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT):
+        raise ValueError("SDK release requires a clean tracked source checkout")
+
+
+def manifest(target, files, source):
     core_header = (ROOT / "vendor/zerotier-one/version.h").read_text(encoding="utf-8")
     core_version = ".".join(
         re.search(rf"^#define ZEROTIER_ONE_VERSION_{part}\s+([0-9]+)", core_header, re.M)[1]
@@ -59,9 +79,10 @@ def manifest(target, files):
     )
     metadata = {
         "version": version(),
-        "source_commit": revision(),
+        "source_commit": source,
+        "source_state": "clean",
         "target": target,
-        "c_abi": f"{abi_value >> 16}.{abi_value & 0xffff}",
+        "c_abi": header_abi(files[HEADER]),
         "zerotier_core": core_version,
         "sha256": {name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
     }
@@ -72,31 +93,62 @@ def manifest(target, files):
 
 
 def package_sdk(target, staged, output):
+    source_commit = revision()
+    require_clean_source(source_commit)
     files = {name: (staged / name).read_bytes() for name in (*SDK_LICENSES, HEADER)}
     for name in LIBRARIES[target]:
-        source = "lib/librusttierone.so" if target.startswith("android-") else name
-        files[name] = (staged / source).read_bytes()
+        library = "lib/librusttierone.so" if target.startswith("android-") else name
+        files[name] = (staged / library).read_bytes()
+    if not matches_source_header(files[HEADER]):
+        raise ValueError("staged SDK header does not match the clean source checkout")
+    metadata = manifest(target, files, source_commit)
     output.mkdir(parents=True, exist_ok=True)
     with ZipFile(output / sdk_name(target), "w", ZIP_DEFLATED) as archive:
         for name, data in files.items():
             archive.writestr(name, data)
-        archive.writestr("manifest.json", json.dumps(manifest(target, files), indent=2) + "\n")
+        archive.writestr("manifest.json", json.dumps(metadata, indent=2) + "\n")
 
 
-def read_sdk(target, path):
+def read_sdk(target, path, release_source=None):
     expected = (*SDK_LICENSES, HEADER, *LIBRARIES[target])
     with ZipFile(path) as archive:
         if sorted(archive.namelist()) != sorted((*expected, "manifest.json")):
             raise ValueError(f"{path.name}: unexpected SDK archive contents")
         files = {name: archive.read(name) for name in expected}
-        if json.loads(archive.read("manifest.json")) != manifest(target, files):
+        raw_manifest = archive.read("manifest.json")
+        metadata = json.loads(raw_manifest)
+        if not isinstance(metadata, dict):
+            raise ValueError(f"{path.name}: invalid SDK manifest")
+        hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+        if (
+            metadata.get("target") != target
+            or metadata.get("sha256") != hashes
+            or metadata.get("c_abi") != header_abi(files[HEADER])
+            or not re.fullmatch(r"[0-9a-f]{40}", str(metadata.get("source_commit")))
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(metadata.get("version")))
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(metadata.get("zerotier_core")))
+            or (target.startswith("android-") and (
+                metadata.get("minimum_android_api") != 24
+                or metadata.get("elf_load_alignment_bytes") != 16384
+            ))
+        ):
             raise ValueError(f"{path.name}: SDK manifest or checksums do not match")
-        files["manifest.json"] = archive.read("manifest.json")
+        if release_source is not None and (
+            metadata != manifest(target, files, release_source)
+            or not matches_source_header(files[HEADER])
+        ):
+            raise ValueError(f"{path.name}: SDK provenance or header differs from the expected release source")
+        files["manifest.json"] = raw_manifest
     return files
 
 
-def unpack_sdk(target, directory, output):
-    for name, data in read_sdk(target, directory / sdk_name(target)).items():
+def unpack_sdk(target, source, output):
+    if source.is_dir():
+        matches = list(source.glob(f"rusttier-one-c-sdk-v*-{target}.zip"))
+        if len(matches) != 1:
+            raise ValueError(f"{source}: expected exactly one SDK ZIP for {target}; supply a ZIP path")
+        source = matches[0]
+    for name, data in read_sdk(target, source).items():
         destination = output / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
@@ -125,7 +177,8 @@ def package_linux(target, binaries, output):
                 archive.addfile(info, stream)
 
 
-def collect(incoming, output, tag):
+def collect(incoming, output, tag, source):
+    require_clean_source(source)
     if tag is not None and tag != f"v{version()}":
         raise ValueError(f"tag {tag} must match workspace version v{version()}")
     targets = {sdk_name(target): target for target in LIBRARIES}
@@ -148,11 +201,11 @@ def collect(incoming, output, tag):
             f"unexpected {sorted(found.keys() - expected)}"
         )
 
+    for name, target in targets.items():
+        read_sdk(target, found[name], release_source=source)
     output.mkdir(parents=True, exist_ok=True)
     checksums = []
     for name in sorted(found):
-        if name in targets:
-            read_sdk(targets[name], found[name])
         destination = output / name
         copyfile(found[name], destination)
         with destination.open("rb") as stream:
@@ -173,10 +226,11 @@ def main():
     gather.add_argument("input", type=Path)
     gather.add_argument("output", type=Path)
     gather.add_argument("--tag")
+    gather.add_argument("--source-commit", required=True)
     args = parser.parse_args()
     try:
         if args.command == "collect":
-            collect(args.input, args.output, args.tag)
+            collect(args.input, args.output, args.tag, args.source_commit)
         else:
             actions = {"sdk": package_sdk, "unpack-sdk": unpack_sdk, "linux": package_linux}
             actions[args.command](args.target, args.input, args.output)
