@@ -493,8 +493,8 @@ impl DesktopView {
                 .items_center()
                 .justify_end()
                 .w(px(match self.language {
-                    Language::English => 96.,
-                    Language::SimplifiedChinese => 66.,
+                    Language::English => 110.,
+                    Language::SimplifiedChinese => 82.,
                 }))
                 .flex_shrink_0()
                 .child(content)
@@ -516,129 +516,138 @@ impl DesktopView {
             .flex_col()
             .gap_2()
             .children(moon.roots.iter().map(|root| {
-                let id = root.identity.split(':').next().unwrap_or(&root.identity);
-                div()
-                    .child(format!("{} {id}", self.local("Root node", "根节点")))
-                    .child(
-                        div()
-                            .rounded_md()
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(theme.border)
-                            .overflow_hidden()
-                            .child(
+            let id = root.identity.split(':').next().unwrap_or(&root.identity);
+            div()
+                .child(format!("{} {id}", self.local("Root node", "根节点")))
+                .child(
+                    div()
+                        .rounded_md()
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .p_2()
+                                .bg(theme.muted)
+                                .child(column(
+                                    1.,
+                                    header(self.local("Protocol / port", "协议 / 端口")),
+                                ))
+                                .child(column(1.45, header(self.local("Connectivity", "连通性"))))
+                                .child(column(1., header(self.local("Latency", "延迟"))))
+                                .child(action_column(header(self.local("Action", "操作")))),
+                        )
+                        .children(root_endpoints(moon, root).into_iter().enumerate().map(
+                            |(index, url)| {
+                                let (status, color, elapsed) =
+                                    self.moon_endpoint_summary(state, Some(id), &url, cx);
+                                let caption = endpoint_label(&url);
+                                let preferred =
+                                    moon.endpoint_preference.as_ref().is_some_and(|choice| {
+                                        choice.root == id && choice.endpoint == url
+                                    });
+                                let elapsed =
+                                    elapsed.map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms"));
+                                let choice = exact_speed_choice(
+                                    &moon.id,
+                                    id,
+                                    &url,
+                                    self.local("Root node", "根节点"),
+                                );
+                                let title = if moon.name.is_empty() {
+                                    moon.id.clone()
+                                } else {
+                                    format!("{} · {}", moon.name, moon.id)
+                                };
+                                let can_test = speed_enabled && valid_hex(id, &[10]);
+                                let style = ButtonCustomVariant::new(cx)
+                                    .color(rgb(tint).into())
+                                    .foreground(rgb(ink).into())
+                                    .hover(rgb(hover).into())
+                                    .active(rgb(active).into());
+                                let root_id = id.to_owned();
+                                let moon_id = moon.id.clone();
+                                let url_for_tooltip = url.clone();
+                                let moon = moon.clone();
                                 div()
+                                    .id(format!("moon-endpoint-{}-{id}-{index}", moon.id))
                                     .flex()
                                     .gap_1()
+                                    .relative()
                                     .p_2()
-                                    .bg(theme.muted)
+                                    .border_t_1()
+                                    .border_color(theme.border)
                                     .child(column(
                                         1.,
-                                        header(self.local("Protocol / port", "协议 / 端口")),
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(format!(
+                                                    "moon-endpoint-details-{moon_id}-{id}-{index}",
+                                                ))
+                                                .xsmall()
+                                                .ghost()
+                                                .label(caption)
+                                                .tooltip(url.clone())
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.open_moon_endpoints(
+                                                            moon.clone(),
+                                                            Some((root_id.clone(), url.clone())),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                )),
+                                            )
+                                            .when(preferred, |cell| {
+                                                cell.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.info)
+                                                        .child(self.local("Preferred", "优先")),
+                                                )
+                                            })
+                                            .into_any_element(),
                                     ))
                                     .child(column(
                                         1.45,
-                                        header(self.local("Connectivity", "连通性")),
+                                        status_badge(status, color, theme.foreground)
+                                            .into_any_element(),
                                     ))
-                                    .child(column(1., header(self.local("Latency", "延迟"))))
-                                    .child(action_column(header(self.local("Action", "操作")))),
-                            )
-                            .children(root_endpoints(moon, root).into_iter().enumerate().map(
-                                |(index, url)| {
-                                    let (status, color, elapsed) =
-                                        self.moon_endpoint_summary(state, Some(id), &url, cx);
-                                    let caption = endpoint_label(&url);
-                                    let preferred =
-                                        moon.endpoint_preference.as_ref().is_some_and(|choice| {
-                                            choice.root == id && choice.endpoint == url
-                                        });
-                                    let elapsed = elapsed
-                                        .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms"));
-                                    let choice = exact_speed_choice(
-                                        &moon.id,
-                                        id,
-                                        &url,
-                                        self.local("Root node", "根节点"),
-                                    );
-                                    let title = if moon.name.is_empty() {
-                                        moon.id.clone()
-                                    } else {
-                                        format!("{} · {}", moon.name, moon.id)
-                                    };
-                                    let can_test = speed_enabled && valid_hex(id, &[10]);
-                                    let style = ButtonCustomVariant::new(cx)
-                                        .color(rgb(tint).into())
-                                        .foreground(rgb(ink).into())
-                                        .hover(rgb(hover).into())
-                                        .active(rgb(active).into());
-                                    let root_id = id.to_owned();
-                                    let moon_id = moon.id.clone();
-                                    let url_for_tooltip = url.clone();
-                                    let moon = moon.clone();
-                                    div()
-                                        .id(format!("moon-endpoint-{}-{id}-{index}", moon.id))
-                                        .flex()
-                                        .gap_1()
-                                        .relative()
-                                        .p_2()
-                                        .border_t_1()
-                                        .border_color(theme.border)
-                                        .cursor_pointer()
-                                        .hover(|row| row.bg(theme.muted))
+                                    .child(column(1., div().child(elapsed).into_any_element()))
+                                    .child(action_column(
+                                        Button::new(format!(
+                                            "moon-speed-row-{}-{id}-{index}",
+                                            moon_id
+                                        ))
+                                        .small()
+                                        .custom(style)
+                                        .icon(Icon::default().path("icons/gauge.svg"))
+                                        .label(self.local("Speed test", "测速"))
+                                        .tooltip(url_for_tooltip)
+                                        .disabled(!can_test)
                                         .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.open_moon_endpoints(
-                                                moon.clone(),
-                                                Some((root_id.clone(), url.clone())),
+                                            cx.stop_propagation();
+                                            view.open_speed_test(
+                                                title.clone(),
+                                                vec![choice.clone()],
                                                 window,
                                                 cx,
-                                            )
+                                            );
                                         }))
-                                        .child(column(
-                                            1.,
-                                            div()
-                                                .font_family(theme.mono_font_family.clone())
-                                                .child(caption)
-                                                .when(preferred, |cell| {
-                                                    cell.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.info)
-                                                            .child(self.local("Preferred", "优先")),
-                                                    )
-                                                })
-                                                .into_any_element(),
-                                        ))
-                                        .child(column(
-                                            1.45,
-                                            status_badge(status, color, theme.foreground)
-                                                .into_any_element(),
-                                        ))
-                                        .child(column(1., div().child(elapsed).into_any_element()))
-                                        .child(action_column(
-                                            Button::new(format!(
-                                                "moon-speed-row-{}-{id}-{index}",
-                                                moon_id
-                                            ))
-                                            .small()
-                                            .custom(style)
-                                            .label(self.local("Speed test", "测速"))
-                                            .tooltip(url_for_tooltip)
-                                            .disabled(!can_test)
-                                            .on_click(cx.listener(move |view, _, window, cx| {
-                                                cx.stop_propagation();
-                                                view.open_speed_test(
-                                                    title.clone(),
-                                                    vec![choice.clone()],
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                            .into_any_element(),
-                                        ))
-                                },
-                            )),
-                    )
-            }))
+                                        .into_any_element(),
+                                    ))
+                            },
+                        )),
+                )
+        }))
     }
 
     fn moon_endpoint_labels(&self, moon: &MoonEntry, cx: &Context<Self>) -> Div {
