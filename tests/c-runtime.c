@@ -1,0 +1,164 @@
+// Exercise the public IP runtime from a process that only links the C SDK.
+#define _POSIX_C_SOURCE 200809L
+
+#include "RustTierOne.h"
+#include <arpa/inet.h>
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define FIRST UINT64_C(0xff5f645f65000000)
+#define SECOND UINT64_C(0xff5f665f67000000)
+#define SEED UINT64_C(0xa2b3c4d5e6)
+
+static RT_Bytes bytes(const char *input) { return (RT_Bytes){(const uint8_t *)input, strlen(input)}; }
+
+static int udp_socket(void)
+{
+	struct sockaddr_in local = {0};
+	local.sin_family = AF_INET;
+	local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	assert(fd >= 0);
+	assert(bind(fd, (const struct sockaddr *)&local, sizeof(local)) == 0);
+	return fd;
+}
+
+static uint64_t identity(const RT_Runtime *node)
+{
+	RT_StatusSnapshot *snapshot = NULL;
+	assert(RT_Runtime_status(node, &snapshot) == RT_OK);
+	uint64_t id = RT_StatusSnapshot_view(snapshot)->address;
+	RT_StatusSnapshot_free(snapshot);
+	assert(id != 0);
+	return id;
+}
+
+static RT_IpPort *open_port(const RT_Runtime *node, uint64_t network, uint64_t *revision)
+{
+	RT_IpPort *port = NULL;
+	assert(RT_Runtime_requestNetworkConfiguration(node, network) == RT_OK);
+	assert(RT_Runtime_openIpPort(node, network, NULL, 0, &port) == RT_OK);
+	for (unsigned int retry = 0; retry < 100; ++retry) {
+		RT_NetworkSnapshot *snapshot = NULL;
+		RT_ResultCode code = RT_IpPort_configuration(port, revision, &snapshot);
+		if (code == RT_OK) {
+			const RT_NetworkInfo *view = RT_NetworkSnapshot_view(snapshot);
+			assert(view->id == network);
+			uint32_t status = view->status;
+			RT_NetworkSnapshot_free(snapshot);
+			if (status == RT_NETWORK_OK)
+				return port;
+		}
+		else {
+			assert(code == RT_ERROR_NOT_FOUND);
+		}
+		nanosleep(&(struct timespec){.tv_nsec = 20000000L}, NULL);
+	}
+	fprintf(stderr, "network %016llx did not reach OK\n", (unsigned long long)network);
+	abort();
+}
+
+static void check_buffer(RT_Buffer *buffer, const char *expected)
+{
+	RT_Bytes data = RT_Buffer_bytes(buffer);
+	char *copy = malloc(data.size + 1);
+	assert(copy);
+	memcpy(copy, data.data, data.size);
+	copy[data.size] = 0;
+	assert(strstr(copy, expected));
+	assert(!strstr(copy, "identity.secret"));
+	assert(!strstr(copy, "authenticationUrl"));
+	free(copy);
+	RT_Buffer_free(buffer);
+}
+
+int main(void)
+{
+	const char *temporary = getenv("TMPDIR");
+	if (!temporary)
+		temporary = "/tmp";
+	char home[4096];
+	assert(snprintf(home, sizeof(home), "%s/rt-c-runtime.XXXXXX", temporary) > 0);
+	assert(mkdtemp(home));
+	assert(RT_abiVersion() >= UINT32_C(0x00010003));
+	RT_Runtime *runtime = NULL;
+	assert(RT_Runtime_new(bytes(home), &runtime) == RT_OK);
+	uint64_t saved = identity(runtime);
+	assert(RT_Runtime_waitStopped(runtime, 0) == RT_ERROR_TIMED_OUT);
+
+	int fd = udp_socket();
+	assert(RT_Runtime_updateUdp(runtime, fd, 1, NULL, 0) == RT_OK);
+	assert(close(fd) == 0);
+	assert(RT_Runtime_updateUdp(runtime, -1, 1, NULL, 0) == RT_ERROR_STALE_GENERATION);
+	fd = udp_socket();
+	assert(RT_Runtime_updateUdp(runtime, fd, 2, NULL, 0) == RT_OK);
+	assert(close(fd) == 0);
+	assert(identity(runtime) == saved);
+
+	assert(RT_Runtime_join(runtime, FIRST) == RT_OK);
+	assert(RT_Runtime_join(runtime, SECOND) == RT_OK);
+	uint64_t a_revision = 0, b_revision = 0;
+	RT_IpPort *a = open_port(runtime, FIRST, &a_revision);
+	RT_IpPort *b = open_port(runtime, SECOND, &b_revision);
+	assert(a_revision > 0 && b_revision > 0);
+	RT_IpPacket *packet = NULL;
+	assert(RT_IpPort_tryReceive(a, &packet) == RT_ERROR_WOULD_BLOCK);
+	assert(packet == NULL);
+	assert(RT_IpPort_waitClosed(a, 0) == RT_ERROR_TIMED_OUT);
+	assert(RT_IpPort_requestClose(a) == RT_OK);
+	assert(RT_IpPort_waitClosed(a, 3000) == RT_OK);
+	assert(RT_IpPort_waitClosed(a, 0) == RT_OK);
+	RT_IpPort_free(a);
+	a = open_port(runtime, FIRST, &a_revision);
+
+	assert(RT_Runtime_setNetworkEnabled(runtime, FIRST, 0) == RT_OK);
+	uint8_t ip[20] = {0x45, 0, 0, 20, 0, 0, 0, 0, 32, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2};
+	assert(RT_IpPort_enqueue(a, (RT_Bytes){ip, sizeof(ip)}, NULL) == RT_ERROR_PORT_CLOSED);
+	assert(RT_IpPort_waitClosed(a, 3000) == RT_OK);
+	RT_IpPort_free(a);
+	assert(RT_IpPort_enqueue(b, (RT_Bytes){ip, sizeof(ip)}, NULL) == RT_OK);
+	assert(RT_Runtime_leave(runtime, SECOND) == RT_OK);
+	assert(RT_IpPort_waitClosed(b, 3000) == RT_OK);
+	RT_IpPort_free(b);
+
+	uint64_t world = 1;
+	assert(RT_inspectMoon(bytes("not a Moon"), &world) != RT_OK);
+	assert(world == 0);
+	assert(RT_Runtime_configureMoon(runtime, SEED, SEED, bytes("fixture"), (RT_Bytes){0}) == RT_OK);
+	RT_Buffer *view = NULL;
+	assert(RT_Runtime_diagnostics(runtime, &view) == RT_OK);
+	check_buffer(view, "\"enabled\":false");
+	assert(RT_Runtime_requestStop(runtime) == RT_OK);
+	assert(RT_Runtime_waitStopped(runtime, 3000) == RT_OK);
+	assert(RT_Runtime_waitStopped(runtime, 0) == RT_OK);
+	assert(RT_Runtime_free(runtime) == RT_OK);
+
+	assert(RT_Runtime_new(bytes(home), &runtime) == RT_OK);
+	assert(identity(runtime) == saved);
+	assert(RT_Runtime_openIpPort(runtime, FIRST, NULL, 0, &a) == RT_ERROR_NOT_FOUND);
+	assert(RT_Runtime_moons(runtime, &view) == RT_OK);
+	check_buffer(view, "000000a2b3c4d5e6");
+	assert(RT_Runtime_deorbit(runtime, SEED) == RT_OK);
+	assert(RT_Runtime_setNetworkEnabled(runtime, FIRST, 1) == RT_OK);
+	a = open_port(runtime, FIRST, &a_revision);
+	assert(RT_IpPort_requestClose(a) == RT_OK);
+	assert(RT_IpPort_waitClosed(a, 3000) == RT_OK);
+	RT_IpPort_free(a);
+	assert(RT_Runtime_leave(runtime, FIRST) == RT_OK);
+	assert(RT_Runtime_free(runtime) == RT_OK);
+
+	const char *files[] = {"identity.secret", "identity.public", ".rusttier.lock", "networks.d/paused",
+						   "networks.d",	  "moons.d",		 "peers.d"};
+	for (size_t index = 0; index < sizeof(files) / sizeof(*files); ++index) {
+		char path[4200];
+		assert(snprintf(path, sizeof(path), "%s/%s", home, files[index]) > 0);
+		(void)remove(path);
+	}
+	(void)rmdir(home);
+	puts("RustTier C packet runtime smoke test passed");
+}

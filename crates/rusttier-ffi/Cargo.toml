@@ -13,3 +13,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 rusttier = { path = "../rusttier", default-features = false, features = ["moon-endpoints"] }
+
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+serde_json = "1"
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "sync", "time"] }

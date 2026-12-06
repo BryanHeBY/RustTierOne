@@ -34,8 +34,8 @@ impl RtStatusSnapshot {
 
 #[repr(C)]
 pub struct RtPrefix {
-    address: RtEndpoint,
-    prefix_length: u8,
+    pub(crate) address: RtEndpoint,
+    pub(crate) prefix_length: u8,
 }
 
 impl From<AddressPrefix> for RtPrefix {

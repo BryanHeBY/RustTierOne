@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define RT_ABI_VERSION UINT32_C(0x00010002)
+#define RT_ABI_VERSION UINT32_C(0x00010003)
 #define RT_FIRST_MOON_STREAM_SOCKET INT64_C(4611686018427387904)
 
 typedef struct RT_Node RT_Node;
@@ -40,6 +40,11 @@ enum {
 	RT_ERROR_BUSY = -9,
 	RT_ERROR_INTERNAL = -10,
 	RT_ERROR_PACKET_TOO_LARGE = -11,
+	RT_ERROR_WOULD_BLOCK = -12,
+	RT_ERROR_PORT_CLOSED = -13,
+	RT_ERROR_NOT_AUTHORIZED = -14,
+	RT_ERROR_TIMED_OUT = -15,
+	RT_ERROR_STALE_GENERATION = -16,
 };
 
 typedef struct RT_Version {
@@ -292,7 +297,7 @@ RT_API RT_ResultCode RT_CALL RT_Node_installMoon(RT_Node *node, uint64_t world, 
 /* Use socket -1 for UDP or a host-owned stream ID at or above RT_FIRST_MOON_STREAM_SOCKET. */
 RT_API RT_ResultCode RT_CALL RT_Node_probeMoonEndpoint(RT_Node *node, uint64_t world, uint64_t root, int64_t socket,
 													   const RT_Endpoint *remote, uint64_t *ticket);
-/* Consume the authenticated round-trip time. RT_NOT_FOUND means no reply is ready. */
+/* Consume the authenticated round-trip time. RT_ERROR_NOT_FOUND means no reply is ready. */
 RT_API RT_ResultCode RT_CALL RT_Node_moonProbeResult(RT_Node *node, uint64_t ticket, uint64_t *elapsed_ms);
 RT_API RT_ResultCode RT_CALL RT_Node_orbit(RT_Node *node, uint64_t world, uint64_t seed);
 RT_API RT_ResultCode RT_CALL RT_Node_deorbit(RT_Node *node, uint64_t world);
@@ -334,6 +339,92 @@ RT_API void RT_CALL RT_NetworkList_free(RT_NetworkList *list);
 RT_API size_t RT_CALL RT_PeerList_count(const RT_PeerList *list);
 RT_API const RT_PeerInfo *RT_CALL RT_PeerList_at(const RT_PeerList *list, size_t index);
 RT_API void RT_CALL RT_PeerList_free(RT_PeerList *list);
+
+#if defined(__linux__) || defined(__ANDROID__)
+typedef struct RT_Runtime RT_Runtime;
+typedef struct RT_IpPort RT_IpPort;
+typedef struct RT_IpPacket RT_IpPacket;
+typedef struct RT_Buffer RT_Buffer;
+
+/* Socket and TUN ownership stay with the host. Runtime controls may block;
+ * drive them on a control worker. Enqueue and tryReceive never wait for I/O.
+ * Keep handles alive through calls and serialize each free with their callers.
+ * The state directory is an absolute UTF-8 path. One node may open it at a time. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_new(RT_Bytes state_directory, RT_Runtime **out);
+RT_API RT_ResultCode RT_CALL RT_Runtime_requestStop(const RT_Runtime *runtime);
+/* Wait may time out without consuming the result. Free waits for teardown. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_waitStopped(const RT_Runtime *runtime, uint32_t timeout_ms);
+RT_API RT_ResultCode RT_CALL RT_Runtime_free(RT_Runtime *runtime);
+
+/* The host first protects, binds and makes the socket available exclusively
+ * for SDK packet I/O. The SDK duplicates it, enables nonblocking mode and
+ * retires the previous binding. Pass fd -1 to publish an offline generation.
+ * Generations must increase and be less than RT_FIRST_MOON_STREAM_SOCKET.
+ * Endpoints describe the new socket's local port. An empty list uses getsockname. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_updateUdp(const RT_Runtime *runtime, int32_t fd, uint64_t generation,
+												  const RT_Endpoint *endpoints, size_t count);
+RT_API RT_ResultCode RT_CALL RT_Runtime_join(const RT_Runtime *runtime, uint64_t network);
+RT_API RT_ResultCode RT_CALL RT_Runtime_leave(const RT_Runtime *runtime, uint64_t network);
+RT_API RT_ResultCode RT_CALL RT_Runtime_setNetworkEnabled(const RT_Runtime *runtime, uint64_t network, uint8_t enabled);
+RT_API RT_ResultCode RT_CALL RT_Runtime_requestNetworkConfiguration(const RT_Runtime *runtime, uint64_t network);
+RT_API RT_ResultCode RT_CALL RT_Runtime_status(const RT_Runtime *runtime, RT_StatusSnapshot **out);
+RT_API RT_ResultCode RT_CALL RT_Runtime_network(const RT_Runtime *runtime, uint64_t network, RT_NetworkSnapshot **out);
+RT_API RT_ResultCode RT_CALL RT_Runtime_peers(const RT_Runtime *runtime, RT_PeerList **out);
+/* Versioned JSON with node status, enabled/paused memberships, peers and Moons.
+ * Use this export for diagnostics. Network snapshots can contain login data. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_diagnostics(const RT_Runtime *runtime, RT_Buffer **out);
+
+/* Open one IP port on an enabled network. Pass NULL, 0 to use the default
+ * neighbor addresses, or a non-null pointer with count zero to start with none. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_openIpPort(const RT_Runtime *runtime, uint64_t network,
+												   const RT_IpPrefix *addresses, size_t count, RT_IpPort **out);
+RT_API RT_ResultCode RT_CALL RT_IpPort_setLocalAddresses(const RT_IpPort *port, const RT_IpPrefix *addresses,
+														 size_t count);
+/* The entire IP packet is copied on admission. RT_OK means queued for local
+ * processing. Pass NULL for an on-link destination, or an IP with port zero. */
+RT_API RT_ResultCode RT_CALL RT_IpPort_enqueue(const RT_IpPort *port, RT_Bytes packet, const RT_Endpoint *gateway);
+/* Wait for local neighbor resolution and admission to the overlay core.
+ * Success is not a remote receipt. Run this on a control worker. */
+RT_API RT_ResultCode RT_CALL RT_IpPort_send(const RT_IpPort *port, RT_Bytes packet, const RT_Endpoint *gateway,
+											uint32_t timeout_ms);
+RT_API RT_ResultCode RT_CALL RT_IpPort_tryReceive(const RT_IpPort *port, RT_IpPacket **out);
+RT_API RT_Bytes RT_CALL RT_IpPacket_bytes(const RT_IpPacket *packet);
+/* Recheck after waiting for the host's nonblocking TUN writer. */
+RT_API uint8_t RT_CALL RT_IpPacket_isDeliverable(const RT_IpPacket *packet);
+RT_API void RT_CALL RT_IpPacket_free(RT_IpPacket *packet);
+/* Local revision scopes changes to this port. The network view also contains
+ * the original controller revision. */
+RT_API RT_ResultCode RT_CALL RT_IpPort_configuration(const RT_IpPort *port, uint64_t *local_revision,
+													 RT_NetworkSnapshot **out);
+RT_API RT_ResultCode RT_CALL RT_IpPort_requestClose(const RT_IpPort *port);
+RT_API RT_ResultCode RT_CALL RT_IpPort_waitClosed(const RT_IpPort *port, uint32_t timeout_ms);
+RT_API void RT_CALL RT_IpPort_free(RT_IpPort *port);
+
+/* Inspect the file before the host decides whether to trust it. For a new
+ * definition supply encoded bytes; for an orbit supply a nonzero seed. */
+RT_API RT_ResultCode RT_CALL RT_inspectMoon(RT_Bytes encoded, uint64_t *world);
+RT_API RT_ResultCode RT_CALL RT_Runtime_configureMoon(const RT_Runtime *runtime, uint64_t world, uint64_t seed,
+													  RT_Bytes name, RT_Bytes encoded);
+RT_API RT_ResultCode RT_CALL RT_Runtime_moons(const RT_Runtime *runtime, RT_Buffer **out);
+RT_API RT_ResultCode RT_CALL RT_Runtime_deorbit(const RT_Runtime *runtime, uint64_t world);
+enum {
+	RT_MOON_PROBE_VERIFIED = 1,
+	RT_MOON_PROBE_TIMED_OUT = 2,
+	RT_MOON_PROBE_UNVERIFIED = 3,
+};
+typedef struct RT_MoonProbe {
+	uint32_t outcome;
+	uint64_t elapsed_ms;
+} RT_MoonProbe;
+/* Resolve on the selected Android Network. Pass tcp_fd -1 for UDP, or a
+ * protected socket already connected to remote for Moon stream framing.
+ * Invoke on a probe/control worker. TCP connect and DNS failures belong to the host. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_probeMoonEndpoint(const RT_Runtime *runtime, uint64_t world, uint64_t root,
+														  const RT_Endpoint *remote, int32_t tcp_fd,
+														  uint32_t timeout_ms, RT_MoonProbe *out);
+RT_API RT_Bytes RT_CALL RT_Buffer_bytes(const RT_Buffer *buffer);
+RT_API void RT_CALL RT_Buffer_free(RT_Buffer *buffer);
+#endif
 
 #ifdef __cplusplus
 }

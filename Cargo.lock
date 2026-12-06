@@ -7051,6 +7051,9 @@ name = "rusttier-ffi"
 version = "0.1.0"
 dependencies = [
  "rusttier",
+ "serde_json",
+ "socket2",
+ "tokio",
 ]
 
 [[package]]

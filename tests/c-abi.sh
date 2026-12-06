@@ -14,3 +14,8 @@ esac
 "${CC:-cc}" -std=c17 -Wall -Wextra -Werror -pthread -I"$sdk/include" "$root/tests/c-abi.c" \
     -L"$sdk/lib" -lrusttierone -o "$work/c-abi"
 "$work/c-abi"
+if [ "$(uname -s)" = Linux ]; then
+    "${CC:-cc}" -std=c17 -Wall -Wextra -Werror -pthread -I"$sdk/include" "$root/tests/c-runtime.c" \
+        -L"$sdk/lib" -lrusttierone -o "$work/c-runtime"
+    TMPDIR="$work" "$work/c-runtime"
+fi

@@ -1,4 +1,4 @@
-//! Public C ABI for embedding the synchronous RustTier node.
+//! Public C ABI for embedding the RustTier node and its packet runtime.
 //!
 //! The C header is the interface contract. This crate owns the ABI and adapts
 //! its callbacks to the existing Rust SDK.
@@ -6,6 +6,8 @@
 #![allow(non_snake_case, reason = "Match the public RustTier C symbol names")]
 
 mod callbacks;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod runtime;
 mod snapshots;
 mod types;
 
@@ -25,7 +27,7 @@ use types::{
     RtResult, WRONG_THREAD, error_code, sized_field,
 };
 
-const ABI_VERSION: u32 = 0x0001_0002;
+const ABI_VERSION: u32 = 0x0001_0003;
 
 #[repr(C)]
 pub struct RtNodeConfig {
