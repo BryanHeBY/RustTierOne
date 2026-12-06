@@ -49,6 +49,7 @@ internal fun statusLabel(live: ConnectionState): Int = when (live.status) {
     "CLIENT_TOO_OLD" -> R.string.client_too_old
     "PORT_ERROR", "ERROR" -> R.string.connection_error
     "OK" -> when {
+        !live.online && !live.hasConnected -> R.string.connecting
         !live.interfaceReady -> R.string.authorized
         !live.online -> R.string.overlay_offline
         else -> R.string.connected

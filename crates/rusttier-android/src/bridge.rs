@@ -209,7 +209,7 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_create(
             peer_speed: watch::Sender::new(String::new()),
             peer_speed_support: watch::Sender::new(String::new()),
             names: watch::Sender::new("{}".to_owned()),
-            profiles: watch::Sender::new("[]".to_owned()),
+            profiles: watch::Sender::new(r#"{"generation":0,"profiles":[]}"#.to_owned()),
             started: false,
         },
     );

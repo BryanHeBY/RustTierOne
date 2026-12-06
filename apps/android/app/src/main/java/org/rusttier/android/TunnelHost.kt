@@ -118,6 +118,7 @@ internal class TunnelHost(
                 nodeId = nodeId,
                 interfaceReady = status.optBoolean("hasInterface"),
                 online = online,
+                selectionGeneration = status.optLong("selectionGeneration"),
                 addresses = profiles.values.flatMap { it.addresses },
                 peersObserved = status.optBoolean("peersObserved"),
                 peers = status.getJSONArray("peers").let { peers ->

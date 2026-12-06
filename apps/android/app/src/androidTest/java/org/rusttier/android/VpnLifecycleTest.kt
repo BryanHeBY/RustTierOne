@@ -31,19 +31,42 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class VpnLifecycleTest {
     @Test
-    fun speedTestListsOnlyAuthorizedNetworksWithLearnedPeerAddresses() {
+    fun nativeSnapshotPreservesAllPeerNetworkAddresses() {
+        var snapshot: ConnectionState? = null
+        val host = TunnelHost(RustTierVpnService(), { snapshot = it }, {}, {}, {})
+        host.publishStatus("""
+            {
+              "nodeId":"ffeeddccbb","online":true,"hasInterface":false,"profiles":[],
+              "peersObserved":true,"peers":[{
+                "id":"1122334455","role":"Moon","direct":true,"latency":17,
+                "networkIps":[
+                  {"networkId":"aabbccddee000001","address":"192.0.2.4"},
+                  {"networkId":"aabbccddee000001","address":"fd00::4"}
+                ]
+              }]
+            }
+        """.trimIndent())
+        val state = checkNotNull(snapshot)
+        assertTrue(state.addresses.isEmpty())
+        assertEquals(listOf(PeerIp("aabbccddee000001", "192.0.2.4"), PeerIp("aabbccddee000001", "fd00::4")),
+            state.peers.single().networkIps)
+    }
+
+    @Test
+    fun speedTestUsesMembershipCredentialsEvenWithoutLearnedPeerAddresses() {
         val shared = "aabbccddee000001"
         val denied = "aabbccddee000002"
         val unrelated = "aabbccddee000003"
-        val peer = Peer("1122334455", null, "LEAF", true, null, listOf(
-            PeerIp(shared, "192.0.2.4"), PeerIp(shared, "fd00::4"), PeerIp(denied, "192.0.2.5"),
-        ))
+        val peer = Peer("1122334455", null, "MOON", true, null,
+            listOf(PeerIp(unrelated, "192.0.2.5")), listOf(shared, denied, shared))
         val connection = ConnectionState(profiles = mapOf(
             shared to ConnectionState(profileId = shared, status = "OK"),
             denied to ConnectionState(profileId = denied, status = "ACCESS_DENIED"),
             unrelated to ConnectionState(profileId = unrelated, status = "OK"),
         ))
         assertEquals(listOf(shared), speedNetworks(peer, connection).map { it.profileId })
+        assertEquals(listOf(shared, unrelated),
+            speedNetworks(peer.copy(speedTestNetworks = emptyList()), connection).map { it.profileId })
     }
 
     @Test
@@ -246,11 +269,27 @@ class VpnLifecycleTest {
             }
 
             automation.clickControl(context.getString(R.string.enable_all_networks))
-            withTimeout(30_000) {
+            val beforeRestart = withTimeout(30_000) {
                 RustTierVpnService.connection.first {
                     it.selectedProfiles.size == 2 && it.profiles.values.all(ConnectionState::interfaceReady)
                 }
             }
+            val stoppedSession = checkNotNull(RustTierVpnService.nativeSessionIdForTest)
+            // Issue both intents before the service handles the first one. The
+            // Activity already shows CONNECTING when the old session stops.
+            instrumentation.runOnMainSync {
+                RustTierVpnService.configure(context, emptySet())
+                RustTierVpnService.configure(context, beforeRestart.selectedProfiles)
+            }
+            withTimeout(30_000) {
+                RustTierVpnService.connection.first {
+                    it.selectionGeneration == beforeRestart.selectionGeneration + 2 &&
+                        it.selectedProfiles == beforeRestart.selectedProfiles &&
+                        it.profiles.values.all(ConnectionState::interfaceReady)
+                }
+            }
+            val replacementSession = checkNotNull(RustTierVpnService.nativeSessionIdForTest)
+            assertTrue(stoppedSession != replacementSession)
             automation.clickControl(context.getString(R.string.disable_all_networks))
             withTimeout(15_000) {
                 RustTierVpnService.connection.first { it.status == "DISCONNECTED" && it.selectedProfiles.isEmpty() }

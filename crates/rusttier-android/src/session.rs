@@ -253,8 +253,16 @@ struct Selection {
     flags: i32,
 }
 
-fn selections(encoded: &str) -> Result<BTreeMap<u64, Policy>, Box<dyn Error>> {
-    serde_json::from_str::<Vec<Selection>>(encoded)?
+#[derive(serde::Deserialize)]
+struct SelectionRequest {
+    generation: i64,
+    profiles: Vec<Selection>,
+}
+
+fn selections(encoded: &str) -> Result<(i64, BTreeMap<u64, Policy>), Box<dyn Error>> {
+    let request: SelectionRequest = serde_json::from_str(encoded)?;
+    let policies = request
+        .profiles
         .into_iter()
         .map(|profile| {
             let id = u64::from_str_radix(&profile.id, 16)?;
@@ -263,7 +271,8 @@ fn selections(encoded: &str) -> Result<BTreeMap<u64, Policy>, Box<dyn Error>> {
             }
             Ok((id, Policy::from_flags(profile.flags)))
         })
-        .collect()
+        .collect::<Result<_, Box<dyn Error>>>()?;
+    Ok((request.generation, policies))
 }
 
 pub(super) struct Signals {
@@ -458,7 +467,7 @@ async fn tunnel(
     let mut buffer = vec![0; u16::MAX as usize];
     let mut previous = Value::Null;
     loop {
-        let desired = selections(&profiles.borrow_and_update())?;
+        let (selection_generation, desired) = selections(&profiles.borrow_and_update())?;
         if policies != desired {
             reconcile(node, &mut overlays, &desired, &packet_tx, &change_tx).await?;
             policies = desired;
@@ -510,7 +519,7 @@ async fn tunnel(
             }
         }
         let include_peers = *peers.borrow_and_update();
-        let status = session_view(
+        let mut status = session_view(
             node,
             &configs,
             device.as_ref().map(|(_, plan)| plan),
@@ -536,6 +545,9 @@ async fn tunnel(
                     match device.as_ref() {
                         Some((tun, _)) => tun.recv(&mut buffer).await,
                         None => std::future::pending().await,
+        // The same set of IDs can be selected again. Echo the exact request
+        // that produced this view even if the policies and installed TUN match.
+        status["selectionGeneration"] = json!(selection_generation);
                     }
                 } => {
                     if profiles.has_changed()? || configs_changed(&overlays) { break; }
@@ -724,6 +736,24 @@ mod tests {
 
     #[test]
     fn retains_old_tun_only_while_its_entire_configuration_remains_authorized() {
+    #[test]
+    fn identical_policy_selections_keep_distinct_generations() {
+        let request = |generation| {
+            selections(
+                &json!({
+                    "generation": generation,
+                    "profiles": [{"id": "aabbccddee000001", "flags": 1}],
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let (first, a) = request(1);
+        let (second, b) = request(3);
+        assert_eq!((first, second), (1, 3));
+        assert!(a == b);
+    }
+
         let default = rusttier::ManagedIpRoute {
             target: "0.0.0.0/0".parse().unwrap(),
             gateway: None,
