@@ -50,6 +50,15 @@ pub(super) enum Command {
     #[cfg(feature = "peer-speed-test")]
     PeerSpeedTestNetworks(Vec<u64>, Reply<BTreeMap<u64, Vec<u64>>>),
     #[cfg(feature = "peer-speed-test")]
+    StartPeerMeasurement {
+        peer_id: u64,
+        network_id: u64,
+        options: crate::PeerSpeedTestOptions,
+        mode: crate::PeerMeasurementMode,
+        progress: crate::peer_speed_test::ProgressSender,
+        reply: crate::peer_speed_test::MeasurementReply,
+    },
+    #[cfg(feature = "peer-speed-test")]
     StartPeerSpeedTest {
         peer_id: u64,
         network_id: u64,
@@ -62,6 +71,15 @@ pub(super) enum Command {
         peer_id: u64,
         network_id: u64,
         reply: crate::peer_speed_test::SupportReply,
+    },
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    StartMoonMeasurement {
+        endpoint: crate::ResolvedMoonEndpoint,
+        network_id: u64,
+        options: crate::PeerSpeedTestOptions,
+        mode: crate::PeerMeasurementMode,
+        progress: crate::peer_speed_test::ProgressSender,
+        reply: crate::peer_speed_test::MoonMeasurementReply,
     },
     #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
     StartMoonSpeedTest {
@@ -584,6 +602,24 @@ fn handle_command(
             let _ = reply.send(result.map_err(Into::into));
         }
         #[cfg(feature = "peer-speed-test")]
+        Command::StartPeerMeasurement {
+            peer_id,
+            network_id,
+            options,
+            mode,
+            progress,
+            reply,
+        } => {
+            state.speed.measure(
+                node,
+                peer_id,
+                network_id,
+                (options, mode),
+                (reply, progress),
+                Instant::now(),
+            );
+        }
+        #[cfg(feature = "peer-speed-test")]
         Command::StartPeerSpeedTest {
             peer_id,
             network_id,
@@ -609,6 +645,24 @@ fn handle_command(
             state
                 .speed
                 .check_support(node, peer_id, network_id, reply, Instant::now());
+        }
+        #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+        Command::StartMoonMeasurement {
+            endpoint,
+            network_id,
+            options,
+            mode,
+            progress,
+            reply,
+        } => {
+            state.speed.measure_moon(
+                node,
+                endpoint,
+                network_id,
+                (options, mode),
+                (reply, progress),
+                Instant::now(),
+            );
         }
         #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
         Command::StartMoonSpeedTest {

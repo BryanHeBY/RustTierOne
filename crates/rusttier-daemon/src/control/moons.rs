@@ -41,11 +41,77 @@ pub(super) fn routes() -> Router<Control> {
             .layer(DefaultBodyLimit::max(4096)),
     );
     #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
-    let routes = routes.route(
-        "/moon/{id}/speed-test",
-        post(speed_test).layer(DefaultBodyLimit::max(4096)),
-    );
+    let routes = routes
+        .route(
+            "/moon/{id}/measurement",
+            post(measurement).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/moon/{id}/speed-test",
+            post(speed_test).layer(DefaultBodyLimit::max(4096)),
+        );
     routes
+}
+
+#[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+async fn measurement(
+    State(control): State<Control>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(super::peer_speed_test::MeasurementRequest { mode, request }): Json<
+        super::peer_speed_test::MeasurementRequest<
+            rusttier_management_client::peer_speed_test::MoonSpeedTestRequest,
+        >,
+    >,
+) -> super::peer_speed_test::MeasurementResponse {
+    use super::peer_speed_test::{limits, measurement_reply, network_for_test, respond, sdk_mode};
+    use rusttier_management_client::peer_speed_test::{
+        MoonSpeedTestEndpoint, PeerMeasurementReply,
+    };
+
+    let id = moon_id(&id)?;
+    respond(&headers, move |progress| async move {
+        let Some((service, (root, endpoint))) = configured_measurement_endpoint(
+            &control,
+            id,
+            MoonPreference {
+                root: request.root,
+                endpoint: request.endpoint,
+            },
+        )
+        .await?
+        else {
+            return Ok(PeerMeasurementReply::Unavailable);
+        };
+        let Some(network) =
+            network_for_test(&control.node, root, request.options.network_id.as_deref()).await?
+        else {
+            return Ok(PeerMeasurementReply::SharedNetworkRequired);
+        };
+        let label = endpoint.to_string();
+        match service
+            .measurement(
+                &control.node,
+                (id, root, endpoint),
+                request.address,
+                network,
+                limits(&request.options, true),
+                (sdk_mode(mode), progress),
+            )
+            .await
+        {
+            Ok(result) => measurement_reply(
+                Ok(result.measurement),
+                Some(MoonSpeedTestEndpoint {
+                    moon_id: format!("{id:016x}"),
+                    endpoint: label,
+                    address: result.endpoint.address,
+                }),
+            ),
+            Err(error) => measurement_reply(Err(error), None),
+        }
+    })
+    .await
 }
 
 #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
@@ -60,21 +126,18 @@ async fn speed_test(
 
     let id = moon_id(&id)?;
     respond(&headers, move |progress| async move {
-        let moon = current_moon(&control.node, id)
-            .await?
-            .ok_or(StatusCode::NOT_FOUND)?;
-        let service = control.moon_probe.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let choice = crate::moon_preferences::parse(MoonPreference {
-            root: request.root,
-            endpoint: request.endpoint,
-        })
-        .map_err(|error| super::ApiError::MoonProbe(error.to_string()))?;
-        if !service.has_candidate(&moon, &choice) {
-            return Err(super::ApiError::MoonProbe(
-                "endpoint is not configured for this Moon root".into(),
-            ));
-        }
-        let (root, endpoint) = choice;
+        let Some((service, (root, endpoint))) = configured_measurement_endpoint(
+            &control,
+            id,
+            MoonPreference {
+                root: request.root,
+                endpoint: request.endpoint,
+            },
+        )
+        .await?
+        else {
+            return Err(StatusCode::NOT_FOUND.into());
+        };
         let Some(network) =
             network_for_test(&control.node, root, request.options.network_id.as_deref()).await?
         else {
@@ -104,6 +167,35 @@ async fn speed_test(
         }
     })
     .await
+}
+
+#[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+type ConfiguredMeasurementEndpoint<'a> = (
+    &'a crate::moon_probe::MoonProbe,
+    (u64, rusttier::MoonEndpoint),
+);
+
+#[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+async fn configured_measurement_endpoint(
+    control: &Control,
+    id: u64,
+    preference: MoonPreference,
+) -> std::result::Result<Option<ConfiguredMeasurementEndpoint<'_>>, super::ApiError> {
+    let Some(moon) = current_moon(&control.node, id).await? else {
+        return Ok(None);
+    };
+    let service = control
+        .moon_probe
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let choice = crate::moon_preferences::parse(preference)
+        .map_err(|error| super::ApiError::MoonProbe(error.to_string()))?;
+    if !service.has_candidate(&moon, &choice) {
+        return Err(super::ApiError::MoonProbe(
+            "endpoint is not configured for this Moon root".into(),
+        ));
+    }
+    Ok(Some((service, choice)))
 }
 
 #[cfg(feature = "moon-endpoints")]

@@ -81,8 +81,62 @@ impl MoonProbe {
         options: rusttier::PeerSpeedTestOptions,
         progress: Option<tokio::sync::mpsc::Sender<rusttier::PeerSpeedTestProgress>>,
     ) -> Result<rusttier::MoonSpeedTestResult, rusttier::PeerSpeedTestError> {
-        use rusttier::PeerSpeedTestError as Error;
         let limits = options.validate()?;
+        self.with_measurement_path(
+            node,
+            (world, root, endpoint),
+            requested_address,
+            network_id,
+            |target, stream| async move {
+                self.streams
+                    .speed_test_moon_path_with_progress(node, target, stream, limits, progress)
+                    .await
+            },
+        )
+        .await
+    }
+
+    #[cfg(feature = "peer-speed-test")]
+    pub(super) async fn measurement(
+        &self,
+        node: &NodeHandle,
+        target: (u64, u64, MoonEndpoint),
+        requested_address: Option<SocketAddr>,
+        network_id: u64,
+        options: rusttier::PeerSpeedTestOptions,
+        (mode, progress): (
+            rusttier::PeerMeasurementMode,
+            Option<tokio::sync::mpsc::Sender<rusttier::PeerSpeedTestProgress>>,
+        ),
+    ) -> Result<rusttier::MoonMeasurementResult, rusttier::PeerSpeedTestError> {
+        let limits = options.validate()?;
+        self.with_measurement_path(
+            node,
+            target,
+            requested_address,
+            network_id,
+            |target, stream| async move {
+                self.streams
+                    .measurement_moon_path(node, target, stream, limits, mode, progress)
+                    .await
+            },
+        )
+        .await
+    }
+
+    #[cfg(feature = "peer-speed-test")]
+    async fn with_measurement_path<T, F>(
+        &self,
+        node: &NodeHandle,
+        (world, root, endpoint): (u64, u64, MoonEndpoint),
+        requested_address: Option<SocketAddr>,
+        network_id: u64,
+        measure: impl FnOnce(rusttier::MoonSpeedTestTarget, Option<tokio::net::TcpStream>) -> F,
+    ) -> Result<T, rusttier::PeerSpeedTestError>
+    where
+        F: std::future::Future<Output = Result<T, rusttier::PeerSpeedTestError>>,
+    {
+        use rusttier::PeerSpeedTestError as Error;
         let slot = self.capacity.try_acquire().map_err(|_| Error::Busy)?;
         let peers = node.peer_speed_test_networks(vec![root]).await?;
         let peer_verified = peers
@@ -158,10 +212,11 @@ impl MoonProbe {
             address,
             network_id,
         };
+        let measure = measure(target, stream);
         tokio::select! {
             biased;
             result = check_path => result,
-            result = self.streams.speed_test_moon_path_with_progress(node, target, stream, limits, progress) => result,
+            result = measure => result,
         }
     }
 

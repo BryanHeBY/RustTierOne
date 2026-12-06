@@ -50,6 +50,9 @@ pub(crate) type ProgressSender = Option<tokio::sync::mpsc::Sender<PeerSpeedTestP
 
 pub(crate) enum Reply {
     Peer(PeerReply),
+    Measurement(MeasurementReply),
+    #[cfg(feature = "moon-endpoints")]
+    MoonMeasurement(MoonMeasurementReply),
     #[cfg(feature = "moon-endpoints")]
     Moon(MoonReply),
 }
@@ -58,6 +61,9 @@ impl Reply {
     fn is_closed(&self) -> bool {
         match self {
             Self::Peer(reply) => reply.is_closed(),
+            Self::Measurement(reply) => reply.is_closed(),
+            #[cfg(feature = "moon-endpoints")]
+            Self::MoonMeasurement(reply) => reply.is_closed(),
             #[cfg(feature = "moon-endpoints")]
             Self::Moon(reply) => reply.is_closed(),
         }
@@ -65,6 +71,13 @@ impl Reply {
 
     fn fail(self, error: PeerSpeedTestError) {
         match self {
+            Self::Measurement(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            #[cfg(feature = "moon-endpoints")]
+            Self::MoonMeasurement(reply) => {
+                let _ = reply.send(Err(error));
+            }
             Self::Peer(reply) => {
                 let _ = reply.send(Err(error));
             }
@@ -154,6 +167,54 @@ impl PeerSpeedTestDirection {
     }
 }
 
+/// Measurements requested by the initiator. Both sends three independent operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerMeasurementMode {
+    /// Measure authenticated round-trip latency and idle jitter without a payload train.
+    Ping,
+    /// Measure throughput from the peer to the local node.
+    Download,
+    /// Measure throughput from the local node to the peer.
+    Upload,
+    /// Measure latency, then download, then upload on the same selected target.
+    Both,
+}
+
+/// Results for the operations that the initiator requested.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerMeasurementResult {
+    /// Authenticated remote node ID.
+    pub peer_id: u64,
+    /// Network used for authorization.
+    pub network_id: u64,
+    /// Authenticated round-trip latency.
+    pub rtt: Duration,
+    /// Idle jitter when enough valid ping samples were collected.
+    pub jitter: Option<Duration>,
+    /// Local-to-peer throughput, if requested.
+    pub upload: Option<PeerSpeedTestDirection>,
+    /// Peer-to-local throughput, if requested.
+    pub download: Option<PeerSpeedTestDirection>,
+}
+
+/// An operation or composed measurement on a selected physical Moon endpoint.
+#[cfg(feature = "moon-endpoints")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MoonMeasurementResult {
+    /// Selected address and transport.
+    pub endpoint: crate::ResolvedMoonEndpoint,
+    /// Bound local UDP socket or attached TCP stream identifier.
+    pub local_socket: i64,
+    /// Results for the requested operations.
+    pub measurement: PeerMeasurementResult,
+}
+
+pub(crate) type MeasurementReply =
+    oneshot::Sender<Result<PeerMeasurementResult, PeerSpeedTestError>>;
+#[cfg(feature = "moon-endpoints")]
+pub(crate) type MoonMeasurementReply =
+    oneshot::Sender<Result<MoonMeasurementResult, PeerSpeedTestError>>;
+
 /// Completed measurement over the path currently used by the ZeroTier core.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerSpeedTestResult {
@@ -218,6 +279,8 @@ pub enum PeerSpeedTestError {
     Busy,
     /// The peer did not negotiate the test protocol before the handshake timed out.
     Unavailable,
+    /// No authenticated independent operation completed negotiation before the deadline.
+    MeasurementUnconfirmed,
     /// A negotiated transfer failed to complete before its deadline.
     Timeout,
     /// The remote node canceled or stopped responding to the active test.
@@ -233,6 +296,9 @@ impl fmt::Display for PeerSpeedTestError {
             Self::Unauthorized => formatter.write_str("no authorized shared network for peer test"),
             Self::Busy => formatter.write_str("the local peer test slot is busy"),
             Self::Unavailable => formatter.write_str("peer speed test protocol is unavailable"),
+            Self::MeasurementUnconfirmed => formatter.write_str(
+                "could not confirm that the peer supports independent measurements; update the peer or retry",
+            ),
             Self::Timeout => formatter.write_str("peer speed test timed out"),
             Self::Cancelled => formatter.write_str("peer speed test canceled"),
             Self::Runtime(error) => fmt::Display::fmt(error, formatter),

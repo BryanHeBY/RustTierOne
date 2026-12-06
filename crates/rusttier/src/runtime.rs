@@ -414,6 +414,37 @@ impl NodeHandle {
         result.await.map_err(|_| RuntimeError::Closed)?
     }
 
+    /// Measure an independent authenticated operation, or compose the suite locally without legacy fallback.
+    #[cfg(feature = "peer-speed-test")]
+    pub async fn peer_measurement_with_progress(
+        &self,
+        peer_id: u64,
+        network_id: u64,
+        options: crate::PeerSpeedTestOptions,
+        mode: crate::PeerMeasurementMode,
+        progress: Option<mpsc::Sender<crate::PeerSpeedTestProgress>>,
+    ) -> Result<crate::PeerMeasurementResult, crate::PeerSpeedTestError> {
+        if peer_id == self.id.as_u64() {
+            return Err(crate::PeerSpeedTestError::InvalidOptions);
+        }
+        let options = options.validate()?;
+        self.ensure_speed_test_credentials(peer_id, network_id)
+            .await?;
+        let (reply, result) = oneshot::channel();
+        self.commands
+            .send(Command::StartPeerMeasurement {
+                peer_id,
+                network_id,
+                options,
+                mode,
+                progress,
+                reply,
+            })
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        result.await.map_err(|_| RuntimeError::Closed)?
+    }
+
     /// Check whether an authorized peer can respond to a speed test.
     ///
     /// The check exchanges only small authenticated capability messages and
@@ -503,6 +534,38 @@ impl NodeHandle {
                 endpoint,
                 network_id,
                 options,
+                progress,
+                reply,
+            })
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        result.await.map_err(|_| RuntimeError::Closed)?
+    }
+
+    /// Measure an independent authenticated operation, or compose the suite locally without legacy fallback.
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    pub async fn moon_measurement_with_progress(
+        &self,
+        endpoint: crate::ResolvedMoonEndpoint,
+        network_id: u64,
+        options: crate::PeerSpeedTestOptions,
+        mode: crate::PeerMeasurementMode,
+        progress: Option<mpsc::Sender<crate::PeerSpeedTestProgress>>,
+    ) -> Result<crate::MoonMeasurementResult, crate::PeerSpeedTestError> {
+        if endpoint.root == self.id.as_u64() || endpoint.world == 0 || endpoint.address.port() == 0
+        {
+            return Err(crate::PeerSpeedTestError::InvalidOptions);
+        }
+        let options = options.validate()?;
+        self.ensure_speed_test_credentials(endpoint.root, network_id)
+            .await?;
+        let (reply, result) = oneshot::channel();
+        self.commands
+            .send(Command::StartMoonMeasurement {
+                endpoint,
+                network_id,
+                options,
+                mode,
                 progress,
                 reply,
             })

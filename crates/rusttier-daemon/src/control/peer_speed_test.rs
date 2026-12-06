@@ -16,10 +16,10 @@ use rusttier::{
     PeerSpeedTestSupport as SdkSupport,
 };
 use rusttier_management_client::peer_speed_test::{
-    MoonSpeedTestEndpoint, PeerSpeedTestEvent, PeerSpeedTestPhase as WirePhase,
-    PeerSpeedTestProgress as WireProgress, PeerSpeedTestReply, PeerSpeedTestReport,
-    PeerSpeedTestRequest, PeerSpeedTestSupport, PeerSpeedTestTransfer,
-    SPEED_TEST_STREAM_CONTENT_TYPE,
+    MeasurementEvent, MoonSpeedTestEndpoint, PeerMeasurementMode, PeerMeasurementReply,
+    PeerMeasurementReport, PeerSpeedTestPhase as WirePhase, PeerSpeedTestProgress as WireProgress,
+    PeerSpeedTestReply, PeerSpeedTestReport, PeerSpeedTestRequest, PeerSpeedTestSupport,
+    PeerSpeedTestTransfer, SPEED_TEST_STREAM_CONTENT_TYPE,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -37,9 +37,85 @@ pub(super) fn routes() -> Router<Control> {
             post(test_speed).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/peer/{id}/measurement",
+            post(measurement).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/peer/{id}/speed-test/support",
             post(speed_test_support).layer(DefaultBodyLimit::max(4096)),
         )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MeasurementRequest<T> {
+    pub(super) mode: PeerMeasurementMode,
+    pub(super) request: T,
+}
+
+pub(super) fn sdk_mode(mode: PeerMeasurementMode) -> rusttier::PeerMeasurementMode {
+    match mode {
+        PeerMeasurementMode::Ping => rusttier::PeerMeasurementMode::Ping,
+        PeerMeasurementMode::Download => rusttier::PeerMeasurementMode::Download,
+        PeerMeasurementMode::Upload => rusttier::PeerMeasurementMode::Upload,
+        PeerMeasurementMode::Both => rusttier::PeerMeasurementMode::Both,
+    }
+}
+
+async fn measurement(
+    State(control): State<Control>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(MeasurementRequest { mode, request }): Json<MeasurementRequest<PeerSpeedTestRequest>>,
+) -> MeasurementResponse {
+    let id = hex_id(&id, 10)?;
+    respond(&headers, move |progress| async move {
+        let Some(network) =
+            network_for_test(&control.node, id, request.network_id.as_deref()).await?
+        else {
+            return Ok(PeerMeasurementReply::SharedNetworkRequired);
+        };
+        let result = control
+            .node
+            .peer_measurement_with_progress(
+                id,
+                network,
+                limits(&request, true),
+                sdk_mode(mode),
+                progress,
+            )
+            .await;
+        measurement_reply(result, None)
+    })
+    .await
+}
+
+pub(super) fn measurement_reply(
+    result: std::result::Result<rusttier::PeerMeasurementResult, PeerSpeedTestError>,
+    moon_endpoint: Option<MoonSpeedTestEndpoint>,
+) -> std::result::Result<PeerMeasurementReply, ApiError> {
+    use PeerMeasurementReply as Reply;
+    Ok(match result {
+        Ok(result) => Reply::Complete {
+            report: Box::new(PeerMeasurementReport {
+                peer_id: format!("{:010x}", result.peer_id),
+                network_id: format!("{:016x}", result.network_id),
+                rtt_ms: result.rtt.as_secs_f64() * 1000.,
+                jitter_ms: result.jitter.map(|value| value.as_secs_f64() * 1000.),
+                download: result.download.map(summarize),
+                upload: result.upload.map(summarize),
+                moon_endpoint,
+            }),
+        },
+        Err(PeerSpeedTestError::Unauthorized) => Reply::Unauthorized,
+        Err(PeerSpeedTestError::Busy) => Reply::Busy,
+        Err(PeerSpeedTestError::Unavailable) => Reply::Unavailable,
+        Err(PeerSpeedTestError::MeasurementUnconfirmed) => Reply::MeasurementUnconfirmed,
+        Err(PeerSpeedTestError::Timeout) => Reply::TimedOut,
+        Err(PeerSpeedTestError::Cancelled) => Reply::Cancelled,
+        Err(PeerSpeedTestError::InvalidOptions) => Reply::InvalidOptions,
+        Err(PeerSpeedTestError::Runtime(error)) => return Err(node_error(error).into()),
+    })
 }
 
 async fn test_speed(
@@ -55,14 +131,10 @@ async fn test_speed(
         else {
             return Ok(PeerSpeedTestReply::SharedNetworkRequired);
         };
+        let limits = limits(&request, progress.is_some());
         let result = control
             .node
-            .peer_speed_test_with_progress(
-                id,
-                network,
-                limits(&request, progress.is_some()),
-                progress,
-            )
+            .peer_speed_test_with_progress(id, network, limits, progress)
             .await;
         reply(result, None)
     })
@@ -70,12 +142,13 @@ async fn test_speed(
 }
 
 /// Offer progress without changing the legacy JSON shape or rerunning the test.
-pub(super) async fn respond<F>(
+pub(super) async fn respond<F, R>(
     headers: &HeaderMap,
     measure: impl FnOnce(Progress) -> F,
 ) -> MeasurementResponse
 where
-    F: Future<Output = Reply> + Send + 'static,
+    F: Future<Output = std::result::Result<R, ApiError>> + Send + 'static,
+    R: serde::Serialize + Send + 'static,
 {
     if headers
         .get(header::ACCEPT)
@@ -112,8 +185,8 @@ where
             publish_sample(&frames, sample);
         }
         let terminal = match result {
-            Ok(reply) => PeerSpeedTestEvent::Result { reply },
-            Err(error) => PeerSpeedTestEvent::Error {
+            Ok(reply) => MeasurementEvent::Result { reply },
+            Err(error) => MeasurementEvent::Error {
                 status: error.into_response().status().as_u16(),
             },
         };
@@ -133,14 +206,14 @@ where
 }
 
 fn publish_sample(frames: &mpsc::Sender<Bytes>, sample: PeerSpeedTestProgress) {
-    if let Some(frame) = encode(&PeerSpeedTestEvent::Progress {
+    if let Some(frame) = encode(&MeasurementEvent::<PeerSpeedTestReply>::Progress {
         sample: wire_progress(sample),
     }) {
         let _ = frames.try_send(frame);
     }
 }
 
-fn encode(event: &PeerSpeedTestEvent) -> Option<Bytes> {
+fn encode<R: serde::Serialize>(event: &MeasurementEvent<R>) -> Option<Bytes> {
     let mut bytes = serde_json::to_vec(event).ok()?;
     bytes.push(b'\n');
     Some(Bytes::from(bytes))
@@ -184,6 +257,7 @@ async fn speed_test_support(
         Ok(SdkSupport::Unconfirmed)
         | Err(
             PeerSpeedTestError::Unavailable
+            | PeerSpeedTestError::MeasurementUnconfirmed
             | PeerSpeedTestError::Timeout
             | PeerSpeedTestError::Cancelled,
         ) => PeerSpeedTestSupport::Unconfirmed,
@@ -245,6 +319,7 @@ pub(super) fn reply(
         Err(PeerSpeedTestError::Unauthorized) => PeerSpeedTestReply::Unauthorized,
         Err(PeerSpeedTestError::Busy) => PeerSpeedTestReply::Busy,
         Err(PeerSpeedTestError::Unavailable) => PeerSpeedTestReply::Unavailable,
+        Err(PeerSpeedTestError::MeasurementUnconfirmed) => PeerSpeedTestReply::Unavailable,
         Err(PeerSpeedTestError::Timeout) => PeerSpeedTestReply::TimedOut,
         Err(PeerSpeedTestError::Cancelled) => PeerSpeedTestReply::Cancelled,
         Err(PeerSpeedTestError::InvalidOptions) => PeerSpeedTestReply::InvalidOptions,
@@ -268,6 +343,7 @@ mod progress_tests {
     use std::time::Duration;
 
     use super::*;
+    use rusttier_management_client::peer_speed_test::PeerSpeedTestEvent;
     use tokio::sync::oneshot;
 
     fn streaming() -> HeaderMap {
@@ -359,7 +435,7 @@ mod progress_tests {
         let response = respond(&streaming(), |_| async move {
             let _guard = guard;
             let _ = start.send(());
-            pending().await
+            pending::<Reply>().await
         })
         .await
         .ok()

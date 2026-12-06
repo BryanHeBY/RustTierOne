@@ -85,7 +85,7 @@ pub(super) enum Command {
         #[command(flatten)]
         limits: SpeedTestLimits,
     },
-    /// Check whether an authorized peer responds to deep speed test requests.
+    /// Check whether an authorized peer responds to speed test requests.
     #[cfg(feature = "peer-speed-test")]
     SpeedTestSupport {
         #[arg(value_parser = hex_id::<10>)]
@@ -273,6 +273,9 @@ pub(super) enum MoonTransport {
 #[cfg(feature = "peer-speed-test")]
 #[derive(clap::Args)]
 pub(super) struct SpeedTestLimits {
+    /// Choose an authenticated latency check, one transfer, or the full test.
+    #[arg(long, value_enum, default_value = "both")]
+    pub(super) mode: SpeedTestMode,
     /// Shared authorized network. Defaults to a network known from the peer's credentials.
     #[arg(long, value_parser = hex_id::<16>)]
     network: Option<String>,
@@ -288,7 +291,39 @@ pub(super) struct SpeedTestLimits {
 }
 
 #[cfg(feature = "peer-speed-test")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub(super) enum SpeedTestMode {
+    Ping,
+    Download,
+    Upload,
+    Both,
+}
+
+#[cfg(feature = "peer-speed-test")]
 impl SpeedTestLimits {
+    pub(super) fn measurement_mode(
+        &self,
+    ) -> Result<rusttier_management_client::peer_speed_test::PeerMeasurementMode, &'static str>
+    {
+        use rusttier_management_client::peer_speed_test::PeerMeasurementMode;
+        if self.is_ping_with_transfer_limits() {
+            return Err("Transfer limits do not apply to --mode ping");
+        }
+        Ok(match self.mode {
+            SpeedTestMode::Ping => PeerMeasurementMode::Ping,
+            SpeedTestMode::Download => PeerMeasurementMode::Download,
+            SpeedTestMode::Upload => PeerMeasurementMode::Upload,
+            SpeedTestMode::Both => PeerMeasurementMode::Both,
+        })
+    }
+
+    fn is_ping_with_transfer_limits(&self) -> bool {
+        self.mode == SpeedTestMode::Ping
+            && (self.duration_ms.is_some()
+                || self.max_bytes_per_second.is_some()
+                || self.max_bytes_per_direction.is_some())
+    }
+
     pub(super) fn request(
         &self,
     ) -> rusttier_management_client::peer_speed_test::PeerSpeedTestRequest {
@@ -582,5 +617,57 @@ mod tests {
         ] {
             assert!(Options::try_parse_from(["rusttier-cli", path]).is_err());
         }
+    }
+}
+
+#[cfg(all(test, feature = "peer-speed-test"))]
+mod speed_test_modes {
+    use super::{Command, Options, SpeedTestMode};
+    use clap::Parser;
+
+    #[test]
+    fn speed_test_mode_defaults_and_standalone_operations_parse() {
+        for (flag, expected) in [
+            (None, SpeedTestMode::Both),
+            (Some("both"), SpeedTestMode::Both),
+            (Some("ping"), SpeedTestMode::Ping),
+            (Some("download"), SpeedTestMode::Download),
+            (Some("upload"), SpeedTestMode::Upload),
+        ] {
+            let mut args = vec!["rusttier-cli", "speed-test", "123456789a"];
+            if let Some(flag) = flag {
+                args.extend(["--mode", flag]);
+            }
+            let options = Options::try_parse_from(args).unwrap();
+            let Some(Command::SpeedTest { limits, .. }) = options.command else {
+                panic!("expected speed-test command");
+            };
+            assert_eq!(limits.mode, expected);
+        }
+        let Some(Command::SpeedTest { limits, .. }) = Options::try_parse_from([
+            "rusttier-cli",
+            "speed-test",
+            "123456789a",
+            "--mode",
+            "ping",
+            "--duration-ms",
+            "250",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected speed-test command");
+        };
+        assert!(limits.measurement_mode().is_err());
+        assert!(
+            Options::try_parse_from([
+                "rusttier-cli",
+                "speed-test",
+                "123456789a",
+                "--mode",
+                "bogus"
+            ])
+            .is_err()
+        );
     }
 }

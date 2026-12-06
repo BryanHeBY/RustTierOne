@@ -914,3 +914,253 @@ fn idle_jitter_uses_only_valid_consecutive_round_trips() {
         None
     );
 }
+
+#[test]
+fn independent_operations_and_composed_plan_have_no_implicit_wire_direction() {
+    for mode in [
+        PeerMeasurementMode::Ping,
+        PeerMeasurementMode::Download,
+        PeerMeasurementMode::Upload,
+        PeerMeasurementMode::Both,
+    ] {
+        let (mut client, mut server) = (Engine::default(), Engine::default());
+        let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
+        let (reply, mut result) = tokio::sync::oneshot::channel();
+        let (progress, mut samples) = tokio::sync::mpsc::channel(64);
+        let start = Instant::now();
+        client.measure(
+            &mut cw,
+            SERVER,
+            NETWORK,
+            (options(), mode),
+            (reply, Some(progress)),
+            start,
+        );
+        let mut operations = Vec::new();
+        let mut train_order = Vec::new();
+        for tick in 1..1600 {
+            for payload in &cw.outgoing {
+                match Message::decode(payload).unwrap() {
+                    (key, Message::OpenOperation(op, _)) => {
+                        if operations.last() != Some(&(key, op)) {
+                            operations.push((key, op));
+                        }
+                    }
+                    (_, Message::Open(_) | Message::OpenReversed(_) | Message::StartUpload) => {
+                        panic!("composed client must not send legacy commands")
+                    }
+                    (_, Message::Upload(_)) if train_order.last() != Some(&Operation::Upload) => {
+                        train_order.push(Operation::Upload)
+                    }
+                    _ => {}
+                }
+            }
+            for payload in &sw.outgoing {
+                if matches!(message(payload), Message::Download(_))
+                    && train_order.last() != Some(&Operation::Download)
+                {
+                    train_order.push(Operation::Download);
+                }
+            }
+            step(
+                start + TICK * tick,
+                &mut client,
+                &mut cw,
+                &mut server,
+                &mut sw,
+            );
+            if !client.active() && !server.active() {
+                break;
+            }
+        }
+        let result = result.try_recv().unwrap().unwrap();
+        let expected = match mode {
+            PeerMeasurementMode::Ping => vec![Operation::Ping],
+            PeerMeasurementMode::Download => vec![Operation::Download],
+            PeerMeasurementMode::Upload => vec![Operation::Upload],
+            PeerMeasurementMode::Both => {
+                vec![Operation::Ping, Operation::Download, Operation::Upload]
+            }
+        };
+        assert_eq!(
+            operations.iter().map(|(_, op)| *op).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(operations.windows(2).all(|ops| ops[0].0 != ops[1].0));
+        assert_eq!(
+            train_order,
+            expected
+                .into_iter()
+                .filter(|op| *op != Operation::Ping)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            result.upload.is_some(),
+            train_order.contains(&Operation::Upload)
+        );
+        assert_eq!(
+            result.download.is_some(),
+            train_order.contains(&Operation::Download)
+        );
+        assert_eq!(
+            result.jitter.is_some(),
+            matches!(mode, PeerMeasurementMode::Ping | PeerMeasurementMode::Both)
+        );
+        if mode == PeerMeasurementMode::Both {
+            let mut phases: Vec<_> = std::iter::from_fn(|| samples.try_recv().ok())
+                .map(|sample| sample.phase)
+                .collect();
+            phases.dedup();
+            assert_eq!(
+                phases,
+                [
+                    PeerSpeedTestPhase::Latency,
+                    PeerSpeedTestPhase::Download,
+                    PeerSpeedTestPhase::Upload
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn composed_plan_cancels_between_operations_and_never_downgrades() {
+    let (mut client, mut server) = (Engine::default(), Engine::default());
+    let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
+    let start = Instant::now();
+    let (reply, result) = tokio::sync::oneshot::channel();
+    client.measure(
+        &mut cw,
+        SERVER,
+        NETWORK,
+        (options(), PeerMeasurementMode::Both),
+        (reply, None),
+        start,
+    );
+    for tick in 1..250 {
+        let time = start + TICK * tick;
+        step(time, &mut client, &mut cw, &mut server, &mut sw);
+        if client.session.as_ref().unwrap().operation == Some(Operation::Download) {
+            assert!(cw.outgoing.iter().all(|payload| !matches!(
+                message(payload),
+                Message::OpenOperation(Operation::Download, _)
+            )));
+            drop(result);
+            client.tick(&mut cw, time + TICK);
+            assert!(!client.active());
+            assert!(cw.outgoing.iter().all(|payload| !matches!(
+                message(payload),
+                Message::OpenOperation(Operation::Download | Operation::Upload, _)
+            )));
+            break;
+        }
+    }
+    assert!(!client.active());
+
+    let mut client = Engine::default();
+    let mut cw = TestLink::new(SERVER);
+    let (reply, mut result) = tokio::sync::oneshot::channel();
+    client.measure(
+        &mut cw,
+        SERVER,
+        NETWORK,
+        (options(), PeerMeasurementMode::Both),
+        (reply, None),
+        start,
+    );
+    let (key, _) = Message::decode(&cw.outgoing[0]).unwrap();
+    let legacy = Message::ChallengeReversed(7).encode(key, &[0; PAYLOAD_BYTES]);
+    client.receive_from(&mut cw, SERVER, Route::Peer, &legacy, start + TICK);
+    for tick in 1..=(HANDSHAKE.as_millis() / TICK.as_millis()) as u32 {
+        client.tick(&mut cw, start + TICK * tick);
+    }
+    assert!(matches!(
+        result.try_recv().unwrap(),
+        Err(PeerSpeedTestError::MeasurementUnconfirmed)
+    ));
+    assert!(cw.outgoing.iter().all(|payload| matches!(
+        message(payload),
+        Message::OpenOperation(Operation::Ping, _) | Message::Cancel
+    )));
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn composed_moon_plan_keeps_the_first_authenticated_socket_across_keys() {
+    use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
+
+    let address = "192.0.2.10:9993".parse().unwrap();
+    let endpoint = ResolvedMoonEndpoint::udp(13, SERVER, address);
+    let server_path = DirectUserMessagePath {
+        origin: NodeId(CLIENT),
+        socket: 19,
+        remote: "192.0.2.20:46000".parse().unwrap(),
+    };
+    let client_path = DirectUserMessagePath {
+        origin: NodeId(SERVER),
+        socket: 17,
+        remote: address,
+    };
+    let (mut client, mut server) = (Engine::default(), Engine::default());
+    let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
+    let (reply, mut result) = tokio::sync::oneshot::channel();
+    let start = Instant::now();
+    client.measure_moon(
+        &mut cw,
+        endpoint,
+        NETWORK,
+        (options(), PeerMeasurementMode::Both),
+        (reply, None),
+        start,
+    );
+    for tick in 1..1200 {
+        let now = start + TICK * tick;
+        for (packet, route) in std::mem::take(&mut cw.outgoing)
+            .into_iter()
+            .zip(std::mem::take(&mut cw.routes))
+        {
+            match message(&packet) {
+                Message::OpenOperation(Operation::Ping, _) => {}
+                _ => assert!(
+                    matches!(route, Route::Moon { endpoint: selected, socket: Some(17) } if selected == endpoint)
+                ),
+            }
+            server.receive_direct(&mut sw, server_path, &packet, now);
+        }
+        for (packet, route) in std::mem::take(&mut sw.outgoing)
+            .into_iter()
+            .zip(std::mem::take(&mut sw.routes))
+        {
+            assert!(matches!(route, Route::DirectReply(received) if received == server_path));
+            if matches!(
+                message(&packet),
+                Message::ChallengeOperation(Operation::Download | Operation::Upload, _)
+            ) {
+                client.receive_direct(
+                    &mut cw,
+                    DirectUserMessagePath {
+                        socket: 18,
+                        ..client_path
+                    },
+                    &packet,
+                    now,
+                );
+                assert!(matches!(
+                    client.session.as_ref().unwrap().stage,
+                    Stage::Opening
+                ));
+            }
+            client.receive_direct(&mut cw, client_path, &packet, now);
+        }
+        client.tick(&mut cw, now);
+        server.tick(&mut sw, now);
+        if !client.active() && !server.active() {
+            break;
+        }
+    }
+    let result = result.try_recv().unwrap().unwrap();
+    assert_eq!(result.endpoint, endpoint);
+    assert_eq!(result.local_socket, 17);
+    assert!(result.measurement.download.is_some());
+    assert!(result.measurement.upload.is_some());
+}

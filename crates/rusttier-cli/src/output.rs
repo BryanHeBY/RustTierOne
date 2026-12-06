@@ -13,14 +13,15 @@ mod peer;
 
 #[cfg(feature = "peer-speed-test")]
 pub(super) fn speed_test(
-    reply: rusttier_management_client::peer_speed_test::PeerSpeedTestReply,
+    reply: rusttier_management_client::peer_speed_test::PeerMeasurementReply,
     json: bool,
+    mode: rusttier_management_client::peer_speed_test::PeerMeasurementMode,
 ) -> Result<std::process::ExitCode, Box<dyn Error>> {
-    use rusttier_management_client::peer_speed_test::PeerSpeedTestReply as Reply;
+    use rusttier_management_client::peer_speed_test::PeerMeasurementReply as Reply;
     use std::process::ExitCode;
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&reply)?);
+        println!("{}", measurement_json(&reply, mode)?);
     } else {
         match &reply {
             Reply::Complete { report } => {
@@ -33,15 +34,24 @@ pub(super) fn speed_test(
                         )
                     },
                 );
-                println!(
-                    "{path}, authorized by network {}: {:.1} ms, upload {:.2} Mbit/s ({:.2} s), download {:.2} Mbit/s ({:.2} s)",
-                    report.network_id,
-                    report.rtt_ms,
-                    report.upload.bits_per_second / 1e6,
-                    report.upload.duration_ms / 1000.,
-                    report.download.bits_per_second / 1e6,
-                    report.download.duration_ms / 1000.,
+                print!(
+                    "{path}, authorized by network {}: {:.1} ms",
+                    report.network_id, report.rtt_ms,
                 );
+                if let Some(jitter) = report.jitter_ms {
+                    print!(", jitter {jitter:.1} ms");
+                }
+                for (name, transfer) in [("download", &report.download), ("upload", &report.upload)]
+                {
+                    if let Some(transfer) = transfer {
+                        print!(
+                            ", {name} {:.2} Mbit/s ({:.2} s)",
+                            transfer.bits_per_second / 1e6,
+                            transfer.duration_ms / 1000.,
+                        );
+                    }
+                }
+                println!();
             }
             Reply::SharedNetworkRequired => {
                 println!("Specify a shared authorized network with --network.")
@@ -56,6 +66,11 @@ pub(super) fn speed_test(
             Reply::TimedOut => println!("The peer speed test timed out."),
             Reply::Cancelled => println!("The peer speed test was cancelled."),
             Reply::InvalidOptions => println!("The speed test limits are invalid."),
+            Reply::MeasurementUnconfirmed => {
+                println!(
+                    "Could not confirm independent measurement support; update the peer or retry."
+                )
+            }
         }
     }
     Ok(if matches!(reply, Reply::Complete { .. }) {
@@ -63,6 +78,88 @@ pub(super) fn speed_test(
     } else {
         ExitCode::FAILURE
     })
+}
+
+#[cfg(feature = "peer-speed-test")]
+fn measurement_json(
+    reply: &rusttier_management_client::peer_speed_test::PeerMeasurementReply,
+    mode: rusttier_management_client::peer_speed_test::PeerMeasurementMode,
+) -> Result<String, Box<dyn Error>> {
+    use rusttier_management_client::peer_speed_test::{
+        PeerMeasurementMode, PeerMeasurementReply, PeerSpeedTestReply, PeerSpeedTestReport,
+    };
+    // Preserve the established JSON schema for an unqualified or explicit both test.
+    if let (PeerMeasurementMode::Both, PeerMeasurementReply::Complete { report }) = (mode, reply) {
+        let upload = report.upload.clone().ok_or("Missing upload measurement")?;
+        let download = report
+            .download
+            .clone()
+            .ok_or("Missing download measurement")?;
+        let legacy = PeerSpeedTestReply::Complete {
+            report: PeerSpeedTestReport {
+                peer_id: report.peer_id.clone(),
+                network_id: report.network_id.clone(),
+                rtt_ms: report.rtt_ms,
+                upload,
+                download,
+                moon_endpoint: report.moon_endpoint.clone(),
+            },
+        };
+        return Ok(serde_json::to_string_pretty(&legacy)?);
+    }
+    Ok(serde_json::to_string_pretty(reply)?)
+}
+
+#[cfg(all(test, feature = "peer-speed-test"))]
+#[test]
+fn full_json_keeps_legacy_report_and_ping_omits_unmeasured_rates() {
+    use rusttier_management_client::peer_speed_test::{
+        PeerMeasurementMode, PeerMeasurementReply, PeerMeasurementReport, PeerSpeedTestReply,
+        PeerSpeedTestTransfer,
+    };
+    let transfer = PeerSpeedTestTransfer {
+        bytes_received: 8,
+        bytes_sent: 9,
+        duration_ms: 2.5,
+        bits_per_second: 25600.,
+    };
+    let mut report = PeerMeasurementReport {
+        peer_id: "123456789a".into(),
+        network_id: "123456789a000001".into(),
+        rtt_ms: 4.,
+        jitter_ms: Some(0.25),
+        upload: Some(transfer.clone()),
+        download: Some(transfer.clone()),
+        moon_endpoint: None,
+    };
+    let full = measurement_json(
+        &PeerMeasurementReply::Complete {
+            report: Box::new(report.clone()),
+        },
+        PeerMeasurementMode::Both,
+    )
+    .unwrap();
+    let PeerSpeedTestReply::Complete { report: legacy } = serde_json::from_str(&full).unwrap()
+    else {
+        panic!("existing JSON consumers must still see a completed speed test");
+    };
+    assert_eq!(legacy.upload, transfer);
+    assert_eq!(legacy.download, transfer);
+    assert!(!full.contains("jitterMs"));
+
+    report.upload = None;
+    report.download = None;
+    let ping = measurement_json(
+        &PeerMeasurementReply::Complete {
+            report: Box::new(report),
+        },
+        PeerMeasurementMode::Ping,
+    )
+    .unwrap();
+    let value: Value = serde_json::from_str(&ping).unwrap();
+    assert_eq!(value["report"]["jitterMs"], 0.25);
+    assert!(value["report"].get("download").is_none());
+    assert!(value["report"].get("upload").is_none());
 }
 
 #[cfg(feature = "peer-speed-test")]
