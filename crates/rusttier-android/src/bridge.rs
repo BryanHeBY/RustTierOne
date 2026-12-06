@@ -22,6 +22,7 @@ struct Controls {
     peers: watch::Sender<bool>,
     moon_edits: watch::Sender<String>,
     moon_probe: watch::Sender<String>,
+    names: watch::Sender<String>,
     profiles: watch::Sender<String>,
     started: bool,
 }
@@ -142,6 +143,7 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_create(
             peers: watch::Sender::new(false),
             moon_edits: watch::Sender::new("[]".to_owned()),
             moon_probe: watch::Sender::new(String::new()),
+            names: watch::Sender::new("{}".to_owned()),
             profiles: watch::Sender::new("[]".to_owned()),
             started: false,
         },
@@ -209,6 +211,21 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_updateProfiles(
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_updatePeerNames(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    id: jlong,
+    settings: JString<'_>,
+) {
+    let Ok(settings) = env.get_string(&settings) else {
+        return;
+    };
+    if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
+        controls.names.send_replace(settings.into());
+    }
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_org_rusttier_android_NativeVpn_observePeers(
     _env: JNIEnv<'_>,
     _this: JObject<'_>,
@@ -216,12 +233,8 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_observePeers(
     enabled: jboolean,
 ) {
     if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
-        controls.peers.send_if_modified(|peers| {
-            let observe = enabled != 0;
-            let changed = *peers != observe;
-            *peers = observe;
-            changed
-        });
+        // Repeating an active observation requests fresh peer and Moon snapshots.
+        controls.peers.send_replace(enabled != 0);
     }
 }
 
@@ -267,6 +280,7 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_run(
             peers: controls.peers.subscribe(),
             moon_edits: controls.moon_edits.subscribe(),
             moon_probe: controls.moon_probe.subscribe(),
+            names: controls.names.subscribe(),
             profiles: controls.profiles.subscribe(),
         }
     };

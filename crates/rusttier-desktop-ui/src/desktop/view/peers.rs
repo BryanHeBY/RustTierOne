@@ -459,6 +459,10 @@ impl DesktopView {
                             peer.display_name.as_deref().unwrap_or(&peer.address),
                             peer.role
                         )))
+                        .when_some(
+                            snapshot.and_then(|snapshot| snapshot.peer_names.as_ref()),
+                            |detail, names| detail.child(self.alias_control(peer, names, cx)),
+                        )
                         .children(peer.paths.iter().map(|path| {
                             let status = if path.expired {
                                 self.local("Expired", "已过期")

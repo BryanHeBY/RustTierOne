@@ -8,5 +8,6 @@
 
 mod bridge;
 mod moons;
+mod names;
 mod session;
 mod wire;

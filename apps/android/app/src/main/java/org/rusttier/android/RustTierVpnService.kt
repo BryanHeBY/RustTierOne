@@ -138,6 +138,7 @@ class RustTierVpnService : VpnService() {
         }
         running = null
         peerSession = null
+        MoonSettings.get(this).clearProbes()
         worker.shutdown()
         if (observerRegistered) connectivity.unregisterNetworkCallback(callback)
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -201,6 +202,7 @@ class RustTierVpnService : VpnService() {
         peerSession = id
         NativeVpn.observePeers(id, peersObserved)
         NativeVpn.updateMoons(id, moons.pendingJson())
+        NativeVpn.updatePeerNames(id, PeerNames.get(this).encoded())
         sendProfiles(id, profiles)
         worker.execute {
             val home = File(noBackupFilesDir, "node").absolutePath
@@ -238,6 +240,7 @@ class RustTierVpnService : VpnService() {
         val current = running?.takeIf { it.id == id } ?: return
         running = null
         peerSession = null
+        MoonSettings.get(this).clearProbes()
         val next = pending
         pending = null
         if (next != null) {
@@ -298,8 +301,19 @@ class RustTierVpnService : VpnService() {
             peerSession?.let { NativeVpn.observePeers(it, enabled) }
         }
 
+        internal fun refreshPeers(): Boolean {
+            val session = peerSession ?: return false
+            if (!peersObserved) return false
+            NativeVpn.observePeers(session, true)
+            return true
+        }
+
         internal fun updateMoons(edits: String) {
             peerSession?.let { NativeVpn.updateMoons(it, edits) }
+        }
+
+        internal fun updatePeerNames(settings: String) {
+            peerSession?.let { NativeVpn.updatePeerNames(it, settings) }
         }
 
         internal fun probeMoon(world: String): Boolean {

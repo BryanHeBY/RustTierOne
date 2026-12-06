@@ -104,6 +104,9 @@ class VpnLifecycleTest {
             automation.clickControl(first.title)
             automation.clickControl(back)
             automation.clickControl(context.getString(R.string.peers))
+            automation.clickControl(context.getString(R.string.peers_refresh))
+            withTimeout(10_000) { moons.refreshing.first { !it } }
+            assertTrue(moons.view.value.any { it.id == world && it.waiting })
             automation.clickControl(context.getString(R.string.network_home))
             automation.waitForControl(secondSwitch)
 

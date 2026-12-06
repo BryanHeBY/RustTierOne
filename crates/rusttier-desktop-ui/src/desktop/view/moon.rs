@@ -6,10 +6,10 @@ use std::{
     path::PathBuf,
 };
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::dialog::Dialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, WindowExt};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_i18n::Language;
@@ -116,21 +116,30 @@ impl DesktopView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.local("Moon orbits", "Moon 入轨")),
                     )
                     .child(
-                        Button::new("add-moon")
-                            .small()
-                            .primary()
-                            .label(self.local("Add Moon", "添加 Moon"))
-                            .disabled(!matches!(moons, Some(Ok(_))))
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.open_moon_form(window, cx)),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(self.refresh_peers_button(cx))
+                            .child(
+                                Button::new("add-moon")
+                                    .small()
+                                    .primary()
+                                    .label(self.local("Add Moon", "添加 Moon"))
+                                    .disabled(!matches!(moons, Some(Ok(_))))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.open_moon_form(window, cx)
+                                    })),
                             ),
                     ),
             )
@@ -144,6 +153,32 @@ impl DesktopView {
                     )),
             )
             .child(content)
+    }
+
+    fn refresh_peers_button(&self, cx: &Context<Self>) -> Button {
+        let accent: Hsla = if cx.theme().is_dark() {
+            rgb(0x8ac8ff).into()
+        } else {
+            rgb(0x1b5d9b).into()
+        };
+        let style = ButtonCustomVariant::new(cx)
+            .color(accent)
+            .foreground(accent)
+            .hover(accent.opacity(0.18))
+            .active(accent.opacity(0.24));
+        let busy = self.data.peers_refreshing || self.data.probing_moons();
+        Button::new("refresh-peers-and-moons")
+            .small()
+            .custom(style)
+            .outline()
+            .icon(Icon::default().path("icons/rotate-cw.svg"))
+            .label(if busy {
+                self.local("Refreshing…", "刷新中…")
+            } else {
+                self.local("Refresh", "刷新")
+            })
+            .disabled(busy)
+            .on_click(cx.listener(|view, _, _, cx| view.send(Action::RefreshPeers, cx)))
     }
 
     fn moon_row(&self, moon: &MoonEntry, cx: &Context<Self>) -> Div {
@@ -387,7 +422,7 @@ impl DesktopView {
                         Button::new("probe-moon-again")
                             .primary()
                             .label(view.local("Test endpoints", "探测端点"))
-                            .disabled(matches!(state, Some(MoonProbeState::Running)))
+                            .disabled(view.data.peers_refreshing || view.data.probing_moons())
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.send(Action::ProbeMoon(request.0.clone(), request.1), cx)
                             })),

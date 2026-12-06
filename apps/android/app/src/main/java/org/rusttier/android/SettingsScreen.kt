@@ -4,6 +4,7 @@ package org.rusttier.android
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -19,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -38,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -72,6 +75,10 @@ internal fun SettingsScreen(
     openMoons: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val names = remember { PeerNames.get(context) }
+    val nameSettings by names.view.collectAsState()
+    var editName by rememberSaveable { mutableStateOf(false) }
     LazyColumn(
         modifier.fillMaxSize().padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -90,6 +97,20 @@ internal fun SettingsScreen(
         item {
             OutlinedButton(onClick = openMoons) { Text(stringResource(R.string.open_moons_in_peers)) }
         }
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.node_display_name), style = MaterialTheme.typography.titleMedium)
+                    Text(nameSettings.displayName ?: stringResource(R.string.node_name_not_shared),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                OutlinedButton(onClick = { editName = true }) { Text(stringResource(R.string.edit_node_name)) }
+            }
+        }
+    }
+    if (editName) PeerNameDialog(null, nameSettings.displayName, dismiss = { editName = false }) { name ->
+        names.save(null, name)
+        editName = false
     }
 }
 
@@ -103,6 +124,8 @@ internal fun MoonPeerList(
     val settings = remember { MoonSettings.get(context) }
     val entries by settings.view.collectAsState()
     val probes by settings.probes.collectAsState()
+    val refreshing by settings.refreshing.collectAsState()
+    val busy = refreshing || probes.values.any(MoonProbeState::running)
     var showAdd by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var removing by rememberSaveable { mutableStateOf<String?>(null) }
@@ -113,8 +136,23 @@ internal fun MoonPeerList(
         contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 12.dp),
     ) {
         item {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(stringResource(R.string.moon_orbits), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                val accent = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
+                    Color(0xFF8AC8FF)
+                } else {
+                    Color(0xFF1B5D9B)
+                }
+                val refreshEnabled = sessionActive && !busy
+                OutlinedButton(
+                    onClick = settings::refresh,
+                    enabled = refreshEnabled,
+                    border = BorderStroke(1.dp, if (refreshEnabled) accent else MaterialTheme.colorScheme.outlineVariant),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = accent),
+                ) {
+                    Text(stringResource(if (busy && sessionActive) R.string.peers_refreshing else R.string.peers_refresh))
+                }
                 Button(onClick = { showAdd = true }) { Text(stringResource(R.string.moon_add)) }
             }
             Text(stringResource(R.string.moon_shared), color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -198,7 +236,7 @@ internal fun MoonPeerList(
     }
     val endpointEntry = entries.firstOrNull { it.id == endpointMoon }
     if (endpointEntry != null) {
-        MoonEndpointsDialog(endpointEntry, probes[endpointEntry.id], sessionActive, probes.values.any(MoonProbeState::running),
+        MoonEndpointsDialog(endpointEntry, probes[endpointEntry.id], sessionActive, busy,
             dismiss = { endpointMoon = null }, refresh = { settings.probe(endpointEntry.id) })
     }
     removing?.let { id ->

@@ -8,6 +8,14 @@
     <string name="network_id_value">Network ID %1$s</string>
     <string name="node_id">Node ID</string>
     <string name="node_id_value">Node ID %1$s</string>
+    <string name="node_display_name">Node display name</string>
+    <string name="node_display_name_help">Authenticated RustTier peers can request this name. Clear it to stop sharing.</string>
+    <string name="node_name_not_shared">Not shared</string>
+    <string name="edit_node_name">Edit</string>
+    <string name="peer_local_alias">Local alias</string>
+    <string name="peer_local_alias_help">Only this device sees the alias. Clear it to use the peer’s reported name.</string>
+    <string name="edit_peer_alias">Alias</string>
+    <string name="peer_name_limit">Up to 128 UTF-8 bytes</string>
     <string name="networks">Networks</string>
     <string name="peers">Peers</string>
     <string name="diagnostics">Diagnostics</string>
@@ -61,6 +69,8 @@
     <string name="theme_dark">Dark</string>
     <string name="moon_orbits">Moon orbits</string>
     <string name="moon_add">Add Moon</string>
+    <string name="peers_refresh">Refresh</string>
+    <string name="peers_refreshing">Refreshing…</string>
     <string name="moon_add_action">Add</string>
     <string name="moon_shared">Shared by this node’s VPN profiles.</string>
     <string name="moon_empty">No Moons added</string>

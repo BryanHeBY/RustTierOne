@@ -13,6 +13,7 @@ use std::time::Duration;
 use hyper::{Method, body::Bytes};
 use rusttier_management_client::ManagementClient;
 use rusttier_management_client::moon_probe::{MoonProbeRequest, MoonProbeResult};
+use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 use rusttier_management_client::probe::{ProbeResult, ProbeTarget};
 use rusttier_management_client::service::{self, Operation, Status as ServiceStatus};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -96,6 +97,7 @@ pub(crate) struct Snapshot {
     pub peers: Arc<Vec<Peer>>,
     pub peer_error: Option<String>,
     pub moons: Option<Result<Vec<MoonEntry>, String>>,
+    pub peer_names: Option<PeerNameSettings>,
 }
 
 impl Snapshot {
@@ -134,6 +136,7 @@ pub(crate) struct View {
     pub startup: Option<service::StartupPolicy>,
     pub probe: Option<Result<ProbeResult, String>>,
     pub moon_probes: BTreeMap<(String, u64), MoonProbeState>,
+    pub peers_refreshing: bool,
     pub administrator_busy: bool,
     pub service_operation: Option<Operation>,
     pub network_operation: bool,
@@ -147,6 +150,14 @@ pub(crate) struct View {
 pub(crate) enum MoonProbeState {
     Running,
     Complete(Result<Vec<MoonProbeResult>, String>),
+}
+
+impl View {
+    pub(crate) fn probing_moons(&self) -> bool {
+        self.moon_probes
+            .values()
+            .any(|state| matches!(state, MoonProbeState::Running))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,6 +183,7 @@ pub(crate) enum Observation {
 #[derive(Clone)]
 pub(crate) enum Action {
     Refresh,
+    RefreshPeers,
     Observe(Observation),
     Service(Operation),
     #[cfg(target_os = "linux")]
@@ -185,6 +197,7 @@ pub(crate) enum Action {
         enabled: bool,
     },
     SetAllNetworksEnabled(bool),
+    EditPeerName(PeerNameEdit),
     OrbitMoon {
         seed: String,
         id: Option<String>,
@@ -296,21 +309,29 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                     probe = Some(result);
                 }
                 if let Action::ProbeMoon(ref id, revision) = action {
-                    probe_moon(
+                    probe_moons(
                         state.clone(),
                         service,
-                        (id.clone(), revision),
+                        vec![(id.clone(), revision)],
                         published.clone(),
                     );
                 }
                 if let Action::Observe(next) = action {
                     observation = next;
                 }
+                let refresh_peers = matches!(action, Action::RefreshPeers);
+                if refresh_peers {
+                    published.send_modify(|view| Arc::make_mut(view).peers_refreshing = true);
+                }
                 let (result, notice) = runtime.block_on(operate(
                     &state,
                     service,
                     action,
-                    matches!(observation, Observation::Peers),
+                    if refresh_peers {
+                        Observation::Peers
+                    } else {
+                        observation
+                    },
                     &mut peer_cache,
                 ));
                 #[cfg(target_os = "linux")]
@@ -333,6 +354,14 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                 } else {
                     None
                 };
+                let targets = if refresh_peers
+                    && let Ok(snapshot) = &result
+                    && let Some(Ok(moons)) = &snapshot.moons
+                {
+                    moon_probe_targets(moons)
+                } else {
+                    Vec::new()
+                };
                 let mut next = Some(View {
                     result: Some(result),
                     notice: service_error.or(notice),
@@ -340,6 +369,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                     startup,
                     probe: probe.clone(),
                     moon_probes: BTreeMap::new(),
+                    peers_refreshing: false,
                     administrator_busy: false,
                     service_operation: None,
                     network_operation: false,
@@ -348,6 +378,9 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                     #[cfg(target_os = "linux")]
                     pending_group,
                 });
+                if !targets.is_empty() {
+                    probe_moons(state.clone(), service, targets, published.clone());
+                }
                 published.send_if_modified(|previous| {
                     let mut next = next.take().expect("watch calls the updater once");
                     next.moon_probes.clone_from(&previous.moon_probes);
@@ -376,56 +409,89 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
     Ok((send, view))
 }
 
-fn probe_moon(
+fn moon_probe_targets(moons: &[MoonEntry]) -> Vec<(String, u64)> {
+    moons
+        .iter()
+        .filter(|moon| {
+            !moon.waiting
+                && (moon
+                    .roots
+                    .iter()
+                    .any(|root| !root.stable_endpoints.is_empty())
+                    || moon
+                        .rusttier_endpoints
+                        .values()
+                        .any(|endpoints| !endpoints.is_empty()))
+        })
+        .filter_map(|moon| Some((moon.id.clone(), moon.timestamp?)))
+        .collect()
+}
+
+fn probe_moons(
     state: PathBuf,
     service: Option<ServiceStatus>,
-    key: (String, u64),
+    targets: Vec<(String, u64)>,
     published: watch::Sender<Arc<View>>,
 ) {
     if !published.send_if_modified(|view| {
-        if view
-            .moon_probes
-            .values()
-            .any(|state| matches!(state, MoonProbeState::Running))
-        {
+        if view.probing_moons() {
             return false;
         }
-        Arc::make_mut(view)
-            .moon_probes
-            .insert(key.clone(), MoonProbeState::Running);
+        Arc::make_mut(view).moon_probes.extend(
+            targets
+                .iter()
+                .cloned()
+                .map(|key| (key, MoonProbeState::Running)),
+        );
         true
     }) {
         return;
     }
     let sink = published.clone();
-    let target = key.clone();
+    let queued = targets.clone();
     let worker = std::thread::Builder::new()
         .name("rusttier-desktop-moon-probe".into())
         .spawn(move || {
-            let result = (|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                runtime.block_on(async {
-                    connect(&state, service)?
-                        .probe_moon(&target.0, &MoonProbeRequest::default())
-                        .await
-                })
-            })()
-            .map_err(|error: Box<dyn Error>| error.to_string());
-            sink.send_modify(|view| {
-                if let Some(slot) = Arc::make_mut(view).moon_probes.get_mut(&target) {
-                    *slot = MoonProbeState::Complete(result);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            for target in queued {
+                // A concurrent snapshot may have removed or replaced this definition.
+                if !sink.borrow().moon_probes.contains_key(&target) {
+                    continue;
                 }
-            });
+                let result = runtime
+                    .as_ref()
+                    .map_err(ToString::to_string)
+                    .and_then(|runtime| {
+                        runtime
+                            .block_on(async {
+                                connect(&state, service)?
+                                    .probe_moon(&target.0, &MoonProbeRequest::default())
+                                    .await
+                            })
+                            .map_err(|error| error.to_string())
+                    });
+                finish_moon_probe(&sink, &target, result);
+            }
         });
     if let Err(error) = worker {
-        published.send_modify(|view| {
-            Arc::make_mut(view)
-                .moon_probes
-                .insert(key, MoonProbeState::Complete(Err(error.to_string())));
-        });
+        for target in targets {
+            finish_moon_probe(&published, &target, Err(error.to_string()));
+        }
     }
+}
+
+fn finish_moon_probe(
+    published: &watch::Sender<Arc<View>>,
+    target: &(String, u64),
+    result: Result<Vec<MoonProbeResult>, String>,
+) {
+    published.send_modify(|view| {
+        if let Some(slot) = Arc::make_mut(view).moon_probes.get_mut(target) {
+            *slot = MoonProbeState::Complete(result);
+        }
+    });
 }
 
 fn connect(
@@ -516,7 +582,7 @@ async fn operate(
     state: &Path,
     service: Option<ServiceStatus>,
     action: Action,
-    include_peers: bool,
+    observation: Observation,
     peer_cache: &mut PeerCache,
 ) -> (Result<Snapshot, ConnectionFailure>, Option<String>) {
     let system = state == rusttier_management_client::default_state_dir();
@@ -529,6 +595,7 @@ async fn operate(
         .await
         .err()
         .map(|error| error.to_string());
+    let include_peers = matches!(observation, Observation::Peers);
     let snapshot = async {
         let status: Status = request(&client, Method::GET, "/status", None).await?;
         let mut networks: Vec<Network> = request(&client, Method::GET, "/network", None).await?;
@@ -540,6 +607,11 @@ async fn operate(
                     .await
                     .map_err(|error| error.to_string()),
             )
+        } else {
+            None
+        };
+        let peer_names = if matches!(observation, Observation::Peers | Observation::Settings) {
+            client.peer_name_settings().await.ok()
         } else {
             None
         };
@@ -559,6 +631,7 @@ async fn operate(
             peers: peer_cache.peers.clone(),
             peer_error: peer_cache.error.clone(),
             moons,
+            peer_names,
         })
     }
     .await
@@ -574,12 +647,14 @@ async fn change(client: &ManagementClient, action: Action) -> Result<(), Box<dyn
         #[cfg(target_os = "linux")]
         Action::GrantDesktopAccess => return Ok(()),
         Action::Refresh
+        | Action::RefreshPeers
         | Action::Observe(_)
         | Action::Service(_)
         | Action::Probe(_, _)
         | Action::ProbeMoon(_, _) => {
             return Ok(());
         }
+        Action::EditPeerName(edit) => return client.edit_peer_names(&edit).await,
         Action::OrbitMoon { seed, id, name } => {
             request::<Value>(
                 client,
@@ -708,6 +783,44 @@ mod tests {
         assert_eq!(
             connection_failure(&denied, true, Some(ServiceStatus::Stopped)),
             ConnectionFailure::Service(ServiceStatus::Stopped)
+        );
+    }
+
+    #[test]
+    fn refreshing_peers_probes_only_loaded_moons_with_endpoints() {
+        let moon = |id: &str, waiting, timestamp, roots, extended| {
+            serde_json::from_value(json!({
+                "id": id,
+                "name": "",
+                "waiting": waiting,
+                "directRootPath": false,
+                "timestamp": timestamp,
+                "roots": roots,
+                "rusttierEndpoints": extended,
+            }))
+            .unwrap()
+        };
+        let stable =
+            json!([{"identity": "123456789a:0:key", "stableEndpoints": ["192.0.2.1/9993"]}]);
+        let extended = json!({"123456789b": ["tcp://moon.example:443"]});
+        assert_eq!(
+            moon_probe_targets(&[
+                moon(
+                    "000000123456789a",
+                    false,
+                    Some(1),
+                    stable.clone(),
+                    json!({})
+                ),
+                moon("000000123456789b", false, Some(2), json!([]), extended),
+                moon("000000123456789c", true, Some(3), stable.clone(), json!({})),
+                moon("000000123456789d", false, Some(4), json!([]), json!({})),
+                moon("000000123456789e", false, None, stable, json!({})),
+            ]),
+            vec![
+                ("000000123456789a".into(), 1),
+                ("000000123456789b".into(), 2)
+            ]
         );
     }
 

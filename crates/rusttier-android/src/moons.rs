@@ -191,7 +191,12 @@ async fn probe_address(
     json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(), "address": address.to_string(), "outcome": status, "elapsedMs": elapsed})
 }
 
-pub(super) async fn manage(host: &Host, node: &NodeHandle, mut updates: watch::Receiver<String>) {
+pub(super) async fn manage(
+    host: &Host,
+    node: &NodeHandle,
+    mut updates: watch::Receiver<String>,
+    mut observation: watch::Receiver<bool>,
+) {
     let mut results = BTreeMap::new();
     let mut previous = Value::Null;
     let mut refresh = Instant::now();
@@ -275,6 +280,12 @@ pub(super) async fn manage(host: &Host, node: &NodeHandle, mut updates: watch::R
                 // changed() marks the value as seen. Force this iteration to
                 // reconcile it even when the next borrow reports no change.
                 previous = Value::Null;
+            },
+            changed = observation.changed() => {
+                if changed.is_err() { return; }
+                if *observation.borrow_and_update() {
+                    previous = Value::Null;
+                }
             },
             _ = tick.tick() => {},
         }

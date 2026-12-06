@@ -8,6 +8,14 @@
     <string name="network_id_value">网络 ID %1$s</string>
     <string name="node_id">节点 ID</string>
     <string name="node_id_value">节点 ID %1$s</string>
+    <string name="node_display_name">节点显示名称</string>
+    <string name="node_display_name_help">经过认证的 RustTier 对端可以请求此名称。清空后停止共享。</string>
+    <string name="node_name_not_shared">未公开</string>
+    <string name="edit_node_name">编辑</string>
+    <string name="peer_local_alias">本地别名</string>
+    <string name="peer_local_alias_help">别名仅在本机可见。清空后使用对端自报名称。</string>
+    <string name="edit_peer_alias">别名</string>
+    <string name="peer_name_limit">最多 128 个 UTF-8 字节</string>
     <string name="networks">网络</string>
     <string name="peers">对端</string>
     <string name="diagnostics">诊断</string>
@@ -61,6 +69,8 @@
     <string name="theme_dark">深色</string>
     <string name="moon_orbits">Moon 入轨</string>
     <string name="moon_add">添加 Moon</string>
+    <string name="peers_refresh">刷新</string>
+    <string name="peers_refreshing">刷新中…</string>
     <string name="moon_add_action">添加</string>
     <string name="moon_shared">本机的 VPN 配置共用。</string>
     <string name="moon_empty">尚未添加 Moon</string>

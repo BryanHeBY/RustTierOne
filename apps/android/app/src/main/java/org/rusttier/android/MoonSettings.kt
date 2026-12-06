@@ -92,31 +92,54 @@ internal class MoonSettings private constructor(context: Context) {
     val view = state.asStateFlow()
     private val probeState = MutableStateFlow<Map<String, MoonProbeState>>(emptyMap())
     val probes = probeState.asStateFlow()
+    private val refreshPending = MutableStateFlow(false)
+    val refreshing = refreshPending.asStateFlow()
+    private val queuedProbes = ArrayDeque<String>()
+    private var activeProbe: String? = null
+
+    fun refresh() {
+        if (refreshPending.value || activeProbe != null) return
+        refreshPending.value = RustTierVpnService.refreshPeers()
+    }
 
     fun probe(id: String) {
-        if (probeState.value.values.any(MoonProbeState::running)) return
-        val running = RustTierVpnService.probeMoon(id)
-        probeState.value = probeState.value + (id to MoonProbeState(running, !running))
+        if (refreshPending.value || activeProbe != null) return
+        queuedProbes.addLast(id)
+        probeNext()
+    }
+
+    private fun probeNext() {
+        // The bridge carries one request at a time. Wait for its result before sending another.
+        val id = queuedProbes.removeFirstOrNull() ?: return
+        val started = RustTierVpnService.probeMoon(id)
+        activeProbe = id.takeIf { started }
+        probeState.value = probeState.value + (id to MoonProbeState(started, !started))
+        if (!started) queuedProbes.clear()
     }
 
     fun clearProbes() {
+        activeProbe = null
+        queuedProbes.clear()
+        refreshPending.value = false
         probeState.value = emptyMap()
     }
 
     fun receiveProbe(encoded: String) {
         val result = JSONObject(encoded)
         val id = moonId(result.optString("id")) ?: return
-        if (probeState.value[id]?.running != true) return
+        if (activeProbe != id) return
+        activeProbe = null
         val moon = applied.find { it.id == id }
         if (moon == null || result.optionalLong("revision") != moon.revision) {
             probeState.value = probeState.value - id
-            return
+        } else {
+            val rows = result.optJSONArray("results").objects().map { row ->
+                MoonProbeRow(row.optString("root"), row.optString("endpoint"), row.optional("address"),
+                    row.optString("outcome"), row.optionalLong("elapsedMs"))
+            }
+            probeState.value = probeState.value + (id to MoonProbeState(unavailable = result.optBoolean("unavailable"), rows = rows))
         }
-        val rows = result.optJSONArray("results").objects().map { row ->
-            MoonProbeRow(row.optString("root"), row.optString("endpoint"), row.optional("address"),
-                row.optString("outcome"), row.optionalLong("elapsedMs"))
-        }
-        probeState.value = probeState.value + (id to MoonProbeState(unavailable = result.optBoolean("unavailable"), rows = rows))
+        probeNext()
     }
 
     fun add(id: String, seed: String?, name: String, definition: String?) {
@@ -140,13 +163,22 @@ internal class MoonSettings private constructor(context: Context) {
         val previous = applied.associateBy(MoonEntry::id)
         val current = nextApplied.associateBy(MoonEntry::id)
         probeState.value = probeState.value.filter { (id, probe) ->
-            id in current && (probe.running || previous[id]?.revision == current[id]?.revision)
+            id == activeProbe || (id in current && !probe.running && previous[id]?.revision == current[id]?.revision)
         }
         applied = nextApplied
         edits = nextEdits
         failures = edits.mapNotNull { edit -> results.optional(edit.token)?.let { edit.token to it } }.toMap()
         if (changed) persist()
         state.value = entries()
+        if (refreshPending.value) {
+            state.value.filter { moon ->
+                !moon.waiting && moon.revision != null && moon.roots.any { it.endpoints.isNotEmpty() }
+            }.mapTo(queuedProbes, MoonEntry::id)
+            probeNext()
+            refreshPending.value = false
+        } else {
+            queuedProbes.retainAll(current.keys)
+        }
         return updated
     }
 

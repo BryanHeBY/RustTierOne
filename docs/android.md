@@ -2,6 +2,8 @@
 
 RustTierOne for Android lets you enable saved networks independently from the list or from network details. With two or more saved networks, the list also offers **Enable all** and **Disable all**. The foreground VPN runs while at least one network is enabled. Active networks share a single Android TUN and the same node identity. The Peers tab shows discovered node IDs and available display names. Diagnostics can copy a JSON report without sign-in links.
 
+Use **Settings → Node display name** to share a name with authenticated RustTier peers. Use **Alias** on a peer to set a private label. The app saves both settings across VPN sessions. In Peers, **Refresh** reloads the lists and retests endpoints of loaded Moon definitions while the VPN runs.
+
 Android asks for VPN permission on first connect. On Android 13 and later it also offers optional notification permission for the foreground notification and its disconnect action. You can always disconnect in the app. Network profiles and the Rust node's identity are saved in app-private storage.
 
 Legacy HTTPS sign-in links are supported. A network that sends a version 1 OIDC challenge needs the desktop client for sign-in.

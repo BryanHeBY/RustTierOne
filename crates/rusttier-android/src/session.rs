@@ -270,6 +270,7 @@ pub(super) struct Signals {
     pub(super) peers: watch::Receiver<bool>,
     pub(super) moon_edits: watch::Receiver<String>,
     pub(super) moon_probe: watch::Receiver<String>,
+    pub(super) names: watch::Receiver<String>,
     pub(super) profiles: watch::Receiver<String>,
 }
 
@@ -280,6 +281,7 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
         peers,
         moon_edits,
         moon_probe,
+        names,
         profiles,
     } = signals;
     if !*active.borrow() {
@@ -318,12 +320,14 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
             }
             Ok::<(), Box<dyn Error>>(())
         };
+        let moon_observation = peers.clone();
         tokio::select! {
             _ = active.wait_for(|active| !*active) => Ok(()),
             _ = node.wait_for_stop() => Ok(()),
             result = update_binding => result,
-            () = super::moons::manage(&host, &node, moon_edits) => Ok(()),
+            () = super::moons::manage(&host, &node, moon_edits, moon_observation) => Ok(()),
             () = super::moons::probe_requests(&host, &node, &moon_streams, moon_probe) => Ok(()),
+            result = super::names::apply_updates(&node, names) => result,
             result = tunnel(&host, &node, profiles, peers) => result,
         }
     }

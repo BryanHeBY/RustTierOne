@@ -75,6 +75,17 @@ impl DesktopView {
                 self.startup_control(cx),
                 cx,
             ))
+            .when_some(
+                self.snapshot()
+                    .and_then(|snapshot| snapshot.peer_names.as_ref()),
+                |page, names| {
+                    page.child(self.section(
+                        self.local("Node display name", "节点显示名称"),
+                        self.display_name_settings(names, cx),
+                        cx,
+                    ))
+                },
+            )
             .child(self.section(
                 self.local("Desktop access", "桌面访问权限"),
                 self.access_settings(cx),

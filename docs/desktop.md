@@ -4,9 +4,11 @@ The same RustTierOne interface is available on Windows x64, Linux x64 and ARM64,
 
 Peers lists discovered node IDs and display names. Names may be shared by several nodes. Drag a header divider to change its column width, or double-click it to fit the content. A row without a preferred direct path does not establish that the peer is currently reachable by relay.
 
+Set the name your node reports from **Settings → Node display name**. Select a peer and choose **Set local alias** for a label visible only on this device. Clear an alias to use the peer's reported name again.
+
 The Diagnostics tab shows the local service and overlay state, saves or copies a JSON report, and runs a single connectivity test through a selected overlay interface. A report omits authentication links. Without a TCP port, the test sends one ICMP echo. With a TCP port, it attempts one connection.
 
-The Peers tab shows Moon endpoint badges alongside each orbit. Select a badge to inspect its configured URL, resolved addresses, and most recent result. A green badge requires an authenticated reply from the expected root. A yellow badge indicates either a running test or a TCP connection whose Moon identity was not verified. Gray indicates that no result is available. Run a fresh test from the endpoint dialog. Android presents the same information in the Moon list and runs the tests while its VPN service is active.
+The Peers tab shows Moon endpoint badges alongside each orbit. Select a badge to inspect its configured URL, resolved addresses, and most recent result. A green badge requires an authenticated reply from the expected root. A yellow badge indicates either a running test or a TCP connection whose Moon identity was not verified. Gray indicates that no result is available. **Refresh** updates both lists and tests the endpoints of loaded Moon definitions. The endpoint dialog can test a single Moon. Android offers the same controls while its VPN service is running. Ordinary peer latency reflects the latest measured path round trip.
 
 Use the running switch and **Restart service** in Diagnostics for immediate service operations. Settings → System service controls the machine’s boot policy. Settings → Desktop app controls whether RustTierOne starts in the tray when the current account signs in. You can choose this at first launch. Linux writes an XDG Autostart file, Windows adds a current-user Startup shortcut, and macOS uses a Login Item that may need approval in System Settings.
 

@@ -397,6 +397,10 @@ private fun AddNetwork(existing: Set<String>, dismiss: () -> Unit, save: (Profil
 @Composable
 private fun Peers(connection: ConnectionState, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val names = remember { PeerNames.get(context) }
+    val nameSettings by names.view.collectAsState()
+    var aliasPeer by rememberSaveable { mutableStateOf<String?>(null) }
     MoonPeerList(connection.selectedProfiles.isNotEmpty(), modifier) {
         if (connection.peers.isEmpty()) item {
             Text(stringResource(R.string.no_peers), Modifier.padding(vertical = 10.dp), color = colors.onSurfaceVariant)
@@ -429,7 +433,8 @@ private fun Peers(connection: ConnectionState, modifier: Modifier) {
                         }
                         StatusBadge(peer.role, roleTone)
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
                         StatusBadge(
                             stringResource(if (peer.direct) R.string.path_direct else R.string.path_unknown),
                             if (peer.direct) StatusTone.Positive else StatusTone.Warning,
@@ -438,9 +443,17 @@ private fun Peers(connection: ConnectionState, modifier: Modifier) {
                             Text(stringResource(R.string.latency, it), style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurfaceVariant)
                         }
+                        androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
+                        TextButton(onClick = { aliasPeer = peer.id }) { Text(stringResource(R.string.edit_peer_alias)) }
                     }
                 }
             }
+        }
+    }
+    aliasPeer?.let { id ->
+        PeerNameDialog(id, nameSettings.peerAliases[id], dismiss = { aliasPeer = null }) { name ->
+            names.save(id, name)
+            aliasPeer = null
         }
     }
 }
