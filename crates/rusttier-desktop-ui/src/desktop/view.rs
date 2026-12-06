@@ -4,6 +4,7 @@ mod access;
 mod diagnostics;
 mod import_offer;
 mod moon;
+mod names;
 mod networks;
 mod peers;
 mod settings;
@@ -190,6 +191,7 @@ impl DesktopView {
         self.page = page;
         if page == Page::Settings {
             self.refresh_desktop_startup();
+            self.import_offer = import_offer::available(&self.state_dir);
         }
         self.content_scroll.set_offset(point(px(0.), px(0.)));
         self.send(
@@ -369,9 +371,6 @@ impl Render for DesktopView {
                                     .then(|| self.connection_panel(cx))
                                     .flatten(),
                             )
-                            .when(self.import_offer, |page| {
-                                page.child(self.import_offer_panel(cx))
-                            })
                             .when(self.login_offer && !self.import_offer, |page| {
                                 page.child(self.login_offer_panel(cx))
                             })

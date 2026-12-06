@@ -61,6 +61,9 @@ impl DesktopView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.local("Settings", "设置")),
             )
+            .when(self.show_import_offer(), |settings| {
+                settings.child(self.import_offer_panel(cx))
+            })
             .child(self.section(self.local("Appearance", "外观"), appearance, cx))
             .child(self.section(
                 self.local("Desktop app", "桌面应用"),

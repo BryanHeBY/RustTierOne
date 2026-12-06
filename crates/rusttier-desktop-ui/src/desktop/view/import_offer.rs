@@ -9,7 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::*;
 use rusttier_management_client::migration::default_source_dir;
 
-use super::{DesktopView, Page};
+use super::DesktopView;
 
 fn dismissed_file() -> Option<PathBuf> {
     Some(
@@ -42,7 +42,41 @@ fn eligible(source: &Path, destination: &Path) -> bool {
     address(source).is_some_and(|source_id| address(destination) != Some(source_id))
 }
 
+fn empty_membership_store(destination: &Path) -> io::Result<bool> {
+    let entries = match fs::read_dir(destination.join("networks.d")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "paused" {
+            let metadata = entry.metadata()?;
+            if !metadata.is_file() || metadata.len() != 0 {
+                return Ok(false);
+            }
+        } else if name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".conf"))
+            .is_some_and(|id| id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            && fs::metadata(entry.path())?.is_file()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl DesktopView {
+    pub(super) fn show_import_offer(&self) -> bool {
+        self.import_offer
+            && self.snapshot().map_or_else(
+                || empty_membership_store(&self.state_dir).unwrap_or(false),
+                |snapshot| snapshot.networks.is_empty(),
+            )
+    }
+
     pub(super) fn dismiss_import_offer(&mut self) {
         if self.import_offer {
             self.import_offer = false;
@@ -79,10 +113,7 @@ impl DesktopView {
                         Button::new("open-zerotier-import")
                             .primary()
                             .label(self.strings.import)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.select_page(Page::Settings, cx);
-                                view.begin_import(cx);
-                            })),
+                            .on_click(cx.listener(|view, _, _, cx| view.begin_import(cx))),
                     )
                     .child(
                         Button::new("dismiss-zerotier-import")
@@ -111,7 +142,7 @@ fn save_dismissal() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::eligible;
+    use super::{eligible, empty_membership_store};
     use std::fs;
 
     #[test]
@@ -132,5 +163,21 @@ mod tests {
         )
         .unwrap();
         assert!(!eligible(source.path(), target.path()));
+    }
+
+    #[test]
+    fn counts_saved_and_paused_networks_but_ignores_local_policy_files() {
+        let target = tempfile::tempdir().unwrap();
+        assert!(empty_membership_store(target.path()).unwrap());
+        let networks = target.path().join("networks.d");
+        fs::create_dir(&networks).unwrap();
+        fs::write(networks.join("123456789a000001.local.conf"), b"allowDNS=1").unwrap();
+        assert!(empty_membership_store(target.path()).unwrap());
+        let saved = networks.join("123456789A000001.conf");
+        fs::write(&saved, []).unwrap();
+        assert!(!empty_membership_store(target.path()).unwrap());
+        fs::remove_file(saved).unwrap();
+        fs::write(networks.join("paused"), b"123456789a000001\tExample\n").unwrap();
+        assert!(!empty_membership_store(target.path()).unwrap());
     }
 }
