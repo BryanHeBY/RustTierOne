@@ -1,5 +1,6 @@
 //! Keep management I/O off the UI thread and publish typed desktop state.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, Read};
@@ -11,6 +12,7 @@ use std::time::Duration;
 
 use hyper::{Method, body::Bytes};
 use rusttier_management_client::ManagementClient;
+use rusttier_management_client::moon_probe::{MoonProbeRequest, MoonProbeResult};
 use rusttier_management_client::probe::{ProbeResult, ProbeTarget};
 use rusttier_management_client::service::{self, Operation, Status as ServiceStatus};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -74,6 +76,10 @@ pub(crate) struct MoonEntry {
     pub waiting: bool,
     pub direct_root_path: bool,
     pub roots: Vec<MoonRoot>,
+    #[serde(default)]
+    pub timestamp: Option<u64>,
+    #[serde(default)]
+    pub rusttier_endpoints: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq)]
@@ -127,6 +133,7 @@ pub(crate) struct View {
     pub service: Option<ServiceStatus>,
     pub startup: Option<service::StartupPolicy>,
     pub probe: Option<Result<ProbeResult, String>>,
+    pub moon_probes: BTreeMap<(String, u64), MoonProbeState>,
     pub administrator_busy: bool,
     pub service_operation: Option<Operation>,
     pub network_operation: bool,
@@ -134,6 +141,12 @@ pub(crate) struct View {
     pub grant: Option<Result<(), io::ErrorKind>>,
     #[cfg(target_os = "linux")]
     pub pending_group: Option<crate::platform::linux_access::Access>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MoonProbeState {
+    Running,
+    Complete(Result<Vec<MoonProbeResult>, String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +177,7 @@ pub(crate) enum Action {
     #[cfg(target_os = "linux")]
     GrantDesktopAccess,
     Probe(String, ProbeTarget),
+    ProbeMoon(String, u64),
     Join(String),
     Leave(String),
     SetNetworkEnabled {
@@ -281,6 +295,14 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                         .map_err(|error| error.to_string());
                     probe = Some(result);
                 }
+                if let Action::ProbeMoon(ref id, revision) = action {
+                    probe_moon(
+                        state.clone(),
+                        service,
+                        (id.clone(), revision),
+                        published.clone(),
+                    );
+                }
                 if let Action::Observe(next) = action {
                     observation = next;
                 }
@@ -311,12 +333,13 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                 } else {
                     None
                 };
-                let next = View {
+                let mut next = Some(View {
                     result: Some(result),
                     notice: service_error.or(notice),
                     service,
                     startup,
                     probe: probe.clone(),
+                    moon_probes: BTreeMap::new(),
                     administrator_busy: false,
                     service_operation: None,
                     network_operation: false,
@@ -324,8 +347,19 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                     grant,
                     #[cfg(target_os = "linux")]
                     pending_group,
-                };
+                });
                 published.send_if_modified(|previous| {
+                    let mut next = next.take().expect("watch calls the updater once");
+                    next.moon_probes.clone_from(&previous.moon_probes);
+                    if let Some(Ok(snapshot)) = &next.result
+                        && let Some(Ok(moons)) = &snapshot.moons
+                    {
+                        next.moon_probes.retain(|(id, revision), _| {
+                            moons
+                                .iter()
+                                .any(|moon| moon.id == *id && moon.timestamp == Some(*revision))
+                        });
+                    }
                     if **previous == next {
                         return false;
                     }
@@ -340,6 +374,58 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
             }
         })?;
     Ok((send, view))
+}
+
+fn probe_moon(
+    state: PathBuf,
+    service: Option<ServiceStatus>,
+    key: (String, u64),
+    published: watch::Sender<Arc<View>>,
+) {
+    if !published.send_if_modified(|view| {
+        if view
+            .moon_probes
+            .values()
+            .any(|state| matches!(state, MoonProbeState::Running))
+        {
+            return false;
+        }
+        Arc::make_mut(view)
+            .moon_probes
+            .insert(key.clone(), MoonProbeState::Running);
+        true
+    }) {
+        return;
+    }
+    let sink = published.clone();
+    let target = key.clone();
+    let worker = std::thread::Builder::new()
+        .name("rusttier-desktop-moon-probe".into())
+        .spawn(move || {
+            let result = (|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    connect(&state, service)?
+                        .probe_moon(&target.0, &MoonProbeRequest::default())
+                        .await
+                })
+            })()
+            .map_err(|error: Box<dyn Error>| error.to_string());
+            sink.send_modify(|view| {
+                if let Some(slot) = Arc::make_mut(view).moon_probes.get_mut(&target) {
+                    *slot = MoonProbeState::Complete(result);
+                }
+            });
+        });
+    if let Err(error) = worker {
+        published.send_modify(|view| {
+            Arc::make_mut(view)
+                .moon_probes
+                .insert(key, MoonProbeState::Complete(Err(error.to_string())));
+        });
+    }
 }
 
 fn connect(
@@ -487,7 +573,11 @@ async fn change(client: &ManagementClient, action: Action) -> Result<(), Box<dyn
     let (method, id, body) = match action {
         #[cfg(target_os = "linux")]
         Action::GrantDesktopAccess => return Ok(()),
-        Action::Refresh | Action::Observe(_) | Action::Service(_) | Action::Probe(_, _) => {
+        Action::Refresh
+        | Action::Observe(_)
+        | Action::Service(_)
+        | Action::Probe(_, _)
+        | Action::ProbeMoon(_, _) => {
             return Ok(());
         }
         Action::OrbitMoon { seed, id, name } => {

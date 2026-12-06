@@ -1,6 +1,10 @@
 //! Manage node-wide signed Moon definitions and pending orbits.
 
-use std::path::PathBuf;
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::Dialog;
@@ -9,9 +13,10 @@ use gpui_kit::component::{ActiveTheme, Disableable, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_i18n::Language;
+use rusttier_management_client::moon_probe::MoonProbeOutcome;
 
 use super::{DesktopView, status_badge};
-use crate::management::{Action, MoonEntry};
+use crate::management::{Action, MoonEntry, MoonProbeState};
 use crate::strings::localized;
 
 pub(super) struct MoonForm {
@@ -69,6 +74,21 @@ fn valid_hex(value: &str, lengths: &[usize]) -> bool {
 fn default_world(seed: &str) -> Option<String> {
     let seed = seed.trim();
     valid_hex(seed, &[10]).then(|| format!("000000{}", seed.to_ascii_lowercase()))
+}
+
+fn endpoint_urls(moon: &MoonEntry) -> Vec<String> {
+    moon.roots
+        .iter()
+        .flat_map(|root| root.stable_endpoints.iter())
+        .filter_map(|endpoint| {
+            let (host, port) = endpoint.split_once('/')?;
+            let address = SocketAddr::new(host.parse::<IpAddr>().ok()?, port.parse().ok()?);
+            Some(format!("udp://{address}"))
+        })
+        .chain(moon.rusttier_endpoints.values().flatten().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 impl DesktopView {
@@ -153,21 +173,29 @@ impl DesktopView {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(
-                        Button::new(format!("show-moon-{id}"))
-                            .small()
-                            .ghost()
-                            .label(title)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.moon.expanded = (!expanded).then(|| id.clone());
-                                cx.notify();
-                            })),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .child(
+                                Button::new(format!("show-moon-{id}"))
+                                    .small()
+                                    .ghost()
+                                    .label(title)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.moon.expanded = (!expanded).then(|| id.clone());
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(status_badge(status, color, theme.foreground)),
                     )
-                    .child(status_badge(status, color, theme.foreground)),
+                    .child(self.moon_endpoint_labels(moon, cx)),
             )
             .when(expanded, |row| {
                 let id = moon.id.clone();
@@ -208,6 +236,164 @@ impl DesktopView {
                         ),
                 )
             })
+    }
+
+    fn moon_endpoint_labels(&self, moon: &MoonEntry, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let endpoints = endpoint_urls(moon);
+        let more = endpoints.len().saturating_sub(3);
+        let result = moon
+            .timestamp
+            .and_then(|revision| self.data.moon_probes.get(&(moon.id.clone(), revision)));
+        let mut labels = div()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .gap_1()
+            .max_w(px(244.));
+        for (index, endpoint) in endpoints.into_iter().take(3).enumerate() {
+            let color = match result {
+                Some(MoonProbeState::Running) => theme.warning,
+                Some(MoonProbeState::Complete(Ok(results))) => {
+                    let mut rows = results
+                        .iter()
+                        .filter(|result| result.endpoint == endpoint)
+                        .peekable();
+                    if rows.peek().is_none() {
+                        theme.muted_foreground
+                    } else if rows
+                        .clone()
+                        .any(|result| result.outcome == MoonProbeOutcome::Verified)
+                    {
+                        theme.success
+                    } else if rows.any(|result| result.outcome == MoonProbeOutcome::Unverified) {
+                        theme.warning
+                    } else {
+                        theme.danger
+                    }
+                }
+                _ => theme.muted_foreground,
+            };
+            let scheme = endpoint.split_once("://").map_or("", |(scheme, _)| scheme);
+            let port = endpoint.rsplit_once(':').map_or("", |(_, port)| port);
+            let label = format!("{} {port}", scheme.to_ascii_uppercase());
+            let moon = moon.clone();
+            labels = labels.child(
+                div()
+                    .id(format!("moon-{}-endpoint-{index}", moon.id))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.open_moon_endpoints(moon.clone(), Some(endpoint.clone()), window, cx)
+                    }))
+                    .child(status_badge(label, color, theme.foreground)),
+            );
+        }
+        if more > 0 {
+            let moon = moon.clone();
+            labels = labels.child(
+                Button::new(format!("moon-{}-more", moon.id))
+                    .small()
+                    .ghost()
+                    .label(format!("+{more}"))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.open_moon_endpoints(moon.clone(), None, window, cx)
+                    })),
+            );
+        }
+        labels
+    }
+
+    fn open_moon_endpoints(
+        &mut self,
+        moon: MoonEntry,
+        focus: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(revision) = moon.timestamp else {
+            return;
+        };
+        let key = (moon.id.clone(), revision);
+        if !self.data.moon_probes.contains_key(&key) {
+            self.send(Action::ProbeMoon(key.0.clone(), key.1), cx);
+        }
+        let view = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let Some(view) = view.upgrade() else {
+                return dialog;
+            };
+            view.update(cx, |view, cx| {
+                let state = view.data.moon_probes.get(&key);
+                let mut detail = div()
+                    .id("moon-endpoint-detail")
+                    .max_h(px(300.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .text_sm();
+                for endpoint in endpoint_urls(&moon)
+                    .into_iter()
+                    .filter(|endpoint| focus.as_ref().is_none_or(|focus| focus == endpoint))
+                {
+                    let mut row = div().flex().flex_col().gap_1().child(endpoint.clone());
+                    if let Some(MoonProbeState::Complete(Ok(results))) = state {
+                        for result in results.iter().filter(|result| result.endpoint == endpoint) {
+                            let status = match result.outcome {
+                                MoonProbeOutcome::Verified => {
+                                    view.local("Moon verified", "已验证 Moon")
+                                }
+                                MoonProbeOutcome::Unverified => view.local(
+                                    "TCP connected, Moon unverified",
+                                    "TCP 已连接，Moon 未验证",
+                                ),
+                                MoonProbeOutcome::Refused => {
+                                    view.local("Connection refused", "连接被拒绝")
+                                }
+                                MoonProbeOutcome::TimedOut => view.local("Timed out", "超时"),
+                                MoonProbeOutcome::DnsFailed => {
+                                    view.local("DNS lookup failed", "DNS 解析失败")
+                                }
+                                MoonProbeOutcome::Unavailable => {
+                                    view.local("Path unavailable", "路径不可用")
+                                }
+                            };
+                            row = row.child(format!(
+                                "{} · {} {status}{}",
+                                result.root,
+                                result
+                                    .address
+                                    .map(|address| address.to_string())
+                                    .unwrap_or_default(),
+                                result
+                                    .elapsed_ms
+                                    .map(|ms| format!(" · {ms} ms"))
+                                    .unwrap_or_default()
+                            ));
+                        }
+                    }
+                    detail = detail.child(row);
+                }
+                if let Some(MoonProbeState::Complete(Err(error))) = state {
+                    detail = detail.child(error.clone());
+                } else if matches!(state, Some(MoonProbeState::Running)) {
+                    detail = detail.child(view.local("Testing endpoints…", "正在探测端点…"));
+                }
+                let request = key.clone();
+                dialog
+                    .title(view.local("Moon endpoint connectivity", "Moon 端点连通性"))
+                    .child(detail)
+                    .footer(
+                        Button::new("probe-moon-again")
+                            .primary()
+                            .label(view.local("Test endpoints", "探测端点"))
+                            .disabled(matches!(state, Some(MoonProbeState::Running)))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.send(Action::ProbeMoon(request.0.clone(), request.1), cx)
+                            })),
+                    )
+            })
+        });
     }
 
     fn open_moon_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
