@@ -110,6 +110,8 @@ class VpnLifecycleTest {
             automation.waitForControl(context.getString(R.string.moon_endpoint_status), clickable = false)
             automation.clickControl(back)
             automation.waitForControl(context.getString(R.string.moon_orbits), clickable = false)
+            automation.clickControl(fixture.name)
+            automation.waitForControl(context.getString(R.string.moon_endpoint_status), clickable = false)
             automation.clickControl("TCP 8443")
             automation.waitForControl(endpoint, clickable = false)
             publish(listOf(fixture.copy(revision = 124L, roots = fixture.roots.map { root ->
