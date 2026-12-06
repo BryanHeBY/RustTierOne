@@ -1,5 +1,6 @@
 //! Reads Moon and Planet signing templates and writes the resulting world definitions.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::io::Write;
@@ -7,7 +8,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusttier::{Identity, MoonRoot, WORLD_KEY_SIZE, WorldSigningKey, WorldType, sign_world};
+use rusttier::{
+    Identity, MoonEndpoint, MoonRoot, MoonTransport, WORLD_KEY_SIZE, WorldSigningKey, WorldType,
+    sign_world_with_endpoints,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -37,6 +41,8 @@ struct RootFile {
     identity: String,
     #[serde(default)]
     stable_endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rusttier_endpoints: Option<Vec<String>>,
 }
 
 pub(super) fn init_moon(seed: &Identity, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
@@ -52,6 +58,7 @@ pub(super) fn init_moon(seed: &Identity, out: &mut impl Write) -> Result<(), Box
         roots: vec![RootFile {
             identity: seed.public_string()?,
             stable_endpoints: Vec::new(),
+            rusttier_endpoints: None,
         }],
     };
     serde_json::to_writer_pretty(&mut *out, &file)?;
@@ -74,23 +81,40 @@ pub(super) fn generate(template: &Path, out: &mut impl Write) -> Result<(), Box<
         decode_key(&file.signing_key_secret, "signingKey_SECRET")?,
     );
     let next_key = decode_key(&file.updates_must_be_signed_by, "updatesMustBeSignedBy")?;
+    let mut extended = BTreeMap::new();
     let roots = file
         .roots
         .into_iter()
         .map(|root| {
-            Ok(MoonRoot {
+            let (stable_endpoints, extra) = root.endpoints()?;
+            let declares_endpoints = root.rusttier_endpoints.is_some() || !extra.is_empty();
+            let root = MoonRoot {
                 public_identity: root.identity,
-                stable_endpoints: root
-                    .stable_endpoints
-                    .iter()
-                    .map(|endpoint| parse_endpoint(endpoint))
-                    .collect::<Result<_, _>>()?,
-            })
+                stable_endpoints,
+            };
+            if declares_endpoints {
+                if kind == WorldType::Planet {
+                    return Err("RustTier endpoints require a Moon template".into());
+                }
+                let id = root.node_address().ok_or("invalid Moon root identity")?;
+                if extended.insert(id, extra).is_some() {
+                    return Err("duplicate Moon root identity".into());
+                }
+            }
+            Ok(root)
         })
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let timestamp = u64::try_from(timestamp)?;
-    let world = sign_world(kind, id, timestamp, &signing_key, &next_key, &roots)?;
+    let world = sign_world_with_endpoints(
+        kind,
+        id,
+        timestamp,
+        &signing_key,
+        &next_key,
+        &roots,
+        &extended,
+    )?;
     let filename = format!("{id:016x}.moon");
     let path = Path::new(&filename);
     super::files::replace(path, &world)?;
@@ -124,21 +148,12 @@ fn project_zerotier(mut file: WorldFile) -> Result<WorldFile, Box<dyn Error>> {
     }
     file.objtype = "world".into();
     for root in &mut file.roots {
-        let mut stable = Vec::new();
-        for endpoint in &root.stable_endpoints {
-            let address = match endpoint.split_once("://") {
-                Some(("tcp", _)) => continue,
-                Some(("udp", authority)) if authority_has_hostname(authority) => continue,
-                Some(("udp", authority)) => parse_endpoint(authority)?,
-                Some(_) => return Err("expected UDP or TCP in Moon endpoint".into()),
-                None => parse_endpoint(endpoint)?,
-            };
-            let canonical = format!("{}/{}", address.ip(), address.port());
-            if !stable.contains(&canonical) {
-                stable.push(canonical);
-            }
-        }
-        root.stable_endpoints = stable;
+        let (stable, _) = root.endpoints()?;
+        root.stable_endpoints = stable
+            .iter()
+            .map(|address| format!("{}/{}", address.ip(), address.port()))
+            .collect();
+        root.rusttier_endpoints = None;
     }
     if file
         .roots
@@ -150,23 +165,33 @@ fn project_zerotier(mut file: WorldFile) -> Result<WorldFile, Box<dyn Error>> {
     Ok(file)
 }
 
-fn authority_has_hostname(authority: &str) -> bool {
-    let Some((host, port)) = authority.rsplit_once(':') else {
-        return false;
-    };
-    let host = host.strip_suffix('.').unwrap_or(host);
-    host.parse::<IpAddr>().is_err()
-        && port.parse::<u16>().is_ok_and(|port| port != 0)
-        && host.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-        && host.bytes().any(|byte| byte.is_ascii_alphabetic())
+impl RootFile {
+    fn endpoints(&self) -> Result<(Vec<SocketAddr>, Vec<MoonEndpoint>), Box<dyn Error>> {
+        let mut stable = BTreeSet::new();
+        let mut extra = BTreeSet::new();
+        for endpoint in self
+            .stable_endpoints
+            .iter()
+            .chain(self.rusttier_endpoints.iter().flatten())
+        {
+            if endpoint.contains("://") {
+                let endpoint: MoonEndpoint = endpoint.parse()?;
+                if endpoint.transport() == MoonTransport::Udp
+                    && let Some(address) = endpoint.numeric_address()
+                {
+                    stable.insert(address);
+                } else {
+                    extra.insert(endpoint);
+                }
+            } else {
+                stable.insert(parse_endpoint(endpoint)?);
+            }
+        }
+        if stable.len() > 32 {
+            return Err("a Moon root has more than 32 numeric UDP endpoints".into());
+        }
+        Ok((stable.into_iter().collect(), extra.into_iter().collect()))
+    }
 }
 
 fn decode_key(input: &str, name: &str) -> Result<[u8; WORLD_KEY_SIZE], Box<dyn Error>> {
@@ -211,6 +236,9 @@ mod tests {
                     "udp://moon.example:9993", "tcp://192.0.2.1:443",
                     "udp://192.0.2.1:19993", "192.0.2.1/19993", "udp://[2001:db8::1]:9993"
                 ],
+                "rusttierEndpoints": [
+                    "udp://192.0.2.1:19993", "udp://192.0.2.2:29993", "tcp://moon.example:8443"
+                ],
             }]
         });
         let temp = tempfile::tempdir().unwrap();
@@ -229,9 +257,10 @@ mod tests {
             input["updatesMustBeSignedBy"]
         );
         assert!(exported.get("moonEndpoints").is_none());
+        assert!(exported["roots"][0].get("rusttierEndpoints").is_none());
         assert_eq!(
             exported["roots"][0]["stableEndpoints"],
-            serde_json::json!(["192.0.2.1/19993", "2001:db8::1/9993"])
+            serde_json::json!(["192.0.2.1/19993", "192.0.2.2/29993", "2001:db8::1/9993"])
         );
         #[cfg(unix)]
         {
@@ -244,6 +273,7 @@ mod tests {
 
         let mut invalid = input;
         invalid["roots"][0]["stableEndpoints"] = serde_json::json!(["udp://moon.example:9993"]);
+        invalid["roots"][0]["rusttierEndpoints"] = serde_json::json!(["tcp://moon.example:8443"]);
         fs::write(&source, serde_json::to_vec(&invalid).unwrap()).unwrap();
         assert!(export_zerotier(&source, Some(&target), &mut stdout).is_err());
         let unchanged: serde_json::Value =

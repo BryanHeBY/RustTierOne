@@ -14,6 +14,8 @@ mod metrics;
 mod migration;
 #[cfg(feature = "moon-endpoints")]
 mod moon_endpoints;
+#[cfg(feature = "moon-endpoints")]
+mod moon_probe;
 mod peer_cache;
 mod policy;
 #[cfg(target_os = "linux")]

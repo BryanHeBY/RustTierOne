@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <memory>
+#include <set>
 
 // FIXME: remove this suppression and actually fix warnings
 #ifdef __GNUC__
@@ -809,13 +810,13 @@ void Node::setNetconfMaster(void* networkControllerInstance)
 /* Node methods used only within node/                                      */
 /****************************************************************************/
 
-bool Node::shouldUsePathForZeroTierTraffic(void* tPtr, const Address& ztaddr, const int64_t localSocket, const InetAddress& remoteAddress)
+bool Node::shouldUsePathForZeroTierTraffic(void* tPtr, const Address& ztaddr, const int64_t localSocket, const InetAddress& remoteAddress, bool enforceRootEndpoints)
 {
 	if (! Path::isAddressValidForPath(remoteAddress)) {
 		return false;
 	}
 
-	if (RR->topology->isProhibitedEndpoint(ztaddr, remoteAddress, localSocket)) {
+	if (enforceRootEndpoints && RR->topology->isProhibitedEndpoint(ztaddr, remoteAddress, localSocket)) {
 		return false;
 	}
 
@@ -914,6 +915,57 @@ ZT_ResultCode Node::probeMoonEndpoint(const ZT_RustTier_MoonEndpoint& endpoint)
 		peer->sendHELLO(nullptr, endpoint.socket, address, now());
 	}
 	return ZT_RESULT_OK;
+}
+
+uint64_t Node::startMoonProbe(const ZT_RustTier_MoonEndpoint& endpoint)
+{
+	const Address root(endpoint.root);
+	const InetAddress destination(endpoint.address);
+	const auto peer = RR->topology->getPeer(nullptr, root);
+	if (! peer || ! RR->topology->isMoonRootIdentity(endpoint.world, peer->identity()) || ! shouldUsePathForZeroTierTraffic(nullptr, root, endpoint.socket, destination, false)) {
+		return 0;
+	}
+	Mutex::Lock lock(_moonProbeLock);
+	const auto started = now();
+	for (auto i = _moonProbes.begin(); i != _moonProbes.end();) {
+		i = started - i->second.started >= 5000 ? _moonProbes.erase(i) : std::next(i);
+	}
+	if (_moonProbes.size() >= 64) {
+		return 0;
+	}
+	uint64_t id = 0;
+	peer->sendHELLO(nullptr, endpoint.socket, destination, started, &id);
+	if (id) {
+		_moonProbes.emplace(id, MoonProbe { root, destination, endpoint.socket, started });
+	}
+	return id;
+}
+
+int64_t Node::moonProbeLatency(uint64_t packetId)
+{
+	Mutex::Lock lock(_moonProbeLock);
+	const auto entry = _moonProbes.find(packetId);
+	if (entry == _moonProbes.end() || entry->second.latency < 0) {
+		return -1;
+	}
+	const auto latency = entry->second.latency;
+	_moonProbes.erase(entry);
+	return latency;
+}
+
+bool Node::receiveMoonProbe(uint64_t packetId, const Address& root, const Path& path, bool authenticatedDirectly)
+{
+	Mutex::Lock lock(_moonProbeLock);
+	const auto entry = _moonProbes.find(packetId);
+	if (entry == _moonProbes.end()) {
+		return false;
+	}
+	auto& probe = entry->second;
+	const auto elapsed = now() - probe.started;
+	if (authenticatedDirectly && probe.latency < 0 && elapsed >= 0 && elapsed < 5000 && root == probe.root && path.address() == probe.address && (probe.socket == -1 ? ! path.isStream() : path.localSocket() == probe.socket)) {
+		probe.latency = elapsed;
+	}
+	return true;
 }
 
 World Node::planet() const
@@ -1472,6 +1524,81 @@ enum ZT_ResultCode ZT_RustTier_probeMoonEndpoint(ZT_Node* node, const ZT_RustTie
 	}
 }
 
+uint64_t ZT_RustTier_startMoonProbe(ZT_Node* node, const ZT_RustTier_MoonEndpoint* endpoint)
+{
+	if (! node || ! endpoint || ! endpoint->root || endpoint->root > UINT64_C(0xffffffffff) || (endpoint->socket != -1 && endpoint->socket < ZT_RUSTTIER_FIRST_STREAM_SOCKET)) {
+		return 0;
+	}
+	try {
+		return reinterpret_cast<ZeroTier::Node*>(node)->startMoonProbe(*endpoint);
+	}
+	catch (...) {
+		return 0;
+	}
+}
+
+int64_t ZT_RustTier_moonProbeLatency(ZT_Node* node, uint64_t packetId)
+{
+	return node ? reinterpret_cast<ZeroTier::Node*>(node)->moonProbeLatency(packetId) : -1;
+}
+
+void ZT_RustTier_refreshMoons(ZT_Node* node)
+{
+	if (! node) {
+		return;
+	}
+	try {
+		const auto native = reinterpret_cast<ZeroTier::Node*>(node);
+		if (native->lowBandwidthModeEnabled()) {
+			return;
+		}
+		std::set<uint64_t> asked;
+		for (const auto& moon : native->moons()) {
+			for (const auto& root : moon.roots()) {
+				const auto id = root.identity.address();
+				if (! asked.insert(id.toInt()).second || id.toInt() == native->address()) {
+					continue;
+				}
+				const auto peer = native->RR->topology->getPeer(nullptr, id);
+				if (! peer || peer->identity() != root.identity) {
+					continue;
+				}
+				const auto path = peer->getAppropriatePath(native->now(), false, ZT_QOS_NO_FLOW, false);
+				if (path && native->shouldUsePathForZeroTierTraffic(nullptr, id, path->localSocket(), path->address())) {
+					peer->sendHELLO(nullptr, path->localSocket(), path->address(), native->now());
+				}
+			}
+		}
+	}
+	catch (...) {
+	}
+}
+
+enum ZT_ResultCode ZT_RustTier_applyMoon(ZT_Node* node, uint64_t world, const void* data, size_t length)
+{
+	uint64_t id = 0;
+	if (! node || ZT_RustTier_moonId(data, length, &id) != ZT_RESULT_OK || world != id) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		ZeroTier::World moon;
+		moon.deserialize(ZeroTier::Buffer<ZT_WORLD_MAX_SERIALIZED_LENGTH>(data, static_cast<unsigned int>(length)));
+		const auto native = reinterpret_cast<ZeroTier::Node*>(node);
+		if (native->RR->topology->addWorld(nullptr, moon, true)) {
+			return ZT_RESULT_OK;
+		}
+		for (const auto& existing : native->moons()) {
+			if (existing == moon && (moon.moonEndpoints().empty() || existing.moonEndpoints() == moon.moonEndpoints())) {
+				return ZT_RESULT_OK_IGNORED;
+			}
+		}
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
 enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, ZT_MoonSnapshotFunction visitor)
 {
 	if (! node || ! visitor) {
@@ -1499,7 +1626,8 @@ enum ZT_ResultCode ZT_RustTier_queryMoons(ZT_Node* node, void* user, ZT_MoonSnap
 				roots[rootCount] = { identities[rootCount], addresses[rootCount], addressCount };
 				++rootCount;
 			}
-			const ZT_MoonSnapshot snapshot = { moon.id(), moon.timestamp(), moon.signature().data, sizeof(moon.signature().data), moon.updatesMustBeSignedBy().data, sizeof(moon.updatesMustBeSignedBy().data), roots, rootCount };
+			const ZT_MoonSnapshot snapshot = { moon.id(), moon.timestamp(), moon.signature().data,		 sizeof(moon.signature().data), moon.updatesMustBeSignedBy().data, sizeof(moon.updatesMustBeSignedBy().data),
+											   roots,	  rootCount,		moon.moonEndpoints().data(), moon.moonEndpoints().size() };
 			if (! visitor(user, &snapshot)) {
 				return ZT_RESULT_FATAL_ERROR_INTERNAL;
 			}

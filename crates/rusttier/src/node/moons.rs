@@ -94,7 +94,7 @@ impl<S: StateStore> Node<S> {
             return Err(Error::Halted);
         }
         if let Some(encoded) = encoded {
-            self.install_moon(world, encoded)?;
+            self.apply_moon(world, encoded)?;
         }
         if seed.is_none() && name.is_none() {
             return self.orbit(world, None);
@@ -130,6 +130,38 @@ impl<S: StateStore> Node<S> {
                 encoded.as_deref().map(str::as_bytes),
             )
             .map_err(Error::State)
+    }
+
+    pub(crate) fn reload_moon(&mut self, world: u64) -> Result<(), Error> {
+        let encoded = self
+            .callbacks
+            .store
+            .load_prefix(StateKey::Moon(world), WORLD_MAX_SIZE + 1)
+            .map_err(Error::State)?
+            .ok_or_else(|| {
+                Error::State(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no saved Moon definition",
+                ))
+            })?;
+        self.apply_moon(world, &encoded)
+    }
+
+    fn apply_moon(&mut self, world: u64, encoded: &[u8]) -> Result<(), Error> {
+        self.call(|node| {
+            // SAFETY: The file bytes are borrowed for this synchronous call.
+            unsafe {
+                ffi::ZT_RustTier_applyMoon(node, world, encoded.as_ptr().cast(), encoded.len())
+            }
+        })
+    }
+
+    pub(crate) fn refresh_moons(&mut self) -> Result<(), Error> {
+        self.call(|node| {
+            // SAFETY: The worker owns the node for this synchronous operation.
+            unsafe { ffi::ZT_RustTier_refreshMoons(node) };
+            ffi::ZT_RESULT_OK
+        })
     }
 
     pub(crate) fn managed_moons(&self) -> Result<Vec<ManagedMoon>, Error> {
@@ -258,6 +290,28 @@ impl<S: StateStore> Node<S> {
             // SAFETY: Both the node and the C representation are live on this thread.
             unsafe { ffi::ZT_RustTier_probeMoonEndpoint(node, &endpoint.native()) }
         })
+    }
+
+    /// Start a one-shot diagnostic on a concrete path to a trusted Moon root.
+    #[cfg(feature = "moon-endpoints")]
+    pub fn start_moon_diagnostic(
+        &mut self,
+        endpoint: crate::ResolvedMoonEndpoint,
+    ) -> Result<Option<u64>, Error> {
+        let mut id = 0;
+        self.call(|node| {
+            // SAFETY: The endpoint is borrowed for this synchronous call.
+            id = unsafe { ffi::ZT_RustTier_startMoonProbe(node, &endpoint.native()) };
+            ffi::ZT_RESULT_OK
+        })?;
+        Ok((id != 0).then_some(id))
+    }
+
+    /// Consume a matching reply and return its round-trip time in milliseconds.
+    #[cfg(feature = "moon-endpoints")]
+    pub fn moon_diagnostic_latency(&self, id: u64) -> Option<u64> {
+        // SAFETY: The node is live and this query only consumes a matching result.
+        u64::try_from(unsafe { ffi::ZT_RustTier_moonProbeLatency(self.raw.as_ptr(), id) }).ok()
     }
 
     /// Remove a Moon and its persisted definition.

@@ -247,6 +247,17 @@ bool Topology::hasMoonEndpoint(uint64_t world, const Address& root, const InetAd
 	return _hasMoonRoot(world, root) && std::any_of(_moonEndpoints.begin(), _moonEndpoints.end(), [&](const MoonEndpoint& e) { return e.world == world && e.root == root && e.address == address && e.socket == socket; });
 }
 
+bool Topology::isMoonRootIdentity(uint64_t world, const Identity& identity) const
+{
+	Mutex::Lock lock(_upstreams_m);
+	for (const auto& moon : _moons) {
+		if (moon.id() == world) {
+			return std::any_of(moon.roots().begin(), moon.roots().end(), [&](const World::Root& root) { return root.identity == identity; });
+		}
+	}
+	return false;
+}
+
 bool Topology::isProhibitedEndpoint(const Address& ztaddr, const InetAddress& ipaddr, int64_t socket) const
 {
 	Mutex::Lock _l(_upstreams_m);
@@ -358,7 +369,7 @@ bool Topology::addWorld(void* tPtr, const World& newWorld, bool alwaysAcceptNew)
 	}
 
 	if (existing) {
-		if (existing->shouldBeReplacedBy(newWorld)) {
+		if (existing->shouldBeReplacedBy(newWorld) || ((*existing == newWorld) && existing->moonEndpoints().empty() && ! newWorld.moonEndpoints().empty())) {
 			*existing = newWorld;
 		}
 		else {
@@ -397,7 +408,7 @@ bool Topology::addWorld(void* tPtr, const World& newWorld, bool alwaysAcceptNew)
 
 	try {
 		Buffer<ZT_WORLD_MAX_SERIALIZED_LENGTH> sbuf;
-		existing->serialize(sbuf, false);
+		existing->serialize(sbuf, false, true);
 		uint64_t idtmp[2];
 		idtmp[0] = existing->id();
 		idtmp[1] = 0;
@@ -499,12 +510,12 @@ void Topology::_memoizeMoonAdvertisements()
 	included.reserve(_moons.size() + _moonSeeds.size());
 	for (const auto& moon : _moons) {
 		if (included.insert(moon.id()).second) {
-			next->push_back({ moon.id(), moon.timestamp() });
+			next->push_back({ moon.id(), moon.timestamp(), ! moon.moonEndpoints().empty() });
 		}
 	}
 	for (const auto& seed : _moonSeeds) {
 		if (included.insert(seed.first).second) {
-			next->push_back({ seed.first, 0 });
+			next->push_back({ seed.first, 0, false });
 		}
 	}
 	_moonAdvertisements = std::move(next);

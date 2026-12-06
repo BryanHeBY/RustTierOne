@@ -1991,6 +1991,8 @@ typedef struct {
 	unsigned int updatesMustBeSignedByLength;
 	const ZT_MoonRootSnapshot* roots;
 	unsigned int rootCount;
+	const uint8_t* endpointAttachment;
+	size_t endpointAttachmentLength;
 } ZT_MoonSnapshot;
 
 /** Return nonzero to continue. Snapshot pointers are valid only during this callback. */
@@ -2022,6 +2024,10 @@ ZT_SDK_API enum ZT_ResultCode ZT_RustTier_replaceMoonEndpoints(ZT_Node* node, co
 
 /** Probe a locally configured Moon endpoint on its assigned transport. */
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_probeMoonEndpoint(ZT_Node* node, const ZT_RustTier_MoonEndpoint* endpoint);
+ZT_SDK_API uint64_t ZT_RustTier_startMoonProbe(ZT_Node* node, const ZT_RustTier_MoonEndpoint* endpoint);
+ZT_SDK_API int64_t ZT_RustTier_moonProbeLatency(ZT_Node* node, uint64_t packetId);
+ZT_SDK_API void ZT_RustTier_refreshMoons(ZT_Node* node);
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_applyMoon(ZT_Node* node, uint64_t world, const void* data, size_t length);
 
 /** Discover the current planet and the public endpoints observed by peers. */
 typedef struct {
@@ -2096,6 +2102,7 @@ typedef struct {
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_generateWorldKeyPair(ZT_RustTier_WorldKeyPair* output);
 /** Signs the definition using the supplied key pair and visits the serialized result. */
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_signWorld(const ZT_RustTier_WorldDefinition* definition, const ZT_RustTier_WorldKeyPair* keys, void* user, ZT_RustTier_BytesFunction visitor);
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_signWorldWithEndpoints(const ZT_RustTier_WorldDefinition* definition, const ZT_RustTier_WorldKeyPair* keys, const void* endpoints, size_t length, void* user, ZT_RustTier_BytesFunction visitor);
 /** Validates the format and public root identities of a Moon trust anchor. */
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_moonId(const void* data, size_t length, uint64_t* id);
 

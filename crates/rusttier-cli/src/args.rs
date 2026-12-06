@@ -147,11 +147,34 @@ pub(super) enum Command {
     },
     /// List loaded Moon definitions and their stable endpoints.
     #[command(name = "listmoons", visible_alias = "moons")]
-    ListMoons,
+    ListMoons {
+        /// Include locally saved names and pending seed requests.
+        #[arg(long)]
+        managed: bool,
+    },
     /// Show the JSON definition for a Moon.
     Moon {
         #[arg(value_parser = moon_id)]
         id: String,
+        /// Include local orbit state and the RustTier endpoint attachment.
+        #[arg(long)]
+        managed: bool,
+    },
+    /// Reread a signed Moon revision installed in the local state directory.
+    ReloadMoon {
+        #[arg(value_parser = moon_id)]
+        id: String,
+    },
+    /// Diagnose physical UDP and TCP endpoints of a trusted Moon.
+    ProbeMoon {
+        #[arg(value_parser = moon_id)]
+        id: String,
+        #[arg(long, value_parser = hex_id::<10>)]
+        root: Option<String>,
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long, value_enum)]
+        transport: Option<MoonTransport>,
     },
     /// Load a cached Moon or request its definition from a seed.
     Orbit {
@@ -165,6 +188,12 @@ pub(super) enum Command {
         #[arg(value_parser = moon_id)]
         id: String,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(super) enum MoonTransport {
+    Udp,
+    Tcp,
 }
 
 impl Command {

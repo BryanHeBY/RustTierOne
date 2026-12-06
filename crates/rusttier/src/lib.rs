@@ -34,7 +34,6 @@ mod ip;
 mod managed_ip;
 mod metrics;
 mod moon;
-#[cfg(feature = "moon-endpoints")]
 mod moon_endpoints;
 #[cfg(feature = "moon-endpoints")]
 mod moon_tcp;
@@ -63,10 +62,11 @@ pub use managed_ip::{ManagedIpPlan, ManagedIpRoute};
 pub use metrics::{TransportMetrics, export_metrics};
 pub use moon::{
     ManagedMoon, Moon, MoonRoot, WORLD_KEY_SIZE, WORLD_MAX_SIZE, WorldSigningKey, WorldType,
-    default_moon_id, moon_id, sign_world,
+    default_moon_id, moon_id, sign_world, sign_world_with_endpoints,
 };
 #[cfg(feature = "moon-endpoints")]
-pub use moon_endpoints::{MoonEndpoint, MoonEndpointHost, MoonTransport, ResolvedMoonEndpoint};
+pub use moon_endpoints::ResolvedMoonEndpoint;
+pub use moon_endpoints::{MoonEndpoint, MoonEndpointHost, MoonTransport};
 #[cfg(feature = "moon-endpoints")]
 pub use moon_tcp::{MoonTcpStreams, MoonTcpTransport};
 pub use net::{

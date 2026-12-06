@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
 use rusttier::{
-    MoonEndpoint, MoonTcpStreams, MoonTransport, NodeHandle, ResolvedMoonEndpoint, RuntimeError,
+    Moon, MoonEndpoint, MoonTcpStreams, MoonTransport, NodeHandle, ResolvedMoonEndpoint,
+    RuntimeError,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -68,6 +69,50 @@ impl Config {
             endpoints: entries.into_iter().collect(),
             listen: listen.iter().copied().collect(),
         })
+    }
+
+    pub(super) fn with_signed_endpoints(&self, moons: &[Moon]) -> Self {
+        let mut current = self.clone();
+        for moon in moons.iter().filter(|moon| moon.has_endpoint_attachment) {
+            current.endpoints.retain(|(world, _, _)| *world != moon.id);
+            current
+                .endpoints
+                .extend(
+                    moon.extended_endpoints
+                        .iter()
+                        .flat_map(|(&root, endpoints)| {
+                            endpoints
+                                .iter()
+                                .cloned()
+                                .map(move |endpoint| (moon.id, root, endpoint))
+                        }),
+                );
+        }
+        current
+    }
+
+    pub(super) fn candidates_for(&self, moon: &Moon) -> BTreeSet<(u64, MoonEndpoint)> {
+        let stable = moon
+            .roots
+            .iter()
+            .filter_map(|root| {
+                let id = root.node_address()?;
+                Some(
+                    root.stable_endpoints
+                        .iter()
+                        .copied()
+                        .map(move |address| (id, MoonEndpoint::udp(address))),
+                )
+            })
+            .flatten();
+        stable
+            .chain(
+                self.endpoints
+                    .iter()
+                    .filter(|(world, _, _)| *world == moon.id)
+                    .map(|(_, root, endpoint)| (*root, endpoint.clone())),
+            )
+            .collect()
     }
 
     async fn resolve(&self, previous: &mut LastAnswers) -> Plan {
@@ -197,7 +242,7 @@ pub(super) async fn run(
 ) {
     let (resolved, plans) = watch::channel(Arc::new(Plan::default()));
     tokio::select! {
-        _ = resolve(config, resolved) => {},
+        _ = resolve(node.clone(), config, resolved) => {},
         result = supervise(node, plans, streams, underlay) => {
             if let Err(error) = result {
                 eprintln!("rusttier-one Moon endpoint service stopped: {error}");
@@ -206,26 +251,57 @@ pub(super) async fn run(
     }
 }
 
-async fn resolve(mut config: watch::Receiver<Config>, resolved: watch::Sender<Arc<Plan>>) {
+async fn resolve(
+    node: NodeHandle,
+    mut config: watch::Receiver<Config>,
+    resolved: watch::Sender<Arc<Plan>>,
+) {
     let mut answers = LastAnswers::new();
+    let mut revision = 0;
+    let mut moons = Vec::new();
+    let mut active = None;
+    let mut refresh = Instant::now();
+    let mut request_definitions = Instant::now();
+    let mut tick = tokio::time::interval(PATH_REFRESH);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let desired = config.borrow_and_update().clone();
-        let next = tokio::select! {
-            plan = desired.resolve(&mut answers) => plan,
-            update = config.changed() => {
-                if update.is_err() { return; }
-                continue;
-            }
+        let Ok((current, _)) = node.moon_roots(revision).await else {
+            return;
         };
-        resolved.send_if_modified(|previous| {
-            if **previous == next {
-                return false;
+        if revision != current {
+            let Ok(current_moons) = node.moons().await else {
+                return;
+            };
+            moons = current_moons;
+            revision = current;
+        }
+        let desired = config.borrow_and_update().with_signed_endpoints(&moons);
+        if Instant::now() >= request_definitions {
+            if !moons.is_empty() && node.refresh_moons().await.is_err() {
+                return;
             }
-            *previous = Arc::new(next);
-            true
-        });
+            request_definitions = Instant::now() + DNS_REFRESH;
+        }
+        if active.as_ref() != Some(&desired) || Instant::now() >= refresh {
+            let next = tokio::select! {
+                plan = desired.resolve(&mut answers) => plan,
+                update = config.changed() => {
+                    if update.is_err() { return; }
+                    continue;
+                }
+            };
+            resolved.send_if_modified(|previous| {
+                if **previous == next {
+                    return false;
+                }
+                *previous = Arc::new(next);
+                true
+            });
+            refresh = Instant::now() + DNS_REFRESH;
+            active = Some(desired);
+        }
         tokio::select! {
-            _ = tokio::time::sleep(DNS_REFRESH), if !desired.endpoints.is_empty() => {},
+            _ = tick.tick() => {},
             update = config.changed() => {
                 if update.is_err() { return; }
             }

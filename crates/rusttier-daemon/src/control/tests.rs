@@ -60,6 +60,8 @@ async fn control_authenticates_and_manages_native_membership() {
             bind_override: None,
             sso: None,
             mutations: Default::default(),
+            #[cfg(feature = "moon-endpoints")]
+            moon_probe: None,
         },
     );
 
@@ -166,6 +168,8 @@ async fn control_serializes_settings_updates_and_reports_write_errors() {
             bind_override: None,
             sso: None,
             mutations: Default::default(),
+            #[cfg(feature = "moon-endpoints")]
+            moon_probe: None,
         },
     );
     let path = "/config/settings";
@@ -243,6 +247,8 @@ async fn moon_operations_report_pending_seed_requests() {
             bind_override: None,
             sso: None,
             mutations: Default::default(),
+            #[cfg(feature = "moon-endpoints")]
+            moon_probe: None,
         },
     );
     let path = "/moon/0123456789";

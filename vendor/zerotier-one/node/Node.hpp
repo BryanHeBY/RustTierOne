@@ -81,6 +81,9 @@ class Node : public NetworkController::Sender {
 	ZT_ResultCode deorbit(void* tptr, uint64_t moonWorldId);
 	ZT_ResultCode replaceMoonEndpoints(const ZT_RustTier_MoonEndpoint* endpoints, size_t count);
 	ZT_ResultCode probeMoonEndpoint(const ZT_RustTier_MoonEndpoint& endpoint);
+	uint64_t startMoonProbe(const ZT_RustTier_MoonEndpoint& endpoint);
+	int64_t moonProbeLatency(uint64_t packetId);
+	bool receiveMoonProbe(uint64_t packetId, const Address& root, const Path& path, bool authenticatedDirectly);
 	uint64_t address() const;
 	void status(ZT_NodeStatus* status) const;
 	ZT_PeerList* peers() const;
@@ -175,7 +178,7 @@ class Node : public NetworkController::Sender {
 		_cb.statePutFunction(reinterpret_cast<ZT_Node*>(this), _uPtr, tPtr, type, id, (const void*)0, -1);
 	}
 
-	bool shouldUsePathForZeroTierTraffic(void* tPtr, const Address& ztaddr, const int64_t localSocket, const InetAddress& remoteAddress);
+	bool shouldUsePathForZeroTierTraffic(void* tPtr, const Address& ztaddr, const int64_t localSocket, const InetAddress& remoteAddress, bool enforceRootEndpoints = true);
 
 	bool hostAllowsPath(void* tPtr, const Address& ztaddr, const int64_t localSocket, const InetAddress& remoteAddress);
 
@@ -267,7 +270,6 @@ class Node : public NetworkController::Sender {
 	virtual void ncSendRevocation(const Address& destination, const Revocation& rev);
 	virtual void ncSendError(uint64_t nwid, uint64_t requestPacketId, const Address& destination, NetworkController::ErrorCode errorCode, const void* errorData, unsigned int errorDataSize);
 
-
 	inline bool localControllerHasAuthorized(const int64_t now, const uint64_t nwid, const Address& addr) const
 	{
 		Mutex::Lock lock(_localControllerAuthorizations_m);
@@ -309,6 +311,16 @@ class Node : public NetworkController::Sender {
 	void initMultithreading(unsigned int concurrency, bool cpuPinningEnabled);
 
   private:
+	struct MoonProbe {
+		Address root;
+		InetAddress address;
+		int64_t socket;
+		int64_t started;
+		int64_t latency = -1;
+	};
+	Mutex _moonProbeLock;
+	std::unordered_map<uint64_t, MoonProbe> _moonProbes;
+
 	void _destroyRuntimeComponents();
 	void _fillPeer(const SharedPtr<Peer>& peer, ZT_Peer* output) const;
 	class MembershipOperation {

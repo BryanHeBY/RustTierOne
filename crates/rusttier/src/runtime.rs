@@ -431,6 +431,17 @@ impl NodeHandle {
         self.request(Command::ManagedMoons).await
     }
 
+    /// Reread a saved Moon file and install it if it is an authorized revision.
+    pub async fn reload_moon(&self, world: u64) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::ReloadMoon(world, reply))
+            .await
+    }
+
+    /// Ask directly connected trusted Moon roots for signed definition updates.
+    pub async fn refresh_moons(&self) -> Result<(), RuntimeError> {
+        self.request(Command::RefreshMoons).await
+    }
+
     /// Replace endpoint candidates for installed Moons without changing their signed definitions.
     #[cfg(feature = "moon-endpoints")]
     pub async fn replace_moon_endpoints(
@@ -449,6 +460,35 @@ impl NodeHandle {
     ) -> Result<(), RuntimeError> {
         self.request(|reply| Command::ProbeMoonEndpoint(endpoint, reply))
             .await
+    }
+
+    /// Send a one-shot HELLO to a root in a trusted Moon without promoting the path.
+    /// The reply is matched by packet ID, root identity and physical endpoint.
+    #[cfg(feature = "moon-endpoints")]
+    pub async fn start_moon_diagnostic(
+        &self,
+        endpoint: crate::ResolvedMoonEndpoint,
+    ) -> Result<Option<u64>, RuntimeError> {
+        self.request(|reply| Command::StartMoonDiagnostic(endpoint, reply))
+            .await
+    }
+
+    /// Read and consume the round-trip time of a completed Moon diagnostic.
+    #[cfg(feature = "moon-endpoints")]
+    pub async fn moon_diagnostic_latency(&self, id: u64) -> Result<Option<u64>, RuntimeError> {
+        self.request(|reply| Command::MoonDiagnosticLatency(id, reply))
+            .await
+    }
+
+    /// Wait for a particular diagnostic reply until the caller cancels or the node stops.
+    #[cfg(feature = "moon-endpoints")]
+    pub async fn wait_for_moon_diagnostic(&self, id: u64) -> Result<u64, RuntimeError> {
+        loop {
+            if let Some(latency) = self.moon_diagnostic_latency(id).await? {
+                return Ok(latency);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
     }
 
     /// Retire paths that used detached TCP streams without changing advertised UDP endpoints.

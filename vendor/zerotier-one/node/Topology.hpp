@@ -163,6 +163,7 @@ class Topology {
 
 	void replaceMoonEndpoints(const ZT_RustTier_MoonEndpoint* endpoints, size_t count);
 	bool hasMoonEndpoint(uint64_t world, const Address& root, const InetAddress& address, int64_t socket) const;
+	bool isMoonRootIdentity(uint64_t world, const Identity& identity) const;
 
 	/**
 	 * Gets upstreams to contact and their stable endpoints (if known)
@@ -194,6 +195,7 @@ class Topology {
 	struct MoonAdvertisement {
 		uint64_t id;
 		uint64_t timestamp;
+		bool hasEndpointAttachment;
 	};
 
 	inline std::shared_ptr<const std::vector<MoonAdvertisement>> moonAdvertisements() const

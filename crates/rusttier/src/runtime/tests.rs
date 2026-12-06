@@ -150,6 +150,110 @@ async fn imported_moon_preserves_cached_updates_and_can_be_retired_before_orbit(
 }
 
 #[tokio::test]
+async fn moon_attachment_requires_the_same_signer_and_survives_key_rotation() {
+    use crate::{
+        DirectoryStateStore, Identity, MoonRoot, WorldSigningKey, WorldType, moon_id, sign_world,
+        sign_world_with_endpoints,
+    };
+    use std::collections::BTreeMap;
+
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = NodeRuntime::start(
+        DirectoryStateStore::open(directory.path()).unwrap(),
+        NoWire,
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let node = runtime.handle();
+    let root = Identity::generate(None).unwrap();
+    let id = root.address().as_u64();
+    let roots = [MoonRoot {
+        public_identity: root.public_string().unwrap(),
+        stable_endpoints: vec!["192.0.2.9:9993".parse().unwrap()],
+    }];
+    let signer = WorldSigningKey::generate().unwrap();
+    let next = WorldSigningKey::generate().unwrap();
+    let extra = BTreeMap::from([(id, vec!["tcp://root.example:443".parse().unwrap()])]);
+    let bundled = sign_world_with_endpoints(
+        WorldType::Moon,
+        id,
+        1,
+        &signer,
+        next.public_key(),
+        &roots,
+        &extra,
+    )
+    .unwrap();
+    let standard_length = sign_world(WorldType::Moon, id, 1, &signer, next.public_key(), &roots)
+        .unwrap()
+        .len();
+    let mut standard = bundled[..standard_length].to_vec();
+    standard[standard_length - 2..].fill(0);
+    assert_eq!(moon_id(&standard).unwrap(), id);
+    node.configure_moon(id, None, None, Some(standard))
+        .await
+        .unwrap();
+    assert!(!node.moons().await.unwrap()[0].has_endpoint_attachment);
+
+    let mut tampered = bundled.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert!(
+        node.configure_moon(id, None, None, Some(tampered))
+            .await
+            .is_err()
+    );
+    node.configure_moon(id, None, None, Some(bundled))
+        .await
+        .unwrap();
+    assert_eq!(node.moons().await.unwrap()[0].extended_endpoints, extra);
+
+    let unauthorized = sign_world_with_endpoints(
+        WorldType::Moon,
+        id,
+        2,
+        &signer,
+        next.public_key(),
+        &roots,
+        &extra,
+    )
+    .unwrap();
+    assert!(
+        node.configure_moon(id, None, None, Some(unauthorized))
+            .await
+            .is_err()
+    );
+    let cleared = sign_world_with_endpoints(
+        WorldType::Moon,
+        id,
+        2,
+        &next,
+        next.public_key(),
+        &roots,
+        &BTreeMap::from([(id, Vec::new())]),
+    )
+    .unwrap();
+    node.configure_moon(id, None, None, Some(cleared.clone()))
+        .await
+        .unwrap();
+    let moons = node.moons().await.unwrap();
+    assert_eq!(moons[0].timestamp, 2);
+    assert!(moons[0].has_endpoint_attachment);
+    assert!(moons[0].extended_endpoints.is_empty());
+    assert_eq!(
+        std::fs::read(
+            directory
+                .path()
+                .join("moons.d")
+                .join(format!("{id:016x}.moon"))
+        )
+        .unwrap(),
+        cleared
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn paused_membership_retires_its_port_and_survives_restart() {
     const ID: u64 = 0xff00_00ff_ff00_0000;
     let directory = tempfile::tempdir().unwrap();

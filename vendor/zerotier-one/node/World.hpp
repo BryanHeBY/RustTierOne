@@ -36,7 +36,8 @@
 /**
  * The (more than) maximum length of a serialized World
  */
-#define ZT_WORLD_MAX_SERIALIZED_LENGTH (((1024 + (32 * ZT_WORLD_MAX_STABLE_ENDPOINTS_PER_ROOT)) * ZT_WORLD_MAX_ROOTS) + ZT_ECC_PUBLIC_KEY_SET_LEN + ZT_ECC_SIGNATURE_LEN + 128)
+#define ZT_WORLD_MAX_SERIALIZED_LENGTH	  (((1024 + (32 * ZT_WORLD_MAX_STABLE_ENDPOINTS_PER_ROOT)) * ZT_WORLD_MAX_ROOTS) + ZT_ECC_PUBLIC_KEY_SET_LEN + ZT_ECC_SIGNATURE_LEN + 128)
+#define ZT_RUSTTIER_MOON_ATTACHMENT_MAGIC 0x52544d31U
 
 /**
  * World ID for Earth
@@ -158,6 +159,12 @@ class World {
 		return _updatesMustBeSignedBy;
 	}
 
+	const std::vector<uint8_t>& moonEndpoints() const
+	{
+		return _moonEndpoints;
+	}
+	bool attachMoonEndpoints(const void* data, size_t length, const ECC::Pair& key);
+
 	/**
 	 * Check whether a world update should replace this one
 	 *
@@ -185,7 +192,7 @@ class World {
 		return (_type != TYPE_NULL);
 	}
 
-	template <unsigned int C> inline void serialize(Buffer<C>& b, bool forSign = false) const
+	template <unsigned int C> inline void serialize(Buffer<C>& b, bool forSign = false, bool includeAttachment = false) const
 	{
 		if (forSign) {
 			b.append((uint64_t)0x7f7f7f7f7f7f7f7fULL);
@@ -207,7 +214,14 @@ class World {
 			}
 		}
 		if (_type == TYPE_MOON) {
-			b.append((uint16_t)0);	 // no attached dictionary (for future use)
+			const bool attached = ! forSign && includeAttachment && ! _moonEndpoints.empty();
+			b.append(static_cast<uint16_t>(attached ? 4 + ZT_ECC_PUBLIC_KEY_SET_LEN + ZT_ECC_SIGNATURE_LEN + _moonEndpoints.size() : 0));
+			if (attached) {
+				b.append(static_cast<uint32_t>(ZT_RUSTTIER_MOON_ATTACHMENT_MAGIC));
+				b.append(_attachmentKey.data, sizeof(_attachmentKey.data));
+				b.append(_attachmentSignature.data, sizeof(_attachmentSignature.data));
+				b.append(_moonEndpoints.data(), _moonEndpoints.size());
+			}
 		}
 
 		if (forSign) {
@@ -220,6 +234,7 @@ class World {
 		unsigned int p = startAt;
 
 		_roots.clear();
+		_moonEndpoints.clear();
 
 		switch ((Type)b[p++]) {
 			case TYPE_NULL:	  // shouldn't ever really happen in serialized data but it's not invalid
@@ -261,7 +276,12 @@ class World {
 			}
 		}
 		if (_type == TYPE_MOON) {
-			p += b.template at<uint16_t>(p) + 2;
+			const unsigned int length = b.template at<uint16_t>(p);
+			p += 2;
+			if (length != 0) {
+				_readMoonAttachment(b.field(p, length), length);
+				p += length;
+			}
 		}
 
 		return (p - startAt);
@@ -306,12 +326,17 @@ class World {
 	}
 
   protected:
+	void _readMoonAttachment(const void* data, unsigned int length);
+	void _moonAttachmentMessage(Buffer<ZT_WORLD_MAX_SERIALIZED_LENGTH>& bytes, const void* data, size_t length) const;
 	uint64_t _id;
 	uint64_t _ts;
 	Type _type;
 	ECC::Public _updatesMustBeSignedBy;
 	ECC::Signature _signature;
 	std::vector<Root> _roots;
+	std::vector<uint8_t> _moonEndpoints;
+	ECC::Public _attachmentKey {};
+	ECC::Signature _attachmentSignature {};
 };
 
 }	// namespace ZeroTier

@@ -104,6 +104,60 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     if let Command::Dump { output } = &command {
         return dump::export(&client, &options.state_dir, output.as_deref(), options.json).await;
     }
+    if let Command::ProbeMoon {
+        id,
+        root,
+        endpoint,
+        transport,
+    } = &command
+    {
+        use rusttier_management_client::moon_probe::{
+            MoonProbeOutcome, MoonProbeRequest, MoonProbeTransport,
+        };
+        let selection = MoonProbeRequest {
+            root: root.clone(),
+            endpoint: endpoint.clone(),
+            transport: transport.map(|value| match value {
+                args::MoonTransport::Udp => MoonProbeTransport::Udp,
+                args::MoonTransport::Tcp => MoonProbeTransport::Tcp,
+            }),
+        };
+        let replies = match client.probe_moon(id, &selection).await {
+            Ok(replies) => replies,
+            Err(error) => {
+                eprintln!("rusttier-cli: {error}");
+                return Ok(ExitCode::from(2));
+            }
+        };
+        if options.json || options.upstream_json {
+            println!("{}", serde_json::to_string(&replies)?);
+        } else {
+            for reply in &replies {
+                print!("{} {}", reply.root, reply.endpoint);
+                if let Some(address) = reply.address {
+                    print!(" [{address}]");
+                }
+                print!(" {}", reply.outcome);
+                if let Some(ms) = reply.elapsed_ms {
+                    print!(" ({ms} ms)");
+                }
+                if let Some(detail) = &reply.detail {
+                    print!(" ({detail})");
+                }
+                println!();
+            }
+        }
+        return Ok(
+            if replies
+                .iter()
+                .any(|reply| reply.outcome == MoonProbeOutcome::Verified)
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            },
+        );
+    }
     if let Command::Probe {
         id,
         address,
@@ -221,6 +275,7 @@ fn management_request(
         Command::Info | Command::Status => (Method::GET, "/status".into()),
         Command::Dump { .. }
         | Command::Probe { .. }
+        | Command::ProbeMoon { .. }
         | Command::Migrate(_)
         | Command::Service(_) => unreachable!(),
         Command::ListPeers | Command::Peers { .. } => (
@@ -254,8 +309,19 @@ fn management_request(
                 format!("/network/{target}/enabled")
             },
         ),
-        Command::ListMoons => (Method::GET, "/moon".into()),
-        Command::Moon { id } => (Method::GET, moon_path(id)),
+        Command::ListMoons { managed } => (
+            Method::GET,
+            if *managed { "/moon/managed" } else { "/moon" }.into(),
+        ),
+        Command::Moon { id, managed } => (
+            Method::GET,
+            if *managed {
+                format!("/moon/managed/{id}")
+            } else {
+                moon_path(id)
+            },
+        ),
+        Command::ReloadMoon { id } => (Method::POST, format!("{}/reload", moon_path(id))),
         Command::Orbit { id, .. } => (Method::POST, moon_path(id)),
         Command::Deorbit { id } => (Method::DELETE, moon_path(id)),
     };

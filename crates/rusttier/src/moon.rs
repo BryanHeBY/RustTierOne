@@ -1,6 +1,8 @@
 //! Read and sign native Moon and Planet definitions and copy Moon snapshots.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_int, c_void};
+use std::fmt::Write;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
@@ -8,7 +10,7 @@ use std::slice;
 use rusttier_sys as ffi;
 use zeroize::Zeroize;
 
-use crate::{Error, identity::collect_output, net};
+use crate::{Error, MoonEndpoint, identity::collect_output, net};
 
 /// Byte length of a native world public or private key.
 pub const WORLD_KEY_SIZE: usize = ffi::ZT_RUSTTIER_WORLD_KEY_SIZE as usize;
@@ -109,6 +111,43 @@ pub fn sign_world(
     next_signing_key: &[u8; WORLD_KEY_SIZE],
     roots: &[MoonRoot],
 ) -> Result<Vec<u8>, Error> {
+    sign_world_with_endpoints(
+        kind,
+        id,
+        timestamp,
+        signing_key,
+        next_signing_key,
+        roots,
+        &BTreeMap::new(),
+    )
+}
+
+/// Sign a World plus the optional RustTier endpoint list associated with its roots.
+/// The native signer authenticates the attachment separately from the standard World.
+pub fn sign_world_with_endpoints(
+    kind: WorldType,
+    id: u64,
+    timestamp: u64,
+    signing_key: &WorldSigningKey,
+    next_signing_key: &[u8; WORLD_KEY_SIZE],
+    roots: &[MoonRoot],
+    extra: &BTreeMap<u64, Vec<MoonEndpoint>>,
+) -> Result<Vec<u8>, Error> {
+    let mut attachment = String::new();
+    if !extra.is_empty() {
+        attachment.push_str("endpoints\n");
+    }
+    for (&root, endpoints) in extra {
+        if !roots
+            .iter()
+            .any(|candidate| root_address(&candidate.public_identity) == Some(root))
+        {
+            return Err(Error::Core(ffi::ZT_RESULT_ERROR_BAD_PARAMETER));
+        }
+        for endpoint in endpoints {
+            writeln!(attachment, "{root:010x} {endpoint}").expect("writing to a String succeeds");
+        }
+    }
     let identities = roots
         .iter()
         .map(|root| CString::new(root.public_identity.as_str()))
@@ -145,8 +184,17 @@ pub fn sign_world(
         rootCount: native_roots.len(),
     };
     collect_output(|user, visitor| {
-        // SAFETY: The definition and its arrays remain valid until the synchronous call returns.
-        unsafe { ffi::ZT_RustTier_signWorld(&definition, &signing_key.0, user, visitor) }
+        // SAFETY: The definition, arrays, and attachment outlive the synchronous call.
+        unsafe {
+            ffi::ZT_RustTier_signWorldWithEndpoints(
+                &definition,
+                &signing_key.0,
+                attachment.as_ptr().cast(),
+                attachment.len(),
+                user,
+                visitor,
+            )
+        }
     })
 }
 
@@ -163,6 +211,10 @@ pub struct Moon {
     pub updates_must_be_signed_by: Vec<u8>,
     /// The root identities supplied by the definition.
     pub roots: Vec<MoonRoot>,
+    /// Additional authenticated RustTier endpoints, grouped by root node ID.
+    pub extended_endpoints: BTreeMap<u64, Vec<MoonEndpoint>>,
+    /// Whether the signature includes a RustTier endpoint declaration.
+    pub has_endpoint_attachment: bool,
 }
 
 /// A public root identity and its configured underlay endpoints.
@@ -172,6 +224,44 @@ pub struct MoonRoot {
     pub public_identity: String,
     /// Underlay endpoints where the root can be contacted.
     pub stable_endpoints: Vec<SocketAddr>,
+}
+
+impl MoonRoot {
+    /// Return the node ID carried by the validated public identity.
+    pub fn node_address(&self) -> Option<u64> {
+        root_address(&self.public_identity)
+    }
+}
+
+fn root_address(identity: &str) -> Option<u64> {
+    let (address, _) = identity.split_once(':')?;
+    u64::from_str_radix(address, 16).ok().filter(|&id| id != 0)
+}
+
+fn parse_attachment(bytes: &[u8], roots: &[MoonRoot]) -> BTreeMap<u64, Vec<MoonEndpoint>> {
+    let mut endpoints = BTreeMap::<_, Vec<_>>::new();
+    let Some(lines) = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.strip_prefix("endpoints\n"))
+    else {
+        return endpoints;
+    };
+    for line in lines.lines() {
+        let Some((root, endpoint)) = line.split_once(' ') else {
+            return BTreeMap::new();
+        };
+        let (Ok(root), Ok(endpoint)) = (u64::from_str_radix(root, 16), endpoint.parse()) else {
+            return BTreeMap::new();
+        };
+        if !roots.iter().any(|entry| entry.node_address() == Some(root)) {
+            return BTreeMap::new();
+        }
+        let entries = endpoints.entry(root).or_default();
+        if !entries.contains(&endpoint) {
+            entries.push(endpoint);
+        }
+    }
+    endpoints
 }
 
 pub(crate) unsafe extern "C" fn collect_moon(
@@ -184,7 +274,7 @@ pub(crate) unsafe extern "C" fn collect_moon(
         unsafe {
             let moons = &mut *user.cast::<Vec<Moon>>();
             let snapshot = &*snapshot;
-            let roots = slice::from_raw_parts(snapshot.roots, snapshot.rootCount as usize)
+            let roots: Vec<_> = slice::from_raw_parts(snapshot.roots, snapshot.rootCount as usize)
                 .iter()
                 .map(|root| MoonRoot {
                     public_identity: CStr::from_ptr(root.publicIdentity)
@@ -199,6 +289,17 @@ pub(crate) unsafe extern "C" fn collect_moon(
                     .collect(),
                 })
                 .collect();
+            let extended_endpoints = if snapshot.endpointAttachmentLength == 0 {
+                BTreeMap::new()
+            } else {
+                parse_attachment(
+                    slice::from_raw_parts(
+                        snapshot.endpointAttachment,
+                        snapshot.endpointAttachmentLength,
+                    ),
+                    &roots,
+                )
+            };
             moons.push(Moon {
                 id: snapshot.id,
                 timestamp: snapshot.timestamp,
@@ -213,6 +314,8 @@ pub(crate) unsafe extern "C" fn collect_moon(
                 )
                 .to_vec(),
                 roots,
+                extended_endpoints,
+                has_endpoint_attachment: snapshot.endpointAttachmentLength != 0,
             });
         }
     }));

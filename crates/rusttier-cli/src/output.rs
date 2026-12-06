@@ -20,7 +20,7 @@ pub(super) fn legacy_name(command: &Command) -> Option<&str> {
         Command::Peers { .. } => Some("peers"),
         Command::ListNetworks => Some("listnetworks"),
         Command::Get { .. } => Some("get"),
-        Command::ListMoons => Some("listmoons"),
+        Command::ListMoons { .. } => Some("listmoons"),
         Command::Join { .. } => Some("join"),
         Command::Leave { .. } => Some("leave"),
         Command::Enable { .. } => Some("enable"),
@@ -126,8 +126,9 @@ fn print_response(
             command,
             Command::Peer { .. }
                 | Command::Network { .. }
-                | Command::ListMoons
+                | Command::ListMoons { .. }
                 | Command::Moon { .. }
+                | Command::ReloadMoon { .. }
         )
     {
         let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
@@ -173,13 +174,15 @@ fn print_response(
         Command::ApiPath(_)
         | Command::Dump { .. }
         | Command::Probe { .. }
+        | Command::ProbeMoon { .. }
         | Command::Migrate(_)
         | Command::Service(_)
         | Command::Peer { .. }
         | Command::Network { .. }
         | Command::Get { .. }
         | Command::Set { .. }
-        | Command::ListMoons
+        | Command::ListMoons { .. }
+        | Command::ReloadMoon { .. }
         | Command::Moon { .. } => unreachable!(),
     }
     Ok(())

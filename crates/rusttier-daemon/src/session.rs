@@ -252,6 +252,12 @@ pub(super) async fn run(
             bind_override: options.bind,
             sso,
             mutations: mutations.clone(),
+            #[cfg(feature = "moon-endpoints")]
+            moon_probe: Some(crate::moon_probe::MoonProbe::new(
+                moon_changes.clone(),
+                moon_streams.clone(),
+                underlay.clone(),
+            )),
         },
     )
     .merge(metrics::router(metrics_path, &token, &metrics_token));

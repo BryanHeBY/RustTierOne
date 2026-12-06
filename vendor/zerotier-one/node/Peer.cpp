@@ -480,7 +480,7 @@ size_t Peer::_helloMoonStart(int64_t socket, const InetAddress& endpoint, int64_
 	return first;
 }
 
-void Peer::sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& atAddress, int64_t now)
+void Peer::sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& atAddress, int64_t now, uint64_t* probePacketId)
 {
 	if (atAddress && ! RR->node->hostAllowsPath(tPtr, _id.address(), localSocket, atAddress)) {
 		return;
@@ -503,13 +503,13 @@ void Peer::sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& a
 	const bool extendedArmor = atAddress && RR->node->encryptedHelloEnabled();
 	const auto linkMtu = atAddress ? RR->topology->knownPathMtu(localSocket, atAddress) : 0;
 	const size_t budget = atAddress ? std::min(outp.capacity(), RR->topology->getOutboundPathMtu(atAddress, linkMtu)) : outp.capacity();
-	const size_t fixedSize = outp.size() + sizeof(uint16_t) + (extendedArmor ? ZT_ECC_EPHEMERAL_PUBLIC_KEY_LEN : 0);
+	const size_t fixedSize = outp.size() + sizeof(uint16_t) + sizeof(uint32_t) + (extendedArmor ? ZT_ECC_EPHEMERAL_PUBLIC_KEY_LEN : 0);
 	if (fixedSize > budget) {
 		return;
 	}
 	const auto moons = RR->topology->moonAdvertisements();
 	const size_t available = moons->size();
-	const size_t entrySize = sizeof(uint8_t) + 2 * sizeof(uint64_t);
+	const size_t entrySize = 2 * sizeof(uint8_t) + 2 * sizeof(uint64_t);
 	const size_t count = std::min(available, (budget - fixedSize) / entrySize);
 	const size_t first = (count && count < available) ? _helloMoonStart(localSocket, atAddress, now, count, available) : 0;
 	outp.append((uint16_t)count);
@@ -519,6 +519,13 @@ void Peer::sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& a
 		outp.append(moon.id);
 		outp.append(moon.timestamp);
 	}
+	// Stock peers ignore the trailer and receive only the wire-compatible World.
+	if (count) {
+		outp.append(static_cast<uint32_t>(ZT_RUSTTIER_MOON_ATTACHMENT_MAGIC));
+		for (size_t i = 0; i < count; ++i) {
+			outp.append(static_cast<uint8_t>((*moons)[(first + i) % available].hasEndpointAttachment));
+		}
+	}
 
 	outp.cryptField(_key, startCryptedPortionAt, outp.size() - startCryptedPortionAt);
 
@@ -526,9 +533,13 @@ void Peer::sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& a
 
 	if (atAddress) {
 		outp.armor(_key, false, extendedArmor, nullptr, _id);
-		RR->node->expectReplyTo(outp.packetId());
 		const bool useSocket = localSocket >= ZT_RUSTTIER_FIRST_STREAM_SOCKET || linkMtu || RR->node->lowBandwidthModeEnabled();
-		RR->node->putPacket(tPtr, useSocket ? localSocket : -1, atAddress, outp.data(), outp.size());
+		if (! probePacketId) {
+			RR->node->expectReplyTo(outp.packetId());
+		}
+		if (RR->node->putPacket(tPtr, useSocket ? localSocket : -1, atAddress, outp.data(), outp.size()) && probePacketId) {
+			*probePacketId = outp.packetId();
+		}
 	}
 	else {
 		RR->node->expectReplyTo(outp.packetId());

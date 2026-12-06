@@ -489,7 +489,13 @@ bool IncomingPacket::_doHELLO(const RuntimeEnvironment* RR, void* tPtr, const bo
 		ptr += 8;
 	}
 
-	std::vector<std::pair<uint64_t, uint64_t> > moonIdsAndTimestamps;
+	struct MoonRequest {
+		uint64_t id;
+		uint64_t timestamp;
+		bool missingAttachment;
+	};
+	std::vector<MoonRequest> moonRequests;
+	bool acceptsMoonAttachments = false;
 	if (ptr < size()) {
 		// Remainder of packet, if present, is encrypted
 		cryptField(peer->key(), ptr, size() - ptr);
@@ -498,9 +504,15 @@ bool IncomingPacket::_doHELLO(const RuntimeEnvironment* RR, void* tPtr, const bo
 		if ((ptr + 2) <= size()) {
 			const unsigned int numMoons = at<uint16_t>(ptr);
 			ptr += 2;
+			const unsigned int bytesPerMoon = 1 + 2 * sizeof(uint64_t);
+			if (numMoons > (size() - ptr) / bytesPerMoon) {
+				return true;
+			}
+			const unsigned int trailer = ptr + numMoons * bytesPerMoon;
+			acceptsMoonAttachments = size() - trailer >= sizeof(uint32_t) + numMoons && at<uint32_t>(trailer) == ZT_RUSTTIER_MOON_ATTACHMENT_MAGIC;
 			for (unsigned int i = 0; i < numMoons; ++i) {
 				if ((World::Type)(*this)[ptr++] == World::TYPE_MOON) {
-					moonIdsAndTimestamps.push_back(std::pair<uint64_t, uint64_t>(at<uint64_t>(ptr), at<uint64_t>(ptr + 8)));
+					moonRequests.push_back({ at<uint64_t>(ptr), at<uint64_t>(ptr + 8), acceptsMoonAttachments && (*this)[trailer + sizeof(uint32_t) + i] == 0 });
 				}
 				ptr += 16;
 			}
@@ -524,23 +536,28 @@ bool IncomingPacket::_doHELLO(const RuntimeEnvironment* RR, void* tPtr, const bo
 	uint64_t unusedTrust = 0;
 	const auto mtu = RR->sw->_pathMtu(_path, unusedTrust);
 	const auto limit = std::min<unsigned int>(outp.capacity(), Switch::_fragmentBudget(mtu));
-	const auto appendWorld = [&](const World& world) {
+	const auto appendWorld = [&](const World& world, bool includeAttachment, bool fallbackToStandard) {
 		Buffer<ZT_WORLD_MAX_SERIALIZED_LENGTH> update;
-		world.serialize(update, false);
+		world.serialize(update, false, includeAttachment);
+		if (includeAttachment && fallbackToStandard && outp.size() + update.size() > limit) {
+			update.clear();
+			world.serialize(update);
+		}
 		if (outp.size() + update.size() <= limit) {
 			outp.append(update.data(), update.size());
 		}
 	};
 	if ((planetWorldId) && (RR->topology->planetWorldTimestamp() > planetWorldTimestamp) && (planetWorldId == RR->topology->planetWorldId())) {
-		appendWorld(RR->topology->planet());
+		appendWorld(RR->topology->planet(), false, true);
 	}
-	if (! moonIdsAndTimestamps.empty()) {
+	if (! moonRequests.empty()) {
 		std::vector<World> moons(RR->topology->moons());
-		for (std::vector<World>::const_iterator m(moons.begin()); m != moons.end(); ++m) {
-			for (std::vector<std::pair<uint64_t, uint64_t> >::const_iterator i(moonIdsAndTimestamps.begin()); i != moonIdsAndTimestamps.end(); ++i) {
-				if (i->first == m->id()) {
-					if (m->timestamp() > i->second) {
-						appendWorld(*m);
+		for (const auto& moon : moons) {
+			for (const auto& request : moonRequests) {
+				if (request.id == moon.id()) {
+					const bool newer = moon.timestamp() > request.timestamp;
+					if (newer || (request.missingAttachment && moon.timestamp() == request.timestamp && ! moon.moonEndpoints().empty())) {
+						appendWorld(moon, acceptsMoonAttachments, newer);
 					}
 					break;
 				}
@@ -565,6 +582,14 @@ bool IncomingPacket::_doOK(const RuntimeEnvironment* RR, void* tPtr, const Share
 	const uint64_t inRePacketId = at<uint64_t>(ZT_PROTO_VERB_OK_IDX_IN_RE_PACKET_ID);
 	uint64_t networkId = 0;
 
+	if (inReVerb == Packet::VERB_HELLO
+		&& RR->node->receiveMoonProbe(
+			inRePacketId,
+			peer->address(),
+			*_path,
+			hops() == 0 && cipher() != ZT_PROTO_CIPHER_SUITE__NO_CRYPTO_TRUSTED_PATH && size() >= ZT_PROTO_VERB_HELLO__OK__IDX_REVISION + 2 && (*this)[ZT_PROTO_VERB_HELLO__OK__IDX_PROTOCOL_VERSION] >= ZT_PROTO_VERSION_MIN)) {
+		return true;
+	}
 	if (! RR->node->expectingReplyTo(inRePacketId)) {
 		return true;
 	}

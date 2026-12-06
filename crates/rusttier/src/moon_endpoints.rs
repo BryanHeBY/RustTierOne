@@ -1,9 +1,9 @@
 //! Parse configured Moon endpoints and resolve their hostnames off the node thread.
 
-use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
+use std::{fmt, io};
 
 use rusttier_sys as ffi;
 
@@ -33,6 +33,22 @@ pub struct MoonEndpoint {
     transport: MoonTransport,
     host: MoonEndpointHost,
     port: u16,
+}
+
+impl fmt::Display for MoonEndpoint {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheme = match self.transport {
+            MoonTransport::Udp => "udp",
+            MoonTransport::Tcp => "tcp",
+        };
+        if let Some(address) = self.numeric_address() {
+            write!(output, "{scheme}://{address}")
+        } else if let MoonEndpointHost::Name(host) = &self.host {
+            write!(output, "{scheme}://{host}:{}", self.port)
+        } else {
+            unreachable!()
+        }
+    }
 }
 
 impl FromStr for MoonEndpoint {
@@ -82,6 +98,23 @@ impl FromStr for MoonEndpoint {
 }
 
 impl MoonEndpoint {
+    /// Represent a numeric UDP endpoint from a standard Moon definition.
+    pub fn udp(address: SocketAddr) -> Self {
+        Self {
+            transport: MoonTransport::Udp,
+            host: MoonEndpointHost::Ip(address.ip()),
+            port: address.port(),
+        }
+    }
+
+    /// Return the explicit socket address when DNS is not needed.
+    pub fn numeric_address(&self) -> Option<SocketAddr> {
+        match self.host {
+            MoonEndpointHost::Ip(ip) => Some(SocketAddr::new(ip, self.port)),
+            MoonEndpointHost::Name(_) => None,
+        }
+    }
+
     /// Check whether the native core can use this physical address and port.
     pub fn accepts_address(address: SocketAddr) -> bool {
         // SAFETY: The converted socket address is live for the synchronous query.
@@ -122,6 +155,7 @@ impl MoonEndpoint {
 }
 
 /// A concrete path to an identity already trusted by a loaded Moon definition.
+#[cfg(feature = "moon-endpoints")]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ResolvedMoonEndpoint {
     /// World ID from the signed Moon definition.
@@ -133,6 +167,7 @@ pub struct ResolvedMoonEndpoint {
     pub(crate) socket: i64,
 }
 
+#[cfg(feature = "moon-endpoints")]
 impl ResolvedMoonEndpoint {
     /// Supply an extra UDP candidate to the native core.
     pub fn udp(world: u64, root: u64, address: SocketAddr) -> Self {
@@ -142,6 +177,16 @@ impl ResolvedMoonEndpoint {
             address,
             socket: -1,
         }
+    }
+
+    /// Use a stream already opened and managed by the embedding transport.
+    pub fn stream(world: u64, root: u64, address: SocketAddr, socket: i64) -> Option<Self> {
+        (socket >= crate::moon_tcp::FIRST_STREAM_SOCKET).then_some(Self {
+            world,
+            root,
+            address,
+            socket,
+        })
     }
 
     /// Return the host-assigned stream ID, or `None` for UDP.

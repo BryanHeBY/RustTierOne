@@ -68,6 +68,8 @@ pub(super) enum Command {
     Networks(Reply<Vec<NetworkConfig>>),
     Moons(Reply<Vec<Moon>>),
     ManagedMoons(Reply<Vec<ManagedMoon>>),
+    ReloadMoon(u64, Reply<()>),
+    RefreshMoons(Reply<()>),
     #[cfg(feature = "moon-endpoints")]
     MoonRoots(u64, Reply<(u64, Vec<(u64, u64)>)>),
     InstallMoon(u64, Vec<u8>, Reply<()>),
@@ -82,6 +84,10 @@ pub(super) enum Command {
     ReplaceMoonEndpoints(Vec<crate::ResolvedMoonEndpoint>, Reply<()>),
     #[cfg(feature = "moon-endpoints")]
     ProbeMoonEndpoint(crate::ResolvedMoonEndpoint, Reply<()>),
+    #[cfg(feature = "moon-endpoints")]
+    StartMoonDiagnostic(crate::ResolvedMoonEndpoint, Reply<Option<u64>>),
+    #[cfg(feature = "moon-endpoints")]
+    MoonDiagnosticLatency(u64, Reply<Option<u64>>),
     #[cfg(feature = "moon-endpoints")]
     RetireMoonStreams(Vec<i64>, Reply<()>),
     Deorbit(u64, Reply<()>),
@@ -481,6 +487,14 @@ fn handle_command(
             let _ = reply.send(node.probe_moon_endpoint(endpoint).map_err(Into::into));
         }
         #[cfg(feature = "moon-endpoints")]
+        Command::StartMoonDiagnostic(endpoint, reply) => {
+            let _ = reply.send(node.start_moon_diagnostic(endpoint).map_err(Into::into));
+        }
+        #[cfg(feature = "moon-endpoints")]
+        Command::MoonDiagnosticLatency(id, reply) => {
+            let _ = reply.send(Ok(node.moon_diagnostic_latency(id)));
+        }
+        #[cfg(feature = "moon-endpoints")]
         Command::RetireMoonStreams(sockets, reply) => {
             let result = if sockets.is_empty() {
                 // A lagged close receiver has lost individual IDs; recheck the host policy.
@@ -495,6 +509,12 @@ fn handle_command(
         }
         Command::ManagedMoons(reply) => {
             let _ = reply.send(node.managed_moons().map_err(Into::into));
+        }
+        Command::ReloadMoon(id, reply) => {
+            let _ = reply.send(node.reload_moon(id).map_err(Into::into));
+        }
+        Command::RefreshMoons(reply) => {
+            let _ = reply.send(node.refresh_moons().map_err(Into::into));
         }
         #[cfg(feature = "moon-endpoints")]
         Command::MoonRoots(revision, reply) => {

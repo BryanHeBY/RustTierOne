@@ -14,9 +14,13 @@ The Linux executables are `rusttier-one`, `rusttier-cli`, and `rusttier-idtool`.
 
 CI builds `.deb`, `.rpm`, and pacman `.pkg.tar.zst` packages on x86-64 and ARM64. Install `rusttier-one` for the daemon, CLI, identity tool, and systemd unit. Install the matching `rusttier-desktop` package for the desktop interface and tray.
 
-The tag release also includes standalone `rusttier-one-v<version>-linux-x86_64-gnu.tar.gz` and `rusttier-one-v<version>-linux-aarch64-gnu.tar.gz` archives. Verify the archive with the release's `SHA256SUMS`, then extract it and run the programs in `bin/`. The archives use the same Ubuntu 24.04 GNU/Linux binaries as the packages. Use the distribution packages for systemd registration and desktop group setup.
+The Debian service and desktop packages share the Ubuntu 20.04 sysroot and glibc 2.31 build baseline. CI builds both with Clang 20 and stable Rust on Ubuntu 24.04. For each architecture, it installs the same pair and checks desktop startup and service management on Debian 11 through 13 and Ubuntu 20.04, 22.04, 24.04, 26.04 and 26.10. RPM and pacman packages use the Ubuntu 24.04 system libraries.
 
-On first install, the Debian package enables the service at boot and requests an immediate start through Debian's service policy. The RPM applies the distribution's systemd preset. With pacman, enable the service and start it explicitly. To do both, run `sudo systemctl enable --now rusttier-one`. Package upgrades preserve the chosen Linux startup mode and restart a running service. Removing the desktop leaves the service available. Removing the base package preserves the local state directory. CI binaries use Ubuntu 24.04. Build on your target distribution if it ships an older glibc.
+The tag release also includes standalone `rusttier-one-v<version>-linux-x86_64-gnu.tar.gz` and `rusttier-one-v<version>-linux-aarch64-gnu.tar.gz` archives built on Ubuntu 24.04. Verify the archive with the release's `SHA256SUMS`, then extract it and run the programs in `bin/`. Use the distribution packages for systemd registration and desktop group setup.
+
+For systems without glibc, including OpenWrt, use `rusttier-one-v<version>-linux-x86_64-musl.tar.gz` or `rusttier-one-v<version>-linux-aarch64-musl.tar.gz`. Each archive contains the statically linked `bin/rusttier-one` with the built-in `-q` CLI and `-i` identity tool. Set `--state-dir` to a persistent directory and install the kernel TUN/TAP driver on the target device. On OpenWrt the driver is supplied by `kmod-tun`.
+
+On first install, the Debian package enables the service at boot and requests an immediate start through Debian's service policy. The RPM applies the distribution's systemd preset. With pacman, enable the service and start it explicitly. To do both, run `sudo systemctl enable --now rusttier-one`. Package upgrades preserve the chosen Linux startup mode and restart a running service. Removing the desktop leaves the service available. Removing the base package preserves the local state directory.
 
 `cargo run --bin rusttier-one -- --state-dir ./node-state` starts a node with IPv4 and IPv6 UDP transport on port 9993 and a local HTTP API on `127.0.0.1:9993` and `[::1]:9993` when IPv6 is available. It discovers underlay addresses and binds each UDP socket to its interface. Use `--bind <address>` to select a single local address or `--port 0` to pick the port automatically. The daemon publishes the HTTP API port in `rusttier-one.port` and stores the private authentication token in `authtoken.secret` in the state directory. Pass `-p <port>` to the CLI to select a management port explicitly.
 
@@ -237,32 +241,36 @@ Place `sso-auth.template.html` in the state directory to customize the browser's
 
 ## Identities, Moons, and Planets
 
-Use `rusttier-cli listmoons` to inspect loaded Moon definitions, `rusttier-cli orbit <world-id> <seed-id>` to request a definition from a seed, or `rusttier-cli deorbit <world-id>` to remove it. With a signed `.moon` file already under `moons.d`, `rusttier-cli orbit <world-id>` loads it directly. The upstream CLI can use the same local Moon API.
+Use `rusttier-cli listmoons` to inspect loaded Moon definitions, `rusttier-cli orbit <world-id> <seed-id>` to request a definition from a seed, or `rusttier-cli deorbit <world-id>` to remove it. With a signed `.moon` file already under `moons.d`, `rusttier-cli orbit <world-id>` loads it directly. Use `listmoons --managed` or `moon <world-id> --managed` to see the same pending orbits, local names, and signed endpoint extensions as the desktop app. The legacy Moon API remains available for the upstream CLI.
 
 `moon`, `orbit`, and `deorbit` accept the zero-padded IDs printed by `listmoons` when managing an original ZeroTier daemon. After a seeded `orbit`, use `--json` to see whether the signed definition is still pending.
 
-With the default `moon-endpoints` feature, add candidates under `settings.moonEndpoints`, indexed by Moon World ID and then by root node ID. Existing signed `.moon` files and saved orbit entries continue to work. Install the signed definition through the normal setup so the core can authenticate the configured root.
+With the default `moon-endpoints` feature, publish each root's endpoints in the signing template. The two endpoint lists are merged and deduplicated. The standard signed definition includes numeric UDP endpoints from either list. DNS and TCP entries are carried in an independently signed attachment to the same `.moon` file. RustTier peers request the attachment during orbit and refresh. Stock peers receive the standard World without the attachment.
 
 ```json
 {
-  "settings": {
-    "moonEndpoints": {
-      "0000000123456789": {
-        "0123456789": [
-          "udp://moon.example.net:9993",
-          "udp://[2001:db8::2]:19993",
-          "tcp://moon.example.net:443",
-          "tcp://192.0.2.2:8443"
-        ]
-      }
+  "roots": [
+    {
+      "identity": "<root public identity>",
+      "stableEndpoints": ["192.0.2.2/9993"],
+      "rusttierEndpoints": [
+        "udp://moon.example.net:9993",
+        "udp://[2001:db8::2]:19993",
+        "tcp://moon.example.net:443",
+        "tcp://192.0.2.2:8443"
+      ]
     }
-  }
+  ]
 }
 ```
+
+Use `rusttier-cli reload-moon <world-id>` after publishing a newly signed revision to `moons.d/<world-id>.moon` on the root. The loaded root continues to use its last accepted revision if the replacement fails verification. Clients with a direct path ask trusted roots for updates. Old deployments can still use `settings.moonEndpoints` for Worlds without a signed attachment. An explicitly empty `rusttierEndpoints` list retires those local candidates for the World.
 
 On a RustTier Moon root, set `settings.moonTcpListen` to the local TCP addresses and ports, such as `["0.0.0.0:443", "[::]:8443"]`. The root must load the signed definition containing its own identity. The daemon probes UDP first and attempts configured TCP paths when UDP is unavailable. It verifies the root's ZeroTier identity over TCP and prefers UDP when it becomes available. `tcpFallbackRelay` continues to select the legacy TCP-to-UDP relay. Stock ZeroTier clients use the numeric UDP endpoints in the signed definition.
 
 The daemon re-resolves hostnames every 15 seconds through the operating system's resolver and probes new addresses. The resolver needs to be reachable before the overlay comes up. A failed lookup can reuse its last successful answer for up to 60 seconds. Numeric addresses and hostnames can be used together, and changes to the DNS answers apply to the matching hostname entries.
+
+Use `rusttier-cli probe-moon <world-id>` to test advertised endpoints or filter with `--transport udp|tcp`, `--root <node-id>`, or `--endpoint <url>`. The management API exposes the same operation through `POST /moon/{id}/probe`. It reports each attempted address and verifies an authenticated reply on that address and transport. A successful TCP connection without the expected Moon response is reported as unverified. Use `--json` for automation. The command returns 0 when at least one address is verified, 1 when none are verified, and 2 if the request cannot run.
 
 Convert a RustTier Moon signing template for ZeroTier One's `genmoon` with:
 

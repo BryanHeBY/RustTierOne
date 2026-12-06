@@ -3,7 +3,7 @@
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusttier::{ManagedMoon, Moon, NodeHandle, WORLD_MAX_SIZE, default_moon_id};
 use serde::Deserialize;
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::{Control, Result, hex_id, node_error};
 
 pub(super) fn routes() -> Router<Control> {
-    Router::new()
+    let routes = Router::new()
         .route("/moon", get(moons))
         .route(
             "/moon/managed",
@@ -28,6 +28,28 @@ pub(super) fn routes() -> Router<Control> {
                 .delete(deorbit)
                 .layer(DefaultBodyLimit::max(4096)),
         )
+        .route("/moon/managed/{id}", get(managed_moon))
+        .route("/moon/{id}/reload", post(reload_moon));
+    #[cfg(feature = "moon-endpoints")]
+    let routes = routes.route("/moon/{id}/probe", post(probe));
+    routes
+}
+
+#[cfg(feature = "moon-endpoints")]
+async fn probe(
+    State(control): State<Control>,
+    Path(id): Path<String>,
+    Json(selection): Json<rusttier_management_client::moon_probe::MoonProbeRequest>,
+) -> Result {
+    let moon = current_moon(&control.node, moon_id(&id)?)
+        .await?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let service = control.moon_probe.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let results = service
+        .run(&control.node, moon, selection)
+        .await
+        .map_err(|error| super::ApiError::MoonProbe(error.to_string()))?;
+    Ok(Json(json!(results)))
 }
 
 #[derive(Deserialize)]
@@ -43,6 +65,38 @@ async fn managed_moons(State(control): State<Control>) -> Result {
     Ok(Json(Value::Array(
         moons.into_iter().map(managed_moon_json).collect(),
     )))
+}
+
+async fn managed_moon(State(control): State<Control>, Path(id): Path<String>) -> Result {
+    let id = moon_id(&id)?;
+    managed_definition(&control.node, id).await
+}
+
+async fn managed_definition(node: &NodeHandle, id: u64) -> Result {
+    let entry = node
+        .managed_moons()
+        .await
+        .map_err(node_error)?
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(managed_moon_json(entry)))
+}
+
+async fn reload_moon(State(control): State<Control>, Path(id): Path<String>) -> Result {
+    let id = moon_id(&id)?;
+    control
+        .mutations
+        .clone()
+        .run(super::mutations::Key::Moon(id), async move {
+            let node = &control.node;
+            node.reload_moon(id).await.map_err(|error| {
+                eprintln!("rusttier-one rejected local Moon revision {id:016x}: {error}");
+                StatusCode::BAD_REQUEST
+            })?;
+            managed_definition(node, id).await
+        })
+        .await?
 }
 
 async fn add_managed_moon(State(control): State<Control>, Json(input): Json<AddMoon>) -> Result {
@@ -101,9 +155,29 @@ async fn add_managed_moon(State(control): State<Control>, Json(input): Json<AddM
 }
 
 fn managed_moon_json(moon: ManagedMoon) -> Value {
-    let mut value = moon.definition.map(moon_json).unwrap_or_else(
-        || json!({"id": format!("{:016x}", moon.id), "roots": [], "waiting": true}),
-    );
+    let mut value = moon
+        .definition
+        .map(|definition| {
+            let endpoints = definition
+                .extended_endpoints
+                .iter()
+                .map(|(&root, endpoints)| {
+                    (
+                        format!("{root:010x}"),
+                        endpoints
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let mut value = moon_json(definition);
+            value["rusttierEndpoints"] = json!(endpoints);
+            value
+        })
+        .unwrap_or_else(
+            || json!({"id": format!("{:016x}", moon.id), "roots": [], "waiting": true}),
+        );
     value["seed"] = json!(moon.seed.map(|id| format!("{id:010x}")));
     value["name"] = json!(moon.name);
     value["directRootPath"] = json!(moon.direct_root_path);

@@ -41,6 +41,8 @@ enum ApiError {
     Empty(StatusCode),
     BondRotateFailed,
     BondMtuRejected(&'static str),
+    #[cfg(feature = "moon-endpoints")]
+    MoonProbe(String),
 }
 
 impl From<StatusCode> for ApiError {
@@ -57,6 +59,10 @@ impl IntoResponse for ApiError {
             Self::BondRotateFailed => (StatusCode::BAD_REQUEST, Json(json!({}))).into_response(),
             Self::BondMtuRejected(message) => {
                 (StatusCode::BAD_REQUEST, Json(json!(message))).into_response()
+            }
+            #[cfg(feature = "moon-endpoints")]
+            Self::MoonProbe(message) => {
+                (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response()
             }
         }
     }
@@ -75,6 +81,8 @@ struct Control {
     local_config: Arc<Mutex<Map<String, Value>>>,
     bind_override: Option<IpAddr>,
     sso: Option<Sso>,
+    #[cfg(feature = "moon-endpoints")]
+    moon_probe: Option<crate::moon_probe::MoonProbe>,
 }
 
 pub struct LocalManagement {
@@ -83,6 +91,8 @@ pub struct LocalManagement {
     pub bind_override: Option<IpAddr>,
     pub sso: Option<Sso>,
     pub mutations: Mutations,
+    #[cfg(feature = "moon-endpoints")]
+    pub(crate) moon_probe: Option<crate::moon_probe::MoonProbe>,
 }
 
 pub fn router(
@@ -118,6 +128,8 @@ pub fn router(
             local_config: local.config,
             bind_override: local.bind_override,
             sso: local.sso,
+            #[cfg(feature = "moon-endpoints")]
+            moon_probe: local.moon_probe,
         })
         .merge(browser)
 }

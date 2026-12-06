@@ -1820,8 +1820,23 @@ def test_stock_import_from_rusttier_moon(directory, args, cleanup, root, stock, 
     update = directory / "moon-update"
     update.mkdir()
     idtool = args.rusttier_idtool or (directory / "zerotier-idtool")
-    run(idtool, "genmoon", directory / "moon.json", cwd=update)
+    template = directory / "moon.json"
+    if args.rusttier_idtool:
+        document = json.loads(template.read_text(encoding="utf-8"))
+        host = f"[{root_address}]" if ":" in root_address else root_address
+        document["roots"][0]["rusttierEndpoints"] = [f"tcp://{host}:18443"]
+        template = update / "moon.json"
+        template.write_text(json.dumps(document), encoding="utf-8")
+    run(idtool, "genmoon", template, cwd=update)
     definition = (update / stock_cache.name).read_bytes()
+    if args.rusttier_idtool:
+        if len(definition) <= len(previous):
+            raise RuntimeError("the RustTier template did not generate an endpoint attachment")
+        # The numeric endpoints and root identities did not change. The last
+        # two bytes of the standard World are its empty dictionary length.
+        standard = definition[:len(previous) - 2] + b"\0\0"
+    else:
+        standard = definition
     if int.from_bytes(definition[9:17], "big") <= int.from_bytes(previous[9:17], "big"):
         raise RuntimeError("the replacement Moon did not have a newer timestamp")
 
@@ -1846,7 +1861,7 @@ def test_stock_import_from_rusttier_moon(directory, args, cleanup, root, stock, 
     stock.start(cleanup, args.upstream)
 
     until("stock ZeroTier to accept the newer signed Moon from RustTier",
-          lambda: stock_cache.read_bytes() == definition, seconds=75)
+          lambda: stock_cache.read_bytes() == standard, seconds=75)
     until("stock ZeroTier to use the Moon's numeric UDP path",
           lambda: (preferred_path(stock, root_id) or "").startswith(f"{root_address}/"))
     print("Stock ZeroTier accepted the exact signed Moon update over UDP from a RustTier root with TCP enabled", flush=True)
@@ -5685,7 +5700,67 @@ def test_moon_endpoints(directory, args, cleanup, nodes):
     until("local alias after reload", lambda: has_name(client, root_id, "Local override", "localAlias"))
     if not has_name(root, client_id, "Moon client", "peerReported"):
         raise RuntimeError("client alias changed the name received by the root")
-    print("Moon TCP over IPv6 and IPv4, UDP preference, two-way display names, and local override passed", flush=True)
+
+    def probe(*flags):
+        return json.loads(client.command("--json", "probe-moon", f"{world:016x}", *flags).stdout)
+
+    initial = {item["endpoint"]: item for item in probe()}
+    for endpoint in ("tcp://198.18.0.10:18443", "udp://198.18.0.10:9993"):
+        if initial[endpoint]["outcome"] != "verified":
+            raise RuntimeError(f"Moon probe did not receive an authenticated reply on {endpoint}: {initial}")
+    if not preferred("198.18.0.10/9993", False):
+        raise RuntimeError("probing an alternate TCP path displaced the active UDP path")
+
+    with tcp_listener(root, "198.18.0.10") as (_, port):
+        echo_endpoint = f"tcp://198.18.0.10:{port}"
+        update(client, "POST", {"moonEndpoints": endpoints(
+            "tcp://198.18.0.10:18443", "udp://198.18.0.10:9993", echo_endpoint,
+        )})
+
+        def probe_echo():
+            code, _, body = local_http(client, "POST", f"/moon/{world:016x}/probe", {"endpoint": echo_endpoint})
+            if code == 400 and "no matching Moon endpoints" in body:
+                return None
+            if code != 200:
+                raise RuntimeError(f"the echo endpoint returned HTTP {code}: {body}")
+            return json.loads(body)
+
+        results = until("the echo endpoint to load for diagnostics", probe_echo, seconds=8)
+        if len(results) != 1 or results[0]["outcome"] != "unverified" or not results[0]["tcpConnected"]:
+            raise RuntimeError(f"an unrelated TCP listener was not reported as unverified: {results}")
+
+    # Publish a newer signed definition. The existing client must learn the attachment
+    # through its previously trusted root and use it over legacy local.conf values.
+    template = directory / "moon.json"
+    moon = json.loads(template.read_text(encoding="utf-8"))
+    moon["roots"][0]["rusttierEndpoints"] = [
+        "tcp://[fd42:100::10]:18443", "tcp://198.18.0.10:18442", "udp://198.18.0.10:9993",
+    ]
+    template.write_text(json.dumps(moon), encoding="utf-8")
+    update_dir = directory / "moon-ext-update"
+    update_dir.mkdir()
+    run(args.rusttier_idtool, "genmoon", template, cwd=update_dir)
+    filename = f"{world:016x}.moon"
+    shutil.copyfile(update_dir / filename, root.home / "moons.d" / filename)
+    root.command("reload-moon", f"{world:016x}")
+
+    def learned_attachment():
+        defined = json.loads(client.command("moon", f"{world:016x}", "--managed").stdout)
+        return "tcp://[fd42:100::10]:18443" in defined["rusttierEndpoints"].get(root_id, [])
+
+    until("signed Moon endpoint update over the existing UDP path", learned_attachment, seconds=75)
+    tcp_checks = {item["endpoint"]: item for item in probe("--transport", "tcp")}
+    if tcp_checks["tcp://[fd42:100::10]:18443"]["outcome"] != "verified":
+        raise RuntimeError(f"the new IPv6 TCP endpoint failed authentication: {tcp_checks}")
+    if tcp_checks["tcp://198.18.0.10:18442"]["outcome"] != "refused":
+        raise RuntimeError(f"the closed TCP port was not distinguished from the listening Moon: {tcp_checks}")
+    if "tcp://198.18.0.10:18443" in tcp_checks:
+        raise RuntimeError(f"a legacy candidate overrode the signed endpoint list: {tcp_checks}")
+    refused = run(*client.command_for(args.rusttier_cli), "--json", "probe-moon", f"{world:016x}",
+                  "--endpoint", "tcp://198.18.0.10:18442", check=False)
+    if refused.returncode != 1 or [item["outcome"] for item in json.loads(refused.stdout)] != ["refused"]:
+        raise RuntimeError("a single failed endpoint did not return the documented diagnostic exit code")
+    print("Moon UDP and TCP probes, signed endpoint updates, legacy fallback, and peer names passed", flush=True)
 
 
 def test(directory, args, cleanup, nodes):

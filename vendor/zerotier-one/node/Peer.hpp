@@ -204,7 +204,7 @@ class Peer {
 	 * @param atAddress Destination address
 	 * @param now Current time
 	 */
-	void sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& atAddress, int64_t now);
+	void sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& atAddress, int64_t now, uint64_t* probePacketId = nullptr);
 
 	/**
 	 * Send ECHO (or HELLO for older peers) to this peer at the given address

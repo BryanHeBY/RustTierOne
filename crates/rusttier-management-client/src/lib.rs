@@ -4,6 +4,7 @@
 
 mod discovery;
 pub mod migration;
+pub mod moon_probe;
 pub mod probe;
 pub mod service;
 mod state_dir;
