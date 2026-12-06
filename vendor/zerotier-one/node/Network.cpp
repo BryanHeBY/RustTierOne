@@ -1674,6 +1674,17 @@ bool Network::recentlyAssociatedWith(const Address& addr)
 	return ((m) && (m->recentlyAssociated(RR->node->now())));
 }
 
+void Network::visitPeerIps(const Peer& peer, void* user, ZT_RustTier_PeerIpFunction visitor)
+{
+	Mutex::Lock lock(_lock);
+	auto* member = _memberships.get(peer.address());
+	if (_permitsFrames() && member && member->isAllowedOnNetwork(*_config, peer.identity())) {
+		member->visitOwnedIps(*_config, [&](const InetAddress& address) {
+			visitor(user, peer.address().toInt(), _id, &address);
+		});
+	}
+}
+
 void Network::clean()
 {
 	const int64_t now = RR->node->now();

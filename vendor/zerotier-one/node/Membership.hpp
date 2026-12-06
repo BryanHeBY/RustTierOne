@@ -111,6 +111,26 @@ class Membership {
 		return ((_com) && ((now - _com.timestamp()) < ZT_PEER_ACTIVITY_TIMEOUT));
 	}
 
+	/** Read only IP ownership claims that pass the current timestamp and revocation checks. */
+	template <typename Visitor> inline void visitOwnedIps(const NetworkConfig& config, Visitor visitor)
+	{
+		uint32_t* key = nullptr;
+		CertificateOfOwnership* certificate = nullptr;
+		Hashtable<uint32_t, CertificateOfOwnership>::Iterator iterator(_remoteCoos);
+		while (iterator.next(key, certificate)) {
+			if (! _isCredentialTimestampValid(config, *certificate)) {
+				continue;
+			}
+			for (unsigned int index = 0; index < certificate->thingCount(); ++index) {
+				const auto type = certificate->thingType(index);
+				if (type == CertificateOfOwnership::THING_IPV4_ADDRESS || type == CertificateOfOwnership::THING_IPV6_ADDRESS) {
+					const InetAddress address(certificate->thingValue(index), type == CertificateOfOwnership::THING_IPV4_ADDRESS ? 4 : 16, 0);
+					visitor(address);
+				}
+			}
+		}
+	}
+
 	/**
 	 * Check whether the peer represented by this Membership owns a given resource
 	 *

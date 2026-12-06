@@ -295,6 +295,9 @@ class Network {
 	 */
 	bool recentlyAssociatedWith(const Address& addr);
 
+	/** Visit a peer's controller-certified IPs while both network memberships are authorized. */
+	void visitPeerIps(const Peer& peer, void* user, ZT_RustTier_PeerIpFunction visitor);
+
 	/**
 	 * Do periodic cleanup and housekeeping tasks
 	 */

@@ -23,6 +23,15 @@ pub enum PeerRole {
     Unknown(u32),
 }
 
+/// A controller-certified address for a peer on a locally authorized network.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct PeerNetworkIp {
+    /// The address owned by the peer.
+    pub address: IpAddr,
+    /// The network that issued the address credential.
+    pub network_id: u64,
+}
+
 /// An owned snapshot of a peer and its known physical paths.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeerInfo {

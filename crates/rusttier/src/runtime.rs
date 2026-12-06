@@ -12,7 +12,7 @@ mod tests;
 #[cfg(test)]
 mod wire_tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -309,6 +309,15 @@ impl NodeHandle {
     /// Read a single peer and its current paths.
     pub async fn peer(&self, id: u64) -> Result<Option<PeerInfo>, RuntimeError> {
         self.request(|reply| Command::Peer(id, reply)).await
+    }
+
+    /// Read controller-certified addresses already learned for the requested peers.
+    pub async fn peer_network_ips(
+        &self,
+        peers: Vec<u64>,
+    ) -> Result<BTreeMap<u64, Vec<crate::PeerNetworkIp>>, RuntimeError> {
+        self.request(|reply| Command::PeerNetworkIps(peers, reply))
+            .await
     }
 
     /// Apply peer aliases and set the display name this node reports on request.

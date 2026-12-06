@@ -4,7 +4,7 @@
 //! queued transmit futures are polled independently so a blocked send cannot
 //! prevent membership changes or shutdown.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -45,6 +45,7 @@ pub(super) enum Command {
     BondMtu(u16, String, IpAddr, Reply<bool>),
     Peers(Reply<Vec<PeerInfo>>),
     Peer(u64, Reply<Option<PeerInfo>>),
+    PeerNetworkIps(Vec<u64>, Reply<BTreeMap<u64, Vec<crate::PeerNetworkIp>>>),
     #[cfg(feature = "peer-display-names")]
     ConfigurePeerDisplayNames(crate::PeerDisplayNameConfig, Reply<()>),
     #[cfg(feature = "peer-display-names")]
@@ -438,6 +439,9 @@ fn handle_command(
                     })
                     .map_err(Into::into),
             );
+        }
+        Command::PeerNetworkIps(peers, reply) => {
+            let _ = reply.send(node.peer_network_ips(&peers).map_err(Into::into));
         }
         Command::Join(network, reply) => {
             let result = node.join(network);

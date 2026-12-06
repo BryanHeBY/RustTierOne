@@ -5161,7 +5161,7 @@ def test_private_network(args, cleanup, root, rust, stock, moon_id, root_address
     cleanup.callback(stop, root.process)
 
     stock.start(cleanup, args.upstream)
-    until("stock private client management API", lambda: stock.request("info"))
+    stock_id = until("stock private client management API", lambda: stock.request("info"))["address"]
     stock_port = stock.join(network)
     stock_addresses = overlay_addresses(stock_port)
     if stock_port["type"] != "PRIVATE":
@@ -5184,6 +5184,11 @@ def test_private_network(args, cleanup, root, rust, stock, moon_id, root_address
     def active():
         port = status("OK") or {}
         return port if port.get("portDeviceName", "-") != "-" else None
+
+    def known_peer_ips():
+        response = rust.command("--json", "peer", stock_id, check=False)
+        peer = json.loads(response.stdout) if response.returncode == 0 else {}
+        return {entry["address"] for entry in peer.get("networkIps", []) if entry["networkId"] == network}
 
     denied = until("initial private membership denial", lambda: status("ACCESS_DENIED"))
     if denied["portDeviceName"] != "-":
@@ -5251,6 +5256,15 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             stop(process)
 
     device, addresses = assert_private_traffic("initial authorization")
+    until("controller-certified IPv4 and IPv6 on the stock peer",
+          lambda: known_peer_ips() == set(stock_addresses.values()))
+    print("RustTier reported both controller-certified addresses of the stock peer", flush=True)
+    if args.peer_network_ips_only:
+        rust.command("disable", network)
+        if known_peer_ips():
+            raise RuntimeError("the peer view kept addresses from a paused network")
+        print("Pausing the network removed both addresses from the peer view", flush=True)
+        return
     rust.command("set", network, "allowDNS=true")
     print("The original and Rust clients exchanged dual-stack traffic using signed private memberships", flush=True)
 
@@ -5295,6 +5309,8 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         deny.touch()
         denied = until("controller denial after the automatic configuration refresh",
                        lambda: status("ACCESS_DENIED"), seconds=90)
+        if known_peer_ips():
+            raise RuntimeError("the peer view kept addresses from a locally revoked network")
         if denied["portDeviceName"] != "-" or not denied["allowDNS"]:
             raise RuntimeError("authorization loss did not hide the TAP or retain local policy")
     finally:
@@ -6105,6 +6121,8 @@ def main():
     parser.add_argument("--rusttier-cli", "--rusttierctl", default=Path("target/debug/rusttier-cli"), type=Path)
     parser.add_argument("--rusttier-idtool", type=Path, help="generate both the Moon identity and signed world with this utility")
     parser.add_argument("--underlay-family", type=int, choices=(4, 6), default=4)
+    parser.add_argument("--peer-network-ips-only", action="store_true",
+                        help="check certified peer addresses and pause cleanup with --private-controller")
     parser.add_argument("--exit-node", action="store_true", help="also test IPv4 and IPv6 forwarding through the upstream client")
     parser.add_argument("--relay-resume", action="store_true",
                         help="pause the daemon to test the post-resume UDP grace with --tcp-relay")
@@ -6251,6 +6269,8 @@ def main():
         parser.error("--sso-controller runs a separate test")
     if args.private_controller and args.exit_node:
         parser.error("--private-controller runs a separate test")
+    if args.peer_network_ips_only and not args.private_controller:
+        parser.error("--peer-network-ips-only requires --private-controller")
     if args.managed_route_updates and args.exit_node:
         parser.error("--managed-route-updates runs a separate test")
     if args.dns_controller and args.exit_node:

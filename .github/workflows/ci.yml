@@ -123,6 +123,15 @@ jobs:
           cargo build --locked -p rusttier --example tun-client
           python3 tests/linux-interop.py --ip-port target/debug/examples/tun-client \
             --upstream "$RUNNER_TEMP/stock-zerotier/usr/sbin/zerotier-one"
+      - name: Verify controller-certified peer addresses with stock ZeroTier
+        if: matrix.arch == 'x64'
+        run: |
+          MAKEFLAGS=-j4 sh tests/build-sso-controller.sh "$RUNNER_TEMP/private-controller"
+          for underlay in 4 6; do
+            python3 tests/linux-interop.py --peer-network-ips-only --underlay-family "$underlay" \
+              --private-controller "$RUNNER_TEMP/private-controller" \
+              --upstream "$RUNNER_TEMP/stock-zerotier/usr/sbin/zerotier-one"
+          done
       - name: Run upstream and RustTier native self-tests
         env:
           MAKEFLAGS: -j2

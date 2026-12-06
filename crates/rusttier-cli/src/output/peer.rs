@@ -1,6 +1,7 @@
 //! Render legacy peer records and the human-readable peer table.
 
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -19,12 +20,14 @@ pub(super) fn print_list(
     let pretty = matches!(command, Command::Peers { .. });
     let show_names = command.requests_peer_names()
         && (command.forces_name_column() || peers.iter().any(|peer| display_name(peer).is_some()));
+    let show_ips = pretty && peers.iter().any(|peer| network_ips(peer).next().is_some());
     if pretty {
         writeln!(out, "200 peers")?;
         writeln!(
             out,
-            "<ztaddr>   <ver>  <role> <lat> <link>   <lastTX> <lastRX> <path>{}",
-            if show_names { " <name>" } else { "" }
+            "<ztaddr>   <ver>  <role> <lat> <link>   <lastTX> <lastRX> <path>{}{}",
+            if show_names { " <name>" } else { "" },
+            if show_ips { " <network-ips>" } else { "" }
         )?;
     } else {
         writeln!(
@@ -80,6 +83,19 @@ pub(super) fn print_list(
             if show_names {
                 write!(out, "  {}", display_name(peer).unwrap_or("-"))?;
             }
+            if show_ips {
+                let mut addresses = network_ips(peer).peekable();
+                write!(out, "  ")?;
+                if addresses.peek().is_none() {
+                    write!(out, "-")?;
+                }
+                for (index, (address, network)) in addresses.enumerate() {
+                    if index != 0 {
+                        write!(out, ", ")?;
+                    }
+                    write!(out, "{address}@{network}")?;
+                }
+            }
             writeln!(out)?;
         } else {
             let path = path.map_or_else(
@@ -99,6 +115,19 @@ pub(super) fn print_list(
         )?;
     }
     Ok(())
+}
+
+fn network_ips(peer: &Value) -> impl Iterator<Item = (IpAddr, &str)> {
+    peer["networkIps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let ip = entry["address"].as_str()?.parse().ok()?;
+            let network = entry["networkId"].as_str()?;
+            (network.len() == 16 && network.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then_some((ip, network))
+        })
 }
 
 fn display_name(peer: &Value) -> Option<&str> {

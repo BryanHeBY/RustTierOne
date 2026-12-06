@@ -229,7 +229,9 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
 
     let names = command.requests_peer_names()
         && (!options.upstream_json || options.json || command.forces_name_column());
-    let request = management_request(&client, &command, network_update, names)?;
+    let ips = (!options.upstream_json || options.json)
+        && matches!(command, Command::Peers { .. } | Command::Peer { .. });
+    let request = management_request(&client, &command, network_update, names, ips)?;
     let response = if let Some(name) = output::legacy_name(&command) {
         let read_only = request.method() == Method::GET;
         let (status, body) = client.request_legacy(request).await;
@@ -329,7 +331,14 @@ fn management_request(
     command: &Command,
     network_update: Option<(&str, bool)>,
     names: bool,
+    ips: bool,
 ) -> Result<Request<Full<Bytes>>, Box<dyn Error>> {
+    let peer_query = match (names, ips) {
+        (true, true) => "?names=true&ips=true",
+        (true, false) => "?names=true",
+        (false, true) => "?ips=true",
+        (false, false) => "",
+    };
     let (method, endpoint) = match command {
         #[cfg(feature = "peer-display-names")]
         Command::Name { .. } | Command::PeerAlias { .. } => unreachable!(),
@@ -340,14 +349,9 @@ fn management_request(
         | Command::ProbeMoon { .. }
         | Command::Migrate(_)
         | Command::Service(_) => unreachable!(),
-        Command::ListPeers | Command::Peers { .. } => (
-            Method::GET,
-            if names { "/peer?names=true" } else { "/peer" }.into(),
-        ),
-        Command::Peer { id } => (
-            Method::GET,
-            format!("/peer/{id}{}", if names { "?names=true" } else { "" }),
-        ),
+        Command::ListPeers => (Method::GET, "/peer".into()),
+        Command::Peers { .. } => (Method::GET, format!("/peer{peer_query}")),
+        Command::Peer { id } => (Method::GET, format!("/peer/{id}{peer_query}")),
         Command::Bond(BondCommand::List) | Command::ListBonds => (Method::GET, "/peer".into()),
         Command::Bond(BondCommand::Show { id }) => (Method::GET, format!("/bond/show/{id}")),
         Command::Bond(BondCommand::Rotate { id }) => (Method::POST, format!("/bond/rotate/{id}")),

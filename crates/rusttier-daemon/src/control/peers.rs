@@ -3,9 +3,7 @@
 use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(feature = "peer-display-names")]
-use axum::extract::Query;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -26,87 +24,81 @@ pub(super) fn routes() -> Router<Control> {
         )
 }
 
-#[cfg(feature = "peer-display-names")]
 #[derive(serde::Deserialize)]
-struct NameQuery {
+struct PeerQuery {
+    #[cfg(feature = "peer-display-names")]
     #[serde(default)]
     names: bool,
+    #[serde(default)]
+    ips: bool,
 }
 
-async fn peers(
-    State(control): State<Control>,
-    #[cfg(feature = "peer-display-names")] Query(query): Query<NameQuery>,
-) -> Result {
+async fn peers(State(control): State<Control>, Query(query): Query<PeerQuery>) -> Result {
     let peers = control.node.peers().await.map_err(node_error)?;
-    let tunneled = control.transport.relay_active();
-    #[cfg(feature = "peer-display-names")]
-    if query.names {
-        let names = control
-            .node
-            .peer_display_names(peers.iter().map(|peer| peer.id).collect())
-            .await
-            .map_err(node_error)?;
-        return Ok(Json(Value::Array(
-            peers
-                .into_iter()
-                .map(|peer| {
-                    let name = names.get(&peer.id.as_u64());
-                    named_peer_json(peer, tunneled, name)
-                })
-                .collect(),
-        )));
-    }
     Ok(Json(Value::Array(
-        peers
-            .into_iter()
-            .map(|peer| peer_json(peer, tunneled))
-            .collect(),
+        peer_views(&control, peers, query).await?,
     )))
 }
 
 async fn peer(
     State(control): State<Control>,
     Path(id): Path<String>,
-    #[cfg(feature = "peer-display-names")] Query(query): Query<NameQuery>,
+    Query(query): Query<PeerQuery>,
 ) -> Result {
-    let peer = peer_status(&control.node, &id).await?;
-    #[cfg(feature = "peer-display-names")]
-    if query.names
-        && let Some(peer) = peer
-    {
-        let names = control
-            .node
-            .peer_display_names(vec![peer.id])
-            .await
-            .map_err(node_error)?;
-        let name = names.get(&peer.id.as_u64());
-        return Ok(Json(named_peer_json(
-            peer,
-            control.transport.relay_active(),
-            name,
-        )));
-    }
-    Ok(Json(
-        peer.map(|peer| peer_json(peer, control.transport.relay_active()))
-            .unwrap_or_else(|| json!({})),
-    ))
+    let Some(peer) = peer_status(&control.node, &id).await? else {
+        return Ok(Json(json!({})));
+    };
+    let values = peer_views(&control, vec![peer], query).await?;
+    Ok(Json(values.into_iter().next().unwrap_or_else(|| json!({}))))
 }
 
-#[cfg(feature = "peer-display-names")]
-fn named_peer_json(
-    peer: PeerInfo,
-    tunneled: bool,
-    name: Option<&rusttier::DisplayedPeerName>,
-) -> Value {
-    let mut value = peer_json(peer, tunneled);
-    if let Some(name) = name {
-        value["displayName"] = json!(name.name);
-        value["displayNameSource"] = json!(match name.source {
-            rusttier::PeerNameSource::LocalAlias => "localAlias",
-            rusttier::PeerNameSource::PeerReported => "peerReported",
-        });
-    }
-    value
+async fn peer_views(
+    control: &Control,
+    peers: Vec<PeerInfo>,
+    query: PeerQuery,
+) -> std::result::Result<Vec<Value>, ApiError> {
+    let tunneled = control.transport.relay_active();
+    #[cfg(feature = "peer-display-names")]
+    let names = if query.names {
+        control
+            .node
+            .peer_display_names(peers.iter().map(|peer| peer.id).collect())
+            .await
+            .map_err(node_error)?
+    } else {
+        Default::default()
+    };
+    let addresses = if query.ips {
+        control
+            .node
+            .peer_network_ips(peers.iter().map(|peer| peer.id.as_u64()).collect())
+            .await
+            .map_err(node_error)?
+    } else {
+        Default::default()
+    };
+
+    Ok(peers
+        .into_iter()
+        .map(|peer| {
+            let id = peer.id.as_u64();
+            let mut value = peer_json(peer, tunneled);
+            #[cfg(feature = "peer-display-names")]
+            if let Some(name) = names.get(&id) {
+                value["displayName"] = json!(name.name);
+                value["displayNameSource"] = json!(match name.source {
+                    rusttier::PeerNameSource::LocalAlias => "localAlias",
+                    rusttier::PeerNameSource::PeerReported => "peerReported",
+                });
+            }
+            if query.ips {
+                value["networkIps"] = json!(addresses.get(&id).into_iter().flatten().map(|entry| {
+                json!({"networkId": format!("{:016x}", entry.network_id), "address": entry.address})
+            }).collect::<Vec<_>>());
+            }
+            value
+        })
+        .collect())
 }
 
 async fn peer_status(

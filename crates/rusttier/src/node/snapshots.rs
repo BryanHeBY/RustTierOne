@@ -1,5 +1,6 @@
 //! Copy native status, topology, network, and peer snapshots into owned Rust values.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
@@ -7,7 +8,7 @@ use std::slice;
 
 use rusttier_sys as ffi;
 
-use crate::{NetworkConfig, PeerInfo, StateStore, net};
+use crate::{NetworkConfig, PeerInfo, PeerNetworkIp, StateStore, net};
 
 use super::{Error, Node, NodeId, NodeStatus, TopologyStatus};
 
@@ -126,6 +127,56 @@ impl<S: StateStore> Node<S> {
             ffi::ZT_RESULT_OK_IGNORED => Ok(None),
             code => Err(Error::Core(code)),
         }
+    }
+
+    /// Read IP ownership claims already received from the requested peers.
+    ///
+    /// This snapshot contains addresses from valid controller credentials on
+    /// authorized networks. An absent entry means no applicable claim is known.
+    pub fn peer_network_ips(
+        &self,
+        peers: &[u64],
+    ) -> Result<BTreeMap<u64, Vec<PeerNetworkIp>>, Error> {
+        let mut output = BTreeMap::<u64, Vec<PeerNetworkIp>>::new();
+        // SAFETY: The input array and output map remain live for the synchronous query.
+        let result = unsafe {
+            ffi::ZT_RustTier_queryPeerIps(
+                self.raw.as_ptr(),
+                peers.as_ptr(),
+                peers.len(),
+                ptr::from_mut(&mut output).cast(),
+                Some(copy_peer_ip),
+            )
+        };
+        if result != ffi::ZT_RESULT_OK {
+            return Err(Error::Core(result));
+        }
+        for addresses in output.values_mut() {
+            addresses.sort_unstable();
+            addresses.dedup();
+        }
+        Ok(output)
+    }
+}
+
+unsafe extern "C" fn copy_peer_ip(
+    user: *mut c_void,
+    peer: u64,
+    network: u64,
+    address: *const ffi::sockaddr_storage,
+) {
+    // SAFETY: The query supplies an exclusive output and a live address for this callback.
+    let (output, address) = unsafe {
+        (
+            &mut *user.cast::<BTreeMap<u64, Vec<PeerNetworkIp>>>(),
+            &*address,
+        )
+    };
+    if let Some(address) = net::from_native(address) {
+        output.entry(peer).or_default().push(PeerNetworkIp {
+            address: address.ip(),
+            network_id: network,
+        });
     }
 }
 

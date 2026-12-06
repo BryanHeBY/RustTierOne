@@ -90,6 +90,7 @@ class Node : public NetworkController::Sender {
 	bool peer(uint64_t address, ZT_Peer* output) const;
 	ZT_VirtualNetworkConfig* networkConfig(uint64_t nwid) const;
 	ZT_VirtualNetworkList* networks() const;
+	void visitPeerIps(const uint64_t* peers, size_t count, void* user, ZT_RustTier_PeerIpFunction visitor) const;
 	void freeQueryResult(void* qr);
 	int addLocalInterfaceAddress(const struct sockaddr_storage* addr);
 	void clearLocalInterfaceAddresses();

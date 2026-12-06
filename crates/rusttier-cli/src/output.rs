@@ -292,6 +292,35 @@ mod tests {
         assert!(text.contains("NOTE: Currently tunneling through a TCP relay."));
     }
 
+    #[test]
+    fn peers_lists_both_address_families_and_their_network_ids() {
+        let peers = json!([{
+            "address": "123456789a",
+            "networkIps": [
+                {"address":"10.42.0.8", "networkId":"123456789abc0001"},
+                {"address":"fd42::8", "networkId":"123456789abc0001"},
+                {"address":"10.42.0.8", "networkId":"123456789abc0002"},
+            ],
+        }]);
+        let mut output = Vec::new();
+        print_response(
+            &mut output,
+            Command::Peers {
+                #[cfg(feature = "peer-display-names")]
+                names: false,
+                #[cfg(feature = "peer-display-names")]
+                no_names: false,
+            },
+            false,
+            &peers,
+        )
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(
+            "10.42.0.8@123456789abc0001, fd42::8@123456789abc0001, 10.42.0.8@123456789abc0002"
+        ));
+    }
+
     #[cfg(feature = "peer-display-names")]
     #[test]
     fn peer_name_modes_keep_both_ids_when_names_match() {

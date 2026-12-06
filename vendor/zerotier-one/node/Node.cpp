@@ -603,6 +603,22 @@ void Node::status(ZT_NodeStatus* status) const
 	status->online = _online ? 1 : 0;
 }
 
+void Node::visitPeerIps(const uint64_t* peers, size_t count, void* user, ZT_RustTier_PeerIpFunction visitor) const
+{
+	const auto networks = allNetworks();
+	for (size_t index = 0; index < count; ++index) {
+		if (! peers[index] || peers[index] > 0xffffffffffULL) {
+			continue;
+		}
+		const auto peer = RR->topology->getPeerNoCache(Address(peers[index]));
+		if (peer) {
+			for (const auto& network : networks) {
+				network->visitPeerIps(*peer, user, visitor);
+			}
+		}
+	}
+}
+
 ZT_PeerList* Node::peers() const
 {
 	std::vector<std::pair<Address, SharedPtr<Peer> > > peers(RR->topology->allPeers());
@@ -1673,6 +1689,23 @@ enum ZT_ResultCode ZT_RustTier_queryPeer(ZT_Node* node, uint64_t address, ZT_Pee
 	}
 	try {
 		return reinterpret_cast<ZeroTier::Node*>(node)->peer(address, output) ? ZT_RESULT_OK : ZT_RESULT_OK_IGNORED;
+	}
+	catch (const std::bad_alloc&) {
+		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;
+	}
+	catch (...) {
+		return ZT_RESULT_FATAL_ERROR_INTERNAL;
+	}
+}
+
+enum ZT_ResultCode ZT_RustTier_queryPeerIps(ZT_Node* node, const uint64_t* peers, size_t count, void* user, ZT_RustTier_PeerIpFunction visitor)
+{
+	if (! node || (count && ! peers) || ! visitor) {
+		return ZT_RESULT_ERROR_BAD_PARAMETER;
+	}
+	try {
+		reinterpret_cast<ZeroTier::Node*>(node)->visitPeerIps(peers, count, user, visitor);
+		return ZT_RESULT_OK;
 	}
 	catch (const std::bad_alloc&) {
 		return ZT_RESULT_FATAL_ERROR_OUT_OF_MEMORY;

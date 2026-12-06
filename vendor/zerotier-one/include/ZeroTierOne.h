@@ -2227,6 +2227,11 @@ ZT_SDK_API ZT_PeerList* ZT_Node_peers(ZT_Node* node);
 /** Copy one in-memory peer. Returns OK_IGNORED with no match. */
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryPeer(ZT_Node* node, uint64_t address, ZT_Peer* output);
 
+/** Visit controller-certified IP addresses on locally authorized networks.
+ * The callback runs under the network lock and must not reenter the node. */
+typedef void (*ZT_RustTier_PeerIpFunction)(void* user, uint64_t peer, uint64_t network, const struct sockaddr_storage* address);
+ZT_SDK_API enum ZT_ResultCode ZT_RustTier_queryPeerIps(ZT_Node* node, const uint64_t* peers, size_t count, void* user, ZT_RustTier_PeerIpFunction visitor);
+
 /**
  * Get the status of a virtual network
  *

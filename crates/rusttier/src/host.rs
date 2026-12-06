@@ -10,7 +10,7 @@ use crate::{NodeId, SocketInfo};
 
 pub use snapshot::{
     AddressPrefix, ManagedDns, ManagedRoute, MulticastSubscription, NetworkConfig, NetworkSso,
-    NetworkStatus, OidcChallenge, PeerInfo, PeerPath, PeerRole,
+    NetworkStatus, OidcChallenge, PeerInfo, PeerNetworkIp, PeerPath, PeerRole,
 };
 
 pub(crate) fn decode_mac(value: u64) -> [u8; 6] {
