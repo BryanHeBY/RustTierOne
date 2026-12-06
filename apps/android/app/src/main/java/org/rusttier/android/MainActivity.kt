@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -296,20 +295,25 @@ private val navigationTabs = listOf(
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun AppTabs(selected: Int, selectTab: (Int) -> Unit, inNetworkDetails: Boolean, backToNetworks: (() -> Unit)?) {
+    val leadingIcon = painterResource(if (inNetworkDetails) R.drawable.ic_back_networks else R.drawable.ic_network_home)
+    val leadingSlot = Modifier.size(48.dp)
+    val leadingTint = MaterialTheme.colorScheme.primary
     Row(
         Modifier.fillMaxWidth().background(TabRowDefaults.primaryContainerColor),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (backToNetworks != null) {
-            IconButton(onClick = backToNetworks, modifier = Modifier.size(48.dp)) {
+            IconButton(onClick = backToNetworks, modifier = leadingSlot) {
                 Icon(
-                    painterResource(if (inNetworkDetails) R.drawable.ic_back_networks else R.drawable.ic_network_home),
+                    leadingIcon,
                     contentDescription = stringResource(if (inNetworkDetails) R.string.back_networks else R.string.network_home),
-                    tint = MaterialTheme.colorScheme.primary,
+                    tint = leadingTint,
                 )
             }
         } else {
-            Spacer(Modifier.size(48.dp))
+            Box(leadingSlot, contentAlignment = Alignment.Center) {
+                Icon(leadingIcon, contentDescription = null, tint = leadingTint)
+            }
         }
         BoxWithConstraints(Modifier.weight(1f)) {
             val configuration = LocalConfiguration.current
