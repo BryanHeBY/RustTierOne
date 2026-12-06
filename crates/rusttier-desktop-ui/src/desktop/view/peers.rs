@@ -12,9 +12,10 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_i18n::Language;
+use rusttier_management_client::peer_speed_test::PeerSpeedTestSupport;
 
 use super::{DesktopView, status_badge};
-use crate::management::Peer;
+use crate::management::{Peer, SpeedSupportState};
 use crate::strings::localized;
 
 const COLUMNS: [PeerColumn; 6] = [
@@ -326,7 +327,7 @@ impl PeerTable {
             let id = peer.address.clone();
             let current = view.upgrade().and_then(|view| view.read(cx).snapshot());
             let names = current.and_then(|snapshot| snapshot.peer_names.as_ref());
-            let speed_available = peer.role != "PLANET"
+            let speed_enabled = peer.role != "PLANET"
                 && current.is_some_and(|snapshot| {
                     snapshot.peer_speed_test
                         && snapshot
@@ -334,8 +335,36 @@ impl PeerTable {
                             .iter()
                             .any(super::speed_test::authorized_for_speed_test)
                 });
+            let support = view
+                .upgrade()
+                .and_then(|view| view.read(cx).speed_support_state(&id));
+            let speed_available = speed_enabled
+                && matches!(
+                    support,
+                    Some(SpeedSupportState::Complete(
+                        PeerSpeedTestSupport::Confirmed { .. }
+                    ))
+                );
+            let checking = matches!(support, Some(SpeedSupportState::Checking(_)));
+            let support_hint = match support {
+                Some(SpeedSupportState::Checking(_)) => local("Checking support…", "正在确认支持…"),
+                Some(SpeedSupportState::Complete(
+                    PeerSpeedTestSupport::Unauthorized
+                    | PeerSpeedTestSupport::SharedNetworkRequired,
+                )) => local(
+                    "A shared authorized network is required",
+                    "需要双方已获授权的共享网络",
+                ),
+                Some(SpeedSupportState::Complete(PeerSpeedTestSupport::Confirmed { .. })) => local(
+                    "Measure the current path to this peer",
+                    "测量到该对端的当前路径",
+                ),
+                _ => local("Peer support unconfirmed", "对端支持尚未确认"),
+            };
             let peer_to_test = peer.clone();
             let speed_view = view.clone();
+            let retry_view = view.clone();
+            let retry_id = id.clone();
             let alias_label = if names.is_some_and(|names| names.peer_aliases.contains_key(&id)) {
                 local("Edit local alias", "编辑本地别名")
             } else {
@@ -369,17 +398,34 @@ impl PeerTable {
                         .icon(Icon::default().path("icons/gauge.svg"))
                         .label(local("Deep speed test", "深度测速"))
                         .disabled(!speed_available)
-                        .tooltip(local(
-                            "The test checks peer support, then measures its current path",
-                            "测试会先确认对端支持，再测量当前路径",
-                        ))
+                        .tooltip(support_hint)
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             let _ = speed_view.update(cx, |view, cx| {
                                 view.open_peer_speed_test(peer_to_test.clone(), window, cx);
                             });
                         }),
-                );
+                )
+                .when(speed_enabled && !speed_available, |row| {
+                    row.child(
+                        Button::new("check-peer-speed-support")
+                            .small()
+                            .outline()
+                            .label(if checking {
+                                local("Checking support…", "正在确认支持…")
+                            } else {
+                                local("Unconfirmed · Retry", "尚未确认 · 重试")
+                            })
+                            .disabled(checking)
+                            .tooltip(support_hint)
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = retry_view.update(cx, |view, cx| {
+                                    view.check_speed_support(vec![retry_id.clone()], true, cx)
+                                });
+                            }),
+                    )
+                });
         }
         let Some(path) = peer.paths.get(index - 1) else {
             return row
@@ -639,6 +685,16 @@ fn direct(peer: &Peer) -> bool {
 impl DesktopView {
     fn toggle_peer(&mut self, id: &str, cx: &mut Context<Self>) {
         self.selected_peer = (self.selected_peer.as_deref() != Some(id)).then(|| id.to_owned());
+        if self.selected_peer.is_some()
+            && self.snapshot().is_some_and(|snapshot| {
+                snapshot
+                    .peers
+                    .iter()
+                    .any(|peer| peer.address == id && peer.role != "PLANET")
+            })
+        {
+            self.check_speed_support(vec![id.to_owned()], false, cx);
+        }
         cx.notify();
     }
 

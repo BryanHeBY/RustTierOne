@@ -5267,6 +5267,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
 
         until("the responder to learn the initiator's certified addresses",
               known_requester)
+        support = rust.command("--json", "speed-test-support", stock_id, "--network", network)
+        if json.loads(support.stdout) != {"status": "confirmed", "moonEndpoint": True}:
+            raise RuntimeError(f"RustTier responder did not confirm both test modes: {support.stdout}")
         test_peer_speed(rust, stock_id, network)
         test_exact_moon_speed(args.rusttier_idtool, rust, stock, stock_id, network, stock_address)
         rust.command("disable", network)
@@ -5283,6 +5286,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         print("Both RustTier nodes completed bounded send and receive tests and rejected a paused network", flush=True)
         return
     if args.peer_network_ips_only:
+        support = rust.command("--json", "speed-test-support", stock_id, "--network", network, check=False)
+        if support.returncode != 1 or json.loads(support.stdout) != {"status": "unconfirmed"}:
+            raise RuntimeError(f"stock ZeroTier incorrectly confirmed RustTier speed support: {support.stdout}")
         rust.command("disable", network)
         if known_peer_ips():
             raise RuntimeError("the peer view kept addresses from a paused network")

@@ -22,7 +22,9 @@ use super::{
     speed_test::{SpeedTestChoice, authorized_for_speed_test},
     status_badge,
 };
-use crate::management::{Action, MoonEntry, MoonProbeState, SpeedTestDestination};
+use crate::management::{
+    Action, MoonEntry, MoonProbeState, SpeedSupportState, SpeedTestDestination,
+};
 use crate::strings::localized;
 
 pub(super) struct MoonForm {
@@ -98,6 +100,16 @@ fn root_endpoints(moon: &MoonEntry, root: &crate::management::MoonRoot) -> BTree
                 .flatten()
                 .cloned(),
         )
+        .collect()
+}
+
+fn moon_speed_roots(moon: &MoonEntry) -> Vec<String> {
+    moon.roots
+        .iter()
+        .filter_map(|root| {
+            let id = root.identity.split(':').next()?;
+            (valid_hex(id, &[10]) && !root_endpoints(moon, root).is_empty()).then(|| id.to_owned())
+        })
         .collect()
 }
 
@@ -221,6 +233,8 @@ impl DesktopView {
         let theme = cx.theme();
         let id = moon.id.clone();
         let expanded = self.moon.expanded.as_ref() == Some(&id);
+        let speed_roots = moon_speed_roots(moon);
+        let expand_roots = speed_roots.clone();
         let title = if moon.name.is_empty() {
             id.clone()
         } else {
@@ -267,6 +281,9 @@ impl DesktopView {
                                     .label(title)
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.moon.expanded = (!expanded).then(|| id.clone());
+                                        if !expanded {
+                                            view.check_speed_support(expand_roots.clone(), false, cx);
+                                        }
                                         cx.notify();
                                     })),
                             )
@@ -307,10 +324,13 @@ impl DesktopView {
                                 .roots
                                 .iter()
                                 .any(|root| !root_endpoints(moon, root).is_empty());
-                            let speed_available = self.snapshot().is_some_and(|snapshot| {
+                            let speed_enabled = self.snapshot().is_some_and(|snapshot| {
                                 snapshot.moon_speed_test
                                     && snapshot.networks.iter().any(authorized_for_speed_test)
                             });
+                            let unconfirmed: Vec<_> = speed_roots.iter().filter(|root| !self.supports_speed_test(root, true)).cloned().collect();
+                            let speed_available = speed_enabled && unconfirmed.len() < speed_roots.len();
+                            let checking = unconfirmed.iter().any(|root| matches!(self.speed_support_state(root), Some(SpeedSupportState::Checking(_))));
                             detail.child(
                                 div()
                                     .flex()
@@ -347,7 +367,17 @@ impl DesktopView {
                                             .on_click(cx.listener(move |view, _, window, cx| {
                                                 view.open_moon_speed_picker(&choice, window, cx);
                                             })),
-                                    ),
+                                    )
+                                    .when(speed_enabled && !unconfirmed.is_empty(), |row| {
+                                        row.child(Button::new(format!("check-moon-speed-{}", moon.id))
+                                            .small().outline()
+                                            .label(if checking { self.local("Checking support…", "正在确认支持…") } else { self.local("Unconfirmed · Retry", "尚未确认 · 重试") })
+                                            .disabled(checking)
+                                            .tooltip(self.local("Check which Moon roots support exact endpoint speed tests", "确认哪些 Moon 根节点支持指定端点测速"))
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.check_speed_support(unconfirmed.clone(), true, cx);
+                                            })))
+                                    }),
                             )
                         })
                         .when(moon.endpoint_preference_supported, |detail| {
@@ -419,6 +449,10 @@ impl DesktopView {
         let entries: Vec<_> = moon
             .roots
             .iter()
+            .filter(|root| {
+                let id = root.identity.split(':').next().unwrap_or(&root.identity);
+                self.supports_speed_test(id, true)
+            })
             .flat_map(|root| {
                 let id = root.identity.split(':').next().unwrap_or(&root.identity);
                 root_endpoints(moon, root)
@@ -643,6 +677,7 @@ impl DesktopView {
         }
         if more > 0 {
             let id = moon.id.clone();
+            let roots = moon_speed_roots(moon);
             labels = labels.child(
                 Button::new(format!("moon-{id}-more"))
                     .small()
@@ -650,6 +685,7 @@ impl DesktopView {
                     .label(format!("+{more}"))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.moon.expanded = Some(id.clone());
+                        view.check_speed_support(roots.clone(), false, cx);
                         cx.notify();
                     })),
             );

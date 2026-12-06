@@ -73,7 +73,9 @@ async fn speed_test(
         ));
     }
     let (root, endpoint) = choice;
-    let Some(network) = network_for_test(&control.node, root, &request.options).await? else {
+    let Some(network) =
+        network_for_test(&control.node, root, request.options.network_id.as_deref()).await?
+    else {
         return Ok(Json(json!(PeerSpeedTestReply::SharedNetworkRequired)));
     };
     let label = endpoint.to_string();

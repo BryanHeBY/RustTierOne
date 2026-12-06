@@ -134,6 +134,10 @@ async fn control_authenticates_and_manages_native_membership() {
             cfg!(feature = "peer-speed-test"),
         ),
         (
+            "/peer/123456789a/speed-test/support",
+            cfg!(feature = "peer-speed-test"),
+        ),
+        (
             "/moon/000000123456789a/speed-test",
             cfg!(all(feature = "moon-endpoints", feature = "peer-speed-test")),
         ),
@@ -155,6 +159,21 @@ async fn control_authenticates_and_manages_native_membership() {
             Some(json!({"outcome": "shared-network-required"}))
         )
     );
+    #[cfg(feature = "peer-speed-test")]
+    {
+        let path = "/peer/123456789a/speed-test/support";
+        assert_eq!(
+            call(&app, "POST", path, "{}").await,
+            (
+                StatusCode::OK,
+                Some(json!({"status": "shared-network-required"}))
+            )
+        );
+        assert_eq!(
+            call(&app, "POST", path, r#"{"networkId":"123456789a000001"}"#).await,
+            (StatusCode::OK, Some(json!({"status": "unauthorized"})))
+        );
+    }
     assert_eq!(
         call(&app, "GET", "/config/peer-names", "").await.0,
         if cfg!(feature = "peer-display-names") {

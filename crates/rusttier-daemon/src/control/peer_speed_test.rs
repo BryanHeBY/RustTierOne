@@ -5,21 +5,27 @@ use axum::routing::post;
 use axum::{Json, Router};
 use rusttier::{
     NodeHandle, PeerSpeedTestDirection, PeerSpeedTestError, PeerSpeedTestOptions,
-    PeerSpeedTestResult,
+    PeerSpeedTestResult, PeerSpeedTestSupport as SdkSupport,
 };
 use rusttier_management_client::peer_speed_test::{
     MoonSpeedTestEndpoint, PeerSpeedTestReply, PeerSpeedTestReport, PeerSpeedTestRequest,
-    PeerSpeedTestTransfer,
+    PeerSpeedTestSupport, PeerSpeedTestTransfer,
 };
+use serde::Deserialize;
 use serde_json::json;
 
 use super::{Control, Result, hex_id, node_error};
 
 pub(super) fn routes() -> Router<Control> {
-    Router::new().route(
-        "/peer/{id}/speed-test",
-        post(test_speed).layer(DefaultBodyLimit::max(4096)),
-    )
+    Router::new()
+        .route(
+            "/peer/{id}/speed-test",
+            post(test_speed).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/peer/{id}/speed-test/support",
+            post(speed_test_support).layer(DefaultBodyLimit::max(4096)),
+        )
 }
 
 async fn test_speed(
@@ -28,7 +34,8 @@ async fn test_speed(
     Json(request): Json<PeerSpeedTestRequest>,
 ) -> Result {
     let id = hex_id(&id, 10)?;
-    let Some(network) = network_for_test(&control.node, id, &request).await? else {
+    let Some(network) = network_for_test(&control.node, id, request.network_id.as_deref()).await?
+    else {
         return Ok(Json(json!(PeerSpeedTestReply::SharedNetworkRequired)));
     };
     let result = control
@@ -38,12 +45,48 @@ async fn test_speed(
     reply(result, None)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SupportRequest {
+    network_id: Option<String>,
+}
+
+async fn speed_test_support(
+    State(control): State<Control>,
+    Path(id): Path<String>,
+    Json(request): Json<SupportRequest>,
+) -> Result {
+    let id = hex_id(&id, 10)?;
+    let Some(network) = network_for_test(&control.node, id, request.network_id.as_deref()).await?
+    else {
+        return Ok(Json(json!(PeerSpeedTestSupport::SharedNetworkRequired)));
+    };
+    let support = match control.node.peer_speed_test_support(id, network).await {
+        Ok(SdkSupport::Confirmed { moon_endpoint }) => {
+            PeerSpeedTestSupport::Confirmed { moon_endpoint }
+        }
+        Ok(SdkSupport::Unconfirmed)
+        | Err(
+            PeerSpeedTestError::Unavailable
+            | PeerSpeedTestError::Timeout
+            | PeerSpeedTestError::Cancelled,
+        ) => PeerSpeedTestSupport::Unconfirmed,
+        Err(PeerSpeedTestError::Unauthorized) => PeerSpeedTestSupport::Unauthorized,
+        Err(PeerSpeedTestError::Busy) => PeerSpeedTestSupport::Busy,
+        Err(PeerSpeedTestError::InvalidOptions) => {
+            return Err(axum::http::StatusCode::BAD_REQUEST.into());
+        }
+        Err(PeerSpeedTestError::Runtime(error)) => return Err(node_error(error).into()),
+    };
+    Ok(Json(json!(support)))
+}
+
 pub(super) async fn network_for_test(
     node: &NodeHandle,
     peer: u64,
-    request: &PeerSpeedTestRequest,
+    network: Option<&str>,
 ) -> std::result::Result<Option<u64>, axum::http::StatusCode> {
-    if let Some(network) = &request.network_id {
+    if let Some(network) = network {
         return hex_id(network, 16).map(Some);
     }
     let networks = node

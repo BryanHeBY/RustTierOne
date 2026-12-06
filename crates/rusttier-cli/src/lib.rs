@@ -264,6 +264,13 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         let reply = client.peer_speed_test(peer, &limits.request()).await?;
         return output::speed_test(reply, options.json || options.upstream_json);
     }
+    #[cfg(feature = "peer-speed-test")]
+    if let Command::SpeedTestSupport { peer, network } = &command {
+        let reply = client
+            .peer_speed_test_support(peer, network.as_deref())
+            .await?;
+        return output::speed_test_support(reply, options.json || options.upstream_json);
+    }
     #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
     if let Command::SpeedTestMoon {
         id,
@@ -410,7 +417,7 @@ fn management_request(
         #[cfg(feature = "network-probe")]
         Command::Probe { .. } => unreachable!(),
         #[cfg(feature = "peer-speed-test")]
-        Command::SpeedTest { .. } => unreachable!(),
+        Command::SpeedTest { .. } | Command::SpeedTestSupport { .. } => unreachable!(),
         #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
         Command::SpeedTestMoon { .. } => unreachable!(),
         Command::ApiPath(path) => (Method::GET, path.to_string()),

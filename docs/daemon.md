@@ -222,6 +222,10 @@ Run `rusttier-cli speed-test <peer-id> --network <network-id>` to measure the cu
 
 The test reports an authenticated round trip and the delivered application throughput and actual duration in each direction. Each direction defaults to two seconds, 512 KiB/s and 1 MiB. Adjust the independent limits with `--duration-ms`, `--max-bytes-per-second` and `--max-bytes-per-direction`. Use `--json` or authenticated `POST /peer/{id}/speed-test` for structured results. The request fields are `networkId`, `durationMs`, `maxBytesPerSecond`, and `maxBytesPerDirection`. The response includes an `outcome` and a `report` when both directions complete. The responder starts enabled in builds with `peer-speed-test` and requires shared-network credentials before it sends any test traffic.
 
+Use `rusttier-cli speed-test-support <peer-id> --network <network-id>` to check the peer before sending a test. The check exchanges fixed-size control messages and reports whether the peer supports current-path tests and exact Moon endpoint tests. An unanswered check reports unconfirmed. The management API exposes the same check through `POST /peer/{id}/speed-test/support` with an optional `networkId`.
+
+The desktop checks support when you first expand a peer or Moon. Deep speed test stays disabled until the peer confirms support. Use **Retry** on an unconfirmed row to check again.
+
 `rusttier-cli -v` and `rusttier-one -v` print the pinned ZeroTier One version without connecting to a daemon or opening a state directory. `--version` and `-V` report the RustTier package version.
 
 `GET /network` and `GET /network/<id>` include the current `multicastSubscriptions` array. Each entry reports a `mac` and numeric `adi`. For IPv4 ARP groups, the ADI distinguishes subscriptions that share the broadcast MAC. Embedded hosts can read the same snapshot through `NetworkConfig::multicast_subscriptions`.

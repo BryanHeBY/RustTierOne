@@ -107,7 +107,45 @@ pub enum PeerSpeedTestReply {
     InvalidOptions,
 }
 
+/// The result of a lightweight, authenticated peer capability exchange.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum PeerSpeedTestSupport {
+    /// The peer confirmed that it can respond to a speed test.
+    Confirmed {
+        /// The peer also supports exact physical Moon endpoint tests.
+        #[serde(rename = "moonEndpoint")]
+        moon_endpoint: bool,
+    },
+    /// The peer did not confirm support before the request deadline.
+    Unconfirmed,
+    /// The daemon could not infer a locally certified shared network.
+    SharedNetworkRequired,
+    /// The local node could not verify shared-network authorization.
+    Unauthorized,
+    /// All capability check slots are in use.
+    Busy,
+}
+
 impl ManagementClient {
+    /// Check a peer's advertised support without sending measurement traffic.
+    pub async fn peer_speed_test_support(
+        &self,
+        peer: &str,
+        network: Option<&str>,
+    ) -> Result<PeerSpeedTestSupport, Box<dyn Error>> {
+        if peer.len() != 10 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("invalid peer ID".into());
+        }
+        let path = format!("/peer/{peer}/speed-test/support");
+        let body = Bytes::from(serde_json::to_vec(
+            &serde_json::json!({"networkId": network}),
+        )?);
+        let request = self.request(Method::POST, &path, Some(body))?;
+        let result = self.request_success(request).await?;
+        Ok(serde_json::from_slice(&result)?)
+    }
+
     /// Test the currently selected route to a peer using a shared authorized network.
     pub async fn peer_speed_test(
         &self,

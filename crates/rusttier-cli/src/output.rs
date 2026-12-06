@@ -65,6 +65,42 @@ pub(super) fn speed_test(
     })
 }
 
+#[cfg(feature = "peer-speed-test")]
+pub(super) fn speed_test_support(
+    reply: rusttier_management_client::peer_speed_test::PeerSpeedTestSupport,
+    json: bool,
+) -> Result<std::process::ExitCode, Box<dyn Error>> {
+    use rusttier_management_client::peer_speed_test::PeerSpeedTestSupport as Support;
+    use std::process::ExitCode;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reply)?);
+    } else {
+        println!(
+            "{}",
+            match reply {
+                Support::Confirmed {
+                    moon_endpoint: true,
+                } => "Confirmed support for peer path and specific Moon endpoint speed tests.",
+                Support::Confirmed {
+                    moon_endpoint: false,
+                } => "Confirmed support for peer path speed tests.",
+                Support::Unconfirmed => "The peer's speed test support is unconfirmed.",
+                Support::SharedNetworkRequired =>
+                    "Specify a shared authorized network with --network.",
+                Support::Unauthorized =>
+                    "Both peers need verified address credentials for the shared network.",
+                Support::Busy => "The support check is busy.",
+            }
+        );
+    }
+    Ok(if matches!(reply, Support::Confirmed { .. }) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 pub(super) fn legacy_name(command: &Command) -> Option<&str> {
     match command {
         Command::ApiPath(path) => Some(path.as_str()),
@@ -233,7 +269,7 @@ fn print_response(
         #[cfg(feature = "network-probe")]
         Command::Probe { .. } => unreachable!(),
         #[cfg(feature = "peer-speed-test")]
-        Command::SpeedTest { .. } => unreachable!(),
+        Command::SpeedTest { .. } | Command::SpeedTestSupport { .. } => unreachable!(),
         #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
         Command::SpeedTestMoon { .. } => unreachable!(),
         Command::ApiPath(_)

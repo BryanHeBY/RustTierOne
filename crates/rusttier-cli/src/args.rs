@@ -85,6 +85,15 @@ pub(super) enum Command {
         #[command(flatten)]
         limits: SpeedTestLimits,
     },
+    /// Check whether an authorized peer responds to deep speed test requests.
+    #[cfg(feature = "peer-speed-test")]
+    SpeedTestSupport {
+        #[arg(value_parser = hex_id::<10>)]
+        peer: String,
+        /// Shared authorized network. Defaults to a network known from the peer's credentials.
+        #[arg(long, value_parser = hex_id::<16>)]
+        network: Option<String>,
+    },
     /// Measure one configured Moon endpoint over its exact physical path.
     #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
     SpeedTestMoon {
@@ -509,6 +518,10 @@ mod tests {
             (vec!["name"], cfg!(feature = "peer-display-names")),
             (
                 vec!["speed-test", "123456789a"],
+                cfg!(feature = "peer-speed-test"),
+            ),
+            (
+                vec!["speed-test-support", "123456789a"],
                 cfg!(feature = "peer-speed-test"),
             ),
             (

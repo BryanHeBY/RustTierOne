@@ -8,11 +8,13 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_management_client::peer_speed_test::{
-    PeerSpeedTestReply, PeerSpeedTestRequest, PeerSpeedTestTransfer,
+    PeerSpeedTestReply, PeerSpeedTestRequest, PeerSpeedTestSupport, PeerSpeedTestTransfer,
 };
 
 use super::DesktopView;
-use crate::management::{Action, Network, Peer, PeerSpeedTestState, SpeedTestDestination};
+use crate::management::{
+    Action, Network, Peer, PeerSpeedTestState, SpeedSupportState, SpeedTestDestination,
+};
 
 const RATE_LIMIT: u32 = 524_288;
 const DURATIONS: [u32; 3] = [2, 5, 10];
@@ -34,6 +36,45 @@ pub(super) struct SpeedTestChoice {
 }
 
 impl DesktopView {
+    pub(super) fn speed_support_state(&self, peer: &str) -> Option<SpeedSupportState> {
+        self.data.speed_support.get(peer).copied()
+    }
+
+    pub(super) fn supports_speed_test(&self, peer: &str, exact: bool) -> bool {
+        matches!(self.speed_support_state(peer), Some(SpeedSupportState::Complete(PeerSpeedTestSupport::Confirmed { moon_endpoint })) if !exact || moon_endpoint)
+    }
+
+    pub(super) fn check_speed_support(
+        &mut self,
+        mut peers: Vec<String>,
+        retry: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snapshot) = self.snapshot().filter(|snapshot| {
+            snapshot.peer_speed_test && snapshot.networks.iter().any(authorized_for_speed_test)
+        }) else {
+            return;
+        };
+        peers.retain(|peer| {
+            peer != &snapshot.status.address
+                && match self.speed_support_state(peer) {
+                    Some(SpeedSupportState::Checking(_)) => false,
+                    Some(SpeedSupportState::Complete(_)) => retry,
+                    None => true,
+                }
+        });
+        if !peers.is_empty() {
+            self.send(
+                Action::CheckSpeedSupport {
+                    node: snapshot.status.address.clone(),
+                    peers,
+                    retry,
+                },
+                cx,
+            );
+        }
+    }
+
     pub(super) fn open_peer_speed_test(
         &mut self,
         peer: Peer,
@@ -68,6 +109,9 @@ impl DesktopView {
         let Some(snapshot) = self.snapshot() else {
             return;
         };
+        if choices.is_empty() {
+            return;
+        }
         let moon = choices
             .first()
             .is_some_and(|choice| matches!(choice.destination, SpeedTestDestination::Moon { .. }));
@@ -101,6 +145,10 @@ impl DesktopView {
                 let current = selection.read(cx);
                 let busy = matches!(view.data.speed_test, Some((_, PeerSpeedTestState::Running)));
                 let target = current.endpoint.map(|index| &choices[index].destination);
+                let supported = target.is_some_and(|target| match target {
+                    SpeedTestDestination::Peer(peer) => view.supports_speed_test(peer, false),
+                    SpeedTestDestination::Moon { root, .. } => view.supports_speed_test(root, true),
+                });
                 let status = view
                     .data
                     .speed_test
@@ -296,7 +344,7 @@ impl DesktopView {
                             .primary()
                             .icon(Icon::default().path("icons/gauge.svg"))
                             .label(view.local("Start deep speed test", "开始深度测速"))
-                            .disabled(busy || target.is_none())
+                            .disabled(busy || !supported)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 if let Some(target) = &target {
                                     view.send(
