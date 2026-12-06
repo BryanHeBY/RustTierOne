@@ -14,6 +14,7 @@ internal class TunnelHost(
     private val service: RustTierVpnService,
     private val onStatus: (ConnectionState) -> Unit,
     private val onMoons: (String) -> Unit,
+    private val onMoonProbe: (String) -> Unit,
 ) {
     private val permitted = AtomicBoolean(true)
 
@@ -116,6 +117,10 @@ internal class TunnelHost(
 
     fun publishMoons(encoded: String) {
         if (permitted.get()) onMoons(encoded)
+    }
+
+    fun publishMoonProbe(encoded: String) {
+        if (permitted.get()) onMoonProbe(encoded)
     }
 }
 

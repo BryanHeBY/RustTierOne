@@ -4,11 +4,13 @@ package org.rusttier.android
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -100,9 +102,11 @@ internal fun MoonPeerList(
     val context = LocalContext.current
     val settings = remember { MoonSettings.get(context) }
     val entries by settings.view.collectAsState()
+    val probes by settings.probes.collectAsState()
     var showAdd by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var removing by rememberSaveable { mutableStateOf<String?>(null) }
+    var endpointMoon by rememberSaveable { mutableStateOf<String?>(null) }
     LazyColumn(
         modifier.fillMaxSize().padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -124,10 +128,6 @@ internal fun MoonPeerList(
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Column(Modifier.weight(1f)) {
-                            if (moon.name.isNotEmpty()) Text(moon.name, style = MaterialTheme.typography.titleSmall)
-                            Text(moon.id, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                        }
                         val status = when {
                             moon.error != null -> R.string.moon_failed
                             moon.queued && !sessionActive -> R.string.moon_wait_vpn
@@ -142,7 +142,33 @@ internal fun MoonPeerList(
                             !sessionActive -> StatusTone.Neutral
                             else -> StatusTone.Positive
                         }
-                        StatusBadge(stringResource(status), tone)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (moon.name.isNotEmpty()) Text(moon.name, style = MaterialTheme.typography.titleSmall)
+                            Text(moon.id, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                            StatusBadge(stringResource(status), tone)
+                        }
+                        val endpoints = moon.roots.flatMap { it.endpoints }.distinct()
+                        if (endpoints.isNotEmpty()) {
+                            val probe = probes[moon.id].takeIf { sessionActive }
+                            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.clickable {
+                                    endpointMoon = moon.id
+                                    if (sessionActive && probe == null) settings.probe(moon.id)
+                                }) {
+                                endpoints.take(2).forEach { endpoint ->
+                                    val results = probe?.rows.orEmpty().filter { it.endpoint == endpoint }
+                                    val endpointTone = when {
+                                        results.any { it.outcome == "verified" } -> StatusTone.Positive
+                                        probe?.running == true || results.any { it.outcome == "unverified" } -> StatusTone.Warning
+                                        results.isNotEmpty() -> StatusTone.Negative
+                                        else -> StatusTone.Neutral
+                                    }
+                                    val label = endpoint.substringBefore("://").uppercase() + " " + endpoint.substringAfterLast(':')
+                                    StatusBadge("● $label", endpointTone)
+                                }
+                                if (endpoints.size > 2) Text("+${endpoints.size - 2}", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
                     }
                     if (selected == moon.id) {
                         moon.seed?.let { Text(stringResource(R.string.moon_seed_value, it)) }
@@ -170,6 +196,11 @@ internal fun MoonPeerList(
         selected = id
         showAdd = false
     }
+    val endpointEntry = entries.firstOrNull { it.id == endpointMoon }
+    if (endpointEntry != null) {
+        MoonEndpointsDialog(endpointEntry, probes[endpointEntry.id], sessionActive, probes.values.any(MoonProbeState::running),
+            dismiss = { endpointMoon = null }, refresh = { settings.probe(endpointEntry.id) })
+    }
     removing?.let { id ->
         AlertDialog(
             onDismissRequest = { removing = null },
@@ -183,6 +214,49 @@ internal fun MoonPeerList(
             dismissButton = { TextButton(onClick = { removing = null }) { Text(stringResource(android.R.string.cancel)) } },
         )
     }
+}
+
+@Composable
+private fun MoonEndpointsDialog(
+    moon: MoonEntry, probe: MoonProbeState?, sessionActive: Boolean, busy: Boolean,
+    dismiss: () -> Unit, refresh: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(stringResource(R.string.moon_endpoint_connectivity)) },
+        text = {
+            Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!sessionActive || probe?.unavailable == true) Text(stringResource(R.string.moon_probe_requires_vpn))
+                else if (probe?.running == true) Text(stringResource(R.string.moon_probe_running))
+                moon.roots.forEach { root ->
+                    Text(stringResource(R.string.moon_root, root.id), style = MaterialTheme.typography.labelMedium)
+                    root.endpoints.forEach { endpoint ->
+                        Text(endpoint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                        if (sessionActive) probe?.rows.orEmpty().filter { it.root == root.id && it.endpoint == endpoint }.forEach { row ->
+                            val label = when (row.outcome) {
+                                "verified" -> R.string.moon_probe_verified
+                                "unverified" -> R.string.moon_probe_unverified
+                                "refused" -> R.string.moon_probe_refused
+                                "timed-out" -> R.string.moon_probe_timeout
+                                "dns-failed" -> R.string.moon_probe_dns_failed
+                                else -> R.string.moon_probe_unavailable
+                            }
+                            val address = row.address?.let { "$it · " }.orEmpty()
+                            val latency = row.elapsedMs?.let { " · $it ms" }.orEmpty()
+                            Text(address + stringResource(label) + latency, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = refresh, enabled = sessionActive && !busy) {
+                Text(stringResource(R.string.moon_probe_test))
+            }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(android.R.string.cancel)) } },
+    )
 }
 
 @Composable
@@ -203,7 +277,7 @@ private fun AddMoon(
     var reading by remember { mutableStateOf(false) }
     val expected = defaultMoonId(seed)
     val selectedWorld = if (importing) fileId else if (world.isBlank()) expected else moonId(world)
-    val duplicate = selectedWorld != null && selectedWorld in existing
+    val duplicate = !importing && selectedWorld != null && selectedWorld in existing
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {

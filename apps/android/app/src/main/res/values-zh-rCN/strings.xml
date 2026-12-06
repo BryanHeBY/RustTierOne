@@ -70,6 +70,16 @@
     <string name="moon_name">显示名称（可选）</string>
     <string name="moon_enter_ids">输入入轨信息</string>
     <string name="moon_import_file">导入 .moon</string>
+    <string name="moon_endpoint_connectivity">Moon 端点连通性</string>
+    <string name="moon_probe_test">探测端点</string>
+    <string name="moon_probe_running">正在探测端点…</string>
+    <string name="moon_probe_requires_vpn">连接 VPN 后可探测 Moon 端点。</string>
+    <string name="moon_probe_verified">已验证 Moon</string>
+    <string name="moon_probe_unverified">TCP 已连接，Moon 未验证</string>
+    <string name="moon_probe_refused">连接被拒绝</string>
+    <string name="moon_probe_timeout">超时</string>
+    <string name="moon_probe_dns_failed">DNS 解析失败</string>
+    <string name="moon_probe_unavailable">路径不可用</string>
     <string name="moon_choose_file">选择已签名 .moon 文件</string>
     <string name="moon_invalid_file">这不是有效的 Moon 定义文件。</string>
     <string name="moon_duplicate">已添加此 Moon。</string>

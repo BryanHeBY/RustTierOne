@@ -70,6 +70,16 @@
     <string name="moon_name">Display name (optional)</string>
     <string name="moon_enter_ids">Enter IDs</string>
     <string name="moon_import_file">Import .moon</string>
+    <string name="moon_endpoint_connectivity">Moon endpoint connectivity</string>
+    <string name="moon_probe_test">Test endpoints</string>
+    <string name="moon_probe_running">Testing endpoints…</string>
+    <string name="moon_probe_requires_vpn">Connect the VPN to test Moon endpoints.</string>
+    <string name="moon_probe_verified">Moon verified</string>
+    <string name="moon_probe_unverified">TCP connected, Moon unverified</string>
+    <string name="moon_probe_refused">Connection refused</string>
+    <string name="moon_probe_timeout">Timed out</string>
+    <string name="moon_probe_dns_failed">DNS lookup failed</string>
+    <string name="moon_probe_unavailable">Path unavailable</string>
     <string name="moon_choose_file">Choose signed .moon file</string>
     <string name="moon_invalid_file">This file is not a valid Moon definition.</string>
     <string name="moon_duplicate">This Moon has already been added.</string>

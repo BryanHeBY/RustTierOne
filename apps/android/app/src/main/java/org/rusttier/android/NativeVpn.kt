@@ -16,5 +16,6 @@ internal object NativeVpn {
     external fun inspectMoon(definition: ByteArray): String?
     external fun updateProfiles(session: Long, profiles: String)
     external fun updateMoons(session: Long, edits: String)
+    external fun probeMoon(session: Long, world: String)
     external fun stop(session: Long)
 }

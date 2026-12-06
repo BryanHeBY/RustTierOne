@@ -85,6 +85,12 @@ class VpnLifecycleTest {
             withTimeout(15_000) {
                 moons.view.first { entries -> entries.any { it.id == world && !it.queued && it.waiting } }
             }
+            instrumentation.runOnMainSync { moons.probe(world) }
+            val pendingProbe = withTimeout(5_000) {
+                moons.probes.first { it[world]?.running == false }.getValue(world)
+            }
+            assertTrue(pendingProbe.unavailable)
+            assertTrue(pendingProbe.rows.isEmpty())
 
             val networksTab = context.getString(R.string.networks)
             val networksBounds = Rect().also { automation.waitForControl(networksTab, clickable = false).getBoundsInScreen(it) }
@@ -114,6 +120,7 @@ class VpnLifecycleTest {
             connectivity.waitForVpnAddresses(shared.addresses)
             assertTrue(moons.view.value.any { it.id == world && it.seed == seed })
             instrumentation.runOnMainSync { moons.remove(world) }
+            withTimeout(15_000) { moons.probes.first { world !in it } }
 
             automation.clickControl(firstSwitch)
             val remaining = withTimeout(15_000) {

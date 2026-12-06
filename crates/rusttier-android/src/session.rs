@@ -269,6 +269,7 @@ pub(super) struct Signals {
     pub(super) network_changes: watch::Receiver<()>,
     pub(super) peers: watch::Receiver<bool>,
     pub(super) moon_edits: watch::Receiver<String>,
+    pub(super) moon_probe: watch::Receiver<String>,
     pub(super) profiles: watch::Receiver<String>,
 }
 
@@ -278,6 +279,7 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
         mut network_changes,
         peers,
         moon_edits,
+        moon_probe,
         profiles,
     } = signals;
     if !*active.borrow() {
@@ -286,7 +288,8 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
     let first = Binding::open(1, |fd| host.protect(fd))?;
     let (binding, bindings) = watch::channel(first.clone());
     let store = DirectoryStateStore::open(home)?;
-    let runtime = NodeRuntime::start(store, Underlay(bindings), NodeOptions::default()).await?;
+    let (transport, moon_streams) = rusttier::MoonTcpTransport::new(Underlay(bindings));
+    let runtime = NodeRuntime::start(store, transport, NodeOptions::default()).await?;
     let node = runtime.handle();
     let result = async {
         publish_binding(&node, &first, Vec::new()).await?;
@@ -320,6 +323,7 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
             _ = node.wait_for_stop() => Ok(()),
             result = update_binding => result,
             () = super::moons::manage(&host, &node, moon_edits) => Ok(()),
+            () = super::moons::probe_requests(&host, &node, &moon_streams, moon_probe) => Ok(()),
             result = tunnel(&host, &node, profiles, peers) => result,
         }
     }

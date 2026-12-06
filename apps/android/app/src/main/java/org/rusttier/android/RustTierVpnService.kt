@@ -178,6 +178,7 @@ class RustTierVpnService : VpnService() {
         }
         val id = NativeVpn.create()
         val moons = MoonSettings.get(this)
+        moons.clearProbes()
         val host = TunnelHost(this, onStatus = { state ->
             main.post {
                 // Ignore results for an earlier selection and callbacks after revoke.
@@ -193,6 +194,8 @@ class RustTierVpnService : VpnService() {
                     NativeVpn.updateMoons(id, moons.pendingJson())
                 }
             }
+        }, onMoonProbe = { status ->
+            main.post { if (running?.id == id) moons.receiveProbe(status) }
         })
         running = Running(id, profiles, host)
         peerSession = id
@@ -297,6 +300,12 @@ class RustTierVpnService : VpnService() {
 
         internal fun updateMoons(edits: String) {
             peerSession?.let { NativeVpn.updateMoons(it, edits) }
+        }
+
+        internal fun probeMoon(world: String): Boolean {
+            val session = peerSession ?: return false
+            NativeVpn.probeMoon(session, world)
+            return true
         }
 
         private fun publishSelection(ids: Set<String>) {

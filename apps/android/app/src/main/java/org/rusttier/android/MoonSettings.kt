@@ -25,6 +25,14 @@ internal data class MoonRoot(val id: String, val endpoints: List<String>) {
     fun json() = JSONObject().put("id", id).put("endpoints", JSONArray(endpoints))
 }
 
+internal data class MoonProbeRow(
+    val root: String, val endpoint: String, val address: String?, val outcome: String, val elapsedMs: Long?,
+)
+
+internal data class MoonProbeState(
+    val running: Boolean = false, val unavailable: Boolean = false, val rows: List<MoonProbeRow> = emptyList(),
+)
+
 internal data class MoonEntry(
     val id: String,
     val seed: String? = null,
@@ -34,9 +42,11 @@ internal data class MoonEntry(
     val roots: List<MoonRoot> = emptyList(),
     val queued: Boolean = false,
     val error: String? = null,
+    val revision: Long? = null,
 ) {
     fun json() = JSONObject().put("id", id).put("seed", seed).put("name", name)
         .put("waiting", waiting).put("directRootPath", direct).put("roots", JSONArray(roots.map(MoonRoot::json)))
+        .put("revision", revision)
 
     companion object {
         fun parse(value: JSONObject): MoonEntry? {
@@ -46,7 +56,7 @@ internal data class MoonEntry(
                 MoonRoot(root.optString("id"), endpoints)
             }
             return MoonEntry(id, value.optional("seed"), value.optString("name"), value.optBoolean("waiting"),
-                value.optBoolean("directRootPath"), roots)
+                value.optBoolean("directRootPath"), roots, revision = value.optionalLong("revision"))
         }
     }
 }
@@ -55,7 +65,7 @@ private data class MoonEdit(
     val token: String,
     val id: String,
     val seed: String?,
-    val name: String,
+    val name: String?,
     val definition: String?,
     val remove: Boolean,
 ) {
@@ -66,7 +76,8 @@ private data class MoonEdit(
         fun parse(value: JSONObject): MoonEdit? {
             val id = moonId(value.optString("id")) ?: return null
             val token = value.optString("token").takeIf(String::isNotEmpty) ?: return null
-            return MoonEdit(token, id, value.optional("seed"), value.optString("name"),
+            val name = if (value.isNull("name")) null else value.optString("name")
+            return MoonEdit(token, id, value.optional("seed"), name,
                 value.optional("definition"), value.optBoolean("remove"))
         }
     }
@@ -79,9 +90,38 @@ internal class MoonSettings private constructor(context: Context) {
     private var failures = emptyMap<String, String>()
     private val state = MutableStateFlow(entries())
     val view = state.asStateFlow()
+    private val probeState = MutableStateFlow<Map<String, MoonProbeState>>(emptyMap())
+    val probes = probeState.asStateFlow()
+
+    fun probe(id: String) {
+        if (probeState.value.values.any(MoonProbeState::running)) return
+        val running = RustTierVpnService.probeMoon(id)
+        probeState.value = probeState.value + (id to MoonProbeState(running, !running))
+    }
+
+    fun clearProbes() {
+        probeState.value = emptyMap()
+    }
+
+    fun receiveProbe(encoded: String) {
+        val result = JSONObject(encoded)
+        val id = moonId(result.optString("id")) ?: return
+        if (probeState.value[id]?.running != true) return
+        val moon = applied.find { it.id == id }
+        if (moon == null || result.optionalLong("revision") != moon.revision) {
+            probeState.value = probeState.value - id
+            return
+        }
+        val rows = result.optJSONArray("results").objects().map { row ->
+            MoonProbeRow(row.optString("root"), row.optString("endpoint"), row.optional("address"),
+                row.optString("outcome"), row.optionalLong("elapsedMs"))
+        }
+        probeState.value = probeState.value + (id to MoonProbeState(unavailable = result.optBoolean("unavailable"), rows = rows))
+    }
 
     fun add(id: String, seed: String?, name: String, definition: String?) {
-        replace(MoonEdit(UUID.randomUUID().toString(), id, seed, name, definition, false))
+        val importedName = if (definition != null && name.isBlank()) null else name
+        replace(MoonEdit(UUID.randomUUID().toString(), id, seed, importedName, definition, false))
     }
 
     fun remove(id: String) {
@@ -97,6 +137,11 @@ internal class MoonSettings private constructor(context: Context) {
         val nextEdits = edits.filter { !results.has(it.token) || !results.isNull(it.token) }
         val updated = edits != nextEdits
         val changed = applied != nextApplied || updated
+        val previous = applied.associateBy(MoonEntry::id)
+        val current = nextApplied.associateBy(MoonEntry::id)
+        probeState.value = probeState.value.filter { (id, probe) ->
+            id in current && (probe.running || previous[id]?.revision == current[id]?.revision)
+        }
         applied = nextApplied
         edits = nextEdits
         failures = edits.mapNotNull { edit -> results.optional(edit.token)?.let { edit.token to it } }.toMap()
@@ -129,7 +174,7 @@ internal class MoonSettings private constructor(context: Context) {
                 rows.remove(edit.id)
                 continue
             }
-            val entry = rows[edit.id] ?: MoonEntry(edit.id, edit.seed, edit.name)
+            val entry = rows[edit.id] ?: MoonEntry(edit.id, edit.seed, edit.name.orEmpty())
             rows[edit.id] = entry.copy(queued = true, error = failure)
         }
         return rows.values.toList()
@@ -148,3 +193,6 @@ private fun JSONArray?.objects(): List<JSONObject> =
 
 private fun JSONObject.optional(key: String): String? =
     if (isNull(key)) null else optString(key).takeIf(String::isNotBlank)
+
+private fun JSONObject.optionalLong(key: String): Long? =
+    if (isNull(key)) null else optLong(key)

@@ -1,12 +1,17 @@
 //! Apply Android Moon edits on the existing VPN session and report their results.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::time::Duration;
 
-use rusttier::NodeHandle;
+use rusttier::{
+    Moon, MoonEndpoint, MoonTcpStreams, MoonTransport, NodeHandle, ResolvedMoonEndpoint,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
 
 use super::bridge::Host;
 
@@ -53,12 +58,152 @@ fn hex_id(value: &str, width: usize) -> Result<u64, String> {
     Err("invalid Moon or seed ID".to_owned())
 }
 
+fn candidates(moon: &Moon) -> BTreeSet<(u64, MoonEndpoint)> {
+    moon.roots
+        .iter()
+        .filter_map(|root| root.node_address().map(|id| (id, root)))
+        .flat_map(|(id, root)| {
+            root.stable_endpoints
+                .iter()
+                .copied()
+                .map(MoonEndpoint::udp)
+                .chain(
+                    moon.extended_endpoints
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                )
+                .map(move |endpoint| (id, endpoint))
+        })
+        .collect()
+}
+
+pub(super) async fn probe_requests(
+    host: &Host,
+    node: &NodeHandle,
+    streams: &MoonTcpStreams,
+    mut requests: watch::Receiver<String>,
+) {
+    while requests.changed().await.is_ok() {
+        let world = requests.borrow_and_update().clone();
+        let result = match hex_id(&world, 16) {
+            Ok(id) => match node.moons().await {
+                Ok(moons) => moons.into_iter().find(|moon| moon.id == id),
+                Err(_) => return,
+            },
+            Err(_) => None,
+        };
+        let Some(moon) = result else {
+            let _ = host.publish_moon_probe(
+                &json!({"id": world, "results": [], "unavailable": true}).to_string(),
+            );
+            continue;
+        };
+        let deadline = Instant::now() + Duration::from_secs(24);
+        let mut results = Vec::new();
+        for (root, endpoint) in candidates(&moon) {
+            let addresses = timeout_at(deadline, endpoint.resolve()).await;
+            let Ok(Ok(addresses)) = addresses else {
+                results.push(json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(), "outcome": "dns-failed"}));
+                continue;
+            };
+            let addresses: BTreeSet<_> = addresses.into_iter().collect();
+            if addresses.is_empty() {
+                results.push(json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(), "outcome": "dns-failed"}));
+            }
+            for address in addresses
+                .iter()
+                .filter(|address| address.is_ipv4())
+                .take(4)
+                .chain(addresses.iter().filter(|address| address.is_ipv6()).take(4))
+            {
+                results.push(
+                    probe_address(
+                        host,
+                        node,
+                        streams,
+                        (moon.id, root),
+                        &endpoint,
+                        *address,
+                        deadline,
+                    )
+                    .await,
+                );
+            }
+        }
+        let _ = host.publish_moon_probe(
+            &json!({"id": world, "revision": moon.timestamp, "results": results}).to_string(),
+        );
+    }
+}
+
+async fn probe_address(
+    host: &Host,
+    node: &NodeHandle,
+    streams: &MoonTcpStreams,
+    (world, root): (u64, u64),
+    endpoint: &MoonEndpoint,
+    address: SocketAddr,
+    deadline: Instant,
+) -> Value {
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+    let mut connected = false;
+    let mut socket = None;
+    let outcome = timeout_at(deadline, async {
+        let resolved = if endpoint.transport() == MoonTransport::Tcp {
+            let tcp = if address.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()
+            } else {
+                tokio::net::TcpSocket::new_v6()
+            }?;
+            host.protect(tcp.as_raw_fd())?;
+            let stream = tcp.connect(address).await?;
+            connected = true;
+            let resolved = streams.connect(stream, world, root).await?;
+            socket = resolved.stream_socket();
+            resolved
+        } else {
+            ResolvedMoonEndpoint::udp(world, root, address)
+        };
+        let id = node
+            .start_moon_diagnostic(resolved)
+            .await
+            .map_err(std::io::Error::other)?
+            .ok_or_else(|| std::io::Error::other("Moon probe unavailable on this path"))?;
+        node.wait_for_moon_diagnostic(id)
+            .await
+            .map_err(std::io::Error::other)
+    })
+    .await;
+    if let Some(socket) = socket {
+        streams.close(socket);
+    }
+    let (status, elapsed) = match outcome {
+        Ok(Ok(elapsed)) => ("verified", Some(elapsed)),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            ("refused", None)
+        }
+        _ if connected => ("unverified", None),
+        Err(_) => ("timed-out", None),
+        Ok(Err(_)) => ("unavailable", None),
+    };
+    json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(), "address": address.to_string(), "outcome": status, "elapsedMs": elapsed})
+}
+
 pub(super) async fn manage(host: &Host, node: &NodeHandle, mut updates: watch::Receiver<String>) {
     let mut results = BTreeMap::new();
     let mut previous = Value::Null;
+    let mut refresh = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if Instant::now() >= refresh {
+            if node.refresh_moons().await.is_err() {
+                return;
+            }
+            refresh = Instant::now() + Duration::from_secs(15);
+        }
         if updates.has_changed().unwrap_or(false) || previous.is_null() {
             let edits = serde_json::from_str::<Vec<Edit>>(&updates.borrow_and_update());
             match edits {
@@ -83,13 +228,24 @@ pub(super) async fn manage(host: &Host, node: &NodeHandle, mut updates: watch::R
                     let roots: Vec<_> = moon
                         .definition
                         .iter()
-                        .flat_map(|definition| &definition.roots)
-                        .map(|root| {
+                        .flat_map(|definition| {
+                            definition.roots.iter().map(move |root| (definition, root))
+                        })
+                        .map(|(definition, root)| {
                             let id = root.public_identity.split(':').next().unwrap_or_default();
-                            let endpoints: Vec<_> = root
+                            let endpoints: BTreeSet<_> = root
                                 .stable_endpoints
                                 .iter()
-                                .map(ToString::to_string)
+                                .copied()
+                                .map(MoonEndpoint::udp)
+                                .chain(
+                                    root.node_address()
+                                        .and_then(|id| definition.extended_endpoints.get(&id))
+                                        .into_iter()
+                                        .flatten()
+                                        .cloned(),
+                                )
+                                .map(|endpoint| endpoint.to_string())
                                 .collect();
                             json!({ "id": id, "endpoints": endpoints })
                         })
@@ -100,6 +256,7 @@ pub(super) async fn manage(host: &Host, node: &NodeHandle, mut updates: watch::R
                         "name": moon.name,
                         "waiting": moon.definition.is_none(),
                         "directRootPath": moon.direct_root_path,
+                        "revision": moon.definition.as_ref().map(|definition| definition.timestamp),
                         "roots": roots,
                     })
                 })
