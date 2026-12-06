@@ -169,7 +169,7 @@ jobs:
           python3 packaging/release.py unpack-sdk "$RELEASE_TARGET" target/sdk-zip target/extracted-sdk
           sh tests/c-abi.sh target/extracted-sdk
       - name: Upload Linux packages
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rusttier-one-linux-${{ matrix.arch }}
           path: |
@@ -179,7 +179,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload the Linux tarball
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rusttier-one-linux-${{ matrix.arch }}-tar
           path: target/linux-tar/*.tar.gz
@@ -187,7 +187,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload the Linux C SDK
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rusttier-one-linux-${{ matrix.arch }}-c-sdk
           path: target/sdk-zip/*.zip
@@ -283,7 +283,7 @@ jobs:
           sh packaging/macos/build.sh target/release "$version" \
             "target/macos-package/RustTierOne-$version-arm64.pkg"
       - name: Upload macOS ARM64 development package
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rusttier-one-macos-arm64-pkg
           path: target/macos-package/*.pkg
@@ -296,7 +296,7 @@ jobs:
           python3 packaging/release.py unpack-sdk macos-arm64 target/sdk-zip target/extracted-sdk
           sh tests/c-abi.sh target/extracted-sdk
       - name: Upload the macOS C SDK
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rusttier-one-macos-arm64-c-sdk
           path: target/sdk-zip/*.zip
@@ -455,14 +455,14 @@ jobs:
         run: bash tests/android-app.sh
       - name: Upload the ARM64 Android development APK
         if: matrix.arch == 'arm64'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rusttier-one-android-arm64-apk
           path: apps/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
       - name: Upload the ARM64 Android C SDK
         if: matrix.arch == 'arm64'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rusttier-one-android-arm64-c-sdk
           path: target/sdk-zip/*.zip
@@ -633,7 +633,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./tests/c-abi.ps1 -Sdk target/extracted-sdk
       - name: Upload the Windows C SDK
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rusttier-one-windows-x64-c-sdk
           path: target/sdk-zip/*.zip
@@ -661,7 +661,7 @@ jobs:
             -UpgradeMsi "target/windows-package/RustTierOne-$nextVersion-x64-zh-CN.msi"
           "RUSTTIER_WINDOWS_MSI_VERSION=$version" >> $env:GITHUB_ENV
       - name: Upload English and Chinese Windows installers
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rusttier-one-windows-x64-msi
           path: |
@@ -693,7 +693,7 @@ jobs:
           (cd dist && sha256sum --check SHA256SUMS)
           echo "source=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Upload the verified release bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rusttier-release-assets
           path: dist/
