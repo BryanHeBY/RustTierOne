@@ -165,7 +165,9 @@ class Topology {
 	void replaceMoonEndpoints(const ZT_RustTier_MoonEndpoint* endpoints, size_t count);
 	bool hasMoonEndpoint(uint64_t world, const Address& root, const InetAddress& address, int64_t socket) const;
 	inline bool hasMoonPreferences() const
-	{ return _hasMoonPreferences.load(std::memory_order_acquire); }
+	{
+		return _hasMoonPreferences.load(std::memory_order_acquire);
+	}
 	bool isPreferredMoonPath(const Address& root, const Path& path) const;
 	bool isMoonRootIdentity(uint64_t world, const Identity& identity) const;
 
