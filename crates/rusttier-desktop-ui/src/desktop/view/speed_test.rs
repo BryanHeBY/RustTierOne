@@ -223,6 +223,98 @@ impl DesktopView {
                                 )
                             }),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_4()
+                            .child(latency_metric(
+                                view.local("Latency", "延迟"),
+                                report.map(|report| report.rtt_ms).or(trace.rtt_ms),
+                                cx,
+                            ))
+                            .child(latency_metric(
+                                view.local("Jitter", "抖动"),
+                                report
+                                    .and_then(|report| report.jitter_ms)
+                                    .or(trace.jitter_ms),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(gauge(
+                                GaugeReading {
+                                    title: view.local("Download", "下载"),
+                                    transfer: report.and_then(|r| r.download.as_ref()),
+                                    sample: trace.download.back(),
+                                    progress: direction_progress(
+                                        trace,
+                                        PeerSpeedTestPhase::Download,
+                                        duration_ms,
+                                        report.is_some_and(|r| r.download.is_some()),
+                                    ),
+                                    color: download_color(cx),
+                                },
+                                cx,
+                            ))
+                            .child(gauge(
+                                GaugeReading {
+                                    title: view.local("Upload", "上传"),
+                                    transfer: report.and_then(|r| r.upload.as_ref()),
+                                    sample: trace.upload.back(),
+                                    progress: direction_progress(
+                                        trace,
+                                        PeerSpeedTestPhase::Upload,
+                                        duration_ms,
+                                        report.is_some_and(|r| r.upload.is_some()),
+                                    ),
+                                    color: theme.muted_foreground,
+                                },
+                                cx,
+                            )),
+                    )
+                    .child(speed_chart(view, trace, duration_ms, cx))
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(test_message(view, status, busy).unwrap_or_else(|| {
+                                if active {
+                                    match trace.phase {
+                                        None => view.local("Connecting…", "正在连接…"),
+                                        Some(PeerSpeedTestPhase::Latency) => view.local(
+                                            "Measuring latency and jitter…",
+                                            "正在测量延迟和抖动…",
+                                        ),
+                                        Some(PeerSpeedTestPhase::Download) => {
+                                            view.local("Measuring download…", "正在测量下载…")
+                                        }
+                                        Some(PeerSpeedTestPhase::Upload) => {
+                                            view.local("Measuring upload…", "正在测量上传…")
+                                        }
+                                    }
+                                } else if report.is_some() {
+                                    view.local("Measurement complete", "测速完成")
+                                } else {
+                                    view.local("Ready to measure", "准备测速")
+                                }
+                                .to_owned()
+                            })),
+                    )
+                    .when_some(trace.loaded_latency_ms, |dialog, ms| {
+                        dialog.child(div().text_xs().text_color(theme.muted_foreground).child(
+                            format!(
+                                "{}: {ms:.1} ms",
+                                view.local("Latest loaded RTT", "最近一次负载延迟"),
+                            ),
+                        ))
+                    })
+                    .when_some(report, |dialog, report| {
+                        dialog.child(div().text_xs().text_color(theme.muted_foreground).child(
+                            format!("{}: {}", view.local("Network", "网络"), report.network_id),
+                        ))
+                    })
                     .when(moon, |dialog| {
                         dialog.child(
                             div()
@@ -387,117 +479,6 @@ impl DesktopView {
                                 8. * f64::from(RATE_LIMIT) / 1e6,
                             )),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(test_message(view, status, busy).unwrap_or_else(|| {
-                                if active {
-                                    match trace.phase {
-                                        None => view.local("Connecting…", "正在连接…"),
-                                        Some(PeerSpeedTestPhase::Latency) => view.local(
-                                            "Measuring latency and jitter…",
-                                            "正在测量延迟和抖动…",
-                                        ),
-                                        Some(PeerSpeedTestPhase::Download) => {
-                                            view.local("Measuring download…", "正在测量下载…")
-                                        }
-                                        Some(PeerSpeedTestPhase::Upload) => {
-                                            view.local("Measuring upload…", "正在测量上传…")
-                                        }
-                                    }
-                                } else if report.is_some() {
-                                    view.local("Measurement complete", "测速完成")
-                                } else {
-                                    view.local("Ready to measure", "准备测速")
-                                }
-                                .to_owned()
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_4()
-                            .text_sm()
-                            .child(latency_metric(
-                                view.local("Latency", "延迟"),
-                                report.map(|report| report.rtt_ms).or(trace.rtt_ms),
-                            ))
-                            .child(latency_metric(
-                                view.local("Jitter", "抖动"),
-                                report
-                                    .and_then(|report| report.jitter_ms)
-                                    .or(trace.jitter_ms),
-                            ))
-                            .child(latency_metric(
-                                view.local("Latest loaded RTT", "最近一次负载延迟"),
-                                trace.loaded_latency_ms,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(gauge(
-                                view,
-                                GaugeReading {
-                                    title: view.local("Download", "下载"),
-                                    transfer: report.and_then(|r| r.download.as_ref()),
-                                    sample: trace.download.back(),
-                                    progress: direction_progress(
-                                        trace,
-                                        PeerSpeedTestPhase::Download,
-                                        duration_ms,
-                                        report.is_some_and(|r| r.download.is_some()),
-                                    ),
-                                    color: theme.success,
-                                },
-                                cx,
-                            ))
-                            .child(gauge(
-                                view,
-                                GaugeReading {
-                                    title: view.local("Upload", "上传"),
-                                    transfer: report.and_then(|r| r.upload.as_ref()),
-                                    sample: trace.upload.back(),
-                                    progress: direction_progress(
-                                        trace,
-                                        PeerSpeedTestPhase::Upload,
-                                        duration_ms,
-                                        report.is_some_and(|r| r.upload.is_some()),
-                                    ),
-                                    color: theme.info,
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(speed_chart(view, trace, duration_ms, cx))
-                    .child(div().text_sm().text_color(theme.muted_foreground).child(
-                        if report.is_some() {
-                            view.local("Upload received by peer", "上传为对端实收")
-                        } else {
-                            view.local("Live upload sent locally", "实时上传为本地发送")
-                        },
-                    ))
-                    .child(div().text_sm().text_color(theme.muted_foreground).child(
-                        report.map_or_else(
-                            || view.local("Network: —", "网络：—").to_owned(),
-                            |report| {
-                                format!("{}: {}", view.local("Network", "网络"), report.network_id)
-                            },
-                        ),
-                    ))
-                    .child(
-                        div().text_sm().text_color(theme.muted_foreground).child(
-                            report
-                                .and_then(|report| report.moon_endpoint.as_ref())
-                                .map_or_else(
-                                    || "—".to_owned(),
-                                    |endpoint| {
-                                        format!("{} · {}", endpoint.endpoint, endpoint.address)
-                                    },
-                                ),
-                        ),
-                    )
                     .footer(
                         Button::new("run-peer-speed-test")
                             .primary()
@@ -562,11 +543,43 @@ fn test_message(
     Some(text.to_owned())
 }
 
-fn latency_metric(label: &'static str, sample: Option<f64>) -> Div {
-    div().flex_1().child(format!(
-        "{label}: {}",
-        sample.map_or_else(|| "—".to_owned(), |ms| format!("{ms:.1} ms"))
-    ))
+fn download_color(cx: &App) -> Hsla {
+    if cx.theme().mode.is_dark() {
+        rgb(0x9a96d5).into()
+    } else {
+        rgb(0x6262a5).into()
+    }
+}
+
+fn latency_metric(label: &'static str, sample: Option<f64>, cx: &App) -> Div {
+    let accent: Hsla = if cx.theme().mode.is_dark() {
+        rgb(0xd68d8e).into()
+    } else {
+        rgb(0xa75f60).into()
+    };
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(div().text_size(px(16.)).child(label))
+        .child(
+            div()
+                .h(px(42.))
+                .flex()
+                .items_baseline()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(32.))
+                        .font_weight(FontWeight::LIGHT)
+                        .text_color(accent)
+                        .child(sample.map_or_else(|| "—".to_owned(), |ms| format!("{ms:.1}"))),
+                )
+                .when(sample.is_some(), |row| {
+                    row.child(div().text_xs().child("ms"))
+                }),
+        )
 }
 
 fn direction_progress(
@@ -592,7 +605,7 @@ struct GaugeReading<'a> {
     color: Hsla,
 }
 
-fn gauge(view: &DesktopView, reading: GaugeReading<'_>, cx: &App) -> Div {
+fn gauge(reading: GaugeReading<'_>, cx: &App) -> Div {
     let GaugeReading {
         title,
         transfer,
@@ -613,26 +626,22 @@ fn gauge(view: &DesktopView, reading: GaugeReading<'_>, cx: &App) -> Div {
         .flex()
         .flex_col()
         .items_center()
-        .rounded_md()
-        .border_1()
-        .border_color(track)
-        .p_2()
-        .gap_1()
-        .child(div().text_sm().text_color(color).child(title))
+        .gap_2()
+        .child(div().text_size(px(17.)).child(title))
         .child(
             div()
                 .relative()
                 .w_full()
-                .h(px(101.))
+                .h(px(108.))
                 .child(
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
                             let center = point(
                                 bounds.origin.x + bounds.size.width / 2.,
-                                bounds.origin.y + px(57.),
+                                bounds.origin.y + px(65.),
                             );
-                            let radius = px(43.).min(bounds.size.width / 2. - px(6.));
+                            let radius = px(58.).min(bounds.size.width / 2. - px(6.));
                             if radius > px(0.) {
                                 speed_arc(window, center, radius, 1., track);
                                 speed_arc(
@@ -653,14 +662,14 @@ fn gauge(view: &DesktopView, reading: GaugeReading<'_>, cx: &App) -> Div {
                         .absolute()
                         .left_0()
                         .right_0()
-                        .top(px(37.))
+                        .top(px(32.))
                         .flex()
                         .flex_col()
                         .items_center()
                         .child(
                             div()
-                                .text_xl()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(32.))
+                                .font_weight(FontWeight::LIGHT)
                                 .child(value),
                         )
                         .child(
@@ -672,44 +681,21 @@ fn gauge(view: &DesktopView, reading: GaugeReading<'_>, cx: &App) -> Div {
                 ),
         )
         .child(
-            div()
-                .relative()
-                .w_full()
-                .h(px(3.))
-                .rounded_full()
-                .bg(track)
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .h_full()
-                        .w(relative(progress))
-                        .rounded_full()
-                        .bg(theme.muted_foreground),
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(transfer.map_or_else(
-                    || "—".to_owned(),
-                    |transfer| {
-                        format!(
-                            "{:.1} {} · {:.2} MiB",
-                            transfer.duration_ms / 1000.,
-                            view.local("s", "秒"),
-                            transfer.bytes_received as f64 / 1_048_576.
-                        )
-                    },
-                )),
+            div().relative().w(relative(0.48)).h(px(3.)).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .h_full()
+                    .w(relative(progress))
+                    .bg(theme.muted_foreground.opacity(0.35)),
+            ),
         )
 }
 
 fn speed_chart(view: &DesktopView, trace: &SpeedTrace, duration_ms: u32, cx: &App) -> Div {
     let theme = cx.theme();
-    let (upload_color, download_color, border) = (theme.info, theme.success, theme.border);
+    let (upload_color, download_color) = (theme.muted_foreground, download_color(cx));
     let upload = trace.upload.clone();
     let download = trace.download.clone();
     let rate_limit = 8. * f64::from(RATE_LIMIT);
@@ -747,62 +733,54 @@ fn speed_chart(view: &DesktopView, trace: &SpeedTrace, duration_ms: u32, cx: &Ap
                 ),
         )
         .child(
-            div()
-                .relative()
-                .h(px(58.))
-                .w_full()
-                .rounded_md()
-                .border_1()
-                .border_color(border)
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            let pad = px(4.);
-                            let w = bounds.size.width - 2. * pad;
-                            let h = bounds.size.height - 2. * pad;
-                            if w <= px(0.) || h <= px(0.) {
-                                return;
+            div().relative().h(px(58.)).w_full().child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let pad = px(4.);
+                        let w = bounds.size.width - 2. * pad;
+                        let h = bounds.size.height - 2. * pad;
+                        if w <= px(0.) || h <= px(0.) {
+                            return;
+                        }
+                        for (series, color) in
+                            [(&download, download_color), (&upload, upload_color)]
+                        {
+                            let mut path = PathBuilder::stroke(px(2.));
+                            for (i, sample) in series.iter().enumerate() {
+                                let x = (sample.elapsed_ms / horizontal_max).clamp(0., 1.) as f32;
+                                let y =
+                                    (sample.bits_per_second / vertical_max).clamp(0., 1.) as f32;
+                                let p = point(
+                                    bounds.origin.x + pad + x * w,
+                                    bounds.origin.y + pad + (1. - y) * h,
+                                );
+                                if series.len() == 1 {
+                                    let radius = px(1.5);
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(p.x - radius, p.y - radius),
+                                            size(2. * radius, 2. * radius),
+                                        ),
+                                        color,
+                                    ));
+                                } else if i == 0 {
+                                    path.move_to(p)
+                                } else {
+                                    path.line_to(p)
+                                }
                             }
-                            for (series, color) in
-                                [(&download, download_color), (&upload, upload_color)]
+                            if series.len() > 1
+                                && let Ok(path) = path.build()
                             {
-                                let mut path = PathBuilder::stroke(px(2.));
-                                for (i, sample) in series.iter().enumerate() {
-                                    let x =
-                                        (sample.elapsed_ms / horizontal_max).clamp(0., 1.) as f32;
-                                    let y = (sample.bits_per_second / vertical_max).clamp(0., 1.)
-                                        as f32;
-                                    let p = point(
-                                        bounds.origin.x + pad + x * w,
-                                        bounds.origin.y + pad + (1. - y) * h,
-                                    );
-                                    if series.len() == 1 {
-                                        let radius = px(1.5);
-                                        window.paint_quad(fill(
-                                            Bounds::new(
-                                                point(p.x - radius, p.y - radius),
-                                                size(2. * radius, 2. * radius),
-                                            ),
-                                            color,
-                                        ));
-                                    } else if i == 0 {
-                                        path.move_to(p)
-                                    } else {
-                                        path.line_to(p)
-                                    }
-                                }
-                                if series.len() > 1
-                                    && let Ok(path) = path.build()
-                                {
-                                    window.paint_path(path, color);
-                                }
+                                window.paint_path(path, color);
                             }
-                        },
-                    )
-                    .absolute()
-                    .inset_0(),
-                ),
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            ),
         )
 }
 
@@ -816,13 +794,13 @@ fn speed_arc(
     if fraction <= 0. {
         return;
     }
-    let start = 140_f32;
-    let sweep = 260. * fraction;
+    let start = 161_f32;
+    let sweep = 218. * fraction;
     let point_on_arc = |degrees: f32| {
         let (sin, cos) = degrees.to_radians().sin_cos();
         point(center.x + radius * cos, center.y + radius * sin)
     };
-    let mut arc = PathBuilder::stroke(px(5.));
+    let mut arc = PathBuilder::stroke(px(7.));
     arc.move_to(point_on_arc(start));
     arc.arc_to(
         point(radius, radius),
