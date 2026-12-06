@@ -8,7 +8,7 @@ use gpui_kit::component::Size;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
-use gpui_kit::component::{ActiveTheme, Sizable, WindowExt};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_i18n::Language;
@@ -25,7 +25,7 @@ const COLUMNS: [PeerColumn; 6] = [
     PeerColumn::Path,
     PeerColumn::Latency,
 ];
-const MIN_WIDTHS: [f32; 6] = [96., 104., 126., 78., 114., 68.];
+const MIN_WIDTHS: [f32; 6] = [96., 136., 126., 78., 114., 68.];
 
 #[derive(Clone, Copy)]
 enum PeerColumn {
@@ -37,6 +37,11 @@ enum PeerColumn {
     Latency,
 }
 
+enum PeerRow {
+    Peer(usize),
+    Detail { expanded: usize, detail: usize },
+}
+
 pub(super) struct PeerTable {
     language: Language,
     pub(super) peers: Arc<Vec<Peer>>,
@@ -44,6 +49,8 @@ pub(super) struct PeerTable {
     viewport: Pixels,
     widths: [Pixels; 6],
     resized: [Option<Pixels>; 6],
+    expanded: Option<usize>,
+    view: Option<WeakEntity<DesktopView>>,
 }
 
 impl PeerTable {
@@ -55,7 +62,32 @@ impl PeerTable {
             viewport: px(0.),
             widths: MIN_WIDTHS.map(px),
             resized: [None; 6],
+            expanded: None,
+            view: None,
         }
+    }
+
+    pub(super) fn attach(&mut self, view: WeakEntity<DesktopView>) {
+        self.view = Some(view);
+    }
+
+    fn detail_count(&self) -> usize {
+        self.expanded
+            .map_or(0, |index| 1 + self.peers[index].paths.len().max(1))
+    }
+
+    fn visible_row(&self, row: usize) -> Option<PeerRow> {
+        if let Some(expanded) = self.expanded
+            && row > expanded
+        {
+            let detail = row - expanded - 1;
+            let count = self.detail_count();
+            if detail < count {
+                return Some(PeerRow::Detail { expanded, detail });
+            }
+            return (row - count < self.peers.len()).then_some(PeerRow::Peer(row - count));
+        }
+        (row < self.peers.len()).then_some(PeerRow::Peer(row))
     }
 
     fn columns(&self) -> &'static [PeerColumn] {
@@ -178,7 +210,7 @@ impl PeerTable {
                 || "—".into(),
                 |entry| {
                     if peer.network_ips.len() > 1 {
-                        format!("{} …", entry.address).into()
+                        format!("{} ⋯", entry.address).into()
                     } else {
                         entry.address.to_string().into()
                     }
@@ -204,10 +236,10 @@ impl PeerTable {
         let language = self.language;
         let id = peer.address.clone();
         let tint = ButtonCustomVariant::new(cx)
-            .color(theme.info.opacity(0.14))
+            .color(theme.info.opacity(0.24))
             .foreground(theme.foreground)
-            .hover(theme.info.opacity(0.23))
-            .active(theme.info.opacity(0.30));
+            .hover(theme.info.opacity(0.33))
+            .active(theme.info.opacity(0.41));
         div()
             .size_full()
             .flex()
@@ -275,13 +307,100 @@ impl PeerTable {
     }
 }
 
+impl PeerTable {
+    fn detail_line(&self, peer: &Peer, index: usize, cx: &Context<TableState<Self>>) -> Div {
+        let theme = cx.theme();
+        let local = |en, zh| localized(self.language, en, zh);
+        let row = div()
+            .w_full()
+            .h_full()
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .text_sm();
+        let Some(view) = self.view.clone() else {
+            return row;
+        };
+        if index == 0 {
+            let id = peer.address.clone();
+            let names = view
+                .upgrade()
+                .and_then(|view| view.read(cx).snapshot()?.peer_names.as_ref());
+            let alias_label = if names.is_some_and(|names| names.peer_aliases.contains_key(&id)) {
+                local("Edit local alias", "编辑本地别名")
+            } else {
+                local("Set local alias", "设置本地别名")
+            };
+            return row
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(local("Physical paths", "物理路径")),
+                )
+                .when(names.is_some(), |row| {
+                    row.child(
+                        Button::new("edit-local-alias")
+                            .small()
+                            .outline()
+                            .label(alias_label)
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |view, cx| {
+                                    view.edit_peer_name(Some(id.clone()), window, cx);
+                                });
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("peer-speed-test")
+                        .small()
+                        .outline()
+                        .label(local("Speed test", "测速"))
+                        .disabled(true),
+                );
+        }
+        let Some(path) = peer.paths.get(index - 1) else {
+            return row
+                .text_color(theme.muted_foreground)
+                .child(local("No physical path is recorded.", "尚无物理路径记录。"));
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let status = if path.expired {
+            local("Expired", "已过期")
+        } else if path.preferred {
+            local("Preferred", "首选")
+        } else {
+            local("Known", "已知")
+        };
+        let age = if path.last_receive == 0 {
+            "—".to_owned()
+        } else {
+            format!("{} s", now.saturating_sub(path.last_receive) / 1000)
+        };
+        row.child(
+            div()
+                .flex_1()
+                .truncate()
+                .font_family(theme.mono_font_family.clone())
+                .child(path.address.clone()),
+        )
+        .child(status)
+        .child(div().text_color(theme.muted_foreground).child(age))
+    }
+}
+
 impl TableDelegate for PeerTable {
     fn columns_count(&self, _: &App) -> usize {
         self.columns().len()
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.peers.len()
+        self.peers.len() + self.detail_count()
     }
 
     fn column(&self, index: usize, _: &App) -> Column {
@@ -293,9 +412,41 @@ impl TableDelegate for PeerTable {
     }
 
     fn cell_label(&self, row: usize, column: usize, _: &App) -> Option<SharedString> {
-        self.peers
-            .get(row)
-            .map(|peer| self.cell_text(peer, self.columns()[column]))
+        match self.visible_row(row)? {
+            PeerRow::Peer(index) => {
+                Some(self.cell_text(&self.peers[index], self.columns()[column]))
+            }
+            PeerRow::Detail { .. } => None,
+        }
+    }
+
+    fn render_tr(
+        &mut self,
+        row: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let item = div().id(("peer-row", row));
+        match self.visible_row(row) {
+            Some(PeerRow::Detail { expanded, detail }) => item
+                .relative()
+                .bg(cx.theme().muted)
+                .child(div().absolute().inset_0().child(self.detail_line(
+                    &self.peers[expanded],
+                    detail,
+                    cx,
+                ))),
+            Some(PeerRow::Peer(index)) => {
+                let id = self.peers[index].address.clone();
+                let view = self.view.clone();
+                item.cursor_pointer().on_click(move |_, _, cx| {
+                    if let Some(view) = &view {
+                        let _ = view.update(cx, |view, cx| view.toggle_peer(&id, cx));
+                    }
+                })
+            }
+            None => item,
+        }
     }
 
     fn render_header(
@@ -322,13 +473,60 @@ impl TableDelegate for PeerTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let peer = &self.peers[row];
+        let Some(PeerRow::Peer(index)) = self.visible_row(row) else {
+            return div().into_any_element();
+        };
+        let peer = &self.peers[index];
         let column = self.columns()[column];
         let label = self.cell_text(peer, column);
         if matches!(column, PeerColumn::NetworkIp) && !peer.network_ips.is_empty() {
             return self.ip_cell(peer, label, cx);
         }
         let theme = cx.theme();
+        if matches!(column, PeerColumn::NodeId) {
+            let expanded = self.expanded == Some(index);
+            let id = peer.address.clone();
+            let view = self.view.clone();
+            let icon = if expanded {
+                "icons/chevron-down.svg"
+            } else {
+                "icons/chevron-right.svg"
+            };
+            let caption = if expanded {
+                ("Collapse peer", "折叠对端")
+            } else {
+                ("Expand peer", "展开对端")
+            };
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .relative()
+                .child(
+                    div()
+                        .truncate()
+                        .font_family(theme.mono_font_family.clone())
+                        .child(label),
+                )
+                .child(
+                    div().absolute().left(px(2.)).child(
+                        Button::new(format!("expand-peer-{id}"))
+                            .xsmall()
+                            .ghost()
+                            .icon(Icon::default().path(icon))
+                            .tooltip(localized(self.language, caption.0, caption.1))
+                            .aria_expanded(expanded)
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(view) = &view {
+                                    let _ = view.update(cx, |view, cx| view.toggle_peer(&id, cx));
+                                }
+                            }),
+                    ),
+                )
+                .into_any_element();
+        }
         let color = match column {
             PeerColumn::Role => Some(match peer.role.as_str() {
                 "PLANET" => theme.info,
@@ -415,6 +613,11 @@ fn direct(peer: &Peer) -> bool {
 }
 
 impl DesktopView {
+    fn toggle_peer(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.selected_peer = (self.selected_peer.as_deref() != Some(id)).then(|| id.to_owned());
+        cx.notify();
+    }
+
     pub(super) fn peers(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme().clone();
         let snapshot = self.snapshot();
@@ -426,26 +629,23 @@ impl DesktopView {
             .selected_peer
             .as_ref()
             .and_then(|id| peers.iter().position(|peer| &peer.address == id));
-        if !peers.is_empty() {
-            self.peer_table.update(cx, |table, cx| {
-                let delegate = table.delegate_mut();
-                let peers_changed = !Arc::ptr_eq(&delegate.peers, &peers);
-                if peers_changed {
-                    delegate.peers = peers.clone();
-                    if delegate.update_layout(delegate.viewport) {
-                        table.refresh(cx);
-                    }
-                    if selected != table.selected_row() {
-                        if let Some(index) = selected {
-                            table.set_selected_row(index, cx);
-                        } else {
-                            table.clear_selection(cx);
-                        }
-                    }
-                    cx.notify();
+        let row_count = self.peer_table.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            let peers_changed = !Arc::ptr_eq(&delegate.peers, &peers);
+            let selection_changed = delegate.expanded != selected;
+            delegate.expanded = selected;
+            if peers_changed {
+                delegate.peers = peers.clone();
+                if delegate.update_layout(delegate.viewport) {
+                    table.refresh(cx);
                 }
-            });
-        }
+            }
+            let row_count = table.delegate().rows_count(cx);
+            if peers_changed || selection_changed {
+                cx.notify();
+            }
+            row_count
+        });
         div()
             .flex()
             .flex_col()
@@ -485,7 +685,7 @@ impl DesktopView {
             )
             .when(!peers.is_empty(), |page| {
                 let height =
-                    Size::Small.table_row_height() * (peers.len().min(13) + 1) as f32 + px(6.);
+                    Size::Small.table_row_height() * (row_count.min(13) + 1) as f32 + px(6.);
                 let horizontal_scroll =
                     self.peer_table.read(cx).delegate().horizontally_overflows();
                 let table = self.peer_table.clone();
@@ -541,64 +741,50 @@ impl DesktopView {
                         ),
                 )
             })
-            .when_some(selected.and_then(|index| peers.get(index)), |page, peer| {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                page.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .p_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                            "{} · {}",
-                            peer.display_name.as_deref().unwrap_or(&peer.address),
-                            peer.role
-                        )))
-                        .when_some(
-                            snapshot.and_then(|snapshot| snapshot.peer_names.as_ref()),
-                            |detail, names| detail.child(self.alias_control(peer, names, cx)),
-                        )
-                        .children(peer.paths.iter().map(|path| {
-                            let status = if path.expired {
-                                self.local("Expired", "已过期")
-                            } else if path.preferred {
-                                self.local("Preferred", "首选")
-                            } else {
-                                self.local("Known", "已知")
-                            };
-                            let age = if path.last_receive == 0 {
-                                "—".to_owned()
-                            } else {
-                                format!("{} s", now.saturating_sub(path.last_receive) / 1000)
-                            };
-                            div()
-                                .flex()
-                                .justify_between()
-                                .gap_2()
-                                .text_sm()
-                                .child(path.address.clone())
-                                .child(status)
-                                .child(age)
-                        }))
-                        .when(peer.paths.is_empty(), |detail| {
-                            detail.child(div().text_sm().child(
-                                self.local("No physical path is recorded.", "尚无物理路径记录。"),
-                            ))
-                        }),
-                )
-            })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, Language, Peer, PeerColumn, PeerTable, Pixels, px};
+    use super::{Arc, Language, Peer, PeerColumn, PeerRow, PeerTable, Pixels, px};
+
+    #[test]
+    fn detail_rows_are_inserted_after_the_expanded_peer() {
+        let mut table = PeerTable::new(Language::English);
+        table.peers = Arc::new(
+            ["0123456789", "123456789a"]
+                .map(|address| Peer {
+                    address: address.into(),
+                    display_name: None,
+                    role: "LEAF".into(),
+                    latency: -1,
+                    paths: Vec::new(),
+                    network_ips: Vec::new(),
+                })
+                .to_vec(),
+        );
+        table.expanded = Some(0);
+        assert!(matches!(table.visible_row(0), Some(PeerRow::Peer(0))));
+        assert!(matches!(
+            table.visible_row(1),
+            Some(PeerRow::Detail {
+                expanded: 0,
+                detail: 0
+            })
+        ));
+        assert!(matches!(
+            table.visible_row(2),
+            Some(PeerRow::Detail {
+                expanded: 0,
+                detail: 1
+            })
+        ));
+        assert!(matches!(table.visible_row(3), Some(PeerRow::Peer(1))));
+        assert!(table.visible_row(4).is_none());
+        table.expanded = None;
+        assert!(matches!(table.visible_row(1), Some(PeerRow::Peer(1))));
+        assert!(table.visible_row(2).is_none());
+    }
 
     #[test]
     fn responsive_columns_share_width_and_keep_user_resizes() {

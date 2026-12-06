@@ -7,7 +7,7 @@ use gpui_kit::*;
 use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 
 use super::DesktopView;
-use crate::management::{Action, Peer};
+use crate::management::Action;
 
 fn valid_name(value: &str) -> bool {
     value.len() <= 128
@@ -45,34 +45,7 @@ impl DesktopView {
             )
     }
 
-    pub(super) fn alias_control(
-        &self,
-        peer: &Peer,
-        names: &PeerNameSettings,
-        cx: &Context<Self>,
-    ) -> Div {
-        let id = peer.address.clone();
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(id.clone())
-            .child(
-                Button::new("edit-local-alias")
-                    .small()
-                    .outline()
-                    .label(if names.peer_aliases.contains_key(&id) {
-                        self.local("Edit local alias", "编辑本地别名")
-                    } else {
-                        self.local("Set local alias", "设置本地别名")
-                    })
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.edit_peer_name(Some(id.clone()), window, cx)
-                    })),
-            )
-    }
-
-    fn edit_peer_name(
+    pub(super) fn edit_peer_name(
         &mut self,
         peer: Option<String>,
         window: &mut Window,

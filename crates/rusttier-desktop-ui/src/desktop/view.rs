@@ -79,40 +79,26 @@ impl DesktopView {
             }
         })
         .detach();
+        let view = cx.weak_entity();
         let peer_table = cx.new(|cx| {
-            TableState::new(PeerTable::new(language), window, cx)
+            let mut delegate = PeerTable::new(language);
+            delegate.attach(view);
+            TableState::new(delegate, window, cx)
                 .col_movable(false)
                 .col_selectable(false)
-                .select_on_modifier_click(false)
+                .row_selectable(false)
         });
-        cx.subscribe(
-            &peer_table,
-            |view, table, event: &TableEvent, cx| match event {
-                TableEvent::SelectRow(index) => {
-                    view.selected_peer = table
-                        .read(cx)
-                        .delegate()
-                        .peers
-                        .get(*index)
-                        .map(|peer| peer.address.clone());
+        cx.subscribe(&peer_table, |_, table, event: &TableEvent, cx| {
+            if let TableEvent::ColumnWidthsChanged(widths) = event {
+                table.update(cx, |table, cx| {
+                    if table.delegate_mut().remember_widths(widths) {
+                        table.refresh(cx);
+                    }
                     cx.notify();
-                }
-                TableEvent::ClearSelection => {
-                    view.selected_peer = None;
-                    cx.notify();
-                }
-                TableEvent::ColumnWidthsChanged(widths) => {
-                    table.update(cx, |table, cx| {
-                        if table.delegate_mut().remember_widths(widths) {
-                            table.refresh(cx);
-                        }
-                        cx.notify();
-                    });
-                    cx.notify();
-                }
-                _ => {}
-            },
-        )
+                });
+                cx.notify();
+            }
+        })
         .detach();
         let updates = cx.spawn(async move |view, cx| {
             while published.changed().await.is_ok() {

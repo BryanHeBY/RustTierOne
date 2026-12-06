@@ -198,7 +198,7 @@ pub(crate) enum Action {
     #[cfg(target_os = "linux")]
     GrantDesktopAccess,
     Probe(String, ProbeTarget),
-    ProbeMoon(String, u64),
+    ProbeMoon(String, u64, MoonProbeRequest),
     Join(String),
     Leave(String),
     SetNetworkEnabled {
@@ -317,11 +317,12 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                         .map_err(|error| error.to_string());
                     probe = Some(result);
                 }
-                if let Action::ProbeMoon(ref id, revision) = action {
+                if let Action::ProbeMoon(ref id, revision, ref filter) = action {
                     probe_moons(
                         state.clone(),
                         service,
                         vec![(id.clone(), revision)],
+                        filter.clone(),
                         published.clone(),
                     );
                 }
@@ -388,7 +389,13 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                     pending_group,
                 });
                 if !targets.is_empty() {
-                    probe_moons(state.clone(), service, targets, published.clone());
+                    probe_moons(
+                        state.clone(),
+                        service,
+                        targets,
+                        MoonProbeRequest::default(),
+                        published.clone(),
+                    );
                 }
                 published.send_if_modified(|previous| {
                     let mut next = next.take().expect("watch calls the updater once");
@@ -440,18 +447,23 @@ fn probe_moons(
     state: PathBuf,
     service: Option<ServiceStatus>,
     targets: Vec<(String, u64)>,
+    filter: MoonProbeRequest,
     published: watch::Sender<Arc<View>>,
 ) {
+    let mut previous = BTreeMap::new();
     if !published.send_if_modified(|view| {
         if view.probing_moons() {
             return false;
         }
-        Arc::make_mut(view).moon_probes.extend(
-            targets
-                .iter()
-                .cloned()
-                .map(|key| (key, MoonProbeState::Running)),
-        );
+        let view = Arc::make_mut(view);
+        for key in &targets {
+            if let Some(MoonProbeState::Complete(Ok(rows))) = view
+                .moon_probes
+                .insert(key.clone(), MoonProbeState::Running)
+            {
+                previous.insert(key.clone(), rows);
+            }
+        }
         true
     }) {
         return;
@@ -476,11 +488,25 @@ fn probe_moons(
                         runtime
                             .block_on(async {
                                 connect(&state, service)?
-                                    .probe_moon(&target.0, &MoonProbeRequest::default())
+                                    .probe_moon(&target.0, &filter)
                                     .await
                             })
                             .map_err(|error| error.to_string())
                     });
+                let result = result.map(|mut rows| {
+                    if (filter.endpoint.is_some() || filter.root.is_some())
+                        && let Some(previous) = previous.remove(&target)
+                    {
+                        rows.extend(previous.into_iter().filter(|row| {
+                            filter
+                                .endpoint
+                                .as_ref()
+                                .is_some_and(|url| url != &row.endpoint)
+                                || filter.root.as_ref().is_some_and(|root| root != &row.root)
+                        }));
+                    }
+                    rows
+                });
                 finish_moon_probe(&sink, &target, result);
             }
         });
@@ -660,7 +686,7 @@ async fn change(client: &ManagementClient, action: Action) -> Result<(), Box<dyn
         | Action::Observe(_)
         | Action::Service(_)
         | Action::Probe(_, _)
-        | Action::ProbeMoon(_, _) => {
+        | Action::ProbeMoon(..) => {
             return Ok(());
         }
         Action::EditPeerName(edit) => return client.edit_peer_names(&edit).await,
