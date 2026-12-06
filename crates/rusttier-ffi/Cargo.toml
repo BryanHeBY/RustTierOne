@@ -12,7 +12,7 @@ name = "rusttierone"
 crate-type = ["cdylib"]
 
 [dependencies]
-rusttier = { path = "../rusttier", default-features = false, features = ["moon-endpoints", "peer-display-names"] }
+rusttier = { path = "../rusttier", default-features = false, features = ["moon-endpoints", "peer-display-names", "peer-speed-test"] }
 
 [target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
 serde_json = "1"

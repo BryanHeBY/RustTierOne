@@ -6,6 +6,7 @@
 #![allow(non_snake_case, reason = "Match the public RustTier C symbol names")]
 
 mod callbacks;
+mod moon_paths;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod runtime;
 mod snapshots;
@@ -21,6 +22,7 @@ use std::{ptr, slice};
 use rusttier::{Node, NodeOptions};
 
 use callbacks::{CallbackStore, RtNodeCallbacks, read_callbacks};
+use moon_paths::RtMoonEndpointCandidate;
 use snapshots::{
     PeerSnapshot, RtNetworkList, RtNetworkSnapshot, RtPeerList, RtPeerNetworkIpList,
     RtStatusSnapshot,
@@ -30,7 +32,7 @@ use types::{
     RtResult, WRONG_THREAD, error_code, sized_field,
 };
 
-const ABI_VERSION: u32 = 0x0001_0005;
+const ABI_VERSION: u32 = 0x0001_0006;
 
 #[repr(C)]
 pub struct RtNodeConfig {
@@ -453,6 +455,35 @@ unsafe extern "C" fn RT_Node_installMoon(
         call_node(node, |node| {
             node.install_moon(world, encoded.packet()?)
                 .map_err(error_code)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Node_replaceMoonEndpoints(
+    node: *mut RtNode,
+    endpoints: *const RtMoonEndpointCandidate,
+    count: usize,
+) -> RtResult {
+    // SAFETY: The caller supplies a live node and readable input span.
+    unsafe {
+        call_node(node, |node| {
+            node.replace_moon_endpoints(&moon_paths::read(endpoints, count)?)
+                .map_err(error_code)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Node_refreshMoonEndpoint(
+    node: *mut RtNode,
+    endpoint: *const RtMoonEndpointCandidate,
+) -> RtResult {
+    // SAFETY: The caller supplies a live node and readable endpoint.
+    unsafe {
+        call_node(node, |node| {
+            let path = endpoint.as_ref().ok_or(INVALID_ARGUMENT)?.path()?;
+            node.probe_moon_endpoint(path).map_err(error_code)
         })
     }
 }

@@ -32,8 +32,16 @@ Use `RT_Runtime_diagnostics` for safe diagnostic output. The runtime's network s
 
 ABI 1.4 adds `RT_Runtime_setDisplayName`, `RT_Runtime_setPeerAlias`, `RT_Runtime_peerNameSettings` and `RT_Runtime_peerDisplayNames` on Android and Linux. Names are optional and limited to 128 UTF-8 bytes. Peer aliases stay local and override the reported name. The host saves naming preferences and reapplies them when creating a runtime. Rust hosts can use the matching `NodeHandle` operations with the `peer-display-names` feature.
 
-
 ABI 1.5 adds `RT_Node_peerNetworkIps` and `RT_Runtime_peerNetworkIps`. Pass the node IDs to query and free the returned snapshot with `RT_PeerNetworkIpList_free`. Each entry identifies the peer and network and contains one controller-certified IP address with port zero. An empty list means the node has no applicable address claims for the requested peers.
+
+ABI 1.6 exposes Moon path candidates through `RT_Node_replaceMoonEndpoints` and `RT_Runtime_replaceMoonEndpoints`. Pass a complete list of resolved addresses for approved roots. Mark the preferred candidate and retain its alternatives. Use socket `-1` for UDP. A C runtime host attaches a protected, connected TCP descriptor with `RT_Runtime_attachMoonStream` and uses the returned socket ID in the candidate list. The SDK owns a duplicate. Change of the UDP generation closes those streams and requires the host to attach new ones. Use `RT_Runtime_closeMoonStream` when retiring an individual stream.
+
+Refresh candidate paths periodically with `RT_Node_refreshMoonEndpoint` or `RT_Runtime_refreshMoonEndpoint`. A preferred path takes priority while it has fresh authenticated direct replies, then automatic routing resumes. The candidate list is live state. The host stores its own preference and rebuilds the list when the active network, Moon definition or DNS answers change. When probing separately, use `RT_Runtime_probeMoonEndpointAtGeneration` with the generation the host used for DNS and connection setup. Rust hosts use `ResolvedMoonEndpoint::with_preference`, `NodeHandle::replace_moon_endpoints` and `NodeHandle::probe_moon_endpoint`.
+
+ABI 1.6 adds `RT_Runtime_startPeerSpeedTest` and `RT_Runtime_startMoonSpeedTest` on Android and Linux. Poll, cancel and free the returned handle. A peer test measures the current overlay route, which can include a relay. A Moon test binds both transfer directions to an exact physical endpoint and generation. Both sides need current controller-signed address credentials for the test's network. The reported duration is measured from the sender's pacing window start to its last submitted payload. Throughput counts the payload bytes received by the other node.
+
+Tests use at most 2 MiB/s and 8 MiB per direction. Defaults are 512 KiB/s and 1 MiB per direction over two seconds. Freeing a test requests cancellation. Hosts can use `RT_Runtime_setPeerSpeedTestResponder` to disable inbound tests in their runtime. Async Rust hosts use `NodeHandle::peer_speed_test` under `peer-speed-test` and additionally enable `moon-endpoints` for `NodeHandle::moon_speed_test`.
+
 | Target | Shared library | Release SDK architecture |
 | --- | --- | --- |
 | Linux | `librusttierone.so` | x64 and ARM64 |

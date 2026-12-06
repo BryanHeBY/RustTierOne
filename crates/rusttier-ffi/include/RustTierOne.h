@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define RT_ABI_VERSION UINT32_C(0x00010005)
+#define RT_ABI_VERSION UINT32_C(0x00010006)
 #define RT_FIRST_MOON_STREAM_SOCKET INT64_C(4611686018427387904)
 
 typedef struct RT_Node RT_Node;
@@ -46,6 +46,7 @@ enum {
 	RT_ERROR_NOT_AUTHORIZED = -14,
 	RT_ERROR_TIMED_OUT = -15,
 	RT_ERROR_STALE_GENERATION = -16,
+	RT_ERROR_CANCELLED = -17,
 };
 
 typedef struct RT_Version {
@@ -80,6 +81,18 @@ typedef struct RT_Endpoint {
 	uint32_t scope_id;
 	uint32_t flow_info;
 } RT_Endpoint;
+
+/* A resolved endpoint for a root in a trusted Moon definition.
+ * Set socket to -1 for UDP or to a Moon stream ID for TCP.
+ * Set preferred to 0 or 1. The runtime validates the identity and address
+ * against the attached stream. */
+typedef struct RT_MoonEndpointCandidate {
+	uint64_t world;
+	uint64_t root;
+	int64_t socket;
+	RT_Endpoint remote;
+	uint8_t preferred;
+} RT_MoonEndpointCandidate;
 
 typedef struct RT_Frame {
 	uint8_t source[6];
@@ -301,6 +314,12 @@ RT_API RT_ResultCode RT_CALL RT_Node_setNetworkEnabled(RT_Node *node, uint64_t n
 RT_API RT_ResultCode RT_CALL RT_Node_getNetworkEnabled(RT_Node *node, uint64_t network, uint8_t *enabled);
 RT_API RT_ResultCode RT_CALL RT_Node_requestNetworkConfiguration(RT_Node *node, uint64_t network);
 RT_API RT_ResultCode RT_CALL RT_Node_installMoon(RT_Node *node, uint64_t world, RT_Bytes encoded);
+/* Replace the complete candidate list (up to 256, or NULL and zero to clear).
+ * Keep fallback candidates in the list. Refresh preferred paths periodically
+ * with RT_Node_refreshMoonEndpoint to check their authenticated liveness. */
+RT_API RT_ResultCode RT_CALL RT_Node_replaceMoonEndpoints(RT_Node *node, const RT_MoonEndpointCandidate *endpoints,
+														  size_t count);
+RT_API RT_ResultCode RT_CALL RT_Node_refreshMoonEndpoint(RT_Node *node, const RT_MoonEndpointCandidate *endpoint);
 /* Use socket -1 for UDP or a host-owned stream ID at or above RT_FIRST_MOON_STREAM_SOCKET. */
 RT_API RT_ResultCode RT_CALL RT_Node_probeMoonEndpoint(RT_Node *node, uint64_t world, uint64_t root, int64_t socket,
 													   const RT_Endpoint *remote, uint64_t *ticket);
@@ -431,6 +450,20 @@ RT_API RT_ResultCode RT_CALL RT_Runtime_configureMoon(const RT_Runtime *runtime,
 													  RT_Bytes name, RT_Bytes encoded);
 RT_API RT_ResultCode RT_CALL RT_Runtime_moons(const RT_Runtime *runtime, RT_Buffer **out);
 RT_API RT_ResultCode RT_CALL RT_Runtime_deorbit(const RT_Runtime *runtime, uint64_t world);
+/* Attach a duplicate of a protected socket connected to the root's TCP port.
+ * The caller retains ownership of tcp_fd and can close it after the call.
+ * Do not read or write that connection after attaching it. A UDP generation
+ * change retires attached streams and clears the candidate list. The call
+ * sets the connection to nonblocking. Invoke on a control worker. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_attachMoonStream(const RT_Runtime *runtime, uint64_t generation, uint64_t world,
+														 uint64_t root, int32_t tcp_fd, int64_t *socket);
+RT_API RT_ResultCode RT_CALL RT_Runtime_closeMoonStream(const RT_Runtime *runtime, int64_t socket);
+/* Operate on the current generation. Use attached stream IDs for TCP.
+ * Borrow input only until the call returns. NULL and zero clears the list. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_replaceMoonEndpoints(const RT_Runtime *runtime, uint64_t generation,
+															 const RT_MoonEndpointCandidate *endpoints, size_t count);
+RT_API RT_ResultCode RT_CALL RT_Runtime_refreshMoonEndpoint(const RT_Runtime *runtime, uint64_t generation,
+															const RT_MoonEndpointCandidate *endpoint);
 enum {
 	RT_MOON_PROBE_VERIFIED = 1,
 	RT_MOON_PROBE_TIMED_OUT = 2,
@@ -442,10 +475,79 @@ typedef struct RT_MoonProbe {
 } RT_MoonProbe;
 /* Resolve on the selected Android Network. Pass tcp_fd -1 for UDP, or a
  * protected socket already connected to remote for Moon stream framing.
- * Invoke on a probe/control worker. TCP connect and DNS failures belong to the host. */
+ * Both probe variants duplicate tcp_fd and set the shared socket to nonblocking.
+ * The caller retains ownership of the original descriptor.
+ * Invoke on a probe/control worker. TCP connect and DNS failures belong to the host.
+ * This call uses the generation active at entry. Use the explicit-generation
+ * variant when DNS or connect might have completed on a previous network. */
 RT_API RT_ResultCode RT_CALL RT_Runtime_probeMoonEndpoint(const RT_Runtime *runtime, uint64_t world, uint64_t root,
 														  const RT_Endpoint *remote, int32_t tcp_fd,
 														  uint32_t timeout_ms, RT_MoonProbe *out);
+/* Return RT_ERROR_STALE_GENERATION if generation has been replaced. Pass the
+ * generation on which the host resolved the address and opened the socket. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_probeMoonEndpointAtGeneration(const RT_Runtime *runtime, uint64_t generation,
+																	  uint64_t world, uint64_t root,
+																	  const RT_Endpoint *remote, int32_t tcp_fd,
+																	  uint32_t timeout_ms, RT_MoonProbe *out);
+
+typedef struct RT_PeerSpeedTest RT_PeerSpeedTest;
+
+typedef struct RT_PeerSpeedTestOptions {
+	uint32_t duration_ms;			  /* Per direction, 250 through 10000. */
+	uint32_t max_bytes_per_second;	  /* 16 KiB through 2 MiB. */
+	uint32_t max_bytes_per_direction; /* 1 KiB through 8 MiB. */
+} RT_PeerSpeedTestOptions;
+
+typedef struct RT_PeerSpeedTestDirection {
+	uint64_t bytes_sent;
+	uint64_t bytes_received;
+	uint64_t duration_us;
+} RT_PeerSpeedTestDirection;
+
+typedef struct RT_PeerSpeedTestResult {
+	uint64_t peer;
+	uint64_t network;
+	uint64_t rtt_us;
+	RT_PeerSpeedTestDirection upload;
+	RT_PeerSpeedTestDirection download;
+} RT_PeerSpeedTestResult;
+
+typedef struct RT_MoonSpeedTestTarget {
+	uint64_t generation; /* Generation used by the host for DNS and connection setup. */
+	uint64_t world;
+	uint64_t root;
+	uint64_t network; /* Shared network used to authorize both nodes. */
+	RT_Endpoint remote;
+	int32_t tcp_fd; /* -1 for UDP, otherwise a protected and connected TCP descriptor. */
+} RT_MoonSpeedTestTarget;
+
+/* Start a bounded test along the current authenticated overlay peer path.
+ * Both nodes must have verifiable authorization for network. NULL uses SDK
+ * defaults of 2 seconds, 512 KiB/s, and 1 MiB per direction.
+ * Limits count application payload without protocol overhead. The caller
+ * owns the returned handle. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_startPeerSpeedTest(const RT_Runtime *runtime, uint64_t peer, uint64_t network,
+														   const RT_PeerSpeedTestOptions *options,
+														   RT_PeerSpeedTest **out);
+/* Test the exact resolved Moon route in both directions. Changing the UDP
+ * generation invalidates the test. The SDK duplicates tcp_fd and sets the
+ * connection nonblocking. The caller can close its descriptor after start
+ * and leaves the connection's I/O to the SDK. Poll, cancel and free the owned
+ * handle as for a peer test. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_startMoonSpeedTest(const RT_Runtime *runtime,
+														   const RT_MoonSpeedTestTarget *target,
+														   const RT_PeerSpeedTestOptions *options,
+														   RT_PeerSpeedTest **out);
+/* Return RT_ERROR_WOULD_BLOCK while active. Read the terminal status repeatedly.
+ * After a successful poll, compute bit/s as bytes_received * 8000000 / duration_us.
+ * RT_ERROR_NOT_FOUND means the peer did not negotiate the test protocol. */
+RT_API RT_ResultCode RT_CALL RT_PeerSpeedTest_poll(const RT_PeerSpeedTest *test, RT_PeerSpeedTestResult *out);
+/* Request cancellation. An already completed test retains its result. */
+RT_API RT_ResultCode RT_CALL RT_PeerSpeedTest_cancel(const RT_PeerSpeedTest *test);
+/* Request cancellation and release the handle. Serialize with other calls on it. */
+RT_API void RT_CALL RT_PeerSpeedTest_free(RT_PeerSpeedTest *test);
+/* Enable (1) or disable (0) the local responder. Defaults to enabled. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_setPeerSpeedTestResponder(const RT_Runtime *runtime, uint8_t enabled);
 RT_API RT_Bytes RT_CALL RT_Buffer_bytes(const RT_Buffer *buffer);
 RT_API void RT_CALL RT_Buffer_free(RT_Buffer *buffer);
 #endif

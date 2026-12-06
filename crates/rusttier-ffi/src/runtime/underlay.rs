@@ -120,6 +120,10 @@ impl WireTransport for Underlay {
         }
     }
 
+    async fn send_direct(&self, packet: OutgoingPacket) -> io::Result<()> {
+        self.send(packet).await
+    }
+
     fn allow_path(&self, _peer: Option<NodeId>, socket: i64, _: SocketAddr) -> bool {
         let current = self.0.borrow();
         current.socket.is_some() && (socket == -1 || socket == current.generation)
@@ -146,6 +150,12 @@ mod tests {
         let second = unsafe { Binding::from_udp_fd(2, new.as_raw_fd()) }.unwrap();
         let (binding, receiver) = watch::channel(Arc::new(first));
         let transport = Underlay(receiver);
+        let queued_diagnostic = transport.send_direct(OutgoingPacket {
+            socket: 1,
+            remote: peer.local_addr().unwrap(),
+            payload: b"old diagnostic".to_vec(),
+            ttl: 0,
+        });
         let mut buffer = [0; 16];
         let receive = async {
             tokio::time::timeout(Duration::from_secs(1), transport.receive(&mut buffer)).await
@@ -177,6 +187,15 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::AddrNotAvailable,
+        );
+        assert_eq!(
+            queued_diagnostic.await.unwrap_err().kind(),
+            io::ErrorKind::AddrNotAvailable,
+        );
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.recv(&mut buffer).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
         );
     }
 }

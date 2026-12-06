@@ -187,6 +187,18 @@ int main(void)
 	assert(RT_Node_status(host.node, &status) == RT_OK);
 
 	const RT_Endpoint remote = {.family = RT_FAMILY_IPV4, .port = 9993, .address = {192, 0, 2, 1}};
+	RT_MoonEndpointCandidate candidate = {
+		.world = NETWORK,
+		.root = address,
+		.socket = -1,
+		.remote = remote,
+		.preferred = 1,
+	};
+	assert(RT_Node_replaceMoonEndpoints(host.node, &candidate, 1) == RT_OK);
+	assert(RT_Node_refreshMoonEndpoint(host.node, &candidate) == RT_OK);
+	candidate.preferred = 2;
+	assert(RT_Node_replaceMoonEndpoints(host.node, &candidate, 1) == RT_ERROR_INVALID_ARGUMENT);
+	assert(RT_Node_replaceMoonEndpoints(host.node, NULL, 0) == RT_OK);
 	uint64_t ticket = 0;
 	uint64_t elapsed = 0;
 	assert(RT_Node_probeMoonEndpoint(host.node, NETWORK, address, -1, &remote, NULL) == RT_ERROR_INVALID_ARGUMENT);

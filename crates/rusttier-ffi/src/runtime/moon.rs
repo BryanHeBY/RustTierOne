@@ -2,18 +2,19 @@
 
 use std::{net::TcpStream, time::Duration};
 
-use rusttier::{ManagedMoon, MoonEndpoint, MoonTcpStreams, ResolvedMoonEndpoint};
+use rusttier::{ManagedMoon, MoonDiagnosticError, MoonEndpoint, ResolvedMoonEndpoint};
 use serde_json::{Value, json};
 use socket2::{Protocol, Type};
 
 use crate::{
     boundary,
-    types::{INVALID_ARGUMENT, NOT_FOUND, RtBytes, RtEndpoint, RtResult, error_code},
+    moon_paths::{self, RtMoonEndpointCandidate},
+    types::{HALTED, INVALID_ARGUMENT, NOT_FOUND, RtBytes, RtEndpoint, RtResult, error_code},
 };
 
 use super::{
-    RtBuffer, RtRuntime, STALE_GENERATION, buffer, io_status, query, runtime_status, underlay,
-    with_runtime,
+    RtBuffer, RtRuntime, STALE_GENERATION, Session, buffer, io_status, lock_status, query,
+    runtime_status, underlay, with_runtime,
 };
 
 pub(super) fn view(moons: Vec<ManagedMoon>) -> Vec<Value> {
@@ -123,19 +124,166 @@ unsafe extern "C" fn RT_Runtime_deorbit(handle: *const RtRuntime, world: u64) ->
     }
 }
 
+impl RtRuntime {
+    pub(super) fn moon_session(
+        &self,
+        generation: u64,
+    ) -> Result<std::sync::MutexGuard<'_, Session>, RtResult> {
+        let session = self.session.try_lock().map_err(lock_status)?;
+        if session.stopping || self.node.memberships().has_changed().is_err() {
+            return Err(HALTED);
+        }
+        if generation == 0 || self.binding.borrow().generation as u64 != generation {
+            return Err(STALE_GENERATION);
+        }
+        Ok(session)
+    }
+
+    fn checked_moon_path(
+        &self,
+        session: &Session,
+        candidate: ResolvedMoonEndpoint,
+    ) -> Result<ResolvedMoonEndpoint, RtResult> {
+        let Some(socket) = candidate.stream_socket() else {
+            return Ok(candidate);
+        };
+        let attached = session
+            .moon_streams
+            .get(&socket)
+            .copied()
+            .filter(|_| self.streams.is_connected(socket))
+            .ok_or(NOT_FOUND)?;
+        candidate.normalize_stream(attached).ok_or(NOT_FOUND)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Runtime_attachMoonStream(
+    handle: *const RtRuntime,
+    generation: u64,
+    world: u64,
+    root: u64,
+    tcp_fd: i32,
+    output: *mut i64,
+) -> RtResult {
+    if output.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: The caller supplies a live node, TCP descriptor and writable output.
+    unsafe {
+        output.write(-1);
+        with_runtime(handle, |host| {
+            moon_paths::validate_ids(world, root)?;
+            let mut network = {
+                let _session = host.moon_session(generation)?;
+                let network = host.binding.subscribe();
+                if network
+                    .borrow()
+                    .local_address()
+                    .map_err(io_status)?
+                    .is_none()
+                {
+                    return Err(STALE_GENERATION);
+                }
+                network
+            };
+            let tcp = TcpStream::from(
+                underlay::duplicate(tcp_fd, Type::STREAM, Protocol::TCP).map_err(io_status)?,
+            );
+            let address = tcp.peer_addr().map_err(io_status)?;
+            if !MoonEndpoint::accepts_address(address) {
+                return Err(INVALID_ARGUMENT);
+            }
+            tcp.set_nonblocking(true).map_err(io_status)?;
+            let endpoint = host.executor.block_on(async {
+                let tcp = tokio::net::TcpStream::from_std(tcp).map_err(io_status)?;
+                tokio::select! {
+                    biased;
+                    _ = network.changed() => Err(STALE_GENERATION),
+                    result = host.streams.connect(tcp, world, root) => result.map_err(io_status),
+                }
+            })?;
+            let socket = endpoint
+                .stream_socket()
+                .expect("attached Moon connection has a stream socket ID");
+            let mut session = host
+                .moon_session(generation)
+                .inspect_err(|_| host.streams.close(socket))?;
+            session
+                .moon_streams
+                .retain(|&socket, _| host.streams.is_connected(socket));
+            session.moon_streams.insert(socket, endpoint);
+            output.write(socket);
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Runtime_closeMoonStream(handle: *const RtRuntime, socket: i64) -> RtResult {
+    // SAFETY: The caller keeps the handle live.
+    unsafe {
+        with_runtime(handle, |host| {
+            let mut session = host.session.try_lock().map_err(lock_status)?;
+            if session.moon_streams.remove(&socket).is_some() {
+                host.streams.close(socket);
+                if !session.stopping {
+                    host.executor
+                        .block_on(host.node.retire_moon_streams(vec![socket]))
+                        .map_err(runtime_status)?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Runtime_replaceMoonEndpoints(
+    handle: *const RtRuntime,
+    generation: u64,
+    endpoints: *const RtMoonEndpointCandidate,
+    count: usize,
+) -> RtResult {
+    // SAFETY: The caller supplies a live node and readable input span.
+    unsafe {
+        with_runtime(handle, |host| {
+            let session = host.moon_session(generation)?;
+            let mut paths = moon_paths::read(endpoints, count)?;
+            for path in &mut paths {
+                *path = host.checked_moon_path(&session, *path)?;
+            }
+            host.executor
+                .block_on(host.node.replace_moon_endpoints(paths))
+                .map_err(runtime_status)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Runtime_refreshMoonEndpoint(
+    handle: *const RtRuntime,
+    generation: u64,
+    endpoint: *const RtMoonEndpointCandidate,
+) -> RtResult {
+    // SAFETY: The caller supplies a live node and readable endpoint.
+    unsafe {
+        with_runtime(handle, |host| {
+            let session = host.moon_session(generation)?;
+            let path = endpoint.as_ref().ok_or(INVALID_ARGUMENT)?.path()?;
+            let path = host.checked_moon_path(&session, path)?;
+            host.executor
+                .block_on(host.node.probe_moon_endpoint(path))
+                .map_err(runtime_status)
+        })
+    }
+}
+
 #[repr(C)]
 #[derive(Default)]
 pub struct RtMoonProbe {
     outcome: u32,
     elapsed_ms: u64,
-}
-
-struct Stream<'a>(&'a MoonTcpStreams, i64);
-
-impl Drop for Stream<'_> {
-    fn drop(&mut self) {
-        self.0.close(self.1);
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -148,6 +296,49 @@ unsafe extern "C" fn RT_Runtime_probeMoonEndpoint(
     timeout_ms: u32,
     output: *mut RtMoonProbe,
 ) -> RtResult {
+    // SAFETY: The caller provides writable output, a live node and an optional live TCP FD.
+    unsafe {
+        probe(
+            handle,
+            None,
+            (world, root, remote, tcp_fd),
+            timeout_ms,
+            output,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Runtime_probeMoonEndpointAtGeneration(
+    handle: *const RtRuntime,
+    generation: u64,
+    world: u64,
+    root: u64,
+    remote: *const RtEndpoint,
+    tcp_fd: i32,
+    timeout_ms: u32,
+    output: *mut RtMoonProbe,
+) -> RtResult {
+    // SAFETY: The caller provides writable output, a live node and an optional live TCP FD.
+    unsafe {
+        probe(
+            handle,
+            Some(generation),
+            (world, root, remote, tcp_fd),
+            timeout_ms,
+            output,
+        )
+    }
+}
+
+/// The caller keeps the runtime, descriptor and endpoint live and supplies writable output.
+unsafe fn probe(
+    handle: *const RtRuntime,
+    generation: Option<u64>,
+    (world, root, remote, tcp_fd): (u64, u64, *const RtEndpoint, i32),
+    timeout_ms: u32,
+    output: *mut RtMoonProbe,
+) -> RtResult {
     if output.is_null() {
         return INVALID_ARGUMENT;
     }
@@ -155,6 +346,13 @@ unsafe extern "C" fn RT_Runtime_probeMoonEndpoint(
     unsafe {
         output.write(RtMoonProbe::default());
         with_runtime(handle, |host| {
+            let mut network = if let Some(generation) = generation {
+                let _session = host.moon_session(generation)?;
+                host.binding.subscribe()
+            } else {
+                host.binding.subscribe()
+            };
+            let socket = generation.map_or_else(|| network.borrow().generation, |id| id as i64);
             if tcp_fd < -1 || timeout_ms == 0 || timeout_ms > 24_000 {
                 return Err(INVALID_ARGUMENT);
             }
@@ -178,25 +376,22 @@ unsafe extern "C" fn RT_Runtime_probeMoonEndpoint(
                 None
             };
             let connected = tcp.is_some();
-            let mut network = host.binding.subscribe();
             let result = host.executor.block_on(async {
                 let diagnostic = async {
-                    let _stream;
-                    let target = if let Some(socket) = tcp {
-                        let socket = tokio::net::TcpStream::from_std(socket).map_err(io_status)?;
-                        let target = match host.streams.connect(socket, world, root).await {
-                            Ok(target) => target,
-                            Err(_) => return Ok(RtMoonProbe { outcome: 3, elapsed_ms: 0 }),
-                        };
-                        _stream = target.stream_socket().map(|id| Stream(&host.streams, id));
-                        target
+                    let result = if let Some(tcp) = tcp {
+                        let tcp = tokio::net::TcpStream::from_std(tcp).map_err(io_status)?;
+                        host.streams.probe_moon_path(&host.node, world, root, address, Some(tcp)).await
                     } else {
-                        ResolvedMoonEndpoint::udp(world, root, address)
+                        let path = ResolvedMoonEndpoint::udp_on_socket(world, root, address, socket)
+                            .ok_or(INVALID_ARGUMENT)?;
+                        host.node.probe_moon_path(path).await
                     };
-                    let ticket = host.node.start_moon_diagnostic(target).await.map_err(runtime_status)?
-                        .ok_or(NOT_FOUND)?;
-                    let elapsed_ms = host.node.wait_for_moon_diagnostic(ticket).await.map_err(runtime_status)?;
-                    Ok::<_, RtResult>(RtMoonProbe { outcome: 1, elapsed_ms })
+                    match result {
+                        Ok(elapsed_ms) => Ok(RtMoonProbe { outcome: 1, elapsed_ms }),
+                        Err(MoonDiagnosticError::Transport(_)) => Ok(RtMoonProbe { outcome: 3, elapsed_ms: 0 }),
+                        Err(MoonDiagnosticError::Unavailable) => Err(NOT_FOUND),
+                        Err(MoonDiagnosticError::Runtime(error)) => Err(runtime_status(error)),
+                    }
                 };
                 tokio::select! {
                     biased;

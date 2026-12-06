@@ -3,9 +3,11 @@
 mod moon;
 mod peer_names;
 mod port;
+mod speed_test;
 mod underlay;
 
 use std::{
+    collections::BTreeMap,
     io,
     path::PathBuf,
     ptr,
@@ -15,7 +17,7 @@ use std::{
 
 use rusttier::{
     DirectoryStateStore, MoonTcpStreams, MoonTcpTransport, NodeHandle, NodeOptions, NodeRuntime,
-    RuntimeError,
+    ResolvedMoonEndpoint, RuntimeError,
 };
 use serde_json::json;
 use tokio::{runtime::Runtime, sync::watch};
@@ -40,6 +42,7 @@ struct Session {
     runtime: NodeRuntime,
     terminal: Option<RtResult>,
     stopping: bool,
+    moon_streams: BTreeMap<i64, ResolvedMoonEndpoint>,
 }
 
 pub struct RtRuntime {
@@ -161,6 +164,7 @@ unsafe extern "C" fn RT_Runtime_new(directory: RtBytes, output: *mut *mut RtRunt
                     runtime,
                     terminal: None,
                     stopping: false,
+                    moon_streams: BTreeMap::new(),
                 }),
                 binding,
                 streams,
@@ -190,7 +194,7 @@ unsafe extern "C" fn RT_Runtime_updateUdp(
                 return Err(INVALID_ARGUMENT);
             }
             let generation = generation as i64;
-            let session = host.session.try_lock().map_err(lock_status)?;
+            let mut session = host.session.try_lock().map_err(lock_status)?;
             if session.stopping || host.node.memberships().has_changed().is_err() {
                 return Err(HALTED);
             }
@@ -218,8 +222,18 @@ unsafe extern "C" fn RT_Runtime_updateUdp(
                     return Err(INVALID_ARGUMENT);
                 }
             }
+            // Withdraw the previous network's DNS answers before making the new socket usable.
+            host.executor
+                .block_on(host.node.replace_moon_endpoints(Vec::new()))
+                .map_err(runtime_status)?;
+            let mut retired: Vec<_> = std::mem::take(&mut session.moon_streams)
+                .into_keys()
+                .collect();
+            for &socket in &retired {
+                host.streams.close(socket);
+            }
             let previous = host.binding.send_replace(Arc::new(next)).generation;
-            let retired = (previous > 0).then_some(previous).into_iter().collect();
+            retired.extend((previous > 0).then_some(previous));
             host.executor
                 .block_on(host.node.update_wire_endpoints(endpoints, retired))
                 .map_err(runtime_status)
