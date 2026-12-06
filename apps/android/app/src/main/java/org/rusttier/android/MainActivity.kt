@@ -69,6 +69,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -173,12 +174,17 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
     }
     val selectedProfile = list.firstOrNull { it.id == selected }
     val inNetworkDetails = tab == 0 && selectedProfile != null
+    var moonNavigation by rememberSaveable(stateSaver = MoonNavigation.Saver) { mutableStateOf(MoonNavigation()) }
+    val inMoonDetails = tab == 1 && moonNavigation.world != null
     val returnToNetworks: () -> Unit = {
         selected = null
         tab = 0
     }
     val canReturnToNetworks = tab != 0 || inNetworkDetails
-    BackHandler(enabled = canReturnToNetworks, onBack = returnToNetworks)
+    val goBack: () -> Unit = {
+        if (inMoonDetails) moonNavigation = moonNavigation.parent() else returnToNetworks()
+    }
+    BackHandler(enabled = canReturnToNetworks, onBack = goBack)
 
     Scaffold(
         topBar = {
@@ -194,7 +200,14 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
                         ConnectionBadge(connection)
                     }
                 }
-                AppTabs(tab, { tab = it }, inNetworkDetails, returnToNetworks.takeIf { canReturnToNetworks })
+                AppTabs(tab, { next ->
+                    if (next != 1) moonNavigation = MoonNavigation()
+                    tab = next
+                }, when {
+                    inMoonDetails -> R.string.back_moon
+                    inNetworkDetails -> R.string.back_networks
+                    else -> null
+                }, goBack.takeIf { canReturnToNetworks })
             }
         },
     ) { inset ->
@@ -271,7 +284,7 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
                     }
                 }
             }
-            1 -> Peers(connection, Modifier.padding(inset))
+            1 -> Peers(connection, Modifier.padding(inset), moonNavigation) { moonNavigation = it }
             2 -> Diagnostics(connection, Modifier.padding(inset))
             3 -> SettingsScreen(appearance, changeAppearance, openMoons = { tab = 1 }, modifier = Modifier.padding(inset))
         }
@@ -298,8 +311,8 @@ private val navigationTabs = listOf(
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun AppTabs(selected: Int, selectTab: (Int) -> Unit, inNetworkDetails: Boolean, backToNetworks: (() -> Unit)?) {
-    val leadingIcon = painterResource(if (inNetworkDetails) R.drawable.ic_back_networks else R.drawable.ic_network_home)
+private fun AppTabs(selected: Int, selectTab: (Int) -> Unit, backLabel: Int?, backToNetworks: (() -> Unit)?) {
+    val leadingIcon = painterResource(if (backLabel != null) R.drawable.ic_back_networks else R.drawable.ic_network_home)
     val leadingSlot = Modifier.size(48.dp)
     val leadingTint = MaterialTheme.colorScheme.primary
     Row(
@@ -310,7 +323,7 @@ private fun AppTabs(selected: Int, selectTab: (Int) -> Unit, inNetworkDetails: B
             IconButton(onClick = backToNetworks, modifier = leadingSlot) {
                 Icon(
                     leadingIcon,
-                    contentDescription = stringResource(if (inNetworkDetails) R.string.back_networks else R.string.network_home),
+                    contentDescription = stringResource(backLabel ?: R.string.network_home),
                     tint = leadingTint,
                 )
             }
@@ -399,14 +412,17 @@ private fun AddNetwork(existing: Set<String>, dismiss: () -> Unit, save: (Profil
 }
 
 @Composable
-private fun Peers(connection: ConnectionState, modifier: Modifier) {
+private fun Peers(
+    connection: ConnectionState, modifier: Modifier,
+    moonNavigation: MoonNavigation, navigate: (MoonNavigation) -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
     val names = remember { PeerNames.get(context) }
     val nameSettings by names.view.collectAsState()
     var aliasPeer by rememberSaveable { mutableStateOf<String?>(null) }
     var addressPeer by rememberSaveable { mutableStateOf<String?>(null) }
-    MoonPeerList(connection.selectedProfiles.isNotEmpty(), modifier) {
+    MoonPeerList(connection.selectedProfiles.isNotEmpty(), modifier, moonNavigation, navigate) {
         if (connection.peers.isEmpty()) item {
             Text(stringResource(R.string.no_peers), Modifier.padding(vertical = 10.dp), color = colors.onSurfaceVariant)
         }
@@ -451,16 +467,31 @@ private fun Peers(connection: ConnectionState, modifier: Modifier) {
                         androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
                         TextButton(onClick = { aliasPeer = peer.id }) { Text(stringResource(R.string.edit_peer_alias)) }
                     }
-                    peer.networkIps.firstOrNull()?.let { entry ->
-                        val first = entry.address + if (peer.networkIps.size > 1) " …" else ""
-                        val readable = stringResource(R.string.peer_ips)
-                        Surface(onClick = { addressPeer = peer.id },
-                            modifier = Modifier.semantics { contentDescription = "$readable · $first" },
-                            shape = MaterialTheme.shapes.small, color = colors.secondaryContainer) {
-                            Text(first, Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) {
+                            peer.networkIps.firstOrNull()?.let { entry ->
+                                val readable = stringResource(R.string.peer_ips)
+                                val chipColor = if (colors.surface.luminance() < 0.5f) {
+                                    Color(0xFF233A50)
+                                } else {
+                                    Color(0xFFC9DDF1)
+                                }
+                                Surface(onClick = { addressPeer = peer.id },
+                                    modifier = Modifier.semantics { contentDescription = "$readable · ${entry.address}" },
+                                    shape = MaterialTheme.shapes.small, color = chipColor) {
+                                    Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(entry.address, Modifier.weight(1f, fill = false),
+                                            style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (peer.networkIps.size > 1) Text("⋯", style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                            }
                         }
+                        TextButton(onClick = {}, enabled = false) { Text(stringResource(R.string.peer_speed_test)) }
                     }
                 }
             }

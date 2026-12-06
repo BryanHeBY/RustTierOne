@@ -31,6 +31,52 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class VpnLifecycleTest {
     @Test
+    fun navigatesMoonEndpointDetailsAndKeepsTabPositions() = runBlocking<Unit> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val settings = MoonSettings.get(context)
+        val previous = settings.view.value
+        val id = "000000aabbccddee"
+        val endpoint = "tcp://moon.example.net:8443"
+        val fixture = MoonEntry(id, name = "Endpoint table fixture", waiting = false, revision = 123L,
+            roots = listOf(MoonRoot("aabbccddee", listOf(endpoint, "udp://192.0.2.1:9993"))))
+        instrumentation.runOnMainSync {
+            settings.receive(org.json.JSONObject().put("entries", org.json.JSONArray(listOf(fixture.json())))
+                .put("results", org.json.JSONObject()).toString())
+        }
+        val activity = instrumentation.startActivitySync(
+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        val automation = instrumentation.uiAutomation
+        val peers = context.getString(R.string.peers)
+        val back = context.getString(R.string.back_moon)
+        try {
+            automation.clickControl(peers)
+            val tabBounds = Rect().also { automation.waitForControl(peers, clickable = false).getBoundsInScreen(it) }
+            automation.clickControl(fixture.name)
+            automation.waitForControl(context.getString(R.string.moon_endpoint_status), clickable = false)
+            automation.clickControl("TCP 8443")
+            automation.waitForControl(endpoint, clickable = false)
+            val detailBounds = Rect().also { automation.waitForControl(peers, clickable = false).getBoundsInScreen(it) }
+            assertEquals(tabBounds, detailBounds)
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            automation.waitForControl(context.getString(R.string.moon_endpoint_status), clickable = false)
+            automation.clickControl(back)
+            automation.waitForControl(context.getString(R.string.moon_orbits), clickable = false)
+            automation.clickControl("TCP 8443")
+            automation.waitForControl(endpoint, clickable = false)
+            automation.clickControl(back)
+            automation.waitForControl(context.getString(R.string.moon_endpoint_status), clickable = false)
+        } finally {
+            instrumentation.runOnMainSync {
+                activity.finish()
+                settings.receive(org.json.JSONObject().put("entries", org.json.JSONArray(previous.map(MoonEntry::json)))
+                    .put("results", org.json.JSONObject()).toString())
+            }
+        }
+    }
+
+    @Test
     fun sharesOneVpnAcrossProfilesAndStopsCleanly() = runBlocking {
         // A validated fallback outranks both captive Wi-Fi and unvalidated Wi-Fi.
         val validatedCellular = underlayRank(1, validated = true, captive = false)

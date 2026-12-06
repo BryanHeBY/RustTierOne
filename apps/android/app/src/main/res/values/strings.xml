@@ -113,4 +113,15 @@
     <string name="discovered_peers">Discovered peers</string>
     <string name="vpn_route_conflict">An enabled network already owns one of these addresses or routes.</string>
     <plurals name="vpn_network_count"><item quantity="one">%d network</item><item quantity="other">%d networks</item></plurals>
+    <string name="back_moon">Back to Moon list or details</string>
+    <string name="moon_test_endpoint">Test this endpoint</string>
+    <string name="moon_no_endpoints">No endpoints published</string>
+    <string name="moon_port">Protocol / port</string>
+    <string name="moon_endpoint_status">Connectivity</string>
+    <string name="moon_endpoint_latency">Latency</string>
+    <string name="moon_not_tested">Not tested</string>
+    <string name="moon_verified_short">Verified</string>
+    <string name="moon_unverified_short">Unverified</string>
+    <string name="moon_tested_at">Tested %1$s</string>
+    <string name="peer_speed_test">Speed test</string>
 </resources>

@@ -113,4 +113,15 @@
     <string name="discovered_peers">已发现的对端</string>
     <string name="vpn_route_conflict">其中一个地址或路由已被其他启用的网络占用。</string>
     <plurals name="vpn_network_count"><item quantity="other">%d 个网络</item></plurals>
+    <string name="back_moon">返回上一级</string>
+    <string name="moon_test_endpoint">探测此端点</string>
+    <string name="moon_no_endpoints">未发布端点</string>
+    <string name="moon_port">协议 / 端口</string>
+    <string name="moon_endpoint_status">连通性</string>
+    <string name="moon_endpoint_latency">延迟</string>
+    <string name="moon_not_tested">未探测</string>
+    <string name="moon_verified_short">已验证</string>
+    <string name="moon_unverified_short">未验证</string>
+    <string name="moon_tested_at">探测于 %1$s</string>
+    <string name="peer_speed_test">测速</string>
 </resources>

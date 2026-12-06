@@ -79,6 +79,28 @@ fn candidates(moon: &Moon) -> BTreeSet<(u64, MoonEndpoint)> {
         .collect()
 }
 
+#[derive(Deserialize)]
+struct ProbeRequest {
+    world: String,
+    root: Option<String>,
+    endpoint: Option<String>,
+}
+
+impl ProbeRequest {
+    fn target(&self) -> Result<Option<(u64, MoonEndpoint)>, String> {
+        match (&self.root, &self.endpoint) {
+            (None, None) => Ok(None),
+            (Some(root), Some(endpoint)) => Ok(Some((
+                hex_id(root, 10)?,
+                endpoint
+                    .parse::<MoonEndpoint>()
+                    .map_err(|error| error.to_string())?,
+            ))),
+            _ => Err("Moon probe requires both the root and endpoint".to_owned()),
+        }
+    }
+}
+
 pub(super) async fn probe_requests(
     host: &Host,
     node: &NodeHandle,
@@ -86,8 +108,12 @@ pub(super) async fn probe_requests(
     mut requests: watch::Receiver<String>,
 ) {
     while requests.changed().await.is_ok() {
-        let world = requests.borrow_and_update().clone();
-        let result = match hex_id(&world, 16) {
+        let request = requests.borrow_and_update().clone();
+        let Ok(request) = serde_json::from_str::<ProbeRequest>(&request) else {
+            continue;
+        };
+        let world = &request.world;
+        let result = match hex_id(world, 16) {
             Ok(id) => match node.moons().await {
                 Ok(moons) => moons.into_iter().find(|moon| moon.id == id),
                 Err(_) => return,
@@ -100,9 +126,21 @@ pub(super) async fn probe_requests(
             );
             continue;
         };
+        let mut endpoints = candidates(&moon);
+        let target = request.target();
+        if let Ok(Some(target)) = &target {
+            // Restrict network requests to the signed definition for this exact root.
+            endpoints.retain(|endpoint| endpoint == target);
+        }
+        if target.is_err() || endpoints.is_empty() {
+            let _ = host.publish_moon_probe(
+                &json!({"id": world, "revision": moon.timestamp, "results": [], "unavailable": true}).to_string(),
+            );
+            continue;
+        }
         let deadline = Instant::now() + Duration::from_secs(24);
         let mut results = Vec::new();
-        for (root, endpoint) in candidates(&moon) {
+        for (root, endpoint) in endpoints {
             let addresses = timeout_at(deadline, endpoint.resolve()).await;
             let Ok(Ok(addresses)) = addresses else {
                 results.push(json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(), "outcome": "dns-failed"}));

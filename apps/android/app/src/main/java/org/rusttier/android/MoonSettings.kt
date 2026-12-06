@@ -25,12 +25,20 @@ internal data class MoonRoot(val id: String, val endpoints: List<String>) {
     fun json() = JSONObject().put("id", id).put("endpoints", JSONArray(endpoints))
 }
 
+internal data class MoonEndpointRow(val root: String, val url: String) {
+    val protocol get() = url.substringBefore("://")
+    val port get() = url.substringAfterLast(':')
+}
+
 internal data class MoonProbeRow(
     val root: String, val endpoint: String, val address: String?, val outcome: String, val elapsedMs: Long?,
 )
 
 internal data class MoonProbeState(
-    val running: Boolean = false, val unavailable: Boolean = false, val rows: List<MoonProbeRow> = emptyList(),
+    val running: Boolean = false,
+    val unavailable: Boolean = false,
+    val rows: List<MoonProbeRow> = emptyList(),
+    val testedAt: Map<MoonEndpointRow, Long> = emptyMap(),
 )
 
 internal data class MoonEntry(
@@ -44,6 +52,8 @@ internal data class MoonEntry(
     val error: String? = null,
     val revision: Long? = null,
 ) {
+    fun endpoints() = roots.flatMap { root -> root.endpoints.map { MoonEndpointRow(root.id, it) } }
+
     fun json() = JSONObject().put("id", id).put("seed", seed).put("name", name)
         .put("waiting", waiting).put("directRootPath", direct).put("roots", JSONArray(roots.map(MoonRoot::json)))
         .put("revision", revision)
@@ -94,26 +104,31 @@ internal class MoonSettings private constructor(context: Context) {
     val probes = probeState.asStateFlow()
     private val refreshPending = MutableStateFlow(false)
     val refreshing = refreshPending.asStateFlow()
-    private val queuedProbes = ArrayDeque<String>()
-    private var activeProbe: String? = null
+    private data class ProbeRequest(val id: String, val endpoint: MoonEndpointRow? = null) {
+        fun json() = JSONObject().put("world", id).put("root", endpoint?.root).put("endpoint", endpoint?.url).toString()
+    }
+
+    private val queuedProbes = ArrayDeque<ProbeRequest>()
+    private var activeProbe: ProbeRequest? = null
 
     fun refresh() {
         if (refreshPending.value || activeProbe != null) return
         refreshPending.value = RustTierVpnService.refreshPeers()
     }
 
-    fun probe(id: String) {
+    fun probe(id: String, endpoint: MoonEndpointRow? = null) {
         if (refreshPending.value || activeProbe != null) return
-        queuedProbes.addLast(id)
+        queuedProbes.addLast(ProbeRequest(id, endpoint))
         probeNext()
     }
 
     private fun probeNext() {
         // The bridge carries one request at a time. Wait for its result before sending another.
-        val id = queuedProbes.removeFirstOrNull() ?: return
-        val started = RustTierVpnService.probeMoon(id)
-        activeProbe = id.takeIf { started }
-        probeState.value = probeState.value + (id to MoonProbeState(started, !started))
+        val request = queuedProbes.removeFirstOrNull() ?: return
+        val started = RustTierVpnService.probeMoon(request.json())
+        activeProbe = request.takeIf { started }
+        val previous = probeState.value[request.id]
+        probeState.value = probeState.value + (request.id to MoonProbeState(started, !started, previous?.rows.orEmpty(), previous?.testedAt.orEmpty()))
         if (!started) queuedProbes.clear()
     }
 
@@ -127,17 +142,26 @@ internal class MoonSettings private constructor(context: Context) {
     fun receiveProbe(encoded: String) {
         val result = JSONObject(encoded)
         val id = moonId(result.optString("id")) ?: return
-        if (activeProbe != id) return
+        val request = activeProbe?.takeIf { it.id == id } ?: return
         activeProbe = null
         val moon = applied.find { it.id == id }
-        if (moon == null || result.optionalLong("revision") != moon.revision) {
+        if (moon == null || (result.optionalLong("revision") != null && result.optionalLong("revision") != moon.revision)) {
             probeState.value = probeState.value - id
         } else {
             val rows = result.optJSONArray("results").objects().map { row ->
                 MoonProbeRow(row.optString("root"), row.optString("endpoint"), row.optional("address"),
                     row.optString("outcome"), row.optionalLong("elapsedMs"))
             }
-            probeState.value = probeState.value + (id to MoonProbeState(unavailable = result.optBoolean("unavailable"), rows = rows))
+            val endpoint = request.endpoint
+            val otherRows = if (endpoint == null) emptyList() else probeState.value[id]?.rows.orEmpty().filterNot {
+                it.root == endpoint.root && it.endpoint == endpoint.url
+            }
+            val finished = System.currentTimeMillis()
+            val measured = rows.associate { MoonEndpointRow(it.root, it.endpoint) to finished }
+            val previousTimes = if (endpoint == null) emptyMap() else probeState.value[id]?.testedAt.orEmpty() - endpoint
+            probeState.value = probeState.value + (id to MoonProbeState(
+                unavailable = result.optBoolean("unavailable"), rows = otherRows + rows,
+                testedAt = previousTimes + measured))
         }
         probeNext()
     }
@@ -163,7 +187,7 @@ internal class MoonSettings private constructor(context: Context) {
         val previous = applied.associateBy(MoonEntry::id)
         val current = nextApplied.associateBy(MoonEntry::id)
         probeState.value = probeState.value.filter { (id, probe) ->
-            id == activeProbe || (id in current && !probe.running && previous[id]?.revision == current[id]?.revision)
+            id == activeProbe?.id || (id in current && !probe.running && previous[id]?.revision == current[id]?.revision)
         }
         applied = nextApplied
         edits = nextEdits
@@ -173,11 +197,11 @@ internal class MoonSettings private constructor(context: Context) {
         if (refreshPending.value) {
             state.value.filter { moon ->
                 !moon.waiting && moon.revision != null && moon.roots.any { it.endpoints.isNotEmpty() }
-            }.mapTo(queuedProbes, MoonEntry::id)
+            }.mapTo(queuedProbes) { ProbeRequest(it.id) }
             probeNext()
             refreshPending.value = false
         } else {
-            queuedProbes.retainAll(current.keys)
+            queuedProbes.removeAll { it.id !in current }
         }
         return updated
     }
