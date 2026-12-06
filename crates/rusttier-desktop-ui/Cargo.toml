@@ -45,3 +45,6 @@ zeroize = "1"
 
 [target.'cfg(all(windows, target_env = "msvc"))'.build-dependencies]
 find-msvc-tools = "0.1"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net"] }
