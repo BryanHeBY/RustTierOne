@@ -9,7 +9,7 @@ internal object NativeVpn {
         System.loadLibrary("RustTierOneJNI")
     }
 
-    external fun create(): Long
+    external fun create(respondToPeerSpeedTests: Boolean): Long
     external fun run(session: Long, host: TunnelHost, directory: String): String?
     external fun refresh(session: Long)
     external fun observePeers(session: Long, enabled: Boolean)
@@ -21,6 +21,7 @@ internal object NativeVpn {
     external fun updateMoonPreferences(session: Long, choices: String)
     external fun probeMoon(session: Long, world: String)
     external fun testPeerSpeed(session: Long, request: String)
+    external fun setPeerSpeedResponder(session: Long, enabled: Boolean)
     external fun checkPeerSpeedSupport(session: Long, request: String)
     external fun stop(session: Long)
 }

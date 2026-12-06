@@ -23,6 +23,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -73,6 +74,7 @@ internal fun SettingsScreen(
     val context = LocalContext.current
     val names = remember { PeerNames.get(context) }
     val nameSettings by names.view.collectAsState()
+    var speedResponder by remember { mutableStateOf(PeerSpeedResponderPreference.load(context)) }
     var editName by rememberSaveable { mutableStateOf(false) }
     LazyColumn(
         modifier.fillMaxSize().padding(horizontal = 16.dp),
@@ -91,6 +93,22 @@ internal fun SettingsScreen(
         }
         item {
             OutlinedButton(onClick = openMoons) { Text(stringResource(R.string.open_moons_in_peers)) }
+        }
+        item {
+            val label = stringResource(R.string.peer_speed_responder)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(label, style = MaterialTheme.typography.titleMedium)
+                    Text(stringResource(R.string.peer_speed_responder_description),
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(checked = speedResponder, onCheckedChange = { enabled ->
+                    PeerSpeedResponderPreference.save(context, enabled)
+                    speedResponder = enabled
+                    RustTierVpnService.setPeerSpeedResponder(enabled)
+                }, modifier = Modifier.semantics { contentDescription = label })
+            }
         }
         item {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

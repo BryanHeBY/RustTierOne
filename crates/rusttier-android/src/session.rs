@@ -284,6 +284,7 @@ pub(super) struct Signals {
     pub(super) moon_probe: watch::Receiver<String>,
     pub(super) peer_speed: watch::Receiver<String>,
     pub(super) peer_speed_support: watch::Receiver<String>,
+    pub(super) peer_speed_responder: watch::Receiver<bool>,
     pub(super) peer_ip_request: watch::Receiver<Option<(u64, u64)>>,
     pub(super) names: watch::Receiver<String>,
     pub(super) profiles: watch::Receiver<String>,
@@ -299,6 +300,7 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
         moon_probe,
         peer_speed,
         peer_speed_support,
+        mut peer_speed_responder,
         mut peer_ip_request,
         names,
         profiles,
@@ -312,7 +314,16 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
     let store = DirectoryStateStore::open(home)?;
     let (transport, moon_streams) = rusttier::MoonTcpTransport::new(Underlay(bindings.clone()));
     let active_streams = Rc::new(super::moon_paths::ActiveStreams::default());
-    let runtime = NodeRuntime::start(store, transport, NodeOptions::default()).await?;
+    let initial_responder = *peer_speed_responder.borrow_and_update();
+    let runtime = NodeRuntime::start(
+        store,
+        transport,
+        NodeOptions {
+            peer_speed_test_responder: initial_responder,
+            ..NodeOptions::default()
+        },
+    )
+    .await?;
     let node = runtime.handle();
     let result = async {
         publish_binding(&node, &first, Vec::new()).await?;
@@ -357,10 +368,18 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
                 }
             }
         };
+        let update_responder = async {
+            while peer_speed_responder.changed().await.is_ok() {
+                let enabled = *peer_speed_responder.borrow_and_update();
+                node.set_peer_speed_test_responder(enabled).await?;
+            }
+            Ok::<(), rusttier::RuntimeError>(())
+        };
         tokio::select! {
             _ = active.wait_for(|active| !*active) => Ok(()),
             _ = node.wait_for_stop() => Ok(()),
             result = update_binding => result,
+            result = update_responder => result.map_err(Into::into),
             () = super::moons::manage(&host, &node, moon_edits, moon_observation) => Ok(()),
             () = super::moons::probe_requests(&host, &node, &moon_streams, bindings.clone(), moon_probe) => Ok(()),
             () = super::peer_speed::run(&host, &node, &moon_streams, bindings.clone(), peer_speed) => Ok(()),

@@ -16,4 +16,6 @@
     <string name="peer_speed_metric_jitter">抖动</string>
     <string name="peer_speed_ms_value">%1$.1f ms</string>
     <string name="peer_speed_phase_progress">%1$s进度</string>
+    <string name="peer_speed_responder">响应测速</string>
+    <string name="peer_speed_responder_description">允许已授权的对端测量与本设备之间的链路。关闭后，你仍可主动发起测速。</string>
 </resources>

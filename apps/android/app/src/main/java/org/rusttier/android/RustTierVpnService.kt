@@ -240,7 +240,7 @@ class RustTierVpnService : VpnService() {
             sendProfiles(current.id, selection)
             return
         }
-        val id = NativeVpn.create()
+        val id = NativeVpn.create(PeerSpeedResponderPreference.load(this))
         val moons = MoonSettings.get(this)
         moons.clearProbes()
         val host = TunnelHost(this, onStatus = { state ->
@@ -431,6 +431,10 @@ class RustTierVpnService : VpnService() {
             val session = peerSession ?: return false
             NativeVpn.testPeerSpeed(session, request)
             return true
+        }
+
+        internal fun setPeerSpeedResponder(enabled: Boolean) {
+            peerSession?.let { NativeVpn.setPeerSpeedResponder(it, enabled) }
         }
 
         internal fun checkPeerSpeedSupport(request: String): Boolean {

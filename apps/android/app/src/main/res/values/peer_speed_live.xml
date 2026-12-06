@@ -16,4 +16,6 @@
     <string name="peer_speed_metric_jitter">Jitter</string>
     <string name="peer_speed_ms_value">%1$.1f ms</string>
     <string name="peer_speed_phase_progress">%1$s progress</string>
+    <string name="peer_speed_responder">Respond to speed tests</string>
+    <string name="peer_speed_responder_description">Allow authorized peers to measure their path to this device. Turning this off does not prevent you from running your own speed tests.</string>
 </resources>

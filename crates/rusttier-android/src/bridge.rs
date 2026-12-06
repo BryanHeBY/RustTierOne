@@ -26,6 +26,7 @@ struct Controls {
     moon_probe: watch::Sender<String>,
     peer_speed: watch::Sender<String>,
     peer_speed_support: watch::Sender<String>,
+    peer_speed_responder: watch::Sender<bool>,
     names: watch::Sender<String>,
     profiles: watch::Sender<String>,
     started: bool,
@@ -196,6 +197,7 @@ impl Host {
 extern "system" fn Java_org_rusttier_android_NativeVpn_create(
     _env: JNIEnv<'_>,
     _this: JObject<'_>,
+    peer_speed_responder: jboolean,
 ) -> jlong {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     SESSIONS.lock().unwrap().insert(
@@ -210,6 +212,7 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_create(
             moon_probe: watch::Sender::new(String::new()),
             peer_speed: watch::Sender::new(String::new()),
             peer_speed_support: watch::Sender::new(String::new()),
+            peer_speed_responder: watch::Sender::new(peer_speed_responder != 0),
             names: watch::Sender::new("{}".to_owned()),
             profiles: watch::Sender::new(r#"{"generation":0,"profiles":[]}"#.to_owned()),
             started: false,
@@ -289,6 +292,18 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_testPeerSpeed(
     };
     if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
         controls.peer_speed.send_replace(request.into());
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_NativeVpn_setPeerSpeedResponder(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    id: jlong,
+    enabled: jboolean,
+) {
+    if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
+        controls.peer_speed_responder.send_replace(enabled != 0);
     }
 }
 
@@ -410,6 +425,7 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_run(
             moon_probe: controls.moon_probe.subscribe(),
             peer_speed: controls.peer_speed.subscribe(),
             peer_speed_support: controls.peer_speed_support.subscribe(),
+            peer_speed_responder: controls.peer_speed_responder.subscribe(),
             peer_ip_request: controls.peer_ip_request.subscribe(),
             names: controls.names.subscribe(),
             profiles: controls.profiles.subscribe(),
