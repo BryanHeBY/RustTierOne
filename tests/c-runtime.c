@@ -85,11 +85,26 @@ int main(void)
 	char home[4096];
 	assert(snprintf(home, sizeof(home), "%s/rt-c-runtime.XXXXXX", temporary) > 0);
 	assert(mkdtemp(home));
-	assert(RT_abiVersion() >= UINT32_C(0x00010003));
+	assert(RT_abiVersion() >= UINT32_C(0x00010004));
 	RT_Runtime *runtime = NULL;
 	assert(RT_Runtime_new(bytes(home), &runtime) == RT_OK);
 	uint64_t saved = identity(runtime);
 	assert(RT_Runtime_waitStopped(runtime, 0) == RT_ERROR_TIMED_OUT);
+	assert(RT_Runtime_setDisplayName(runtime, bytes("Office")) == RT_OK);
+	assert(RT_Runtime_setPeerAlias(runtime, SEED, bytes("Office")) == RT_OK);
+	assert(RT_Runtime_setPeerAlias(runtime, 0, bytes("invalid")) == RT_ERROR_INVALID_ARGUMENT);
+	assert(RT_Runtime_setDisplayName(runtime, bytes("invalid\n")) == RT_ERROR_INVALID_ARGUMENT);
+	RT_Buffer *name_view = NULL;
+	assert(RT_Runtime_peerNameSettings(runtime, &name_view) == RT_OK);
+	check_buffer(name_view, "\"displayName\":\"Office\"");
+	assert(RT_Runtime_setDisplayName(runtime, (RT_Bytes){0}) == RT_OK);
+	assert(RT_Runtime_peerNameSettings(runtime, &name_view) == RT_OK);
+	check_buffer(name_view, "\"a2b3c4d5e6\":\"Office\"");
+	assert(RT_Runtime_setPeerAlias(runtime, SEED, (RT_Bytes){0}) == RT_OK);
+	assert(RT_Runtime_peerNameSettings(runtime, &name_view) == RT_OK);
+	check_buffer(name_view, "\"peerAliases\":{}");
+	assert(RT_Runtime_peerDisplayNames(runtime, &name_view) == RT_OK);
+	check_buffer(name_view, "\"peers\":[]");
 
 	int fd = udp_socket();
 	assert(RT_Runtime_updateUdp(runtime, fd, 1, NULL, 0) == RT_OK);

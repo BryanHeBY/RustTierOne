@@ -9,6 +9,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+#[cfg(feature = "peer-display-names")]
+use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 use serde_json::{Map, Value, json};
 
 use crate::config::LocalConfig;
@@ -19,13 +21,16 @@ use super::mutations::Key;
 use super::{Control, Result, node_error};
 
 pub(super) fn routes() -> Router<Control> {
-    Router::new()
+    let routes = Router::new()
         .route("/status", get(status))
         .route("/config", get(configuration))
         .route(
             "/config/settings",
             post(update_settings).put(update_settings),
-        )
+        );
+    #[cfg(feature = "peer-display-names")]
+    let routes = routes.route("/config/peer-names", get(peer_names).patch(edit_peer_names));
+    routes
 }
 
 async fn status(State(control): State<Control>) -> Result {
@@ -91,14 +96,108 @@ async fn configuration(State(control): State<Control>) -> Json<Value> {
 async fn update_settings(State(control): State<Control>, body: Bytes) -> Result {
     let changes: Map<String, Value> =
         serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    write_settings(control, move |config| {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut changes = changes;
+        let settings = settings_mut(config)?;
+        // GET /config omits this credential from the settings clients round-trip.
+        if let Some(vault) = changes.get_mut("vault").and_then(Value::as_object_mut) {
+            crate::vault::merge_token(
+                settings.get("vault").filter(|value| value.is_object()),
+                vault,
+            )
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        }
+        settings.extend(changes);
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(feature = "peer-display-names")]
+async fn peer_names(State(control): State<Control>) -> Result {
+    let config = LocalConfig::from_source(control.local_config.lock().await.clone())
+        .map_err(config_error)?;
+    let names = config.settings.peer_display_names().map_err(config_error)?;
+    Ok(Json(json!(PeerNameSettings {
+        display_name: names.display_name().map(str::to_owned),
+        peer_aliases: names
+            .aliases()
+            .iter()
+            .map(|(id, name)| (format!("{id:010x}"), name.clone()))
+            .collect(),
+    })))
+}
+
+#[cfg(feature = "peer-display-names")]
+async fn edit_peer_names(State(control): State<Control>, Json(edit): Json<PeerNameEdit>) -> Result {
+    write_settings(control, move |config| {
+        apply_peer_name_edit(settings_mut(config)?, edit)
+    })
+    .await
+}
+
+#[cfg(feature = "peer-display-names")]
+fn apply_peer_name_edit(
+    settings: &mut Map<String, Value>,
+    edit: PeerNameEdit,
+) -> std::result::Result<(), StatusCode> {
+    match edit {
+        PeerNameEdit::DisplayName { name } => {
+            if let Some(name) = name {
+                settings.insert("displayName".into(), Value::String(name));
+            } else {
+                settings.remove("displayName");
+            }
+        }
+        PeerNameEdit::PeerAlias { id, name } => {
+            if id.len() != 10
+                || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || id.bytes().all(|byte| byte == b'0')
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let aliases = settings
+                .entry("peerAliases")
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            aliases.retain(|key, _| !key.eq_ignore_ascii_case(&id));
+            if let Some(name) = name {
+                aliases.insert(id.to_ascii_lowercase(), Value::String(name));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn settings_mut(
+    config: &mut Map<String, Value>,
+) -> std::result::Result<&mut Map<String, Value>, StatusCode> {
+    config
+        .entry("settings")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or(StatusCode::BAD_REQUEST)
+}
+
+async fn write_settings(
+    control: Control,
+    edit: impl FnOnce(&mut Map<String, Value>) -> std::result::Result<(), StatusCode> + Send + 'static,
+) -> Result {
     control
         .mutations
         .clone()
-        .run(Key::Settings, persist_settings(control, changes))
+        .run(Key::Settings, persist_settings(control, edit))
         .await?
 }
 
-async fn persist_settings(control: Control, mut changes: Map<String, Value>) -> Result {
+async fn persist_settings(
+    control: Control,
+    edit: impl FnOnce(&mut Map<String, Value>) -> std::result::Result<(), StatusCode> + Send + 'static,
+) -> Result {
     let mut current = control.local_config.clone().lock_owned().await;
     Ok(tokio::task::spawn_blocking(move || {
         let path = control.home_dir.join("local.conf");
@@ -112,22 +211,7 @@ async fn persist_settings(control: Control, mut changes: Map<String, Value>) -> 
                     config_error(error)
                 }
             })?;
-        if !changes.is_empty() {
-            let settings = config
-                .entry("settings")
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-                .ok_or(StatusCode::BAD_REQUEST)?;
-            // GET /config omits this credential from the settings clients round-trip.
-            if let Some(vault) = changes.get_mut("vault").and_then(Value::as_object_mut) {
-                crate::vault::merge_token(
-                    settings.get("vault").filter(|value| value.is_object()),
-                    vault,
-                )
-                .map_err(|_| StatusCode::BAD_REQUEST)?;
-            }
-            settings.extend(changes);
-        }
+        edit(&mut config)?;
         let parsed =
             LocalConfig::from_source(config.clone()).map_err(|_| StatusCode::BAD_REQUEST)?;
         LiveSettings::parse(&parsed, &control.home_dir, control.bind_override)

@@ -193,6 +193,8 @@ The default `peer-display-names` feature shows names next to node IDs in `rustti
 
 Set `settings.peerAliases` to a JSON object keyed by 10-digit node IDs for locally preferred names. For example, `{"settings":{"peerAliases":{"123456789a":"Home NAS","123456789b":"Home NAS"}}}` gives two nodes the same label. Set `settings.displayName` to opt in to reporting a name to authenticated RustTier peers that request it. A first lookup can show the node ID alone while the response is pending. Changes to either setting reload while the daemon runs.
 
+Use `rusttier-cli name "Office gateway"` to set the reported name and `rusttier-cli peer-alias 123456789a "Home NAS"` to label a peer locally. Omit the name argument to read the current value. Use `--clear` to delete it. Aliases take precedence on this device, and several node IDs may share a label. The management API reads settings at `GET /config/peer-names` and accepts individual edits at `PATCH /config/peer-names`.
+
 `rusttier-cli -v` and `rusttier-one -v` print the pinned ZeroTier One version without connecting to a daemon or opening a state directory. `--version` and `-V` report the RustTier package version.
 
 `GET /network` and `GET /network/<id>` include the current `multicastSubscriptions` array. Each entry reports a `mac` and numeric `adi`. For IPv4 ARP groups, the ADI distinguishes subscriptions that share the broadcast MAC. Embedded hosts can read the same snapshot through `NetworkConfig::multicast_subscriptions`.

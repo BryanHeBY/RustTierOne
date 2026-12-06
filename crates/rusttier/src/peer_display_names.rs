@@ -28,20 +28,44 @@ pub struct PeerDisplayNameConfig {
 impl PeerDisplayNameConfig {
     /// Validate printable UTF-8 names. Different node IDs may share the same name.
     pub fn new(own: Option<String>, aliases: BTreeMap<u64, String>) -> io::Result<Self> {
-        let own = own.map(validate).transpose()?;
-        let aliases = aliases
-            .into_iter()
-            .map(|(id, name)| {
-                if !(1..=0xff_ffff_ffff).contains(&id) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid peer alias node ID",
-                    ));
-                }
-                Ok((id, validate(name)?))
-            })
-            .collect::<io::Result<_>>()?;
-        Ok(Self { own, aliases })
+        let mut config = Self::default();
+        config.set_display_name(own)?;
+        for (id, name) in aliases {
+            config.set_alias(id, Some(name))?;
+        }
+        Ok(config)
+    }
+
+    /// Name reported to requesting authenticated RustTier peers, if enabled.
+    pub fn display_name(&self) -> Option<&str> {
+        self.own.as_deref()
+    }
+
+    /// Local labels keyed by 40-bit peer IDs.
+    pub fn aliases(&self) -> &BTreeMap<u64, String> {
+        &self.aliases
+    }
+
+    /// Change the reported node name or disable publication with `None`.
+    pub fn set_display_name(&mut self, name: Option<String>) -> io::Result<()> {
+        self.own = name.map(validate).transpose()?;
+        Ok(())
+    }
+
+    /// Set or remove a local label for a node.
+    pub fn set_alias(&mut self, peer: u64, name: Option<String>) -> io::Result<()> {
+        if !(1..=0xff_ffff_ffff).contains(&peer) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid peer alias node ID",
+            ));
+        }
+        if let Some(name) = name {
+            self.aliases.insert(peer, validate(name)?);
+        } else {
+            self.aliases.remove(&peer);
+        }
+        Ok(())
     }
 }
 
@@ -98,6 +122,10 @@ pub(crate) struct PeerNames {
 }
 
 impl PeerNames {
+    pub(crate) fn config(&mut self) -> &mut PeerDisplayNameConfig {
+        &mut self.config
+    }
+
     pub(crate) fn configure(&mut self, config: PeerDisplayNameConfig) {
         self.config = config;
     }

@@ -171,6 +171,8 @@ fn print_response(
         Command::Leave { .. } => writeln!(out, "200 leave OK")?,
         Command::Enable { .. } => writeln!(out, "200 enable OK")?,
         Command::Disable { .. } => writeln!(out, "200 disable OK")?,
+        #[cfg(feature = "peer-display-names")]
+        Command::Name { .. } | Command::PeerAlias { .. } => unreachable!(),
         Command::ApiPath(_)
         | Command::Dump { .. }
         | Command::Probe { .. }

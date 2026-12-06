@@ -108,9 +108,7 @@ async fn reports_an_authenticated_name_and_prefers_local_aliases() {
     )
     .unwrap();
     root_node
-        .configure_peer_display_names(
-            PeerDisplayNameConfig::new(Some("家里 NAS".into()), BTreeMap::new()).unwrap(),
-        )
+        .set_display_name(Some("家里 NAS".into()))
         .await
         .unwrap();
     for node in [&root_node, &client_node] {
@@ -169,6 +167,18 @@ async fn reports_an_authenticated_name_and_prefers_local_aliases() {
         assert_eq!(name.name, "机房");
         assert_eq!(name.source, PeerNameSource::LocalAlias);
     }
+    client_node.set_peer_alias(id.as_u64(), None).await.unwrap();
+    let configured = client_node.peer_name_settings().await.unwrap();
+    assert!(!configured.aliases().contains_key(&id.as_u64()));
+    assert_eq!(
+        configured
+            .aliases()
+            .get(&other.as_u64())
+            .map(String::as_str),
+        Some("机房")
+    );
+    let names = client_node.peer_display_names(vec![id]).await.unwrap();
+    assert_eq!(names[&id.as_u64()].source, PeerNameSource::PeerReported);
     client.shutdown().await.unwrap();
     root.shutdown().await.unwrap();
 }

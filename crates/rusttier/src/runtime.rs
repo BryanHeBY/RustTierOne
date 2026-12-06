@@ -321,6 +321,30 @@ impl NodeHandle {
             .await
     }
 
+    /// Read the current runtime naming preferences for host-owned persistence.
+    #[cfg(feature = "peer-display-names")]
+    pub async fn peer_name_settings(&self) -> Result<crate::PeerDisplayNameConfig, RuntimeError> {
+        self.request(Command::PeerNameSettings).await
+    }
+
+    /// Change the name reported to authenticated RustTier peers. Use `None` to clear it.
+    #[cfg(feature = "peer-display-names")]
+    pub async fn set_display_name(&self, name: Option<String>) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::SetDisplayName(name, reply))
+            .await
+    }
+
+    /// Change a private label for one peer. Use `None` to clear it.
+    #[cfg(feature = "peer-display-names")]
+    pub async fn set_peer_alias(
+        &self,
+        peer: u64,
+        name: Option<String>,
+    ) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::SetPeerAlias(peer, name, reply))
+            .await
+    }
+
     /// Look up cached display names and asynchronously query known peers for missing or stale records.
     #[cfg(feature = "peer-display-names")]
     pub async fn peer_display_names(

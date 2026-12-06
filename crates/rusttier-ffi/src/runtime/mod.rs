@@ -1,6 +1,7 @@
 //! Adapt the Rust packet runtime to owned, C-compatible node and port handles.
 
 mod moon;
+mod peer_names;
 mod port;
 mod underlay;
 

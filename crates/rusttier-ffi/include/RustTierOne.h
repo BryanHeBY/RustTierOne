@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define RT_ABI_VERSION UINT32_C(0x00010003)
+#define RT_ABI_VERSION UINT32_C(0x00010004)
 #define RT_FIRST_MOON_STREAM_SOCKET INT64_C(4611686018427387904)
 
 typedef struct RT_Node RT_Node;
@@ -370,6 +370,14 @@ RT_API RT_ResultCode RT_CALL RT_Runtime_requestNetworkConfiguration(const RT_Run
 RT_API RT_ResultCode RT_CALL RT_Runtime_status(const RT_Runtime *runtime, RT_StatusSnapshot **out);
 RT_API RT_ResultCode RT_CALL RT_Runtime_network(const RT_Runtime *runtime, uint64_t network, RT_NetworkSnapshot **out);
 RT_API RT_ResultCode RT_CALL RT_Runtime_peers(const RT_Runtime *runtime, RT_PeerList **out);
+/* ABI 1.4. Names are UTF-8, up to 128 bytes. An empty span clears the name.
+ * The host persists these preferences and reapplies them after creating a runtime. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_setDisplayName(const RT_Runtime *runtime, RT_Bytes name);
+RT_API RT_ResultCode RT_CALL RT_Runtime_setPeerAlias(const RT_Runtime *runtime, uint64_t peer, RT_Bytes name);
+/* Versioned JSON with displayName and peerAliases. Free buffers with RT_Buffer_free. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_peerNameSettings(const RT_Runtime *runtime, RT_Buffer **out);
+/* Versioned JSON with named peers and their sources. Starts asynchronous name discovery. */
+RT_API RT_ResultCode RT_CALL RT_Runtime_peerDisplayNames(const RT_Runtime *runtime, RT_Buffer **out);
 /* Versioned JSON with node status, enabled/paused memberships, peers and Moons.
  * Use this export for diagnostics. Network snapshots can contain login data. */
 RT_API RT_ResultCode RT_CALL RT_Runtime_diagnostics(const RT_Runtime *runtime, RT_Buffer **out);

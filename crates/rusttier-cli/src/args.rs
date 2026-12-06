@@ -93,6 +93,26 @@ pub(super) enum Command {
         #[arg(value_parser = hex_id::<10>)]
         id: String,
     },
+    /// Show or set the name this node reports to authenticated RustTier peers.
+    #[cfg(feature = "peer-display-names")]
+    Name {
+        #[arg(conflicts_with = "clear")]
+        name: Option<String>,
+        /// Stop reporting a name.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Show or set the private alias for a known or future peer.
+    #[cfg(feature = "peer-display-names")]
+    PeerAlias {
+        #[arg(value_parser = hex_id::<10>)]
+        id: String,
+        #[arg(conflicts_with = "clear")]
+        name: Option<String>,
+        /// Use the peer's reported name again.
+        #[arg(long)]
+        clear: bool,
+    },
     /// Inspect and manage multipath bonds.
     #[command(
         subcommand,

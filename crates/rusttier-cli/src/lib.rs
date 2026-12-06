@@ -104,6 +104,33 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     if let Command::Dump { output } = &command {
         return dump::export(&client, &options.state_dir, output.as_deref(), options.json).await;
     }
+    #[cfg(feature = "peer-display-names")]
+    if let Command::Name { .. } | Command::PeerAlias { .. } = &command {
+        match &command {
+            Command::Name { name, clear } => {
+                peer_name(
+                    &client,
+                    None,
+                    name,
+                    *clear,
+                    options.json || options.upstream_json,
+                )
+                .await?;
+            }
+            Command::PeerAlias { id, name, clear } => {
+                peer_name(
+                    &client,
+                    Some(id),
+                    name,
+                    *clear,
+                    options.json || options.upstream_json,
+                )
+                .await?;
+            }
+            _ => unreachable!(),
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Command::ProbeMoon {
         id,
         root,
@@ -232,6 +259,39 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[cfg(feature = "peer-display-names")]
+async fn peer_name(
+    client: &ManagementClient,
+    id: Option<&str>,
+    name: &Option<String>,
+    clear: bool,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    use rusttier_management_client::peer_names::PeerNameEdit;
+
+    if clear || name.is_some() {
+        let edit = match id {
+            Some(id) => PeerNameEdit::PeerAlias {
+                id: id.to_owned(),
+                name: name.clone(),
+            },
+            None => PeerNameEdit::DisplayName { name: name.clone() },
+        };
+        client.edit_peer_names(&edit).await?;
+    }
+    let settings = client.peer_name_settings().await?;
+    let value = match id {
+        Some(id) => settings.peer_aliases.get(id).map(String::as_str),
+        None => settings.display_name.as_deref(),
+    };
+    if json {
+        println!("{}", serde_json::to_string(&value)?);
+    } else if let Some(value) = value {
+        println!("{value}");
+    }
+    Ok(())
+}
+
 fn service_command(command: args::ServiceCommand, json: bool) -> io::Result<()> {
     use service::{Operation, StartupPolicy};
 
@@ -271,6 +331,8 @@ fn management_request(
     names: bool,
 ) -> Result<Request<Full<Bytes>>, Box<dyn Error>> {
     let (method, endpoint) = match command {
+        #[cfg(feature = "peer-display-names")]
+        Command::Name { .. } | Command::PeerAlias { .. } => unreachable!(),
         Command::ApiPath(path) => (Method::GET, path.to_string()),
         Command::Info | Command::Status => (Method::GET, "/status".into()),
         Command::Dump { .. }

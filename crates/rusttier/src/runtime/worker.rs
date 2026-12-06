@@ -48,6 +48,12 @@ pub(super) enum Command {
     #[cfg(feature = "peer-display-names")]
     ConfigurePeerDisplayNames(crate::PeerDisplayNameConfig, Reply<()>),
     #[cfg(feature = "peer-display-names")]
+    PeerNameSettings(Reply<crate::PeerDisplayNameConfig>),
+    #[cfg(feature = "peer-display-names")]
+    SetDisplayName(Option<String>, Reply<()>),
+    #[cfg(feature = "peer-display-names")]
+    SetPeerAlias(u64, Option<String>, Reply<()>),
+    #[cfg(feature = "peer-display-names")]
     PeerDisplayNames(
         Vec<NodeId>,
         Reply<std::collections::BTreeMap<u64, crate::DisplayedPeerName>>,
@@ -345,6 +351,30 @@ fn handle_command(
         Command::ConfigurePeerDisplayNames(config, reply) => {
             state.names.configure(config);
             let _ = reply.send(Ok(()));
+        }
+        #[cfg(feature = "peer-display-names")]
+        Command::PeerNameSettings(reply) => {
+            let _ = reply.send(Ok(state.names.config().clone()));
+        }
+        #[cfg(feature = "peer-display-names")]
+        Command::SetDisplayName(name, reply) => {
+            let _ = reply.send(
+                state
+                    .names
+                    .config()
+                    .set_display_name(name)
+                    .map_err(Into::into),
+            );
+        }
+        #[cfg(feature = "peer-display-names")]
+        Command::SetPeerAlias(peer, name, reply) => {
+            let _ = reply.send(
+                state
+                    .names
+                    .config()
+                    .set_alias(peer, name)
+                    .map_err(Into::into),
+            );
         }
         #[cfg(feature = "peer-display-names")]
         Command::PeerDisplayNames(peers, reply) => {

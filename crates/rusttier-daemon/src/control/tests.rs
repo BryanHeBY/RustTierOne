@@ -212,6 +212,75 @@ async fn control_serializes_settings_updates_and_reports_write_errors() {
         serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),
         expected
     );
+    #[cfg(feature = "peer-display-names")]
+    {
+        let names = "/config/peer-names";
+        let (published, alias_one, alias_two) = tokio::join!(
+            call(
+                &app,
+                "PATCH",
+                names,
+                r#"{"kind":"displayName","name":"Desk"}"#
+            ),
+            call(
+                &app,
+                "PATCH",
+                names,
+                r#"{"kind":"peerAlias","id":"ABCDEF1234","name":"Desk"}"#
+            ),
+            call(
+                &app,
+                "PATCH",
+                names,
+                r#"{"kind":"peerAlias","id":"abcdef1235","name":"Desk"}"#
+            ),
+        );
+        assert_eq!([published.0, alias_one.0, alias_two.0], [StatusCode::OK; 3]);
+        assert_eq!(
+            call(&app, "GET", names, "").await.1,
+            Some(json!({
+                "displayName": "Desk", "peerAliases": {"abcdef1234": "Desk", "abcdef1235": "Desk"}
+            }))
+        );
+        assert_eq!(
+            call(&app, "PATCH", names, r#"{"kind":"displayName"}"#)
+                .await
+                .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PATCH",
+                names,
+                r#"{"kind":"displayName","name":"bad\nname"}"#
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PATCH",
+                names,
+                r#"{"kind":"peerAlias","id":"ABCDEF1234","name":null}"#
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let disk = serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            disk["settings"]["extension"],
+            expected["settings"]["extension"]
+        );
+        assert_eq!(disk["settings"]["displayName"], "Desk");
+        assert_eq!(
+            disk["settings"]["peerAliases"],
+            json!({"abcdef1235": "Desk"})
+        );
+    }
     let limit = crate::config::LocalConfig::MAX_FILE_BYTES as usize;
     let near_limit = format!("{{\"extension\":\"{}\"}}", "a".repeat(limit - 128));
     fs::write(&file, near_limit).unwrap();

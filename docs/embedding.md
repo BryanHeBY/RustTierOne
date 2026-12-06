@@ -30,6 +30,8 @@ ABI 1.3 adds the IP runtime on Android and Linux. It uses the same `RustTierOne.
 
 Use `RT_Runtime_diagnostics` for safe diagnostic output. The runtime's network snapshot is an interactive view and may contain controller login fields. Use `RT_inspectMoon` to read a file's ID before the host confirms trust, then `RT_Runtime_configureMoon` to import it or orbit a seed. `RT_Runtime_moons` returns a versioned JSON list, including pending orbits and root endpoints. For endpoint diagnostics, resolve hostnames on the selected physical network and pass a resolved address to `RT_Runtime_probeMoonEndpoint`. For TCP, the host passes an already connected protected socket. The SDK handles framing and confirms the expected root's authenticated reply.
 
+ABI 1.4 adds `RT_Runtime_setDisplayName`, `RT_Runtime_setPeerAlias`, `RT_Runtime_peerNameSettings` and `RT_Runtime_peerDisplayNames` on Android and Linux. Names are optional and limited to 128 UTF-8 bytes. Peer aliases stay local and override the reported name. The host saves naming preferences and reapplies them when creating a runtime. Rust hosts can use the matching `NodeHandle` operations with the `peer-display-names` feature.
+
 | Target | Shared library | Release SDK architecture |
 | --- | --- | --- |
 | Linux | `librusttierone.so` | x64 and ARM64 |
