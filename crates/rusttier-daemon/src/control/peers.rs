@@ -29,6 +29,7 @@ struct PeerQuery {
     #[cfg(feature = "peer-display-names")]
     #[serde(default)]
     names: bool,
+    #[cfg(feature = "peer-network-ips")]
     #[serde(default)]
     ips: bool,
 }
@@ -55,6 +56,10 @@ async fn peer(
 async fn peer_views(
     control: &Control,
     peers: Vec<PeerInfo>,
+    #[cfg_attr(
+        not(any(feature = "peer-display-names", feature = "peer-network-ips")),
+        allow(unused_variables)
+    )]
     query: PeerQuery,
 ) -> std::result::Result<Vec<Value>, ApiError> {
     let tunneled = control.transport.relay_active();
@@ -68,6 +73,7 @@ async fn peer_views(
     } else {
         Default::default()
     };
+    #[cfg(feature = "peer-network-ips")]
     let addresses = if query.ips {
         control
             .node
@@ -81,7 +87,12 @@ async fn peer_views(
     Ok(peers
         .into_iter()
         .map(|peer| {
+            #[cfg(any(feature = "peer-display-names", feature = "peer-network-ips"))]
             let id = peer.id.as_u64();
+            #[cfg_attr(
+                not(any(feature = "peer-display-names", feature = "peer-network-ips")),
+                allow(unused_mut)
+            )]
             let mut value = peer_json(peer, tunneled);
             #[cfg(feature = "peer-display-names")]
             if let Some(name) = names.get(&id) {
@@ -91,6 +102,7 @@ async fn peer_views(
                     rusttier::PeerNameSource::PeerReported => "peerReported",
                 });
             }
+            #[cfg(feature = "peer-network-ips")]
             if query.ips {
                 value["networkIps"] = json!(addresses.get(&id).into_iter().flatten().map(|entry| {
                 json!({"networkId": format!("{:016x}", entry.network_id), "address": entry.address})

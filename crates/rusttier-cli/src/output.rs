@@ -11,6 +11,60 @@ mod bond;
 mod network;
 mod peer;
 
+#[cfg(feature = "peer-speed-test")]
+pub(super) fn speed_test(
+    reply: rusttier_management_client::peer_speed_test::PeerSpeedTestReply,
+    json: bool,
+) -> Result<std::process::ExitCode, Box<dyn Error>> {
+    use rusttier_management_client::peer_speed_test::PeerSpeedTestReply as Reply;
+    use std::process::ExitCode;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reply)?);
+    } else {
+        match &reply {
+            Reply::Complete { report } => {
+                let path = report.moon_endpoint.as_ref().map_or_else(
+                    || format!("{} current peer path", report.peer_id),
+                    |target| {
+                        format!(
+                            "{} at {} ({})",
+                            report.peer_id, target.endpoint, target.address
+                        )
+                    },
+                );
+                println!(
+                    "{path}, authorized by network {}: {:.1} ms, upload {:.2} Mbit/s ({:.2} s), download {:.2} Mbit/s ({:.2} s)",
+                    report.network_id,
+                    report.rtt_ms,
+                    report.upload.bits_per_second / 1e6,
+                    report.upload.duration_ms / 1000.,
+                    report.download.bits_per_second / 1e6,
+                    report.download.duration_ms / 1000.,
+                );
+            }
+            Reply::SharedNetworkRequired => {
+                println!("Specify a shared authorized network with --network.")
+            }
+            Reply::Unauthorized => {
+                println!("Both peers need verified address credentials for the shared network.")
+            }
+            Reply::Unavailable => {
+                println!("The selected path or speed test responder is unavailable.")
+            }
+            Reply::Busy => println!("The peer speed test is busy."),
+            Reply::TimedOut => println!("The peer speed test timed out."),
+            Reply::Cancelled => println!("The peer speed test was cancelled."),
+            Reply::InvalidOptions => println!("The speed test limits are invalid."),
+        }
+    }
+    Ok(if matches!(reply, Reply::Complete { .. }) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 pub(super) fn legacy_name(command: &Command) -> Option<&str> {
     match command {
         Command::ApiPath(path) => Some(path.as_str()),
@@ -124,7 +178,8 @@ fn print_response(
     if json
         || matches!(
             command,
-            Command::Peer { .. }
+            Command::Capabilities
+                | Command::Peer { .. }
                 | Command::Network { .. }
                 | Command::ListMoons { .. }
                 | Command::Moon { .. }
@@ -173,10 +228,17 @@ fn print_response(
         Command::Disable { .. } => writeln!(out, "200 disable OK")?,
         #[cfg(feature = "peer-display-names")]
         Command::Name { .. } | Command::PeerAlias { .. } => unreachable!(),
+        #[cfg(feature = "moon-endpoints")]
+        Command::ProbeMoon { .. } | Command::MoonPreference { .. } => unreachable!(),
+        #[cfg(feature = "network-probe")]
+        Command::Probe { .. } => unreachable!(),
+        #[cfg(feature = "peer-speed-test")]
+        Command::SpeedTest { .. } => unreachable!(),
+        #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+        Command::SpeedTestMoon { .. } => unreachable!(),
         Command::ApiPath(_)
+        | Command::Capabilities
         | Command::Dump { .. }
-        | Command::Probe { .. }
-        | Command::ProbeMoon { .. }
         | Command::Migrate(_)
         | Command::Service(_)
         | Command::Peer { .. }
@@ -293,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn peers_lists_both_address_families_and_their_network_ids() {
+    fn peers_only_lists_address_claims_when_the_feature_is_enabled() {
         let peers = json!([{
             "address": "123456789a",
             "networkIps": [
@@ -316,9 +378,12 @@ mod tests {
         )
         .unwrap();
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains(
-            "10.42.0.8@123456789abc0001, fd42::8@123456789abc0001, 10.42.0.8@123456789abc0002"
-        ));
+        assert_eq!(
+            output.contains(
+                "10.42.0.8@123456789abc0001, fd42::8@123456789abc0001, 10.42.0.8@123456789abc0002"
+            ),
+            cfg!(feature = "peer-network-ips")
+        );
     }
 
     #[cfg(feature = "peer-display-names")]

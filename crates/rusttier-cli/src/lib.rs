@@ -104,6 +104,36 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     if let Command::Dump { output } = &command {
         return dump::export(&client, &options.state_dir, output.as_deref(), options.json).await;
     }
+    #[cfg(feature = "moon-endpoints")]
+    if let Command::MoonPreference {
+        id,
+        root,
+        endpoint,
+        auto,
+    } = &command
+    {
+        use rusttier_management_client::moon_probe::MoonPreference;
+        let preference = root
+            .clone()
+            .zip(endpoint.clone())
+            .map(|(root, endpoint)| MoonPreference { root, endpoint });
+        let current = if *auto || preference.is_some() {
+            client.set_moon_preference(id, preference.as_ref()).await?
+        } else {
+            client.moon_preference(id).await?
+        };
+        if options.json || options.upstream_json {
+            println!("{}", serde_json::to_string_pretty(&current)?);
+        } else if let Some(current) = current {
+            println!(
+                "Prefer {} for {} (automatic fallback)",
+                current.endpoint, current.root
+            );
+        } else {
+            println!("Automatic endpoint selection");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     #[cfg(feature = "peer-display-names")]
     if let Command::Name { .. } | Command::PeerAlias { .. } = &command {
         match &command {
@@ -131,6 +161,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    #[cfg(feature = "moon-endpoints")]
     if let Command::ProbeMoon {
         id,
         root,
@@ -185,6 +216,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             },
         );
     }
+    #[cfg(feature = "network-probe")]
     if let Command::Probe {
         id,
         address,
@@ -227,9 +259,40 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         });
     }
 
+    #[cfg(feature = "peer-speed-test")]
+    if let Command::SpeedTest { peer, limits } = &command {
+        let reply = client.peer_speed_test(peer, &limits.request()).await?;
+        return output::speed_test(reply, options.json || options.upstream_json);
+    }
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    if let Command::SpeedTestMoon {
+        id,
+        root,
+        endpoint,
+        address,
+        limits,
+    } = &command
+    {
+        use rusttier_management_client::peer_speed_test::MoonSpeedTestRequest;
+
+        let reply = client
+            .moon_speed_test(
+                id,
+                &MoonSpeedTestRequest {
+                    root: root.clone(),
+                    endpoint: endpoint.clone(),
+                    address: *address,
+                    options: limits.request(),
+                },
+            )
+            .await?;
+        return output::speed_test(reply, options.json || options.upstream_json);
+    }
+
     let names = command.requests_peer_names()
         && (!options.upstream_json || options.json || command.forces_name_column());
-    let ips = (!options.upstream_json || options.json)
+    let ips = cfg!(feature = "peer-network-ips")
+        && (!options.upstream_json || options.json)
         && matches!(command, Command::Peers { .. } | Command::Peer { .. });
     let request = management_request(&client, &command, network_update, names, ips)?;
     let response = if let Some(name) = output::legacy_name(&command) {
@@ -342,13 +405,18 @@ fn management_request(
     let (method, endpoint) = match command {
         #[cfg(feature = "peer-display-names")]
         Command::Name { .. } | Command::PeerAlias { .. } => unreachable!(),
+        #[cfg(feature = "moon-endpoints")]
+        Command::ProbeMoon { .. } | Command::MoonPreference { .. } => unreachable!(),
+        #[cfg(feature = "network-probe")]
+        Command::Probe { .. } => unreachable!(),
+        #[cfg(feature = "peer-speed-test")]
+        Command::SpeedTest { .. } => unreachable!(),
+        #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+        Command::SpeedTestMoon { .. } => unreachable!(),
         Command::ApiPath(path) => (Method::GET, path.to_string()),
         Command::Info | Command::Status => (Method::GET, "/status".into()),
-        Command::Dump { .. }
-        | Command::Probe { .. }
-        | Command::ProbeMoon { .. }
-        | Command::Migrate(_)
-        | Command::Service(_) => unreachable!(),
+        Command::Capabilities => (Method::GET, "/capabilities".into()),
+        Command::Dump { .. } | Command::Migrate(_) | Command::Service(_) => unreachable!(),
         Command::ListPeers => (Method::GET, "/peer".into()),
         Command::Peers { .. } => (Method::GET, format!("/peer{peer_query}")),
         Command::Peer { id } => (Method::GET, format!("/peer/{id}{peer_query}")),

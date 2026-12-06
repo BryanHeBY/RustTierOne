@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
+use crate::moon_preferences::Choices;
 use crate::wire::{MoonTcpBinding, Underlay, connect_moon_tcp};
 
 const DNS_REFRESH: Duration = Duration::from_secs(15);
@@ -25,7 +26,9 @@ const RETRY: Duration = Duration::from_secs(5);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
 const STAGGER: Duration = Duration::from_millis(250);
 const PATH_REFRESH: Duration = Duration::from_secs(1);
+const PREFERRED_PATH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ENDPOINTS: usize = 32;
+const MAX_RESOLVED_ENDPOINTS: usize = 256;
 const ADDRESSES_PER_FAMILY: usize = 4;
 const MAX_CONNECTING: usize = 4;
 
@@ -33,6 +36,7 @@ const MAX_CONNECTING: usize = 4;
 pub(super) struct Config {
     endpoints: Vec<ConfiguredEndpoint>,
     listen: BTreeSet<SocketAddr>,
+    preferred: BTreeSet<ConfiguredEndpoint>,
 }
 
 type ConfiguredEndpoint = (u64, u64, MoonEndpoint);
@@ -68,6 +72,7 @@ impl Config {
         Ok(Self {
             endpoints: entries.into_iter().collect(),
             listen: listen.iter().copied().collect(),
+            preferred: BTreeSet::new(),
         })
     }
 
@@ -92,27 +97,43 @@ impl Config {
     }
 
     pub(super) fn candidates_for(&self, moon: &Moon) -> BTreeSet<(u64, MoonEndpoint)> {
-        let stable = moon
-            .roots
-            .iter()
-            .filter_map(|root| {
-                let id = root.node_address()?;
-                Some(
-                    root.stable_endpoints
-                        .iter()
-                        .copied()
-                        .map(move |address| (id, MoonEndpoint::udp(address))),
-                )
-            })
-            .flatten();
-        stable
+        moon.endpoint_candidates()
+            .into_iter()
             .chain(
                 self.endpoints
                     .iter()
-                    .filter(|(world, _, _)| *world == moon.id)
+                    .filter(|(world, root, _)| {
+                        *world == moon.id
+                            && moon
+                                .roots
+                                .iter()
+                                .any(|item| item.node_address() == Some(*root))
+                    })
                     .map(|(_, root, endpoint)| (*root, endpoint.clone())),
             )
             .collect()
+    }
+
+    fn with_preferences(mut self, moons: &[Moon], choices: &Choices) -> Self {
+        for moon in moons {
+            let Some(choice) = choices.get(&moon.id) else {
+                continue;
+            };
+            let candidates = self.candidates_for(moon);
+            if candidates.contains(choice) {
+                self.preferred.insert((moon.id, choice.0, choice.1.clone()));
+                // Keep the root's stable UDP alternatives warm too. A preferred
+                // UDP path can otherwise hide the failure until its native path expires.
+                for (root, endpoint) in candidates.into_iter().filter(|(root, _)| *root == choice.0)
+                {
+                    let candidate = (moon.id, root, endpoint);
+                    if !self.endpoints.contains(&candidate) {
+                        self.endpoints.push(candidate);
+                    }
+                }
+            }
+        }
+        self
     }
 
     async fn resolve(&self, previous: &mut LastAnswers) -> Plan {
@@ -136,6 +157,7 @@ impl Config {
 
         let mut cache = BTreeMap::new();
         let mut endpoints = BTreeSet::new();
+        let mut preferred = BTreeSet::new();
         for (key, result) in answers {
             let now = Instant::now();
             let answer = match result {
@@ -154,21 +176,36 @@ impl Config {
                 .filter(|address| MoonEndpoint::accepts_address(*address));
             let ipv4 = usable.clone().filter(SocketAddr::is_ipv4);
             let ipv6 = usable.filter(SocketAddr::is_ipv6);
-            endpoints.extend(
-                ipv4.take(ADDRESSES_PER_FAMILY)
-                    .chain(ipv6.take(ADDRESSES_PER_FAMILY))
-                    .map(|address| Candidate {
-                        world: *world,
-                        root: *root,
-                        address,
-                        transport: endpoint.transport(),
-                    }),
-            );
+            for address in ipv4
+                .take(ADDRESSES_PER_FAMILY)
+                .chain(ipv6.take(ADDRESSES_PER_FAMILY))
+            {
+                let candidate = Candidate {
+                    world: *world,
+                    root: *root,
+                    address,
+                    transport: endpoint.transport(),
+                };
+                endpoints.insert(candidate);
+                if self.preferred.contains(&key) {
+                    preferred.insert(candidate);
+                }
+            }
             cache.insert(key, (observed, addresses));
         }
         *previous = cache;
+        if endpoints.len() > MAX_RESOLVED_ENDPOINTS {
+            endpoints = preferred
+                .iter()
+                .chain(endpoints.difference(&preferred))
+                .take(MAX_RESOLVED_ENDPOINTS)
+                .copied()
+                .collect();
+            preferred.retain(|candidate| endpoints.contains(candidate));
+        }
         Plan {
             endpoints,
+            preferred,
             listen: self.listen.clone(),
         }
     }
@@ -220,7 +257,24 @@ fn next_dial<'a>(
 #[derive(Debug, Default, Eq, PartialEq)]
 struct Plan {
     endpoints: BTreeSet<Candidate>,
+    preferred: BTreeSet<Candidate>,
     listen: BTreeSet<SocketAddr>,
+}
+
+impl Plan {
+    fn stream_slot(&self, candidate: Candidate) -> (u64, u64, bool) {
+        (
+            candidate.world,
+            candidate.root,
+            self.preferred.contains(&candidate),
+        )
+    }
+
+    fn has_preference_for(&self, candidate: Candidate) -> bool {
+        self.preferred
+            .iter()
+            .any(|preferred| preferred.key() == candidate.key())
+    }
 }
 
 struct Stream {
@@ -237,12 +291,13 @@ type DialResult = (
 pub(super) async fn run(
     node: NodeHandle,
     config: watch::Receiver<Config>,
+    preferences: watch::Receiver<Choices>,
     streams: MoonTcpStreams,
     underlay: Underlay,
 ) {
     let (resolved, plans) = watch::channel(Arc::new(Plan::default()));
     tokio::select! {
-        _ = resolve(node.clone(), config, resolved) => {},
+        _ = resolve(node.clone(), config, preferences, resolved) => {},
         result = supervise(node, plans, streams, underlay) => {
             if let Err(error) = result {
                 eprintln!("rusttier-one Moon endpoint service stopped: {error}");
@@ -254,6 +309,7 @@ pub(super) async fn run(
 async fn resolve(
     node: NodeHandle,
     mut config: watch::Receiver<Config>,
+    mut preferences: watch::Receiver<Choices>,
     resolved: watch::Sender<Arc<Plan>>,
 ) {
     let mut answers = LastAnswers::new();
@@ -275,7 +331,10 @@ async fn resolve(
             moons = current_moons;
             revision = current;
         }
-        let desired = config.borrow_and_update().with_signed_endpoints(&moons);
+        let desired = config
+            .borrow_and_update()
+            .with_signed_endpoints(&moons)
+            .with_preferences(&moons, &preferences.borrow_and_update());
         if Instant::now() >= request_definitions {
             if !moons.is_empty() && node.refresh_moons().await.is_err() {
                 return;
@@ -286,6 +345,10 @@ async fn resolve(
             let next = tokio::select! {
                 plan = desired.resolve(&mut answers) => plan,
                 update = config.changed() => {
+                    if update.is_err() { return; }
+                    continue;
+                }
+                update = preferences.changed() => {
                     if update.is_err() { return; }
                     continue;
                 }
@@ -303,6 +366,9 @@ async fn resolve(
         tokio::select! {
             _ = tick.tick() => {},
             update = config.changed() => {
+                if update.is_err() { return; }
+            }
+            update = preferences.changed() => {
                 if update.is_err() { return; }
             }
         }
@@ -324,12 +390,12 @@ async fn supervise(
     let mut listeners = JoinSet::new();
     let mut listening = BTreeMap::<SocketAddr, AbortHandle>::new();
     let mut retry_listening = Instant::now();
-    let mut retry_udp = Instant::now();
+    let mut retry_probes = Instant::now();
     let mut next_path_refresh = Instant::now();
     let mut root_revision = 0;
     let mut approved = BTreeSet::new();
     let mut udp_active = BTreeSet::new();
-    let mut verified = BTreeSet::new();
+    let mut verified = BTreeMap::<i64, (u64, Instant)>::new();
     let mut tick = tokio::time::interval(STAGGER);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -413,7 +479,7 @@ async fn supervise(
 
         if now >= next_path_refresh {
             udp_active.clear();
-            verified.clear();
+            let previous = std::mem::take(&mut verified);
             let mut inspected = BTreeSet::new();
             for candidate in &plan.endpoints {
                 if approved.contains(&candidate.key())
@@ -422,9 +488,21 @@ async fn supervise(
                 {
                     for path in peer.paths.into_iter().filter(|path| !path.expired) {
                         if path.local_socket < (1 << 62) {
-                            udp_active.insert(candidate.root);
-                        } else if let Ok(socket) = i64::try_from(path.local_socket) {
-                            verified.insert(socket);
+                            if !plan.preferred.iter().any(|preferred| {
+                                preferred.root == candidate.root
+                                    && preferred.address == path.remote
+                                    && preferred.transport == MoonTransport::Udp
+                            }) {
+                                udp_active.insert(candidate.root);
+                            }
+                        } else if path.last_receive != 0
+                            && let Ok(socket) = i64::try_from(path.local_socket)
+                        {
+                            let observed = previous
+                                .get(&socket)
+                                .filter(|(timestamp, _)| *timestamp == path.last_receive)
+                                .map_or(now, |(_, observed)| *observed);
+                            verified.insert(socket, (path.last_receive, observed));
                         }
                     }
                 }
@@ -432,29 +510,35 @@ async fn supervise(
             next_path_refresh = now + PATH_REFRESH;
         }
 
+        let stream_verified = |candidate: Candidate, socket| {
+            verified.get(&socket).is_some_and(|(_, observed)| {
+                !plan.has_preference_for(candidate) || now - *observed < PREFERRED_PATH_TIMEOUT
+            })
+        };
         let mut usable_streams = BTreeSet::new();
         let winners: BTreeMap<_, _> = sessions
             .iter()
             .filter_map(|(candidate, session)| {
                 let socket = session.endpoint.stream_socket()?;
-                (verified.contains(&socket) && streams.is_connected(socket))
-                    .then_some((candidate.key(), socket))
+                (stream_verified(*candidate, socket) && streams.is_connected(socket))
+                    .then_some((plan.stream_slot(*candidate), socket))
             })
             .collect();
         let mut retired = Vec::new();
         sessions.retain(|candidate, session| {
             let socket = session.endpoint.stream_socket().unwrap();
+            let authenticated = stream_verified(*candidate, socket);
             let connected = plan.endpoints.contains(candidate)
                 && approved.contains(&candidate.key())
                 && streams.is_connected(socket)
                 && session.binding.allowed(&underlay, candidate.address)
                 && winners
-                    .get(&candidate.key())
+                    .get(&plan.stream_slot(*candidate))
                     .is_none_or(|winner| *winner == socket)
-                && (verified.contains(&socket) || now - session.started < AUTH_TIMEOUT);
+                && (authenticated || now - session.started < AUTH_TIMEOUT);
             if connected {
-                if verified.contains(&socket) {
-                    usable_streams.insert(candidate.key());
+                if authenticated {
+                    usable_streams.insert(plan.stream_slot(*candidate));
                 }
             } else {
                 streams.close(socket);
@@ -471,9 +555,16 @@ async fn supervise(
             .filter(|candidate| {
                 candidate.transport == MoonTransport::Udp && approved.contains(&candidate.key())
             })
-            .map(|entry| ResolvedMoonEndpoint::udp(entry.world, entry.root, entry.address));
+            .map(|entry| {
+                ResolvedMoonEndpoint::udp(entry.world, entry.root, entry.address)
+                    .with_preference(plan.preferred.contains(entry))
+            });
         let next: BTreeSet<_> = udp
-            .chain(sessions.values().map(|session| session.endpoint))
+            .chain(sessions.iter().map(|(candidate, session)| {
+                session
+                    .endpoint
+                    .with_preference(plan.preferred.contains(candidate))
+            }))
             .collect();
         if next != installed {
             node.replace_moon_endpoints(next.iter().copied().collect())
@@ -483,13 +574,25 @@ async fn supervise(
             }
             installed = next;
         }
-        if now >= retry_udp {
+        if now >= retry_probes {
             for endpoint in installed.iter().filter(|endpoint| {
-                endpoint.stream_socket().is_none() && !udp_active.contains(&endpoint.root)
+                let transport = if endpoint.stream_socket().is_some() {
+                    MoonTransport::Tcp
+                } else {
+                    MoonTransport::Udp
+                };
+                let candidate = Candidate {
+                    world: endpoint.world,
+                    root: endpoint.root,
+                    address: endpoint.address,
+                    transport,
+                };
+                plan.has_preference_for(candidate)
+                    || (transport == MoonTransport::Udp && !udp_active.contains(&endpoint.root))
             }) {
                 node.probe_moon_endpoint(*endpoint).await?;
             }
-            retry_udp = now + RETRY;
+            retry_probes = now + RETRY;
         }
 
         attempts.retain(|candidate, _| plan.endpoints.contains(candidate));
@@ -499,8 +602,9 @@ async fn supervise(
                 plan.endpoints.iter().filter(|candidate| {
                     candidate.transport == MoonTransport::Tcp
                         && approved.contains(&candidate.key())
-                        && !udp_active.contains(&candidate.root)
-                        && !usable_streams.contains(&candidate.key())
+                        && (plan.preferred.contains(candidate)
+                            || !udp_active.contains(&candidate.root))
+                        && !usable_streams.contains(&plan.stream_slot(**candidate))
                         && !sessions.contains_key(candidate)
                         && !connecting.contains(*candidate)
                 }),
@@ -555,6 +659,51 @@ fn start_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn prefers_only_candidates_in_the_current_moon_definition() {
+        let root = 3;
+        let stable = "192.0.2.3:9993".parse().unwrap();
+        let preferred: MoonEndpoint = "tcp://192.0.2.4:8443".parse().unwrap();
+        let mut moon = Moon {
+            id: 1,
+            timestamp: 1,
+            roots: vec![rusttier::MoonRoot {
+                public_identity: "0000000003:0:".into(),
+                stable_endpoints: vec![stable],
+            }],
+            signature: vec![],
+            updates_must_be_signed_by: vec![],
+            extended_endpoints: BTreeMap::from([(root, vec![preferred.clone()])]),
+            has_endpoint_attachment: true,
+        };
+        let config = Config::default();
+        let choices = Choices::from([(moon.id, (root, preferred))]);
+        let mut cache = LastAnswers::new();
+        let moons = std::slice::from_ref(&moon);
+        let plan = config
+            .with_signed_endpoints(moons)
+            .with_preferences(moons, &choices)
+            .resolve(&mut cache)
+            .await;
+        assert_eq!(plan.endpoints.len(), 2);
+        assert_eq!(plan.preferred.len(), 1);
+        assert!(
+            plan.endpoints
+                .iter()
+                .any(|candidate| candidate.address == stable)
+        );
+
+        moon.extended_endpoints.clear();
+        let moons = std::slice::from_ref(&moon);
+        let plan = config
+            .with_signed_endpoints(moons)
+            .with_preferences(moons, &choices)
+            .resolve(&mut cache)
+            .await;
+        assert!(plan.preferred.is_empty());
+        assert!(plan.endpoints.is_empty());
+    }
 
     #[tokio::test]
     async fn resolves_and_deduplicates_mixed_ports_for_one_root() {

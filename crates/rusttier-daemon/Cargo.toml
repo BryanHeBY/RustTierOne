@@ -19,9 +19,13 @@ test = false
 bench = false
 
 [features]
-default = ["moon-endpoints", "peer-display-names"]
-moon-endpoints = ["rusttier/moon-endpoints"]
+default = ["moon-endpoints", "peer-display-names", "peer-network-ips", "network-probe", "peer-speed-test", "linux-split-dns"]
+moon-endpoints = ["rusttier/moon-endpoints", "rusttier-cli/moon-endpoints"]
 peer-display-names = ["rusttier/peer-display-names", "rusttier-cli/peer-display-names"]
+peer-network-ips = ["rusttier-cli/peer-network-ips"]
+network-probe = ["rusttier-cli/network-probe"]
+peer-speed-test = ["rusttier/peer-speed-test", "rusttier-cli/peer-speed-test"]
+linux-split-dns = ["dep:zbus"]
 trace = ["rusttier/trace"]
 
 [dependencies]
@@ -68,7 +72,7 @@ nix = { version = "0.31", features = ["process", "user"] }
 rustix = { version = "1", features = ["fs", "thread"] }
 rusttier-linux = { path = "../rusttier-linux" }
 tun-rs = { version = "2.8", features = ["async_tokio"] }
-zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
+zbus = { version = "6", optional = true, default-features = false, features = ["tokio", "proxy", "service"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.9"

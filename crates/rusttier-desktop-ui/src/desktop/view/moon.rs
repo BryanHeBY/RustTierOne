@@ -6,7 +6,6 @@ use std::{
     path::PathBuf,
 };
 
-use gpui_kit::base::Selectable;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::dialog::Dialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -14,10 +13,16 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_i18n::Language;
-use rusttier_management_client::moon_probe::{MoonProbeOutcome, MoonProbeRequest, MoonProbeResult};
+use rusttier_management_client::moon_probe::{
+    MoonPreference, MoonProbeOutcome, MoonProbeRequest, MoonProbeResult,
+};
 
-use super::{DesktopView, status_badge};
-use crate::management::{Action, MoonEntry, MoonProbeState};
+use super::{
+    DesktopView,
+    speed_test::{SpeedTestChoice, authorized_for_speed_test},
+    status_badge,
+};
+use crate::management::{Action, MoonEntry, MoonProbeState, SpeedTestDestination};
 use crate::strings::localized;
 
 pub(super) struct MoonForm {
@@ -302,6 +307,10 @@ impl DesktopView {
                                 .roots
                                 .iter()
                                 .any(|root| !root_endpoints(moon, root).is_empty());
+                            let speed_available = self.snapshot().is_some_and(|snapshot| {
+                                snapshot.moon_speed_test
+                                    && snapshot.networks.iter().any(authorized_for_speed_test)
+                            });
                             detail.child(
                                 div()
                                     .flex()
@@ -334,11 +343,55 @@ impl DesktopView {
                                             .primary()
                                             .icon(Icon::default().path("icons/gauge.svg"))
                                             .label(self.local("Deep speed test", "深度测速"))
-                                            .disabled(!has_endpoints)
+                                            .disabled(!has_endpoints || !speed_available)
                                             .on_click(cx.listener(move |view, _, window, cx| {
                                                 view.open_moon_speed_picker(&choice, window, cx);
                                             })),
                                     ),
+                            )
+                        })
+                        .when(moon.endpoint_preference_supported, |detail| {
+                            let id = moon.id.clone();
+                            let preference = &moon.endpoint_preference;
+                            detail.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(preference.as_ref().map_or_else(
+                                        || {
+                                            self.local(
+                                                "Automatic endpoint selection",
+                                                "自动选择端点",
+                                            )
+                                            .to_owned()
+                                        },
+                                        |choice| {
+                                            format!(
+                                                "{} {}",
+                                                self.local(
+                                                    "Preferred with automatic fallback",
+                                                    "优先使用，失败自动回退"
+                                                ),
+                                                choice.endpoint
+                                            )
+                                        },
+                                    ))
+                                    .when(preference.is_some(), |row| {
+                                        row.child(
+                                            Button::new(format!("auto-moon-{id}"))
+                                                .small()
+                                                .outline()
+                                                .label(self.local("Restore automatic", "恢复自动"))
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.send(
+                                                        Action::SetMoonPreference(id.clone(), None),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    }),
                             )
                         })
                         .child(self.moon_endpoint_table(moon, cx))
@@ -362,13 +415,6 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let title = self.local("Deep speed test", "深度测速");
-        let hint = self.local("Choose an endpoint", "选择端点");
-        let start = self.local("Start deep speed test", "开始深度测速");
-        let unavailable = self.local(
-            "The bandwidth test service is unavailable.",
-            "带宽测速服务尚不可用。",
-        );
         let root_label = self.local("Root node", "根节点");
         let entries: Vec<_> = moon
             .roots
@@ -377,73 +423,23 @@ impl DesktopView {
                 let id = root.identity.split(':').next().unwrap_or(&root.identity);
                 root_endpoints(moon, root)
                     .into_iter()
-                    .map(move |endpoint| (id.to_owned(), endpoint))
+                    .map(move |endpoint| SpeedTestChoice {
+                        destination: SpeedTestDestination::Moon {
+                            world: moon.id.clone(),
+                            root: id.to_owned(),
+                            endpoint: endpoint.clone(),
+                        },
+                        label: endpoint,
+                        detail: format!("{root_label} {id}"),
+                    })
             })
             .collect();
-        let selected = cx.new(|_| None::<usize>);
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let current = *selected.read(cx);
-            dialog
-                .title(title)
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(hint),
-                )
-                .child(
-                    div()
-                        .id("deep-speed-test-endpoints")
-                        .max_h(px(280.))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .children(entries.iter().enumerate().map(|(index, (root, endpoint))| {
-                            let selection = selected.clone();
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    Button::new(("moon-speed-target", index))
-                                        .outline()
-                                        .selected(current == Some(index))
-                                        .icon(Icon::default().path(if current == Some(index) {
-                                            "icons/circle-check.svg"
-                                        } else {
-                                            "icons/circle.svg"
-                                        }))
-                                        .label(endpoint.clone())
-                                        .on_click(move |_, window, cx| {
-                                            selection.update(cx, |selected, cx| {
-                                                *selected = Some(index);
-                                                cx.notify();
-                                            });
-                                            window.refresh();
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!("{root_label} {root}")),
-                                )
-                        })),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(unavailable),
-                )
-                .footer(
-                    Button::new("start-moon-speed")
-                        .primary()
-                        .label(start)
-                        .disabled(true),
-                )
-        });
+        let title = if moon.name.is_empty() {
+            moon.id.clone()
+        } else {
+            format!("{} · {}", moon.name, moon.id)
+        };
+        self.open_speed_test(title, entries, BTreeSet::new(), window, cx);
     }
 
     fn moon_probe_state(&self, moon: &MoonEntry) -> Option<&MoonProbeState> {
@@ -542,6 +538,10 @@ impl DesktopView {
                                     let (status, color, elapsed) =
                                         self.moon_endpoint_summary(state, Some(id), &url, cx);
                                     let caption = endpoint_label(&url);
+                                    let preferred =
+                                        moon.endpoint_preference.as_ref().is_some_and(|choice| {
+                                            choice.root == id && choice.endpoint == url
+                                        });
                                     let elapsed = elapsed
                                         .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms"));
                                     let root_id = id.to_owned();
@@ -569,6 +569,14 @@ impl DesktopView {
                                             div()
                                                 .font_family(theme.mono_font_family.clone())
                                                 .child(caption)
+                                                .when(preferred, |cell| {
+                                                    cell.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.info)
+                                                            .child(self.local("Preferred", "优先")),
+                                                    )
+                                                })
                                                 .into_any_element(),
                                         ))
                                         .child(column(
@@ -747,20 +755,64 @@ impl DesktopView {
                     endpoint: focus.as_ref().map(|focus| focus.1.clone()),
                     ..MoonProbeRequest::default()
                 };
+                let choice = focus.as_ref().map(|(root, endpoint)| MoonPreference {
+                    root: root.clone(),
+                    endpoint: endpoint.clone(),
+                });
+                let can_change_preference = moon.endpoint_preference_supported && choice.is_some();
+                let already_preferred = moon.endpoint_preference == choice;
+                let world = moon.id.clone();
                 dialog
                     .title(view.local("Moon endpoint connectivity", "Moon 端点连通性"))
                     .child(detail)
                     .footer(
-                        Button::new("probe-moon-again")
-                            .primary()
-                            .label(view.local("Test this endpoint", "探测此端点"))
-                            .disabled(view.data.peers_refreshing || view.data.probing_moons())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.send(
-                                    Action::ProbeMoon(request.0.clone(), request.1, filter.clone()),
-                                    cx,
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .when(can_change_preference, |buttons| {
+                                buttons.child(
+                                    Button::new("prefer-moon-endpoint")
+                                        .outline()
+                                        .label(if already_preferred {
+                                            view.local("Restore automatic", "恢复自动")
+                                        } else {
+                                            view.local("Prefer this endpoint", "优先使用此端点")
+                                        })
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.send(
+                                                Action::SetMoonPreference(
+                                                    world.clone(),
+                                                    if already_preferred {
+                                                        None
+                                                    } else {
+                                                        choice.clone()
+                                                    },
+                                                ),
+                                                cx,
+                                            );
+                                            window.close_dialog(cx);
+                                        })),
                                 )
-                            })),
+                            })
+                            .child(
+                                Button::new("probe-moon-again")
+                                    .primary()
+                                    .label(view.local("Test this endpoint", "探测此端点"))
+                                    .disabled(
+                                        view.data.peers_refreshing || view.data.probing_moons(),
+                                    )
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.send(
+                                            Action::ProbeMoon(
+                                                request.0.clone(),
+                                                request.1,
+                                                filter.clone(),
+                                            ),
+                                            cx,
+                                        )
+                                    })),
+                            ),
                     )
             })
         });

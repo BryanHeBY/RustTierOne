@@ -1,10 +1,10 @@
-//! Run bounded, authenticated diagnostics independently of Moon path selection.
+//! Validate Moon endpoint choices and run diagnostics without changing the selected path.
 
 use std::{collections::BTreeSet, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use futures_util::{StreamExt, stream};
 use rusttier::{
-    Moon, MoonEndpoint, MoonTcpStreams, MoonTransport, NodeHandle, ResolvedMoonEndpoint,
+    Moon, MoonDiagnosticError, MoonEndpoint, MoonTcpStreams, MoonTransport, NodeHandle,
 };
 use rusttier_management_client::moon_probe::{
     MoonProbeOutcome as Outcome, MoonProbeRequest, MoonProbeResult, MoonProbeTransport,
@@ -16,6 +16,7 @@ use tokio::{
 
 use crate::{
     moon_endpoints::Config,
+    moon_preferences::Preferences,
     wire::{Underlay, connect_moon_tcp},
 };
 
@@ -26,6 +27,7 @@ const PARALLEL: usize = 8;
 #[derive(Clone)]
 pub(super) struct MoonProbe {
     config: watch::Receiver<Config>,
+    preferences: Arc<Preferences>,
     streams: MoonTcpStreams,
     underlay: Underlay,
     capacity: Arc<Semaphore>,
@@ -34,14 +36,116 @@ pub(super) struct MoonProbe {
 impl MoonProbe {
     pub(super) fn new(
         config: watch::Receiver<Config>,
+        preferences: Arc<Preferences>,
         streams: MoonTcpStreams,
         underlay: Underlay,
     ) -> Self {
         Self {
             config,
+            preferences,
             streams,
             underlay,
             capacity: Arc::new(Semaphore::new(PARALLEL)),
+        }
+    }
+
+    pub(super) fn has_candidate(&self, moon: &Moon, choice: &(u64, MoonEndpoint)) -> bool {
+        self.config
+            .borrow()
+            .with_signed_endpoints(std::slice::from_ref(moon))
+            .candidates_for(moon)
+            .contains(choice)
+    }
+
+    pub(super) fn preference(&self, moon: &Moon) -> Option<(u64, MoonEndpoint)> {
+        self.preferences
+            .get(moon.id)
+            .filter(|choice| self.has_candidate(moon, choice))
+    }
+
+    pub(super) async fn choose(
+        &self,
+        world: u64,
+        choice: Option<(u64, MoonEndpoint)>,
+    ) -> io::Result<()> {
+        self.preferences.set(world, choice).await
+    }
+
+    #[cfg(feature = "peer-speed-test")]
+    pub(super) async fn speed_test(
+        &self,
+        node: &NodeHandle,
+        (world, root, endpoint): (u64, u64, MoonEndpoint),
+        requested_address: Option<SocketAddr>,
+        network_id: u64,
+        options: rusttier::PeerSpeedTestOptions,
+    ) -> Result<rusttier::MoonSpeedTestResult, rusttier::PeerSpeedTestError> {
+        use rusttier::PeerSpeedTestError as Error;
+        let limits = options.validate()?;
+        let _slot = self.capacity.try_acquire().map_err(|_| Error::Busy)?;
+        let peers = node.peer_network_ips(vec![root]).await?;
+        if !peers
+            .get(&root)
+            .is_some_and(|entries| entries.iter().any(|entry| entry.network_id == network_id))
+        {
+            return Err(Error::Unauthorized);
+        }
+        let addresses = tokio::time::timeout(ATTEMPT, endpoint.resolve())
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(|_| Error::Unavailable)?;
+        let address = speed_test_address(addresses, requested_address)?;
+        let transport = endpoint.transport();
+        let choice = (root, endpoint);
+        let still_configured = || async {
+            Ok::<_, rusttier::RuntimeError>(
+                node.moons()
+                    .await?
+                    .iter()
+                    .any(|moon| moon.id == world && self.has_candidate(moon, &choice)),
+            )
+        };
+        if !still_configured().await? {
+            return Err(Error::Unavailable);
+        }
+        let tcp = if transport == MoonTransport::Tcp {
+            Some(
+                tokio::time::timeout(ATTEMPT, connect_moon_tcp(address, &self.underlay))
+                    .await
+                    .map_err(|_| Error::Timeout)?
+                    .map_err(|_| Error::Unavailable)?,
+            )
+        } else {
+            None
+        };
+        let (stream, binding) = tcp.map_or((None, None), |(stream, binding)| {
+            (Some(stream), Some(binding))
+        });
+        let check_path = async {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                if binding
+                    .as_ref()
+                    .is_some_and(|binding| !binding.allowed(&self.underlay, address))
+                {
+                    return Err(Error::Unavailable);
+                }
+                if !still_configured().await? {
+                    return Err(Error::Unavailable);
+                }
+            }
+        };
+        let target = rusttier::MoonSpeedTestTarget {
+            world,
+            root,
+            address,
+            network_id,
+        };
+        tokio::select! {
+            biased;
+            result = check_path => result,
+            result = self.streams.speed_test_moon_path(node, target, stream, limits) => result,
         }
     }
 
@@ -162,34 +266,17 @@ impl MoonProbe {
             return result;
         };
         let deadline = deadline.min(Instant::now() + ATTEMPT);
-        let mut stream = None;
         let attempt = timeout_at(deadline, async {
-            let target = if endpoint.transport() == MoonTransport::Tcp {
+            let tcp = if endpoint.transport() == MoonTransport::Tcp {
                 let (tcp, _) = connect_moon_tcp(address, &self.underlay).await?;
                 result.tcp_connected = true;
-                let target = self.streams.connect(tcp, world, root).await?;
-                stream = target
-                    .stream_socket()
-                    .map(|id| TemporaryStream(&self.streams, id));
-                target
+                Some(tcp)
             } else {
-                ResolvedMoonEndpoint::udp(world, root, address)
+                None
             };
-            let id = node
-                .start_moon_diagnostic(target)
+            self.streams
+                .probe_moon_path(node, world, root, address, tcp)
                 .await
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("Moon probe unavailable on the selected path"))?;
-            loop {
-                if let Some(elapsed) = node
-                    .moon_diagnostic_latency(id)
-                    .await
-                    .map_err(io::Error::other)?
-                {
-                    return Ok::<_, io::Error>(elapsed);
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
         })
         .await;
         match attempt {
@@ -198,8 +285,12 @@ impl MoonProbe {
                 result.elapsed_ms = Some(elapsed);
             }
             Ok(Err(error)) => {
-                result.outcome = match error.kind() {
-                    io::ErrorKind::ConnectionRefused => Outcome::Refused,
+                result.outcome = match &error {
+                    MoonDiagnosticError::Transport(io)
+                        if io.kind() == io::ErrorKind::ConnectionRefused =>
+                    {
+                        Outcome::Refused
+                    }
                     _ if result.tcp_connected => Outcome::Unverified,
                     _ => Outcome::Unavailable,
                 };
@@ -217,11 +308,18 @@ impl MoonProbe {
     }
 }
 
-struct TemporaryStream<'a>(&'a MoonTcpStreams, i64);
-
-impl Drop for TemporaryStream<'_> {
-    fn drop(&mut self) {
-        self.0.close(self.1);
+#[cfg(feature = "peer-speed-test")]
+fn speed_test_address(
+    addresses: Vec<SocketAddr>,
+    requested: Option<SocketAddr>,
+) -> Result<SocketAddr, rusttier::PeerSpeedTestError> {
+    use rusttier::PeerSpeedTestError as Error;
+    match requested {
+        Some(requested) => addresses
+            .into_iter()
+            .find(|address| *address == requested)
+            .ok_or(Error::InvalidOptions),
+        None => addresses.into_iter().min().ok_or(Error::Unavailable),
     }
 }
 
@@ -235,4 +333,26 @@ fn reply(root: u64, endpoint: &MoonEndpoint, address: Option<SocketAddr>) -> Moo
         elapsed_ms: None,
         detail: None,
     }
+}
+
+#[cfg(all(test, feature = "peer-speed-test"))]
+#[test]
+fn moon_speed_test_address_must_match_current_resolution_and_port() {
+    use rusttier::PeerSpeedTestError;
+    let ipv4 = "192.0.2.3:18443".parse().unwrap();
+    let ipv6 = "[fd42::3]:18443".parse().unwrap();
+    let supplied = "192.0.2.3:9993".parse().unwrap();
+    assert_eq!(speed_test_address(vec![ipv6, ipv4], None).unwrap(), ipv4);
+    assert_eq!(
+        speed_test_address(vec![ipv4, ipv6], Some(ipv6)).unwrap(),
+        ipv6
+    );
+    assert!(matches!(
+        speed_test_address(vec![ipv4, ipv6], Some(supplied)),
+        Err(PeerSpeedTestError::InvalidOptions)
+    ));
+    assert!(matches!(
+        speed_test_address(Vec::new(), None),
+        Err(PeerSpeedTestError::Unavailable)
+    ));
 }

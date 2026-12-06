@@ -5,7 +5,7 @@
 mod config;
 mod control;
 mod credentials;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "linux-split-dns"))]
 mod dns;
 mod jsonp;
 mod lifecycle;
@@ -14,6 +14,8 @@ mod metrics;
 mod migration;
 #[cfg(feature = "moon-endpoints")]
 mod moon_endpoints;
+#[cfg(feature = "moon-endpoints")]
+mod moon_preferences;
 #[cfg(feature = "moon-endpoints")]
 mod moon_probe;
 mod peer_cache;

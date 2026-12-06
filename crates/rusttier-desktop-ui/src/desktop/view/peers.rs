@@ -324,9 +324,18 @@ impl PeerTable {
         };
         if index == 0 {
             let id = peer.address.clone();
-            let names = view
-                .upgrade()
-                .and_then(|view| view.read(cx).snapshot()?.peer_names.as_ref());
+            let current = view.upgrade().and_then(|view| view.read(cx).snapshot());
+            let names = current.and_then(|snapshot| snapshot.peer_names.as_ref());
+            let speed_available = peer.role != "PLANET"
+                && current.is_some_and(|snapshot| {
+                    snapshot.peer_speed_test
+                        && snapshot
+                            .networks
+                            .iter()
+                            .any(super::speed_test::authorized_for_speed_test)
+                });
+            let peer_to_test = peer.clone();
+            let speed_view = view.clone();
             let alias_label = if names.is_some_and(|names| names.peer_aliases.contains_key(&id)) {
                 local("Edit local alias", "编辑本地别名")
             } else {
@@ -356,9 +365,20 @@ impl PeerTable {
                 .child(
                     Button::new("peer-speed-test")
                         .small()
-                        .outline()
+                        .primary()
+                        .icon(Icon::default().path("icons/gauge.svg"))
                         .label(local("Deep speed test", "深度测速"))
-                        .disabled(true),
+                        .disabled(!speed_available)
+                        .tooltip(local(
+                            "The test checks peer support, then measures its current path",
+                            "测试会先确认对端支持，再测量当前路径",
+                        ))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = speed_view.update(cx, |view, cx| {
+                                view.open_peer_speed_test(peer_to_test.clone(), window, cx);
+                            });
+                        }),
                 );
         }
         let Some(path) = peer.paths.get(index - 1) else {

@@ -222,6 +222,8 @@ pub(super) async fn run(
     );
     #[cfg(feature = "moon-endpoints")]
     let (moon_endpoints, moon_changes) = watch::channel(live.moon_endpoints);
+    #[cfg(feature = "moon-endpoints")]
+    let moon_preferences = crate::moon_preferences::Preferences::open(home);
     let reload = reload::Reload {
         home: home.to_owned(),
         bind: options.bind,
@@ -255,6 +257,7 @@ pub(super) async fn run(
             #[cfg(feature = "moon-endpoints")]
             moon_probe: Some(crate::moon_probe::MoonProbe::new(
                 moon_changes.clone(),
+                moon_preferences.clone(),
                 moon_streams.clone(),
                 underlay.clone(),
             )),
@@ -273,6 +276,7 @@ pub(super) async fn run(
     let moon_task = tokio::spawn(crate::moon_endpoints::run(
         runtime.handle(),
         moon_changes,
+        moon_preferences.subscribe(),
         moon_streams,
         underlay,
     ));

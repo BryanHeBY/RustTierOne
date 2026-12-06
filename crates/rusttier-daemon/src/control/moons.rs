@@ -6,6 +6,8 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusttier::{ManagedMoon, Moon, NodeHandle, WORLD_MAX_SIZE, default_moon_id};
+#[cfg(feature = "moon-endpoints")]
+use rusttier_management_client::moon_probe::MoonPreference;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -31,8 +33,138 @@ pub(super) fn routes() -> Router<Control> {
         .route("/moon/managed/{id}", get(managed_moon))
         .route("/moon/{id}/reload", post(reload_moon));
     #[cfg(feature = "moon-endpoints")]
-    let routes = routes.route("/moon/{id}/probe", post(probe));
+    let routes = routes.route("/moon/{id}/probe", post(probe)).route(
+        "/moon/{id}/preference",
+        get(preference)
+            .put(prefer_endpoint)
+            .delete(automatic_endpoints)
+            .layer(DefaultBodyLimit::max(4096)),
+    );
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    let routes = routes.route(
+        "/moon/{id}/speed-test",
+        post(speed_test).layer(DefaultBodyLimit::max(4096)),
+    );
     routes
+}
+
+#[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+async fn speed_test(
+    State(control): State<Control>,
+    Path(id): Path<String>,
+    Json(request): Json<rusttier_management_client::peer_speed_test::MoonSpeedTestRequest>,
+) -> Result {
+    use super::peer_speed_test::{limits, network_for_test, reply};
+    use rusttier_management_client::peer_speed_test::{MoonSpeedTestEndpoint, PeerSpeedTestReply};
+
+    let id = moon_id(&id)?;
+    let moon = current_moon(&control.node, id)
+        .await?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let service = control.moon_probe.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let choice = crate::moon_preferences::parse(MoonPreference {
+        root: request.root,
+        endpoint: request.endpoint,
+    })
+    .map_err(|error| super::ApiError::MoonProbe(error.to_string()))?;
+    if !service.has_candidate(&moon, &choice) {
+        return Err(super::ApiError::MoonProbe(
+            "endpoint is not configured for this Moon root".into(),
+        ));
+    }
+    let (root, endpoint) = choice;
+    let Some(network) = network_for_test(&control.node, root, &request.options).await? else {
+        return Ok(Json(json!(PeerSpeedTestReply::SharedNetworkRequired)));
+    };
+    let label = endpoint.to_string();
+    match service
+        .speed_test(
+            &control.node,
+            (id, root, endpoint),
+            request.address,
+            network,
+            limits(&request.options),
+        )
+        .await
+    {
+        Ok(result) => reply(
+            Ok(result.measurement),
+            Some(MoonSpeedTestEndpoint {
+                moon_id: format!("{id:016x}"),
+                endpoint: label,
+                address: result.endpoint.address,
+            }),
+        ),
+        Err(error) => reply(Err(error), None),
+    }
+}
+
+#[cfg(feature = "moon-endpoints")]
+async fn preference(State(control): State<Control>, Path(id): Path<String>) -> Result {
+    let moon = current_moon(&control.node, moon_id(&id)?)
+        .await?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let service = control.moon_probe.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let active = service
+        .preference(&moon)
+        .as_ref()
+        .map(crate::moon_preferences::to_json);
+    Ok(Json(json!(active)))
+}
+
+#[cfg(feature = "moon-endpoints")]
+async fn prefer_endpoint(
+    State(control): State<Control>,
+    Path(id): Path<String>,
+    Json(choice): Json<MoonPreference>,
+) -> Result {
+    let id = moon_id(&id)?;
+    let choice = crate::moon_preferences::parse(choice)
+        .map_err(|error| super::ApiError::MoonProbe(error.to_string()))?;
+    control
+        .mutations
+        .clone()
+        .run(super::mutations::Key::Moon(id), async move {
+            let moon = current_moon(&control.node, id)
+                .await?
+                .ok_or(StatusCode::NOT_FOUND)?;
+            let service = control.moon_probe.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            if !service.has_candidate(&moon, &choice) {
+                return Err(super::ApiError::MoonProbe(
+                    "endpoint is not configured for this Moon root".into(),
+                ));
+            }
+            let active = crate::moon_preferences::to_json(&choice);
+            service
+                .choose(id, Some(choice))
+                .await
+                .map_err(preference_error)?;
+            Ok(Json(json!(active)))
+        })
+        .await?
+}
+
+#[cfg(feature = "moon-endpoints")]
+async fn automatic_endpoints(State(control): State<Control>, Path(id): Path<String>) -> Result {
+    let id = moon_id(&id)?;
+    control
+        .mutations
+        .clone()
+        .run(super::mutations::Key::Moon(id), async move {
+            current_moon(&control.node, id)
+                .await?
+                .ok_or(StatusCode::NOT_FOUND)?;
+            let service = control.moon_probe.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            service.choose(id, None).await.map_err(preference_error)?;
+            Ok(Json(Value::Null))
+        })
+        .await?
+}
+
+#[cfg(feature = "moon-endpoints")]
+fn preference_error(error: std::io::Error) -> StatusCode {
+    eprintln!("rusttier-one could not persist Moon endpoint preference: {error}");
+    StatusCode::INTERNAL_SERVER_ERROR
 }
 
 #[cfg(feature = "moon-endpoints")]
@@ -63,24 +195,28 @@ struct AddMoon {
 async fn managed_moons(State(control): State<Control>) -> Result {
     let moons = control.node.managed_moons().await.map_err(node_error)?;
     Ok(Json(Value::Array(
-        moons.into_iter().map(managed_moon_json).collect(),
+        moons
+            .into_iter()
+            .map(|moon| managed_moon_json(moon, &control))
+            .collect(),
     )))
 }
 
 async fn managed_moon(State(control): State<Control>, Path(id): Path<String>) -> Result {
     let id = moon_id(&id)?;
-    managed_definition(&control.node, id).await
+    managed_definition(&control, id).await
 }
 
-async fn managed_definition(node: &NodeHandle, id: u64) -> Result {
-    let entry = node
+async fn managed_definition(control: &Control, id: u64) -> Result {
+    let entry = control
+        .node
         .managed_moons()
         .await
         .map_err(node_error)?
         .into_iter()
         .find(|entry| entry.id == id)
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(managed_moon_json(entry)))
+    Ok(Json(managed_moon_json(entry, control)))
 }
 
 async fn reload_moon(State(control): State<Control>, Path(id): Path<String>) -> Result {
@@ -94,7 +230,7 @@ async fn reload_moon(State(control): State<Control>, Path(id): Path<String>) -> 
                 eprintln!("rusttier-one rejected local Moon revision {id:016x}: {error}");
                 StatusCode::BAD_REQUEST
             })?;
-            managed_definition(node, id).await
+            managed_definition(&control, id).await
         })
         .await?
 }
@@ -149,12 +285,18 @@ async fn add_managed_moon(State(control): State<Control>, Json(input): Json<AddM
                 .into_iter()
                 .find(|moon| moon.id == id)
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            Ok(Json(managed_moon_json(moon)))
+            Ok(Json(managed_moon_json(moon, &control)))
         })
         .await?
 }
 
-fn managed_moon_json(moon: ManagedMoon) -> Value {
+fn managed_moon_json(moon: ManagedMoon, _control: &Control) -> Value {
+    #[cfg(feature = "moon-endpoints")]
+    let preference = _control
+        .moon_probe
+        .as_ref()
+        .zip(moon.definition.as_ref())
+        .map(|(service, definition)| service.preference(definition));
     let mut value = moon
         .definition
         .map(|definition| {
@@ -181,6 +323,12 @@ fn managed_moon_json(moon: ManagedMoon) -> Value {
     value["seed"] = json!(moon.seed.map(|id| format!("{id:010x}")));
     value["name"] = json!(moon.name);
     value["directRootPath"] = json!(moon.direct_root_path);
+    #[cfg(feature = "moon-endpoints")]
+    if let Some(preference) = preference {
+        value["endpointPreferenceSupported"] = json!(true);
+        value["endpointPreference"] =
+            json!(preference.as_ref().map(crate::moon_preferences::to_json));
+    }
     value
 }
 
@@ -237,6 +385,10 @@ async fn deorbit(State(control): State<Control>, Path(id): Path<String>) -> Resu
         .clone()
         .run(super::mutations::Key::Moon(id), async move {
             control.node.deorbit(id).await.map_err(node_error)?;
+            #[cfg(feature = "moon-endpoints")]
+            if let Some(service) = &control.moon_probe {
+                service.choose(id, None).await.map_err(preference_error)?;
+            }
             Ok(Json(json!({"result": true})))
         })
         .await?

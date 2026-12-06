@@ -5153,15 +5153,15 @@ def test_metrics(args, cleanup, root, rust, stock, info, network, addresses):
     print("Both daemons exported authenticated Prometheus metrics with live traffic counters", flush=True)
 
 
-def test_private_network(args, cleanup, root, rust, stock, moon_id, root_address):
+def test_private_network(args, cleanup, root, rust, stock, moon_id, root_address, stock_address):
     network = f"{moon_id}000005"
     with (root.home / "daemon.log").open("w") as output:
         root.process = subprocess.Popen([args.private_controller, root.home, root_address, moon_id],
                                         stdout=output, stderr=subprocess.STDOUT)
     cleanup.callback(stop, root.process)
 
-    stock.start(cleanup, args.upstream)
-    stock_id = until("stock private client management API", lambda: stock.request("info"))["address"]
+    stock.start(cleanup, args.rusttier_one if stock.rust else args.upstream)
+    stock_id = until("remote private client management API", lambda: stock.request("info"))["address"]
     stock_port = stock.join(network)
     stock_addresses = overlay_addresses(stock_port)
     if stock_port["type"] != "PRIVATE":
@@ -5256,9 +5256,32 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             stop(process)
 
     device, addresses = assert_private_traffic("initial authorization")
-    until("controller-certified IPv4 and IPv6 on the stock peer",
+    until("controller-certified IPv4 and IPv6 on the remote peer",
           lambda: known_peer_ips() == set(stock_addresses.values()))
-    print("RustTier reported both controller-certified addresses of the stock peer", flush=True)
+    print("RustTier reported both controller-certified addresses of the remote peer", flush=True)
+    if args.peer_speed_test:
+        rust_id = info["address"]
+        def known_requester():
+            response = stock.command("--json", "peer", rust_id, check=False)
+            return response.returncode == 0 and bool(json.loads(response.stdout).get("networkIps"))
+
+        until("the responder to learn the initiator's certified addresses",
+              known_requester)
+        test_peer_speed(rust, stock_id, network)
+        test_exact_moon_speed(args.rusttier_idtool, rust, stock, stock_id, network, stock_address)
+        rust.command("disable", network)
+        def rejected():
+            disabled = rust.command("--json", "speed-test", stock_id, "--network", network, check=False)
+            outcome = json.loads(disabled.stdout)["outcome"]
+            if outcome == "busy":
+                return False
+            if disabled.returncode != 1 or outcome != "unauthorized":
+                raise RuntimeError(f"unexpected test result for a paused membership: {disabled.stdout}")
+            return True
+
+        until("a test to be rejected after pausing its network", rejected, seconds=5)
+        print("Both RustTier nodes completed bounded send and receive tests and rejected a paused network", flush=True)
+        return
     if args.peer_network_ips_only:
         rust.command("disable", network)
         if known_peer_ips():
@@ -5776,7 +5799,121 @@ def test_moon_endpoints(directory, args, cleanup, nodes):
                   "--endpoint", "tcp://198.18.0.10:18442", check=False)
     if refused.returncode != 1 or [item["outcome"] for item in json.loads(refused.stdout)] != ["refused"]:
         raise RuntimeError("a single failed endpoint did not return the documented diagnostic exit code")
-    print("Moon UDP and TCP probes, signed endpoint updates, legacy fallback, and peer names passed", flush=True)
+
+    def preference(*flags):
+        return json.loads(client.command("--json", "moon-preference", f"{world:016x}", *flags).stdout)
+
+    rejected = run(*client.command_for(args.rusttier_cli), "moon-preference", f"{world:016x}",
+                   "--root", root_id, "--endpoint", "tcp://198.18.0.10:18443", check=False)
+    if rejected.returncode == 0 or preference() is not None:
+        raise RuntimeError("an endpoint removed by the signed definition was preferred")
+
+    selected_endpoint = "tcp://[fd42:100::10]:18443"
+    selected = preference("--root", root_id, "--endpoint", selected_endpoint)
+    if selected != {"root": root_id, "endpoint": selected_endpoint} or preference() != selected:
+        raise RuntimeError(f"unexpected saved Moon preference: {selected}")
+    until("configured TCP preference over the live UDP endpoint",
+          lambda: preferred("fd42:100::10/18443", True))
+
+    update(root, "POST", {"moonTcpListen": []})
+    until("automatic UDP fallback after preferred TCP disconnects",
+          lambda: preferred("198.18.0.10/9993", False))
+    if preference() != selected:
+        raise RuntimeError("a failed connection erased the saved preference")
+
+    update(root, "POST", {"moonTcpListen": ["[fd42:100::10]:18443"]})
+    until("recovery of the preferred TCP endpoint", lambda: preferred("fd42:100::10/18443", True))
+    if preference("--auto") is not None or preference() is not None:
+        raise RuntimeError("automatic Moon selection did not clear the local choice")
+    until("automatic UDP selection after clearing the TCP preference",
+          lambda: preferred("198.18.0.10/9993", False))
+    print("Moon UDP and TCP probes, signed endpoint updates, preference fallback and recovery, and peer names passed", flush=True)
+
+
+def test_peer_speed(node, peer, network):
+    result = node.command("--json", "speed-test", peer, "--network", network,
+                          "--duration-ms", "500", "--max-bytes-per-second", "131072",
+                          "--max-bytes-per-direction", "65536", check=False)
+    data = json.loads(result.stdout) if result.stdout else {}
+    if result.returncode != 0 or data.get("outcome") != "complete":
+        raise RuntimeError(f"{node.label} peer speed test failed: {data} {result.stderr}")
+    verify_speed_measurement(node, data["report"], peer, network)
+
+
+def verify_speed_measurement(node, report, peer, network):
+    if report["peerId"] != peer or report["networkId"] != network or report["rttMs"] <= 0:
+        raise RuntimeError(f"{node.label} peer speed test returned invalid identity or timing: {report}")
+    for direction in ("upload", "download"):
+        transfer = report[direction]
+        if not 0 < transfer["bytesReceived"] <= transfer["bytesSent"] <= 65536 or (
+            not 0 < transfer["durationMs"] <= 500 or not 0 < transfer["bitsPerSecond"] <= 131072 * 8
+        ):
+            raise RuntimeError(f"{node.label} peer speed test returned invalid {direction}: {transfer}")
+
+
+def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address):
+    fixture = moon.home / "speed-fixture"
+    fixture.mkdir()
+    template = json.loads(run(idtool, "initmoon", moon.home / "identity.public").stdout)
+    host = f"[{root_address}]" if ":" in root_address else root_address
+    udp = f"udp://{host}:{PORT}"
+    listen = f"{host}:18443"
+    tcp = f"tcp://{listen}"
+    template["roots"][0]["stableEndpoints"] = [f"{root_address}/{PORT}"]
+    template["roots"][0]["rusttierEndpoints"] = [tcp]
+    path = fixture / "moon.json"
+    path.write_text(json.dumps(template), encoding="utf-8")
+    run(idtool, "genmoon", path, cwd=fixture)
+    world = f"{int(template['id'], 16):016x}"
+    signed = (fixture / f"{world}.moon").read_bytes()
+    for node in (moon, client):
+        code, _, body = local_http(node, "POST", "/moon/managed", {"definition": signed.hex()})
+        if code != 200:
+            raise RuntimeError(f"{node.label} could not install the speed test Moon: {code} {body}")
+
+    def listen_on(addresses):
+        code, _, body = local_http(moon, "POST", "/config/settings", {"moonTcpListen": addresses})
+        if code != 200:
+            raise RuntimeError(f"Moon rejected live TCP listener settings: {code} {body}")
+
+    def probe_tcp():
+        result = client.command("--json", "probe-moon", world, "--root", root_id, "--endpoint", tcp, check=False)
+        return (json.loads(result.stdout) or [{}])[0].get("outcome") if result.stdout.strip() else None
+
+    def measure(endpoint, *extras):
+        result = client.command("--json", "speed-test-moon", world, "--root", root_id,
+                                "--endpoint", endpoint, "--network", network,
+                                "--duration-ms", "500", "--max-bytes-per-second", "131072",
+                                "--max-bytes-per-direction", "65536", *extras, check=False)
+        return result.returncode, json.loads(result.stdout) if result.stdout.strip() else {}
+
+    def assert_test(endpoint, address):
+        def complete():
+            status, data = measure(endpoint, "--address", address)
+            if data.get("outcome") == "busy":
+                return False
+            if status != 0 or data.get("outcome") != "complete":
+                raise RuntimeError(f"exact Moon speed test failed for {endpoint}: {status} {data}")
+            report = data["report"]
+            verify_speed_measurement(client, report, root_id, network)
+            if report.get("moonEndpoint") != {"moonId": world, "endpoint": endpoint, "address": address}:
+                raise RuntimeError(f"exact Moon speed test reported a different physical path: {report}")
+            return True
+
+        until(f"successful exact speed test on {endpoint}", complete, seconds=8)
+
+    listen_on([listen])
+    until("exact speed test TCP listener authenticates on its dedicated port",
+          lambda: probe_tcp() == "verified")
+    assert_test(udp, f"{host}:{PORT}")
+    assert_test(tcp, listen)
+    listen_on([])
+    until("the tested TCP port to close", lambda: probe_tcp() == "refused")
+    status, data = measure(tcp, "--address", listen)
+    if status != 1 or data.get("outcome") != "unavailable":
+        raise RuntimeError(f"the closed TCP endpoint did not fail independently: {status} {data}")
+    assert_test(udp, f"{host}:{PORT}")
+    print("Exact Moon UDP and TCP tests measured their selected ports, and closing TCP did not fall back", flush=True)
 
 
 def test(directory, args, cleanup, nodes):
@@ -5811,7 +5948,9 @@ def test(directory, args, cleanup, nodes):
         mapping_lan(rust_namespace)
     root = Node(directory / "moon", stock_cli)
     rust = Node(directory / "rust", args.rusttier_cli, rust_namespace.prefix, rust=True)
-    stock = Node(directory / "stock", stock_cli, stock_namespace.prefix)
+    stock = Node(directory / ("remote" if args.peer_speed_test else "stock"),
+                 args.rusttier_cli if args.peer_speed_test else stock_cli,
+                 stock_namespace.prefix, rust=args.peer_speed_test)
     nodes.extend([root, rust, stock])
 
     if args.management_api:
@@ -5940,7 +6079,7 @@ def test(directory, args, cleanup, nodes):
         test_sso_challenges(args, cleanup, root, rust, stock, moon_id, root_address)
         return
     if args.private_controller:
-        test_private_network(args, cleanup, root, rust, stock, moon_id, root_address)
+        test_private_network(args, cleanup, root, rust, stock, moon_id, root_address, stock_address)
         return
     if args.managed_route_updates:
         test_managed_route_updates(args, cleanup, root, rust, stock, stock_namespace, moon_id, root_address)
@@ -6123,6 +6262,8 @@ def main():
     parser.add_argument("--underlay-family", type=int, choices=(4, 6), default=4)
     parser.add_argument("--peer-network-ips-only", action="store_true",
                         help="check certified peer addresses and pause cleanup with --private-controller")
+    parser.add_argument("--peer-speed-test", action="store_true",
+                        help="use two RustTier clients with --private-controller for bidirectional speed tests")
     parser.add_argument("--exit-node", action="store_true", help="also test IPv4 and IPv6 forwarding through the upstream client")
     parser.add_argument("--relay-resume", action="store_true",
                         help="pause the daemon to test the post-resume UDP grace with --tcp-relay")
@@ -6271,6 +6412,8 @@ def main():
         parser.error("--private-controller runs a separate test")
     if args.peer_network_ips_only and not args.private_controller:
         parser.error("--peer-network-ips-only requires --private-controller")
+    if args.peer_speed_test and (not args.private_controller or not args.rusttier_idtool or args.peer_network_ips_only):
+        parser.error("--peer-speed-test requires --private-controller and --rusttier-idtool and runs separately from --peer-network-ips-only")
     if args.managed_route_updates and args.exit_node:
         parser.error("--managed-route-updates runs a separate test")
     if args.dns_controller and args.exit_node:

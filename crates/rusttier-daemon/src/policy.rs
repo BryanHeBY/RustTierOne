@@ -362,6 +362,7 @@ impl NetworkPolicies {
         Ok(files.paths.get(&network).cloned().unwrap_or_default())
     }
 
+    #[cfg(any(feature = "network-probe", test))]
     pub(crate) fn get(&self, network: u64) -> NetworkPolicy {
         self.policies
             .lock()

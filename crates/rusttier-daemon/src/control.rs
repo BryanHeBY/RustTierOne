@@ -25,7 +25,10 @@ use crate::wire::TransportStatus;
 mod moons;
 mod mutations;
 mod networks;
+#[cfg(feature = "peer-speed-test")]
+mod peer_speed_test;
 mod peers;
+#[cfg(feature = "network-probe")]
 mod probe;
 mod settings;
 
@@ -104,12 +107,16 @@ pub fn router(
     local: LocalManagement,
 ) -> Router {
     let browser = local.sso.clone().map(Sso::router).unwrap_or_default();
-    Router::new()
+    let routes = Router::new()
         .merge(settings::routes())
         .merge(peers::routes())
         .merge(moons::routes())
-        .merge(networks::routes())
-        .merge(probe::routes())
+        .merge(networks::routes());
+    #[cfg(feature = "network-probe")]
+    let routes = routes.merge(probe::routes());
+    #[cfg(feature = "peer-speed-test")]
+    let routes = routes.merge(peer_speed_test::routes());
+    routes
         .layer(from_fn_with_state(
             Arc::<[u8]>::from(token.as_bytes()),
             authenticate,

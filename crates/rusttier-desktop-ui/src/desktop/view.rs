@@ -8,6 +8,7 @@ mod names;
 mod networks;
 mod peers;
 mod settings;
+mod speed_test;
 
 use std::path::PathBuf;
 use std::sync::Arc;

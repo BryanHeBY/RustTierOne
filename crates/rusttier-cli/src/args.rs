@@ -53,6 +53,8 @@ pub(super) enum Command {
     Info,
     /// Show the node address, protocol version, and connectivity.
     Status,
+    /// List optional extensions supported by the running daemon.
+    Capabilities,
     /// Inspect or control the installed local system service.
     #[command(subcommand)]
     Service(ServiceCommand),
@@ -66,6 +68,7 @@ pub(super) enum Command {
         output: Option<PathBuf>,
     },
     /// Test connectivity to one IP through the selected overlay network.
+    #[cfg(feature = "network-probe")]
     Probe {
         #[arg(value_parser = hex_id::<16>)]
         id: String,
@@ -73,6 +76,31 @@ pub(super) enum Command {
         /// Attempt a TCP connection to this port. The default is ICMP echo.
         #[arg(long)]
         tcp_port: Option<NonZeroU16>,
+    },
+    /// Measure latency and bounded transfer rates on the current path to a RustTier peer.
+    #[cfg(feature = "peer-speed-test")]
+    SpeedTest {
+        #[arg(value_parser = hex_id::<10>)]
+        peer: String,
+        #[command(flatten)]
+        limits: SpeedTestLimits,
+    },
+    /// Measure one configured Moon endpoint over its exact physical path.
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    SpeedTestMoon {
+        #[arg(value_parser = moon_id)]
+        id: String,
+        /// Node ID of the Moon root offering the endpoint.
+        #[arg(long, value_parser = hex_id::<10>)]
+        root: String,
+        /// The configured endpoint URL, including its protocol and port.
+        #[arg(long)]
+        endpoint: String,
+        /// Pin one resolved socket address when the endpoint uses DNS.
+        #[arg(long)]
+        address: Option<std::net::SocketAddr>,
+        #[command(flatten)]
+        limits: SpeedTestLimits,
     },
     /// List known peers in the legacy script-readable format.
     #[command(name = "listpeers")]
@@ -186,6 +214,7 @@ pub(super) enum Command {
         id: String,
     },
     /// Diagnose physical UDP and TCP endpoints of a trusted Moon.
+    #[cfg(feature = "moon-endpoints")]
     ProbeMoon {
         #[arg(value_parser = moon_id)]
         id: String,
@@ -195,6 +224,21 @@ pub(super) enum Command {
         endpoint: Option<String>,
         #[arg(long, value_enum)]
         transport: Option<MoonTransport>,
+    },
+    /// View or set a Moon endpoint preference with automatic fallback.
+    #[cfg(feature = "moon-endpoints")]
+    MoonPreference {
+        #[arg(value_parser = moon_id)]
+        id: String,
+        /// Root node ID for the preferred endpoint.
+        #[arg(long, requires = "endpoint", conflicts_with = "auto", value_parser = hex_id::<10>)]
+        root: Option<String>,
+        /// Full URL of an endpoint configured for the selected root.
+        #[arg(long, requires = "root", conflicts_with = "auto")]
+        endpoint: Option<String>,
+        /// Restore automatic endpoint selection.
+        #[arg(long)]
+        auto: bool,
     },
     /// Load a cached Moon or request its definition from a seed.
     Orbit {
@@ -210,10 +254,42 @@ pub(super) enum Command {
     },
 }
 
+#[cfg(feature = "moon-endpoints")]
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub(super) enum MoonTransport {
     Udp,
     Tcp,
+}
+
+#[cfg(feature = "peer-speed-test")]
+#[derive(clap::Args)]
+pub(super) struct SpeedTestLimits {
+    /// Shared authorized network. Defaults to a network known from the peer's credentials.
+    #[arg(long, value_parser = hex_id::<16>)]
+    network: Option<String>,
+    /// Transfer duration per direction, in milliseconds (250–10000).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(250..=10000))]
+    duration_ms: Option<u32>,
+    /// Application payload rate limit per direction, in bytes per second (16384–2097152).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(16384..=2097152))]
+    max_bytes_per_second: Option<u32>,
+    /// Total application payload byte limit per direction (1024–8388608).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1024..=8388608))]
+    max_bytes_per_direction: Option<u32>,
+}
+
+#[cfg(feature = "peer-speed-test")]
+impl SpeedTestLimits {
+    pub(super) fn request(
+        &self,
+    ) -> rusttier_management_client::peer_speed_test::PeerSpeedTestRequest {
+        rusttier_management_client::peer_speed_test::PeerSpeedTestRequest {
+            network_id: self.network.clone(),
+            duration_ms: self.duration_ms,
+            max_bytes_per_second: self.max_bytes_per_second,
+            max_bytes_per_direction: self.max_bytes_per_direction,
+        }
+    }
 }
 
 impl Command {
@@ -415,6 +491,45 @@ mod tests {
         assert_eq!(options.state_dir, crate::default_state_dir());
         let options = Options::try_parse_from(["rusttier-cli", "-D", "other-dir", "info"]).unwrap();
         assert_eq!(options.state_dir, PathBuf::from("other-dir"));
+    }
+
+    #[test]
+    fn parses_baseline_commands_and_available_extensions() {
+        for (args, available) in [
+            (vec!["capabilities"], true),
+            (vec!["listmoons"], true),
+            (
+                vec!["probe-moon", "123456789a"],
+                cfg!(feature = "moon-endpoints"),
+            ),
+            (
+                vec!["probe", "123456789a000001", "192.0.2.4"],
+                cfg!(feature = "network-probe"),
+            ),
+            (vec!["name"], cfg!(feature = "peer-display-names")),
+            (
+                vec!["speed-test", "123456789a"],
+                cfg!(feature = "peer-speed-test"),
+            ),
+            (
+                vec![
+                    "speed-test-moon",
+                    "123456789a",
+                    "--root",
+                    "123456789a",
+                    "--endpoint",
+                    "tcp://moon.example:443",
+                    "--network",
+                    "123456789a000001",
+                ],
+                cfg!(all(feature = "moon-endpoints", feature = "peer-speed-test")),
+            ),
+        ] {
+            let parsed = Options::try_parse_from(
+                std::iter::once("rusttier-cli").chain(args.iter().copied()),
+            );
+            assert_eq!(parsed.is_ok(), available, "{args:?}");
+        }
     }
 
     #[test]

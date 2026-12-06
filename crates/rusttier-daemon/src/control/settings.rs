@@ -9,6 +9,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rusttier_management_client::capabilities::Capabilities;
 #[cfg(feature = "peer-display-names")]
 use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 use serde_json::{Map, Value, json};
@@ -23,6 +24,7 @@ use super::{Control, Result, node_error};
 pub(super) fn routes() -> Router<Control> {
     let routes = Router::new()
         .route("/status", get(status))
+        .route("/capabilities", get(capabilities))
         .route("/config", get(configuration))
         .route(
             "/config/settings",
@@ -31,6 +33,17 @@ pub(super) fn routes() -> Router<Control> {
     #[cfg(feature = "peer-display-names")]
     let routes = routes.route("/config/peer-names", get(peer_names).patch(edit_peer_names));
     routes
+}
+
+async fn capabilities() -> Json<Capabilities> {
+    Json(Capabilities {
+        moon_endpoints: cfg!(feature = "moon-endpoints"),
+        peer_display_names: cfg!(feature = "peer-display-names"),
+        peer_network_ips: cfg!(feature = "peer-network-ips"),
+        network_probe: cfg!(feature = "network-probe"),
+        peer_speed_test: cfg!(feature = "peer-speed-test"),
+        linux_split_dns: cfg!(all(target_os = "linux", feature = "linux-split-dns")),
+    })
 }
 
 async fn status(State(control): State<Control>) -> Result {

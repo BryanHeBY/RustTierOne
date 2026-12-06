@@ -2,10 +2,12 @@
 
 #![warn(missing_docs)]
 
+pub mod capabilities;
 mod discovery;
 pub mod migration;
 pub mod moon_probe;
 pub mod peer_names;
+pub mod peer_speed_test;
 pub mod probe;
 pub mod service;
 mod state_dir;
@@ -142,22 +144,7 @@ impl ManagementClient {
         &self,
         request: Request<Full<Bytes>>,
     ) -> Result<Bytes, Box<dyn Error>> {
-        let response = self.send(request).await?;
-        let status = response.status();
-        if !status.is_success() {
-            if matches!(
-                status,
-                hyper::StatusCode::UNAUTHORIZED | hyper::StatusCode::FORBIDDEN
-            ) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("daemon returned HTTP {status}"),
-                )
-                .into());
-            }
-            return Err(format!("daemon returned HTTP {status}").into());
-        }
-        read_body(response).await
+        success_body(self.send(request).await?).await
     }
 
     async fn send(
@@ -170,4 +157,24 @@ impl ManagementClient {
             Endpoint::Unix { path, uid } => transport::send_unix(path, *uid, request).await,
         }
     }
+}
+
+async fn success_body(
+    response: hyper::Response<hyper::body::Incoming>,
+) -> Result<Bytes, Box<dyn Error>> {
+    let status = response.status();
+    if !status.is_success() {
+        if matches!(
+            status,
+            hyper::StatusCode::UNAUTHORIZED | hyper::StatusCode::FORBIDDEN
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("daemon returned HTTP {status}"),
+            )
+            .into());
+        }
+        return Err(format!("daemon returned HTTP {status}").into());
+    }
+    read_body(response).await
 }

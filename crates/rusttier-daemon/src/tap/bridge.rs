@@ -123,6 +123,7 @@ async fn bridge(
                 &policy,
                 default_route_available(node, &config, &policy).await?,
             ));
+            #[cfg(feature = "linux-split-dns")]
             tap.dns.configure(&config.dns, policy.dns);
             sync_groups(port, subscriptions, tap.groups()).await?;
             states.set(network, TapState::Ready(tap.name.clone()));

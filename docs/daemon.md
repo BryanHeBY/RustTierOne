@@ -2,6 +2,27 @@
 
 Follow the [quick start](../README.md#quick-start-on-linux) for a new client. This guide covers Linux host configuration, migration from ZeroTier One, and the local API.
 
+## Cargo features
+
+Official packages use the default client features. Source builds can disable extensions with `--no-default-features`. Basic node operation, joining and pausing networks, and signed ZeroTier Moon orbits remain available.
+
+| Feature | Daemon and CLI behavior |
+| --- | --- |
+| `moon-endpoints` | Extended Moon endpoints, DNS resolution, and physical endpoint probes |
+| `peer-display-names` | Publish a display name, manage local peer aliases, and show peer names |
+| `peer-network-ips` | Request and show learned peer addresses from joined networks |
+| `network-probe` | Run overlay ICMP echo and TCP connection tests |
+| `peer-speed-test` | Measure bounded bidirectional throughput and latency on authorized peer paths |
+| `linux-split-dns` | Apply per-network DNS policy through systemd-resolved on Linux |
+
+For example, build the daemon and CLI with only Moon endpoint extensions enabled.
+
+```sh
+cargo build --locked -p rusttier-daemon -p rusttier-cli --no-default-features --features rusttier-daemon/moon-endpoints
+```
+
+`rusttier-cli capabilities` reads the authenticated `GET /capabilities` endpoint. The response contains boolean fields `moonEndpoints`, `peerDisplayNames`, `peerNetworkIps`, `networkProbe`, `peerSpeedTest`, and `linuxSplitDns`. These describe the running daemon's build. Check the individual operations for runtime availability.
+
 ## macOS development package
 
 The Apple Silicon CI job produces a development `.pkg` for macOS 13 and later. It installs the desktop app, the `org.rusttier.one` LaunchDaemon, the CLI, and the identity tool. Node state lives under `/Library/Application Support/RustTierOne`. Run `sudo installer -pkg RustTierOne-0.1.0-arm64.pkg -target /` to install it. Use `sudo rusttier-cli status` for the node and `sudo rusttier-cli service status` for the LaunchDaemon.
@@ -111,7 +132,7 @@ Set `settings.multicoreEnabled` to `true` in `local.conf` to run TAP I/O on a se
 
 ## Split DNS
 
-Linux split DNS is a RustTier extension. The per-network `allowDNS` setting defaults to `false`. Run `rusttier-cli set <network-id> allowDNS=true` to apply the controller's DNS servers and routing-only domain through `systemd-resolved`. The daemon periodically verifies and restores these per-link settings. The resolver must be in the same network namespace, and the daemon needs permission to inspect its `/proc/<pid>/ns/net` and configure the link. [systemd-resolved D-Bus API](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)
+The default Linux build includes the `linux-split-dns` feature. The per-network `allowDNS` setting defaults to `false`. Run `rusttier-cli set <network-id> allowDNS=true` to apply the controller's DNS servers and routing-only domain through `systemd-resolved`. The daemon periodically verifies and restores these per-link settings. The resolver must be in the same network namespace, and the daemon needs permission to inspect its `/proc/<pid>/ns/net` and configure the link. [systemd-resolved D-Bus API](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)
 
 Stock ZeroTier One 1.16.2 on Linux accepts the same `allowDNS` setting and exposes the controller configuration through its API. Its Linux TAP logs a warning when asked to configure DNS, leaving the host responsible for resolver settings. Applications on either client can reach peers by their overlay IPs and query a DNS server directly over the overlay, including with `allowDNS=false`. [ZeroTier One 1.16.2 Linux TAP](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/osdep/LinuxEthernetTap.hpp#L55-L58)
 
@@ -197,6 +218,10 @@ Use `rusttier-cli name "Office gateway"` to set the reported name and `rusttier-
 
 `rusttier-cli peers` lists known controller-certified addresses as `address@network-id`. The JSON response from `peers --json` or `peer <node-id>` returns each address and its network ID in `networkIps`. Request the field through `GET /peer?ips=true` or `GET /peer/<node-id>?ips=true`. The client reads address credentials it has already learned on networks where it is authorized.
 
+Run `rusttier-cli speed-test <peer-id> --network <network-id>` to measure the current path to a RustTier peer. The sender and responder need current signed address credentials for one another on the selected network. When `--network` is omitted, the daemon chooses the lowest ID among the eligible networks learned for that peer. The desktop Peers detail panel offers the same test with network and duration selection.
+
+The test reports an authenticated round trip and the delivered application throughput and actual duration in each direction. Each direction defaults to two seconds, 512 KiB/s and 1 MiB. Adjust the independent limits with `--duration-ms`, `--max-bytes-per-second` and `--max-bytes-per-direction`. Use `--json` or authenticated `POST /peer/{id}/speed-test` for structured results. The request fields are `networkId`, `durationMs`, `maxBytesPerSecond`, and `maxBytesPerDirection`. The response includes an `outcome` and a `report` when both directions complete. The responder starts enabled in builds with `peer-speed-test` and requires shared-network credentials before it sends any test traffic.
+
 `rusttier-cli -v` and `rusttier-one -v` print the pinned ZeroTier One version without connecting to a daemon or opening a state directory. `--version` and `-V` report the RustTier package version.
 
 `GET /network` and `GET /network/<id>` include the current `multicastSubscriptions` array. Each entry reports a `mac` and numeric `adi`. For IPv4 ARP groups, the ADI distinguishes subscriptions that share the broadcast MAC. Embedded hosts can read the same snapshot through `NetworkConfig::multicast_subscriptions`.
@@ -275,6 +300,12 @@ On a RustTier Moon root, set `settings.moonTcpListen` to the local TCP addresses
 The daemon re-resolves hostnames every 15 seconds through the operating system's resolver and probes new addresses. The resolver needs to be reachable before the overlay comes up. A failed lookup can reuse its last successful answer for up to 60 seconds. Numeric addresses and hostnames can be used together, and changes to the DNS answers apply to the matching hostname entries.
 
 Use `rusttier-cli probe-moon <world-id>` to test advertised endpoints or filter with `--transport udp|tcp`, `--root <node-id>`, or `--endpoint <url>`. The management API exposes the same operation through `POST /moon/{id}/probe`. It reports each attempted address and verifies an authenticated reply on that address and transport. A successful TCP connection without the expected Moon response is reported as unverified. Use `--json` for automation. The command returns 0 when at least one address is verified, 1 when none are verified, and 2 if the request cannot run.
+
+Use `rusttier-cli moon-preference <world-id> --root <node-id> --endpoint <url>` to prefer a configured endpoint for that Moon root. Omit both options to show the saved choice, or use `--auto` to clear it. The desktop app offers the same options under Peers → Moon orbits and exposes the choice via `GET`, `PUT` and `DELETE /moon/{id}/preference`. A preferred path becomes eligible after a direct, authenticated HELLO reply. Automatic paths remain available and take over after a preferred path closes or lacks a verified reply for 15 seconds. The daemon keeps testing the preferred endpoint so it can resume use when it recovers. These choices apply to paths to the selected root and are stored locally alongside the daemon state.
+
+Broadcast bonding sends Ethernet frames and extended Ethernet frames across all eligible bonded paths, even when the destination is a Moon root with a preferred endpoint. Other traffic uses the preferred endpoint while it qualifies for selection.
+
+With both `moon-endpoints` and `peer-speed-test` enabled, use `rusttier-cli speed-test-moon <world-id> --root <node-id> --endpoint <url> --network <network-id>` or open **Deep speed test** in a desktop Moon card. Select a configured UDP or TCP endpoint and a shared authorized network. The daemon measures one resolved address and includes it in the result, with no relay or endpoint fallback. Use `--address` to choose a specific current DNS resolution. The authenticated `POST /moon/{id}/speed-test` request accepts `root`, `endpoint`, optional `address`, and the same limits as the peer test under `options`.
 
 Convert a RustTier Moon signing template for ZeroTier One's `genmoon` with:
 

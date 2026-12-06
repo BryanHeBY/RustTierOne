@@ -12,8 +12,11 @@ use std::time::Duration;
 
 use hyper::{Method, body::Bytes};
 use rusttier_management_client::ManagementClient;
-use rusttier_management_client::moon_probe::{MoonProbeRequest, MoonProbeResult};
+use rusttier_management_client::moon_probe::{MoonPreference, MoonProbeRequest, MoonProbeResult};
 use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
+use rusttier_management_client::peer_speed_test::{
+    MoonSpeedTestRequest, PeerSpeedTestReply, PeerSpeedTestRequest,
+};
 use rusttier_management_client::probe::{ProbeResult, ProbeTarget};
 use rusttier_management_client::service::{self, Operation, Status as ServiceStatus};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -90,6 +93,10 @@ pub(crate) struct MoonEntry {
     pub timestamp: Option<u64>,
     #[serde(default)]
     pub rusttier_endpoints: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub endpoint_preference_supported: bool,
+    #[serde(default)]
+    pub endpoint_preference: Option<MoonPreference>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq)]
@@ -107,6 +114,8 @@ pub(crate) struct Snapshot {
     pub peer_error: Option<String>,
     pub moons: Option<Result<Vec<MoonEntry>, String>>,
     pub peer_names: Option<PeerNameSettings>,
+    pub peer_speed_test: bool,
+    pub moon_speed_test: bool,
 }
 
 impl Snapshot {
@@ -145,6 +154,7 @@ pub(crate) struct View {
     pub startup: Option<service::StartupPolicy>,
     pub probe: Option<Result<ProbeResult, String>>,
     pub moon_probes: BTreeMap<(String, u64), MoonProbeState>,
+    pub speed_test: Option<(SpeedTestDestination, PeerSpeedTestState)>,
     pub peers_refreshing: bool,
     pub administrator_busy: bool,
     pub service_operation: Option<Operation>,
@@ -159,6 +169,22 @@ pub(crate) struct View {
 pub(crate) enum MoonProbeState {
     Running,
     Complete(Result<Vec<MoonProbeResult>, String>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PeerSpeedTestState {
+    Running,
+    Complete(Result<PeerSpeedTestReply, String>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SpeedTestDestination {
+    Peer(String),
+    Moon {
+        world: String,
+        root: String,
+        endpoint: String,
+    },
 }
 
 impl View {
@@ -199,6 +225,7 @@ pub(crate) enum Action {
     GrantDesktopAccess,
     Probe(String, ProbeTarget),
     ProbeMoon(String, u64, MoonProbeRequest),
+    TestSpeed(SpeedTestDestination, PeerSpeedTestRequest),
     Join(String),
     Leave(String),
     SetNetworkEnabled {
@@ -217,6 +244,7 @@ pub(crate) enum Action {
         name: String,
     },
     RemoveMoon(String),
+    SetMoonPreference(String, Option<MoonPreference>),
     Set {
         id: String,
         key: &'static str,
@@ -326,6 +354,15 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                         published.clone(),
                     );
                 }
+                if let Action::TestSpeed(ref destination, ref options) = action {
+                    start_speed_test(
+                        state.clone(),
+                        service,
+                        destination.clone(),
+                        options.clone(),
+                        published.clone(),
+                    );
+                }
                 if let Action::Observe(next) = action {
                     observation = next;
                 }
@@ -379,6 +416,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                     startup,
                     probe: probe.clone(),
                     moon_probes: BTreeMap::new(),
+                    speed_test: None,
                     peers_refreshing: false,
                     administrator_busy: false,
                     service_operation: None,
@@ -400,6 +438,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                 published.send_if_modified(|previous| {
                     let mut next = next.take().expect("watch calls the updater once");
                     next.moon_probes.clone_from(&previous.moon_probes);
+                    next.speed_test.clone_from(&previous.speed_test);
                     if let Some(Ok(snapshot)) = &next.result
                         && let Some(Ok(moons)) = &snapshot.moons
                     {
@@ -423,6 +462,73 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
             }
         })?;
     Ok((send, view))
+}
+
+fn start_speed_test(
+    state: PathBuf,
+    service: Option<ServiceStatus>,
+    target: SpeedTestDestination,
+    options: PeerSpeedTestRequest,
+    published: watch::Sender<Arc<View>>,
+) {
+    if !published.send_if_modified(|view| {
+        if matches!(view.speed_test, Some((_, PeerSpeedTestState::Running))) {
+            return false;
+        }
+        Arc::make_mut(view).speed_test = Some((target.clone(), PeerSpeedTestState::Running));
+        true
+    }) {
+        return;
+    }
+    let response = published.clone();
+    let destination = target.clone();
+    let worker = std::thread::Builder::new()
+        .name("rusttier-desktop-peer-speed".into())
+        .spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+                .and_then(|runtime| {
+                    runtime
+                        .block_on(async {
+                            let client = connect(&state, service)?;
+                            match &destination {
+                                SpeedTestDestination::Peer(peer) => {
+                                    client.peer_speed_test(peer, &options).await
+                                }
+                                SpeedTestDestination::Moon {
+                                    world,
+                                    root,
+                                    endpoint,
+                                } => {
+                                    client
+                                        .moon_speed_test(
+                                            world,
+                                            &MoonSpeedTestRequest {
+                                                root: root.clone(),
+                                                endpoint: endpoint.clone(),
+                                                address: None,
+                                                options,
+                                            },
+                                        )
+                                        .await
+                                }
+                            }
+                        })
+                        .map_err(|error| error.to_string())
+                });
+            response.send_modify(|view| {
+                Arc::make_mut(view).speed_test =
+                    Some((destination, PeerSpeedTestState::Complete(result)));
+            });
+        });
+    if let Err(error) = worker {
+        published.send_modify(|view| {
+            Arc::make_mut(view).speed_test =
+                Some((target, PeerSpeedTestState::Complete(Err(error.to_string()))));
+        });
+    }
 }
 
 fn moon_probe_targets(moons: &[MoonEntry]) -> Vec<(String, u64)> {
@@ -650,6 +756,16 @@ async fn operate(
         } else {
             None
         };
+        let capabilities = if include_peers {
+            client
+                .capabilities()
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
         peer_cache.update(&status.address, response);
         let moons = if include_peers {
             Some(
@@ -667,6 +783,8 @@ async fn operate(
             peer_error: peer_cache.error.clone(),
             moons,
             peer_names,
+            peer_speed_test: capabilities.peer_speed_test,
+            moon_speed_test: capabilities.moon_endpoints && capabilities.peer_speed_test,
         })
     }
     .await
@@ -686,7 +804,8 @@ async fn change(client: &ManagementClient, action: Action) -> Result<(), Box<dyn
         | Action::Observe(_)
         | Action::Service(_)
         | Action::Probe(_, _)
-        | Action::ProbeMoon(..) => {
+        | Action::ProbeMoon(..)
+        | Action::TestSpeed(..) => {
             return Ok(());
         }
         Action::EditPeerName(edit) => return client.edit_peer_names(&edit).await,
@@ -720,6 +839,10 @@ async fn change(client: &ManagementClient, action: Action) -> Result<(), Box<dyn
                 return Err("Invalid Moon ID".into());
             }
             request::<Value>(client, Method::DELETE, &format!("/moon/{id}"), None).await?;
+            return Ok(());
+        }
+        Action::SetMoonPreference(id, preference) => {
+            client.set_moon_preference(&id, preference.as_ref()).await?;
             return Ok(());
         }
         Action::Join(id) => (Method::POST, id, None),

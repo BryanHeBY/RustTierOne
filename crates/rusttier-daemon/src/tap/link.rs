@@ -10,6 +10,7 @@ use rusttier::NetworkConfig;
 use rusttier_linux::{IpNet, ManagedAddresses};
 use tun_rs::AsyncDevice;
 
+#[cfg(feature = "linux-split-dns")]
 use crate::dns::LinkDns;
 use crate::policy::NetworkPolicy;
 use crate::routes::{ManagedRoutes, RoutePlan, RouteWorker};
@@ -32,6 +33,7 @@ impl Drop for TapInterface {
 }
 
 pub(super) struct Tap {
+    #[cfg(feature = "linux-split-dns")]
     pub(super) dns: LinkDns,
     pub(super) device: Arc<AsyncDevice>,
     pub(super) name: String,
@@ -84,6 +86,7 @@ impl Tap {
             mtu,
             addresses: ManagedAddresses::default(),
             routes: Some(routes),
+            #[cfg(feature = "linux-split-dns")]
             dns: LinkDns::start(index, config.id),
             interface: TapInterface {
                 index,

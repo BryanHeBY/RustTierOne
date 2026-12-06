@@ -237,15 +237,48 @@ impl WireTransport for DatagramTransport {
     }
 
     async fn send(&self, packet: OutgoingPacket) -> io::Result<()> {
+        self.send_datagram(packet, true).await
+    }
+
+    async fn send_direct(&self, packet: OutgoingPacket) -> io::Result<()> {
+        self.send_datagram(packet, false).await
+    }
+
+    fn allow_path(&self, peer: Option<NodeId>, socket: i64, remote: SocketAddr) -> bool {
+        (socket >= -1 || self.relay.read().unwrap().socket() == Some(socket))
+            && self.underlay.allows_peer(peer, remote.ip())
+    }
+
+    fn path_hint(&self, peer: NodeId, family: PathFamily) -> Option<SocketAddr> {
+        self.underlay.policy().path_hint(peer, family)
+    }
+
+    fn socket_info(&self, socket: u64) -> Option<SocketInfo> {
+        let socket = i64::try_from(socket).ok()?;
+        let bindings = self.bindings.read().unwrap();
+        let (binding, _) = bindings.by_id(socket)?;
+        Some(SocketInfo {
+            interface: binding.site.name.clone(),
+            local_port: binding.port,
+        })
+    }
+}
+
+impl DatagramTransport {
+    async fn send_datagram(&self, packet: OutgoingPacket, can_relay: bool) -> io::Result<()> {
         if !self.underlay.policy().allows_address(packet.remote.ip()) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let (relayed, selected, candidates) = {
             let relay = self.relay.read().unwrap();
-            if packet.socket < -1 && relay.socket() != Some(packet.socket) {
+            if packet.socket < -1 && (!can_relay || relay.socket() != Some(packet.socket)) {
                 return Err(io::ErrorKind::NotConnected.into());
             }
-            let relayed = relay.enqueue(&packet);
+            let relayed = if can_relay {
+                relay.enqueue(&packet)
+            } else {
+                Err(io::ErrorKind::NotConnected.into())
+            };
             if relay.forced() {
                 return relayed;
             }
@@ -284,24 +317,5 @@ impl WireTransport for DatagramTransport {
             }
         }
         if relayed.is_ok() { Ok(()) } else { result }
-    }
-
-    fn allow_path(&self, peer: Option<NodeId>, socket: i64, remote: SocketAddr) -> bool {
-        (socket >= -1 || self.relay.read().unwrap().socket() == Some(socket))
-            && self.underlay.allows_peer(peer, remote.ip())
-    }
-
-    fn path_hint(&self, peer: NodeId, family: PathFamily) -> Option<SocketAddr> {
-        self.underlay.policy().path_hint(peer, family)
-    }
-
-    fn socket_info(&self, socket: u64) -> Option<SocketInfo> {
-        let socket = i64::try_from(socket).ok()?;
-        let bindings = self.bindings.read().unwrap();
-        let (binding, _) = bindings.by_id(socket)?;
-        Some(SocketInfo {
-            interface: binding.site.name.clone(),
-            local_port: binding.port,
-        })
     }
 }

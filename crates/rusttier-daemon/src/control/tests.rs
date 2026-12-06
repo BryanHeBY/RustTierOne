@@ -93,6 +93,76 @@ async fn control_authenticates_and_manages_native_membership() {
     assert_eq!(body["address"], node.id().to_string());
     assert_eq!(body["version"], "1.16.2");
     assert_eq!(call(&app, "GET", "/peer", "").await.0, StatusCode::OK);
+    assert_eq!(
+        call(&app, "GET", "/peer?names=true&ips=true", "").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(call(&app, "GET", "/moon", "").await.0, StatusCode::OK);
+    let unauthed = Request::builder()
+        .uri("/capabilities")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(unauthed).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, "GET", "/capabilities", "").await,
+        (
+            StatusCode::OK,
+            Some(json!({
+                "moonEndpoints": cfg!(feature = "moon-endpoints"),
+                "peerDisplayNames": cfg!(feature = "peer-display-names"),
+                "peerNetworkIps": cfg!(feature = "peer-network-ips"),
+                "networkProbe": cfg!(feature = "network-probe"),
+                "peerSpeedTest": cfg!(feature = "peer-speed-test"),
+                "linuxSplitDns": cfg!(all(target_os = "linux", feature = "linux-split-dns"))
+            }))
+        )
+    );
+    for (path, enabled) in [
+        (
+            "/moon/000000123456789a/probe",
+            cfg!(feature = "moon-endpoints"),
+        ),
+        (
+            "/network/123456789a000001/probe",
+            cfg!(feature = "network-probe"),
+        ),
+        (
+            "/peer/123456789a/speed-test",
+            cfg!(feature = "peer-speed-test"),
+        ),
+        (
+            "/moon/000000123456789a/speed-test",
+            cfg!(all(feature = "moon-endpoints", feature = "peer-speed-test")),
+        ),
+    ] {
+        assert_eq!(
+            call(&app, "POST", path, "{").await.0,
+            if enabled {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        );
+    }
+    #[cfg(feature = "peer-speed-test")]
+    assert_eq!(
+        call(&app, "POST", "/peer/123456789a/speed-test", "{}").await,
+        (
+            StatusCode::OK,
+            Some(json!({"outcome": "shared-network-required"}))
+        )
+    );
+    assert_eq!(
+        call(&app, "GET", "/config/peer-names", "").await.0,
+        if cfg!(feature = "peer-display-names") {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        }
+    );
 
     for body in ["{", "[]", r#"{"allowDefault":"true"}"#] {
         let (status, response) = call(&app, "POST", NETWORK, body).await;
@@ -102,15 +172,18 @@ async fn control_authenticates_and_manages_native_membership() {
         assert_eq!(response["allowDefault"], false);
     }
     assert_eq!(call(&app, "GET", NETWORK, "").await.0, StatusCode::OK);
-    let (status, probe) = call(
-        &app,
-        "POST",
-        &format!("{NETWORK}/probe"),
-        r#"{"address":"192.0.2.4","port":443}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(probe.unwrap()["outcome"], "unavailable");
+    #[cfg(feature = "network-probe")]
+    {
+        let (status, probe) = call(
+            &app,
+            "POST",
+            &format!("{NETWORK}/probe"),
+            r#"{"address":"192.0.2.4","port":443}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(probe.unwrap()["outcome"], "unavailable");
+    }
     let (status, paused) = call(
         &app,
         "PUT",

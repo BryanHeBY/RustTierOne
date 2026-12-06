@@ -20,7 +20,9 @@ pub(super) fn print_list(
     let pretty = matches!(command, Command::Peers { .. });
     let show_names = command.requests_peer_names()
         && (command.forces_name_column() || peers.iter().any(|peer| display_name(peer).is_some()));
-    let show_ips = pretty && peers.iter().any(|peer| network_ips(peer).next().is_some());
+    let show_ips = cfg!(feature = "peer-network-ips")
+        && pretty
+        && peers.iter().any(|peer| network_ips(peer).next().is_some());
     if pretty {
         writeln!(out, "200 peers")?;
         writeln!(
