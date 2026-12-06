@@ -56,6 +56,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
@@ -368,9 +369,12 @@ private fun MoonDetail(
                                     else -> R.string.moon_not_tested
                                 }
                                 val elapsed = results.filter { it.outcome == "verified" }.mapNotNull { it.elapsedMs }.minOrNull()
-                                EndpointTableRow("${row.protocol.uppercase()} ${row.port}", stringResource(label),
-                                    elapsed?.let { stringResource(R.string.latency, it) } ?: "—",
-                                    tone, preferred = moon.preferred == row) { openEndpoint(row) }
+                                val status = stringResource(label)
+                                val latency = elapsed?.let { stringResource(R.string.latency, it) }
+                                val details = listOfNotNull(status, latency).joinToString(", ")
+                                val description = stringResource(R.string.moon_endpoint_row_description, row.url, root.id, details)
+                                EndpointTableRow("${row.protocol.uppercase()} ${row.port}", status, latency ?: "—",
+                                    tone, preferred = moon.preferred == row, description = description) { openEndpoint(row) }
                             }
                         }
                     }
@@ -466,11 +470,15 @@ private fun MoonSpeedPicker(
 @Composable
 private fun EndpointTableRow(
     port: String, status: String, latency: String, tone: StatusTone? = null,
-    preferred: Boolean = false, click: (() -> Unit)? = null,
+    preferred: Boolean = false, description: String? = null, click: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val style = MaterialTheme.typography.labelMedium
-    val modifier = if (click == null) Modifier.background(colors.surfaceContainerHigh) else Modifier.clickable(onClick = click)
+    val modifier = if (click == null) Modifier.background(colors.surfaceContainerHigh) else {
+        Modifier.clickable(role = Role.Button, onClick = click).semantics {
+            description?.let { contentDescription = it }
+        }
+    }
     Row(modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally,

@@ -118,6 +118,7 @@
     <string name="moon_no_endpoints">No endpoints published</string>
     <string name="moon_port">Protocol / port</string>
     <string name="moon_endpoint_status">Connectivity</string>
+    <string name="moon_endpoint_row_description">%1$s, root %2$s, %3$s</string>
     <string name="moon_endpoint_latency">Latency</string>
     <string name="moon_not_tested">Not tested</string>
     <string name="moon_verified_short">Verified</string>

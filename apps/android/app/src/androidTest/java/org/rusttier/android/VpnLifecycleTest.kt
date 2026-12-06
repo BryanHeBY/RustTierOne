@@ -62,9 +62,10 @@ class VpnLifecycleTest {
         val settings = MoonSettings.get(context)
         val previous = settings.view.value
         val id = "000000aabbccddee"
+        val root = "aabbccddee"
         val endpoint = "tcp://moon.example.net:8443"
         val fixture = MoonEntry(id, name = "Endpoint table fixture", waiting = false, revision = 123L,
-            roots = listOf(MoonRoot("aabbccddee", listOf(endpoint, "udp://192.0.2.1:9993"))))
+            roots = listOf(MoonRoot(root, listOf(endpoint, "udp://192.0.2.1:9993"))))
         fun publish(entries: List<MoonEntry>) {
             instrumentation.runOnMainSync {
                 settings.receive(org.json.JSONObject().put("entries", org.json.JSONArray(entries.map(MoonEntry::json)))
@@ -78,6 +79,14 @@ class VpnLifecycleTest {
         val automation = instrumentation.uiAutomation
         val peers = context.getString(R.string.peers)
         val back = context.getString(R.string.back_moon)
+        val endpointDescription = context.getString(R.string.moon_endpoint_row_description, endpoint, root,
+            context.getString(R.string.moon_not_tested))
+        val connectivityColumn = context.getString(R.string.moon_endpoint_status)
+        suspend fun openEndpoint(stage: String) {
+            automation.waitForControl(connectivityColumn, clickable = false)
+            automation.clickScrollableControl(endpointDescription, connectivityColumn, stage)
+            automation.waitForControl(endpoint, clickable = false)
+        }
         try {
             automation.clickControl(peers)
             val tabBounds = Rect().also { automation.waitForControl(peers, clickable = false).getBoundsInScreen(it) }
@@ -92,11 +101,10 @@ class VpnLifecycleTest {
             val start = automation.waitForControl(context.getString(R.string.moon_speed_configure), clickable = false)
             assertTrue(generateSequence(start) { it.parent }.none { it.isClickable && it.isEnabled })
             automation.clickControl(context.getString(android.R.string.cancel))
-            automation.clickControl("TCP 8443")
-            automation.waitForControl(endpoint, clickable = false)
+            openEndpoint("after closing the speed-test picker")
             automation.clickControl(context.getString(R.string.moon_prefer_endpoint))
             automation.waitForControl(context.getString(R.string.moon_restore_automatic))
-            assertEquals(MoonEndpointRow("aabbccddee", endpoint), settings.view.value.single().preferred)
+            assertEquals(MoonEndpointRow(root, endpoint), settings.view.value.single().preferred)
             val saved = context.getSharedPreferences("moon-orbits", 0).getString("endpoint-preferences", null)
             assertTrue(saved.orEmpty().contains("moon.example.net"))
             automation.clickControl(context.getString(R.string.moon_restore_automatic))
@@ -111,9 +119,7 @@ class VpnLifecycleTest {
             automation.clickControl(back)
             automation.waitForControl(context.getString(R.string.moon_orbits), clickable = false)
             automation.clickControl(fixture.name)
-            automation.waitForControl(context.getString(R.string.moon_endpoint_status), clickable = false)
-            automation.clickControl("TCP 8443")
-            automation.waitForControl(endpoint, clickable = false)
+            openEndpoint("after reopening the Moon")
             publish(listOf(fixture.copy(revision = 124L, roots = fixture.roots.map { root ->
                 root.copy(endpoints = root.endpoints - endpoint)
             })))
@@ -292,6 +298,29 @@ private suspend fun ConnectivityManager.waitForVpnAddresses(
 
 private suspend fun UiAutomation.clickControl(label: String) {
     assertTrue("Could not click $label", waitForControl(label).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+}
+
+private suspend fun UiAutomation.clickScrollableControl(label: String, anchor: String, stage: String) {
+    val control = withTimeoutOrNull(10_000) {
+        var node = rootInActiveWindow?.findControl(label, clickable = true)
+        while (node?.isVisibleToUser != true) {
+            rootInActiveWindow?.let { window ->
+                if (window.findControl(anchor, clickable = false) != null) {
+                    val bounds = Rect().also(window::getBoundsInScreen)
+                    val x = bounds.centerX()
+                    val start = bounds.bottom - bounds.height() / 8
+                    val end = bounds.centerY()
+                    ParcelFileDescriptor.AutoCloseInputStream(
+                        executeShellCommand("input swipe $x $start $x $end 250"),
+                    ).use { it.readBytes() }
+                }
+            }
+            delay(250)
+            node = rootInActiveWindow?.findControl(label, clickable = true)
+        }
+        node
+    } ?: error("Could not locate visible control $label $stage")
+    assertTrue("Could not click $label $stage", control.performAction(AccessibilityNodeInfo.ACTION_CLICK))
 }
 
 private suspend fun UiAutomation.waitForControl(label: String, clickable: Boolean = true): AccessibilityNodeInfo {
