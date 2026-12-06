@@ -6,6 +6,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -34,16 +36,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -221,7 +227,11 @@ internal fun SpeedTestDialog(
                                 enabled = !running, label = { Text(stringResource(R.string.peer_speed_seconds, duration)) })
                         }
                     }
-                    SpeedSupportStatus(supportTarget, support, moon != null)
+                    // The legacy shared-network check is not proof that the exact
+                    // Moon endpoint supports the independent measurement protocol.
+                    if (moon == null || support?.canAttempt(true) != true) {
+                        SpeedSupportStatus(supportTarget, support, moon != null)
+                    }
                 }
                 state?.error?.let { error ->
                     val message = when (error) {
@@ -275,7 +285,12 @@ internal fun LiveSpeedPanel(
     val limit = result?.limitMbps ?: live.limitMbps
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(stringResource(label), style = MaterialTheme.typography.titleSmall)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            SpeedMetric(stringResource(R.string.peer_speed_metric_latency), result?.latencyMs ?: live.latencyMs,
+                Modifier.weight(1f))
+            SpeedMetric(stringResource(R.string.peer_speed_metric_jitter), live.jitterMs, Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(6.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
             for (phase in listOf(SpeedPhase.Download, SpeedPhase.Upload)) {
                 val upload = phase == SpeedPhase.Upload
@@ -293,33 +308,34 @@ internal fun LiveSpeedPanel(
                         active -> (live.elapsedMs / (seconds.coerceAtLeast(1) * 1000f)).coerceIn(0f, 1f)
                         else -> 0f
                     },
-                    if (upload) colors.tertiary else colors.primary,
+                    if (upload) colors.onSurfaceVariant else colors.primary,
                     Modifier.weight(1f),
                 )
             }
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-            SpeedMetric(stringResource(R.string.peer_speed_metric_latency), result?.latencyMs ?: live.latencyMs,
-                Modifier.weight(1f))
-            SpeedMetric(stringResource(R.string.peer_speed_metric_jitter), live.jitterMs, Modifier.weight(1f))
-        }
-        Text(live.loadedLatencyMs?.let { stringResource(R.string.peer_speed_loaded_rtt, it) }
-            ?: stringResource(R.string.peer_speed_loaded_rtt_pending),
-            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-        Text(stringResource(R.string.peer_speed_live_cap, limit), color = colors.onSurfaceVariant,
-            style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(label), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         SpeedHistory(live, seconds)
-        Text(stringResource(R.string.peer_speed_live_upload_note), color = colors.onSurfaceVariant,
-            style = MaterialTheme.typography.bodySmall)
     }
 }
 
 @Composable
 private fun SpeedMetric(label: String, ms: Double?, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(label, style = MaterialTheme.typography.labelMedium)
-        Text(ms?.let { stringResource(R.string.peer_speed_ms_value, it) } ?: "—",
-            style = MaterialTheme.typography.titleSmall)
+        Text(label, style = MaterialTheme.typography.bodyLarge)
+        val spoken = ms?.let { stringResource(R.string.peer_speed_ms_value, it) } ?: "—"
+        // Keep the complete localized value available to TalkBack while styling the unit separately.
+        Row(Modifier.clearAndSetSemantics { contentDescription = spoken },
+            verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(if (ms == null) "—" else spoken.substringBeforeLast(' '),
+                Modifier.alignByBaseline(), color = lerp(colors.error, colors.onSurface, 0.22f),
+                fontSize = 32.sp, lineHeight = 40.sp, fontWeight = FontWeight.Normal,
+                style = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(spoken.substringAfterLast(' ', "ms"), Modifier.alignByBaseline(),
+                style = MaterialTheme.typography.bodySmall,
+                color = if (ms == null) colors.onSurface.copy(alpha = 0f) else colors.onSurface)
+        }
     }
 }
 
@@ -335,12 +351,8 @@ private fun SpeedHistory(live: SpeedLive, seconds: Int) {
             val scaleMs = maxOf(length * 2, live.samples.maxOfOrNull {
                 it.elapsedMs + if (it.phase == live.transferOrder.getOrNull(1)) length else 0L
             } ?: 0L)
-            repeat(3) { row ->
-                val y = 1.dp.toPx() + (size.height - 2.dp.toPx()) * row / 2
-                drawLine(colors.outlineVariant, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
-            }
             for (phase in listOf(SpeedPhase.Upload, SpeedPhase.Download)) {
-                val color = if (phase == SpeedPhase.Upload) colors.tertiary else colors.primary
+                val color = if (phase == SpeedPhase.Upload) colors.onSurfaceVariant else colors.primary
                 val start = if (phase == live.transferOrder.getOrNull(1)) length else 0L
                 var last: Offset? = null
                 for (sample in live.samples.filter { it.phase == phase }) {
@@ -355,9 +367,9 @@ private fun SpeedHistory(live: SpeedLive, seconds: Int) {
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(stringResource(R.string.peer_speed_upload), color = colors.tertiary,
-                style = MaterialTheme.typography.labelSmall)
             Text(stringResource(R.string.peer_speed_download), color = colors.primary,
+                style = MaterialTheme.typography.labelSmall)
+            Text(stringResource(R.string.peer_speed_upload), color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.labelSmall)
         }
     }
@@ -372,34 +384,37 @@ private fun SpeedGauge(
     val progressDescription = stringResource(R.string.peer_speed_phase_progress, label)
     val fill = ((mbps ?: 0.0) / limitMbps).coerceIn(0.0, 1.0).toFloat()
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.size(94.dp), contentAlignment = Alignment.Center) {
-            Canvas(Modifier.size(92.dp).padding(6.dp)) {
-                val stroke = Stroke(6.dp.toPx(), cap = StrokeCap.Round)
-                val inset = stroke.width / 2
-                val area = Size(size.width - stroke.width, size.height - stroke.width)
-                drawArc(colors.surfaceVariant, 130f, 280f, false,
-                    Offset(inset, inset), area, style = stroke)
-                if (fill > 0f) drawArc(tint, 130f, 280f * fill, false,
-                    Offset(inset, inset), area, style = stroke)
-            }
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(mbps?.let { stringResource(R.string.peer_speed_mbps_value, it) } ?: "—",
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                Text(stringResource(R.string.peer_speed_unit_mbps), style = MaterialTheme.typography.labelSmall)
+        Text(label, style = MaterialTheme.typography.bodyLarge)
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 3.dp),
+            contentAlignment = Alignment.Center) {
+            val diameter = maxWidth.coerceAtMost(176.dp)
+            Box(Modifier.size(diameter, diameter * 0.78f), contentAlignment = Alignment.Center) {
+                Canvas(Modifier.matchParentSize()) {
+                    val stroke = Stroke(8.dp.toPx(), cap = StrokeCap.Butt)
+                    val inset = stroke.width / 2
+                    val area = Size(size.width - stroke.width, size.width - stroke.width)
+                    drawArc(colors.outlineVariant, 162f, 216f, false,
+                        Offset(inset, inset), area, style = stroke)
+                    if (fill > 0f) drawArc(tint, 162f, 216f * fill, false,
+                        Offset(inset, inset), area, style = stroke)
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(mbps?.let { stringResource(R.string.peer_speed_mbps_value, it) } ?: "—",
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.headlineMedium.copy(
+                            fontWeight = FontWeight.Normal, fontFeatureSettings = "tnum"))
+                    Text(stringResource(R.string.peer_speed_unit_mbps), style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
-        Text(label, style = MaterialTheme.typography.labelMedium)
-        Canvas(Modifier.size(width = 54.dp, height = 4.dp).semantics {
+        Canvas(Modifier.size(width = 72.dp, height = 6.dp).semantics {
             contentDescription = progressDescription
             progressBarRangeInfo = ProgressBarRangeInfo(progress, 0f..1f)
         }) {
-            val width = 2.dp.toPx()
-            val start = Offset(width / 2, size.height / 2)
-            val end = Offset(size.width - width / 2, size.height / 2)
-            drawLine(colors.outlineVariant, start, end, width, StrokeCap.Round)
             if (progress > 0f) {
-                drawLine(tint, start, Offset(start.x + (end.x - start.x) * progress, start.y),
-                    width, StrokeCap.Round)
+                val width = 2.dp.toPx()
+                val start = Offset(0f, size.height / 2)
+                drawLine(colors.outline, start, Offset(size.width * progress, start.y), width)
             }
         }
     }

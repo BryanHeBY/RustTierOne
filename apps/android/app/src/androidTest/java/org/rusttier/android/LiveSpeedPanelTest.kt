@@ -83,6 +83,13 @@ class LiveSpeedPanelTest {
                 bounds(text(R.string.peer_speed_graph_description, count)),
             )
             val idle = layout(0)
+            val downloadLabel = bounds(text(R.string.peer_speed_download))
+            val uploadLabel = bounds(text(R.string.peer_speed_upload))
+            assertTrue(idle[2].bottom <= downloadLabel.top)
+            assertTrue(idle[3].bottom <= uploadLabel.top)
+            assertTrue(downloadLabel.bottom < idle[0].top)
+            assertTrue(uploadLabel.bottom < idle[1].top)
+            assertTrue(idle[0].bottom < idle[4].top)
             instrumentation.runOnMainSync {
                 running.value = true
                 live.value = live.value.update(sample("latency", latency = 15.3, jitter = 3.1))

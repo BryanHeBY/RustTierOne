@@ -3,7 +3,7 @@
     <string name="peer_speed_latency_pending">Round-trip latency —</string>
     <string name="peer_speed_live_history">Speed over time</string>
     <string name="peer_speed_live_upload_note">Live upload shows local send rate; the result uses peer receipt.</string>
-    <string name="peer_speed_unit_mbps">Mbps</string>
+    <string name="peer_speed_unit_mbps">Mbit/s</string>
     <string name="peer_speed_edit_options">Test options</string>
     <string name="peer_speed_handshake_rtt">Handshake latency %1$.1f ms</string>
     <string name="peer_speed_graph_description">Speed chart, %1$d measured samples</string>
