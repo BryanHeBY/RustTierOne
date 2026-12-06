@@ -111,7 +111,7 @@
       <Component Id="DesktopShortcut" Guid="{34D0FF51-3C4A-4081-A060-FFD017BAA2EE}">
         <Shortcut Id="RustTierDesktopShortcut" Name="RustTierOne" Target="[#DesktopExe]"
                   WorkingDirectory="INSTALLFOLDER" Icon="RustTierIcon" />
-        <RegistryValue Root="HKLM" Key="Software\RustTierOne" Name="DesktopShortcut"
+        <RegistryValue Root="HKMU" Key="Software\RustTierOne" Name="DesktopShortcut"
                        Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>

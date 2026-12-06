@@ -3,7 +3,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=resources.rc");
     println!("cargo:rerun-if-changed=assets/rusttier.ico");
-    println!("cargo:rerun-if-changed=assets/windows.manifest");
     println!("cargo:rerun-if-env-changed=RC");
     #[cfg(all(windows, target_env = "msvc"))]
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
