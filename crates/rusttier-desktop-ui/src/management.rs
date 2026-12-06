@@ -437,6 +437,41 @@ pub(crate) enum Action {
     },
 }
 
+impl Action {
+    /// Only a new deliberate state change replaces a previous action outcome.
+    fn replaces_notice(&self) -> bool {
+        match self {
+            Self::Refresh
+            | Self::RefreshPeers
+            | Self::Observe(_)
+            | Self::Probe(..)
+            | Self::ProbeMoon(..)
+            | Self::TestSpeed(..)
+            | Self::CheckSpeedSupport { .. } => false,
+            Self::Service(operation) => !matches!(operation, Operation::Status),
+            #[cfg(target_os = "linux")]
+            Self::GrantDesktopAccess => true,
+            Self::Join(_)
+            | Self::Leave(_)
+            | Self::ChangeNetworks { .. }
+            | Self::EditPeerName(_)
+            | Self::OrbitMoon { .. }
+            | Self::ImportMoon { .. }
+            | Self::RemoveMoon(_)
+            | Self::SetMoonPreference(..)
+            | Self::Set { .. } => true,
+        }
+    }
+}
+
+fn action_notice(
+    previous: &Option<String>,
+    current: Option<String>,
+    replace: bool,
+) -> Option<String> {
+    if replace { current } else { previous.clone() }
+}
+
 #[derive(Default)]
 struct PeerCache {
     node: String,
@@ -516,6 +551,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                         view.network_operation = Some(operation.clone());
                     });
                 }
+                let replace_notice = action.replaces_notice();
                 #[cfg(target_os = "linux")]
                 if granting {
                     grant =
@@ -644,6 +680,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                 }
                 published.send_if_modified(|previous| {
                     let mut next = next.take().expect("watch calls the updater once");
+                    next.notice = action_notice(&previous.notice, next.notice, replace_notice);
                     next.moon_probes.clone_from(&previous.moon_probes);
                     if next.node_id().is_some() && next.node_id() == previous.node_id() {
                         next.speed_test.clone_from(&previous.speed_test);
@@ -1103,19 +1140,29 @@ async fn operate(
         Ok(client) => client,
         Err(error) => return (Err(classify(error)), None),
     };
-    let notice = change(&client, action)
+    operate_with_client(&client, action, observation, peer_cache, classify).await
+}
+
+async fn operate_with_client(
+    client: &ManagementClient,
+    action: Action,
+    observation: Observation,
+    peer_cache: &mut PeerCache,
+    classify: impl FnOnce(Box<dyn Error>) -> ConnectionFailure,
+) -> (Result<Snapshot, ConnectionFailure>, Option<String>) {
+    let notice = change(client, action)
         .await
         .err()
         .map(|error| error.to_string());
     let include_peers = matches!(observation, Observation::Peers);
     let snapshot = async {
-        let status: Status = request(&client, Method::GET, "/status", None).await?;
-        let mut networks: Vec<Network> = request(&client, Method::GET, "/network", None).await?;
+        let status: Status = request(client, Method::GET, "/status", None).await?;
+        let mut networks: Vec<Network> = request(client, Method::GET, "/network", None).await?;
         networks.retain(|network| is_network_id(&network.id));
         networks.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
         let response = if include_peers {
             Some(
-                request(&client, Method::GET, "/peer?names=true&ips=true", None)
+                request(client, Method::GET, "/peer?names=true&ips=true", None)
                     .await
                     .map_err(|error| error.to_string()),
             )
@@ -1140,7 +1187,7 @@ async fn operate(
         peer_cache.update(&status.address, response);
         let moons = if include_peers {
             Some(
-                request(&client, Method::GET, "/moon/managed", None)
+                request(client, Method::GET, "/moon/managed", None)
                     .await
                     .map_err(|error| error.to_string()),
             )
@@ -1160,10 +1207,7 @@ async fn operate(
     }
     .await
     .map_err(classify);
-    match snapshot {
-        Ok(snapshot) => (Ok(snapshot), notice),
-        Err(error) => (Err(error), None),
-    }
+    (snapshot, notice)
 }
 
 async fn change(client: &ManagementClient, action: Action) -> Result<(), Box<dyn Error>> {
@@ -1281,6 +1325,86 @@ pub(crate) fn is_network_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn action_conflict_survives_failed_snapshot_and_automatic_refresh() {
+        use std::num::NonZeroU16;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = ManagementClient::from_credentials(
+            addr.ip(),
+            Path::new(""),
+            NonZeroU16::new(addr.port()),
+            Some("test-token"),
+        )
+        .unwrap();
+        const ID: &str = "123456789a000001";
+        const STATUS: &str = r#"{"address":"123456789a","online":true}"#;
+        let server = tokio::spawn(async move {
+            for (line, status, body) in [
+                (
+                    "POST /network/123456789a000001 HTTP/1.1",
+                    "409 Conflict",
+                    "{}",
+                ),
+                ("GET /status HTTP/1.1", "503 Service Unavailable", "{}"),
+                ("GET /status HTTP/1.1", "200 OK", STATUS),
+                ("GET /network HTTP/1.1", "200 OK", "[]"),
+                ("POST /network/123456789a000001 HTTP/1.1", "200 OK", "{}"),
+                ("GET /status HTTP/1.1", "200 OK", STATUS),
+                ("GET /network HTTP/1.1", "200 OK", "[]"),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    assert!(headers.len() < 2048);
+                    headers.push(socket.read_u8().await.unwrap());
+                }
+                assert_eq!(
+                    std::str::from_utf8(&headers).unwrap().lines().next(),
+                    Some(line)
+                );
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let mut cache = PeerCache::default();
+        let mut notice = None;
+        for (action, expected_failure, preserve_conflict) in [
+            (Action::Join(ID.into()), true, true),
+            (Action::Refresh, false, true),
+            (Action::Join(ID.into()), false, false),
+        ] {
+            let replace = action.replaces_notice();
+            let (snapshot, next_notice) =
+                operate_with_client(&client, action, Observation::None, &mut cache, |e| {
+                    ConnectionFailure::Custom(e.to_string())
+                })
+                .await;
+            match snapshot {
+                Err(ConnectionFailure::Custom(error)) if expected_failure => {
+                    assert!(error.contains("503"), "{error}")
+                }
+                Ok(_) if !expected_failure => {}
+                _ => panic!("snapshot outcome differed from expected failure={expected_failure}"),
+            }
+            notice = action_notice(&notice, next_notice, replace);
+            if preserve_conflict {
+                assert!(
+                    notice.as_ref().is_some_and(|error| error.contains("409")),
+                    "{notice:?}"
+                );
+            } else {
+                assert!(notice.is_none());
+            }
+        }
+        server.await.unwrap();
+    }
 
     #[test]
     fn speed_support_does_not_cross_authorization_networks() {
