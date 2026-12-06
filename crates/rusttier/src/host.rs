@@ -62,6 +62,26 @@ pub struct UserMessage<'a> {
     pub payload: &'a [u8],
 }
 
+/// The exact physical route observed on a key-authenticated direct message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DirectUserMessagePath {
+    /// The authenticated source node.
+    pub origin: NodeId,
+    /// The receiving UDP socket or Moon stream ID.
+    pub socket: i64,
+    /// The physical source address and port.
+    pub remote: SocketAddr,
+}
+
+/// A key-authenticated message received directly on a Moon speed test path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DirectUserMessage<'a> {
+    /// Source information supplied by the actual receiving transport.
+    pub path: DirectUserMessagePath,
+    /// The application bytes, borrowed for the callback.
+    pub payload: &'a [u8],
+}
+
 /// A remote trace and its authenticated sender. The payload is untrusted
 /// dictionary data without its wire terminator. The host decides whether to parse it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -128,6 +148,11 @@ pub struct EthernetFrame<'a> {
 pub trait Host {
     /// Queue a datagram for sending through the indicated physical socket.
     fn send_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()>;
+
+    /// Queue a datagram only on the specified underlay, without a relay.
+    fn send_direct_wire(&mut self, _packet: WirePacket<'_>) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     /// Deliver an inbound Ethernet frame to the corresponding host network port.
     fn deliver_frame(&mut self, network: u64, frame: EthernetFrame<'_>);
     /// Apply the requested port operation and report failures to the native engine.
@@ -139,6 +164,9 @@ pub trait Host {
 
     /// Receive a node-to-node application message during the callback.
     fn on_user_message(&mut self, _message: UserMessage<'_>) {}
+
+    /// Receive a Moon speed packet with authenticated physical path information.
+    fn on_direct_user_message(&mut self, _message: DirectUserMessage<'_>) {}
 
     /// Receive a diagnostic from the local native core in a trace-enabled build.
     fn on_trace(&mut self, _message: &CStr) {}

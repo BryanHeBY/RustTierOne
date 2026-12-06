@@ -1096,6 +1096,9 @@ bool Switch::_trySend(void* tPtr, Packet& packet, bool encrypt, const uint64_t n
 		}
 		uint64_t trustedPathId = 0;
 		const unsigned int mtu = _pathMtu(viaPath, trustedPathId);
+		if (packet.verb() == Packet::VERB_USER_MESSAGE && ! packet.compressed() && packet.size() >= ZT_PACKET_IDX_PAYLOAD + sizeof(uint64_t) && packet.at<uint64_t>(ZT_PACKET_IDX_PAYLOAD) == ZT_RUSTTIER_PEER_SPEED_TYPE_ID) {
+			trustedPathId = 0;
+		}
 		_sendViaPaths(tPtr, peer, &viaPath, 1, mtu, trustedPathId, now, packet, encrypt, flowId, authorization);
 		return true;
 	}

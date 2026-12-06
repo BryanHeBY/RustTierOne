@@ -8,12 +8,14 @@ repository.workspace = true
 publish = false
 
 [features]
-default = ["moon-endpoints", "peer-display-names"]
+default = ["moon-endpoints", "peer-display-names", "peer-speed-test"]
 moon-endpoints = ["tokio/io-util"]
 peer-display-names = []
+peer-speed-test = ["dep:getrandom"]
 trace = ["rusttier-sys/trace"]
 
 [dependencies]
+getrandom = { version = "0.4", optional = true }
 ipnet = "2"
 libc = "0.2"
 rusttier-sys = { path = "../rusttier-sys" }

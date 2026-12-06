@@ -165,6 +165,7 @@ pub struct ResolvedMoonEndpoint {
     /// The current physical address and port.
     pub address: SocketAddr,
     pub(crate) socket: i64,
+    preferred: bool,
 }
 
 #[cfg(feature = "moon-endpoints")]
@@ -176,7 +177,21 @@ impl ResolvedMoonEndpoint {
             root,
             address,
             socket: -1,
+            preferred: false,
         }
+    }
+
+    /// Bind a one-shot diagnostic to an exact host UDP socket identifier.
+    ///
+    /// This keeps queued traffic tied to the same socket after an underlay change.
+    /// Use [Self::udp] to install ordinary Moon UDP candidates.
+    pub fn udp_on_socket(world: u64, root: u64, address: SocketAddr, socket: i64) -> Option<Self> {
+        (0..crate::moon_tcp::FIRST_STREAM_SOCKET)
+            .contains(&socket)
+            .then_some(Self {
+                socket,
+                ..Self::udp(world, root, address)
+            })
     }
 
     /// Use a stream already opened and managed by the embedding transport.
@@ -186,6 +201,7 @@ impl ResolvedMoonEndpoint {
             root,
             address,
             socket,
+            preferred: false,
         })
     }
 
@@ -194,12 +210,78 @@ impl ResolvedMoonEndpoint {
         (self.socket >= crate::moon_tcp::FIRST_STREAM_SOCKET).then_some(self.socket)
     }
 
+    #[cfg(feature = "peer-speed-test")]
+    pub(crate) fn local_socket(self) -> Option<i64> {
+        (self.socket >= 0).then_some(self.socket)
+    }
+
+    /// Match an attached stream and use its actual peer socket address.
+    ///
+    /// IPv4-mapped addresses and IPv6 flow labels may differ between the caller
+    /// and the transport. The root, world, stream ID, port, and scope must match.
+    pub fn normalize_stream(self, attached: Self) -> Option<Self> {
+        (self.stream_socket().is_some()
+            && self.socket == attached.socket
+            && self.world == attached.world
+            && self.root == attached.root
+            && crate::moon_diagnostic::same_moon_address(self.address, attached.address))
+        .then_some(Self {
+            address: attached.address,
+            ..self
+        })
+    }
+
+    /// Prefer this path while it receives authenticated direct traffic.
+    ///
+    /// Continue to install the other candidates so they can carry traffic if
+    /// this one fails. The host must probe preferred candidates periodically.
+    pub fn with_preference(self, preferred: bool) -> Self {
+        Self { preferred, ..self }
+    }
+
     pub(crate) fn native(self) -> ffi::ZT_RustTier_MoonEndpoint {
         ffi::ZT_RustTier_MoonEndpoint {
             world: self.world,
             root: self.root,
             address: net::to_native(self.address),
             socket: self.socket,
+            preferred: u8::from(self.preferred),
         }
+    }
+}
+
+#[cfg(all(test, feature = "moon-endpoints"))]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_equivalent_stream_addresses_to_the_attached_peer() {
+        let socket = crate::moon_tcp::FIRST_STREAM_SOCKET;
+        let attached =
+            ResolvedMoonEndpoint::stream(1, 2, "192.0.2.10:9993".parse().unwrap(), socket).unwrap();
+        let mapped =
+            ResolvedMoonEndpoint::stream(1, 2, "[::ffff:192.0.2.10]:9993".parse().unwrap(), socket)
+                .unwrap()
+                .with_preference(true);
+        assert_eq!(
+            mapped.normalize_stream(attached),
+            Some(attached.with_preference(true))
+        );
+        assert!(
+            mapped
+                .normalize_stream(ResolvedMoonEndpoint {
+                    root: 3,
+                    ..attached
+                })
+                .is_none()
+        );
+
+        let ipv6 = |flowinfo, scope| {
+            let address =
+                std::net::SocketAddrV6::new("fe80::9".parse().unwrap(), 9993, flowinfo, scope);
+            ResolvedMoonEndpoint::stream(1, 2, address.into(), socket).unwrap()
+        };
+        assert_eq!(ipv6(17, 3).normalize_stream(ipv6(0, 3)), Some(ipv6(0, 3)));
+        assert!(ipv6(17, 4).normalize_stream(ipv6(0, 3)).is_none());
     }
 }

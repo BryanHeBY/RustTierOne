@@ -82,7 +82,8 @@ void Peer::received(
 	const Packet::Verb inReVerb,
 	const bool trustEstablished,
 	const uint64_t networkId,
-	const int32_t flowId)
+	const int32_t flowId,
+	bool verifiedHelloReply)
 {
 	const int64_t now = RR->node->now();
 
@@ -112,6 +113,7 @@ void Peer::received(
 	if (hops == 0) {
 		// If this is a direct packet (no hops), update existing paths or learn new ones
 		bool havePath = false;
+		const bool preferredMoonPath = RR->topology->isPreferredMoonPath(_id.address(), *path);
 		{
 			Mutex::Lock _l(_paths_m);
 			for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
@@ -119,12 +121,15 @@ void Peer::received(
 					if (_paths[i].p == path) {
 						_paths[i].lr = now;
 						_paths[i].received = now;
+						if (verifiedHelloReply) {
+							_paths[i].verifiedHelloReply = now;
+						}
 						havePath = true;
 						break;
 					}
 					// If same address on same interface then don't learn unless existing path isn't alive (prevents learning loop)
 					if (_paths[i].p->address().ipsEqual(path->address()) && _paths[i].p->localSocket() == path->localSocket()) {
-						if (_paths[i].p->alive(now) && ! _bond) {
+						if (_paths[i].p->alive(now) && ! _bond && ! preferredMoonPath && ! RR->topology->isPreferredMoonPath(_id.address(), *_paths[i].p)) {
 							havePath = true;
 							break;
 						}
@@ -172,6 +177,7 @@ void Peer::received(
 					RR->t->peerLearnedNewPath(tPtr, networkId, *this, path, packetId);
 					_paths[replacePath].lr = now;
 					_paths[replacePath].received = now;
+					_paths[replacePath].verifiedHelloReply = verifiedHelloReply ? now : 0;
 					_paths[replacePath].p = path;
 					_paths[replacePath].priority = 1;
 					Mutex::Lock _l(_bond_m);
@@ -269,9 +275,34 @@ SharedPtr<Path> Peer::getAppropriatePath(int64_t now, bool includeExpired, int32
 {
 	Mutex::Lock _l(_paths_m);
 	Mutex::Lock _lb(_bond_m);
+	// Preferred Moon candidates are probed regularly. Use receipt of an
+	// authenticated direct HELLO reply, rather than the physical socket's activity or
+	// cached path timestamps, as the short failure detection window.
+	constexpr int64_t moonPreferenceLifetime = 15000;
+	static_assert(ZT_MAX_PEER_NETWORK_PATHS <= 64, "Moon path preference uses a bit per path");
+	uint64_t stalePreferred = 0;
+	if (RR->topology->hasMoonPreferences()) {
+		for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS && _paths[i].p; ++i) {
+			const auto& entry = _paths[i];
+			if (RR->topology->isPreferredMoonPath(_id.address(), *entry.p)) {
+				if (entry.verifiedHelloReply > 0 && now - entry.verifiedHelloReply < moonPreferenceLifetime && (! _bond || entry.p->isStream() || _bond->allowsPath(entry.p))) {
+					return entry.p;
+				}
+				stalePreferred |= UINT64_C(1) << i;
+			}
+		}
+	}
+	const auto isStalePreferred = [&](const SharedPtr<Path>& path) {
+		for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS && (stalePreferred >> i); ++i) {
+			if ((stalePreferred & (UINT64_C(1) << i)) && _paths[i].p == path) {
+				return true;
+			}
+		}
+		return false;
+	};
 	if (_bond && _bond->isReady()) {
 		const auto path = _bond->getAppropriatePath(now, flowId, advance);
-		if (path) {
+		if (path && ! isStalePreferred(path)) {
 			return path;
 		}
 	}
@@ -285,6 +316,9 @@ SharedPtr<Path> Peer::getAppropriatePath(int64_t now, bool includeExpired, int32
 	long bestStreamQuality = 2147483647;
 	for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 		if (_paths[i].p) {
+			if (stalePreferred & (UINT64_C(1) << i)) {
+				continue;
+			}
 			if (_paths[i].p->isStream()) {
 				const long q = _paths[i].p->quality(now);
 				if ((now - _paths[i].lr) < ZT_PEER_PATH_EXPIRATION && q <= bestStreamQuality) {
@@ -293,7 +327,7 @@ SharedPtr<Path> Peer::getAppropriatePath(int64_t now, bool includeExpired, int32
 				}
 				continue;
 			}
-			if (_bond && _bond->isReady()) {
+			if (_bond && _bond->isReady() && ! stalePreferred) {
 				continue;
 			}
 			if ((! _bond || _bond->allowsPath(_paths[i].p)) && (includeExpired || (now - _paths[i].lr) < ZT_PEER_PATH_EXPIRATION)) {
@@ -533,12 +567,19 @@ void Peer::sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& a
 
 	if (atAddress) {
 		outp.armor(_key, false, extendedArmor, nullptr, _id);
-		const bool useSocket = localSocket >= ZT_RUSTTIER_FIRST_STREAM_SOCKET || linkMtu || RR->node->lowBandwidthModeEnabled();
-		if (! probePacketId) {
-			RR->node->expectReplyTo(outp.packetId());
+		if (probePacketId && localSocket >= 0 && localSocket < ZT_RUSTTIER_FIRST_STREAM_SOCKET) {
+			if (RR->node->putDirectPacket(tPtr, localSocket, atAddress, outp.data(), outp.size())) {
+				*probePacketId = outp.packetId();
+			}
 		}
-		if (RR->node->putPacket(tPtr, useSocket ? localSocket : -1, atAddress, outp.data(), outp.size()) && probePacketId) {
-			*probePacketId = outp.packetId();
+		else {
+			const bool useSocket = localSocket >= ZT_RUSTTIER_FIRST_STREAM_SOCKET || linkMtu || RR->node->lowBandwidthModeEnabled();
+			if (! probePacketId) {
+				RR->node->expectReplyTo(outp.packetId());
+			}
+			if (RR->node->putPacket(tPtr, useSocket ? localSocket : -1, atAddress, outp.data(), outp.size()) && probePacketId) {
+				*probePacketId = outp.packetId();
+			}
 		}
 	}
 	else {
@@ -760,12 +801,14 @@ void Peer::clusterRedirect(void* tPtr, const SharedPtr<Path>& originatingPath, c
 		if (j < ZT_MAX_PEER_NETWORK_PATHS) {
 			_paths[j].lr = now;
 			_paths[j].received = lastReceive;
+			_paths[j].verifiedHelloReply = 0;
 			_paths[j].p = np;
 			_paths[j].priority = newPriority;
 			++j;
 			while (j < ZT_MAX_PEER_NETWORK_PATHS) {
 				_paths[j].lr = 0;
 				_paths[j].received = 0;
+				_paths[j].verifiedHelloReply = 0;
 				_paths[j].p.zero();
 				_paths[j].priority = 1;
 				++j;

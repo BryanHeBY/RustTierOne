@@ -20,6 +20,7 @@
 #include "World.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <stdio.h>
@@ -163,6 +164,9 @@ class Topology {
 
 	void replaceMoonEndpoints(const ZT_RustTier_MoonEndpoint* endpoints, size_t count);
 	bool hasMoonEndpoint(uint64_t world, const Address& root, const InetAddress& address, int64_t socket) const;
+	inline bool hasMoonPreferences() const
+	{ return _hasMoonPreferences.load(std::memory_order_acquire); }
+	bool isPreferredMoonPath(const Address& root, const Path& path) const;
 	bool isMoonRootIdentity(uint64_t world, const Identity& identity) const;
 
 	/**
@@ -462,6 +466,7 @@ class Topology {
 	Identity _getIdentity(void* tPtr, const Address& zta);
 	void _memoizeUpstreams(void* tPtr);
 	void _memoizeMoonAdvertisements();
+	void _memoizeMoonPreferences();
 	void _savePeer(void* tPtr, const SharedPtr<Peer>& peer);
 	bool _hasMoonRoot(uint64_t world, const Address& root) const;
 
@@ -470,6 +475,7 @@ class Topology {
 		Address root;
 		InetAddress address;
 		int64_t socket;
+		bool preferred;
 	};
 
 	const RuntimeEnvironment* const RR;
@@ -487,6 +493,10 @@ class Topology {
 	std::vector<World> _moons;
 	uint64_t _moonRootRevision = 1;
 	std::vector<MoonEndpoint> _moonEndpoints;
+	// The preference lock is independent of upstream and peer path locks.
+	std::atomic<bool> _hasMoonPreferences { false };
+	std::vector<MoonEndpoint> _moonPreferences;
+	mutable Mutex _moonPreferences_m;
 	std::vector<std::pair<uint64_t, Address> > _moonSeeds;
 	std::shared_ptr<const std::vector<MoonAdvertisement>> _moonAdvertisements = std::make_shared<const std::vector<MoonAdvertisement>>();
 	std::vector<Address> _upstreamAddresses;

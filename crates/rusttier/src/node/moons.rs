@@ -292,6 +292,76 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    pub(crate) fn send_moon_speed_message(
+        &mut self,
+        endpoint: crate::ResolvedMoonEndpoint,
+        local_socket: Option<i64>,
+        payload: &[u8],
+    ) -> Result<bool, Error> {
+        let socket = match (endpoint.local_socket(), local_socket) {
+            (Some(expected), None) => expected,
+            (Some(expected), Some(socket)) if expected == socket => socket,
+            (None, None) => -1,
+            (None, Some(socket)) if (0..crate::moon_tcp::FIRST_STREAM_SOCKET).contains(&socket) => {
+                socket
+            }
+            _ => return Ok(false),
+        };
+        if endpoint.world == 0 {
+            return Ok(false);
+        }
+        self.send_direct_message(
+            endpoint.world,
+            endpoint.root,
+            socket,
+            endpoint.address,
+            payload,
+        )
+    }
+
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    pub(crate) fn reply_moon_speed_message(
+        &mut self,
+        path: crate::DirectUserMessagePath,
+        payload: &[u8],
+    ) -> Result<bool, Error> {
+        self.send_direct_message(0, path.origin.as_u64(), path.socket, path.remote, payload)
+    }
+
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    fn send_direct_message(
+        &mut self,
+        world: u64,
+        peer: u64,
+        socket: i64,
+        remote: std::net::SocketAddr,
+        payload: &[u8],
+    ) -> Result<bool, Error> {
+        let address = crate::net::to_native(remote);
+        let length = payload
+            .len()
+            .try_into()
+            .map_err(|_| Error::PacketTooLarge)?;
+        let mut queued = false;
+        self.call(|node| {
+            // SAFETY: Native copies the datagram through the callback before returning.
+            queued = unsafe {
+                ffi::ZT_RustTier_sendMoonSpeedMessage(
+                    node,
+                    world,
+                    peer,
+                    socket,
+                    &address,
+                    payload.as_ptr().cast(),
+                    length,
+                )
+            } != 0;
+            ffi::ZT_RESULT_OK
+        })?;
+        Ok(queued)
+    }
+
     /// Start a one-shot diagnostic on a concrete path to a trusted Moon root.
     #[cfg(feature = "moon-endpoints")]
     pub fn start_moon_diagnostic(

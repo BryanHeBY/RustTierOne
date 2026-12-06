@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 
 use crate::{
     IncomingPacket, NodeId, OutgoingPacket, PathFamily, ResolvedMoonEndpoint, SocketInfo,
@@ -38,6 +38,8 @@ struct Connection {
     listener: Option<SocketAddr>,
     remote: SocketAddr,
     outgoing: mpsc::Sender<Vec<u8>>,
+    // Dropping the sender interrupts reads and writes before draining queued frames.
+    _stop: oneshot::Sender<()>,
 }
 
 struct Shared {
@@ -129,6 +131,14 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
             })
     }
 
+    async fn send_direct(&self, packet: OutgoingPacket) -> io::Result<()> {
+        if packet.socket < FIRST_STREAM_SOCKET {
+            self.underlay.send_direct(packet).await
+        } else {
+            self.send(packet).await
+        }
+    }
+
     fn allow_path(&self, peer: Option<NodeId>, socket: i64, remote: SocketAddr) -> bool {
         if socket < FIRST_STREAM_SOCKET {
             return self.underlay.allow_path(peer, socket, remote);
@@ -187,12 +197,8 @@ impl MoonTcpStreams {
             .try_acquire_owned()
             .map_err(io::Error::other)?;
         let socket = attach(self.0.clone(), stream, remote, Some(root), None, permit).await?;
-        Ok(ResolvedMoonEndpoint {
-            world,
-            root,
-            address: remote,
-            socket,
-        })
+        Ok(ResolvedMoonEndpoint::stream(world, root, remote, socket)
+            .expect("Moon stream allocator supplies a stream socket ID"))
     }
 
     /// Accept connections from a pre-bound listener for as long as this future is polled.
@@ -267,6 +273,7 @@ async fn attach(
     .await??;
     let socket = shared.ids.fetch_add(1, Ordering::Relaxed);
     let (outgoing, packets) = mpsc::channel(32);
+    let (stop, stopped) = oneshot::channel();
     shared.connections.write().unwrap().insert(
         socket,
         Connection {
@@ -274,12 +281,15 @@ async fn attach(
             expected,
             listener,
             outgoing,
+            _stop: stop,
         },
     );
     let (reader, writer) = stream.into_split();
     tokio::spawn(async move {
         let _permit = permit;
         tokio::select! {
+            biased;
+            _ = stopped => {},
             _ = read_frames(reader, &shared.incoming, socket, remote) => {},
             _ = write_frames(writer, packets) => {},
         }
@@ -360,6 +370,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_a_moon_stream_discards_frames_still_in_the_send_queue() {
+        let (_wire, streams) = MoonTcpTransport::new(NoUdp);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut remote, _) = listener.accept().await.unwrap();
+        let address = local.peer_addr().unwrap();
+        let permit = streams.0.capacity.clone().try_acquire_owned().unwrap();
+        let (connection, ()) = tokio::join!(
+            attach(streams.0.clone(), local, address, None, None, permit),
+            async {
+                let mut preface = [0; 4];
+                remote.read_exact(&mut preface).await.unwrap();
+                assert_eq!(preface, PREFACE);
+                remote.write_all(&PREFACE).await.unwrap();
+            }
+        );
+        let socket = connection.unwrap();
+        streams.0.connections.read().unwrap()[&socket]
+            .outgoing
+            .try_send(vec![7; MIN_DATAGRAM])
+            .unwrap();
+        streams.close(socket);
+        let received = tokio::time::timeout(Duration::from_secs(1), remote.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(received.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
     async fn authenticates_and_exchanges_moon_traffic_without_udp() {
         let roots = tempfile::tempdir().unwrap();
         let clients = tempfile::tempdir().unwrap();
@@ -432,12 +474,8 @@ mod tests {
                 root_streams.0.capacity.clone().try_acquire_owned().unwrap()
             ),
         );
-        let endpoint = ResolvedMoonEndpoint {
-            world,
-            root: id,
-            address: root_address,
-            socket: outbound.unwrap(),
-        };
+        let endpoint =
+            ResolvedMoonEndpoint::stream(world, id, root_address, outbound.unwrap()).unwrap();
         assert!(inbound.is_ok());
         client_node
             .replace_moon_endpoints(vec![endpoint])

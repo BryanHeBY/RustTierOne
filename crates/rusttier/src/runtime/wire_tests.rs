@@ -565,6 +565,350 @@ async fn probes_changed_moon_address_without_resigning_the_definition() {
     runtime.shutdown().await.unwrap();
 }
 
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn preferred_moon_udp_port_fails_over_and_recovers_after_authenticated_hello() {
+    use crate::{EthernetFrame, Host, ResolvedMoonEndpoint, WirePacket};
+    use std::{cell::RefCell, rc::Rc};
+
+    type Datagrams = Rc<RefCell<Vec<(SocketAddr, Vec<u8>)>>>;
+
+    struct TestHost(Datagrams, Rc<RefCell<Vec<Vec<u8>>>>);
+
+    impl Host for TestHost {
+        fn send_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()> {
+            self.0
+                .borrow_mut()
+                .push((packet.remote, packet.payload.to_vec()));
+            Ok(())
+        }
+
+        fn deliver_frame(&mut self, _: u64, _: EthernetFrame<'_>) {}
+
+        fn configure_port(&mut self, _: crate::PortOperation, _: NetworkConfig) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn on_user_message(&mut self, message: crate::UserMessage<'_>) {
+            self.1.borrow_mut().push(message.payload.to_vec());
+        }
+    }
+
+    let start = unix_ms().unwrap();
+    let client_addr = "10.20.3.1:9993".parse().unwrap();
+    let fallback_addr = "10.20.3.2:9993".parse().unwrap();
+    let preferred_addr = "10.20.3.2:19993".parse().unwrap();
+    let client_dir = tempfile::tempdir().unwrap();
+    let root_dir = tempfile::tempdir().unwrap();
+    let root_packets = Datagrams::default();
+    let root_messages = Rc::new(RefCell::new(Vec::new()));
+    let client_packets = Datagrams::default();
+    let mut root = crate::Node::with_host(
+        DirectoryStateStore::open(root_dir.path()).unwrap(),
+        TestHost(root_packets.clone(), root_messages.clone()),
+        NodeOptions::default(),
+        start,
+    )
+    .unwrap();
+    let mut client = crate::Node::with_host(
+        DirectoryStateStore::open(client_dir.path()).unwrap(),
+        TestHost(client_packets.clone(), Rc::default()),
+        NodeOptions::default(),
+        start,
+    )
+    .unwrap();
+    let root_id = root.id().as_u64();
+    let world = root_id ^ (1 << 45);
+    let signer = WorldSigningKey::generate().unwrap();
+    let signed = sign_world(
+        WorldType::Moon,
+        world,
+        1,
+        &signer,
+        signer.public_key(),
+        &[MoonRoot {
+            public_identity: root.status().public_identity,
+            stable_endpoints: vec![fallback_addr],
+        }],
+    )
+    .unwrap();
+    for node in [&mut root, &mut client] {
+        node.install_moon(world, &signed).unwrap();
+        node.orbit(world, None).unwrap();
+    }
+    let fallback = ResolvedMoonEndpoint::udp(world, root_id, fallback_addr);
+    let preferred = ResolvedMoonEndpoint::udp(world, root_id, preferred_addr).with_preference(true);
+    client
+        .replace_moon_endpoints(&[fallback, preferred])
+        .unwrap();
+
+    let mut exchange_hello =
+        |client: &mut crate::Node<DirectoryStateStore>, candidate: ResolvedMoonEndpoint, now| {
+            client.background_tasks(now).unwrap();
+            client_packets.borrow_mut().clear();
+            client.probe_moon_endpoint(candidate).unwrap();
+            let request = std::mem::take(&mut *client_packets.borrow_mut());
+            assert!(
+                request
+                    .iter()
+                    .any(|(remote, _)| *remote == candidate.address)
+            );
+            let mut deadline = now;
+            for (remote, datagram) in request {
+                if remote == candidate.address {
+                    root.receive_wire(now, 1, client_addr, &datagram, &mut deadline)
+                        .unwrap();
+                }
+            }
+            let response = std::mem::take(&mut *root_packets.borrow_mut());
+            assert!(response.iter().any(|(remote, _)| *remote == client_addr));
+            for (remote, datagram) in response {
+                if remote == client_addr {
+                    client
+                        .receive_wire(now, 1, candidate.address, &datagram, &mut deadline)
+                        .unwrap();
+                }
+            }
+        };
+    let chosen = |client: &crate::Node<DirectoryStateStore>| {
+        client
+            .peer(root_id)
+            .unwrap()
+            .unwrap()
+            .paths
+            .into_iter()
+            .find(|path| path.preferred)
+            .map(|path| path.remote)
+    };
+    exchange_hello(&mut client, fallback, start + 5);
+    assert_eq!(chosen(&client), Some(fallback_addr));
+    exchange_hello(&mut client, preferred, start + 10);
+    assert_eq!(chosen(&client), Some(preferred_addr));
+    exchange_hello(&mut client, fallback, start + 15_010);
+    assert_eq!(chosen(&client), Some(fallback_addr));
+    exchange_hello(&mut client, preferred, start + 15_020);
+    assert_eq!(chosen(&client), Some(preferred_addr));
+    client
+        .replace_moon_endpoints(&[
+            fallback.with_preference(true),
+            preferred.with_preference(false),
+        ])
+        .unwrap();
+    assert_eq!(chosen(&client), Some(fallback_addr));
+    client
+        .replace_moon_endpoints(&[fallback, preferred.with_preference(false)])
+        .unwrap();
+    client.background_tasks(start + 30_020).unwrap();
+    let remote = chosen(&client).unwrap();
+
+    #[cfg(feature = "peer-speed-test")]
+    {
+        client
+            .set_physical_path(
+                crate::AddressPrefix {
+                    address: remote.ip(),
+                    prefix_len: 32,
+                },
+                Some(crate::PhysicalPathConfig {
+                    trusted_path_id: 77,
+                    mtu: 0,
+                }),
+            )
+            .unwrap();
+        client_packets.borrow_mut().clear();
+        client
+            .send_user_message(root_id, crate::peer_speed_test::TYPE_ID, b"speed")
+            .unwrap();
+        let (_, packet) = client_packets.borrow_mut().pop().unwrap();
+        let now = start + 30_021;
+        let mut deadline = now;
+        root.receive_wire(now, 1, client_addr, &packet, &mut deadline)
+            .unwrap();
+        assert_eq!(*root_messages.borrow(), [b"speed".to_vec()]);
+    }
+    #[cfg(not(feature = "peer-speed-test"))]
+    let _ = remote;
+}
+
+#[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+#[test]
+fn direct_moon_speed_test_only_uses_authenticated_exact_routes() {
+    use crate::{
+        DirectUserMessage, DirectUserMessagePath, EthernetFrame, Host, ResolvedMoonEndpoint,
+        WirePacket,
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    #[derive(Default)]
+    struct State {
+        normal: usize,
+        sent: Vec<OutgoingPacket>,
+        received: Vec<(DirectUserMessagePath, Vec<u8>)>,
+    }
+
+    struct DirectHost(Rc<RefCell<State>>);
+
+    impl Host for DirectHost {
+        fn send_wire(&mut self, _: WirePacket<'_>) -> io::Result<()> {
+            self.0.borrow_mut().normal += 1;
+            Ok(())
+        }
+
+        fn send_direct_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()> {
+            self.0.borrow_mut().sent.push(OutgoingPacket {
+                socket: packet.socket,
+                remote: packet.remote,
+                ttl: packet.ttl,
+                payload: packet.payload.to_vec(),
+            });
+            Ok(())
+        }
+
+        fn on_direct_user_message(&mut self, message: DirectUserMessage<'_>) {
+            self.0
+                .borrow_mut()
+                .received
+                .push((message.path, message.payload.to_vec()));
+        }
+
+        fn deliver_frame(&mut self, _: u64, _: EthernetFrame<'_>) {}
+
+        fn configure_port(&mut self, _: crate::PortOperation, _: NetworkConfig) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let now = unix_ms().unwrap();
+    let mut deadline = now;
+    let client_address = "10.30.1.1:9993".parse().unwrap();
+    let root_address = "10.30.1.2:19993".parse().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let new_node = |name| {
+        let host = Rc::new(RefCell::new(State::default()));
+        let node = crate::Node::with_host(
+            DirectoryStateStore::open(directory.path().join(name)).unwrap(),
+            DirectHost(host.clone()),
+            NodeOptions::default(),
+            now,
+        )
+        .unwrap();
+        (node, host)
+    };
+    let (mut client, client_host) = new_node("client");
+    let (mut root, root_host) = new_node("root");
+    let world = root.id().as_u64() ^ (1 << 45);
+    let signer = WorldSigningKey::generate().unwrap();
+    let signed = sign_world(
+        WorldType::Moon,
+        world,
+        1,
+        &signer,
+        signer.public_key(),
+        &[
+            MoonRoot {
+                public_identity: client.status().public_identity,
+                stable_endpoints: vec![client_address],
+            },
+            MoonRoot {
+                public_identity: root.status().public_identity,
+                stable_endpoints: vec![root_address],
+            },
+        ],
+    )
+    .unwrap();
+    for node in [&mut client, &mut root] {
+        node.install_moon(world, &signed).unwrap();
+        node.orbit(world, None).unwrap();
+    }
+
+    let unobserved = DirectUserMessagePath {
+        origin: client.id(),
+        socket: 23,
+        remote: client_address,
+    };
+    assert!(!root.reply_moon_speed_message(unobserved, b"reply").unwrap());
+    let normal = client_host.borrow().normal;
+    let target = ResolvedMoonEndpoint::udp(world, root.id().as_u64(), root_address);
+    let wrong_world = ResolvedMoonEndpoint::udp(world + 1, root.id().as_u64(), root_address);
+    assert!(
+        !client
+            .send_moon_speed_message(wrong_world, None, b"speed")
+            .unwrap()
+    );
+    assert!(
+        client
+            .send_moon_speed_message(target, None, b"speed")
+            .unwrap()
+    );
+    assert_eq!(client_host.borrow().normal, normal);
+    let outbound = client_host.borrow_mut().sent.pop().unwrap();
+    assert_eq!((outbound.socket, outbound.remote), (-1, root_address));
+    root.receive_wire(
+        now + 1,
+        23,
+        client_address,
+        &outbound.payload,
+        &mut deadline,
+    )
+    .unwrap();
+    let (observed, data) = root_host.borrow_mut().received.pop().unwrap();
+    assert_eq!(observed, unobserved);
+    assert_eq!(data, b"speed");
+    assert!(
+        root.peer(client.id().as_u64())
+            .unwrap()
+            .unwrap()
+            .paths
+            .is_empty()
+    );
+
+    let wrong_socket = DirectUserMessagePath {
+        socket: 22,
+        ..observed
+    };
+    assert!(
+        !root
+            .reply_moon_speed_message(wrong_socket, b"reply")
+            .unwrap()
+    );
+    assert!(root.reply_moon_speed_message(observed, b"reply").unwrap());
+    let outbound = root_host.borrow_mut().sent.pop().unwrap();
+    assert_eq!((outbound.socket, outbound.remote), (23, client_address));
+    client
+        .receive_wire(now + 2, 9, root_address, &outbound.payload, &mut deadline)
+        .unwrap();
+    let (observed_root, data) = client_host.borrow_mut().received.pop().unwrap();
+    assert_eq!(
+        observed_root,
+        DirectUserMessagePath {
+            origin: root.id(),
+            socket: 9,
+            remote: root_address
+        }
+    );
+    assert_eq!(data, b"reply");
+    assert!(
+        client
+            .send_moon_speed_message(target, Some(observed_root.socket), b"pinned")
+            .unwrap()
+    );
+    assert_eq!(client_host.borrow_mut().sent.pop().unwrap().socket, 9);
+
+    let diagnostic = ResolvedMoonEndpoint::udp_on_socket(
+        world,
+        root.id().as_u64(),
+        root_address,
+        observed_root.socket,
+    )
+    .unwrap();
+    assert!(client.start_moon_diagnostic(diagnostic).unwrap().is_some());
+    let probe = client_host.borrow_mut().sent.pop().unwrap();
+    assert_eq!((probe.socket, probe.remote), (9, root_address));
+
+    root.background_tasks(now + 30_001).unwrap();
+    assert!(!root.reply_moon_speed_message(observed, b"stale").unwrap());
+}
+
 #[tokio::test]
 async fn delivers_native_rule_diagnostics_and_remote_traces() {
     let network = 0xabcde12345000006;

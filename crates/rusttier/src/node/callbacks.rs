@@ -14,8 +14,9 @@ use rusttier_sys as ffi;
 
 use crate::host::decode_mac;
 use crate::{
-    Error, EthernetFrame, Host, NetworkConfig, NodeEvent, NodeId, PathFamily, PortOperation,
-    RemoteTrace, StateKey, StateStore, UserMessage, WirePacket, net,
+    DirectUserMessage, DirectUserMessagePath, Error, EthernetFrame, Host, NetworkConfig, NodeEvent,
+    NodeId, PathFamily, PortOperation, RemoteTrace, StateKey, StateStore, UserMessage, WirePacket,
+    net,
 };
 
 pub(super) struct Callbacks<S> {
@@ -327,6 +328,38 @@ unsafe extern "C" fn report_event<S: StateStore>(
     // SAFETY: The user pointer owns the callback context until node deletion.
     let callbacks = unsafe { &mut *user.cast::<Callbacks<S>>() };
     callbacks.guard(|callbacks| match event {
+        ffi::ZT_EVENT_RUSTTIER_DIRECT_USER_MESSAGE if !metadata.is_null() => {
+            // SAFETY: The native event holds the exact path and borrowed message bytes.
+            let event = unsafe { &*metadata.cast::<ffi::ZT_RustTier_DirectUserMessage>() };
+            if let Some(remote) = net::from_native(&event.address) {
+                callbacks.host.on_direct_user_message(DirectUserMessage {
+                    path: DirectUserMessagePath {
+                        origin: NodeId(event.message.origin),
+                        socket: event.socket,
+                        remote,
+                    },
+                    payload: unsafe { payload(event.message.data, event.message.length) },
+                });
+            }
+        }
+        ffi::ZT_EVENT_RUSTTIER_DIRECT_DATAGRAM if !metadata.is_null() => {
+            // SAFETY: The address, bytes and writable result live throughout this native call.
+            let event = unsafe { &*metadata.cast::<ffi::ZT_RustTier_DirectDatagram>() };
+            if !event.accepted.is_null()
+                && let Some(remote) = net::from_native(&event.address)
+            {
+                let accepted = callbacks
+                    .host
+                    .send_direct_wire(WirePacket {
+                        socket: event.socket,
+                        remote,
+                        ttl: 0,
+                        payload: unsafe { payload(event.data, event.length) },
+                    })
+                    .is_ok();
+                unsafe { *event.accepted = i32::from(accepted) };
+            }
+        }
         ffi::ZT_EVENT_USER_MESSAGE if !metadata.is_null() => {
             // SAFETY: This event carries a ZT_UserMessage and readable bytes for this callback.
             unsafe {

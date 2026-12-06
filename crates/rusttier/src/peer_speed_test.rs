@@ -1,0 +1,205 @@
+//! Public controls and results for bounded RustTier-to-RustTier path tests.
+
+mod engine;
+mod protocol;
+
+use std::fmt;
+use std::time::Duration;
+
+use tokio::sync::oneshot;
+
+use crate::RuntimeError;
+
+pub(crate) use engine::{Engine, TICK};
+pub(crate) use protocol::{MAX_MESSAGE, TYPE_ID};
+
+pub(crate) type PeerReply = oneshot::Sender<Result<PeerSpeedTestResult, PeerSpeedTestError>>;
+#[cfg(feature = "moon-endpoints")]
+pub(crate) type MoonReply = oneshot::Sender<Result<MoonSpeedTestResult, PeerSpeedTestError>>;
+
+pub(crate) enum Reply {
+    Peer(PeerReply),
+    #[cfg(feature = "moon-endpoints")]
+    Moon(MoonReply),
+}
+
+impl Reply {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Peer(reply) => reply.is_closed(),
+            #[cfg(feature = "moon-endpoints")]
+            Self::Moon(reply) => reply.is_closed(),
+        }
+    }
+
+    fn fail(self, error: PeerSpeedTestError) {
+        match self {
+            Self::Peer(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            #[cfg(feature = "moon-endpoints")]
+            Self::Moon(reply) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+}
+
+/// Time and payload limits independently applied to each direction of a test.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerSpeedTestOptions {
+    /// Send interval in milliseconds, from 250 through 10,000.
+    pub duration_ms: u32,
+    /// Maximum application payload bytes per second, from 16 KiB through 2 MiB.
+    pub max_bytes_per_second: u32,
+    /// Maximum application payload in each direction, from 1 KiB through 8 MiB.
+    pub max_bytes_per_direction: u32,
+}
+
+impl Default for PeerSpeedTestOptions {
+    fn default() -> Self {
+        Self {
+            duration_ms: 2_000,
+            max_bytes_per_second: 512 * 1024,
+            max_bytes_per_direction: 1024 * 1024,
+        }
+    }
+}
+
+impl PeerSpeedTestOptions {
+    /// Check that a request fits the protocol's time, rate, and volume limits.
+    pub fn validate(self) -> Result<Self, PeerSpeedTestError> {
+        if (250..=10_000).contains(&self.duration_ms)
+            && (16 * 1024..=2 * 1024 * 1024).contains(&self.max_bytes_per_second)
+            && (1024..=8 * 1024 * 1024).contains(&self.max_bytes_per_direction)
+        {
+            Ok(self)
+        } else {
+            Err(PeerSpeedTestError::InvalidOptions)
+        }
+    }
+
+    fn duration(self) -> Duration {
+        Duration::from_millis(self.duration_ms.into())
+    }
+
+    fn packet_limit(self) -> u32 {
+        let paced_bytes =
+            u64::from(self.duration_ms) * u64::from(self.max_bytes_per_second) / 1_000;
+        let bytes = u64::from(self.max_bytes_per_direction).min(paced_bytes);
+        (bytes / protocol::PAYLOAD_BYTES as u64) as u32
+    }
+}
+
+/// Unique application payload delivered during one timed direction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerSpeedTestDirection {
+    /// Payload bytes submitted by the sending node.
+    pub bytes_sent: u64,
+    /// Payload bytes counted once by the receiving node.
+    pub bytes_received: u64,
+    /// Sender time from pacing start through the last submitted packet, including pacing gaps.
+    pub duration: Duration,
+}
+
+impl PeerSpeedTestDirection {
+    /// Effective application throughput in bits per second.
+    pub fn bits_per_second(&self) -> f64 {
+        let seconds = self.duration.as_secs_f64();
+        if seconds > 0.0 {
+            self.bytes_received as f64 * 8.0 / seconds
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Completed measurement over the path currently used by the ZeroTier core.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerSpeedTestResult {
+    /// Authenticated remote node ID.
+    pub peer_id: u64,
+    /// Shared virtual network used to authorize the test.
+    pub network_id: u64,
+    /// Round-trip time of the authenticated handshake, including any retry.
+    pub rtt: Duration,
+    /// Transfer from the local node to the peer.
+    pub upload: PeerSpeedTestDirection,
+    /// Transfer from the peer to the local node.
+    pub download: PeerSpeedTestDirection,
+}
+
+/// Select a physical Moon address and the shared network that authorizes a speed test.
+#[cfg(feature = "moon-endpoints")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MoonSpeedTestTarget {
+    /// Installed, signed Moon world ID.
+    pub world: u64,
+    /// Authenticated Moon root node ID.
+    pub root: u64,
+    /// Selected resolved address and port.
+    pub address: std::net::SocketAddr,
+    /// Virtual network on which both nodes hold current address credentials.
+    pub network_id: u64,
+}
+
+/// Completed bidirectional measurement on the selected physical Moon endpoint.
+#[cfg(feature = "moon-endpoints")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MoonSpeedTestResult {
+    /// Selected address and transport.
+    pub endpoint: crate::ResolvedMoonEndpoint,
+    /// Bound local UDP socket or attached TCP stream identifier.
+    pub local_socket: i64,
+    /// Authenticated round-trip time and transfer measurements.
+    pub measurement: PeerSpeedTestResult,
+}
+
+/// A measurement could not start or complete.
+#[derive(Debug)]
+pub enum PeerSpeedTestError {
+    /// A limit or requested identity falls outside the supported range.
+    InvalidOptions,
+    /// Either node lacks the locally verifiable shared-network authorization.
+    Unauthorized,
+    /// The local node already has an active test or is inside its cooldown.
+    Busy,
+    /// The peer did not negotiate the test protocol before the handshake timed out.
+    Unavailable,
+    /// A negotiated transfer failed to complete before its deadline.
+    Timeout,
+    /// The remote node canceled or stopped responding to the active test.
+    Cancelled,
+    /// The local node or its transport could not execute the operation.
+    Runtime(RuntimeError),
+}
+
+impl fmt::Display for PeerSpeedTestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidOptions => formatter.write_str("invalid peer speed test options"),
+            Self::Unauthorized => formatter.write_str("no authorized shared network for peer test"),
+            Self::Busy => formatter.write_str("the local peer test slot is busy"),
+            Self::Unavailable => formatter.write_str("peer speed test protocol is unavailable"),
+            Self::Timeout => formatter.write_str("peer speed test timed out"),
+            Self::Cancelled => formatter.write_str("peer speed test canceled"),
+            Self::Runtime(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for PeerSpeedTestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Self::Runtime(error) = self {
+            Some(error)
+        } else {
+            None
+        }
+    }
+}
+
+impl From<RuntimeError> for PeerSpeedTestError {
+    fn from(value: RuntimeError) -> Self {
+        Self::Runtime(value)
+    }
+}

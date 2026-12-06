@@ -34,6 +34,8 @@ mod ip;
 mod managed_ip;
 mod metrics;
 mod moon;
+#[cfg(feature = "moon-endpoints")]
+mod moon_diagnostic;
 mod moon_endpoints;
 #[cfg(feature = "moon-endpoints")]
 mod moon_tcp;
@@ -41,6 +43,8 @@ mod net;
 mod node;
 #[cfg(feature = "peer-display-names")]
 mod peer_display_names;
+#[cfg(feature = "peer-speed-test")]
+mod peer_speed_test;
 mod runtime;
 mod state;
 mod transport;
@@ -50,9 +54,10 @@ pub use bond::{
     BondPolicy, BondProfile, MAX_BOND_MTU, MIN_BOND_MTU, SocketInfo,
 };
 pub use host::{
-    AddressPrefix, EthernetFrame, Host, ManagedDns, ManagedRoute, MulticastSubscription,
-    NetworkConfig, NetworkSso, NetworkStatus, NodeEvent, OidcChallenge, PathFamily, PeerInfo,
-    PeerNetworkIp, PeerPath, PeerRole, PortOperation, RemoteTrace, UserMessage, WirePacket,
+    AddressPrefix, DirectUserMessage, DirectUserMessagePath, EthernetFrame, Host, ManagedDns,
+    ManagedRoute, MulticastSubscription, NetworkConfig, NetworkSso, NetworkStatus, NodeEvent,
+    OidcChallenge, PathFamily, PeerInfo, PeerNetworkIp, PeerPath, PeerRole, PortOperation,
+    RemoteTrace, UserMessage, WirePacket,
 };
 pub use identity::Identity;
 pub use ip::{IpPort, IpSender, ReceivedIpPacket};
@@ -65,6 +70,8 @@ pub use moon::{
     default_moon_id, moon_id, sign_world, sign_world_with_endpoints,
 };
 #[cfg(feature = "moon-endpoints")]
+pub use moon_diagnostic::MoonDiagnosticError;
+#[cfg(feature = "moon-endpoints")]
 pub use moon_endpoints::ResolvedMoonEndpoint;
 pub use moon_endpoints::{MoonEndpoint, MoonEndpointHost, MoonTransport};
 #[cfg(feature = "moon-endpoints")]
@@ -75,6 +82,12 @@ pub use net::{
 pub use node::{Error, NetworkMembership, Node, NodeId, NodeOptions, NodeStatus, TopologyStatus};
 #[cfg(feature = "peer-display-names")]
 pub use peer_display_names::{DisplayedPeerName, PeerDisplayNameConfig, PeerNameSource};
+#[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+pub use peer_speed_test::{MoonSpeedTestResult, MoonSpeedTestTarget};
+#[cfg(feature = "peer-speed-test")]
+pub use peer_speed_test::{
+    PeerSpeedTestDirection, PeerSpeedTestError, PeerSpeedTestOptions, PeerSpeedTestResult,
+};
 pub use runtime::{
     FramePort, FrameSender, NodeHandle, NodeRuntime, OwnedFrame, ReceivedFrame, RuntimeError,
     RuntimeEvent,

@@ -134,6 +134,12 @@ pub trait WireTransport: Send + Sync + 'static {
     /// Send one native datagram through the host's transport.
     fn send(&self, packet: OutgoingPacket) -> impl Future<Output = io::Result<()>> + Send;
 
+    /// Send through the specified physical path, without relaying or substituting a route.
+    /// Hosts that can guarantee this behavior may delegate to `send`.
+    fn send_direct(&self, _packet: OutgoingPacket) -> impl Future<Output = io::Result<()>> + Send {
+        std::future::ready(Err(io::ErrorKind::Unsupported.into()))
+    }
+
     /// Recheck a received datagram before dispatch. Rebinding transports can
     /// reject late reads on a socket that the host has since retired.
     fn accepts_received(&self, _packet: &IncomingPacket) -> bool {
@@ -191,6 +197,10 @@ impl WireTransport for UdpTransport {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         packet.send_udp(&self.0).await
+    }
+
+    async fn send_direct(&self, packet: OutgoingPacket) -> io::Result<()> {
+        self.send(packet).await
     }
 }
 

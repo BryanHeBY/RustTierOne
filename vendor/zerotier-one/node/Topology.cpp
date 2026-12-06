@@ -235,10 +235,36 @@ void Topology::replaceMoonEndpoints(const ZT_RustTier_MoonEndpoint* endpoints, s
 	next.reserve(count);
 	for (size_t i = 0; i < count; ++i) {
 		const ZT_RustTier_MoonEndpoint& e = endpoints[i];
-		next.push_back({ e.world, Address(e.root), InetAddress(&e.address), e.socket });
+		next.push_back({ e.world, Address(e.root), InetAddress(&e.address), e.socket, e.preferred != 0 });
 	}
 	Mutex::Lock lock(_upstreams_m);
 	_moonEndpoints.swap(next);
+	_memoizeMoonPreferences();
+}
+
+bool Topology::isPreferredMoonPath(const Address& root, const Path& path) const
+{
+	if (! hasMoonPreferences()) {
+		return false;
+	}
+	Mutex::Lock lock(_moonPreferences_m);
+	return std::any_of(_moonPreferences.begin(), _moonPreferences.end(), [&](const MoonEndpoint& endpoint) {
+		return endpoint.root == root && endpoint.address == path.address() && (endpoint.socket == -1 ? ! path.isStream() : endpoint.socket == path.localSocket());
+	});
+}
+
+void Topology::_memoizeMoonPreferences()
+{
+	// The upstream lock is held by the caller. Only loaded roots can be preferred.
+	std::vector<MoonEndpoint> next;
+	for (const auto& endpoint : _moonEndpoints) {
+		if (endpoint.preferred && _hasMoonRoot(endpoint.world, endpoint.root)) {
+			next.push_back(endpoint);
+		}
+	}
+	Mutex::Lock lock(_moonPreferences_m);
+	_moonPreferences.swap(next);
+	_hasMoonPreferences.store(! _moonPreferences.empty(), std::memory_order_release);
 }
 
 bool Topology::hasMoonEndpoint(uint64_t world, const Address& root, const InetAddress& address, int64_t socket) const
@@ -519,6 +545,7 @@ void Topology::_memoizeMoonAdvertisements()
 		}
 	}
 	_moonAdvertisements = std::move(next);
+	_memoizeMoonPreferences();
 }
 
 void Topology::doPeriodicTasks(void* tPtr, int64_t now)

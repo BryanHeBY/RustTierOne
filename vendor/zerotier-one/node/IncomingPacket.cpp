@@ -699,7 +699,8 @@ bool IncomingPacket::_doOK(const RuntimeEnvironment* RR, void* tPtr, const Share
 			break;
 	}
 
-	peer->received(tPtr, _path, hops(), packetId(), payloadLength(), Packet::VERB_OK, inRePacketId, inReVerb, false, networkId, ZT_QOS_NO_FLOW);
+	const bool verifiedHelloReply = inReVerb == Packet::VERB_HELLO && cipher() != ZT_PROTO_CIPHER_SUITE__NO_CRYPTO_TRUSTED_PATH && RR->node->now() - at<uint64_t>(ZT_PROTO_VERB_HELLO__OK__IDX_TIMESTAMP) < 5000;
+	peer->received(tPtr, _path, hops(), packetId(), payloadLength(), Packet::VERB_OK, inRePacketId, inReVerb, false, networkId, ZT_QOS_NO_FLOW, verifiedHelloReply);
 
 	return true;
 }
@@ -1366,8 +1367,19 @@ bool IncomingPacket::_doUSER_MESSAGE(const RuntimeEnvironment* RR, void* tPtr, c
 		ZT_UserMessage um;
 		um.origin = peer->address().toInt();
 		um.typeId = at<uint64_t>(ZT_PACKET_IDX_PAYLOAD);
+		if (um.typeId == ZT_RUSTTIER_PEER_SPEED_TYPE_ID && cipher() == ZT_PROTO_CIPHER_SUITE__NO_CRYPTO_TRUSTED_PATH) {
+			return true;
+		}
 		um.data = reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(data()) + ZT_PACKET_IDX_PAYLOAD + 8);
 		um.length = size() - (ZT_PACKET_IDX_PAYLOAD + 8);
+		if (um.typeId == ZT_RUSTTIER_MOON_SPEED_TYPE_ID) {
+			if (cipher() != ZT_PROTO_CIPHER_SUITE__NO_CRYPTO_TRUSTED_PATH && hops() == 0 && ! fragmented() && _path->localSocket() >= 0 && um.length <= ZT_RUSTTIER_MOON_SPEED_MAX_PAYLOAD
+				&& RR->node->shouldUsePathForZeroTierTraffic(tPtr, peer->address(), _path->localSocket(), _path->address(), false)) {
+				RR->node->reportDirectUserMessage(tPtr, um, *_path);
+			}
+			// Do not learn or refresh a normal peer path from a speed test.
+			return true;
+		}
 		RR->node->postEvent(tPtr, ZT_EVENT_USER_MESSAGE, reinterpret_cast<const void*>(&um));
 	}
 

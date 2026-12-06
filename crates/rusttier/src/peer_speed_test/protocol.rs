@@ -1,0 +1,149 @@
+//! Encode the bounded test protocol carried by authenticated native user messages.
+
+use std::time::Duration;
+
+use super::{PeerSpeedTestDirection, PeerSpeedTestOptions};
+
+pub(crate) const TYPE_ID: u64 = 0x5254_5350_4545_44d1;
+const VERSION: u8 = 2;
+const HEADER: usize = 18;
+pub(super) const PAYLOAD_BYTES: usize = 1024;
+pub(crate) const MAX_MESSAGE: usize = HEADER + 4 + PAYLOAD_BYTES;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Key {
+    pub session: u64,
+    pub network: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct TrainReport {
+    pub sent: u32,
+    pub elapsed_us: u32,
+}
+
+impl TrainReport {
+    pub fn valid(self, options: PeerSpeedTestOptions) -> bool {
+        let Self { sent, elapsed_us } = self;
+        sent <= options.packet_limit()
+            && (sent == 0) == (elapsed_us == 0)
+            && u64::from(elapsed_us) <= u64::from(options.duration_ms) * 1_000
+            && u64::from(sent) * PAYLOAD_BYTES as u64 * 1_000_000
+                <= u64::from(options.max_bytes_per_second) * u64::from(elapsed_us)
+    }
+
+    pub fn duration(self) -> Duration {
+        Duration::from_micros(u64::from(self.elapsed_us))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Message {
+    Open(PeerSpeedTestOptions),
+    Challenge(u64),
+    Confirm(u64),
+    Ready,
+    Upload(u32),
+    UploadDone(TrainReport),
+    UploadReport(u32),
+    StartDownload,
+    Download(u32),
+    DownloadDone(TrainReport),
+    Complete,
+    Cancel,
+}
+
+impl Message {
+    pub fn encode(self, key: Key, pattern: &[u8; PAYLOAD_BYTES]) -> Vec<u8> {
+        let (tag, len) = match self {
+            Self::Open(_) => (1, 12),
+            Self::Challenge(_) => (2, 8),
+            Self::Confirm(_) => (3, 8),
+            Self::Ready => (4, 0),
+            Self::Upload(_) => (5, 4 + PAYLOAD_BYTES),
+            Self::UploadDone(_) => (6, 8),
+            Self::UploadReport(_) => (7, 4),
+            Self::StartDownload => (8, 0),
+            Self::Download(_) => (9, 4 + PAYLOAD_BYTES),
+            Self::DownloadDone(_) => (10, 8),
+            Self::Complete => (11, 0),
+            Self::Cancel => (12, 0),
+        };
+        let mut output = Vec::with_capacity(HEADER + len);
+        output.extend([VERSION, tag]);
+        output.extend(key.session.to_be_bytes());
+        output.extend(key.network.to_be_bytes());
+        match self {
+            Self::Open(options) => {
+                output.extend(options.duration_ms.to_be_bytes());
+                output.extend(options.max_bytes_per_second.to_be_bytes());
+                output.extend(options.max_bytes_per_direction.to_be_bytes());
+            }
+            Self::Challenge(nonce) | Self::Confirm(nonce) => output.extend(nonce.to_be_bytes()),
+            Self::Upload(sequence) | Self::Download(sequence) => {
+                output.extend(sequence.to_be_bytes());
+                output.extend(pattern);
+            }
+            Self::UploadDone(report) | Self::DownloadDone(report) => {
+                output.extend(report.sent.to_be_bytes());
+                output.extend(report.elapsed_us.to_be_bytes());
+            }
+            Self::UploadReport(count) => output.extend(count.to_be_bytes()),
+            Self::Ready | Self::StartDownload | Self::Complete | Self::Cancel => {}
+        }
+        output
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<(Key, Self)> {
+        if payload.len() < HEADER || payload[0] != VERSION {
+            return None;
+        }
+        let session = u64::from_be_bytes(payload[2..10].try_into().ok()?);
+        let network = u64::from_be_bytes(payload[10..18].try_into().ok()?);
+        if session == 0 || network == 0 {
+            return None;
+        }
+        let key = Key { session, network };
+        let tail = &payload[HEADER..];
+        let read_count = || Some(u32::from_be_bytes(tail.get(..4)?.try_into().ok()?));
+        let read_report = || {
+            Some(TrainReport {
+                sent: read_count()?,
+                elapsed_us: u32::from_be_bytes(tail.get(4..8)?.try_into().ok()?),
+            })
+        };
+        let message = match (payload[1], tail.len()) {
+            (1, 12) => Self::Open(
+                PeerSpeedTestOptions {
+                    duration_ms: read_count()?,
+                    max_bytes_per_second: u32::from_be_bytes(tail[4..8].try_into().ok()?),
+                    max_bytes_per_direction: u32::from_be_bytes(tail[8..12].try_into().ok()?),
+                }
+                .validate()
+                .ok()?,
+            ),
+            (2, 8) => Self::Challenge(u64::from_be_bytes(tail.try_into().ok()?)),
+            (3, 8) => Self::Confirm(u64::from_be_bytes(tail.try_into().ok()?)),
+            (4, 0) => Self::Ready,
+            (5, len) if len == 4 + PAYLOAD_BYTES => Self::Upload(read_count()?),
+            (6, 8) => Self::UploadDone(read_report()?),
+            (7, 4) => Self::UploadReport(read_count()?),
+            (8, 0) => Self::StartDownload,
+            (9, len) if len == 4 + PAYLOAD_BYTES => Self::Download(read_count()?),
+            (10, 8) => Self::DownloadDone(read_report()?),
+            (11, 0) => Self::Complete,
+            (12, 0) => Self::Cancel,
+            _ => return None,
+        };
+        Some((key, message))
+    }
+}
+
+pub(super) fn direction(report: TrainReport, received: u32) -> PeerSpeedTestDirection {
+    let bytes = |count: u32| u64::from(count) * PAYLOAD_BYTES as u64;
+    PeerSpeedTestDirection {
+        bytes_sent: bytes(report.sent),
+        bytes_received: bytes(received),
+        duration: report.duration(),
+    }
+}

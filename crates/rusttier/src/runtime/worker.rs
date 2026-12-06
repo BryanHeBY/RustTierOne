@@ -46,6 +46,22 @@ pub(super) enum Command {
     Peers(Reply<Vec<PeerInfo>>),
     Peer(u64, Reply<Option<PeerInfo>>),
     PeerNetworkIps(Vec<u64>, Reply<BTreeMap<u64, Vec<crate::PeerNetworkIp>>>),
+    #[cfg(feature = "peer-speed-test")]
+    StartPeerSpeedTest {
+        peer_id: u64,
+        network_id: u64,
+        options: crate::PeerSpeedTestOptions,
+        reply: crate::peer_speed_test::PeerReply,
+    },
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    StartMoonSpeedTest {
+        endpoint: crate::ResolvedMoonEndpoint,
+        network_id: u64,
+        options: crate::PeerSpeedTestOptions,
+        reply: crate::peer_speed_test::MoonReply,
+    },
+    #[cfg(feature = "peer-speed-test")]
+    SetPeerSpeedTestResponder(bool, Reply<()>),
     #[cfg(feature = "peer-display-names")]
     ConfigurePeerDisplayNames(crate::PeerDisplayNameConfig, Reply<()>),
     #[cfg(feature = "peer-display-names")]
@@ -116,33 +132,69 @@ struct RuntimeState {
     multicast: MulticastSubscriptions,
     #[cfg(feature = "peer-display-names")]
     names: crate::peer_display_names::PeerNames,
+    #[cfg(feature = "peer-speed-test")]
+    speed: crate::peer_speed_test::Engine,
 }
 
-#[cfg(feature = "peer-display-names")]
-type PeerNameMessage = (NodeId, Vec<u8>);
+#[cfg(any(feature = "peer-display-names", feature = "peer-speed-test"))]
+type PrivateMessage = (NodeId, Vec<u8>);
+
+#[cfg(feature = "peer-speed-test")]
+enum SpeedMessage {
+    Peer(PrivateMessage),
+    #[cfg(feature = "moon-endpoints")]
+    Direct(crate::DirectUserMessagePath, Vec<u8>),
+}
+
+struct PrivateMessages {
+    #[cfg(feature = "peer-display-names")]
+    names: mpsc::Receiver<PrivateMessage>,
+    #[cfg(feature = "peer-speed-test")]
+    speed: mpsc::Receiver<SpeedMessage>,
+}
+
+enum WireEgress {
+    Ordinary,
+    Direct,
+}
 
 struct RuntimeHost<T> {
     ports: PortRegistry,
-    outgoing: mpsc::Sender<OutgoingPacket>,
+    outgoing: mpsc::Sender<(OutgoingPacket, WireEgress)>,
     events: broadcast::Sender<RuntimeEvent>,
     transport: Arc<T>,
     #[cfg(feature = "peer-display-names")]
-    names: mpsc::Sender<PeerNameMessage>,
+    names: mpsc::Sender<PrivateMessage>,
+    #[cfg(feature = "peer-speed-test")]
+    speed: mpsc::Sender<SpeedMessage>,
 }
 
-impl<T: WireTransport> Host for RuntimeHost<T> {
-    fn send_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()> {
+impl<T> RuntimeHost<T> {
+    fn queue_wire(&self, packet: WirePacket<'_>, egress: WireEgress) -> io::Result<()> {
         let slot = self.outgoing.try_reserve().map_err(|error| match error {
             mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
             mpsc::error::TrySendError::Closed(()) => io::ErrorKind::BrokenPipe,
         })?;
-        slot.send(OutgoingPacket {
-            socket: packet.socket,
-            remote: packet.remote,
-            ttl: packet.ttl,
-            payload: packet.payload.to_vec(),
-        });
+        slot.send((
+            OutgoingPacket {
+                socket: packet.socket,
+                remote: packet.remote,
+                ttl: packet.ttl,
+                payload: packet.payload.to_vec(),
+            },
+            egress,
+        ));
         Ok(())
+    }
+}
+
+impl<T: WireTransport> Host for RuntimeHost<T> {
+    fn send_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()> {
+        self.queue_wire(packet, WireEgress::Ordinary)
+    }
+
+    fn send_direct_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()> {
+        self.queue_wire(packet, WireEgress::Direct)
     }
 
     fn deliver_frame(&mut self, network: u64, frame: EthernetFrame<'_>) {
@@ -175,11 +227,30 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
             }
             return;
         }
+        #[cfg(feature = "peer-speed-test")]
+        if message.type_id == crate::peer_speed_test::TYPE_ID {
+            if message.payload.len() <= crate::peer_speed_test::MAX_MESSAGE {
+                let _ = self.speed.try_send(SpeedMessage::Peer((
+                    message.origin,
+                    message.payload.to_vec(),
+                )));
+            }
+            return;
+        }
         let _ = self.events.send(RuntimeEvent::UserMessage {
             origin: message.origin,
             type_id: message.type_id,
             payload: message.payload.to_vec(),
         });
+    }
+
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    fn on_direct_user_message(&mut self, message: crate::DirectUserMessage<'_>) {
+        if message.payload.len() <= crate::peer_speed_test::MAX_MESSAGE {
+            let _ = self
+                .speed
+                .try_send(SpeedMessage::Direct(message.path, message.payload.to_vec()));
+        }
     }
 
     fn on_trace(&mut self, message: &CStr) {
@@ -222,6 +293,8 @@ pub(super) async fn run(
     let (outgoing, packets) = mpsc::channel(OUTGOING_PACKET_CAPACITY);
     #[cfg(feature = "peer-display-names")]
     let (names, name_messages) = mpsc::channel(64);
+    #[cfg(feature = "peer-speed-test")]
+    let (speed, speed_messages) = mpsc::channel(64);
     let host = RuntimeHost {
         ports: ports.clone(),
         outgoing,
@@ -229,6 +302,8 @@ pub(super) async fn run(
         transport: transport.clone(),
         #[cfg(feature = "peer-display-names")]
         names,
+        #[cfg(feature = "peer-speed-test")]
+        speed,
     };
     let networks = store.remembered_networks()?;
     let moons = store.remembered_moons()?;
@@ -256,10 +331,12 @@ pub(super) async fn run(
         return Ok(());
     }
     tokio::select! {
-        result = drive(node, transport.as_ref(), requests, ports, memberships, retired_ports,
+        result = drive(node, transport.as_ref(), requests, ports, memberships, retired_ports, PrivateMessages {
             #[cfg(feature = "peer-display-names")]
-            name_messages,
-        ) => result,
+            names: name_messages,
+            #[cfg(feature = "peer-speed-test")]
+            speed: speed_messages,
+        }) => result,
         () = send_packets(transport.as_ref(), packets, events) => Ok(()),
         _ = stopped => Ok(()),
     }
@@ -267,12 +344,16 @@ pub(super) async fn run(
 
 async fn send_packets(
     transport: &impl WireTransport,
-    mut packets: mpsc::Receiver<OutgoingPacket>,
+    mut packets: mpsc::Receiver<(OutgoingPacket, WireEgress)>,
     events: broadcast::Sender<RuntimeEvent>,
 ) {
-    while let Some(packet) = packets.recv().await {
+    while let Some((packet, egress)) = packets.recv().await {
         let remote = packet.remote;
-        if let Err(error) = transport.send(packet).await {
+        let result = match egress {
+            WireEgress::Ordinary => transport.send(packet).await,
+            WireEgress::Direct => transport.send_direct(packet).await,
+        };
+        if let Err(error) = result {
             let _ = events.send(RuntimeEvent::TransmitFailed {
                 remote,
                 kind: error.kind(),
@@ -288,8 +369,12 @@ async fn drive(
     ports: PortRegistry,
     memberships: watch::Sender<BTreeSet<u64>>,
     retired_ports: Arc<Notify>,
-    #[cfg(feature = "peer-display-names")] mut name_messages: mpsc::Receiver<PeerNameMessage>,
+    private: PrivateMessages,
 ) -> Result<(), RuntimeError> {
+    #[cfg(any(feature = "peer-display-names", feature = "peer-speed-test"))]
+    let mut private = private;
+    #[cfg(not(any(feature = "peer-display-names", feature = "peer-speed-test")))]
+    let _ = private;
     let wall = unix_ms()?;
     let mut clock = CoreClock {
         wall,
@@ -311,10 +396,35 @@ async fn drive(
             );
         }
         #[cfg(feature = "peer-display-names")]
-        while let Ok((origin, message)) = name_messages.try_recv() {
+        while let Ok((origin, message)) = private.names.try_recv() {
             state.names.receive(&mut node, origin, &message)?;
         }
+        #[cfg(feature = "peer-speed-test")]
+        {
+            while let Ok(message) = private.speed.try_recv() {
+                match message {
+                    SpeedMessage::Peer((origin, payload)) => {
+                        state
+                            .speed
+                            .receive(&mut node, origin, &payload, Instant::now());
+                    }
+                    #[cfg(feature = "moon-endpoints")]
+                    SpeedMessage::Direct(path, payload) => {
+                        state
+                            .speed
+                            .receive_direct(&mut node, path, &payload, Instant::now());
+                    }
+                }
+            }
+            state.speed.tick(&mut node, Instant::now());
+        }
         let delay = Duration::from_millis(deadline.saturating_sub(now).clamp(0, 1000) as u64);
+        #[cfg(feature = "peer-speed-test")]
+        let delay = if state.speed.active() {
+            delay.min(crate::peer_speed_test::TICK)
+        } else {
+            delay
+        };
         tokio::select! {
             request = requests.recv() => {
                 let Some(request) = request else { return Ok(()) };
@@ -442,6 +552,33 @@ fn handle_command(
         }
         Command::PeerNetworkIps(peers, reply) => {
             let _ = reply.send(node.peer_network_ips(&peers).map_err(Into::into));
+        }
+        #[cfg(feature = "peer-speed-test")]
+        Command::StartPeerSpeedTest {
+            peer_id,
+            network_id,
+            options,
+            reply,
+        } => {
+            state
+                .speed
+                .start(node, peer_id, network_id, options, reply, Instant::now());
+        }
+        #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+        Command::StartMoonSpeedTest {
+            endpoint,
+            network_id,
+            options,
+            reply,
+        } => {
+            state
+                .speed
+                .start_moon(node, endpoint, network_id, options, reply, Instant::now());
+        }
+        #[cfg(feature = "peer-speed-test")]
+        Command::SetPeerSpeedTestResponder(enabled, reply) => {
+            state.speed.set_respondent(node, enabled, Instant::now());
+            let _ = reply.send(Ok(()));
         }
         Command::Join(network, reply) => {
             let result = node.join(network);

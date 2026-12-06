@@ -6920,6 +6920,7 @@ name = "rusttier"
 version = "0.1.0"
 dependencies = [
  "getifaddrs",
+ "getrandom 0.4.3",
  "ipnet",
  "libc",
  "nix 0.31.4",

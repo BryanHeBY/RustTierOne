@@ -1,6 +1,6 @@
 //! Read and sign native Moon and Planet definitions and copy Moon snapshots.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::fmt::Write;
 use std::net::SocketAddr;
@@ -215,6 +215,30 @@ pub struct Moon {
     pub extended_endpoints: BTreeMap<u64, Vec<MoonEndpoint>>,
     /// Whether the signature includes a RustTier endpoint declaration.
     pub has_endpoint_attachment: bool,
+}
+
+impl Moon {
+    /// Return the deduplicated numeric UDP and extended endpoints of each signed root.
+    pub fn endpoint_candidates(&self) -> BTreeSet<(u64, MoonEndpoint)> {
+        self.roots
+            .iter()
+            .filter_map(|root| root.node_address().map(|id| (id, root)))
+            .flat_map(|(id, root)| {
+                root.stable_endpoints
+                    .iter()
+                    .copied()
+                    .map(MoonEndpoint::udp)
+                    .chain(
+                        self.extended_endpoints
+                            .get(&id)
+                            .into_iter()
+                            .flatten()
+                            .cloned(),
+                    )
+                    .map(move |endpoint| (id, endpoint))
+            })
+            .collect()
+    }
 }
 
 /// A public root identity and its configured underlay endpoints.

@@ -84,6 +84,8 @@ class Node : public NetworkController::Sender {
 	uint64_t startMoonProbe(const ZT_RustTier_MoonEndpoint& endpoint);
 	int64_t moonProbeLatency(uint64_t packetId);
 	bool receiveMoonProbe(uint64_t packetId, const Address& root, const Path& path, bool authenticatedDirectly);
+	void reportDirectUserMessage(void* tPtr, const ZT_UserMessage& message, const Path& path);
+	bool sendMoonSpeedMessage(uint64_t world, uint64_t recipient, int64_t socket, const InetAddress& address, const void* data, unsigned int length);
 	uint64_t address() const;
 	void status(ZT_NodeStatus* status) const;
 	ZT_PeerList* peers() const;
@@ -110,6 +112,7 @@ class Node : public NetworkController::Sender {
 	{
 		return (_cb.wirePacketSendFunction(reinterpret_cast<ZT_Node*>(this), _uPtr, tPtr, localSocket, reinterpret_cast<const struct sockaddr_storage*>(&addr), data, len, ttl) == 0);
 	}
+	bool putDirectPacket(void* tPtr, int64_t socket, const InetAddress& address, const void* data, unsigned int length);
 
 	inline void putFrame(void* tPtr, uint64_t nwid, void** nuptr, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len)
 	{
@@ -321,6 +324,14 @@ class Node : public NetworkController::Sender {
 	};
 	Mutex _moonProbeLock;
 	std::unordered_map<uint64_t, MoonProbe> _moonProbes;
+	struct DirectMessageRoute {
+		uint64_t origin;
+		int64_t socket;
+		InetAddress address;
+		int64_t observed;
+	};
+	Mutex _directMessageRoutesLock;
+	std::vector<DirectMessageRoute> _directMessageRoutes;
 
 	void _destroyRuntimeComponents();
 	void _fillPeer(const SharedPtr<Peer>& peer, ZT_Peer* output) const;

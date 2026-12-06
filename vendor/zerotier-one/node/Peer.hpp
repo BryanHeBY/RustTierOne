@@ -103,7 +103,8 @@ class Peer {
 		const Packet::Verb inReVerb,
 		const bool trustEstablished,
 		const uint64_t networkId,
-		const int32_t flowId);
+		const int32_t flowId,
+		bool verifiedHelloReply = false);
 
 	/**
 	 * Check whether we have an active path to this peer via the given address
@@ -684,6 +685,7 @@ class Peer {
 		}
 		int64_t lr;				// freshness for path selection, also updated by redirect or reprobe
 		int64_t received = 0;	// last packet from this peer on this path
+		int64_t verifiedHelloReply = 0;	  // last direct HELLO reply with a valid MAC
 		SharedPtr<Path> p;
 		long priority;	 // >= 1, higher is better
 	};

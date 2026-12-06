@@ -534,7 +534,12 @@ enum ZT_Event {
 	 *
 	 * Meta-data: ZT_RemoteTrace structure
 	 */
-	ZT_EVENT_REMOTE_TRACE = 7
+	ZT_EVENT_REMOTE_TRACE = 7,
+
+	/** A key-authenticated direct user message. Meta-data is ZT_RustTier_DirectUserMessage. */
+	ZT_EVENT_RUSTTIER_DIRECT_USER_MESSAGE = 8,
+	/** Submit an exact underlay datagram. Meta-data is ZT_RustTier_DirectDatagram. */
+	ZT_EVENT_RUSTTIER_DIRECT_DATAGRAM = 9
 };
 
 /**
@@ -596,6 +601,26 @@ typedef struct {
 	 */
 	unsigned int length;
 } ZT_UserMessage;
+
+#define ZT_RUSTTIER_PEER_SPEED_TYPE_ID	   UINT64_C(0x52545350454544d1)
+#define ZT_RUSTTIER_MOON_SPEED_TYPE_ID	   UINT64_C(0x52545350454544d2)
+#define ZT_RUSTTIER_MOON_SPEED_MAX_PAYLOAD 1100
+
+/** Owned by the native call for the duration of the callback. */
+typedef struct {
+	ZT_UserMessage message;
+	int64_t socket;
+	struct sockaddr_storage address;
+} ZT_RustTier_DirectUserMessage;
+
+/** Queue an underlay datagram without relaying it. Set *accepted to 1 if queued. */
+typedef struct {
+	int64_t socket;
+	struct sockaddr_storage address;
+	const void* data;
+	unsigned int length;
+	int* accepted;
+} ZT_RustTier_DirectDatagram;
 
 /**
  * Current node status
@@ -2006,6 +2031,7 @@ typedef struct {
 	uint64_t root;
 	int64_t socket; /* -1 selects UDP; other values identify a host-managed stream. */
 	struct sockaddr_storage address;
+	uint8_t preferred; /* Prefer this path while it receives authenticated traffic. */
 } ZT_RustTier_MoonEndpoint;
 
 #define ZT_RUSTTIER_MAX_MOON_ENDPOINTS	256
@@ -2026,6 +2052,11 @@ ZT_SDK_API enum ZT_ResultCode ZT_RustTier_replaceMoonEndpoints(ZT_Node* node, co
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_probeMoonEndpoint(ZT_Node* node, const ZT_RustTier_MoonEndpoint* endpoint);
 ZT_SDK_API uint64_t ZT_RustTier_startMoonProbe(ZT_Node* node, const ZT_RustTier_MoonEndpoint* endpoint);
 ZT_SDK_API int64_t ZT_RustTier_moonProbeLatency(ZT_Node* node, uint64_t packetId);
+/** Send a Moon speed packet exactly to address and socket. Nonzero world requires
+ * the named root of a loaded Moon. Zero world requires a recent authenticated
+ * packet from the specified peer on the same path. A negative socket is allowed
+ * only for initial UDP sends to a loaded root. The host must reserve direct I/O. */
+ZT_SDK_API int ZT_RustTier_sendMoonSpeedMessage(ZT_Node* node, uint64_t world, uint64_t peer, int64_t socket, const struct sockaddr_storage* address, const void* data, unsigned int length);
 ZT_SDK_API void ZT_RustTier_refreshMoons(ZT_Node* node);
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_applyMoon(ZT_Node* node, uint64_t world, const void* data, size_t length);
 

@@ -320,6 +320,75 @@ impl NodeHandle {
             .await
     }
 
+    /// Measure application throughput in both directions over the current peer path.
+    ///
+    /// Both nodes need a current controller-signed address claim for the other on
+    /// the selected network. The native core may change routes during the test.
+    /// Dropping the returned future cancels the run.
+    #[cfg(feature = "peer-speed-test")]
+    pub async fn peer_speed_test(
+        &self,
+        peer_id: u64,
+        network_id: u64,
+        options: crate::PeerSpeedTestOptions,
+    ) -> Result<crate::PeerSpeedTestResult, crate::PeerSpeedTestError> {
+        if peer_id == self.id.as_u64() {
+            return Err(crate::PeerSpeedTestError::InvalidOptions);
+        }
+        let options = options.validate()?;
+        let (reply, result) = oneshot::channel();
+        self.commands
+            .send(Command::StartPeerSpeedTest {
+                peer_id,
+                network_id,
+                options,
+                reply,
+            })
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        result.await.map_err(|_| RuntimeError::Closed)?
+    }
+
+    /// Measure both directions on a specific physical Moon address and transport.
+    ///
+    /// The endpoint must belong to a locally installed Moon root, and both nodes
+    /// need current controller-signed address claims on `network_id`. The test
+    /// stays on its authenticated physical socket. Dropping the future cancels it.
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    pub async fn moon_speed_test(
+        &self,
+        endpoint: crate::ResolvedMoonEndpoint,
+        network_id: u64,
+        options: crate::PeerSpeedTestOptions,
+    ) -> Result<crate::MoonSpeedTestResult, crate::PeerSpeedTestError> {
+        if endpoint.root == self.id.as_u64() || endpoint.world == 0 || endpoint.address.port() == 0
+        {
+            return Err(crate::PeerSpeedTestError::InvalidOptions);
+        }
+        let options = options.validate()?;
+        let (reply, result) = oneshot::channel();
+        self.commands
+            .send(Command::StartMoonSpeedTest {
+                endpoint,
+                network_id,
+                options,
+                reply,
+            })
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        result.await.map_err(|_| RuntimeError::Closed)?
+    }
+
+    /// Enable or disable serving authorized peer speed tests on this running node.
+    ///
+    /// The responder is enabled at startup, checks shared network authorization
+    /// before sending a test train, and occupies at most one rate-limited session.
+    #[cfg(feature = "peer-speed-test")]
+    pub async fn set_peer_speed_test_responder(&self, enabled: bool) -> Result<(), RuntimeError> {
+        self.request(|reply| Command::SetPeerSpeedTestResponder(enabled, reply))
+            .await
+    }
+
     /// Apply peer aliases and set the display name this node reports on request.
     #[cfg(feature = "peer-display-names")]
     pub async fn configure_peer_display_names(
