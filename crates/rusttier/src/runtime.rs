@@ -427,7 +427,7 @@ impl NodeHandle {
         if peer_id == self.id.as_u64() {
             return Err(crate::PeerSpeedTestError::InvalidOptions);
         }
-        let options = options.validate()?;
+        let options = options.validate_measurement()?;
         self.ensure_speed_test_credentials(peer_id, network_id)
             .await?;
         let (reply, result) = oneshot::channel();
@@ -556,7 +556,7 @@ impl NodeHandle {
         {
             return Err(crate::PeerSpeedTestError::InvalidOptions);
         }
-        let options = options.validate()?;
+        let options = options.validate_measurement()?;
         self.ensure_speed_test_credentials(endpoint.root, network_id)
             .await?;
         let (reply, result) = oneshot::channel();
@@ -577,7 +577,7 @@ impl NodeHandle {
     /// Enable or disable serving authorized peer speed tests on this running node.
     ///
     /// The responder is enabled at startup, checks shared network authorization
-    /// before sending a test train, and occupies at most one rate-limited session.
+    /// before sending a test train, and occupies at most one active measurement session.
     #[cfg(feature = "peer-speed-test")]
     pub async fn set_peer_speed_test_responder(&self, enabled: bool) -> Result<(), RuntimeError> {
         self.request(|reply| Command::SetPeerSpeedTestResponder(enabled, reply))

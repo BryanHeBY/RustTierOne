@@ -118,6 +118,63 @@ async fn restores_membership_and_exposes_owned_client_status() {
     runtime.shutdown().await.unwrap();
 }
 
+#[cfg(feature = "peer-speed-test")]
+#[tokio::test]
+async fn time_only_measurements_require_network_authorization() {
+    use rusttier::{PeerMeasurementMode, PeerSpeedTestError, PeerSpeedTestOptions};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (tx, _outgoing) = mpsc::unbounded_channel();
+    let runtime = NodeRuntime::start(
+        DirectoryStateStore::open(directory.path()).unwrap(),
+        HeldEgress(tx),
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let node = runtime.handle();
+    let peer = if node.id().as_u64() == 1 { 2 } else { 1 };
+    let network = 0x123456789a000001;
+    let options = PeerSpeedTestOptions::unpaced(500);
+
+    assert!(matches!(
+        node.peer_measurement_with_progress(
+            peer,
+            network,
+            options,
+            PeerMeasurementMode::Both,
+            None
+        )
+        .await,
+        Err(PeerSpeedTestError::Unauthorized)
+    ));
+    #[cfg(feature = "moon-endpoints")]
+    {
+        let endpoint =
+            rusttier::ResolvedMoonEndpoint::udp(1, peer, "127.0.0.1:9993".parse().unwrap());
+        assert!(matches!(
+            node.moon_measurement_with_progress(
+                endpoint,
+                network,
+                options,
+                PeerMeasurementMode::Both,
+                None
+            )
+            .await,
+            Err(PeerSpeedTestError::Unauthorized)
+        ));
+        assert!(matches!(
+            node.moon_speed_test(endpoint, network, options).await,
+            Err(PeerSpeedTestError::InvalidOptions)
+        ));
+    }
+    assert!(matches!(
+        node.peer_speed_test(peer, network, options).await,
+        Err(PeerSpeedTestError::InvalidOptions)
+    ));
+    runtime.shutdown().await.unwrap();
+}
+
 fn frame() -> OwnedFrame {
     OwnedFrame {
         source: [2, 0, 0, 0, 0, 1],

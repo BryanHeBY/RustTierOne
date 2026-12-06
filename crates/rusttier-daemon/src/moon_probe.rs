@@ -109,7 +109,7 @@ impl MoonProbe {
             Option<tokio::sync::mpsc::Sender<rusttier::PeerSpeedTestProgress>>,
         ),
     ) -> Result<rusttier::MoonMeasurementResult, rusttier::PeerSpeedTestError> {
-        let limits = options.validate()?;
+        let limits = options.validate_measurement()?;
         self.with_measurement_path(
             node,
             target,

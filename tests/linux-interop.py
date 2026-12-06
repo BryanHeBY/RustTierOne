@@ -5844,30 +5844,32 @@ def test_moon_endpoints(directory, args, cleanup, nodes):
     print("Moon UDP and TCP probes, signed endpoint updates, preference fallback and recovery, and peer names passed", flush=True)
 
 
-def test_peer_speed(node, peer, network):
+def test_peer_speed(node, peer, network, *, capped=True):
+    limits = ("--max-bytes-per-second", "131072", "--max-bytes-per-direction", "65536") if capped else ()
+
     def complete():
-        result = node.command("--json", "speed-test", peer,
-                              "--duration-ms", "500", "--max-bytes-per-second", "131072",
-                              "--max-bytes-per-direction", "65536", check=False)
+        result = node.command("--json", "speed-test", peer, "--network", network,
+                              "--duration-ms", "500", *limits, check=False)
         data = json.loads(result.stdout) if result.stdout else {}
         if data.get("outcome") == "busy":
             return False
         if result.returncode != 0 or data.get("outcome") != "complete":
             raise RuntimeError(f"{node.label} peer speed test failed: {data} {result.stderr}")
-        verify_speed_measurement(node, data["report"], peer, network)
+        verify_speed_measurement(node, data["report"], peer, network, capped=capped)
         return True
 
     until("successful peer speed test", complete, seconds=8)
 
 
-def verify_speed_measurement(node, report, peer, network):
+def verify_speed_measurement(node, report, peer, network, *, capped):
     if report["peerId"] != peer or report["networkId"] != network or report["rttMs"] <= 0:
         raise RuntimeError(f"{node.label} peer speed test returned invalid identity or timing: {report}")
     for direction in ("upload", "download"):
         transfer = report[direction]
-        if not 0 < transfer["bytesReceived"] <= transfer["bytesSent"] <= 65536 or (
-            not 0 < transfer["durationMs"] <= 500 or not 0 < transfer["bitsPerSecond"] <= 131072 * 8
-        ):
+        valid_transfer = (0 < transfer["bytesReceived"] <= transfer["bytesSent"]
+                          and 0 < transfer["durationMs"] <= 500 and transfer["bitsPerSecond"] > 0)
+        within_caps = transfer["bytesSent"] <= 65536 and transfer["bitsPerSecond"] <= 131072 * 8
+        if not valid_transfer or (capped and not within_caps):
             raise RuntimeError(f"{node.label} peer speed test returned invalid {direction}: {transfer}")
 
 
@@ -5909,22 +5911,22 @@ def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address):
         result = client.command("--json", "probe-moon", world, "--root", root_id, "--endpoint", endpoint, check=False)
         return (json.loads(result.stdout) or [{}])[0].get("outcome") if result.stdout.strip() else None
 
-    def measure(endpoint, *extras):
+    def measure(endpoint, *extras, capped=True):
+        limits = ("--max-bytes-per-second", "131072", "--max-bytes-per-direction", "65536") if capped else ()
         result = client.command("--json", "speed-test-moon", world, "--root", root_id,
                                 "--endpoint", endpoint,
-                                "--duration-ms", "500", "--max-bytes-per-second", "131072",
-                                "--max-bytes-per-direction", "65536", *extras, check=False)
+                                "--duration-ms", "500", *limits, *extras, check=False)
         return result.returncode, json.loads(result.stdout) if result.stdout.strip() else {}
 
-    def assert_test(endpoint, address, *extras):
+    def assert_test(endpoint, address, *extras, capped=True):
         def complete():
-            status, data = measure(endpoint, *extras)
+            status, data = measure(endpoint, *extras, capped=capped)
             if data.get("outcome") == "busy":
                 return False
             if status != 0 or data.get("outcome") != "complete":
                 raise RuntimeError(f"exact Moon speed test failed for {endpoint}: {status} {data}")
             report = data["report"]
-            verify_speed_measurement(client, report, root_id, network)
+            verify_speed_measurement(client, report, root_id, network, capped=capped)
             if report.get("moonEndpoint") != {"moonId": world, "endpoint": endpoint, "address": address}:
                 raise RuntimeError(f"exact Moon speed test reported a different physical path: {report}")
             return True
@@ -5940,6 +5942,7 @@ def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address):
     if ":" in root_address:
         assert_test(tcp, listen)
     test_peer_speed(client, root_id, network)
+    test_peer_speed(client, root_id, network, capped=False)
     support = client.command("--json", "speed-test-support", root_id, "--network", network, check=False)
     if support.returncode or json.loads(support.stdout) != {"status": "confirmed", "moonEndpoint": True}:
         raise RuntimeError(f"RustTier responder did not confirm both test modes: {support.stdout} {support.stderr}")
@@ -5947,6 +5950,8 @@ def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address):
     assert_test(udp, f"{host}:{PORT}")
     assert_test(tcp, listen, "--network", network, "--address", listen)
     assert_test(tcp_name, listen)
+    assert_test(udp, f"{host}:{PORT}", "--network", network, capped=False)
+    assert_test(tcp, listen, "--network", network, "--address", listen, capped=False)
     status, data = measure(tcp_name, "--address", f"{unserved_host}:18443")
     if status != 1 or data.get("outcome") != "unavailable":
         raise RuntimeError(f"the explicitly pinned DNS address unexpectedly fell back: {status} {data}")

@@ -111,7 +111,7 @@ impl MoonTcpStreams {
         mode: crate::PeerMeasurementMode,
         progress: Option<tokio::sync::mpsc::Sender<crate::PeerSpeedTestProgress>>,
     ) -> Result<crate::MoonMeasurementResult, crate::PeerSpeedTestError> {
-        let options = options.validate()?;
+        let options = options.validate_measurement()?;
         let (path, _stream) = self
             .attach_diagnostic_path(target.world, target.root, target.address, tcp)
             .await
