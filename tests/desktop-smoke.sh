@@ -62,8 +62,9 @@ fi
 desktop=$!
 if [[ -n $compositor ]]; then
     for _ in {1..300}; do
-        if grep -Eq 'xdg_toplevel@[0-9]+\.set_title\("RustTierOne"\)' "$work/desktop.log" &&
-            grep -Eq 'wl_surface@[0-9]+\.attach\(wl_buffer@' "$work/desktop.log"; then
+        # Wayland debug logs use either '@' or '#' to introduce object IDs.
+        if grep -Eq 'xdg_toplevel[@#][0-9]+\.set_title\("RustTierOne"\)' "$work/desktop.log" &&
+            grep -Eq 'wl_surface[@#][0-9]+\.attach\(wl_buffer[@#]' "$work/desktop.log"; then
             printf '%s\n' 'RustTierOne presented a Wayland window'
             kill -0 "$desktop"
             exit
