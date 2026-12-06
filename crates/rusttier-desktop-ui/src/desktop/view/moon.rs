@@ -516,63 +516,66 @@ impl DesktopView {
             .flex_col()
             .gap_2()
             .children(moon.roots.iter().map(|root| {
-            let id = root.identity.split(':').next().unwrap_or(&root.identity);
-            div()
-                .child(format!("{} {id}", self.local("Root node", "根节点")))
-                .child(
-                    div()
-                        .rounded_md()
-                        .bg(theme.background)
-                        .border_1()
-                        .border_color(theme.border)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .p_2()
-                                .bg(theme.muted)
-                                .child(column(
-                                    1.,
-                                    header(self.local("Protocol / port", "协议 / 端口")),
-                                ))
-                                .child(column(1.45, header(self.local("Connectivity", "连通性"))))
-                                .child(column(1., header(self.local("Latency", "延迟"))))
-                                .child(action_column(header(self.local("Action", "操作")))),
-                        )
-                        .children(root_endpoints(moon, root).into_iter().enumerate().map(
-                            |(index, url)| {
-                                let (status, color, elapsed) =
-                                    self.moon_endpoint_summary(state, Some(id), &url, cx);
-                                let caption = endpoint_label(&url);
-                                let preferred =
-                                    moon.endpoint_preference.as_ref().is_some_and(|choice| {
-                                        choice.root == id && choice.endpoint == url
-                                    });
-                                let elapsed =
-                                    elapsed.map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms"));
-                                let choice = exact_speed_choice(
-                                    &moon.id,
-                                    id,
-                                    &url,
-                                    self.local("Root node", "根节点"),
-                                );
-                                let title = if moon.name.is_empty() {
-                                    moon.id.clone()
-                                } else {
-                                    format!("{} · {}", moon.name, moon.id)
-                                };
-                                let can_test = speed_enabled && valid_hex(id, &[10]);
-                                let style = ButtonCustomVariant::new(cx)
-                                    .color(rgb(tint).into())
-                                    .foreground(rgb(ink).into())
-                                    .hover(rgb(hover).into())
-                                    .active(rgb(active).into());
-                                let root_id = id.to_owned();
-                                let moon_id = moon.id.clone();
-                                let url_for_tooltip = url.clone();
-                                let moon = moon.clone();
+                let id = root.identity.split(':').next().unwrap_or(&root.identity);
+                div()
+                    .child(format!("{} {id}", self.local("Root node", "根节点")))
+                    .child(
+                        div()
+                            .rounded_md()
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .overflow_hidden()
+                            .child(
                                 div()
+                                    .flex()
+                                    .gap_1()
+                                    .p_2()
+                                    .bg(theme.muted)
+                                    .child(column(
+                                        1.,
+                                        header(self.local("Protocol / port", "协议 / 端口")),
+                                    ))
+                                    .child(column(
+                                        1.45,
+                                        header(self.local("Connectivity", "连通性")),
+                                    ))
+                                    .child(column(1., header(self.local("Latency", "延迟"))))
+                                    .child(action_column(header(self.local("Action", "操作")))),
+                            )
+                            .children(root_endpoints(moon, root).into_iter().enumerate().map(
+                                |(index, url)| {
+                                    let (status, color, elapsed) =
+                                        self.moon_endpoint_summary(state, Some(id), &url, cx);
+                                    let caption = endpoint_label(&url);
+                                    let preferred =
+                                        moon.endpoint_preference.as_ref().is_some_and(|choice| {
+                                            choice.root == id && choice.endpoint == url
+                                        });
+                                    let elapsed = elapsed
+                                        .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms"));
+                                    let choice = exact_speed_choice(
+                                        &moon.id,
+                                        id,
+                                        &url,
+                                        self.local("Root node", "根节点"),
+                                    );
+                                    let title = if moon.name.is_empty() {
+                                        moon.id.clone()
+                                    } else {
+                                        format!("{} · {}", moon.name, moon.id)
+                                    };
+                                    let can_test = speed_enabled && valid_hex(id, &[10]);
+                                    let style = ButtonCustomVariant::new(cx)
+                                        .color(rgb(tint).into())
+                                        .foreground(rgb(ink).into())
+                                        .hover(rgb(hover).into())
+                                        .active(rgb(active).into());
+                                    let root_id = id.to_owned();
+                                    let moon_id = moon.id.clone();
+                                    let url_for_tooltip = url.clone();
+                                    let moon = moon.clone();
+                                    div()
                                     .id(format!("moon-endpoint-{}-{id}-{index}", moon.id))
                                     .flex()
                                     .gap_1()
@@ -644,10 +647,10 @@ impl DesktopView {
                                         }))
                                         .into_any_element(),
                                     ))
-                            },
-                        )),
-                )
-        }))
+                                },
+                            )),
+                    )
+            }))
     }
 
     fn moon_endpoint_labels(&self, moon: &MoonEntry, cx: &Context<Self>) -> Div {
