@@ -187,6 +187,11 @@ int main(void)
 	assert(RT_Node_status(host.node, &status) == RT_OK);
 
 	const RT_Endpoint remote = {.family = RT_FAMILY_IPV4, .port = 9993, .address = {192, 0, 2, 1}};
+	uint64_t ticket = 0;
+	uint64_t elapsed = 0;
+	assert(RT_Node_probeMoonEndpoint(host.node, NETWORK, address, -1, &remote, NULL) == RT_ERROR_INVALID_ARGUMENT);
+	assert(RT_Node_probeMoonEndpoint(host.node, NETWORK, address, -1, &remote, &ticket) == RT_ERROR_NOT_FOUND);
+	assert(RT_Node_moonProbeResult(host.node, ticket, &elapsed) == RT_ERROR_NOT_FOUND);
 	int64_t deadline = 0;
 	assert(RT_Node_processBackgroundTasks(host.node, now, &deadline) == RT_OK);
 	assert(deadline >= now && host.sends > 0);

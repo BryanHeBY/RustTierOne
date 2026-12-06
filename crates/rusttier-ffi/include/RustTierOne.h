@@ -17,7 +17,8 @@
 extern "C" {
 #endif
 
-#define RT_ABI_VERSION UINT32_C(0x00010001)
+#define RT_ABI_VERSION UINT32_C(0x00010002)
+#define RT_FIRST_MOON_STREAM_SOCKET INT64_C(4611686018427387904)
 
 typedef struct RT_Node RT_Node;
 typedef struct RT_StatusSnapshot RT_StatusSnapshot;
@@ -288,6 +289,11 @@ RT_API RT_ResultCode RT_CALL RT_Node_setNetworkEnabled(RT_Node *node, uint64_t n
 RT_API RT_ResultCode RT_CALL RT_Node_getNetworkEnabled(RT_Node *node, uint64_t network, uint8_t *enabled);
 RT_API RT_ResultCode RT_CALL RT_Node_requestNetworkConfiguration(RT_Node *node, uint64_t network);
 RT_API RT_ResultCode RT_CALL RT_Node_installMoon(RT_Node *node, uint64_t world, RT_Bytes encoded);
+/* Use socket -1 for UDP or a host-owned stream ID at or above RT_FIRST_MOON_STREAM_SOCKET. */
+RT_API RT_ResultCode RT_CALL RT_Node_probeMoonEndpoint(RT_Node *node, uint64_t world, uint64_t root, int64_t socket,
+													   const RT_Endpoint *remote, uint64_t *ticket);
+/* Consume the authenticated round-trip time. RT_NOT_FOUND means no reply is ready. */
+RT_API RT_ResultCode RT_CALL RT_Node_moonProbeResult(RT_Node *node, uint64_t ticket, uint64_t *elapsed_ms);
 RT_API RT_ResultCode RT_CALL RT_Node_orbit(RT_Node *node, uint64_t world, uint64_t seed);
 RT_API RT_ResultCode RT_CALL RT_Node_deorbit(RT_Node *node, uint64_t world);
 RT_API RT_ResultCode RT_CALL RT_Node_multicastSubscribe(RT_Node *node, uint64_t network, const uint8_t mac[6],

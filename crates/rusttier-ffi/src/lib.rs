@@ -25,7 +25,7 @@ use types::{
     RtResult, WRONG_THREAD, error_code, sized_field,
 };
 
-const ABI_VERSION: u32 = 0x0001_0001;
+const ABI_VERSION: u32 = 0x0001_0002;
 
 #[repr(C)]
 pub struct RtNodeConfig {
@@ -421,6 +421,56 @@ unsafe extern "C" fn RT_Node_installMoon(
         call_node(node, |node| {
             node.install_moon(world, encoded.packet()?)
                 .map_err(error_code)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Node_probeMoonEndpoint(
+    node: *mut RtNode,
+    world: u64,
+    root: u64,
+    socket: i64,
+    remote: *const RtEndpoint,
+    ticket: *mut u64,
+) -> RtResult {
+    if ticket.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: The caller supplies a live node and the documented endpoint and ticket pointers.
+    unsafe {
+        call_node(node, |node| {
+            let address = remote.as_ref().ok_or(INVALID_ARGUMENT)?.socket()?;
+            let target = if socket == -1 {
+                rusttier::ResolvedMoonEndpoint::udp(world, root, address)
+            } else {
+                rusttier::ResolvedMoonEndpoint::stream(world, root, address, socket)
+                    .ok_or(INVALID_ARGUMENT)?
+            };
+            let id = node
+                .start_moon_diagnostic(target)
+                .map_err(error_code)?
+                .ok_or(NOT_FOUND)?;
+            ticket.write(id);
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RT_Node_moonProbeResult(
+    node: *mut RtNode,
+    ticket: u64,
+    elapsed_ms: *mut u64,
+) -> RtResult {
+    if elapsed_ms.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: The caller supplies a live node and a writable result pointer.
+    unsafe {
+        call_node(node, |node| {
+            elapsed_ms.write(node.moon_diagnostic_latency(ticket).ok_or(NOT_FOUND)?);
+            Ok(())
         })
     }
 }

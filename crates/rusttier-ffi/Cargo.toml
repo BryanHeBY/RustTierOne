@@ -12,4 +12,4 @@ name = "rusttierone"
 crate-type = ["cdylib"]
 
 [dependencies]
-rusttier = { path = "../rusttier", default-features = false }
+rusttier = { path = "../rusttier", default-features = false, features = ["moon-endpoints"] }

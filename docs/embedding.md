@@ -16,6 +16,8 @@ Use `NodeRuntime` with an async application that owns its sockets and storage. T
 
 ABI 1.1 adds `RT_Node_setNetworkEnabled` and `RT_Node_getNetworkEnabled`. Existing structures and function signatures are unchanged. An existing membership may be paused or reenabled, while the regular join and leave operations create and remove memberships. Use the `RT_STATE_PAUSED_NETWORKS` storage callback kind to keep paused memberships across node restarts. In asynchronous Rust use `NodeHandle::set_network_enabled` and `NodeHandle::network_memberships`. Pausing closes the active frame and IP ports. Reopening the membership requests fresh controller authorization.
 
+ABI 1.2 adds `RT_Node_probeMoonEndpoint` and `RT_Node_moonProbeResult`. Provide a trusted Moon World ID, its root ID, and one resolved physical address. Use socket `-1` for UDP. For TCP, the host opens and frames the connection and supplies a stream socket ID at or above `RT_FIRST_MOON_STREAM_SOCKET`. Keep driving the node and poll the returned ticket until the RTT is available or the host's diagnostic deadline expires. Async Rust hosts can use `NodeHandle::start_moon_diagnostic` and `NodeHandle::wait_for_moon_diagnostic`.
+
 | Target | Shared library | Release SDK architecture |
 | --- | --- | --- |
 | Linux | `librusttierone.so` | x64 and ARM64 |
