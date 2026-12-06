@@ -3,20 +3,17 @@ package org.rusttier.android
 
 import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -33,7 +30,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
@@ -51,11 +47,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -348,47 +342,18 @@ internal fun MoonDetail(
         if (endpoint == null) {
             moon.roots.forEach { root ->
                 item(key = root.id) {
-                    Column(Modifier.fillMaxWidth().background(moonDetailColor(), MaterialTheme.shapes.medium).padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(stringResource(R.string.moon_root, root.id), style = MaterialTheme.typography.titleSmall)
-                        if (root.endpoints.isEmpty()) Text(stringResource(R.string.moon_no_endpoints), color = colors.onSurfaceVariant)
-                        else OutlinedCard(Modifier.fillMaxWidth()) {
-                            EndpointTableRow(stringResource(R.string.moon_port), stringResource(R.string.moon_endpoint_status),
-                                stringResource(R.string.moon_endpoint_latency))
-                            root.endpoints.forEach { url ->
-                                HorizontalDivider()
-                                val row = MoonEndpointRow(root.id, url)
-                                val results = probe.rowsFor(row)
-                                val tone = probeTone(results, probe)
-                                val label = when (tone) {
-                                    StatusTone.Positive -> R.string.moon_verified_short
-                                    StatusTone.Warning -> if (probe?.running == true) R.string.peers_refreshing else R.string.moon_unverified_short
-                                    StatusTone.Negative -> R.string.moon_probe_unavailable
-                                    else -> R.string.moon_not_tested
-                                }
-                                val elapsed = results.filter { it.outcome == "verified" }.mapNotNull { it.elapsedMs }.minOrNull()
-                                val status = stringResource(label)
-                                val latency = elapsed?.let { stringResource(R.string.latency, it) }
-                                val details = listOfNotNull(status, latency).joinToString(", ")
-                                val description = stringResource(R.string.moon_endpoint_row_description, row.url, root.id, details)
-                                val speedDescription = stringResource(R.string.moon_endpoint_speed_description, row.url, root.id)
-                                EndpointTableRow(
-                                    "${row.protocol.uppercase()} ${row.port}", status, latency ?: "—",
-                                    tone, preferred = moon.preferred == row, description = description,
-                                    openDetails = { openEndpoint(row) },
-                                    speedAction = {
-                                        MoonSpeedButton(
-                                            onClick = { speedEndpoint = row.selectionKey },
-                                            enabled = sessionActive,
-                                            description = speedDescription,
-                                            modifier = Modifier.fillMaxWidth(),
-                                            compact = true,
-                                        )
-                                    },
-                                )
-                            }
-                        }
+                    Text(stringResource(R.string.moon_root, root.id), style = MaterialTheme.typography.titleSmall)
+                    if (root.endpoints.isEmpty()) {
+                        Text(stringResource(R.string.moon_no_endpoints), color = colors.onSurfaceVariant)
                     }
+                }
+                items(root.endpoints, key = { "${root.id}/$it" }) { url ->
+                    val row = MoonEndpointRow(root.id, url)
+                    MoonEndpointCard(
+                        row, probe.rowsFor(row), probe, moon.preferred == row, sessionActive,
+                        openDetails = { openEndpoint(row) },
+                        openSpeed = { speedEndpoint = row.selectionKey },
+                    )
                 }
             }
             item(key = "remove") {
@@ -481,67 +446,77 @@ private fun MoonSpeedPicker(
 
 @Composable
 private fun MoonSpeedButton(
-    onClick: () -> Unit, enabled: Boolean, description: String? = null,
-    modifier: Modifier = Modifier, compact: Boolean = false,
+    onClick: () -> Unit, enabled: Boolean,
 ) {
     val colors = MaterialTheme.colorScheme
-    val accessible = if (description == null) modifier else modifier.semantics { contentDescription = description }
     FilledTonalButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = accessible.heightIn(min = 48.dp),
+        modifier = Modifier.heightIn(min = 48.dp),
         colors = ButtonDefaults.filledTonalButtonColors(
             containerColor = colors.primaryContainer,
             contentColor = colors.onPrimaryContainer,
         ),
-        contentPadding = if (compact) PaddingValues(horizontal = 5.dp, vertical = 4.dp) else ButtonDefaults.ContentPadding,
     ) {
         Text(
             stringResource(R.string.peer_speed_test),
-            style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.labelLarge,
             textAlign = TextAlign.Center,
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EndpointTableRow(
-    port: String, status: String, latency: String, tone: StatusTone? = null,
-    preferred: Boolean = false, description: String? = null, openDetails: (() -> Unit)? = null,
-    speedAction: (@Composable () -> Unit)? = null,
+private fun MoonEndpointCard(
+    endpoint: MoonEndpointRow, results: List<MoonProbeRow>, probe: MoonProbeState?,
+    preferred: Boolean, speedEnabled: Boolean, openDetails: () -> Unit, openSpeed: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val style = MaterialTheme.typography.labelMedium
-    val isHeading = openDetails == null
-    val background = if (isHeading) Modifier.background(colors.surfaceContainerHigh) else Modifier
-    val detail = if (openDetails == null) Modifier else {
-        Modifier.clickable(role = Role.Button, onClick = openDetails).semantics {
-            description?.let { contentDescription = it }
-        }
-    }
-    Row(background.fillMaxWidth().padding(horizontal = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Row(detail.weight(1f).heightIn(min = if (isHeading) 0.dp else 48.dp).padding(vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(port, textAlign = TextAlign.Center, style = style,
-                    fontFamily = if (isHeading) null else FontFamily.Monospace)
+    val tone = probeTone(results, probe)
+    val status = stringResource(when (tone) {
+        StatusTone.Positive -> R.string.moon_verified_short
+        StatusTone.Warning -> if (probe?.running == true) R.string.peers_refreshing else R.string.moon_unverified_short
+        StatusTone.Negative -> R.string.moon_probe_unavailable
+        else -> R.string.moon_not_tested
+    })
+    val verified = results.filter { it.outcome == "verified" }
+    val fastest = verified.mapNotNull { row -> row.elapsedMs?.let { it to row } }.minByOrNull { it.first }?.second
+    val latency = fastest?.elapsedMs?.let { stringResource(R.string.latency, it) }
+    val resolved = (fastest ?: verified.firstOrNull())?.address?.takeUnless { endpoint.url.endsWith(it) }
+    val summary = listOfNotNull(status, latency).joinToString(", ")
+    val detailsDescription = stringResource(R.string.moon_endpoint_row_description, endpoint.url, endpoint.root, summary)
+    val speedDescription = stringResource(R.string.moon_endpoint_speed_description, endpoint.url, endpoint.root)
+    Card(Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow)) {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(endpoint.url, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.align(Alignment.CenterVertically))
+                StatusBadge("${endpoint.protocol.uppercase()} ${endpoint.port}", StatusTone.Neutral)
+            }
+            resolved?.let {
+                Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant)
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                StatusBadge(status, tone)
+                latency?.let {
+                    Text(it, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.align(Alignment.CenterVertically))
+                }
                 if (preferred) StatusBadge(stringResource(R.string.moon_selection_preferred), StatusTone.Moon)
             }
-            Box(Modifier.weight(1.45f), contentAlignment = Alignment.Center) {
-                if (tone == null) Text(status, textAlign = TextAlign.Center, style = style)
-                else StatusBadge(status, tone)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = openDetails, modifier = Modifier.semantics { contentDescription = detailsDescription }) {
+                    Text(stringResource(R.string.moon_endpoint_details))
+                }
+                TextButton(onClick = openSpeed, modifier = Modifier.semantics { contentDescription = speedDescription },
+                    enabled = speedEnabled) {
+                    Text(stringResource(R.string.peer_speed_test))
+                }
             }
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                Text(latency, Modifier.weight(1f), textAlign = TextAlign.Center, style = style)
-                if (!isHeading) Icon(painterResource(R.drawable.ic_back_networks), contentDescription = null,
-                    modifier = Modifier.size(12.dp).rotate(180f), tint = colors.onSurfaceVariant)
-            }
-        }
-        Box(Modifier.width(76.dp), contentAlignment = Alignment.Center) {
-            if (speedAction != null) speedAction()
-            else Text(stringResource(R.string.moon_endpoint_action), textAlign = TextAlign.Center, style = style)
         }
     }
 }

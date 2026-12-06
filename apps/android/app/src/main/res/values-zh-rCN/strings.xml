@@ -122,6 +122,7 @@
     <string name="moon_no_endpoints">未发布端点</string>
     <string name="moon_port">协议 / 端口</string>
     <string name="moon_endpoint_status">连通性</string>
+    <string name="moon_endpoint_details">详情</string>
     <string name="moon_endpoint_action">操作</string>
     <string name="moon_endpoint_speed_description">测速：%1$s，根节点 %2$s</string>
     <string name="moon_endpoint_row_description">%1$s，根节点 %2$s，%3$s</string>

@@ -85,7 +85,7 @@ class VpnLifecycleTest {
     }
 
     @Test
-    fun compactMoonTableHasIndependentExactSpeedActions() = runBlocking<Unit> {
+    fun compactMoonCardsHaveIndependentExactSpeedActions() = runBlocking<Unit> {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val root = "aabbccddee"
@@ -109,12 +109,13 @@ class VpnLifecycleTest {
                     }
                 }
             }
-            val header = context.getString(R.string.moon_endpoint_action)
+            val header = context.getString(R.string.moon_root, root)
             val firstLabel = context.getString(R.string.moon_endpoint_speed_description, first, root)
             val secondLabel = context.getString(R.string.moon_endpoint_speed_description, second, root)
             val rowLabel = context.getString(R.string.moon_endpoint_row_description, first, root,
                 context.getString(R.string.moon_not_tested))
             automation.waitForControl(header, clickable = false)
+            automation.waitForControl(first, clickable = false)
             val row = Rect().also { automation.waitForControl(rowLabel).getBoundsInScreen(it) }
             val firstButton = Rect().also { automation.waitForControl(firstLabel).getBoundsInScreen(it) }
             assertTrue("Speed action must be a separate rightmost control", firstButton.left >= row.right)
@@ -137,7 +138,7 @@ class VpnLifecycleTest {
         val id = "000000aabbccddee"
         val root = "aabbccddee"
         val endpoint = "tcp://moon.example.net:8443"
-        val fixture = MoonEntry(id, name = "Endpoint table fixture", waiting = false, revision = 123L,
+        val fixture = MoonEntry(id, name = "Endpoint card fixture", waiting = false, revision = 123L,
             roots = listOf(MoonRoot(root, listOf(endpoint, "udp://192.0.2.1:9993"))))
         fun publish(entries: List<MoonEntry>) {
             instrumentation.runOnMainSync {
@@ -154,17 +155,17 @@ class VpnLifecycleTest {
         val back = context.getString(R.string.back_moon)
         val endpointDescription = context.getString(R.string.moon_endpoint_row_description, endpoint, root,
             context.getString(R.string.moon_not_tested))
-        val connectivityColumn = context.getString(R.string.moon_endpoint_status)
+        val rootHeading = context.getString(R.string.moon_root, root)
         suspend fun openEndpoint(stage: String) {
-            automation.waitForControl(connectivityColumn, clickable = false)
-            automation.clickScrollableControl(endpointDescription, connectivityColumn, stage)
+            automation.waitForControl(rootHeading, clickable = false)
+            automation.clickScrollableControl(endpointDescription, rootHeading, stage)
             automation.waitForControl(endpoint, clickable = false)
         }
         try {
             automation.clickControl(peers)
             val tabBounds = Rect().also { automation.waitForControl(peers, clickable = false).getBoundsInScreen(it) }
             automation.clickControl(fixture.name)
-            automation.waitForControl(context.getString(R.string.moon_endpoint_status), clickable = false)
+            automation.waitForControl(rootHeading, clickable = false)
             automation.clickControl(context.getString(R.string.peer_speed_test))
             automation.waitForControl(context.getString(R.string.moon_speed_choose_endpoint), clickable = false)
             automation.clickControl(endpoint)
@@ -188,7 +189,7 @@ class VpnLifecycleTest {
             val detailBounds = Rect().also { automation.waitForControl(peers, clickable = false).getBoundsInScreen(it) }
             assertEquals(tabBounds, detailBounds)
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
-            automation.waitForControl(context.getString(R.string.moon_endpoint_status), clickable = false)
+            automation.waitForControl(rootHeading, clickable = false)
             automation.clickControl(back)
             automation.waitForControl(context.getString(R.string.moon_orbits), clickable = false)
             automation.clickControl(fixture.name)
@@ -196,7 +197,7 @@ class VpnLifecycleTest {
             publish(listOf(fixture.copy(revision = 124L, roots = fixture.roots.map { root ->
                 root.copy(endpoints = root.endpoints - endpoint)
             })))
-            automation.waitForControl(context.getString(R.string.moon_endpoint_status), clickable = false)
+            automation.waitForControl(rootHeading, clickable = false)
             automation.clickControl(back)
             automation.waitForControl(context.getString(R.string.moon_orbits), clickable = false)
         } finally {
