@@ -829,14 +829,13 @@ jobs:
           path: target/sdk-zip/*.zip
           compression-level: 0
           if-no-files-found: error
-      - name: Build and test Windows x64 installers
+      - name: Build English and Chinese Windows installers
+        timeout-minutes: 3
         shell: pwsh
         run: |
           $wintunRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $env:RUSTTIER_TEST_WINTUN_DLL))
           $license = Join-Path $wintunRoot 'LICENSE.txt'
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"$').Matches[0].Groups[1].Value
-          $next = [Version]::Parse($version)
-          $nextVersion = '{0}.{1}.{2}' -f $next.Major, $next.Minor, ($next.Build + 1)
           $packageArgs = @{
             WintunDll = $env:RUSTTIER_TEST_WINTUN_DLL
             WintunLicense = $license
@@ -844,12 +843,35 @@ jobs:
           }
           ./packaging/windows/build.ps1 @packageArgs -ProductVersion $version -Culture en-US
           ./packaging/windows/build.ps1 @packageArgs -ProductVersion $version -Culture zh-CN
-          ./packaging/windows/build.ps1 @packageArgs -ProductVersion $nextVersion -Culture zh-CN
+          "RUSTTIER_WINDOWS_MSI_VERSION=$version" >> $env:GITHUB_ENV
+          "RUSTTIER_WINDOWS_WINTUN_LICENSE=$license" >> $env:GITHUB_ENV
+      - name: Build the Windows MSI upgrade fixture
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $version = [Version]::Parse($env:RUSTTIER_WINDOWS_MSI_VERSION)
+          $nextVersion = '{0}.{1}.{2}' -f $version.Major, $version.Minor, ($version.Build + 1)
+          ./packaging/windows/build.ps1 -WintunDll $env:RUSTTIER_TEST_WINTUN_DLL -WintunLicense $env:RUSTTIER_WINDOWS_WINTUN_LICENSE -Binaries target/release -ProductVersion $nextVersion -Culture zh-CN
+          "RUSTTIER_WINDOWS_MSI_UPGRADE_VERSION=$nextVersion" >> $env:GITHUB_ENV
+      - name: Test Windows MSI install, upgrade and uninstall
+        id: msi-smoke
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $version = $env:RUSTTIER_WINDOWS_MSI_VERSION
+          $nextVersion = $env:RUSTTIER_WINDOWS_MSI_UPGRADE_VERSION
           ./tests/windows-msi.ps1 `
             -OriginalMsi "target/windows-package/RustTierOne-$version-x64-en-US.msi" `
             -ChineseMsi "target/windows-package/RustTierOne-$version-x64-zh-CN.msi" `
             -UpgradeMsi "target/windows-package/RustTierOne-$nextVersion-x64-zh-CN.msi"
-          "RUSTTIER_WINDOWS_MSI_VERSION=$version" >> $env:GITHUB_ENV
+      - name: Upload Windows MSI failure logs
+        if: ${{ !cancelled() && steps.msi-smoke.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusttier-one-windows-x64-msi-diagnostics
+          path: ${{ runner.temp }}/rusttier-msi-*.log
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Upload English and Chinese Windows installers
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

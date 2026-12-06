@@ -20,6 +20,7 @@ $desktopPaths = @($desktop, $commonStartup) + $shortcuts
 $original = (Resolve-Path -LiteralPath $OriginalMsi).Path
 $upgrade = (Resolve-Path -LiteralPath $UpgradeMsi).Path
 $active = $null
+$installerTimedOut = $false
 $defaultTcp = $null
 $defaultUdp = $null
 $preservedState = $null
@@ -64,13 +65,27 @@ foreach ($package in @($chinese, $upgrade)) {
     if (!($controls -match '安装|下一步')) { throw 'The Chinese MSI wizard was not localized' }
 }
 
-function Invoke-Installer([string] $operation, [string] $package, [string] $properties = '') {
-    $log = Join-Path $env:RUNNER_TEMP "rusttier-msi-$([Guid]::NewGuid().ToString('N')).log"
+function Invoke-Installer([string] $scenario, [string] $operation, [string] $package, [string] $properties = '') {
+    $log = Join-Path $env:RUNNER_TEMP "rusttier-msi-$scenario-$([Guid]::NewGuid().ToString('N')).log"
     $arguments = '{0} "{1}" /qn /norestart {2} /L*v "{3}"' -f $operation, $package, $properties, $log
-    $process = Start-Process -FilePath msiexec.exe -ArgumentList $arguments -PassThru -Wait -WindowStyle Hidden
-    if ($process.ExitCode -notin @(0, 3010)) {
-        Get-Content -LiteralPath $log -Tail 120
-        throw "MSI command $operation exited with $($process.ExitCode)"
+    $timeoutMs = 120000
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    Write-Host ("{0:o} MSI {1}: starting {2}" -f [DateTime]::UtcNow, $scenario, (Split-Path -Leaf $package))
+    $process = Start-Process -FilePath msiexec.exe -ArgumentList $arguments -PassThru -WindowStyle Hidden
+    try {
+        if (!$process.WaitForExit($timeoutMs)) {
+            $script:installerTimedOut = $true
+            # Stop only this client. The installer service may still be rolling back.
+            Stop-Process -InputObject $process -ErrorAction SilentlyContinue
+            throw "MSI $scenario timed out after $($elapsed.Elapsed.TotalSeconds.ToString('F1')) s (log: $log)"
+        }
+        Write-Host ("{0:o} MSI {1}: exit {2} after {3:F1} s" -f [DateTime]::UtcNow, $scenario, $process.ExitCode, $elapsed.Elapsed.TotalSeconds)
+        if ($process.ExitCode -notin @(0, 3010)) {
+            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 120 }
+            throw "MSI $scenario exited with $($process.ExitCode)"
+        }
+    } finally {
+        $process.Dispose()
     }
 }
 
@@ -88,7 +103,7 @@ if ((Get-Service -Name $service -ErrorAction SilentlyContinue) -or (Test-Path $s
 }
 
 try {
-    Invoke-Installer '/i' $original 'ZTHEADLESS=Yes RUSTTIERADAPTER=tap RUSTTIERSERVICEAUTO=0'
+    Invoke-Installer 'headless-install' '/i' $original 'ZTHEADLESS=Yes RUSTTIERADAPTER=tap RUSTTIERSERVICEAUTO=0'
     $active = $original
     $node = Get-RustTierNodeId
     Assert-RegisteredProduct $original
@@ -169,7 +184,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not select manual startup before upgrading' }
     & $cli service stop | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not stop the service before replacing the installer language' }
-    Invoke-Installer '/i' $chinese 'ADDLOCAL=Client,DesktopFeature'
+    Invoke-Installer 'chinese-maintenance' '/i' $chinese 'ADDLOCAL=Client,DesktopFeature'
     $active = $chinese
     Assert-RegisteredProduct $chinese
     if ((Get-Service $service).Status -ne 'Stopped' -or (Get-Service $service).StartType -ne 'Manual') {
@@ -177,7 +192,7 @@ try {
     }
     & $cli service enable | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not select automatic startup while the service was stopped' }
-    Invoke-Installer '/i' $original 'ADDLOCAL=Client,DesktopFeature'
+    Invoke-Installer 'english-maintenance' '/i' $original 'ADDLOCAL=Client,DesktopFeature'
     $active = $original
     Assert-RegisteredProduct $original
     if ((Get-Service $service).Status -ne 'Stopped' -or (Get-Service $service).StartType -ne 'Automatic') {
@@ -187,7 +202,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not start the service before the version upgrade' }
     & $cli service disable | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not select manual startup before the version upgrade' }
-    Invoke-Installer '/i' $upgrade 'ADDLOCAL=Client,DesktopFeature,DesktopShortcutFeature'
+    Invoke-Installer 'major-upgrade' '/i' $upgrade 'ADDLOCAL=Client,DesktopFeature,DesktopShortcutFeature'
     $active = $upgrade
     Assert-RegisteredProduct $upgrade
     if ((Get-RustTierNodeId) -ne $node) { throw 'The MSI upgrade changed node identity' }
@@ -202,7 +217,7 @@ try {
         throw 'The upgrade changed the previously selected TAP backend'
     }
 
-    Invoke-Installer '/x' $upgrade
+    Invoke-Installer 'upgraded-uninstall' '/x' $upgrade
     $active = $null
     if (Get-Service -Name $service -ErrorAction SilentlyContinue) { throw 'Uninstall left behind the Windows service' }
     if ((Test-Path -LiteralPath $desktopPaths) -contains $true) {
@@ -223,7 +238,7 @@ try {
     $defaultUdp.Client.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Any, 9993))
 
     # Do not pass RUSTTIERADAPTER, ZTHEADLESS or startup-policy overrides.
-    Invoke-Installer '/i' $original
+    Invoke-Installer 'default-install' '/i' $original
     $active = $original
     Assert-RegisteredProduct $original
     $null = Get-RustTierNodeId
@@ -238,18 +253,21 @@ try {
         throw 'Fresh default installation omitted the desktop UI or Wintun'
     }
 
-    Invoke-Installer '/x' $original
+    Invoke-Installer 'default-uninstall' '/x' $original
     $active = $null
     if (Get-Service -Name $service -ErrorAction SilentlyContinue) { throw 'Default install uninstall left behind the service' }
 } finally {
     try {
-        if ($active) { Invoke-Installer '/x' $active }
+        if ($active -and !$installerTimedOut) { Invoke-Installer 'cleanup-uninstall' '/x' $active }
     } finally {
         if ($defaultUdp) { $defaultUdp.Dispose() }
         if ($defaultTcp) { $defaultTcp.Stop() }
         Remove-Item Env:ZEROTIER_HOME -ErrorAction SilentlyContinue
         $fixtures = @($state, $legacy)
         if ($preservedState) { $fixtures += $preservedState }
-        Remove-Item -LiteralPath $fixtures -Recurse -Force -ErrorAction SilentlyContinue
+        # On timeout, let the disposable runner finish rollback; do not race it.
+        if (!$installerTimedOut) {
+            Remove-Item -LiteralPath $fixtures -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
