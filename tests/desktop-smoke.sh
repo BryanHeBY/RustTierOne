@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify that the shared GPUI window opens against a real local daemon.
+# Verify the desktop launcher reuses its tray process and opens a single window.
 set -euo pipefail
 
 bin=$1
@@ -58,8 +58,20 @@ else
     "$bin/rusttier-cli" -D "$work/node" join 123456789a000001
     desktop_args=(-D "$work/node")
 fi
-"$bin/rusttier-desktop-ui" "${desktop_args[@]}" --language zh-CN >"$work/desktop.log" 2>&1 &
+"$bin/rusttier-desktop-ui" "${desktop_args[@]}" --language zh-CN --tray >"$work/desktop.log" 2>&1 &
 desktop=$!
+for _ in {1..50}; do
+    if compgen -G "$work/rto-*/*.sock" >/dev/null || ! kill -0 "$desktop" 2>/dev/null; then
+        break
+    fi
+    sleep .1
+done
+if ! compgen -G "$work/rto-*/*.sock" >/dev/null; then
+    cat "$work/desktop.log" >&2
+    exit 1
+fi
+timeout 10 "$bin/rusttier-desktop-ui" "${desktop_args[@]}" --tray
+timeout 10 "$bin/rusttier-desktop-ui" "${desktop_args[@]}"
 if [[ -n $compositor ]]; then
     for _ in {1..300}; do
         # Wayland debug logs use either '@' or '#' to introduce object IDs.
@@ -78,4 +90,7 @@ elif ! timeout 35 xdotool search --sync --onlyvisible --name '^RustTierOne$'; th
     cat "$work/desktop.log" >&2
     exit 1
 fi
+timeout 10 "$bin/rusttier-desktop-ui" "${desktop_args[@]}"
+mapfile -t windows < <(xdotool search --onlyvisible --name '^RustTierOne$')
+test "${#windows[@]}" -eq 1
 kill -0 "$desktop"

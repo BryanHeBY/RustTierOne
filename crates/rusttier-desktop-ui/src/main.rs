@@ -97,17 +97,10 @@ fn main() -> std::process::ExitCode {
                 return Ok(service::operate(operation).map(|_| ())?);
             }
         }
-        #[cfg(windows)]
-        let Some(instance) = platform::windows::Instance::acquire(options.tray)? else {
+        let Some(instance) = platform::Instance::acquire(options.tray)? else {
             return Ok(());
         };
-        desktop::run(
-            state_dir,
-            language,
-            options.tray,
-            #[cfg(windows)]
-            instance,
-        )
+        desktop::run(state_dir, language, options.tray, instance)
     })();
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,

@@ -10,12 +10,18 @@ use rusttier_i18n::Language;
 use rusttier_management_client::service::{self, Operation};
 
 pub(crate) mod autostart;
+#[cfg(unix)]
+mod instance;
+#[cfg(unix)]
+pub(crate) use instance::Instance;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_access;
 #[cfg(unix)]
 pub(crate) mod migration;
 #[cfg(windows)]
 pub(crate) mod windows;
+#[cfg(windows)]
+pub(crate) use windows::Instance;
 
 pub(crate) fn service_action(operation: Operation) -> Result<(), Box<dyn Error>> {
     let result = service::operate(operation);

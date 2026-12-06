@@ -24,6 +24,8 @@ use crate::management::{self, Action, ViewUpdates};
 use crate::strings::localized;
 
 const MARK: &str = "rusttier.png";
+const DESKTOP_ID: &str = "org.rusttier.desktop";
+const APP_NAME: &str = "RustTierOne";
 const ICON: &[u8] = include_bytes!("../assets/rusttier.png");
 const NAVIGATION_ICONS: &[(&str, &[u8])] = &[
     (
@@ -78,8 +80,7 @@ struct Desktop {
     worker: SyncSender<Action>,
     state: ViewUpdates,
     tray: Option<TrayIcon>,
-    #[cfg(windows)]
-    instance: crate::platform::windows::Instance,
+    instance: crate::platform::Instance,
 }
 
 impl Global for Desktop {}
@@ -88,13 +89,14 @@ pub(super) fn run(
     state_dir: PathBuf,
     language: Language,
     tray_only: bool,
-    #[cfg(windows)] instance: crate::platform::windows::Instance,
+    instance: crate::platform::Instance,
 ) -> Result<(), Box<dyn Error>> {
     let (worker, state) = management::start(state_dir.clone())?;
     let app = gpui_kit::application().with_assets(Assets);
     app.on_reopen(show_window);
     app.run(move |cx| {
         gpui_kit::init(cx);
+        cx.set_app_identity(DESKTOP_ID, APP_NAME);
         let font = typography::initialize(cx);
         let tray = make_tray(language)
             .inspect_err(|error| eprintln!("rusttier-desktop-ui tray: {error}"))
@@ -114,19 +116,17 @@ pub(super) fn run(
             worker,
             state,
             tray,
-            #[cfg(windows)]
             instance,
         });
         if !tray_only || !has_tray {
             show_window(cx);
         }
-        if has_tray || cfg!(windows) {
+        {
             let executor = cx.background_executor().clone();
             cx.spawn(async move |cx| {
                 loop {
                     executor.timer(Duration::from_millis(120)).await;
                     cx.update(|cx| {
-                        #[cfg(windows)]
                         if cx.global::<Desktop>().instance.take_open_request() {
                             show_window(cx);
                         }
@@ -183,8 +183,9 @@ fn show_window(cx: &mut App) {
             cx,
         ))),
         window_min_size: Some(size(px(590.), px(460.))),
+        app_id: Some(DESKTOP_ID.into()),
         titlebar: Some(TitlebarOptions {
-            title: Some("RustTierOne".into()),
+            title: Some(APP_NAME.into()),
             appears_transparent: false,
             traffic_light_position: Some(point(px(12.), px(10.))),
         }),
@@ -236,10 +237,13 @@ fn make_tray(language: Language) -> Result<TrayIcon, Box<dyn Error>> {
     let rgba = image::load_from_memory_with_format(ICON, image::ImageFormat::Png)?.into_rgba8();
     let (width, height) = rgba.dimensions();
     let icon = Icon::from_rgba(rgba.into_raw(), width, height)?;
-    Ok(TrayIconBuilder::new()
+    let builder = TrayIconBuilder::new()
+        .with_id(APP_NAME)
         .with_menu(Box::new(menu))
-        .with_menu_on_left_click(cfg!(target_os = "macos"))
+        .with_menu_on_left_click(false)
         .with_icon(icon)
-        .with_tooltip("RustTierOne")
-        .build()?)
+        .with_tooltip(APP_NAME);
+    #[cfg(target_os = "linux")]
+    let builder = builder.with_title(APP_NAME);
+    Ok(builder.build()?)
 }
