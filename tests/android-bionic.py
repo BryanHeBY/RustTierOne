@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--target", default="x86_64-linux-android", choices=TARGET_SUFFIX)
     parser.add_argument("--runner", help="optional QEMU user-mode executable for the target")
     parser.add_argument("--c-sdk", type=Path, help="staged or unpacked C SDK to test with the same runtime")
+    parser.add_argument("--sdk-host", type=Path, help="build output of the ARM64 JNI loading example")
     args = parser.parse_args()
     runtime = args.runtime.resolve()
     suffix = TARGET_SUFFIX[args.target]
@@ -67,14 +68,24 @@ def main():
             linker_env = "CARGO_TARGET_" + args.target.upper().replace("-", "_") + "_LINKER"
             if not env.get(linker_env):
                 parser.error(f"{linker_env} is required to link the C SDK test")
-            c_test = Path(work) / "c-abi"
-            subprocess.run([
-                *shlex.split(env[linker_env]), "-std=c17", "-Wall", "-Wextra", "-Werror", "-pthread",
-                "-I", str(sdk / "include"), str(ROOT / "tests/c-abi.c"),
-                "-L", str(sdk_libraries), "-lrusttierone", "-o", str(c_test),
-            ], cwd=ROOT, check=True)
+            for name in ("c-abi", "c-runtime"):
+                c_test = Path(work) / name
+                subprocess.run([
+                    *shlex.split(env[linker_env]), "-std=c17", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    "-I", str(sdk / "include"), str(ROOT / "tests" / f"{name}.c"),
+                    "-L", str(sdk_libraries), "-lrusttierone", "-o", str(c_test),
+                ], cwd=ROOT, check=True)
+                tests.append((c_test, []))
             library_path += os.pathsep + str(sdk_libraries)
-            tests.append((c_test, []))
+        if args.sdk_host:
+            linker_env = "CARGO_TARGET_" + args.target.upper().replace("-", "_") + "_LINKER"
+            loader = Path(work) / "android-sdk-loader"
+            subprocess.run([
+                *shlex.split(env[linker_env]), "-std=c17", "-Wall", "-Wextra", "-Werror",
+                str(ROOT / "tests/android-sdk-loader.c"), "-ldl", "-o", str(loader),
+            ], cwd=ROOT, check=True)
+            library_path += os.pathsep + str(args.sdk_host.resolve() / "jniLibs/arm64-v8a")
+            tests.append((loader, []))
         # Bionic's 32-bit pthread mutex ABI requires process IDs below 65536.
         for executable, test_args in tests:
             status = subprocess.call([

@@ -10,15 +10,15 @@ All jobs treat Clippy warnings as errors for their platform's Rust targets. Wind
 
 ## Native formatting and static analysis
 
-On Linux with GCC development headers and LLVM 18, run the same check as the native CI job.
+On Linux with GCC development headers and LLVM 20, run the same check as the native CI job.
 
 ```sh
 python3 tests/check-native.py
 ```
 
-Use `--format-only` or `--lint-only` to run one check, and `--fix-format` to apply formatting. The script prefers the versioned LLVM 18 executable names. Set `CLANG_FORMAT`, `CLANG_TIDY`, `CLANG`, or `CLANGXX` to use a tool from a different installation.
+Use `--format-only` or `--lint-only` to run one check, and `--fix-format` to apply formatting. The script prefers the versioned LLVM 20 executable names. Set `CLANG_FORMAT`, `CLANG_TIDY`, `CLANG`, or `CLANGXX` to use a tool from a different installation.
 
-Clang-format checks the project's C/C++ sources in `crates/` and `tests/`. In the ZeroTier snapshot it checks added or changed lines against the original import and uses the upstream style. The formatting check needs a Git clone with the vendor import commit in its history. Third-party code under `vendor/zerotier-one/ext/` retains its own formatting.
+Clang-format checks the project's C/C++ sources in `crates/`, `examples/`, `packaging/` and `tests/`. In the ZeroTier snapshot it checks added or changed lines against the original import and uses the upstream style. The formatting check needs a Git clone with the vendor import commit in its history. Third-party code under `vendor/zerotier-one/ext/` retains its own formatting.
 
 Clang-tidy analyzes the C and C++ translation units compiled by the Linux `core` target, the C header used by bindgen, and the native test fixtures. Compiler errors and new diagnostics from the enabled checks fail CI. Existing vendored diagnostics are printed and matched using the filename, check, and nearby source in [the native diagnostic baseline](../tests/native-lint-baseline.json).
 

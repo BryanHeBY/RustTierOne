@@ -18,6 +18,18 @@ ABI 1.1 adds `RT_Node_setNetworkEnabled` and `RT_Node_getNetworkEnabled`. Existi
 
 ABI 1.2 adds `RT_Node_probeMoonEndpoint` and `RT_Node_moonProbeResult`. Provide a trusted Moon World ID, its root ID, and one resolved physical address. Use socket `-1` for UDP. For TCP, the host opens and frames the connection and supplies a stream socket ID at or above `RT_FIRST_MOON_STREAM_SOCKET`. Keep driving the node and poll the returned ticket until the RTT is available or the host's diagnostic deadline expires. Async Rust hosts can use `NodeHandle::start_moon_diagnostic` and `NodeHandle::wait_for_moon_diagnostic`.
 
+### Android ARM64 C runtime
+
+ABI 1.3 adds the IP runtime on Android and Linux. It uses the same `RustTierOne.h` and `librusttierone.so` as the synchronous node. An Android host can link its own JNI library against the SDK ZIP. Use the matching header and library, check `RT_abiVersion()`, and ship both JNI libraries under `jniLibs/arm64-v8a/`. The [independent JNI example](../examples/android-sdk-host/README.md) links at Android API 24 and checks 16 KiB ELF alignment and dynamic dependencies.
+
+1. Call `RT_Runtime_new` with an absolute application-private state directory such as a directory under Android's `noBackupFilesDir`. Reuse it across starts. The SDK locks it while the node is running and restores identity, memberships, pauses and Moon orbits. Keep the state directory private, and keep its layout under SDK control during updates.
+2. Protect a UDP socket with `VpnService.protect`, bind it to the selected physical network and hand the bound descriptor to `RT_Runtime_updateUdp`. The SDK owns a duplicate. Use an increasing generation for each replacement, including address and route changes on the same Android network. A stale update is rejected. Use an offline generation when the host loses its underlay.
+3. Join or resume a network and open one IP port for it. Read `RT_IpPort_configuration` for locally sequenced snapshots and the controller revision. Apply accepted addresses, routes, DNS and MTU through the host and pass the accepted neighbor addresses to the IP port. The host still chooses the network and gateway for each outgoing packet.
+4. Submit a complete IP packet through `RT_IpPort_enqueue`. Treat queue saturation as backpressure and keep reading the TUN. When a control worker needs the local send result, use the bounded `RT_IpPort_send`. For receive, drain `RT_IpPort_tryReceive`, retain the returned handle while waiting for the writer and recheck `RT_IpPacket_isDeliverable` before each nonblocking TUN write. Free the packet after sending or dropping it.
+5. Request port closure and wait with `RT_IpPort_waitClosed` before reopening a port for the same network. A wait can time out without consuming its terminal result. Pause keeps the membership, while leave removes it. Finish node shutdown through `RT_Runtime_requestStop` and `RT_Runtime_waitStopped` before opening the same state directory again.
+
+Use `RT_Runtime_diagnostics` for safe diagnostic output. The runtime's network snapshot is an interactive view and may contain controller login fields. Use `RT_inspectMoon` to read a file's ID before the host confirms trust, then `RT_Runtime_configureMoon` to import it or orbit a seed. `RT_Runtime_moons` returns a versioned JSON list, including pending orbits and root endpoints. For endpoint diagnostics, resolve hostnames on the selected physical network and pass a resolved address to `RT_Runtime_probeMoonEndpoint`. For TCP, the host passes an already connected protected socket. The SDK handles framing and confirms the expected root's authenticated reply.
+
 | Target | Shared library | Release SDK architecture |
 | --- | --- | --- |
 | Linux | `librusttierone.so` | x64 and ARM64 |

@@ -511,12 +511,16 @@ jobs:
           cargo build --locked --release -p rusttier-ffi --target "$RUST_TARGET"
           python3 packaging/sdk/stage.py android "target/$RUST_TARGET/release" target/c-sdk
           sdk=target/c-sdk
+          sdk_host=()
           if [[ "$RUST_TARGET" == aarch64-linux-android ]]; then
+            python3 tests/android-elf.py target/c-sdk/lib/librusttierone.so
             python3 packaging/release.py sdk android-arm64-v8a "$sdk" target/sdk-zip
             sdk=target/extracted-sdk
             python3 packaging/release.py unpack-sdk android-arm64-v8a target/sdk-zip "$sdk"
+            sh examples/android-sdk-host/build.sh "$sdk" target/android-sdk-host
+            sdk_host=(--sdk-host target/android-sdk-host)
           fi
-          args=("$runtime" --target "$RUST_TARGET" --c-sdk "$sdk")
+          args=("$runtime" --target "$RUST_TARGET" --c-sdk "$sdk" "${sdk_host[@]}")
           if [[ -n "$QEMU" ]]; then
             args+=(--runner "$QEMU")
           fi
@@ -544,6 +548,10 @@ jobs:
           if grep -Eq '(^|/)(librusttier_android|librusttierone)\.so$' <<< "$libraries"; then
             echo 'The APK contains an unexpected RustTier library' >&2
             exit 1
+          fi
+          if [[ "$APP_ABI" == arm64-v8a ]]; then
+            python3 tests/android-elf.py apps/android/app/build/rusttier/jniLibs/arm64-v8a/libRustTierOneJNI.so
+            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 apps/android/app/build/outputs/apk/debug/app-debug.apk
           fi
       - name: Verify VPN lifecycle on the emulator
         if: matrix.arch == 'x86_64'

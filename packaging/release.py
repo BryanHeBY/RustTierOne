@@ -66,6 +66,7 @@ def manifest(target, files):
     }
     if target.startswith("android-"):
         metadata["minimum_android_api"] = 24
+        metadata["elf_load_alignment_bytes"] = 16384
     return metadata
 
 

@@ -52,7 +52,7 @@ def check_format(fix):
     formatter = tool("CLANG_FORMAT", "clang-format")
     flags = ["-i"] if fix else ["--dry-run", "--Werror"]
     owned = tracked_paths(
-        "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "crates", "packaging", "tests",
+        "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "crates", "examples", "packaging", "tests",
     )
     success = True
     for path in sorted(set(owned)):
@@ -101,6 +101,7 @@ def compilation_database():
     for path, language, flags in [
         ("crates/rusttier-sys/wrapper.h", "c", ["-std=c17", "-I", str(core / "include")]),
         ("tests/c-abi.c", "c", ["-std=c17", "-pthread", "-I", str(ROOT / "crates/rusttier-ffi/include")]),
+        ("tests/c-runtime.c", "c", ["-std=c17", "-pthread", "-I", str(ROOT / "crates/rusttier-ffi/include")]),
         ("tests/sso-controller.cpp", "c++", ["-std=c++17", "-I", str(core), "-isystem", str(core / "ext")]),
     ]:
         compiler = tool("CLANG", "clang") if language == "c" else tool("CLANGXX", "clang++")
