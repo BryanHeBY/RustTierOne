@@ -1679,9 +1679,7 @@ void Network::visitPeerIps(const Peer& peer, void* user, ZT_RustTier_PeerIpFunct
 	Mutex::Lock lock(_lock);
 	auto* member = _memberships.get(peer.address());
 	if (_permitsFrames() && member && member->isAllowedOnNetwork(*_config, peer.identity())) {
-		member->visitOwnedIps(*_config, [&](const InetAddress& address) {
-			visitor(user, peer.address().toInt(), _id, &address);
-		});
+		member->visitOwnedIps(*_config, [&](const InetAddress& address) { visitor(user, peer.address().toInt(), _id, &address); });
 	}
 }
 
