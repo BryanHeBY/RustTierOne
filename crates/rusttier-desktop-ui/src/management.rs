@@ -16,8 +16,8 @@ use rusttier_management_client::ManagementClient;
 use rusttier_management_client::moon_probe::{MoonPreference, MoonProbeRequest, MoonProbeResult};
 use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 use rusttier_management_client::peer_speed_test::{
-    MoonSpeedTestRequest, PeerSpeedTestPhase, PeerSpeedTestProgress, PeerSpeedTestReply,
-    PeerSpeedTestRequest, PeerSpeedTestSupport,
+    MoonSpeedTestRequest, PeerMeasurementMode, PeerMeasurementReply, PeerSpeedTestPhase,
+    PeerSpeedTestProgress, PeerSpeedTestRequest, PeerSpeedTestSupport,
 };
 use rusttier_management_client::probe::{ProbeResult, ProbeTarget};
 use rusttier_management_client::service::{self, Operation, Status as ServiceStatus};
@@ -178,7 +178,7 @@ pub(crate) enum MoonProbeState {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PeerSpeedTestState {
     Running,
-    Complete(Result<PeerSpeedTestReply, String>),
+    Complete(Result<PeerMeasurementReply, String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -843,7 +843,12 @@ fn start_speed_test(
                             match &destination {
                                 SpeedTestDestination::Peer(peer) => {
                                     client
-                                        .peer_speed_test_with_progress(peer, &options, on_progress)
+                                        .peer_measurement_with_progress(
+                                            peer,
+                                            &options,
+                                            PeerMeasurementMode::Both,
+                                            on_progress,
+                                        )
                                         .await
                                 }
                                 SpeedTestDestination::Moon {
@@ -852,7 +857,7 @@ fn start_speed_test(
                                     endpoint,
                                 } => {
                                     client
-                                        .moon_speed_test_with_progress(
+                                        .moon_measurement_with_progress(
                                             world,
                                             &MoonSpeedTestRequest {
                                                 root: root.clone(),
@@ -860,6 +865,7 @@ fn start_speed_test(
                                                 address: None,
                                                 options,
                                             },
+                                            PeerMeasurementMode::Both,
                                             on_progress,
                                         )
                                         .await
@@ -1489,12 +1495,12 @@ mod live_desktop_tests {
         }));
         update_speed_run(&published, 41, |_| panic!("stale update"));
         update_speed_run(&published, 42, |run| {
-            run.state = PeerSpeedTestState::Complete(Ok(PeerSpeedTestReply::Cancelled));
+            run.state = PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Cancelled));
         });
         update_speed_run(&published, 42, |_| panic!("late progress"));
         assert!(matches!(
             published.borrow().speed_test.as_ref().unwrap().state,
-            PeerSpeedTestState::Complete(Ok(PeerSpeedTestReply::Cancelled))
+            PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Cancelled))
         ));
     }
 

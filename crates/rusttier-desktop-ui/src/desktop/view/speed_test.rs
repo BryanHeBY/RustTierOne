@@ -6,7 +6,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_management_client::peer_speed_test::{
-    PeerSpeedTestPhase, PeerSpeedTestReply, PeerSpeedTestRequest, PeerSpeedTestSupport,
+    PeerMeasurementReply, PeerSpeedTestPhase, PeerSpeedTestRequest, PeerSpeedTestSupport,
     PeerSpeedTestTransfer,
 };
 
@@ -29,6 +29,7 @@ struct Selection {
     endpoint: Option<usize>,
 }
 
+#[derive(Clone)]
 pub(super) struct SpeedTestChoice {
     pub(super) destination: SpeedTestDestination,
     pub(super) label: String,
@@ -41,11 +42,6 @@ impl DesktopView {
             peer: peer.to_owned(),
             network: None,
         })
-    }
-
-    pub(super) fn supports_speed_test(&self, peer: &str, exact: bool) -> bool {
-        self.speed_support_state(peer)
-            .is_some_and(|state| state.supports(exact))
     }
 
     pub(super) fn check_speed_support(
@@ -120,7 +116,7 @@ impl DesktopView {
     }
 
     pub(super) fn open_speed_test(
-        &self,
+        &mut self,
         title: String,
         choices: Vec<SpeedTestChoice>,
         window: &mut Window,
@@ -157,6 +153,9 @@ impl DesktopView {
             seconds: DURATIONS[0],
             endpoint: (choices.len() == 1).then_some(0),
         });
+        if moon && choices.len() == 1 {
+            self.check_speed_targets(vec![choices[0].destination.support_target(None)], false, cx);
+        }
         let view = cx.weak_entity();
         window.open_dialog(cx, move |dialog, _, cx| {
             let Some(view) = view.upgrade() else {
@@ -190,7 +189,7 @@ impl DesktopView {
                 let duration_ms = run.map_or(current.seconds * 1000, |run| run.duration_ms);
                 let active = matches!(status, Some(PeerSpeedTestState::Running));
                 let report = match status {
-                    Some(PeerSpeedTestState::Complete(Ok(PeerSpeedTestReply::Complete {
+                    Some(PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Complete {
                         report,
                     }))) => Some(report),
                     _ => None,
@@ -204,7 +203,7 @@ impl DesktopView {
                 };
                 let target = target.cloned();
                 dialog
-                    .title(view.local("Deep speed test", "深度测速"))
+                    .title(view.local("Speed test", "测速"))
                     .child(
                         div()
                             .text_sm()
@@ -425,7 +424,9 @@ impl DesktopView {
                             ))
                             .child(latency_metric(
                                 view.local("Jitter", "抖动"),
-                                trace.jitter_ms,
+                                report
+                                    .and_then(|report| report.jitter_ms)
+                                    .or(trace.jitter_ms),
                             ))
                             .child(latency_metric(
                                 view.local("Latest loaded RTT", "最近一次负载延迟"),
@@ -440,13 +441,13 @@ impl DesktopView {
                                 view,
                                 GaugeReading {
                                     title: view.local("Download", "下载"),
-                                    transfer: report.map(|r| &r.download),
+                                    transfer: report.and_then(|r| r.download.as_ref()),
                                     sample: trace.download.back(),
                                     progress: direction_progress(
                                         trace,
                                         PeerSpeedTestPhase::Download,
                                         duration_ms,
-                                        report.is_some(),
+                                        report.is_some_and(|r| r.download.is_some()),
                                     ),
                                     color: theme.success,
                                 },
@@ -456,13 +457,13 @@ impl DesktopView {
                                 view,
                                 GaugeReading {
                                     title: view.local("Upload", "上传"),
-                                    transfer: report.map(|r| &r.upload),
+                                    transfer: report.and_then(|r| r.upload.as_ref()),
                                     sample: trace.upload.back(),
                                     progress: direction_progress(
                                         trace,
                                         PeerSpeedTestPhase::Upload,
                                         duration_ms,
-                                        report.is_some(),
+                                        report.is_some_and(|r| r.upload.is_some()),
                                     ),
                                     color: theme.info,
                                 },
@@ -501,7 +502,7 @@ impl DesktopView {
                         Button::new("run-peer-speed-test")
                             .primary()
                             .icon(Icon::default().path("icons/gauge.svg"))
-                            .label(view.local("Start deep speed test", "开始深度测速"))
+                            .label(view.local("Start speed test", "开始测速"))
                             .disabled(busy || !supported)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 if let Some(target) = &target {
@@ -522,16 +523,28 @@ fn test_message(
     status: Option<&PeerSpeedTestState>,
     busy: bool,
 ) -> Option<String> {
-    use PeerSpeedTestReply as Reply;
+    use PeerMeasurementReply as Reply;
     let text = match status {
         None if busy => view.local("Another speed test is running…", "另一项测速正在运行…"),
         None | Some(PeerSpeedTestState::Complete(Ok(Reply::Complete { .. }))) => return None,
         Some(PeerSpeedTestState::Running) => return None,
+        Some(PeerSpeedTestState::Complete(Err(error)))
+            if error.contains("the local service does not support client-controlled measurement") =>
+        {
+            view.local(
+                "Update the local RustTierOne service to use this speed test.",
+                "请升级本机 RustTierOne 服务以使用此测速功能。",
+            )
+        }
         Some(PeerSpeedTestState::Complete(Err(error))) => return Some(error.clone()),
         Some(PeerSpeedTestState::Complete(Ok(reply))) => match reply {
             Reply::SharedNetworkRequired | Reply::Unauthorized => view.local(
                 "A shared authorized network is required.",
                 "测速需要双方已获授权的共享网络。",
+            ),
+            Reply::MeasurementUnconfirmed => view.local(
+                "Could not confirm that the peer supports independent measurements. Update the peer or retry.",
+                "未能确认对端支持独立测速。请升级对端或重试。",
             ),
             Reply::Unavailable => view.local(
                 "The peer's speed test responder is unavailable.",

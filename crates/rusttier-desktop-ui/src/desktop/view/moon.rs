@@ -22,9 +22,7 @@ use super::{
     speed_test::{SpeedTestChoice, authorized_for_speed_test},
     status_badge,
 };
-use crate::management::{
-    Action, MoonEntry, MoonProbeState, SpeedSupportState, SpeedTestDestination,
-};
+use crate::management::{Action, MoonEntry, MoonProbeState, SpeedTestDestination};
 use crate::strings::localized;
 
 pub(super) struct MoonForm {
@@ -111,6 +109,32 @@ fn moon_speed_roots(moon: &MoonEntry) -> Vec<String> {
             (valid_hex(id, &[10]) && !root_endpoints(moon, root).is_empty()).then(|| id.to_owned())
         })
         .collect()
+}
+
+fn exact_speed_choice(
+    world: &str,
+    root: &str,
+    endpoint: &str,
+    root_label: &str,
+) -> SpeedTestChoice {
+    SpeedTestChoice {
+        destination: SpeedTestDestination::Moon {
+            world: world.to_owned(),
+            root: root.to_owned(),
+            endpoint: endpoint.to_owned(),
+        },
+        label: endpoint.to_owned(),
+        detail: format!("{root_label} {root}"),
+    }
+}
+
+// Keep the lavender action distinct from reachability badges and chart series.
+fn moon_speed_colors(dark: bool) -> (u32, [u32; 3]) {
+    if dark {
+        (0xEFDEFF, [0x49365F, 0x594272, 0x664E81])
+    } else {
+        (0x493060, [0xEDE0FA, 0xE3D2F4, 0xDCC7EF])
+    }
 }
 
 fn endpoint_label(endpoint: &str) -> String {
@@ -233,8 +257,7 @@ impl DesktopView {
         let theme = cx.theme();
         let id = moon.id.clone();
         let expanded = self.moon.expanded.as_ref() == Some(&id);
-        let speed_roots = moon_speed_roots(moon);
-        let expand_roots = speed_roots.clone();
+        let expand_roots = moon_speed_roots(moon);
         let title = if moon.name.is_empty() {
             id.clone()
         } else {
@@ -282,7 +305,11 @@ impl DesktopView {
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.moon.expanded = (!expanded).then(|| id.clone());
                                         if !expanded {
-                                            view.check_speed_support(expand_roots.clone(), false, cx);
+                                            view.check_speed_support(
+                                                expand_roots.clone(),
+                                                false,
+                                                cx,
+                                            );
                                         }
                                         cx.notify();
                                     })),
@@ -319,66 +346,32 @@ impl DesktopView {
                         })
                         .when_some(moon.timestamp, |detail, revision| {
                             let world = moon.id.clone();
-                            let choice = moon.clone();
-                            let check_choice = moon.clone();
                             let has_endpoints = moon
                                 .roots
                                 .iter()
                                 .any(|root| !root_endpoints(moon, root).is_empty());
-                            let speed_enabled = self.snapshot().is_some_and(|snapshot| {
-                                snapshot.moon_speed_test
-                                    && snapshot.networks.iter().any(authorized_for_speed_test)
-                            });
-                            let unconfirmed: Vec<_> = speed_roots.iter().filter(|root| !self.supports_speed_test(root, true)).cloned().collect();
-                            let speed_available = speed_enabled && unconfirmed.len() < speed_roots.len();
-                            let checking = unconfirmed.iter().any(|root| matches!(self.speed_support_state(root), Some(SpeedSupportState::Checking(_))));
                             detail.child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .child(
-                                        Button::new(format!("probe-moon-{world}"))
-                                            .small()
-                                            .outline()
-                                            .label(self.local("Check connectivity", "探测连通性"))
-                                            .disabled(
-                                                !has_endpoints
-                                                    || self.data.peers_refreshing
-                                                    || self.data.probing_moons(),
-                                            )
-                                            .on_click(cx.listener(move |view, _, _, cx| {
-                                                view.send(
-                                                    Action::ProbeMoon(
-                                                        world.clone(),
-                                                        revision,
-                                                        MoonProbeRequest::default(),
-                                                    ),
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(format!("speed-moon-{}", moon.id))
-                                            .small()
-                                            .primary()
-                                            .icon(Icon::default().path("icons/gauge.svg"))
-                                            .label(self.local("Deep speed test", "深度测速"))
-                                            .disabled(!has_endpoints || !speed_available)
-                                            .on_click(cx.listener(move |view, _, window, cx| {
-                                                view.open_moon_speed_picker(&choice, window, cx);
-                                            })),
-                                    )
-                                    .when(speed_enabled && !unconfirmed.is_empty(), |row| {
-                                        row.child(Button::new(format!("check-moon-speed-{}", moon.id))
-                                            .small().outline()
-                                            .label(if checking { self.local("Checking support…", "正在确认支持…") } else { self.local("Check support", "检查支持情况") })
-                                            .disabled(checking)
-                                            .tooltip(self.local("Check which Moon roots support exact endpoint speed tests", "确认哪些 Moon 根节点支持指定端点测速"))
-                                            .on_click(cx.listener(move |view, _, window, cx| {
-                                                view.open_moon_speed_picker(&check_choice, window, cx);
-                                            })))
-                                    }),
+                                div().flex().flex_wrap().gap_2().child(
+                                    Button::new(format!("probe-moon-{world}"))
+                                        .small()
+                                        .outline()
+                                        .label(self.local("Check connectivity", "探测连通性"))
+                                        .disabled(
+                                            !has_endpoints
+                                                || self.data.peers_refreshing
+                                                || self.data.probing_moons(),
+                                        )
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.send(
+                                                Action::ProbeMoon(
+                                                    world.clone(),
+                                                    revision,
+                                                    MoonProbeRequest::default(),
+                                                ),
+                                                cx,
+                                            );
+                                        })),
+                                ),
                             )
                         })
                         .when(moon.endpoint_preference_supported, |detail| {
@@ -440,39 +433,6 @@ impl DesktopView {
             })
     }
 
-    fn open_moon_speed_picker(
-        &self,
-        moon: &MoonEntry,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let root_label = self.local("Root node", "根节点");
-        let entries: Vec<_> = moon
-            .roots
-            .iter()
-            .flat_map(|root| {
-                let id = root.identity.split(':').next().unwrap_or(&root.identity);
-                root_endpoints(moon, root)
-                    .into_iter()
-                    .map(move |endpoint| SpeedTestChoice {
-                        destination: SpeedTestDestination::Moon {
-                            world: moon.id.clone(),
-                            root: id.to_owned(),
-                            endpoint: endpoint.clone(),
-                        },
-                        label: endpoint,
-                        detail: format!("{root_label} {id}"),
-                    })
-            })
-            .collect();
-        let title = if moon.name.is_empty() {
-            moon.id.clone()
-        } else {
-            format!("{} · {}", moon.name, moon.id)
-        };
-        self.open_speed_test(title, entries, window, cx);
-    }
-
     fn moon_probe_state(&self, moon: &MoonEntry) -> Option<&MoonProbeState> {
         self.data
             .moon_probes
@@ -527,6 +487,24 @@ impl DesktopView {
                 .min_w_0()
                 .child(content)
         };
+        let action_column = |content: AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .w(px(match self.language {
+                    Language::English => 96.,
+                    Language::SimplifiedChinese => 66.,
+                }))
+                .flex_shrink_0()
+                .child(content)
+        };
+        let speed_enabled = !moon.waiting
+            && moon.timestamp.is_some()
+            && self.snapshot().is_some_and(|snapshot| {
+                snapshot.moon_speed_test && snapshot.networks.iter().any(authorized_for_speed_test)
+            });
+        let (ink, [tint, hover, active]) = moon_speed_colors(theme.is_dark());
         let header = |text: &'static str| {
             div()
                 .text_color(theme.muted_foreground)
@@ -562,7 +540,8 @@ impl DesktopView {
                                         1.45,
                                         header(self.local("Connectivity", "连通性")),
                                     ))
-                                    .child(column(1., header(self.local("Latency", "延迟")))),
+                                    .child(column(1., header(self.local("Latency", "延迟"))))
+                                    .child(action_column(header(self.local("Action", "操作")))),
                             )
                             .children(root_endpoints(moon, root).into_iter().enumerate().map(
                                 |(index, url)| {
@@ -575,7 +554,26 @@ impl DesktopView {
                                         });
                                     let elapsed = elapsed
                                         .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms"));
+                                    let choice = exact_speed_choice(
+                                        &moon.id,
+                                        id,
+                                        &url,
+                                        self.local("Root node", "根节点"),
+                                    );
+                                    let title = if moon.name.is_empty() {
+                                        moon.id.clone()
+                                    } else {
+                                        format!("{} · {}", moon.name, moon.id)
+                                    };
+                                    let can_test = speed_enabled && valid_hex(id, &[10]);
+                                    let style = ButtonCustomVariant::new(cx)
+                                        .color(rgb(tint).into())
+                                        .foreground(rgb(ink).into())
+                                        .hover(rgb(hover).into())
+                                        .active(rgb(active).into());
                                     let root_id = id.to_owned();
+                                    let moon_id = moon.id.clone();
+                                    let url_for_tooltip = url.clone();
                                     let moon = moon.clone();
                                     div()
                                         .id(format!("moon-endpoint-{}-{id}-{index}", moon.id))
@@ -616,21 +614,27 @@ impl DesktopView {
                                                 .into_any_element(),
                                         ))
                                         .child(column(1., div().child(elapsed).into_any_element()))
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .right_2()
-                                                .top_0()
-                                                .bottom_0()
-                                                .flex()
-                                                .items_center()
-                                                .text_color(theme.muted_foreground)
-                                                .child(
-                                                    Icon::default()
-                                                        .path("icons/chevron-right.svg")
-                                                        .xsmall(),
-                                                ),
-                                        )
+                                        .child(action_column(
+                                            Button::new(format!(
+                                                "moon-speed-row-{}-{id}-{index}",
+                                                moon_id
+                                            ))
+                                            .small()
+                                            .custom(style)
+                                            .label(self.local("Speed test", "测速"))
+                                            .tooltip(url_for_tooltip)
+                                            .disabled(!can_test)
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                cx.stop_propagation();
+                                                view.open_speed_test(
+                                                    title.clone(),
+                                                    vec![choice.clone()],
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .into_any_element(),
+                                        ))
                                 },
                             )),
                     )
@@ -1101,7 +1105,50 @@ impl DesktopView {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_world, valid_hex};
+    use super::{default_world, exact_speed_choice, moon_speed_colors, valid_hex};
+    use crate::management::SpeedTestDestination;
+
+    #[test]
+    fn moon_speed_action_text_is_legible_in_both_themes_and_interaction_states() {
+        fn luminance(rgb: u32) -> f64 {
+            [16, 8, 0]
+                .into_iter()
+                .zip([0.2126, 0.7152, 0.0722])
+                .map(|(shift, weight)| {
+                    let value = f64::from((rgb >> shift) & 0xff) / 255.;
+                    weight
+                        * if value <= 0.04045 {
+                            value / 12.92
+                        } else {
+                            ((value + 0.055) / 1.055).powf(2.4)
+                        }
+                })
+                .sum()
+        }
+        for dark in [false, true] {
+            let (ink, backgrounds) = moon_speed_colors(dark);
+            let ink = luminance(ink);
+            for bg in backgrounds.map(luminance) {
+                assert!((ink.max(bg) + 0.05) / (ink.min(bg) + 0.05) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_speed_choice_does_not_inherit_the_rows_other_transport() {
+        let world = "0000003101ed4506";
+        let root = "3101ed4506";
+        for endpoint in ["tcp://192.0.2.1:9993", "udp://[2001:db8::1]:9993"] {
+            let choice = exact_speed_choice(world, root, endpoint, "Root node");
+            assert_eq!(choice.label, endpoint);
+            assert!(matches!(
+                choice.destination,
+                SpeedTestDestination::Moon {
+                    world: w, root: r, endpoint: e
+                } if w == world && r == root && e == endpoint
+            ));
+        }
+    }
 
     #[test]
     fn uses_the_40_bit_seed_as_the_default_without_rewriting_an_override() {

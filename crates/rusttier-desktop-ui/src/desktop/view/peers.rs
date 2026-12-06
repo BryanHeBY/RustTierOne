@@ -396,7 +396,7 @@ impl PeerTable {
                         .small()
                         .primary()
                         .icon(Icon::default().path("icons/gauge.svg"))
-                        .label(local("Deep speed test", "深度测速"))
+                        .label(local("Speed test", "测速"))
                         .disabled(!speed_available)
                         .tooltip(support_hint)
                         .on_click(move |_, window, cx| {
