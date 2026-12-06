@@ -101,6 +101,74 @@ pub(super) fn generate(template: &Path, out: &mut impl Write) -> Result<(), Box<
     Ok(())
 }
 
+pub(super) fn export_zerotier(
+    template: &Path,
+    output: Option<&Path>,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
+    let file = serde_json::from_reader(fs::File::open(template)?)?;
+    let projected = project_zerotier(file)?;
+    let mut encoded = serde_json::to_vec_pretty(&projected)?;
+    encoded.push(b'\n');
+    if let Some(output) = output {
+        super::files::replace(output, &encoded)?;
+    } else {
+        out.write_all(&encoded)?;
+    }
+    Ok(())
+}
+
+fn project_zerotier(mut file: WorldFile) -> Result<WorldFile, Box<dyn Error>> {
+    if !matches!(file.world_type, FileWorldType::Moon) {
+        return Err("expected a Moon signing template".into());
+    }
+    file.objtype = "world".into();
+    for root in &mut file.roots {
+        let mut stable = Vec::new();
+        for endpoint in &root.stable_endpoints {
+            let address = match endpoint.split_once("://") {
+                Some(("tcp", _)) => continue,
+                Some(("udp", authority)) if authority_has_hostname(authority) => continue,
+                Some(("udp", authority)) => parse_endpoint(authority)?,
+                Some(_) => return Err("expected UDP or TCP in Moon endpoint".into()),
+                None => parse_endpoint(endpoint)?,
+            };
+            let canonical = format!("{}/{}", address.ip(), address.port());
+            if !stable.contains(&canonical) {
+                stable.push(canonical);
+            }
+        }
+        root.stable_endpoints = stable;
+    }
+    if file
+        .roots
+        .iter()
+        .all(|root| root.stable_endpoints.is_empty())
+    {
+        return Err("ZeroTier requires at least one numeric UDP Moon endpoint".into());
+    }
+    Ok(file)
+}
+
+fn authority_has_hostname(authority: &str) -> bool {
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.parse::<IpAddr>().is_err()
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && host.bytes().any(|byte| byte.is_ascii_alphabetic())
+}
+
 fn decode_key(input: &str, name: &str) -> Result<[u8; WORLD_KEY_SIZE], Box<dyn Error>> {
     let mut key = [0; WORLD_KEY_SIZE];
     hex::decode_to_slice(input, &mut key).map_err(|_| {
@@ -121,4 +189,65 @@ fn parse_endpoint(input: &str) -> Result<SocketAddr, Box<dyn Error>> {
         return Err("stable endpoint port must be nonzero".into());
     }
     Ok(endpoint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_preserves_signing_fields_and_keeps_numeric_udp_endpoints() {
+        let input = serde_json::json!({
+            "objtype": "world",
+            "worldType": "moon",
+            "id": "1234567890",
+            "signingKey": "public signer",
+            "signingKey_SECRET": "secret signer",
+            "updatesMustBeSignedBy": "update signer",
+            "moonEndpoints": { "1234567890": ["tcp://moon.example:443"] },
+            "roots": [{
+                "identity": "root identity",
+                "stableEndpoints": [
+                    "udp://moon.example:9993", "tcp://192.0.2.1:443",
+                    "udp://192.0.2.1:19993", "192.0.2.1/19993", "udp://[2001:db8::1]:9993"
+                ],
+            }]
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("moon.json");
+        let target = temp.path().join("zerotier.json");
+        fs::write(&source, serde_json::to_vec(&input).unwrap()).unwrap();
+        let mut stdout = Vec::new();
+        export_zerotier(&source, Some(&target), &mut stdout).unwrap();
+        assert!(stdout.is_empty());
+        let exported: serde_json::Value =
+            serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert_eq!(exported["id"], input["id"]);
+        assert_eq!(exported["signingKey_SECRET"], input["signingKey_SECRET"]);
+        assert_eq!(
+            exported["updatesMustBeSignedBy"],
+            input["updatesMustBeSignedBy"]
+        );
+        assert!(exported.get("moonEndpoints").is_none());
+        assert_eq!(
+            exported["roots"][0]["stableEndpoints"],
+            serde_json::json!(["192.0.2.1/19993", "2001:db8::1/9993"])
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let mut invalid = input;
+        invalid["roots"][0]["stableEndpoints"] = serde_json::json!(["udp://moon.example:9993"]);
+        fs::write(&source, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(export_zerotier(&source, Some(&target), &mut stdout).is_err());
+        let unchanged: serde_json::Value =
+            serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert_eq!(unchanged, exported);
+    }
 }

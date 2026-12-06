@@ -53,6 +53,13 @@ enum Command {
     /// Sign a Moon or Planet template and write its world file.
     #[command(name = "genmoon")]
     GenMoon { json: PathBuf },
+    /// Export a Moon signing template for the original ZeroTier genmoon command.
+    ExportZerotierMoon {
+        json: PathBuf,
+        /// Write the signing template to a file with the same publication rules as genmoon.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
 }
 
 /// Run the identity tool with an argument list that starts with the program name.
@@ -150,6 +157,9 @@ fn run(command: Command, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
         }
         Command::InitMoon { identity } => world::init_moon(&load_identity(&identity)?, out)?,
         Command::GenMoon { json } => world::generate(&json, out)?,
+        Command::ExportZerotierMoon { json, output } => {
+            world::export_zerotier(&json, output.as_deref(), out)?;
+        }
     }
     Ok(())
 }

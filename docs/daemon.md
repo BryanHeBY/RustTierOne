@@ -264,6 +264,15 @@ On a RustTier Moon root, set `settings.moonTcpListen` to the local TCP addresses
 
 The daemon re-resolves hostnames every 15 seconds through the operating system's resolver and probes new addresses. The resolver needs to be reachable before the overlay comes up. A failed lookup can reuse its last successful answer for up to 60 seconds. Numeric addresses and hostnames can be used together, and changes to the DNS answers apply to the matching hostname entries.
 
+Convert a RustTier Moon signing template for ZeroTier One's `genmoon` with:
+
+```sh
+rusttier-idtool export-zerotier-moon moon.json -o moon.zerotier.json
+zerotier-idtool genmoon moon.zerotier.json
+```
+
+The exported template retains the existing World ID, root identities, and signing keys. It includes only numeric UDP stable endpoints, and export fails if there are none. Keep the JSON private because it contains the signing key. `-o` uses the same atomic file publication as `genmoon`; omitting it prints the JSON.
+
 Use `rusttier-idtool generate <secret-file> [public-file]` to create a ZeroTier identity. With both paths supplied, an optional third argument selects a hexadecimal node-address prefix. The tool creates private files and keeps any existing files at the requested paths intact. `validate` checks the key and address, `getpublic` exports the public identity, and `sign` and `verify` use ZeroTier-compatible signatures. `verify` accepts a hexadecimal signature directly or a path to a file containing it. Embedded hosts can use the same operations through `rusttier::Identity`. [ZeroTier identity format](https://docs.zerotier.com/protocol/#addressing)
 
 Use `rusttier-idtool initmoon identity.public` to print a Moon template containing its signing secret. Set `umask 077` before redirecting it to a file. Edit the root's `stableEndpoints` with numeric `IP/port` entries, then run `rusttier-idtool genmoon moon.json`. Install the resulting `<world-id>.moon` in `moons.d`. The command also signs definitions with `worldType` set to `planet`. The same operations are available to embedded hosts through `WorldSigningKey` and `sign_world`.

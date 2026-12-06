@@ -61,6 +61,22 @@ def test_worlds(directory, rust, stock):
             if worlds[0] != worlds[1]:
                 raise RuntimeError(f"{kind} serialization differs between tools")
 
+    extended = {**templates[0], "moonEndpoints": ["tcp://moon.example.net:443"]}
+    extended["roots"] = [dict(root) for root in extended["roots"]]
+    extended["roots"][0]["stableEndpoints"] = [
+        "udp://moon.example.net:9993", "tcp://192.0.2.1:443",
+        "udp://192.0.2.1:9993", "udp://[2001:db8::1]:9993",
+    ]
+    config.write_text(json.dumps(extended), encoding="utf-8")
+    projected = directory / "stock-moon.json"
+    run(rust, "export-zerotier-moon", config, "-o", projected)
+    compatible = json.loads(projected.read_text(encoding="utf-8"))
+    assert compatible["roots"][0]["stableEndpoints"] == ["192.0.2.1/9993", "2001:db8::1/9993"]
+    assert compatible["signingKey_SECRET"] == extended["signingKey_SECRET"]
+    assert "moonEndpoints" not in compatible
+    run(stock, "genmoon", projected, cwd=stock_dir)
+    assert (stock_dir / f"{int(compatible['id'], 16):016x}.moon").is_file()
+
     published = rust_dir / filename
     before = published.read_bytes()
     rootless = {**template, "worldType": "moon", "roots": []}
