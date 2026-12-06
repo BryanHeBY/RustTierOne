@@ -156,6 +156,13 @@ class VpnLifecycleTest {
         val endpointDescription = context.getString(R.string.moon_endpoint_row_description, endpoint, root,
             context.getString(R.string.moon_not_tested))
         val rootHeading = context.getString(R.string.moon_root, root)
+        val listBack = context.getString(R.string.network_home)
+        suspend fun waitForMoonList() {
+            // The heading can wrap or scroll off screen on a compact emulator.
+            // Check the Peers list navigation and its actual Moon card instead.
+            automation.waitForControl(listBack)
+            automation.waitForControl(fixture.name)
+        }
         suspend fun openEndpoint(stage: String) {
             automation.waitForControl(rootHeading, clickable = false)
             automation.clickScrollableControl(endpointDescription, rootHeading, stage)
@@ -191,15 +198,19 @@ class VpnLifecycleTest {
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
             automation.waitForControl(rootHeading, clickable = false)
             automation.clickControl(back)
-            automation.waitForControl(context.getString(R.string.moon_orbits), clickable = false)
+            waitForMoonList()
             automation.clickControl(fixture.name)
             openEndpoint("after reopening the Moon")
             publish(listOf(fixture.copy(revision = 124L, roots = fixture.roots.map { root ->
                 root.copy(endpoints = root.endpoints - endpoint)
             })))
-            automation.waitForControl(rootHeading, clickable = false)
+            val remainingEndpoint = context.getString(
+                R.string.moon_endpoint_row_description, "udp://192.0.2.1:9993", root,
+                context.getString(R.string.moon_not_tested),
+            )
+            automation.waitForControl(remainingEndpoint)
             automation.clickControl(back)
-            automation.waitForControl(context.getString(R.string.moon_orbits), clickable = false)
+            waitForMoonList()
         } finally {
             instrumentation.runOnMainSync {
                 settings.prefer(id, null)
