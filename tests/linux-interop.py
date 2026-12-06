@@ -1810,6 +1810,42 @@ def test_moon_management(directory, rust, stock, stock_cli, moon_id):
     print("Moon management matched the upstream API and restored the signed definition from its seed", flush=True)
 
 
+def test_stock_import_from_rusttier_moon(directory, args, cleanup, root, stock, moon_id, root_address):
+    world_id = f"{int(moon_id, 16):016x}"
+    stock_cache = stock.home / "moons.d" / f"{world_id}.moon"
+    definition = directory / stock_cache.name
+    # Keep the signed identity and numeric UDP endpoint while switching the seed
+    # from upstream to RustTier and making its extension available separately.
+    if hasattr(root, "process"):
+        stop(root.process)
+    root.rust = True
+    root.cli = args.rusttier_cli
+    tcp_host = f"[{root_address}]" if ":" in root_address else root_address
+    (root.home / "local.conf").write_text(json.dumps({"settings": {
+        "moonTcpListen": [f"{tcp_host}:18443"],
+        "allowSecondaryPort": False,
+        "allowTcpFallbackRelay": False,
+        "portMappingEnabled": False,
+    }}), encoding="utf-8")
+    root.start(cleanup, args.rusttier_one, headless=True)
+    until("RustTier seed to load the signed Moon", lambda: root.request("moon", world_id))
+    root_id = (root.home / "identity.public").read_text().split(":", 1)[0]
+    until("stock ZeroTier to contact the seed over its signed UDP endpoint",
+          lambda: (preferred_path(stock, root_id) or "").startswith(f"{root_address}/"))
+    stock.command("deorbit", moon_id)
+    if stock_cache.exists():
+        raise RuntimeError("stock deorbit left the cached definition in place")
+    stock.command("orbit", moon_id, root_id)
+
+    def standard_moon():
+        return stock_cache.is_file() and stock_cache.read_bytes() == definition.read_bytes()
+
+    until("stock ZeroTier to fetch the original signed Moon from RustTier", standard_moon, seconds=75)
+    until("stock ZeroTier to use the Moon's numeric UDP path",
+          lambda: (preferred_path(stock, root_id) or "").startswith(f"{root_address}/"))
+    print("Stock ZeroTier received the exact signed Moon over UDP from a RustTier root with TCP enabled", flush=True)
+
+
 def configure_relay(rust, address, forced, peer):
     config = {"settings": {
         "tcpFallbackRelay": f"{address}/443", "forceTcpRelay": forced, "enableMetrics": True,
@@ -5794,6 +5830,11 @@ def test(directory, args, cleanup, nodes):
         return
     moon_id = install_moon(directory, args.rusttier_idtool or idtool, root,
                            (node for node in nodes if node is not root), root_address, additional_addresses)
+    if args.stock_moon_seed:
+        stock.start(cleanup, args.upstream)
+        until("stock ZeroTier to load the initial signed Moon", lambda: stock.request("listmoons"))
+        test_stock_import_from_rusttier_moon(directory, args, cleanup, root, stock, moon_id, root_address)
+        return
     if args.nat_rendezvous:
         test_nat_rendezvous(args, cleanup, root, rust, stock, moon_id, root_address,
                             (rust_address, stock_address), (rust_namespace, stock_namespace))
@@ -5963,6 +6004,7 @@ def test(directory, args, cleanup, nodes):
     if cached_network is not None:
         test_exit_node(cleanup, rust, stock, stock_namespace, cached_network)
     test_moon_management(directory, rust, stock, stock_cli, moon_id)
+    test_stock_import_from_rusttier_moon(directory, args, cleanup, root, stock, moon_id, root_address)
     if args.multicore:
         device = rust.join(network)["portDeviceName"]
         if tap_queue_count(rust, device) != 2:
@@ -5992,6 +6034,8 @@ def main():
     parser.add_argument("--ip-port-controller", type=Path,
                         help="test signed live address and MTU changes with the isolated controller fixture")
     scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--stock-moon-seed", action="store_true",
+                          help="fetch a standard signed Moon with stock ZeroTier from a RustTier root with TCP enabled")
     scenario.add_argument("--moon-endpoints", action="store_true",
                           help="test RustTier Moon TCP, UDP preference, and peer display names")
     scenario.add_argument("--tcp-relay", type=Path, help="test forced and automatic fallback using an upstream tcp-proxy executable")
