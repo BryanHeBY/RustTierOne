@@ -17,7 +17,7 @@ use rusttier_management_client::moon_probe::{MoonPreference, MoonProbeRequest, M
 use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 use rusttier_management_client::peer_speed_test::{
     MoonSpeedTestRequest, PeerMeasurementMode, PeerMeasurementReply, PeerSpeedTestPhase,
-    PeerSpeedTestProgress, PeerSpeedTestRequest, PeerSpeedTestSupport,
+    PeerSpeedTestProgress, PeerSpeedTestRequest, PeerSpeedTestSupport, SpeedTestResponderSetting,
 };
 use rusttier_management_client::probe::{ProbeResult, ProbeTarget};
 use rusttier_management_client::service::{self, Operation, Status as ServiceStatus};
@@ -116,8 +116,26 @@ pub(crate) struct Snapshot {
     pub peer_error: Option<String>,
     pub moons: Option<Result<Vec<MoonEntry>, String>>,
     pub peer_names: Option<PeerNameSettings>,
+    pub speed_test_responder: Option<ResponderSetting>,
     pub peer_speed_test: bool,
     pub moon_speed_test: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResponderSetting {
+    Available(bool),
+    Unsupported,
+    Unavailable,
+}
+
+impl ResponderSetting {
+    fn from_reply(reply: Result<Option<SpeedTestResponderSetting>, Box<dyn Error>>) -> Self {
+        match reply {
+            Ok(Some(setting)) => Self::Available(setting.enabled),
+            Ok(None) => Self::Unsupported,
+            Err(_) => Self::Unavailable,
+        }
+    }
 }
 
 impl Snapshot {
@@ -419,6 +437,7 @@ pub(crate) enum Action {
         operation: NetworkOperation,
     },
     EditPeerName(PeerNameEdit),
+    SetSpeedTestResponder(bool),
     OrbitMoon {
         seed: String,
         id: Option<String>,
@@ -455,6 +474,7 @@ impl Action {
             | Self::Leave(_)
             | Self::ChangeNetworks { .. }
             | Self::EditPeerName(_)
+            | Self::SetSpeedTestResponder(_)
             | Self::OrbitMoon { .. }
             | Self::ImportMoon { .. }
             | Self::RemoveMoon(_)
@@ -1174,6 +1194,13 @@ async fn operate_with_client(
         } else {
             None
         };
+        let speed_test_responder = if matches!(observation, Observation::Settings) {
+            Some(ResponderSetting::from_reply(
+                client.peer_speed_test_responder().await,
+            ))
+        } else {
+            None
+        };
         let capabilities = if include_peers {
             client
                 .capabilities()
@@ -1201,6 +1228,7 @@ async fn operate_with_client(
             peer_error: peer_cache.error.clone(),
             moons,
             peer_names,
+            speed_test_responder,
             peer_speed_test: capabilities.peer_speed_test,
             moon_speed_test: capabilities.moon_endpoints && capabilities.peer_speed_test,
         })
@@ -1225,6 +1253,15 @@ async fn change(client: &ManagementClient, action: Action) -> Result<(), Box<dyn
             return Ok(());
         }
         Action::EditPeerName(edit) => return client.edit_peer_names(&edit).await,
+        Action::SetSpeedTestResponder(enabled) => {
+            let setting = client.set_peer_speed_test_responder(enabled).await?;
+            return if setting.enabled == enabled {
+                Ok(())
+            } else {
+                Err("The service did not apply the speed test responder setting".into())
+            };
+        }
+
         Action::OrbitMoon { seed, id, name } => {
             request::<Value>(
                 client,
@@ -1325,6 +1362,97 @@ pub(crate) fn is_network_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn responder_mutation_sends_explicit_false_once_and_refresh_reads_it() {
+        use std::num::NonZeroU16;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = ManagementClient::from_credentials(
+            addr.ip(),
+            Path::new(""),
+            NonZeroU16::new(addr.port()),
+            Some("test-token"),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            for (prefix, reply) in [
+                (
+                    "PATCH /config/peer-speed-test-responder ",
+                    r#"{"enabled":false}"#,
+                ),
+                ("GET /status ", r#"{"address":"123456789a","online":true}"#),
+                ("GET /network ", "[]"),
+                ("GET /config/peer-names ", "{}"),
+                (
+                    "GET /config/peer-speed-test-responder ",
+                    r#"{"enabled":false}"#,
+                ),
+                ("GET /status ", r#"{"address":"123456789a","online":true}"#),
+                ("GET /network ", "[]"),
+                ("GET /config/peer-names ", "{}"),
+                (
+                    "GET /config/peer-speed-test-responder ",
+                    r#"{"enabled":false}"#,
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    assert!(headers.len() < 2048);
+                    headers.push(socket.read_u8().await.unwrap());
+                }
+                let headers = std::str::from_utf8(&headers).unwrap().to_ascii_lowercase();
+                assert!(
+                    headers.starts_with(&prefix.to_ascii_lowercase()),
+                    "{headers}"
+                );
+                assert!(
+                    headers.lines().any(|line| line.ends_with(": test-token")),
+                    "{headers}"
+                );
+                if prefix.starts_with("PATCH") {
+                    let length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let mut payload = vec![0; length];
+                    socket.read_exact(&mut payload).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&payload).unwrap(),
+                        json!({"enabled": false})
+                    );
+                }
+                let message = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                socket.write_all(message.as_bytes()).await.unwrap();
+            }
+        });
+        let mut cache = PeerCache::default();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for action in [Action::SetSpeedTestResponder(false), Action::Refresh] {
+                let (snapshot, notice) =
+                    operate_with_client(&client, action, Observation::Settings, &mut cache, |e| {
+                        ConnectionFailure::Custom(e.to_string())
+                    })
+                    .await;
+                assert!(notice.is_none(), "{notice:?}");
+                assert_eq!(
+                    snapshot.unwrap().speed_test_responder,
+                    Some(ResponderSetting::Available(false)),
+                );
+            }
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn action_conflict_survives_failed_snapshot_and_automatic_refresh() {
@@ -1570,6 +1698,27 @@ mod live_desktop_tests {
             allow_default: false,
             allow_dns: false,
         }
+    }
+
+    #[test]
+    fn responder_readback_keeps_explicit_disable_and_never_assumes_enabled() {
+        assert_eq!(
+            ResponderSetting::from_reply(Ok(Some(SpeedTestResponderSetting { enabled: false }))),
+            ResponderSetting::Available(false),
+        );
+        assert_eq!(
+            ResponderSetting::from_reply(Ok(Some(SpeedTestResponderSetting { enabled: true }))),
+            ResponderSetting::Available(true),
+        );
+        assert_eq!(
+            ResponderSetting::from_reply(Ok(None)),
+            ResponderSetting::Unsupported
+        );
+        assert_eq!(
+            ResponderSetting::from_reply(Err("access denied".into())),
+            ResponderSetting::Unavailable,
+        );
+        assert!(Action::SetSpeedTestResponder(false).replaces_notice());
     }
 
     #[test]

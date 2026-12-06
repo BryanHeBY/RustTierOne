@@ -10,6 +10,7 @@ use gpui_kit::*;
 
 use super::super::{Desktop, appearance::Appearance};
 use super::{DesktopView, Page};
+use crate::management::{Action, ResponderSetting};
 use crate::platform::autostart::{self, Status};
 
 impl DesktopView {
@@ -75,6 +76,11 @@ impl DesktopView {
                 self.startup_control(cx),
                 cx,
             ))
+            .child(self.section(
+                self.local("Speed test", "测速"),
+                self.speed_test_responder_control(cx),
+                cx,
+            ))
             .when_some(
                 self.snapshot()
                     .and_then(|snapshot| snapshot.peer_names.as_ref()),
@@ -111,6 +117,59 @@ impl DesktopView {
                         cx,
                     )),
             )
+    }
+
+    fn speed_test_responder_control(&self, cx: &Context<Self>) -> Div {
+        let state = self
+            .snapshot()
+            .and_then(|snapshot| snapshot.speed_test_responder);
+        let label = self.local("Respond to speed tests", "响应对端测速");
+        let row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(div().text_sm().child(label));
+        let row = match state {
+            Some(ResponderSetting::Available(enabled)) => row.child(
+                Switch::new("speed-test-responder")
+                    .small()
+                    .checked(enabled)
+                    .on_change(cx.listener(move |view, requested: &bool, _, cx| {
+                        if view.snapshot().is_some_and(|snapshot| {
+                            snapshot.speed_test_responder
+                                == Some(ResponderSetting::Available(!*requested))
+                        }) {
+                            view.send(Action::SetSpeedTestResponder(*requested), cx);
+                        }
+                    })),
+            ),
+            _ => {
+                let hint = match state {
+                    Some(ResponderSetting::Unsupported) => self.local(
+                        "Update the local service to change this setting.",
+                        "升级本机服务后可修改此设置。",
+                    ),
+                    Some(ResponderSetting::Unavailable) => self.local(
+                        "Could not read the setting from the service.",
+                        "无法从服务读取此设置。",
+                    ),
+                    _ => self.local("Waiting for the service…", "正在等待服务…"),
+                };
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(hint),
+                )
+            }
+        };
+        div().flex().flex_col().gap_2().child(row).child(
+            div().text_xs().text_color(cx.theme().muted_foreground).child(self.local(
+                "Allow authorized peers on a shared network to measure this device. Turning this off does not prevent you from starting a test.",
+                "允许同一网络中已获授权的对端对本机测速。关闭后，你仍可主动发起测速。",
+            )),
+        )
     }
 
     pub(super) fn refresh_desktop_startup(&mut self) {
