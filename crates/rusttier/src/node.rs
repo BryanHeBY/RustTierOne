@@ -42,12 +42,27 @@ impl fmt::Display for NodeId {
 }
 
 /// Host-selected options for the native protocol core.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(feature = "peer-speed-test"), derive(Default))]
 pub struct NodeOptions {
     /// Enable native encryption for the initial HELLO handshake.
     pub encrypted_hello: bool,
     /// Enable the core's low-bandwidth mode.
     pub low_bandwidth_mode: bool,
+    /// Respond to authorized inbound speed tests from the start of the runtime.
+    #[cfg(feature = "peer-speed-test")]
+    pub peer_speed_test_responder: bool,
+}
+
+#[cfg(feature = "peer-speed-test")]
+impl Default for NodeOptions {
+    fn default() -> Self {
+        Self {
+            encrypted_hello: false,
+            low_bandwidth_mode: false,
+            peer_speed_test_responder: true,
+        }
+    }
 }
 
 impl NodeOptions {

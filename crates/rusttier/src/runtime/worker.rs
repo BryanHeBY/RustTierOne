@@ -180,6 +180,8 @@ struct PrivateMessages {
     names: mpsc::Receiver<PrivateMessage>,
     #[cfg(feature = "peer-speed-test")]
     speed: mpsc::Receiver<SpeedMessage>,
+    #[cfg(feature = "peer-speed-test")]
+    speed_respondent: bool,
 }
 
 enum WireEgress {
@@ -365,6 +367,8 @@ pub(super) async fn run(
             names: name_messages,
             #[cfg(feature = "peer-speed-test")]
             speed: speed_messages,
+            #[cfg(feature = "peer-speed-test")]
+            speed_respondent: options.peer_speed_test_responder,
         }) => result,
         () = send_packets(transport.as_ref(), packets, events) => Ok(()),
         _ = stopped => Ok(()),
@@ -412,7 +416,13 @@ async fn drive(
     };
     let mut deadline = clock.wall;
     let mut buffer = vec![0; DATAGRAM_BUFFER];
+    #[cfg(not(feature = "peer-speed-test"))]
     let mut state = RuntimeState::default();
+    #[cfg(feature = "peer-speed-test")]
+    let mut state = RuntimeState {
+        speed: crate::peer_speed_test::Engine::with_respondent(private.speed_respondent),
+        ..RuntimeState::default()
+    };
 
     loop {
         let now = clock.now()?;

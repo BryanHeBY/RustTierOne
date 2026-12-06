@@ -124,17 +124,21 @@ pub(crate) struct Engine {
 
 impl Default for Engine {
     fn default() -> Self {
+        Self::with_respondent(true)
+    }
+}
+
+impl Engine {
+    pub(crate) fn with_respondent(respondent: bool) -> Self {
         Self {
-            respondent: true,
+            respondent,
             session: None,
             cooldown: None,
             next_admission: None,
             support: support::Checks::default(),
         }
     }
-}
 
-impl Engine {
     fn active(&self) -> bool {
         self.session.is_some()
     }

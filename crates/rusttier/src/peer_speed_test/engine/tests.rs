@@ -286,6 +286,43 @@ fn undrained_progress_does_not_stall_the_measurement() {
 }
 
 #[test]
+fn responder_disabled_at_start_still_allows_outgoing_tests() {
+    let mut local = Engine::with_respondent(false);
+    let mut remote = Engine::default();
+    let mut local_wire = TestLink::new(SERVER);
+    let mut remote_wire = TestLink::new(CLIENT);
+    let start = Instant::now();
+    let (reply, _ignored) = tokio::sync::oneshot::channel();
+    remote.start(
+        &mut remote_wire,
+        CLIENT,
+        NETWORK,
+        options(),
+        (reply, None),
+        start,
+    );
+    let open = remote_wire.outgoing.pop().unwrap();
+    local.receive_from(&mut local_wire, SERVER, Route::Peer, &open, start);
+    assert!(local_wire.outgoing.is_empty());
+    assert!(!local.active());
+
+    let (reply, _result) = tokio::sync::oneshot::channel();
+    local.start(
+        &mut local_wire,
+        SERVER,
+        NETWORK,
+        options(),
+        (reply, None),
+        start,
+    );
+    assert!(local.active());
+    assert!(matches!(
+        message(&local_wire.outgoing[0]),
+        Message::Open(_) | Message::OpenReversed(_)
+    ));
+}
+
+#[test]
 fn responder_rejects_unproven_or_unauthorized_requests_without_amplification() {
     let mut server = Engine::default();
     let mut wire = TestLink::new(CLIENT);

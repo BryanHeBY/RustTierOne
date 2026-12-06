@@ -160,6 +160,7 @@ unsafe extern "C" fn RT_Node_new(
         let options = NodeOptions {
             encrypted_hello: flags & 1 != 0,
             low_bandwidth_mode: flags & 2 != 0,
+            ..NodeOptions::default()
         };
         // SAFETY: The caller supplies the initialized callback prefix and stable user context.
         let (store, host) = unsafe { read_callbacks(callbacks, user) }.ok_or(INVALID_ARGUMENT)?;
