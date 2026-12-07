@@ -9,6 +9,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::time::Duration;
 
 use clap::Parser;
 use hyper::Method;
@@ -31,6 +32,13 @@ use crate::credentials::{open_nofollow, write_private};
 const SOURCE: &str = "ZeroTierOneService";
 const DESTINATION: &str = rusttier_management_client::service::WINDOWS_SERVICE_NAME;
 const JOURNAL: &str = ".zerotier-service-import";
+const VERIFY_ATTEMPTS: usize = 8;
+const VERIFY_RETRY_DELAY: Duration = Duration::from_millis(250);
+const VERIFY_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn stage_error(stage: &str, error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("{stage}: {error}"))
+}
 
 pub(crate) fn source_running(source: &Path) -> Result<bool, Box<dyn Error>> {
     if let Some(service) = open(SOURCE, ServiceAccess::QUERY_STATUS)?
@@ -282,10 +290,14 @@ impl Switch {
         };
         let stop = || -> Result<(), Box<dyn Error>> {
             if let Some(source) = &active.services.source {
-                set_startup(source, ServiceStartType::Disabled)?;
-                stop_service(source)?;
+                set_startup(source, ServiceStartType::Disabled)
+                    .map_err(|error| stage_error("disable the source ZeroTier service", error))?;
+                stop_service(source)
+                    .map_err(|error| stage_error("stop the source ZeroTier service", error))?;
             }
-            active.services.stop_destination()
+            active.services.stop_destination().map_err(|error| {
+                stage_error("stop the destination RustTierOne service", error).into()
+            })
         };
         if let Err(error) = stop() {
             active.restore().map_err(|restore| {
@@ -299,27 +311,46 @@ impl Switch {
     pub(crate) fn activate(&self, destination: &Path, address: &str) -> Result<(), Box<dyn Error>> {
         let Some(active) = &self.0 else { return Ok(()) };
         // Demand start prevents booting the imported identity before it is verified.
-        set_startup(&active.services.destination, ServiceStartType::OnDemand)?;
-        start_service(&active.services.destination)?;
+        set_startup(&active.services.destination, ServiceStartType::OnDemand)
+            .map_err(|error| stage_error("prepare the destination RustTierOne service", error))?;
+        start_service(&active.services.destination)
+            .map_err(|error| stage_error("start the destination RustTierOne service", error))?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         runtime.block_on(async {
-            let client = ManagementClient::from_credentials(
-                Ipv4Addr::LOCALHOST.into(),
-                destination,
-                None,
-                None,
-            )?;
-            let reply = client
-                .request_success(client.request(Method::GET, "/status", None)?)
-                .await?;
-            let status: Value = serde_json::from_slice(&reply)?;
-            if status["address"].as_str() == Some(address) {
-                Ok(())
-            } else {
-                Err("the RustTierOne service did not start with the imported identity".into())
+            // SCM can report Running before the management endpoint responds.
+            // Retry readiness only; an actual identity mismatch is definitive.
+            for attempt in 1..=VERIFY_ATTEMPTS {
+                let attempt_result = tokio::time::timeout(VERIFY_ATTEMPT_TIMEOUT, async {
+                    let client = ManagementClient::from_credentials(
+                        Ipv4Addr::LOCALHOST.into(),
+                        destination,
+                        None,
+                        None,
+                    )?;
+                    let reply = client
+                        .request_success(client.request(Method::GET, "/status", None)?)
+                        .await?;
+                    Ok::<Value, Box<dyn Error>>(serde_json::from_slice(&reply)?)
+                })
+                .await;
+                let reason = match attempt_result {
+                    Ok(Ok(status)) => {
+                        if status["address"].as_str() == Some(address) {
+                            return Ok(());
+                        }
+                        return Err("verify the imported identity: the RustTierOne service returned a different node identity".into());
+                    }
+                    Ok(Err(error)) => error.to_string(),
+                    Err(error) => error.to_string(),
+                };
+                if attempt == VERIFY_ATTEMPTS {
+                    return Err(stage_error("wait for the destination management interface", reason).into());
+                }
+                tokio::time::sleep(VERIFY_RETRY_DELAY).await;
             }
+            unreachable!("at least one verification attempt is configured")
         })
     }
 

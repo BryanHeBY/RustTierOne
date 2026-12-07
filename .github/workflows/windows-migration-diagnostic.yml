@@ -1,0 +1,32 @@
+name: Windows ZeroTier migration validation
+on:
+  push:
+    branches: [ci/windows-migration-diagnostics-20261207]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+      CXXFLAGS_x86_64_pc_windows_msvc: /W3 /WX /wd4018 /wd4102 /wd4244 /wd4267
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare MSVC tools
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (!(Test-Path (Join-Path $llvm 'libclang.dll'))) { throw "Missing libclang.dll" }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: windows-x64-msvc
+          save-if: false
+      - name: Run Windows migration tests
+        run: cargo test --locked -p rusttier-daemon --lib migration::
+      - name: Check Windows migration GUI
+        run: cargo check --locked -p rusttier-desktop-ui
