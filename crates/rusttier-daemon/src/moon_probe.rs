@@ -237,7 +237,20 @@ impl MoonProbe {
             trace.enter("authenticated-path-probe");
             let deadline = Instant::now() + ATTEMPT;
             let probes = stream::iter(addresses)
-                .map(|address| self.attempt(node, world, root, choice.1.clone(), address, deadline))
+                .map(|address| {
+                    let endpoint = choice.1.clone();
+                    let transport = endpoint.transport();
+                    retry_speed_path(transport, deadline, move |attempt_deadline| {
+                        self.attempt(
+                            node,
+                            world,
+                            root,
+                            endpoint.clone(),
+                            address,
+                            attempt_deadline,
+                        )
+                    })
+                })
                 .buffer_unordered(PARALLEL);
             let address = verified_speed_address(probes).await.inspect_err(|error| {
                 trace.record(if matches!(error, Error::Timeout) {
@@ -467,6 +480,34 @@ fn speed_test_addresses(
     }
 }
 
+/// A native UDP HELLO is a single datagram. Allow a lost request or reply
+/// within the existing preflight budget; each attempt still authenticates
+/// the same Moon identity and exact address on a fresh native ticket.
+#[cfg(feature = "peer-speed-test")]
+async fn retry_speed_path<F>(
+    transport: MoonTransport,
+    deadline: Instant,
+    mut probe: impl FnMut(Instant) -> F,
+) -> MoonProbeResult
+where
+    F: Future<Output = MoonProbeResult>,
+{
+    if transport == MoonTransport::Udp {
+        for _ in 0..2 {
+            let now = Instant::now();
+            let short = now + Duration::from_millis(750);
+            if short >= deadline {
+                break;
+            }
+            let result = probe(short).await;
+            if result.outcome != Outcome::TimedOut {
+                return result;
+            }
+        }
+    }
+    probe(deadline).await
+}
+
 #[cfg(feature = "peer-speed-test")]
 async fn verified_speed_address(
     attempts: impl futures_util::Stream<Item = MoonProbeResult>,
@@ -547,4 +588,64 @@ async fn moon_speed_test_selects_an_authenticated_address_on_the_same_port() {
             .unwrap(),
         second
     );
+}
+
+#[cfg(all(test, feature = "peer-speed-test"))]
+#[tokio::test]
+async fn udp_speed_preflight_retries_lost_reply_without_widening_the_budget() {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let endpoint = "udp://moon.example.net:9993".parse().unwrap();
+    let address = "192.0.2.1:9993".parse().unwrap();
+    let mut calls = Vec::new();
+    let result = retry_speed_path(MoonTransport::Udp, deadline, |cutoff| {
+        calls.push(cutoff);
+        let mut result = reply(7, &endpoint, Some(address));
+        result.outcome = if calls.len() == 1 {
+            Outcome::TimedOut
+        } else {
+            Outcome::Verified
+        };
+        std::future::ready(result)
+    })
+    .await;
+    assert_eq!(result.outcome, Outcome::Verified);
+    assert_eq!(result.address, Some(address));
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|&cutoff| cutoff < deadline));
+
+    let mut calls = Vec::new();
+    let result = retry_speed_path(MoonTransport::Udp, deadline, |cutoff| {
+        calls.push(cutoff);
+        let mut result = reply(7, &endpoint, Some(address));
+        result.outcome = Outcome::TimedOut;
+        std::future::ready(result)
+    })
+    .await;
+    assert_eq!(result.outcome, Outcome::TimedOut);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2], deadline);
+}
+
+#[cfg(all(test, feature = "peer-speed-test"))]
+#[tokio::test]
+async fn speed_preflight_does_not_retry_unavailable_identity_or_tcp() {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for transport in [MoonTransport::Udp, MoonTransport::Tcp] {
+        let endpoint = "udp://moon.example.net:9993".parse().unwrap();
+        let mut calls = 0;
+        let outcome = if transport == MoonTransport::Udp {
+            Outcome::Unavailable
+        } else {
+            Outcome::TimedOut
+        };
+        let result = retry_speed_path(transport, deadline, |_| {
+            calls += 1;
+            let mut result = reply(7, &endpoint, None);
+            result.outcome = outcome;
+            std::future::ready(result)
+        })
+        .await;
+        assert_eq!(calls, 1);
+        assert_eq!(result.outcome, outcome);
+    }
 }
