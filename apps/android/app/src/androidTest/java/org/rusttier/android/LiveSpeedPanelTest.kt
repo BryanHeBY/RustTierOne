@@ -32,6 +32,39 @@ class LiveSpeedPanelTest {
             .put("loadedLatencyMs", loaded ?: JSONObject.NULL).put("jitterMs", jitter ?: JSONObject.NULL)
 
     @Test
+    fun diagnosticsCaptureFailedAndCancelledTestsWithoutAddressesOrCredentials() {
+        val samples = SpeedDiagnostics("moon-tcp", 2000, 100L)
+            .observe(JSONObject().put("kind", "diagnostic").put("stage", "tcp-connect")
+                .put("address", "192.0.2.11:9993").put("token", "internal-token"), 120L)
+            .observe(sample("download", 325L, 2.29).put("kind", "progress")
+                .put("network", "0123456789abcdef"), 500L)
+        val finished = samples.finish(JSONObject().put("error", "timeout").put("uploadBytesSent", 42)
+            .put("peer", "0123456789"), 4100L)
+        val encoded = finished.toJson()
+        val report = JSONObject(encoded)
+        assertEquals(2000, report.getInt("directionDurationMs"))
+        assertEquals("tcp-connect", report.getJSONArray("events").getJSONObject(0).getString("stage"))
+        assertEquals(2.29, report.getJSONArray("events").getJSONObject(1).getDouble("mbps"), 0.0)
+        assertEquals("timeout", report.getJSONObject("terminal").getString("outcome"))
+        assertEquals(42L, report.getJSONObject("terminal").getLong("uploadBytesSent"))
+        assertTrue(listOf("192.0.2.11", "internal-token", "0123456789").none(encoded::contains))
+        val cancelled = samples.finish(JSONObject().put("error", "cancelled"), 560L)
+        assertEquals("cancelled", JSONObject(cancelled.toJson()).getJSONObject("terminal").getString("outcome"))
+        assertSame(cancelled, cancelled.observe(sample("upload", 10, 42.0).put("kind", "progress"), 570L))
+    }
+
+    @Test
+    fun diagnosticsBoundHistoryAndDoNotLoseTheOutcome() {
+        var record = SpeedDiagnostics("moon-udp", 2000, 0)
+        repeat(250) { record = record.observe(sample("upload", it.toLong(), 0.0)
+            .put("kind", "progress"), it.toLong()) }
+        val exported = JSONObject(record.finish(JSONObject(), 250L).toJson())
+        assertEquals(192, exported.getJSONArray("events").length())
+        assertEquals(58, exported.getInt("droppedEvents"))
+        assertEquals("complete", exported.getJSONObject("terminal").getString("outcome"))
+    }
+
+    @Test
     fun progressOnlyAddsMeasuredSamplesAndRejectsOutOfOrderUpdates() {
         val initial = SpeedLive()
         assertNull(initial.latencyMs)
@@ -161,6 +194,17 @@ class LiveSpeedPanelTest {
             capture("01-idle")
             val downloadLabel = bounds(text(R.string.peer_speed_download))
             val uploadLabel = bounds(text(R.string.peer_speed_upload))
+            fun legends(count: Int): List<Rect> {
+                val graph = bounds(text(R.string.peer_speed_graph_description, count))
+                val root = checkNotNull(instrumentation.uiAutomation.rootInActiveWindow)
+                return listOf(R.string.peer_speed_download, R.string.peer_speed_upload).map { label ->
+                    findAll(root, text(label)).first { it.top >= graph.bottom }
+                }
+            }
+            val idleLegends = legends(0)
+            assertTrue(idleLegends[0].centerX() < idleLegends[1].centerX())
+            assertTrue(kotlin.math.abs(idle[0].centerX() - idleLegends[0].centerX()) <= 1)
+            assertTrue(kotlin.math.abs(idle[1].centerX() - idleLegends[1].centerX()) <= 1)
             assertTrue(idle[2].bottom <= downloadLabel.top)
             assertTrue(idle[3].bottom <= uploadLabel.top)
             assertTrue(downloadLabel.bottom < idle[0].top)
@@ -245,10 +289,25 @@ class LiveSpeedPanelTest {
             assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let {
                 find(it, text(R.string.peer_speed_complete_confirmed))
             })
+            // Legacy peers can report upload first; the visible columns must not swap.
+            instrumentation.runOnMainSync {
+                failure.value = null
+                running.value = true
+                live.value = SpeedLive().update(sample("upload")).update(sample("upload", 120, 14.5))
+            }
+            bounds(text(R.string.peer_speed_mbps_value, 14.5))
+            assertEquals(idleLegends, legends(1))
+            assertEquals(idle, fullLayout(1))
         } finally {
             instrumentation.runOnMainSync { activity.finish() }
         }
     }
+
+    private fun findAll(node: AccessibilityNodeInfo, expected: String): List<Rect> =
+        buildList {
+            if (node.text?.toString() == expected) add(Rect().also(node::getBoundsInScreen))
+            for (i in 0 until node.childCount) node.getChild(i)?.let { addAll(findAll(it, expected)) }
+        }
 
     private fun find(node: AccessibilityNodeInfo, expected: String): Rect? {
         if (node.text?.toString() == expected || node.contentDescription?.toString() == expected) {

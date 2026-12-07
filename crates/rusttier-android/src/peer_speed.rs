@@ -63,10 +63,12 @@ async fn measure_moon(
     node: &NodeHandle,
     streams: &MoonTcpStreams,
     binding: i64,
-    request: &MoonRequest,
+    request: (&MoonRequest, &str),
     (root, network_id, options): (u64, u64, PeerSpeedTestOptions),
     observer: PeerMeasurementObserver,
 ) -> Result<(PeerMeasurementResult, Option<SocketAddr>), PeerSpeedTestError> {
+    let (request, token) = request;
+    publish_stage(host, token, "verify-config");
     let invalid = |_| PeerSpeedTestError::InvalidOptions;
     let world = hex_id(&request.world, 16).map_err(invalid)?;
     let endpoint = request
@@ -83,6 +85,7 @@ async fn measure_moon(
         return Err(PeerSpeedTestError::Unavailable);
     }
 
+    publish_stage(host, token, "resolve");
     let mut addresses = tokio::time::timeout(
         Duration::from_secs(4),
         moon_paths::resolve_addresses(host, binding, &endpoint),
@@ -92,6 +95,7 @@ async fn measure_moon(
     .map_err(|_| PeerSpeedTestError::Unavailable)?;
     prioritize_observed(&mut addresses, request.observed_address.as_deref());
     let deadline = Instant::now() + Duration::from_secs(6);
+    publish_stage(host, token, "verify-endpoint");
     let mut verified = None;
     for address in addresses {
         let probe = super::moons::probe_address(
@@ -114,6 +118,7 @@ async fn measure_moon(
     }
     let address = verified.ok_or(PeerSpeedTestError::Unavailable)?;
     let tcp = if endpoint.transport() == MoonTransport::Tcp {
+        publish_stage(host, token, "tcp-connect");
         Some(
             tokio::time::timeout(
                 Duration::from_secs(3),
@@ -132,6 +137,7 @@ async fn measure_moon(
         address,
         network_id,
     };
+    publish_stage(host, token, "measure");
     let result = if let Some(tcp) = tcp {
         streams
             .measurement_moon_path_with_observer(
@@ -224,6 +230,11 @@ fn error_code(error: PeerSpeedTestError) -> &'static str {
     }
 }
 
+fn publish_stage(host: &Host, token: &str, stage: &str) {
+    let event = json!({"kind": "diagnostic", "token": token, "stage": stage});
+    let _ = host.publish_peer_speed(&event.to_string());
+}
+
 fn encode_measurement(
     token: &str,
     report: PeerMeasurementResult,
@@ -237,6 +248,10 @@ fn encode_measurement(
         "downloadDurationMs": report.download.map(|direction| direction.duration.as_secs_f64() * 1000.0),
         "latencyMs": report.rtt.as_secs_f64() * 1000.0,
         "jitterMs": report.jitter.map(|jitter| jitter.as_secs_f64() * 1000.0),
+        "uploadBytesSent": report.upload.map(|direction| direction.bytes_sent),
+        "uploadBytesReceived": report.upload.map(|direction| direction.bytes_received),
+        "downloadBytesSent": report.download.map(|direction| direction.bytes_sent),
+        "downloadBytesReceived": report.download.map(|direction| direction.bytes_received),
         "address": address.map(|address| address.to_string()),
     })
 }
@@ -252,9 +267,15 @@ fn encode_failure(token: &str, error: &str, confirmed: Option<&PeerMeasurementRe
     };
     if let Some(download) = confirmed.download {
         report["confirmedDownloadMbps"] = json!(download.bits_per_second() / 1_000_000.0);
+        report["downloadBytesSent"] = json!(download.bytes_sent);
+        report["downloadBytesReceived"] = json!(download.bytes_received);
+        report["downloadDurationMs"] = json!(download.duration.as_secs_f64() * 1000.0);
     }
     if let Some(upload) = confirmed.upload {
         report["confirmedUploadMbps"] = json!(upload.bits_per_second() / 1_000_000.0);
+        report["uploadBytesSent"] = json!(upload.bytes_sent);
+        report["uploadBytesReceived"] = json!(upload.bytes_received);
+        report["uploadDurationMs"] = json!(upload.duration.as_secs_f64() * 1000.0);
     }
     if let Some(jitter) = confirmed.jitter {
         report["confirmedJitterMs"] = json!(jitter.as_secs_f64() * 1000.0);
@@ -298,12 +319,22 @@ pub(super) async fn run(
                 confirmed: Some(confirmed),
             };
             let measure = async {
+                publish_stage(host, &request.token, "validate");
                 let options = request.parse().map_err(error_code)?;
                 if let Some(moon) = &request.moon {
-                    measure_moon(host, node, streams, binding, moon, options, observer)
-                        .await
-                        .map_err(error_code)
+                    measure_moon(
+                        host,
+                        node,
+                        streams,
+                        binding,
+                        (moon, &request.token),
+                        options,
+                        observer,
+                    )
+                    .await
+                    .map_err(error_code)
                 } else {
+                    publish_stage(host, &request.token, "measure");
                     let (peer, network, options) = options;
                     node.peer_measurement_with_observer(
                         peer,

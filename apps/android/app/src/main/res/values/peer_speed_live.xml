@@ -22,4 +22,8 @@
     <string name="peer_speed_phase_progress">%1$s progress</string>
     <string name="peer_speed_responder">Respond to speed tests</string>
     <string name="peer_speed_responder_description">Allow authorized peers to measure their path to this device. Turning this off does not prevent you from running your own speed tests.</string>
+    <string name="peer_speed_export_diagnostics">Export diagnostics</string>
+    <string name="peer_speed_export_failed">Could not save diagnostics.</string>
+    <string name="peer_speed_stop">Stop test</string>
+    <string name="peer_speed_cancelled">Test stopped.</string>
 </resources>
