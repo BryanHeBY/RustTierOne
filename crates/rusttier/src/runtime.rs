@@ -424,6 +424,29 @@ impl NodeHandle {
         mode: crate::PeerMeasurementMode,
         progress: Option<mpsc::Sender<crate::PeerSpeedTestProgress>>,
     ) -> Result<crate::PeerMeasurementResult, crate::PeerSpeedTestError> {
+        self.peer_measurement_with_observer(
+            peer_id,
+            network_id,
+            options,
+            mode,
+            crate::PeerMeasurementObserver {
+                progress,
+                confirmed: None,
+            },
+        )
+        .await
+    }
+
+    /// Measure with best-effort live samples and a separately retained confirmed phase result.
+    #[cfg(feature = "peer-speed-test")]
+    pub async fn peer_measurement_with_observer(
+        &self,
+        peer_id: u64,
+        network_id: u64,
+        options: crate::PeerSpeedTestOptions,
+        mode: crate::PeerMeasurementMode,
+        observer: crate::PeerMeasurementObserver,
+    ) -> Result<crate::PeerMeasurementResult, crate::PeerSpeedTestError> {
         if peer_id == self.id.as_u64() {
             return Err(crate::PeerSpeedTestError::InvalidOptions);
         }
@@ -437,7 +460,7 @@ impl NodeHandle {
                 network_id,
                 options,
                 mode,
-                progress,
+                observer,
                 reply,
             })
             .await
@@ -552,6 +575,29 @@ impl NodeHandle {
         mode: crate::PeerMeasurementMode,
         progress: Option<mpsc::Sender<crate::PeerSpeedTestProgress>>,
     ) -> Result<crate::MoonMeasurementResult, crate::PeerSpeedTestError> {
+        self.moon_measurement_with_observer(
+            endpoint,
+            network_id,
+            options,
+            mode,
+            crate::PeerMeasurementObserver {
+                progress,
+                confirmed: None,
+            },
+        )
+        .await
+    }
+
+    /// Measure with best-effort live samples and a separately retained confirmed phase result.
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    pub async fn moon_measurement_with_observer(
+        &self,
+        endpoint: crate::ResolvedMoonEndpoint,
+        network_id: u64,
+        options: crate::PeerSpeedTestOptions,
+        mode: crate::PeerMeasurementMode,
+        observer: crate::PeerMeasurementObserver,
+    ) -> Result<crate::MoonMeasurementResult, crate::PeerSpeedTestError> {
         if endpoint.root == self.id.as_u64() || endpoint.world == 0 || endpoint.address.port() == 0
         {
             return Err(crate::PeerSpeedTestError::InvalidOptions);
@@ -566,7 +612,7 @@ impl NodeHandle {
                 network_id,
                 options,
                 mode,
-                progress,
+                observer,
                 reply,
             })
             .await

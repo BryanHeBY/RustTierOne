@@ -23,7 +23,7 @@ use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrStorage, sendmsg};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
-use crate::{NodeId, PathFamily, SocketInfo};
+use crate::{NodeId, PathFamily, SocketInfo, WirePacket};
 
 #[cfg(target_vendor = "apple")]
 mod apple;
@@ -138,6 +138,15 @@ pub trait WireTransport: Send + Sync + 'static {
     /// Hosts that can guarantee this behavior may delegate to `send`.
     fn send_direct(&self, _packet: OutgoingPacket) -> impl Future<Output = io::Result<()>> + Send {
         std::future::ready(Err(io::ErrorKind::Unsupported.into()))
+    }
+
+    /// Optionally admit a direct datagram to its physical transport synchronously.
+    ///
+    /// Return None to use the runtime's asynchronous egress queue. A transport
+    /// returning Some owns the entire admission decision: WouldBlock must be
+    /// returned synchronously when the selected path cannot accept another packet.
+    fn try_enqueue_direct(&self, _packet: WirePacket<'_>) -> Option<io::Result<()>> {
+        None
     }
 
     /// Recheck a received datagram before dispatch. Rebinding transports can

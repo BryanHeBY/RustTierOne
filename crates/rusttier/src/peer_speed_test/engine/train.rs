@@ -41,7 +41,15 @@ impl SendTrain {
     ) -> Result<Option<TrainReport>, RuntimeError> {
         let deadline = self.started + options.duration();
         if options.is_unpaced() {
-            if now >= deadline || self.sent == u32::MAX {
+            if now >= deadline {
+                // Include the whole time-limited window, even if backpressure stopped
+                // accepting packets early. A zero-payload train keeps the zero report.
+                if self.sent != 0 {
+                    self.elapsed_us = options.duration_ms * 1_000;
+                }
+                return Ok(Some(self.report()));
+            }
+            if self.sent == u32::MAX {
                 return Ok(Some(self.report()));
             }
             self.blocked = false;
@@ -182,6 +190,10 @@ impl ReceiveTrain {
         }
     }
 
+    pub(super) fn settle_deadline(&self) -> Option<Instant> {
+        self.finished.map(|(_, deadline)| deadline)
+    }
+
     pub(super) fn result(&self, now: Instant) -> Option<(TrainReport, u32)> {
         let (report, settled) = self.finished?;
         (now >= settled).then(|| {
@@ -240,6 +252,96 @@ mod tests {
         assert!(report.valid(options));
         receiver.finish(report, options, end);
         assert_eq!(receiver.result(end + SETTLE), Some((report, report.sent)));
+    }
+
+    #[test]
+    fn burst_followed_by_backpressure_includes_the_zero_rate_tail() {
+        let options = PeerSpeedTestOptions::unpaced(2_000);
+        let start = Instant::now();
+        let mut sender = SendTrain::new(start);
+        let mut receiver = ReceiveTrain::new(options, start);
+        // Approximately 48 Mbit/s sent in the first 125 ms, of which approximately
+        // 3 Mbit are received. Then backpressure blocks the entire remaining window.
+        const ACCEPTED: u32 = 732;
+        const DELIVERED: u32 = 366;
+        let mut attempts = 0;
+        for i in 1..=16 {
+            sender
+                .send(options, start + Duration::from_millis(i * 7), |seq| {
+                    attempts += 1;
+                    if seq >= ACCEPTED {
+                        return Ok(false);
+                    }
+                    if seq < DELIVERED {
+                        receiver.receive(seq);
+                        receiver.receive(seq); // duplicate packets do not count
+                    }
+                    Ok(true)
+                })
+                .unwrap();
+        }
+        assert!(attempts > ACCEPTED);
+        assert_eq!(sender.sent, ACCEPTED);
+        assert_eq!(receiver.unique, DELIVERED);
+        assert!(sender.blocked);
+
+        use super::super::{PeerSpeedTestPhase, ProgressTap};
+        let (tx, mut samples) = tokio::sync::mpsc::channel(4);
+        let mut progress = ProgressTap::new(tx);
+        let rtt = Duration::from_millis(90);
+        progress.sample(PeerSpeedTestPhase::Upload, 0, rtt, start);
+        assert_eq!(samples.try_recv().unwrap().bits_per_second, None);
+        progress.sample(
+            PeerSpeedTestPhase::Upload,
+            sender.sent,
+            rtt,
+            start + Duration::from_millis(125),
+        );
+        let peak = samples.try_recv().unwrap().bits_per_second.unwrap();
+        assert!((47_900_000.0..48_000_000.0).contains(&peak));
+        progress.sample(
+            PeerSpeedTestPhase::Upload,
+            sender.sent,
+            rtt,
+            start + Duration::from_millis(250),
+        );
+        assert_eq!(samples.try_recv().unwrap().bits_per_second, Some(0.0));
+
+        let end = start + options.duration();
+        let report = sender
+            .send(options, end + TICK, |_| panic!("must stop at the deadline"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.duration(), options.duration());
+        receiver.finish(report, options, end + TICK);
+        let (report, received) = receiver.result(end + TICK + SETTLE).unwrap();
+        let result = crate::peer_speed_test::protocol::direction(report, received);
+        assert_eq!(
+            result.bytes_sent,
+            u64::from(ACCEPTED) * PAYLOAD_BYTES as u64
+        );
+        assert_eq!(
+            result.bytes_received,
+            u64::from(DELIVERED) * PAYLOAD_BYTES as u64
+        );
+        assert_eq!(result.duration, Duration::from_secs(2));
+        assert_eq!(result.bits_per_second(), 1_499_136.0);
+    }
+
+    #[test]
+    fn completely_backpressured_train_keeps_zero_payload_report() {
+        let options = PeerSpeedTestOptions::unpaced(2_000);
+        let start = Instant::now();
+        let mut sender = SendTrain::new(start);
+        assert_eq!(sender.send(options, start, |_| Ok(false)).unwrap(), None);
+        let report = sender
+            .send(options, start + options.duration(), |_| {
+                panic!("must stop at the deadline")
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(report, TrainReport::default());
+        assert!(report.valid(options));
     }
 
     #[test]

@@ -27,6 +27,32 @@ use super::{OwnedFrame, RuntimeError, RuntimeEvent, RuntimeReady};
 const DATAGRAM_BUFFER: usize = 65_536;
 const OUTGOING_PACKET_CAPACITY: usize = 256;
 
+#[cfg(feature = "peer-speed-test")]
+const SPEED_CONTROL_RESERVE: usize = 8;
+#[cfg(feature = "peer-speed-test")]
+const SPEED_INCOMING_CAPACITY: usize = 64 + SPEED_CONTROL_RESERVE;
+
+#[cfg(feature = "peer-speed-test")]
+fn queue_speed_message<T>(
+    queue: &mpsc::Sender<T>,
+    payload: &[u8],
+    wrap: impl FnOnce(Vec<u8>) -> T,
+) {
+    use crate::peer_speed_test::MAX_MESSAGE;
+
+    // Only the two fixed-size data frames reach MAX_MESSAGE in this protocol.
+    // Keep one FIFO: a separate priority queue could process Done before data
+    // already admitted to the receiver. Reserve capacity without copying drops.
+    if payload.len() > MAX_MESSAGE
+        || (payload.len() == MAX_MESSAGE && queue.capacity() <= SPEED_CONTROL_RESERVE)
+    {
+        return;
+    }
+    if let Ok(slot) = queue.try_reserve() {
+        slot.send(wrap(payload.to_vec()));
+    }
+}
+
 pub(super) type Reply<T> = oneshot::Sender<Result<T, RuntimeError>>;
 
 pub(super) enum Command {
@@ -55,7 +81,7 @@ pub(super) enum Command {
         network_id: u64,
         options: crate::PeerSpeedTestOptions,
         mode: crate::PeerMeasurementMode,
-        progress: crate::peer_speed_test::ProgressSender,
+        observer: crate::PeerMeasurementObserver,
         reply: crate::peer_speed_test::MeasurementReply,
     },
     #[cfg(feature = "peer-speed-test")]
@@ -78,7 +104,7 @@ pub(super) enum Command {
         network_id: u64,
         options: crate::PeerSpeedTestOptions,
         mode: crate::PeerMeasurementMode,
-        progress: crate::peer_speed_test::ProgressSender,
+        observer: crate::PeerMeasurementObserver,
         reply: crate::peer_speed_test::MoonMeasurementReply,
     },
     #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
@@ -230,7 +256,9 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
     }
 
     fn send_direct_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()> {
-        self.queue_wire(packet, WireEgress::Direct)
+        self.transport
+            .try_enqueue_direct(packet)
+            .unwrap_or_else(|| self.queue_wire(packet, WireEgress::Direct))
     }
 
     fn deliver_frame(&mut self, network: u64, frame: EthernetFrame<'_>) {
@@ -265,12 +293,9 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
         }
         #[cfg(feature = "peer-speed-test")]
         if message.type_id == crate::peer_speed_test::TYPE_ID {
-            if message.payload.len() <= crate::peer_speed_test::MAX_MESSAGE {
-                let _ = self.speed.try_send(SpeedMessage::Peer((
-                    message.origin,
-                    message.payload.to_vec(),
-                )));
-            }
+            queue_speed_message(&self.speed, message.payload, |payload| {
+                SpeedMessage::Peer((message.origin, payload))
+            });
             return;
         }
         let _ = self.events.send(RuntimeEvent::UserMessage {
@@ -282,11 +307,9 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
 
     #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
     fn on_direct_user_message(&mut self, message: crate::DirectUserMessage<'_>) {
-        if message.payload.len() <= crate::peer_speed_test::MAX_MESSAGE {
-            let _ = self
-                .speed
-                .try_send(SpeedMessage::Direct(message.path, message.payload.to_vec()));
-        }
+        queue_speed_message(&self.speed, message.payload, |payload| {
+            SpeedMessage::Direct(message.path, payload)
+        });
     }
 
     fn on_trace(&mut self, message: &CStr) {
@@ -330,7 +353,7 @@ pub(super) async fn run(
     #[cfg(feature = "peer-display-names")]
     let (names, name_messages) = mpsc::channel(64);
     #[cfg(feature = "peer-speed-test")]
-    let (speed, speed_messages) = mpsc::channel(64);
+    let (speed, speed_messages) = mpsc::channel(SPEED_INCOMING_CAPACITY);
     let host = RuntimeHost {
         ports: ports.clone(),
         outgoing,
@@ -628,7 +651,7 @@ fn handle_command(
             network_id,
             options,
             mode,
-            progress,
+            observer,
             reply,
         } => {
             state.speed.measure(
@@ -636,7 +659,7 @@ fn handle_command(
                 peer_id,
                 network_id,
                 (options, mode),
-                (reply, progress),
+                (reply, observer),
                 Instant::now(),
             );
         }
@@ -673,7 +696,7 @@ fn handle_command(
             network_id,
             options,
             mode,
-            progress,
+            observer,
             reply,
         } => {
             state.speed.measure_moon(
@@ -681,7 +704,7 @@ fn handle_command(
                 endpoint,
                 network_id,
                 (options, mode),
-                (reply, progress),
+                (reply, observer),
                 Instant::now(),
             );
         }
@@ -963,4 +986,37 @@ fn native_clock_advances_during_realtime_rollback() {
         clock.sample(70_000, start + Duration::from_millis(100)),
         70_000
     );
+}
+
+#[cfg(all(test, feature = "peer-speed-test"))]
+mod speed_queue_tests {
+    use super::*;
+
+    #[test]
+    fn bulk_speed_frames_leave_room_for_control_in_fifo_order() {
+        let (tx, mut rx) = mpsc::channel(SPEED_INCOMING_CAPACITY);
+        let bulk = [0; crate::peer_speed_test::MAX_MESSAGE];
+        let done = [1; 26];
+        let received_bulk = SPEED_INCOMING_CAPACITY - SPEED_CONTROL_RESERVE;
+
+        for _ in 0..SPEED_INCOMING_CAPACITY {
+            queue_speed_message(&tx, &bulk, |payload| payload);
+        }
+        assert_eq!(tx.capacity(), SPEED_CONTROL_RESERVE);
+        for _ in 0..SPEED_CONTROL_RESERVE {
+            queue_speed_message(&tx, &done, |payload| payload);
+        }
+        assert_eq!(tx.capacity(), 0);
+        queue_speed_message(&tx, &done, |_| {
+            panic!("a full queue must not copy the payload")
+        });
+
+        for _ in 0..received_bulk {
+            assert_eq!(rx.try_recv().unwrap().as_slice(), bulk);
+        }
+        for _ in 0..SPEED_CONTROL_RESERVE {
+            assert_eq!(rx.try_recv().unwrap().as_slice(), done);
+        }
+        assert!(rx.try_recv().is_err());
+    }
 }

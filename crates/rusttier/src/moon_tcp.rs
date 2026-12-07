@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, onesh
 
 use crate::{
     IncomingPacket, NodeId, OutgoingPacket, PathFamily, ResolvedMoonEndpoint, SocketInfo,
-    WireTransport,
+    WirePacket, WireTransport,
 };
 
 pub(crate) const FIRST_STREAM_SOCKET: i64 = 1 << 62;
@@ -137,6 +137,34 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
         } else {
             self.send(packet).await
         }
+    }
+
+    fn try_enqueue_direct(&self, packet: WirePacket<'_>) -> Option<io::Result<()>> {
+        if packet.socket < FIRST_STREAM_SOCKET {
+            return self.underlay.try_enqueue_direct(packet);
+        }
+        // Speed-test sends must reserve in this stream's real queue, instead of
+        // reporting success in the runtime queue and later dropping on WouldBlock.
+        // This path never awaits on (or reroutes around) a congested stream.
+        Some((|| {
+            if !self.underlay.allow_path(None, -1, packet.remote) {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            let connections = self.shared.connections.read().unwrap();
+            let session = connections
+                .get(&packet.socket)
+                .filter(|session| session.remote == packet.remote)
+                .ok_or(io::ErrorKind::NotConnected)?;
+            let slot = session
+                .outgoing
+                .try_reserve()
+                .map_err(|error| match error {
+                    mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
+                    mpsc::error::TrySendError::Closed(()) => io::ErrorKind::NotConnected,
+                })?;
+            slot.send(packet.payload.to_vec());
+            Ok(())
+        })())
     }
 
     fn allow_path(&self, peer: Option<NodeId>, socket: i64, remote: SocketAddr) -> bool {
@@ -367,6 +395,64 @@ mod tests {
         async fn send(&self, _: OutgoingPacket) -> io::Result<()> {
             Err(io::ErrorKind::NotConnected.into())
         }
+    }
+
+    #[test]
+    fn direct_tcp_queue_admission_is_per_stream_and_does_not_drop_after_acceptance() {
+        let (wire, streams) = MoonTcpTransport::new(NoUdp);
+        let address = "192.0.2.30:8443".parse().unwrap();
+        let attach_queue = |socket, remote| {
+            let (outgoing, packets) = mpsc::channel(2);
+            let (_stop, _) = oneshot::channel();
+            streams.0.connections.write().unwrap().insert(
+                socket,
+                Connection {
+                    expected: None,
+                    listener: None,
+                    remote,
+                    outgoing,
+                    _stop,
+                },
+            );
+            packets
+        };
+        let socket = FIRST_STREAM_SOCKET;
+        let mut backlogged = attach_queue(socket, address);
+        let mut other = attach_queue(socket + 1, address);
+        let queue = |socket, remote, value| {
+            wire.try_enqueue_direct(WirePacket {
+                socket,
+                remote,
+                ttl: 0,
+                payload: &[value; MIN_DATAGRAM],
+            })
+        };
+
+        assert!(queue(0, address, 0).is_none());
+        queue(socket, address, 1).unwrap().unwrap();
+        queue(socket, address, 2).unwrap().unwrap();
+        assert_eq!(
+            queue(socket, address, 3).unwrap().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            queue(socket, "192.0.2.30:8444".parse().unwrap(), 4)
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotConnected
+        );
+        queue(socket + 1, address, 5).unwrap().unwrap();
+        assert_eq!(other.try_recv().unwrap(), vec![5; MIN_DATAGRAM]);
+        assert_eq!(backlogged.try_recv().unwrap(), vec![1; MIN_DATAGRAM]);
+        queue(socket, address, 3).unwrap().unwrap();
+        assert_eq!(backlogged.try_recv().unwrap(), vec![2; MIN_DATAGRAM]);
+        assert_eq!(backlogged.try_recv().unwrap(), vec![3; MIN_DATAGRAM]);
+        streams.close(socket);
+        assert_eq!(
+            queue(socket, address, 6).unwrap().unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
     }
 
     #[tokio::test]

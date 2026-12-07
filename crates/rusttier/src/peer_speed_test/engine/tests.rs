@@ -12,6 +12,7 @@ struct TestLink {
     authorized: bool,
     outgoing: Vec<Vec<u8>>,
     routes: Vec<Route>,
+    reject_complete: usize,
 }
 
 impl TestLink {
@@ -21,6 +22,7 @@ impl TestLink {
             authorized: true,
             outgoing: Vec::new(),
             routes: Vec::new(),
+            reject_complete: 0,
         }
     }
 }
@@ -32,6 +34,10 @@ impl Link for TestLink {
 
     fn send(&mut self, peer: u64, route: Route, payload: &[u8]) -> Result<bool, RuntimeError> {
         assert_eq!(peer, self.peer);
+        if self.reject_complete > 0 && message(payload) == Message::Complete {
+            self.reject_complete -= 1;
+            return Ok(false);
+        }
         self.outgoing.push(payload.to_vec());
         self.routes.push(route);
         Ok(true)
@@ -999,7 +1005,13 @@ fn independent_operations_and_composed_plan_have_no_implicit_wire_direction() {
             SERVER,
             NETWORK,
             (options(), mode),
-            (reply, Some(progress)),
+            (
+                reply,
+                PeerMeasurementObserver {
+                    progress: Some(progress),
+                    confirmed: None,
+                },
+            ),
             start,
         );
         let mut operations = Vec::new();
@@ -1100,7 +1112,7 @@ fn composed_plan_cancels_between_operations_and_never_downgrades() {
         SERVER,
         NETWORK,
         (options(), PeerMeasurementMode::Both),
-        (reply, None),
+        (reply, PeerMeasurementObserver::default()),
         start,
     );
     for tick in 1..250 {
@@ -1131,7 +1143,7 @@ fn composed_plan_cancels_between_operations_and_never_downgrades() {
         SERVER,
         NETWORK,
         (options(), PeerMeasurementMode::Both),
-        (reply, None),
+        (reply, PeerMeasurementObserver::default()),
         start,
     );
     let (key, _) = Message::decode(&cw.outgoing[0]).unwrap();
@@ -1161,7 +1173,7 @@ fn new_measurement_waits_for_the_previous_responder_slot_after_lost_complete() {
         SERVER,
         NETWORK,
         (options(), PeerMeasurementMode::Upload),
-        (reply, None),
+        (reply, PeerMeasurementObserver::default()),
         start,
     );
     let first_finished = (1..400)
@@ -1195,7 +1207,7 @@ fn new_measurement_waits_for_the_previous_responder_slot_after_lost_complete() {
         SERVER,
         NETWORK,
         (options(), PeerMeasurementMode::Ping),
-        (reply, None),
+        (reply, PeerMeasurementObserver::default()),
         second_started,
     );
     for tick in 1..800 {
@@ -1238,7 +1250,7 @@ fn composed_moon_plan_keeps_the_first_authenticated_socket_across_keys() {
             PeerSpeedTestOptions::unpaced(1_000),
             PeerMeasurementMode::Both,
         ),
-        (reply, None),
+        (reply, PeerMeasurementObserver::default()),
         start,
     );
     for tick in 1..1200 {
@@ -1342,4 +1354,368 @@ fn time_only_open_keeps_network_authorization_and_cannot_use_the_legacy_tag() {
         super::Message::decode(&wire.outgoing[0]),
         Some((_, Message::ChallengeOperation(Operation::Download, _)))
     ));
+}
+
+fn receiving_download(
+    link: &mut TestLink,
+    start: Instant,
+) -> (
+    Engine,
+    Key,
+    tokio::sync::oneshot::Receiver<Result<PeerMeasurementResult, PeerSpeedTestError>>,
+) {
+    let mut client = Engine::default();
+    let options = PeerSpeedTestOptions::unpaced(2_000);
+    let (reply, result) = tokio::sync::oneshot::channel();
+    client.measure(
+        link,
+        SERVER,
+        NETWORK,
+        (options, PeerMeasurementMode::Download),
+        (reply, PeerMeasurementObserver::default()),
+        start,
+    );
+    let session = client.session.as_mut().unwrap();
+    let key = session.key;
+    session.advance(
+        Stage::ReceiveDownload(ReceiveTrain::new(options, start)),
+        Some(Message::StartDownload),
+        options.duration() + HANDSHAKE,
+        start,
+    );
+    (client, key, result)
+}
+
+#[test]
+fn accepted_download_report_settles_across_deadline_without_extending_for_duplicates() {
+    for report_arrival_ms in [3_900, 2_200] {
+        let mut link = TestLink::new(SERVER);
+        let start = Instant::now();
+        let (mut engine, key, mut result) = receiving_download(&mut link, start);
+        let done = Message::DownloadDone(TrainReport {
+            sent: 3,
+            elapsed_us: 2_000_000,
+        });
+        let report_at = start + Duration::from_millis(report_arrival_ms);
+        let inject = |engine: &mut Engine, link: &mut TestLink, at, msg: Message| {
+            engine.receive_from(
+                link,
+                SERVER,
+                Route::Peer,
+                &msg.encode(key, &[0; PAYLOAD_BYTES]),
+                at,
+            );
+        };
+        inject(
+            &mut engine,
+            &mut link,
+            start + Duration::from_millis(100),
+            Message::Download(0),
+        );
+        inject(&mut engine, &mut link, report_at, done);
+        let during_settlement = report_at + Duration::from_millis(100);
+        inject(
+            &mut engine,
+            &mut link,
+            during_settlement,
+            Message::Download(1),
+        );
+        engine.tick(&mut link, during_settlement);
+        assert!(matches!(
+            result.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        inject(
+            &mut engine,
+            &mut link,
+            report_at + Duration::from_millis(140),
+            done,
+        );
+        let after_settlement = report_at + Duration::from_millis(151);
+        inject(
+            &mut engine,
+            &mut link,
+            after_settlement,
+            Message::Download(2),
+        );
+        engine.tick(&mut link, after_settlement);
+        let download = result.try_recv().unwrap().unwrap().download.unwrap();
+        assert_eq!(download.duration, Duration::from_secs(2));
+        assert_eq!(download.bytes_sent, 3 * PAYLOAD_BYTES as u64);
+        assert_eq!(download.bytes_received, 2 * PAYLOAD_BYTES as u64);
+    }
+}
+
+#[test]
+fn missing_invalid_or_expired_download_report_does_not_extend_deadline() {
+    for (received_ms, span_us) in [
+        (None, 0),
+        (Some(3_900), 2_000_001),
+        (Some(4_001), 2_000_000),
+    ] {
+        let mut link = TestLink::new(SERVER);
+        let start = Instant::now();
+        let (mut engine, key, mut result) = receiving_download(&mut link, start);
+        if let Some(ms) = received_ms {
+            let msg = Message::DownloadDone(TrainReport {
+                sent: 1,
+                elapsed_us: span_us,
+            });
+            engine.receive_from(
+                &mut link,
+                SERVER,
+                Route::Peer,
+                &msg.encode(key, &[0; PAYLOAD_BYTES]),
+                start + Duration::from_millis(ms),
+            );
+        }
+        engine.tick(&mut link, start + Duration::from_millis(4_001));
+        assert!(matches!(
+            result.try_recv().unwrap(),
+            Err(PeerSpeedTestError::Timeout)
+        ));
+    }
+}
+
+#[test]
+fn local_completion_backpressure_retries_with_a_bounded_authorized_window() {
+    for (rejected, revoked) in [(1, false), (usize::MAX, false), (1, true)] {
+        let mut link = TestLink::new(SERVER);
+        let start = Instant::now();
+        let (mut engine, key, mut result) = receiving_download(&mut link, start);
+        let done = Message::DownloadDone(TrainReport {
+            sent: 1,
+            elapsed_us: 2_000_000,
+        });
+        for (at, msg) in [
+            (start + Duration::from_millis(100), Message::Download(0)),
+            (start + Duration::from_millis(2_100), done),
+        ] {
+            engine.receive_from(
+                &mut link,
+                SERVER,
+                Route::Peer,
+                &msg.encode(key, &[0; PAYLOAD_BYTES]),
+                at,
+            );
+        }
+        link.reject_complete = rejected;
+        let settle = start + Duration::from_millis(2_250);
+        engine.tick(&mut link, settle);
+        assert!(matches!(
+            result.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        link.authorized = !revoked;
+        engine.tick(&mut link, settle + RETRY);
+        if revoked {
+            assert!(matches!(
+                result.try_recv().unwrap(),
+                Err(PeerSpeedTestError::Unauthorized)
+            ));
+            assert!(
+                !link
+                    .outgoing
+                    .iter()
+                    .any(|packet| message(packet) == Message::Complete)
+            );
+        } else if rejected == 1 {
+            assert_eq!(
+                result
+                    .try_recv()
+                    .unwrap()
+                    .unwrap()
+                    .download
+                    .unwrap()
+                    .bytes_received,
+                PAYLOAD_BYTES as u64
+            );
+            assert_eq!(
+                link.outgoing
+                    .iter()
+                    .filter(|packet| message(packet) == Message::Complete)
+                    .count(),
+                1
+            );
+        } else {
+            assert!(engine.active());
+            engine.tick(&mut link, settle + HANDSHAKE);
+            assert!(matches!(
+                result.try_recv().unwrap(),
+                Err(PeerSpeedTestError::Timeout)
+            ));
+        }
+    }
+}
+
+#[test]
+fn accepted_upload_report_settles_even_if_next_tick_is_after_original_deadline() {
+    let mut responder = Engine::default();
+    let mut link = TestLink::new(CLIENT);
+    let start = Instant::now();
+    let key = Key {
+        session: 1,
+        network: NETWORK,
+    };
+    let options = PeerSpeedTestOptions::unpaced(2_000);
+    let mut session = Session::new(
+        CLIENT,
+        key,
+        Route::Peer,
+        options,
+        Stage::ReceiveUpload(ReceiveTrain::new(options, start)),
+        start,
+    )
+    .unwrap();
+    session.operation = Some(Operation::Upload);
+    session.expiry = start + options.duration() + HANDSHAKE;
+    responder.session = Some(session);
+    for (millis, msg) in [
+        (100, Message::Upload(0)),
+        (
+            3_900,
+            Message::UploadDone(TrainReport {
+                sent: 2,
+                elapsed_us: 2_000_000,
+            }),
+        ),
+        (4_020, Message::Upload(1)),
+    ] {
+        responder.receive_from(
+            &mut link,
+            CLIENT,
+            Route::Peer,
+            &msg.encode(key, &[0; PAYLOAD_BYTES]),
+            start + Duration::from_millis(millis),
+        );
+    }
+    responder.tick(&mut link, start + Duration::from_millis(4_070));
+    assert!(matches!(
+        responder.session.as_ref().unwrap().stage,
+        Stage::WaitReverseComplete
+    ));
+    responder.tick(&mut link, start + Duration::from_millis(4_080));
+    assert_eq!(
+        link.outgoing
+            .iter()
+            .map(|packet| message(packet))
+            .collect::<Vec<_>>(),
+        [Message::UploadReport(2)]
+    );
+}
+
+#[test]
+fn confirmed_download_survives_later_upload_timeout_or_authorization_loss() {
+    for revoke_after_download in [false, true] {
+        let (mut client, mut server) = (Engine::default(), Engine::default());
+        let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
+        let (reply, mut result) = tokio::sync::oneshot::channel();
+        let (confirmed, snapshot) = tokio::sync::watch::channel(None);
+        let start = Instant::now();
+        client.measure(
+            &mut cw,
+            SERVER,
+            NETWORK,
+            (options(), PeerMeasurementMode::Both),
+            (
+                reply,
+                PeerMeasurementObserver {
+                    progress: None,
+                    confirmed: Some(confirmed),
+                },
+            ),
+            start,
+        );
+        assert!(snapshot.borrow().is_none());
+        let mut saw_upload_report = false;
+        for tick in 1..1600 {
+            let now = start + TICK * tick;
+            for payload in std::mem::take(&mut cw.outgoing) {
+                server.receive_from(&mut sw, CLIENT, Route::Peer, &payload, now);
+            }
+            for payload in std::mem::take(&mut sw.outgoing) {
+                if matches!(message(&payload), Message::UploadReport(_)) {
+                    saw_upload_report = true;
+                    continue;
+                }
+                client.receive_from(&mut cw, SERVER, Route::Peer, &payload, now);
+            }
+            client.tick(&mut cw, now);
+            server.tick(&mut sw, now);
+            if revoke_after_download
+                && snapshot
+                    .borrow()
+                    .is_some_and(|confirmed| confirmed.download.is_some())
+            {
+                cw.authorized = false;
+            }
+            if !client.active() {
+                break;
+            }
+        }
+
+        let outcome = result.try_recv().unwrap();
+        if revoke_after_download {
+            assert!(matches!(outcome, Err(PeerSpeedTestError::Unauthorized)));
+        } else {
+            assert!(saw_upload_report);
+            assert!(matches!(outcome, Err(PeerSpeedTestError::Timeout)));
+        }
+        let confirmed = snapshot.borrow().unwrap();
+        assert_eq!(confirmed.peer_id, SERVER);
+        assert_eq!(confirmed.network_id, NETWORK);
+        assert!(confirmed.download.unwrap().bytes_received > 0);
+        assert!(confirmed.upload.is_none());
+    }
+}
+
+#[test]
+fn confirmed_zero_is_not_missing_and_a_small_nonzero_result_remains_exact() {
+    for received in [0, 1] {
+        let mut link = TestLink::new(SERVER);
+        let start = Instant::now();
+        let (mut engine, key, mut result) = receiving_download(&mut link, start);
+        let (tx, snapshot) = tokio::sync::watch::channel(None);
+        engine
+            .session
+            .as_mut()
+            .unwrap()
+            .plan
+            .as_mut()
+            .unwrap()
+            .confirmed = Some(tx);
+        for seq in 0..received {
+            let data = Message::Download(seq).encode(key, &[0; PAYLOAD_BYTES]);
+            engine.receive_from(
+                &mut link,
+                SERVER,
+                Route::Peer,
+                &data,
+                start + Duration::from_millis(100),
+            );
+        }
+        let done = Message::DownloadDone(TrainReport {
+            sent: 2,
+            elapsed_us: 2_000_000,
+        })
+        .encode(key, &[0; PAYLOAD_BYTES]);
+        engine.receive_from(
+            &mut link,
+            SERVER,
+            Route::Peer,
+            &done,
+            start + Duration::from_millis(2_100),
+        );
+        assert!(snapshot.borrow().is_none());
+        engine.tick(&mut link, start + Duration::from_millis(2_250));
+        let result = result.try_recv().unwrap().unwrap();
+        assert_eq!(*snapshot.borrow(), Some(result));
+        assert!(result.upload.is_none());
+        let download = result.download.unwrap();
+        assert_eq!(
+            download.bytes_received,
+            u64::from(received) * PAYLOAD_BYTES as u64
+        );
+        assert_eq!(download.bits_per_second(), f64::from(received) * 4096.);
+    }
 }

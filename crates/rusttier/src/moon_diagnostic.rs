@@ -111,12 +111,37 @@ impl MoonTcpStreams {
         mode: crate::PeerMeasurementMode,
         progress: Option<tokio::sync::mpsc::Sender<crate::PeerSpeedTestProgress>>,
     ) -> Result<crate::MoonMeasurementResult, crate::PeerSpeedTestError> {
+        self.measurement_moon_path_with_observer(
+            node,
+            target,
+            tcp,
+            options,
+            mode,
+            crate::PeerMeasurementObserver {
+                progress,
+                confirmed: None,
+            },
+        )
+        .await
+    }
+
+    /// Measure on the exact route with a separately retained confirmed phase result.
+    #[cfg(feature = "peer-speed-test")]
+    pub async fn measurement_moon_path_with_observer(
+        &self,
+        node: &NodeHandle,
+        target: crate::MoonSpeedTestTarget,
+        tcp: Option<TcpStream>,
+        options: crate::PeerSpeedTestOptions,
+        mode: crate::PeerMeasurementMode,
+        observer: crate::PeerMeasurementObserver,
+    ) -> Result<crate::MoonMeasurementResult, crate::PeerSpeedTestError> {
         let options = options.validate_measurement()?;
         let (path, _stream) = self
             .attach_diagnostic_path(target.world, target.root, target.address, tcp)
             .await
             .map_err(RuntimeError::Io)?;
-        node.moon_measurement_with_progress(path, target.network_id, options, mode, progress)
+        node.moon_measurement_with_observer(path, target.network_id, options, mode, observer)
             .await
     }
 

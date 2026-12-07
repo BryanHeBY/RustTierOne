@@ -48,6 +48,20 @@ pub struct PeerSpeedTestProgress {
 
 pub(crate) type ProgressSender = Option<tokio::sync::mpsc::Sender<PeerSpeedTestProgress>>;
 
+/// Optional per-invocation telemetry, separate from the protocol and final status.
+///
+/// Use a fresh confirmed watch channel initialized with `None` for each run.
+/// A terminal error leaves the last authorized phase result available without
+/// treating the whole run as successful.
+#[derive(Clone, Default)]
+pub struct PeerMeasurementObserver {
+    /// Best-effort live samples. A full channel never delays the measurement.
+    pub progress: Option<tokio::sync::mpsc::Sender<PeerSpeedTestProgress>>,
+    /// Latest confirmed aggregate; unfinished transfer directions remain absent.
+    /// Copy the value out promptly rather than holding a watch borrow across await.
+    pub confirmed: Option<tokio::sync::watch::Sender<Option<PeerMeasurementResult>>>,
+}
+
 pub(crate) enum Reply {
     Peer(PeerReply),
     Measurement(MeasurementReply),

@@ -86,9 +86,9 @@ pub use peer_display_names::{DisplayedPeerName, PeerDisplayNameConfig, PeerNameS
 pub use peer_speed_test::{MoonMeasurementResult, MoonSpeedTestResult, MoonSpeedTestTarget};
 #[cfg(feature = "peer-speed-test")]
 pub use peer_speed_test::{
-    PeerMeasurementMode, PeerMeasurementResult, PeerSpeedTestDirection, PeerSpeedTestError,
-    PeerSpeedTestOptions, PeerSpeedTestPhase, PeerSpeedTestProgress, PeerSpeedTestResult,
-    PeerSpeedTestSupport,
+    PeerMeasurementMode, PeerMeasurementObserver, PeerMeasurementResult, PeerSpeedTestDirection,
+    PeerSpeedTestError, PeerSpeedTestOptions, PeerSpeedTestPhase, PeerSpeedTestProgress,
+    PeerSpeedTestResult, PeerSpeedTestSupport,
 };
 pub use runtime::{
     FramePort, FrameSender, NodeHandle, NodeRuntime, OwnedFrame, ReceivedFrame, RuntimeError,

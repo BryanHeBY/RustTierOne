@@ -14,9 +14,9 @@ use crate::{Node, NodeId, RuntimeError, StateStore};
 
 use super::protocol::{Key, Message, Operation, PAYLOAD_BYTES, TYPE_ID, TrainReport, direction};
 use super::{
-    PeerMeasurementMode, PeerMeasurementResult, PeerReply, PeerSpeedTestDirection,
-    PeerSpeedTestError, PeerSpeedTestOptions, PeerSpeedTestPhase, PeerSpeedTestProgress,
-    PeerSpeedTestResult, ProgressSender, Reply, SupportReply,
+    PeerMeasurementMode, PeerMeasurementObserver, PeerMeasurementResult, PeerReply,
+    PeerSpeedTestDirection, PeerSpeedTestError, PeerSpeedTestOptions, PeerSpeedTestPhase,
+    PeerSpeedTestProgress, PeerSpeedTestResult, ProgressSender, Reply, SupportReply,
 };
 
 use route::Route;
@@ -97,6 +97,7 @@ struct Target {
 struct ClientPlan {
     mode: PeerMeasurementMode,
     result: PeerMeasurementResult,
+    confirmed: Option<tokio::sync::watch::Sender<Option<PeerMeasurementResult>>>,
 }
 
 impl ClientPlan {
@@ -240,7 +241,7 @@ impl Engine {
         peer: u64,
         network: u64,
         (options, mode): (PeerSpeedTestOptions, PeerMeasurementMode),
-        (reply, progress): (super::MeasurementReply, ProgressSender),
+        (reply, observer): (super::MeasurementReply, PeerMeasurementObserver),
         now: Instant,
     ) {
         self.begin_measurement(
@@ -252,7 +253,7 @@ impl Engine {
             },
             options,
             mode,
-            (Reply::Measurement(reply), progress),
+            (Reply::Measurement(reply), observer),
             now,
         );
     }
@@ -264,7 +265,7 @@ impl Engine {
         endpoint: crate::ResolvedMoonEndpoint,
         network: u64,
         (options, mode): (PeerSpeedTestOptions, PeerMeasurementMode),
-        (reply, progress): (super::MoonMeasurementReply, ProgressSender),
+        (reply, observer): (super::MoonMeasurementReply, PeerMeasurementObserver),
         now: Instant,
     ) {
         self.begin_measurement(
@@ -276,7 +277,7 @@ impl Engine {
             },
             options,
             mode,
-            (Reply::MoonMeasurement(reply), progress),
+            (Reply::MoonMeasurement(reply), observer),
             now,
         );
     }
@@ -291,7 +292,7 @@ impl Engine {
         }: Target,
         options: PeerSpeedTestOptions,
         mode: PeerMeasurementMode,
-        (reply, progress): (Reply, ProgressSender),
+        (reply, observer): (Reply, PeerMeasurementObserver),
         now: Instant,
     ) {
         if reply.is_closed() {
@@ -332,9 +333,10 @@ impl Engine {
                         upload: None,
                         download: None,
                     },
+                    confirmed: observer.confirmed,
                 });
                 session.reply = Some(reply);
-                session.progress = progress.map(ProgressTap::new);
+                session.progress = observer.progress.map(ProgressTap::new);
                 self.session = Some(session);
             }
             Err(error) => reply.fail(error),
@@ -602,6 +604,20 @@ enum Stage {
     WaitUploadStart,
     AwaitUploadReady,
     WaitReverseComplete,
+    SendComplete {
+        pending: PendingCompletion,
+        retry_at: Instant,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum PendingCompletion {
+    Independent {
+        operation: Operation,
+        transfer: Option<PeerSpeedTestDirection>,
+        ping: Option<(Duration, Option<Duration>)>,
+    },
+    Legacy(PeerSpeedTestResult),
 }
 
 struct Prep {
@@ -903,7 +919,10 @@ impl Session {
         if matches!(message, Message::Cancel) {
             return Err(PeerSpeedTestError::Cancelled);
         }
-        if now >= self.expiry || self.reply.as_ref().is_some_and(Reply::is_closed) {
+        let receive_deadline = self
+            .expiry
+            .max(self.settle_deadline().unwrap_or(self.expiry));
+        if now >= receive_deadline || self.reply.as_ref().is_some_and(Reply::is_closed) {
             return Ok(Outcome::Active);
         }
         // Route, nonce key, identity, and session were checked by receive_from.
@@ -1073,11 +1092,19 @@ impl Session {
             }
             (Stage::ReceiveUpload(train), Message::Upload(sequence))
             | (Stage::ReceiveDownload(train), Message::Download(sequence)) => {
-                train.receive(sequence);
+                if train
+                    .settle_deadline()
+                    .is_none_or(|deadline| now < deadline)
+                {
+                    train.receive(sequence);
+                }
             }
             (Stage::ReceiveUpload(train), Message::UploadDone(report))
             | (Stage::ReceiveDownload(train), Message::DownloadDone(report)) => {
                 train.finish(report, self.options, now);
+                if train.settle_deadline().is_some() {
+                    self.retry = None;
+                }
             }
             (Stage::WaitUploadReport(report), Message::UploadReport(received))
                 if received <= report.sent =>
@@ -1097,10 +1124,11 @@ impl Session {
                     );
                 }
                 if let Some(download) = self.download {
-                    if !self.send(link, Message::Complete)? {
-                        return Err(PeerSpeedTestError::Timeout);
-                    }
-                    return Ok(Outcome::Completed(self.measurement(upload, download)));
+                    return self.start_completion(
+                        link,
+                        PendingCompletion::Legacy(self.measurement(upload, download)),
+                        now,
+                    );
                 }
                 self.upload = Some(upload);
                 self.advance(
@@ -1157,10 +1185,54 @@ impl Session {
         ping: Option<(Duration, Option<Duration>)>,
         now: Instant,
     ) -> Result<Outcome, PeerSpeedTestError> {
+        self.start_completion(
+            link,
+            PendingCompletion::Independent {
+                operation,
+                transfer,
+                ping,
+            },
+            now,
+        )
+    }
+
+    fn start_completion(
+        &mut self,
+        link: &mut impl Link,
+        pending: PendingCompletion,
+        now: Instant,
+    ) -> Result<Outcome, PeerSpeedTestError> {
         self.check(link, now)?;
-        if !self.send(link, Message::Complete)? {
-            return Err(PeerSpeedTestError::Timeout);
+        if self.send(link, Message::Complete)? {
+            return self.finish_completion(pending, now);
         }
+        // Temporary local backpressure must not discard a validated result. Retain
+        // the same authenticated operation and retry only its terminal message.
+        self.advance(
+            Stage::SendComplete {
+                pending,
+                retry_at: now + RETRY,
+            },
+            None,
+            HANDSHAKE,
+            now,
+        );
+        Ok(Outcome::Active)
+    }
+
+    fn finish_completion(
+        &mut self,
+        pending: PendingCompletion,
+        now: Instant,
+    ) -> Result<Outcome, PeerSpeedTestError> {
+        let (operation, transfer, ping) = match pending {
+            PendingCompletion::Independent {
+                operation,
+                transfer,
+                ping,
+            } => (operation, transfer, ping),
+            PendingCompletion::Legacy(result) => return Ok(Outcome::Completed(result)),
+        };
         let plan = self.plan.as_mut().expect("initiator-only result");
         match operation {
             Operation::Ping => {
@@ -1173,6 +1245,9 @@ impl Session {
         }
         if plan.mode != PeerMeasurementMode::Both && operation != Operation::Ping {
             plan.result.rtt = self.rtt;
+        }
+        if let Some(confirmed) = &plan.confirmed {
+            confirmed.send_replace(Some(plan.result));
         }
         let Some(next) = plan.next(operation) else {
             return Ok(Outcome::Measured(plan.result));
@@ -1208,11 +1283,21 @@ impl Session {
         }
     }
 
+    fn settle_deadline(&self) -> Option<Instant> {
+        match &self.stage {
+            Stage::ReceiveDownload(train) | Stage::ReceiveUpload(train) => train.settle_deadline(),
+            _ => None,
+        }
+    }
+
     fn tick(&mut self, link: &mut impl Link, now: Instant) -> Result<Outcome, PeerSpeedTestError> {
         if self.reply.as_ref().is_some_and(Reply::is_closed) {
             return Ok(Outcome::Dropped);
         }
-        if now >= self.expiry {
+        // Expiry is the deadline for accepting a report, not for consuming it.
+        // Once accepted, settlement is bounded by the report's immutable
+        // deadline; the next tick can finish it even if the executor ran late.
+        if now >= self.expiry && self.settle_deadline().is_none() {
             return Err(
                 if self.operation.is_some()
                     && matches!(self.stage, Stage::Opening | Stage::Confirming)
@@ -1227,6 +1312,20 @@ impl Session {
         }
         if now >= self.authorization && !matches!(self.stage, Stage::Unconfirmed(_)) {
             self.check(link, now)?;
+        }
+        if let Stage::SendComplete { pending, retry_at } = self.stage {
+            if now < retry_at {
+                return Ok(Outcome::Active);
+            }
+            self.check(link, now)?;
+            if self.send(link, Message::Complete)? {
+                return self.finish_completion(pending, now);
+            }
+            self.stage = Stage::SendComplete {
+                pending,
+                retry_at: now + RETRY,
+            };
+            return Ok(Outcome::Active);
         }
         if let Some((message, retry)) = self.retry
             && now >= retry
@@ -1346,16 +1445,14 @@ impl Session {
                         self.download = Some(download);
                         Some((Stage::AwaitUploadReady, Message::StartUpload))
                     } else {
-                        if !self.send(link, Message::Complete)? {
-                            return Err(PeerSpeedTestError::Timeout);
-                        }
-                        return Ok(Outcome::Completed(
-                            self.measurement(
-                                self.upload
-                                    .expect("legacy download follows acknowledged upload"),
-                                download,
-                            ),
-                        ));
+                        let upload = self
+                            .upload
+                            .expect("legacy download follows acknowledged upload");
+                        return self.start_completion(
+                            link,
+                            PendingCompletion::Legacy(self.measurement(upload, download)),
+                            now,
+                        );
                     }
                 } else {
                     None
