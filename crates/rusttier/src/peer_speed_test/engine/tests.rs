@@ -1235,6 +1235,17 @@ fn new_measurement_waits_for_the_previous_responder_slot_after_lost_complete() {
 #[cfg(feature = "moon-endpoints")]
 #[test]
 fn legacy_moon_fallback_keeps_the_first_authenticated_socket_across_keys() {
+    legacy_moon_fallback_case(false);
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn legacy_moon_fallback_keeps_download_when_upload_report_is_lost() {
+    legacy_moon_fallback_case(true);
+}
+
+#[cfg(feature = "moon-endpoints")]
+fn legacy_moon_fallback_case(drop_upload_report: bool) {
     use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
 
     let address = "192.0.2.10:9993".parse().unwrap();
@@ -1252,6 +1263,8 @@ fn legacy_moon_fallback_keeps_the_first_authenticated_socket_across_keys() {
     let (mut client, mut server) = (Engine::default(), Engine::default());
     let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
     let (reply, mut result) = tokio::sync::oneshot::channel();
+    let (confirmed, snapshot) = tokio::sync::watch::channel(None);
+    let mut upload_reports = 0;
     let start = Instant::now();
     client.measure_moon(
         &mut cw,
@@ -1261,7 +1274,13 @@ fn legacy_moon_fallback_keeps_the_first_authenticated_socket_across_keys() {
             PeerSpeedTestOptions::unpaced(1_000),
             PeerMeasurementMode::Both,
         ),
-        (reply, PeerMeasurementObserver::default()),
+        (
+            reply,
+            PeerMeasurementObserver {
+                progress: None,
+                confirmed: Some(confirmed),
+            },
+        ),
         start,
     );
     for tick in 1..1200 {
@@ -1302,6 +1321,12 @@ fn legacy_moon_fallback_keeps_the_first_authenticated_socket_across_keys() {
                     Stage::Opening
                 ));
             }
+            if matches!(message(&packet), Message::UploadReport(_)) {
+                upload_reports += 1;
+                if drop_upload_report {
+                    continue;
+                }
+            }
             client.receive_direct(&mut cw, client_path, &packet, now);
         }
         client.tick(&mut cw, now);
@@ -1310,7 +1335,17 @@ fn legacy_moon_fallback_keeps_the_first_authenticated_socket_across_keys() {
             break;
         }
     }
-    let result = result.try_recv().unwrap().unwrap();
+    let result = result.try_recv().unwrap();
+    assert!(upload_reports > 0, "must actually reach the upload report");
+    if drop_upload_report {
+        assert!(matches!(result, Err(PeerSpeedTestError::Timeout)));
+        let confirmed = snapshot.borrow().unwrap();
+        assert_eq!(confirmed.network_id, NETWORK);
+        assert!(confirmed.download.unwrap().bytes_received > 0);
+        assert!(confirmed.upload.is_none());
+        return;
+    }
+    let result = result.unwrap();
     assert_eq!(result.endpoint, endpoint);
     assert_eq!(result.local_socket, 17);
     assert_eq!(result.measurement.network_id, NETWORK);
@@ -1322,20 +1357,20 @@ fn legacy_moon_fallback_keeps_the_first_authenticated_socket_across_keys() {
 #[test]
 fn moon_suite_uses_one_authenticated_session_and_fences_transport_and_phase() {
     for tcp in [false, true] {
-        moon_suite_case(tcp, false, false, None);
+        moon_suite_case(tcp, false, false, None, false);
     }
 }
 
 #[cfg(feature = "moon-endpoints")]
 #[test]
 fn moon_suite_cancels_at_handoff_and_retains_confirmed_download() {
-    moon_suite_case(true, true, false, None);
+    moon_suite_case(true, true, false, None, false);
 }
 
 #[cfg(feature = "moon-endpoints")]
 #[test]
 fn moon_suite_completed_upload_survives_blocked_final_close() {
-    moon_suite_case(false, false, true, None);
+    moon_suite_case(false, false, true, None, false);
 }
 
 #[cfg(feature = "moon-endpoints")]
@@ -1350,14 +1385,20 @@ enum TcpUploadFault {
 #[test]
 fn tcp_suite_upload_uses_first_byte_clock_and_does_not_wait_for_sender_done() {
     for fault in [TcpUploadFault::BlockedDone, TcpUploadFault::LostDone] {
-        moon_suite_case(true, false, false, Some(fault));
+        moon_suite_case(true, false, false, Some(fault), false);
     }
 }
 
 #[cfg(feature = "moon-endpoints")]
 #[test]
 fn tcp_suite_no_upload_payload_times_out_with_download_still_confirmed() {
-    moon_suite_case(true, false, false, Some(TcpUploadFault::NoPayload));
+    moon_suite_case(true, false, false, Some(TcpUploadFault::NoPayload), false);
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn moon_udp_suite_recovers_from_first_lost_authenticated_challenge() {
+    moon_suite_case(false, false, false, None, true);
 }
 
 #[cfg(feature = "moon-endpoints")]
@@ -1366,6 +1407,7 @@ fn moon_suite_case(
     cancel: bool,
     block_final_close: bool,
     upload_fault: Option<TcpUploadFault>,
+    drop_first_challenge: bool,
 ) {
     use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
 
@@ -1495,6 +1537,9 @@ fn moon_suite_case(
                 Message::ChallengeSuiteV1(_) | Message::ChallengeSuiteV2(_)
             ) {
                 suite_challenges += 1;
+                if drop_first_challenge && suite_challenges == 1 {
+                    continue;
+                }
             }
             if upload_fault.is_some() {
                 assert_ne!(
@@ -1553,7 +1598,7 @@ fn moon_suite_case(
         return;
     }
     let result = result.unwrap();
-    assert_eq!(suite_challenges, 1);
+    assert_eq!(suite_challenges, 1 + usize::from(drop_first_challenge));
     assert_eq!(final_complete, usize::from(!block_final_close));
     assert!(dropped_ready);
     assert_eq!(result.endpoint, endpoint);
