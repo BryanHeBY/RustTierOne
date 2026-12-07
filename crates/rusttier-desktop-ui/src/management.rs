@@ -229,15 +229,32 @@ impl SpeedTestRun {
         self.completed_report().or(self.confirmed_partial.as_ref())
     }
 
+    fn retain_confirmed(&mut self, mut report: PeerMeasurementReport) {
+        if let Some(earlier) = self.confirmed_partial.take()
+            && earlier.peer_id == report.peer_id
+            && earlier.network_id == report.network_id
+        {
+            report.download = report.download.or(earlier.download);
+            report.upload = report.upload.or(earlier.upload);
+            report.jitter_ms = report.jitter_ms.or(earlier.jitter_ms);
+        }
+        self.confirmed_partial = Some(report);
+    }
+
     fn finish(&mut self, result: Result<SpeedMeasurement, String>) {
         let reply = result.map(|(reply, partial)| {
-            self.confirmed_partial = if matches!(reply, PeerMeasurementReply::TimedOut) {
-                partial
+            if matches!(reply, PeerMeasurementReply::TimedOut) {
+                if let Some(partial) = partial {
+                    self.retain_confirmed(partial);
+                }
             } else {
-                None
-            };
+                self.confirmed_partial = None;
+            }
             reply
         });
+        if reply.is_err() {
+            self.confirmed_partial = None;
+        }
         self.state = PeerSpeedTestState::Complete(reply);
     }
 
@@ -274,8 +291,13 @@ pub(crate) struct RateSample {
 
 impl SpeedTrace {
     fn absorb(&mut self, sample: PeerSpeedTestProgress) {
-        // Partial and dropped observations are valid; never invent missing samples.
+        // Ignore stale observations before they can change either the active phase or metrics.
         if self.phase != Some(sample.phase) {
+            if self.finished_directions.contains(&sample.phase)
+                || (sample.phase == PeerSpeedTestPhase::Latency && self.phase.is_some())
+            {
+                return;
+            }
             if let Some(phase @ (PeerSpeedTestPhase::Upload | PeerSpeedTestPhase::Download)) =
                 self.phase
                 && !self.finished_directions.contains(&phase)
@@ -284,6 +306,8 @@ impl SpeedTrace {
             }
             self.phase_elapsed_ms = 0.;
             self.loaded_latency_ms = None;
+        } else if sample.elapsed_ms < self.phase_elapsed_ms {
+            return;
         }
         if sample.elapsed_ms.is_finite() && sample.elapsed_ms >= 0. {
             self.phase_elapsed_ms = self.phase_elapsed_ms.max(sample.elapsed_ms);
@@ -947,14 +971,18 @@ fn start_speed_test(
                         let on_progress = |sample| {
                             update_speed_run(&response, id, |run| run.trace.absorb(sample));
                         };
+                        let mut on_confirmed = |report| {
+                            update_speed_run(&response, id, |run| run.retain_confirmed(report));
+                        };
                         match &destination {
                             SpeedTestDestination::Peer(peer) => {
                                 client
-                                    .peer_measurement_with_partial(
+                                    .peer_measurement_observed(
                                         peer,
                                         &options,
                                         PeerMeasurementMode::Both,
                                         on_progress,
+                                        Some(&mut on_confirmed),
                                     )
                                     .await
                             }
@@ -964,7 +992,7 @@ fn start_speed_test(
                                 endpoint,
                             } => {
                                 client
-                                    .moon_measurement_with_partial(
+                                    .moon_measurement_observed(
                                         world,
                                         &MoonSpeedTestRequest {
                                             root: root.clone(),
@@ -974,6 +1002,7 @@ fn start_speed_test(
                                         },
                                         PeerMeasurementMode::Both,
                                         on_progress,
+                                        Some(&mut on_confirmed),
                                     )
                                     .await
                             }
@@ -1812,12 +1841,27 @@ mod live_desktop_tests {
             }),
             moon_endpoint: None,
         };
-        run.finish(Ok((PeerMeasurementReply::TimedOut, Some(report.clone()))));
+        run.retain_confirmed(report.clone());
+        assert!(run.completed_report().is_none());
+        assert_eq!(run.confirmed_report().unwrap().download, report.download);
+        assert!(run.confirmed_report().unwrap().upload.is_none());
+
+        // A later upload-only event must not erase the download. A UI-side
+        // timeout can occur before a terminal partial report arrives.
+        let mut upload = report.clone();
+        upload.upload = upload.download.take();
+        upload.jitter_ms = None;
+        run.retain_confirmed(upload.clone());
+        let both = run.confirmed_report().unwrap().clone();
+        assert_eq!(both.download, report.download);
+        assert_eq!(both.upload, upload.upload);
+        assert_eq!(both.jitter_ms, report.jitter_ms);
+        run.finish(Ok((PeerMeasurementReply::TimedOut, None)));
         assert!(matches!(
             run.state,
             PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::TimedOut))
         ));
-        assert_eq!(run.confirmed_report(), Some(&report));
+        assert_eq!(run.confirmed_report(), Some(&both));
         assert!(run.completed_report().is_none());
         run.finish(Ok((PeerMeasurementReply::Cancelled, Some(report.clone()))));
         assert!(run.confirmed_report().is_none());
@@ -1928,6 +1972,34 @@ mod live_desktop_tests {
             published.borrow().speed_test.as_ref().unwrap().state,
             PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Cancelled))
         ));
+    }
+
+    #[test]
+    fn stale_speed_samples_cannot_resurrect_finished_phase_or_metrics() {
+        use PeerSpeedTestPhase::{Download, Latency, Upload};
+
+        for (first, second) in [(Download, Upload), (Upload, Download)] {
+            let mut trace = SpeedTrace::default();
+            let sample = |phase, elapsed_ms, loaded_latency_ms| PeerSpeedTestProgress {
+                phase,
+                elapsed_ms,
+                bits_per_second: Some(0.),
+                rtt_ms: None,
+                loaded_latency_ms,
+                jitter_ms: None,
+            };
+            trace.absorb(sample(first, 1900., None));
+            trace.absorb(sample(second, 200., Some(45.)));
+            let current = trace.clone();
+            for stale in [
+                sample(first, 1950., Some(99.)),
+                sample(second, 100., Some(1.)),
+                sample(Latency, 500., Some(9.)),
+            ] {
+                trace.absorb(stale);
+                assert_eq!(trace, current);
+            }
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ use rusttier_management_client::peer_speed_test::{
     MeasurementEvent, MoonSpeedTestEndpoint, PeerMeasurementMode, PeerMeasurementReply,
     PeerMeasurementReport, PeerSpeedTestPhase as WirePhase, PeerSpeedTestProgress as WireProgress,
     PeerSpeedTestReply, PeerSpeedTestReport, PeerSpeedTestRequest, PeerSpeedTestSupport,
-    PeerSpeedTestTransfer, SPEED_TEST_STREAM_CONTENT_TYPE,
+    PeerSpeedTestTransfer, SPEED_TEST_CONFIRMATIONS_HEADER, SPEED_TEST_STREAM_CONTENT_TYPE,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -69,13 +69,12 @@ async fn measurement(
     Json(MeasurementRequest { mode, request }): Json<MeasurementRequest<PeerSpeedTestRequest>>,
 ) -> MeasurementResponse {
     let id = hex_id(&id, 10)?;
-    respond_with_partial(&headers, move |progress| async move {
+    respond_with_partial(&headers, move |observer, confirmed| async move {
         let Some(network) =
             network_for_test(&control.node, id, request.network_id.as_deref()).await?
         else {
             return Ok((PeerMeasurementReply::SharedNetworkRequired, None));
         };
-        let (observer, confirmed) = measurement_observer(progress);
         let result = control
             .node
             .peer_measurement_with_observer(
@@ -91,7 +90,7 @@ async fn measurement(
     .await
 }
 
-pub(super) fn measurement_observer(
+fn measurement_observer(
     progress: Progress,
 ) -> (
     PeerMeasurementObserver,
@@ -183,8 +182,8 @@ where
     F: Future<Output = std::result::Result<R, ApiError>> + Send + 'static,
     R: serde::Serialize + Send + 'static,
 {
-    respond_with_partial(headers, move |progress| {
-        let operation = measure(progress);
+    respond_with_partial(headers, move |observer, _| {
+        let operation = measure(observer.progress);
         async move { Ok((operation.await?, None)) }
     })
     .await
@@ -200,7 +199,7 @@ struct TerminalMeasurement<R> {
 
 pub(super) async fn respond_with_partial<F, R>(
     headers: &HeaderMap,
-    measure: impl FnOnce(Progress) -> F,
+    measure: impl FnOnce(PeerMeasurementObserver, watch::Receiver<Option<PeerMeasurementResult>>) -> F,
 ) -> MeasurementResponse
 where
     F: Future<Output = std::result::Result<(R, Option<PeerMeasurementReport>), ApiError>>
@@ -213,23 +212,48 @@ where
         .and_then(|value| value.to_str().ok())
         != Some(SPEED_TEST_STREAM_CONTENT_TYPE)
     {
-        return Ok(Json(measure(None).await?.0).into_response());
+        let (observer, confirmed) = measurement_observer(None);
+        return Ok(Json(measure(observer, confirmed).await?.0).into_response());
     }
 
     let (progress, mut samples) = mpsc::channel(16);
     let (frames, receive) = mpsc::channel(16);
-    let measurement = measure(Some(progress));
+    let (observer, mut confirmed) = measurement_observer(Some(progress));
+    let measurement = measure(observer, confirmed.clone());
+    let offer_confirmations = headers
+        .get(SPEED_TEST_CONFIRMATIONS_HEADER)
+        .is_some_and(|value| value == "1");
     tokio::spawn(async move {
         tokio::pin!(measurement);
         let mut open = true;
+        let mut stream_confirmed = offer_confirmations;
+        // Leave space for one completion per direction and the terminal result.
+        let reserved = if offer_confirmations { 3 } else { 1 };
         let result = loop {
             tokio::select! {
                 // Dropping the measurement releases its cancellation-aware SDK reply.
                 biased;
                 () = frames.closed() => return,
+                update = confirmed.changed(), if stream_confirmed => {
+                    if update.is_err() {
+                        stream_confirmed = false;
+                    } else {
+                        let report = *confirmed.borrow_and_update();
+                        if let Some(report) = report.filter(|r| r.download.is_some() || r.upload.is_some())
+                            && frames.capacity() > 1
+                            && let Ok(slot) = frames.try_reserve()
+                            && let Some(frame) = encode(&json!({
+                                "event": "confirmed",
+                                "report": measurement_report(report, None),
+                            }))
+                        {
+                            slot.send(frame);
+                        }
+                    }
+                }
                 sample = samples.recv(), if open => {
                     if let Some(sample) = sample {
-                        publish_sample(&frames, sample);
+                        publish_sample(&frames, sample, reserved);
                     } else {
                         open = false;
                     }
@@ -240,7 +264,7 @@ where
         // The measurement can send its last sample and return in the same poll.
         // Drain at most the fixed-size sample queue before writing the terminal reply.
         while let Ok(sample) = samples.try_recv() {
-            publish_sample(&frames, sample);
+            publish_sample(&frames, sample, reserved);
         }
         let terminal = match result {
             Ok((reply, confirmed)) => encode(&TerminalMeasurement {
@@ -268,10 +292,10 @@ where
         .into_response())
 }
 
-fn publish_sample(frames: &mpsc::Sender<Bytes>, sample: PeerSpeedTestProgress) {
+fn publish_sample(frames: &mpsc::Sender<Bytes>, sample: PeerSpeedTestProgress, reserved: usize) {
     // Slow readers may miss live samples, but a full sample queue must
     // not hold the completed measurement open waiting to enqueue its result.
-    if frames.capacity() > 1
+    if frames.capacity() > reserved
         && let Ok(slot) = frames.try_reserve()
         && let Some(frame) = encode(&MeasurementEvent::<PeerSpeedTestReply>::Progress {
             sample: wire_progress(sample),
@@ -462,7 +486,7 @@ mod progress_tests {
         for headers in [streaming(), HeaderMap::new()] {
             let streaming = headers.contains_key(header::ACCEPT);
             let receive = receive.clone();
-            let response = respond_with_partial(&headers, |_| async move {
+            let response = respond_with_partial(&headers, |_, _| async move {
                 measurement_reply(Err(PeerSpeedTestError::Timeout), None, &receive)
             })
             .await
@@ -489,33 +513,105 @@ mod progress_tests {
         }
     }
 
+    #[tokio::test]
+    async fn only_opted_in_clients_receive_confirmations_before_terminal() {
+        use axum::body::HttpBody as _;
+
+        for opted_in in [false, true] {
+            let mut headers = streaming();
+            if opted_in {
+                headers.insert(SPEED_TEST_CONFIRMATIONS_HEADER, "1".parse().unwrap());
+            }
+            let (release, wait) = oneshot::channel();
+            let response = respond_with_partial(&headers, |observer, _| async move {
+                observer
+                    .confirmed
+                    .unwrap()
+                    .send_replace(Some(PeerMeasurementResult {
+                        peer_id: 1,
+                        network_id: 2,
+                        rtt: Duration::from_millis(18),
+                        jitter: None,
+                        download: Some(rusttier::PeerSpeedTestDirection {
+                            bytes_received: 0,
+                            bytes_sent: 128,
+                            duration: Duration::from_millis(2000),
+                        }),
+                        upload: None,
+                    }));
+                let _ = wait.await;
+                Ok((PeerMeasurementReply::TimedOut, None))
+            })
+            .await
+            .ok()
+            .unwrap();
+            let mut body = response.into_body();
+            if opted_in {
+                let frame = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+                let frame: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+                assert_eq!(frame["event"], "confirmed");
+                assert_eq!(frame["report"]["download"]["bitsPerSecond"], 0.0);
+                assert!(frame["report"].get("upload").is_none());
+            }
+            release.send(()).unwrap();
+            let bytes = axum::body::to_bytes(body, 8192).await.unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<MeasurementEvent<PeerMeasurementReply>>(&bytes).unwrap(),
+                MeasurementEvent::Result {
+                    reply: PeerMeasurementReply::TimedOut
+                }
+            ));
+        }
+    }
+
     #[test]
-    fn progress_backlog_preserves_a_terminal_slot() {
-        let (frames, mut receiver) = mpsc::channel(16);
-        for _ in 0..32 {
-            publish_sample(
-                &frames,
-                PeerSpeedTestProgress {
-                    phase: PeerSpeedTestPhase::Download,
-                    elapsed: Duration::from_millis(125),
-                    bits_per_second: Some(8_192.),
-                    rtt: None,
-                    loaded_rtt: None,
-                    jitter: None,
-                },
-            );
+    fn progress_backlog_preserves_confirmation_and_terminal_slots() {
+        for reserved in [1, 3] {
+            let (frames, mut receiver) = mpsc::channel(16);
+            for _ in 0..32 {
+                publish_sample(
+                    &frames,
+                    PeerSpeedTestProgress {
+                        phase: PeerSpeedTestPhase::Download,
+                        elapsed: Duration::from_millis(125),
+                        bits_per_second: Some(8_192.),
+                        rtt: None,
+                        loaded_rtt: None,
+                        jitter: None,
+                    },
+                    reserved,
+                );
+            }
+            assert_eq!(frames.capacity(), reserved);
+            let confirmed = Bytes::from_static(b"confirmed");
+            for _ in 1..reserved {
+                frames.try_send(confirmed.clone()).unwrap();
+            }
+            let terminal = encode(&MeasurementEvent::Result {
+                reply: PeerSpeedTestReply::Busy,
+            })
+            .unwrap();
+            frames.try_send(terminal.clone()).unwrap();
+            for _ in 0..(16 - reserved) {
+                let frame = receiver.try_recv().unwrap();
+                assert_ne!(frame, confirmed);
+                assert_ne!(frame, terminal);
+            }
+            for _ in 1..reserved {
+                assert_eq!(receiver.try_recv().unwrap(), confirmed);
+            }
+            assert_eq!(receiver.try_recv().unwrap(), terminal);
+            assert!(receiver.try_recv().is_err());
         }
-        assert_eq!(frames.capacity(), 1);
-        let terminal = encode(&MeasurementEvent::Result {
-            reply: PeerSpeedTestReply::Busy,
-        })
-        .unwrap();
-        frames.try_send(terminal.clone()).unwrap();
-        for _ in 0..15 {
-            assert_ne!(receiver.try_recv().unwrap(), terminal);
-        }
-        assert_eq!(receiver.try_recv().unwrap(), terminal);
-        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

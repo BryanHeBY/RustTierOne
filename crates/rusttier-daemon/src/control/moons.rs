@@ -65,15 +65,14 @@ async fn measurement(
     >,
 ) -> super::peer_speed_test::MeasurementResponse {
     use super::peer_speed_test::{
-        measurement_limits, measurement_observer, measurement_reply, network_for_test,
-        respond_with_partial, sdk_mode,
+        measurement_limits, measurement_reply, network_for_test, respond_with_partial, sdk_mode,
     };
     use rusttier_management_client::peer_speed_test::{
         MoonSpeedTestEndpoint, PeerMeasurementReply,
     };
 
     let id = moon_id(&id)?;
-    respond_with_partial(&headers, move |progress| async move {
+    respond_with_partial(&headers, move |observer, confirmed| async move {
         let Some((service, (root, endpoint))) = configured_measurement_endpoint(
             &control,
             id,
@@ -92,7 +91,6 @@ async fn measurement(
             return Ok((PeerMeasurementReply::SharedNetworkRequired, None));
         };
         let label = endpoint.to_string();
-        let (observer, confirmed) = measurement_observer(progress);
         match service
             .measurement(
                 &control.node,
