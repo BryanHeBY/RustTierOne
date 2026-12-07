@@ -1316,10 +1316,7 @@ fn legacy_moon_fallback_case(drop_upload_report: bool) {
                     &packet,
                     now,
                 );
-                assert!(matches!(
-                    client.session.as_ref().unwrap().stage,
-                    Stage::Opening
-                ));
+                assert!(matches!(client.moon.front().unwrap().stage, Stage::Opening));
             }
             if matches!(message(&packet), Message::UploadReport(_)) {
                 upload_reports += 1;
@@ -1566,7 +1563,7 @@ fn moon_suite_case(
                     now,
                 );
                 assert!(matches!(
-                    client.session.as_ref().unwrap().stage,
+                    client.moon.front().unwrap().stage,
                     Stage::AwaitUploadReady
                 ));
                 continue;
@@ -2269,10 +2266,7 @@ fn composed_moon_handoff_case(tcp: bool, drop_upload: bool) {
                     &packet,
                     now,
                 );
-                assert!(matches!(
-                    client.session.as_ref().unwrap().stage,
-                    Stage::Opening
-                ));
+                assert!(matches!(client.moon.front().unwrap().stage, Stage::Opening));
             }
             if !matches!(message(&packet), Message::DownloadDone(_)) {
                 client.receive_direct(&mut cw, client_path, &packet, now);
@@ -2463,7 +2457,7 @@ fn moon_udp_responder_remembers_completion_before_sender_window_ends() {
                 &packet,
                 now + options.duration() + COOLDOWN,
             );
-            assert_eq!(responder.session.as_ref().unwrap().key, upload);
+            assert_eq!(responder.moon.front().unwrap().key, upload);
         }
     }
 }

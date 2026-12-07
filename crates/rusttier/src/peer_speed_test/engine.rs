@@ -4,9 +4,12 @@ mod route;
 mod support;
 mod train;
 
+#[cfg(all(test, feature = "moon-endpoints"))]
+mod concurrency_tests;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -42,6 +45,13 @@ const UDP_HANDOFF_OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const UDP_HANDOFF_COMPLETE_RETRIES: u8 = 5;
 const CHECK_AUTHORIZATION: Duration = Duration::from_millis(100);
 const ADMISSION_INTERVAL: Duration = Duration::from_millis(40);
+// Each direction of ownership has its own quota so inbound saturation cannot
+// displace locally initiated measurements. These limits bound state, not Mbps.
+const MOON_INCOMING: usize = 8;
+const MOON_OUTGOING: usize = 8;
+const MOON_PENDING: usize = 8;
+const MOON_RETIRED: usize = 64;
+const MOON_QUEUE_TIMEOUT: Duration = OPERATION_OPEN_TIMEOUT;
 const TICK: Duration = Duration::from_millis(10);
 const FIRST_LATENCY_SAMPLE: Duration = Duration::from_millis(250);
 const LATENCY_INTERVAL: Duration = Duration::from_secs(1);
@@ -131,9 +141,27 @@ impl ClientPlan {
     }
 }
 
+struct PendingMoon {
+    target: Target,
+    options: PeerSpeedTestOptions,
+    mode: PeerMeasurementMode,
+    reply: Reply,
+    observer: PeerMeasurementObserver,
+    expires: Instant,
+}
+
+struct RetiredMoon {
+    peer: u64,
+    key: Key,
+    expires: Instant,
+}
+
 pub(crate) struct Engine {
     respondent: bool,
     session: Option<Session>,
+    moon: VecDeque<Session>,
+    pending_moon: VecDeque<PendingMoon>,
+    retired_moon: VecDeque<RetiredMoon>,
     cooldown: Option<Instant>,
     next_admission: Option<Instant>,
     support: support::Checks,
@@ -150,6 +178,9 @@ impl Engine {
         Self {
             respondent,
             session: None,
+            moon: VecDeque::new(),
+            pending_moon: VecDeque::new(),
+            retired_moon: VecDeque::new(),
             cooldown: None,
             next_admission: None,
             support: support::Checks::default(),
@@ -158,20 +189,24 @@ impl Engine {
 
     #[cfg(test)]
     fn active(&self) -> bool {
-        self.session.is_some()
+        self.session.is_some() || !self.moon.is_empty() || !self.pending_moon.is_empty()
     }
 
     pub(crate) fn delay(&self, now: Instant) -> Option<Duration> {
-        if let Some(session) = self.session.as_ref() {
-            if session.options.is_unpaced()
-                && let Stage::SendUpload(train) | Stage::SendDownload(train) = &session.stage
-            {
-                return Some(train.retry_delay());
-            }
-            Some(TICK)
-        } else {
-            self.support.delay(now)
-        }
+        self.session
+            .iter()
+            .chain(&self.moon)
+            .map(|session| {
+                if session.options.is_unpaced()
+                    && let Stage::SendUpload(train) | Stage::SendDownload(train) = &session.stage
+                {
+                    return train.retry_delay();
+                }
+                TICK
+            })
+            .chain(self.support.delay(now))
+            .chain((!self.pending_moon.is_empty()).then_some(TICK))
+            .min()
     }
 
     pub(crate) fn check_support(
@@ -187,16 +222,29 @@ impl Engine {
 
     pub(crate) fn set_respondent(&mut self, link: &mut impl Link, enabled: bool, now: Instant) {
         self.respondent = enabled;
-        if !enabled
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.reply.is_none())
+        if enabled {
+            return;
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.reply.is_none())
         {
             if let Some(session) = self.session.take() {
                 session.cancel(link);
             }
             self.cooldown = Some(now + COOLDOWN);
+        }
+        for _ in 0..self.moon.len() {
+            let Some(session) = self.moon.pop_front() else {
+                break;
+            };
+            if session.reply.is_none() {
+                session.cancel(link);
+                self.retire_moon(&session, now);
+            } else {
+                self.moon.push_back(session);
+            }
         }
     }
 
@@ -278,18 +326,92 @@ impl Engine {
         (reply, observer): (super::MoonMeasurementReply, PeerMeasurementObserver),
         now: Instant,
     ) {
-        self.begin_measurement(
-            link,
-            Target {
-                peer: endpoint.root,
-                network,
-                route: Route::moon(endpoint),
-            },
-            options,
-            mode,
-            (Reply::MoonMeasurement(reply), observer),
-            now,
-        );
+        let target = Target {
+            peer: endpoint.root,
+            network,
+            route: Route::moon(endpoint),
+        };
+        let reply = Reply::MoonMeasurement(reply);
+        if reply.is_closed() {
+            return;
+        }
+        if let Err(error) = options.validate_measurement() {
+            reply.fail(error);
+            return;
+        }
+        if target.peer == 0 || target.peer >> 40 != 0 || target.network == 0 {
+            reply.fail(PeerSpeedTestError::InvalidOptions);
+            return;
+        }
+        // A completed/cancelled waiter should not take a slot from a live request.
+        self.poll_pending_moon(link, now);
+        if self.moon_outgoing_available() {
+            self.begin_measurement(link, target, options, mode, (reply, observer), now);
+        } else if self.pending_moon.len() < MOON_PENDING {
+            match link.authorize(target.peer, network) {
+                Ok(true) => {}
+                Ok(false) => {
+                    reply.fail(PeerSpeedTestError::Unauthorized);
+                    return;
+                }
+                Err(error) => {
+                    reply.fail(error.into());
+                    return;
+                }
+            }
+            self.pending_moon.push_back(PendingMoon {
+                target,
+                options,
+                mode,
+                reply,
+                observer,
+                expires: now + MOON_QUEUE_TIMEOUT,
+            });
+        } else {
+            reply.fail(PeerSpeedTestError::Busy);
+        }
+    }
+
+    fn moon_outgoing_available(&self) -> bool {
+        self.moon
+            .iter()
+            .filter(|session| session.reply.is_some())
+            .count()
+            < MOON_OUTGOING
+    }
+
+    fn poll_pending_moon(&mut self, link: &mut impl Link, now: Instant) {
+        self.pending_moon
+            .retain(|pending| !pending.reply.is_closed());
+        while self
+            .pending_moon
+            .front()
+            .is_some_and(|pending| now >= pending.expires || self.moon_outgoing_available())
+        {
+            let Some(pending) = self.pending_moon.pop_front() else {
+                break;
+            };
+            if now >= pending.expires {
+                pending.reply.fail(PeerSpeedTestError::Busy);
+            } else {
+                self.begin_measurement(
+                    link,
+                    pending.target,
+                    pending.options,
+                    pending.mode,
+                    (pending.reply, pending.observer),
+                    now,
+                );
+            }
+        }
+    }
+
+    fn add_session(&mut self, session: Session, direct: bool) {
+        if direct {
+            self.moon.push_back(session);
+        } else {
+            self.session = Some(session);
+        }
     }
 
     fn begin_measurement(
@@ -313,7 +435,11 @@ impl Engine {
             if peer == 0 || peer >> 40 != 0 || network == 0 {
                 return Err(PeerSpeedTestError::InvalidOptions);
             }
-            if !self.available(now) {
+            if if route.is_moon() {
+                !self.moon_outgoing_available()
+            } else {
+                !self.available(now)
+            } {
                 return Err(PeerSpeedTestError::Busy);
             }
             if !link.authorize(peer, network)? {
@@ -357,7 +483,7 @@ impl Engine {
                 });
                 session.reply = Some(reply);
                 session.progress = observer.progress.map(ProgressTap::new);
-                self.session = Some(session);
+                self.add_session(session, route.is_moon());
             }
             Err(error) => reply.fail(error),
         }
@@ -383,7 +509,11 @@ impl Engine {
             if peer == 0 || peer >> 40 != 0 || network == 0 {
                 return Err(PeerSpeedTestError::InvalidOptions);
             }
-            if !self.available(now) {
+            if if route.is_moon() {
+                !self.moon_outgoing_available()
+            } else {
+                !self.available(now)
+            } {
                 return Err(PeerSpeedTestError::Busy);
             }
             if !link.authorize(peer, network)? {
@@ -412,7 +542,7 @@ impl Engine {
                 });
                 session.reply = Some(reply);
                 session.progress = progress.map(ProgressTap::new);
-                self.session = Some(session);
+                self.add_session(session, route.is_moon());
             }
             Err(error) => {
                 reply.fail(error);
@@ -473,26 +603,19 @@ impl Engine {
             }
             _ => {}
         }
-        if let Some(session) = self.session.as_mut() {
-            if session.key == key && session.peer == peer && session.route.accepts(source) {
-                #[cfg(feature = "moon-endpoints")]
-                if matches!(session.stage, Stage::Opening) && session.accepts_challenge(message) {
-                    session.route.bind(source);
+        let same_key = |session: &Session| session.key == key && session.peer == peer;
+        if let Some(index) = self.moon.iter().position(same_key) {
+            let Some(mut session) = self.moon.remove(index) else {
+                return;
+            };
+            if session.route.accepts(source) {
+                let outcome = Self::deliver(&mut session, link, source, message, now);
+                if !matches!(outcome, Ok(Outcome::Active)) {
+                    self.retire_moon(&session, now);
+                    Self::reply(session, outcome);
+                    return;
                 }
-                let outcome = session.receive(link, message, now);
-                if message != Message::Cancel
-                    && matches!(&outcome, Err(error) if !matches!(error, PeerSpeedTestError::Cancelled))
-                {
-                    session.cancel(link);
-                }
-                self.finish(outcome, now);
-            } else if let Message::OpenSuiteV1(_, id) | Message::OpenSuiteV2(_, id) = message {
-                crate::speed_diagnostics::record(format_args!(
-                    "event=suite-admission side=responder suite_id={id} decision=slot-busy"
-                ));
             } else if session.suite
-                && session.key == key
-                && session.peer == peer
                 && matches!(
                     message,
                     Message::ChallengeSuiteV1(_)
@@ -506,6 +629,25 @@ impl Engine {
                     format_args!("reason=path-mismatch"),
                 );
             }
+            self.moon.insert(index, session);
+            return;
+        }
+        if self.session.as_ref().is_some_and(same_key) {
+            if let Some(session) = self.session.as_mut()
+                && session.route.accepts(source)
+            {
+                let outcome = Self::deliver(session, link, source, message, now);
+                self.finish(outcome, now);
+            }
+            return;
+        }
+        let direct = !matches!(source, Route::Peer);
+        if direct
+            && self
+                .retired_moon
+                .iter()
+                .any(|entry| entry.peer == peer && entry.key == key && now < entry.expires)
+        {
             return;
         }
         let (options, reversed, operation, suite_id, tcp_credit) = match message {
@@ -526,23 +668,33 @@ impl Engine {
             }
             _ => return,
         };
-        if !self.respondent
-            || !self.available(now)
-            || self.next_admission.is_some_and(|next| now < next)
-        {
+        let reject = if !self.respondent {
+            Some("disabled")
+        } else if direct {
+            (self
+                .moon
+                .iter()
+                .filter(|session| session.reply.is_none())
+                .count()
+                >= MOON_INCOMING)
+                .then_some("capacity")
+        } else {
+            (!self.available(now) || self.next_admission.is_some_and(|next| now < next))
+                .then_some("cooldown")
+        };
+        if let Some(reason) = reject {
             if let Some(id) = suite_id {
-                let reason = if !self.respondent {
-                    "disabled"
-                } else {
-                    "cooldown"
-                };
                 crate::speed_diagnostics::record(format_args!(
                     "event=suite-admission side=responder suite_id={id} decision={reason}"
                 ));
             }
+            // The initiator's normal authenticated Open retry waits for capacity.
+            // Do not queue unconfirmed inbound opens or allocate on rejected packets.
             return;
         }
-        self.next_admission = Some(now + ADMISSION_INTERVAL);
+        if !direct {
+            self.next_admission = Some(now + ADMISSION_INTERVAL);
+        }
         if !link.authorize(peer, key.network).unwrap_or(false) {
             if let Some(id) = suite_id {
                 crate::speed_diagnostics::record(format_args!(
@@ -566,9 +718,42 @@ impl Engine {
                 session.trace("suite-admission", format_args!("decision=accepted"));
             }
             if matches!(session.send(link, session.challenge(proof)), Ok(true)) {
-                self.session = Some(session);
+                self.add_session(session, direct);
             }
         }
+    }
+
+    fn deliver(
+        session: &mut Session,
+        link: &mut impl Link,
+        _source: Route,
+        message: Message,
+        now: Instant,
+    ) -> Result<Outcome, PeerSpeedTestError> {
+        #[cfg(feature = "moon-endpoints")]
+        if matches!(session.stage, Stage::Opening) && session.accepts_challenge(message) {
+            session.route.bind(_source);
+        }
+        let outcome = session.receive(link, message, now);
+        if message != Message::Cancel
+            && matches!(&outcome, Err(error) if !matches!(error, PeerSpeedTestError::Cancelled))
+        {
+            session.cancel(link);
+        }
+        outcome
+    }
+
+    fn retire_moon(&mut self, session: &Session, now: Instant) {
+        // Late duplicate Opens for a recently finished operation must not
+        // create a new responder or consume another admission slot.
+        if self.retired_moon.len() >= MOON_RETIRED {
+            self.retired_moon.pop_front();
+        }
+        self.retired_moon.push_back(RetiredMoon {
+            peer: session.peer,
+            key: session.key,
+            expires: now + OPERATION_OPEN_TIMEOUT,
+        });
     }
 
     pub(crate) fn tick(&mut self, link: &mut impl Link, now: Instant) {
@@ -580,6 +765,26 @@ impl Engine {
             }
             self.finish(outcome, now);
         }
+        // Rotate even when all sessions remain live so a continuously ready
+        // bulk flow is not always first in the shared transport queue.
+        self.moon.rotate_left(usize::from(self.moon.len() > 1));
+        for _ in 0..self.moon.len() {
+            let Some(mut session) = self.moon.pop_front() else {
+                break;
+            };
+            let outcome = session.tick(link, now);
+            if matches!(outcome, Ok(Outcome::Active)) {
+                self.moon.push_back(session);
+            } else {
+                if outcome.is_err() || matches!(outcome, Ok(Outcome::Dropped)) {
+                    session.cancel(link);
+                }
+                self.retire_moon(&session, now);
+                Self::reply(session, outcome);
+            }
+        }
+        self.retired_moon.retain(|entry| now < entry.expires);
+        self.poll_pending_moon(link, now);
     }
 
     fn available(&self, now: Instant) -> bool {
@@ -594,6 +799,10 @@ impl Engine {
         let Some(session) = self.session.take() else {
             return;
         };
+        Self::reply(session, outcome);
+    }
+
+    fn reply(session: Session, outcome: Result<Outcome, PeerSpeedTestError>) {
         if let Some(reply) = session.reply {
             match outcome {
                 Ok(Outcome::Completed(result)) => match reply {
