@@ -24,6 +24,60 @@ const ATTEMPT: Duration = Duration::from_secs(3);
 const TOTAL: Duration = Duration::from_secs(24);
 const PARALLEL: usize = 8;
 
+// Speed diagnostics are opt-in and intentionally omit endpoints and credentials.
+#[cfg(feature = "peer-speed-test")]
+struct MeasurementPreflight {
+    enabled: bool,
+    started: Instant,
+    transport: &'static str,
+    stage: &'static str,
+}
+
+#[cfg(feature = "peer-speed-test")]
+impl MeasurementPreflight {
+    fn new(transport: MoonTransport) -> Self {
+        let transport = match transport {
+            MoonTransport::Tcp => "tcp",
+            MoonTransport::Udp => "udp",
+        };
+        Self {
+            enabled: std::env::var_os("RUSTTIER_SPEED_DIAGNOSTICS").is_some_and(|v| v == "1"),
+            started: Instant::now(),
+            transport,
+            stage: "slot",
+        }
+    }
+
+    fn enter(&mut self, stage: &'static str) {
+        self.stage = stage;
+        self.record("enter");
+    }
+
+    fn record(&self, outcome: &str) {
+        if self.enabled {
+            let utc = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            eprintln!(
+                "rusttier-speed: time_ms={utc} event=moon-preflight transport={} stage={} elapsed_ms={} outcome={outcome}",
+                self.transport,
+                self.stage,
+                self.started.elapsed().as_millis()
+            );
+        }
+    }
+}
+
+#[cfg(feature = "peer-speed-test")]
+impl Drop for MeasurementPreflight {
+    fn drop(&mut self) {
+        if self.stage != "engine" {
+            self.record("stopped-before-engine");
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct MoonProbe {
     config: watch::Receiver<Config>,
@@ -139,17 +193,27 @@ impl MoonProbe {
         F: std::future::Future<Output = Result<T, rusttier::PeerSpeedTestError>>,
     {
         use rusttier::PeerSpeedTestError as Error;
+        let transport = endpoint.transport();
+        let mut trace = MeasurementPreflight::new(transport);
+        trace.record("enter");
         let slot = self.capacity.try_acquire().map_err(|_| Error::Busy)?;
+        trace.enter("credentials");
         let peers = node.peer_speed_test_networks(vec![root]).await?;
         let peer_verified = peers
             .get(&root)
             .is_some_and(|networks| networks.contains(&network_id));
+        trace.record(if peer_verified {
+            "cached"
+        } else {
+            "not-cached"
+        });
+        trace.enter("resolve");
         let addresses = tokio::time::timeout(ATTEMPT, endpoint.resolve())
             .await
             .map_err(|_| Error::Timeout)?
             .map_err(|_| Error::Unavailable)?;
         let addresses = speed_test_addresses(addresses, requested_address)?;
-        let transport = endpoint.transport();
+        trace.enter("verify-config");
         let choice = (root, endpoint);
         let still_configured = || async {
             Ok::<_, rusttier::RuntimeError>(
@@ -170,17 +234,27 @@ impl MoonProbe {
             // Resolve a hostname to one authenticated address before measuring it.
             // The lightweight checks use the same global limit as other probes.
             drop(slot);
+            trace.enter("authenticated-path-probe");
             let deadline = Instant::now() + ATTEMPT;
             let probes = stream::iter(addresses)
                 .map(|address| self.attempt(node, world, root, choice.1.clone(), address, deadline))
                 .buffer_unordered(PARALLEL);
-            let address = verified_speed_address(probes).await?;
+            let address = verified_speed_address(probes).await.inspect_err(|error| {
+                trace.record(if matches!(error, Error::Timeout) {
+                    "timed-out"
+                } else {
+                    "unavailable"
+                });
+            })?;
+            trace.record("verified");
+            trace.enter("reacquire-slot");
             (
                 address,
                 self.capacity.try_acquire().map_err(|_| Error::Busy)?,
             )
         };
         let tcp = if transport == MoonTransport::Tcp {
+            trace.enter("tcp-connect");
             Some(
                 tokio::time::timeout(ATTEMPT, connect_moon_tcp(address, &self.underlay))
                     .await
@@ -214,6 +288,7 @@ impl MoonProbe {
             address,
             network_id,
         };
+        trace.enter("engine");
         let measure = measure(target, stream);
         tokio::select! {
             biased;
