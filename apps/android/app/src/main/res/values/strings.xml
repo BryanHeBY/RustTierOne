@@ -167,5 +167,9 @@
     <string name="moon_selection_fallback">If the preferred endpoint cannot be reached, RustTier tries other paths.</string>
     <string name="moon_prefer_endpoint">Prefer this endpoint</string>
     <string name="moon_restore_automatic">Restore automatic selection</string>
+    <string name="moon_prefer_short">Prefer</string>
+    <string name="moon_restore_short">Restore auto</string>
+    <string name="moon_endpoint_prefer_description">Prefer %1$s for root %2$s</string>
+    <string name="moon_endpoint_restore_description">Restore automatic selection for %1$s, root %2$s</string>
     <string name="moon_speed_start">Start speed test</string>
 </resources>

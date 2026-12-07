@@ -351,6 +351,7 @@ internal fun MoonDetail(
                     val row = MoonEndpointRow(root.id, url)
                     MoonEndpointCard(
                         row, probe.rowsFor(row), probe, moon.preferred == row, sessionActive,
+                        changePreference = { prefer(if (moon.preferred == row) null else row) },
                         openDetails = { openEndpoint(row) },
                         openSpeed = { speedEndpoint = row.selectionKey },
                     )
@@ -470,7 +471,8 @@ private fun MoonSpeedButton(
 @Composable
 private fun MoonEndpointCard(
     endpoint: MoonEndpointRow, results: List<MoonProbeRow>, probe: MoonProbeState?,
-    preferred: Boolean, speedEnabled: Boolean, openDetails: () -> Unit, openSpeed: () -> Unit,
+    preferred: Boolean, speedEnabled: Boolean, changePreference: () -> Unit,
+    openDetails: () -> Unit, openSpeed: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val tone = probeTone(results, probe)
@@ -487,6 +489,10 @@ private fun MoonEndpointCard(
     val summary = listOfNotNull(status, latency).joinToString(", ")
     val detailsDescription = stringResource(R.string.moon_endpoint_row_description, endpoint.url, endpoint.root, summary)
     val speedDescription = stringResource(R.string.moon_endpoint_speed_description, endpoint.url, endpoint.root)
+    val preferenceDescription = stringResource(
+        if (preferred) R.string.moon_endpoint_restore_description else R.string.moon_endpoint_prefer_description,
+        endpoint.url, endpoint.root,
+    )
     Card(Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow)) {
         Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -509,8 +515,16 @@ private fun MoonEndpointCard(
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = openDetails, modifier = Modifier.semantics { contentDescription = detailsDescription }) {
-                    Text(stringResource(R.string.moon_endpoint_details))
+                // Keep Speed at the right edge; allow the other actions to wrap at a large font size.
+                FlowRow(Modifier.weight(1f)) {
+                    TextButton(onClick = openDetails, modifier = Modifier.semantics { contentDescription = detailsDescription }) {
+                        Text(stringResource(R.string.moon_endpoint_details))
+                    }
+                    TextButton(onClick = changePreference, modifier = Modifier.semantics {
+                        contentDescription = preferenceDescription
+                    }) {
+                        Text(stringResource(if (preferred) R.string.moon_restore_short else R.string.moon_prefer_short))
+                    }
                 }
                 TextButton(onClick = openSpeed, modifier = Modifier.semantics { contentDescription = speedDescription },
                     enabled = speedEnabled) {

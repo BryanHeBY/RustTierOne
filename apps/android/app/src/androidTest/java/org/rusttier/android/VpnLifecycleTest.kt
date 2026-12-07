@@ -17,6 +17,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -97,14 +98,23 @@ class VpnLifecycleTest {
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         ) as MainActivity
         val automation = instrumentation.uiAutomation
+        val settings = MoonSettings.get(context)
+        val previous = settings.view.value
+        fun publish(entries: List<MoonEntry>) {
+            settings.receive(org.json.JSONObject().put("entries", org.json.JSONArray(entries.map(MoonEntry::json)))
+                .put("results", org.json.JSONObject()).toString())
+        }
         var openedDetails: MoonEndpointRow? = null
         try {
             instrumentation.runOnMainSync {
+                publish(listOf(moon))
                 activity.setContent {
                     MaterialTheme {
                         Box(Modifier.width(320.dp)) {
-                            MoonDetail(moon, null, null, ConnectionState(selectedProfiles = setOf("aabbccddee000001")),
-                                false, Modifier, openEndpoint = { openedDetails = it }, test = {}, remove = {}, prefer = {})
+                            val entry = settings.view.collectAsState().value.firstOrNull { it.id == moon.id } ?: moon
+                            MoonDetail(entry, null, null, ConnectionState(selectedProfiles = setOf("aabbccddee000001")),
+                                false, Modifier, openEndpoint = { openedDetails = it }, test = {}, remove = {},
+                                prefer = { settings.prefer(moon.id, it) })
                         }
                     }
                 }
@@ -118,14 +128,37 @@ class VpnLifecycleTest {
             automation.waitForControl(first, clickable = false)
             val row = Rect().also { automation.waitForControl(rowLabel).getBoundsInScreen(it) }
             val firstButton = Rect().also { automation.waitForControl(firstLabel).getBoundsInScreen(it) }
-            assertTrue("Speed action must be a separate rightmost control", firstButton.left >= row.right)
+            val preferLabel = context.getString(R.string.moon_endpoint_prefer_description, first, root)
+            val prefButton = Rect().also { automation.waitForControl(preferLabel).getBoundsInScreen(it) }
+            assertTrue("Speed action must be a separate rightmost control", firstButton.left >= prefButton.right)
+            assertTrue("Preference must be independent from endpoint details", prefButton.left >= row.right)
+            automation.clickControl(preferLabel)
+            val clearLabel = context.getString(R.string.moon_endpoint_restore_description, first, root)
+            automation.waitForControl(clearLabel)
+            assertEquals(MoonEndpointRow(root, first), settings.view.value.single().preferred)
+            fun savedEndpoint(): String? {
+                val raw = context.getSharedPreferences("moon-orbits", 0).getString("endpoint-preferences", "[]")
+                val choices = org.json.JSONArray(raw)
+                return (0 until choices.length()).map(choices::getJSONObject)
+                    .firstOrNull { it.getString("world") == moon.id }?.getString("endpoint")
+            }
+            assertEquals(first, savedEndpoint())
+            automation.clickControl(clearLabel)
+            automation.waitForControl(preferLabel)
+            assertNull(settings.view.value.single().preferred)
+            assertNull(savedEndpoint())
+            assertNull("Preference action must not open endpoint details", openedDetails)
             assertTrue("Speed action must have a 48dp touch target",
                 firstButton.height() >= (48 * context.resources.displayMetrics.density).toInt() - 1)
             automation.clickScrollableControl(secondLabel, header, "opening exact speed test")
             automation.waitForControl(second, clickable = false)
             assertNull("Speed action must not open endpoint details", openedDetails)
         } finally {
-            instrumentation.runOnMainSync { activity.finish() }
+            instrumentation.runOnMainSync {
+                settings.prefer(moon.id, null)
+                activity.finish()
+                publish(previous)
+            }
         }
     }
 
