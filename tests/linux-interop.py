@@ -5982,6 +5982,31 @@ def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address, 
                 assert_test(endpoint, address, "--network", network, capped=False,
                             duration_ms=duration_ms, mode=mode)
                 print(f"Exact Moon matrix passed: {endpoint} {mode} {duration_ms} ms", flush=True)
+    if not legacy_responder:
+        # Start two full measurements against the same root and exact socket.
+        # Unlike the sequential matrix, don't retry Busy: we expect both to run.
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        for endpoint, address in ((udp, f"{host}:{PORT}"), (tcp, listen)):
+            barrier = Barrier(2, timeout=5)
+
+            def concurrent_measurement():
+                barrier.wait()
+                return measure(endpoint, "--network", network, duration_ms=1000)
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(concurrent_measurement) for _ in range(2)]
+                for future in futures:
+                    status, data = future.result()
+                    if status != 0 or data.get("outcome") != "complete":
+                        raise RuntimeError(f"concurrent Moon test failed for {endpoint}: {status} {data}")
+                    report = data["report"]
+                    verify_speed_measurement(client, report, root_id, network, capped=True,
+                                             receiver_owned_download=False, duration_ms=1000, mode="both")
+                    if report.get("moonEndpoint") != {"moonId": world, "endpoint": endpoint, "address": address}:
+                        raise RuntimeError(f"concurrent Moon test changed physical path: {report}")
+            print(f"Two concurrent sessions completed on exact endpoint {endpoint}", flush=True)
     status, data = measure(tcp_name, "--address", f"{unserved_host}:18443")
     if status != 1 or data.get("outcome") != "unavailable":
         raise RuntimeError(f"the explicitly pinned DNS address unexpectedly fell back: {status} {data}")
