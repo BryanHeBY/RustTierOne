@@ -1,13 +1,15 @@
 //! Share the traffic controls and gauges between peer and physical Moon tests.
 
+use std::collections::VecDeque;
+
 use gpui_kit::base::Selectable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_management_client::peer_speed_test::{
-    PeerMeasurementReply, PeerSpeedTestPhase, PeerSpeedTestRequest, PeerSpeedTestSupport,
-    PeerSpeedTestTransfer,
+    PeerMeasurementReply, PeerMeasurementReport, PeerSpeedTestPhase, PeerSpeedTestRequest,
+    PeerSpeedTestSupport, PeerSpeedTestTransfer,
 };
 
 use super::DesktopView;
@@ -190,7 +192,7 @@ impl DesktopView {
                 let report = match status {
                     Some(PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Complete {
                         report,
-                    }))) => Some(report),
+                    }))) => Some(report.as_ref()),
                     _ => None,
                 };
                 let rate_scale = display_rate_scale(
@@ -236,61 +238,15 @@ impl DesktopView {
                                 )
                             }),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_4()
-                            .child(latency_metric(
-                                view.local("Latency", "延迟"),
-                                report.map(|report| report.rtt_ms).or(trace.rtt_ms),
-                                cx,
-                            ))
-                            .child(latency_metric(
-                                view.local("Jitter", "抖动"),
-                                report
-                                    .and_then(|report| report.jitter_ms)
-                                    .or(trace.jitter_ms),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(gauge(
-                                GaugeReading {
-                                    title: view.local("Download", "下载"),
-                                    transfer: report.and_then(|r| r.download.as_ref()),
-                                    sample: trace.download.back(),
-                                    progress: direction_progress(
-                                        trace,
-                                        PeerSpeedTestPhase::Download,
-                                        duration_ms,
-                                        report.is_some_and(|r| r.download.is_some()),
-                                    ),
-                                    color: download_color(cx),
-                                    rate_scale,
-                                },
-                                cx,
-                            ))
-                            .child(gauge(
-                                GaugeReading {
-                                    title: view.local("Upload", "上传"),
-                                    transfer: report.and_then(|r| r.upload.as_ref()),
-                                    sample: trace.upload.back(),
-                                    progress: direction_progress(
-                                        trace,
-                                        PeerSpeedTestPhase::Upload,
-                                        duration_ms,
-                                        report.is_some_and(|r| r.upload.is_some()),
-                                    ),
-                                    color: theme.muted_foreground,
-                                    rate_scale,
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(speed_chart(view, trace, duration_ms, rate_scale, cx))
+                    .child(speed_metrics_panel(
+                        |english, chinese| view.local(english, chinese),
+                        trace,
+                        report,
+                        duration_ms,
+                        rate_scale,
+                        !active && status.is_some(),
+                        cx,
+                    ))
                     .child(
                         div()
                             .text_sm()
@@ -556,6 +512,93 @@ fn download_color(cx: &App) -> Hsla {
     }
 }
 
+fn speed_metrics_panel(
+    local: impl Fn(&'static str, &'static str) -> &'static str + Copy,
+    trace: &SpeedTrace,
+    report: Option<&PeerMeasurementReport>,
+    duration_ms: u32,
+    rate_scale: f64,
+    settled: bool,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(latency_metric(
+                    local("Latency", "延迟"),
+                    report.map(|report| report.rtt_ms).or(trace.rtt_ms),
+                    cx,
+                ))
+                .child(latency_metric(
+                    local("Jitter", "抖动"),
+                    report
+                        .and_then(|report| report.jitter_ms)
+                        .or(trace.jitter_ms),
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(gauge(
+                    GaugeReading {
+                        title: local("Download", "下载"),
+                        transfer: report.and_then(|r| r.download.as_ref()),
+                        samples: &trace.download,
+                        settled: trace
+                            .finished_directions
+                            .contains(&PeerSpeedTestPhase::Download)
+                            || settled,
+                        final_caption: local("Average received", "实收均速"),
+                        live_caption: local("Live received", "实时接收"),
+                        last_caption: local("Last sample", "末次采样"),
+                        last_nonzero_caption: local("Last nonzero sample", "末次非零采样"),
+                        progress: direction_progress(
+                            trace,
+                            PeerSpeedTestPhase::Download,
+                            duration_ms,
+                            report.is_some_and(|r| r.download.is_some()),
+                        ),
+                        color: download_color(cx),
+                        rate_scale,
+                    },
+                    cx,
+                ))
+                .child(gauge(
+                    GaugeReading {
+                        title: local("Upload", "上传"),
+                        transfer: report.and_then(|r| r.upload.as_ref()),
+                        samples: &trace.upload,
+                        settled: trace
+                            .finished_directions
+                            .contains(&PeerSpeedTestPhase::Upload)
+                            || settled,
+                        final_caption: local("Peer-received average", "对端实收均速"),
+                        live_caption: local("Live local send", "实时发送"),
+                        last_caption: local("Last sample", "末次采样"),
+                        last_nonzero_caption: local("Last nonzero sample", "末次非零采样"),
+                        progress: direction_progress(
+                            trace,
+                            PeerSpeedTestPhase::Upload,
+                            duration_ms,
+                            report.is_some_and(|r| r.upload.is_some()),
+                        ),
+                        color: theme.muted_foreground,
+                        rate_scale,
+                    },
+                    cx,
+                )),
+        )
+        .child(speed_chart(local, trace, duration_ms, rate_scale, cx))
+}
+
 fn latency_metric(label: &'static str, sample: Option<f64>, cx: &App) -> Div {
     let accent: Hsla = if cx.theme().mode.is_dark() {
         rgb(0xd68d8e).into()
@@ -567,23 +610,31 @@ fn latency_metric(label: &'static str, sample: Option<f64>, cx: &App) -> Div {
         .flex()
         .flex_col()
         .items_center()
-        .child(div().text_size(px(16.)).child(label))
+        .min_w_0()
+        .child(div().text_size(px(16.)).text_center().child(label))
         .child(
-            div()
-                .h(px(42.))
-                .flex()
-                .items_baseline()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(32.))
-                        .font_weight(FontWeight::LIGHT)
-                        .text_color(accent)
-                        .child(sample.map_or_else(|| "—".to_owned(), |ms| format!("{ms:.1}"))),
-                )
-                .when(sample.is_some(), |row| {
-                    row.child(div().text_xs().child("ms"))
-                }),
+            div().h(px(42.)).flex().items_center().child(
+                div()
+                    .relative()
+                    .text_size(px(32.))
+                    .font_weight(FontWeight::LIGHT)
+                    .text_color(accent)
+                    .child(sample.map_or_else(|| "—".to_owned(), |ms| format!("{ms:.1}")))
+                    .when(sample.is_some(), |value| {
+                        value.child(
+                            div()
+                                .absolute()
+                                .left_full()
+                                .w(px(24.))
+                                .bottom(px(5.))
+                                .ml_1()
+                                .text_xs()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(cx.theme().muted_foreground)
+                                .child("ms"),
+                        )
+                    }),
+            ),
         )
 }
 
@@ -620,26 +671,70 @@ fn display_rate_scale(samples: impl IntoIterator<Item = f64>) -> f64 {
 struct GaugeReading<'a> {
     title: &'static str,
     transfer: Option<&'a PeerSpeedTestTransfer>,
-    sample: Option<&'a RateSample>,
+    samples: &'a VecDeque<RateSample>,
+    settled: bool,
+    final_caption: &'static str,
+    live_caption: &'static str,
+    last_caption: &'static str,
+    last_nonzero_caption: &'static str,
     progress: f32,
     color: Hsla,
     rate_scale: f64,
+}
+
+fn gauge_rate(
+    transfer: Option<&PeerSpeedTestTransfer>,
+    samples: &VecDeque<RateSample>,
+    settled: bool,
+) -> Option<f64> {
+    if let Some(transfer) = transfer {
+        // A measured zero in the final response is authoritative.
+        return Some(transfer.bits_per_second);
+    }
+    let latest = samples.back()?;
+    if !settled {
+        return Some(latest.bits_per_second);
+    }
+    // Retain the last traffic-bearing live sample between phases rather
+    // than showing the idle tail as the completed direction's result.
+    Some(
+        samples
+            .iter()
+            .rev()
+            .find(|sample| sample.bits_per_second > 0.)
+            .unwrap_or(latest)
+            .bits_per_second,
+    )
 }
 
 fn gauge(reading: GaugeReading<'_>, cx: &App) -> Div {
     let GaugeReading {
         title,
         transfer,
-        sample,
+        samples,
+        settled,
+        final_caption,
+        live_caption,
+        last_caption,
+        last_nonzero_caption,
         progress,
         color,
         rate_scale,
     } = reading;
     let theme = cx.theme();
     let track = theme.border;
-    let rate = transfer
-        .map(|value| value.bits_per_second)
-        .or_else(|| sample.map(|sample| sample.bits_per_second));
+    let rate = gauge_rate(transfer, samples, settled);
+    let caption = if transfer.is_some() {
+        final_caption
+    } else if rate.is_none() {
+        ""
+    } else if settled && rate.is_some_and(|rate| rate > 0.) {
+        last_nonzero_caption
+    } else if settled {
+        last_caption
+    } else {
+        live_caption
+    };
     let fraction = rate.map_or(0., |value| value / rate_scale);
     let value = rate.map_or_else(|| "—".to_owned(), |value| format!("{:.2}", value / 1e6));
     div()
@@ -713,23 +808,60 @@ fn gauge(reading: GaugeReading<'_>, cx: &App) -> Div {
                     .bg(theme.muted_foreground.opacity(0.35)),
             ),
         )
+        .child(
+            div()
+                .h(px(16.))
+                .text_xs()
+                .text_center()
+                .text_color(theme.muted_foreground)
+                .child(caption),
+        )
+}
+
+fn chart_phase_order(trace: &SpeedTrace) -> [PeerSpeedTestPhase; 2] {
+    use PeerSpeedTestPhase::{Download, Upload};
+    let upload_first = trace.finished_directions.first().map_or(
+        trace.phase == Some(Upload) && trace.download.is_empty(),
+        |phase| *phase == Upload,
+    );
+    if upload_first {
+        [Upload, Download]
+    } else {
+        [Download, Upload]
+    }
+}
+
+fn chart_sample_x(slot: usize, elapsed_ms: f64, horizontal_max: f64) -> f32 {
+    (slot as f32 + (elapsed_ms / horizontal_max).clamp(0., 1.) as f32) / 2.
 }
 
 fn speed_chart(
-    view: &DesktopView,
+    local: impl Fn(&'static str, &'static str) -> &'static str,
     trace: &SpeedTrace,
     duration_ms: u32,
     vertical_max: f64,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
-    let (upload_color, download_color) = (theme.muted_foreground, download_color(cx));
-    let upload = trace.upload.clone();
-    let download = trace.download.clone();
-    let horizontal_max = upload
-        .back()
+    let columns = chart_phase_order(trace).map(|phase| {
+        if phase == PeerSpeedTestPhase::Upload {
+            (
+                trace.upload.clone(),
+                theme.muted_foreground,
+                local("Local upload", "本地发送"),
+            )
+        } else {
+            (
+                trace.download.clone(),
+                download_color(cx),
+                local("Download", "下载"),
+            )
+        }
+    });
+    let legends = columns.each_ref().map(|(_, color, label)| (*color, *label));
+    let horizontal_max = columns
         .iter()
-        .chain(download.back().iter())
+        .filter_map(|(series, _, _)| series.back())
         .fold(f64::from(duration_ms.max(1)), |max, sample| {
             max.max(sample.elapsed_ms)
         });
@@ -740,20 +872,9 @@ fn speed_chart(
         .child(
             div()
                 .flex()
-                .flex_wrap()
-                .gap_2()
+                .justify_center()
                 .text_xs()
-                .child(view.local("Speed over time", "实时速率曲线"))
-                .child(
-                    div()
-                        .text_color(download_color)
-                        .child(view.local("Download", "下载")),
-                )
-                .child(
-                    div()
-                        .text_color(upload_color)
-                        .child(view.local("Local upload", "本地发送")),
-                ),
+                .child(local("Speed over time", "实时速率曲线")),
         )
         .child(
             div().relative().h(px(58.)).w_full().child(
@@ -766,12 +887,10 @@ fn speed_chart(
                         if w <= px(0.) || h <= px(0.) {
                             return;
                         }
-                        for (series, color) in
-                            [(&download, download_color), (&upload, upload_color)]
-                        {
+                        for (slot, (series, color, _)) in columns.iter().enumerate() {
                             let mut path = PathBuilder::stroke(px(2.));
                             for (i, sample) in series.iter().enumerate() {
-                                let x = (sample.elapsed_ms / horizontal_max).clamp(0., 1.) as f32;
+                                let x = chart_sample_x(slot, sample.elapsed_ms, horizontal_max);
                                 let y =
                                     (sample.bits_per_second / vertical_max).clamp(0., 1.) as f32;
                                 let p = point(
@@ -785,7 +904,7 @@ fn speed_chart(
                                             point(p.x - radius, p.y - radius),
                                             size(2. * radius, 2. * radius),
                                         ),
-                                        color,
+                                        *color,
                                     ));
                                 } else if i == 0 {
                                     path.move_to(p)
@@ -796,7 +915,7 @@ fn speed_chart(
                             if series.len() > 1
                                 && let Ok(path) = path.build()
                             {
-                                window.paint_path(path, color);
+                                window.paint_path(path, *color);
                             }
                         }
                     },
@@ -805,6 +924,25 @@ fn speed_chart(
                 .inset_0(),
             ),
         )
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .text_xs()
+                .children(legends.map(|(color, label)| chart_legend(label, color))),
+        )
+}
+
+fn chart_legend(label: &'static str, color: Hsla) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .child(div().w(px(12.)).h(px(2.)).bg(color))
+        .child(div().text_color(color).child(label))
 }
 
 fn speed_arc(
@@ -839,7 +977,58 @@ fn speed_arc(
 
 #[cfg(test)]
 mod tests {
-    use super::{PeerSpeedTestPhase, SpeedTrace, direction_progress, display_rate_scale};
+    use super::{
+        PeerSpeedTestPhase, PeerSpeedTestTransfer, RateSample, SpeedTrace, chart_phase_order,
+        chart_sample_x, direction_progress, display_rate_scale, gauge_rate,
+    };
+
+    #[test]
+    fn chart_binds_each_legend_to_its_own_phase_and_never_crosses_columns() {
+        use PeerSpeedTestPhase::{Download, Upload};
+        let mut trace = SpeedTrace::default();
+        assert_eq!(chart_phase_order(&trace), [Download, Upload]);
+        trace.finished_directions.push(Download);
+        trace.phase = Some(Upload);
+        assert_eq!(chart_phase_order(&trace), [Download, Upload]);
+        trace.finished_directions[0] = Upload;
+        trace.phase = Some(Download);
+        assert_eq!(chart_phase_order(&trace), [Upload, Download]);
+        assert_eq!(chart_sample_x(0, 500., 2_000.), 0.125);
+        assert_eq!(chart_sample_x(0, 2_200., 2_000.), 0.5);
+        assert_eq!(chart_sample_x(1, 0., 2_000.), 0.5);
+        assert_eq!(chart_sample_x(1, 500., 2_000.), 0.625);
+        assert_eq!(chart_sample_x(1, 2_200., 2_000.), 1.);
+    }
+
+    #[test]
+    fn gauges_distinguish_idle_tail_from_final_delivered_result() {
+        let samples = [
+            RateSample {
+                elapsed_ms: 100.,
+                bits_per_second: 20_000_000.,
+            },
+            RateSample {
+                elapsed_ms: 200.,
+                bits_per_second: 0.,
+            },
+        ]
+        .into();
+        assert_eq!(gauge_rate(None, &samples, false), Some(0.));
+        assert_eq!(gauge_rate(None, &samples, true), Some(20_000_000.));
+        let mut transfer = PeerSpeedTestTransfer {
+            bytes_received: 250_000,
+            bytes_sent: 300_000,
+            duration_ms: 200.,
+            bits_per_second: 10_000_000.,
+        };
+        assert_eq!(
+            gauge_rate(Some(&transfer), &samples, true),
+            Some(10_000_000.)
+        );
+        transfer.bits_per_second = 0.;
+        assert_eq!(gauge_rate(Some(&transfer), &samples, true), Some(0.));
+        assert_eq!(gauge_rate(None, &Default::default(), true), None);
+    }
 
     #[test]
     fn scale_treats_fast_transfers_as_measurements_not_a_fixed_throughput_ceiling() {
