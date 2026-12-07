@@ -333,7 +333,10 @@ class LiveSpeedPanelTest {
             bounds("<" + text(R.string.peer_speed_mbps_value, 0.01))
             assertEquals(idle, fullLayout(10))
             instrumentation.runOnMainSync {
+                // A different run times out; keep its live samples, not the
+                // successful run's already-confirmed upload and download.
                 result.value = null
+                confirmed.value = null
                 failure.value = JSONObject().put("error", "timeout")
             }
             bounds(text(R.string.peer_speed_upload_timeout))
