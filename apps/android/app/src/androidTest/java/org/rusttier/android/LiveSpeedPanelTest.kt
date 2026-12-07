@@ -119,6 +119,15 @@ class LiveSpeedPanelTest {
     }
 
     @Test
+    fun terminalTimeoutKeepsConfirmedRatesButDoesNotPresentLiveUploadAsAResult() {
+        assertEquals(23.1, settledGaugeRate(23.1, 0.0, true)!!, 0.0)
+        assertEquals(0.0, settledGaugeRate(0.0, 124.9, true)!!, 0.0)
+        assertNull(settledGaugeRate(null, 0.0, true))
+        assertNull(settledGaugeRate(null, 124.9, true))
+        assertEquals(124.9, settledGaugeRate(null, 124.9, false)!!, 0.0)
+    }
+
+    @Test
     fun uncappedMeasurementsScaleBothGaugesToRealThroughput() {
         val download = SpeedLive().update(sample("download", 20, 452.0))
         val upload = download.update(sample("upload", 20, 31.0))

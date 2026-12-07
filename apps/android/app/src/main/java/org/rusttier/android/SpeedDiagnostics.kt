@@ -46,6 +46,16 @@ internal data class SpeedDiagnostics(
         }
         val report = JSONObject().put("outcome", outcome).put("atMs", elapsed(now))
         copyNumbers(value, report, resultFields)
+        // This array is emitted by the native layer from fixed diagnostic fields,
+        // not from request text, socket addresses, or packet bodies.
+        value.optJSONArray("coreTrace")?.let { source ->
+            val trace = JSONArray()
+            for (index in (source.length() - maxTraceLines).coerceAtLeast(0) until source.length()) {
+                val line = source.opt(index) as? String ?: continue
+                if (line.length <= maxTraceLineLength) trace.put(line)
+            }
+            if (trace.length() > 0) report.put("coreTrace", trace)
+        }
         return copy(terminal = report)
     }
 
@@ -63,6 +73,8 @@ internal data class SpeedDiagnostics(
 
     private companion object {
         const val maxEvents = 192
+        const val maxTraceLines = 192
+        const val maxTraceLineLength = 512
         val phases = setOf("latency", "download", "upload")
         val routeStages = setOf("validate", "verify-config", "resolve", "verify-endpoint", "tcp-connect", "measure")
         val knownErrors = setOf("invalid", "unauthorized", "busy", "unavailable", "measurement-unconfirmed",

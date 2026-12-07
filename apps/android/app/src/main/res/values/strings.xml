@@ -148,6 +148,7 @@
     <string name="peer_speed_no_authorization">Speed-test authorization for this peer is unverified on this network.</string>
     <string name="peer_speed_busy">A speed test is active. Try again in a moment.</string>
     <string name="peer_speed_timeout">The test timed out.</string>
+    <string name="peer_speed_upload_timeout">Upload timed out.</string>
     <string name="peer_speed_measurement_unconfirmed">Could not confirm that the peer supports independent measurements. Update the peer or try again.</string>
     <string name="peer_speed_failed">Could not complete the speed test.</string>
     <string name="peer_speed_upload">Upload</string>
