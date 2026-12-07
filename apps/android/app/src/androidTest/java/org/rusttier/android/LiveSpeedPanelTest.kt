@@ -173,7 +173,9 @@ class LiveSpeedPanelTest {
             fun fullLayout(count: Int) = layout(count) + listOf(
                 bounds(text(R.string.peer_speed_test)),
                 bounds(text(R.string.moon_speed_start)),
-                bounds(text(android.R.string.cancel)),
+                // Stop and Cancel have different text widths, but share the same action row.
+                bounds(text(if (running.value) R.string.peer_speed_stop else android.R.string.cancel))
+                    .let { Rect(0, it.top, 0, it.bottom) },
             )
             fun capture(stage: String) {
                 if (InstrumentationRegistry.getArguments().getString("captureSpeedDialog") != "true") return
