@@ -710,15 +710,39 @@ mod tests {
         let (socket, address, stalled) = loopback_moon_stream(&streams).await;
         let (other, other_address, mut healthy) = loopback_moon_stream(&streams).await;
         saturate_loopback_queue(&wire, socket, address);
-        // Keep the peer open and send no traffic in either direction. Only the
-        // frame writer deadline, not EOF or the read idle deadline, can fire.
-        assert_eq!(
-            tokio::time::timeout(PROBE_TIMEOUT * 2, closed.recv())
-                .await
-                .unwrap()
-                .unwrap(),
-            socket
-        );
+        // A single full channel does not prove socket backpressure: Windows
+        // loopback can deliver that entire burst into its receive buffer.
+        // Refill only one bounded burst per tick, without ever reading from
+        // the peer. Only the frame writer deadline can close this stream.
+        let closed_socket = tokio::time::timeout(PROBE_TIMEOUT * 3, async {
+            let payload = vec![101; TEST_FRAME_SIZE];
+            let mut tick = tokio::time::interval(Duration::from_millis(5));
+            loop {
+                tokio::select! {
+                    biased;
+                    result = closed.recv() => break result.unwrap(),
+                    _ = tick.tick() => {
+                        for _ in 0..32 {
+                            match wire.try_enqueue_direct(WirePacket {
+                                socket,
+                                remote: address,
+                                ttl: 0,
+                                payload: &payload,
+                            }) {
+                                Some(Ok(())) => (),
+                                Some(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => break,
+                                Some(Err(error)) if error.kind() == io::ErrorKind::NotConnected => break,
+                                None => break,
+                                Some(Err(error)) => panic!("unexpected refill failure: {error}"),
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("sustained socket stall did not close within the test budget");
+        assert_eq!(closed_socket, socket);
         assert!(!streams.is_connected(socket));
         assert_eq!(streams.0.capacity.available_permits(), MAX_STREAMS - 1);
         assert!(streams.is_connected(other));
