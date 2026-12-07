@@ -1,5 +1,6 @@
 //! Manage bounded receiver deduplication and cooperative sender backpressure.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::RuntimeError;
@@ -10,11 +11,117 @@ const SETTLE: Duration = Duration::from_millis(150);
 const CLOCK_ROUNDING: Duration = Duration::from_micros(1);
 pub(super) const SECOND: u128 = 1_000_000_000;
 const UNPACED_BATCH: usize = 128;
-// Bound the amount of synthetic data ahead of controls across the whole
-// path, not just the userspace queue. About 128 KiB payload per direction.
-pub(super) const TCP_CREDIT_WINDOW: u32 = 128;
+// Wire payload is 1 KiB per frame (plus fixed transport headers). Grow from
+// 32 KiB only while receipts show the path draining; cap synthetic in-flight
+// traffic even if a consenting responder immediately acknowledges everything.
+pub(super) const TCP_CREDIT_INITIAL: u32 = 32;
+pub(super) const TCP_CREDIT_MAX: u32 = 2048;
 pub(super) const TCP_CREDIT_BATCH: u32 = 8;
+const FIRST_RECEIPT_GRACE: Duration = Duration::from_secs(1);
+const MIN_DELAY_MARGIN: Duration = Duration::from_millis(20);
+const MAX_DELAY_MARGIN: Duration = Duration::from_millis(55);
 const REORDER_WINDOW: u32 = 1 << 16;
+
+struct TcpFlight {
+    received: u32,
+    pending: VecDeque<Instant>,
+    target: u32,
+    min_rtt: Option<Duration>,
+    round: Instant,
+    round_received: u32,
+    last_progress: Instant,
+    probing: bool,
+}
+
+impl TcpFlight {
+    fn new(now: Instant) -> Self {
+        Self {
+            received: 0,
+            pending: VecDeque::new(),
+            target: TCP_CREDIT_INITIAL,
+            min_rtt: None,
+            round: now,
+            round_received: 0,
+            last_progress: now,
+            probing: true,
+        }
+    }
+
+    fn limit(&mut self, now: Instant) -> u32 {
+        self.recover_stall(now);
+        self.received.saturating_add(self.target)
+    }
+
+    fn record(&mut self, now: Instant) {
+        if self.pending.is_empty() {
+            self.last_progress = now;
+        }
+        debug_assert!(self.pending.len() < TCP_CREDIT_MAX as usize);
+        self.pending.push_back(now);
+    }
+
+    fn recover_stall(&mut self, now: Instant) {
+        // After a whole receipt round and extra allowance without any
+        // progress, stop replenishing the former window. Previously admitted
+        // frames cannot be recalled from the TCP byte stream.
+        let grace = self.min_rtt.map_or(FIRST_RECEIPT_GRACE, |rtt| {
+            rtt.saturating_mul(2).max(Duration::from_millis(100))
+        });
+        if !self.pending.is_empty() && now.saturating_duration_since(self.last_progress) > grace {
+            self.target = TCP_CREDIT_INITIAL;
+            self.round = now;
+            self.round_received = self.received;
+            self.probing = false;
+        }
+    }
+
+    fn acknowledge(&mut self, frames: u32, now: Instant) {
+        let newly_received = frames.saturating_sub(self.received) as usize;
+        let Some(index) = newly_received.checked_sub(1) else {
+            return;
+        };
+        let Some(last) = self.pending.get(index).copied() else {
+            return; // Wrong phase, out of range, or not yet sent.
+        };
+        self.recover_stall(now);
+        // Use the newest acknowledged frame to avoid counting sender-side
+        // batching as delay. Time spent queued after admission remains visible.
+        let sample = now.saturating_duration_since(last).max(TICK);
+        let base = self.min_rtt.map_or(sample, |rtt| rtt.min(sample));
+        let first = self.min_rtt.is_none();
+        self.min_rtt = Some(base);
+        self.last_progress = now;
+        self.pending.drain(..newly_received);
+        self.received = frames;
+        if first {
+            // One delayed or compressed receipt cannot enlarge the first flight.
+            self.round = now;
+            self.round_received = frames;
+            return;
+        }
+        let margin = (base / 4).clamp(MIN_DELAY_MARGIN, MAX_DELAY_MARGIN);
+        if now.saturating_duration_since(self.round) < base {
+            return;
+        }
+        let delivered = self.received - self.round_received;
+        self.round = now;
+        self.round_received = frames;
+        if sample > base.saturating_add(margin) {
+            self.target = (self.target / 2).max(TCP_CREDIT_INITIAL);
+            self.probing = false;
+        } else if delivered >= self.target / 2 {
+            // Only demand for and delivery of a significant fraction of our
+            // current flight can grow it. Back off startup growth at the first
+            // delay signal so recovery cannot repeatedly double into a queue.
+            let increase = if self.probing && self.target < 512 {
+                self.target
+            } else {
+                (self.target / 4).max(TCP_CREDIT_BATCH)
+            };
+            self.target = (self.target + increase).min(TCP_CREDIT_MAX);
+        }
+    }
+}
 
 pub(super) struct SendTrain {
     started: Instant,
@@ -22,7 +129,7 @@ pub(super) struct SendTrain {
     credit: u128,
     pub(super) sent: u32,
     elapsed_us: u32,
-    acknowledged: u32,
+    tcp_flight: Option<TcpFlight>,
     blocked: bool,
 }
 
@@ -34,18 +141,20 @@ impl SendTrain {
             credit: 0,
             sent: 0,
             elapsed_us: 0,
-            acknowledged: 0,
+            tcp_flight: None,
             blocked: false,
         }
     }
 
-    pub(super) fn outstanding(&self) -> u32 {
-        self.sent - self.acknowledged
+    pub(super) fn outstanding(&self) -> usize {
+        self.tcp_flight
+            .as_ref()
+            .map_or(0, |flight| flight.pending.len())
     }
 
-    pub(super) fn acknowledge(&mut self, frames: u32) {
-        if frames <= self.sent {
-            self.acknowledged = self.acknowledged.max(frames);
+    pub(super) fn acknowledge(&mut self, frames: u32, now: Instant) {
+        if let Some(flight) = &mut self.tcp_flight {
+            flight.acknowledge(frames, now);
         }
     }
 
@@ -56,13 +165,23 @@ impl SendTrain {
         credit: bool,
         mut send: impl FnMut(u32) -> Result<bool, RuntimeError>,
     ) -> Result<Option<TrainReport>, RuntimeError> {
-        let limit = self.acknowledged.saturating_add(TCP_CREDIT_WINDOW);
-        self.send(options, now, |sequence| {
-            if credit && sequence >= limit {
+        if !credit {
+            return self.send(options, now, send);
+        }
+        let mut flight = self
+            .tcp_flight
+            .take()
+            .unwrap_or_else(|| TcpFlight::new(now));
+        let limit = flight.limit(now);
+        let outcome = self.send(options, now, |sequence| {
+            if sequence >= limit || !send(sequence)? {
                 return Ok(false);
             }
-            send(sequence)
-        })
+            flight.record(now);
+            Ok(true)
+        });
+        self.tcp_flight = Some(flight);
+        outcome
     }
 
     pub(super) fn send(
@@ -279,6 +398,69 @@ impl ReceiveTrain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fill_flight(flight: &mut TcpFlight, now: Instant) -> u32 {
+        let limit = flight.limit(now);
+        let new = limit.saturating_sub(flight.received + flight.pending.len() as u32);
+        for _ in 0..new {
+            flight.record(now);
+        }
+        assert!(flight.pending.len() <= TCP_CREDIT_MAX as usize);
+        new
+    }
+
+    #[test]
+    fn tcp_flight_ramps_with_real_high_rtt_delivery_but_has_a_hard_bound() {
+        let mut now = Instant::now();
+        let mut flight = TcpFlight::new(now);
+        assert_eq!(fill_flight(&mut flight, now), TCP_CREDIT_INITIAL);
+        let rtt = Duration::from_millis(150);
+        // Actual receiver receipts round-trip at 150ms. Even ideal excess
+        // delivery and arbitrary ACKs cannot enlarge the hard backlog bound.
+        for _ in 0..20 {
+            now += rtt;
+            let received = flight.received + flight.pending.len() as u32;
+            flight.acknowledge(received + 1, now);
+            assert_ne!(flight.received, received + 1);
+            flight.acknowledge(received, now);
+            let budget = flight.target;
+            flight.acknowledge(received, now);
+            assert_eq!(flight.target, budget);
+            fill_flight(&mut flight, now);
+        }
+        assert_eq!(flight.min_rtt, Some(rtt));
+        assert_eq!(flight.target, TCP_CREDIT_MAX);
+        assert_eq!(flight.pending.len() as u32, TCP_CREDIT_MAX);
+    }
+
+    #[test]
+    fn tcp_flight_backs_off_for_delayed_receipts_and_freezes_when_reads_stop() {
+        let mut now = Instant::now();
+        let mut flight = TcpFlight::new(now);
+        let fast = Duration::from_millis(90);
+        for _ in 0..8 {
+            fill_flight(&mut flight, now);
+            now += fast;
+            flight.acknowledge(flight.received + flight.pending.len() as u32, now);
+        }
+        let live = flight.target;
+        assert!(live >= 512);
+        fill_flight(&mut flight, now);
+        now += fast + Duration::from_millis(40);
+        let end = flight.received + flight.pending.len() as u32;
+        flight.acknowledge(end, now);
+        assert_eq!(flight.target, live / 2);
+        let outstanding = fill_flight(&mut flight, now);
+        // Retreat to the initial limit if there are no receipts. Dead TCP must
+        // not admit replacement frames, including after partial late delivery.
+        now += fast * 3;
+        assert_eq!(fill_flight(&mut flight, now), 0);
+        assert_eq!(flight.target, TCP_CREDIT_INITIAL);
+        flight.acknowledge(end + TCP_CREDIT_BATCH, now);
+        assert_eq!(fill_flight(&mut flight, now), 0);
+        flight.acknowledge(end + outstanding, now);
+        assert_eq!(fill_flight(&mut flight, now), TCP_CREDIT_INITIAL);
+    }
 
     #[test]
     fn time_only_train_exceeds_old_rate_and_volume_limits_and_respects_backpressure() {

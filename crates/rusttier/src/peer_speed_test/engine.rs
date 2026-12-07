@@ -1370,7 +1370,7 @@ impl Session {
             | (Stage::SendUpload(train), Message::UploadCredit(received))
                 if self.tcp_credit =>
             {
-                train.acknowledge(received);
+                train.acknowledge(received, now);
             }
             (stage @ (Stage::WaitComplete | Stage::SendDownload(_)), Message::StartUpload)
                 if self.suite

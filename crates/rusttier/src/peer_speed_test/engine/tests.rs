@@ -2334,7 +2334,7 @@ fn moon_udp_responder_remembers_completion_before_sender_window_ends() {
 #[cfg(feature = "moon-endpoints")]
 #[test]
 fn tcp_suite_bounds_unread_download_and_stops_bulk_before_acknowledging_upload() {
-    use super::train::TCP_CREDIT_WINDOW;
+    use super::train::TCP_CREDIT_INITIAL;
     use crate::DirectUserMessagePath;
 
     let now = Instant::now();
@@ -2368,15 +2368,15 @@ fn tcp_suite_bounds_unread_download_and_stops_bulk_before_acknowledging_upload()
     for tick in 1..20 {
         session.tick(&mut link, now + TICK * tick).unwrap();
     }
-    assert_eq!(link.outgoing.len(), TCP_CREDIT_WINDOW as usize);
+    assert_eq!(link.outgoing.len(), TCP_CREDIT_INITIAL as usize);
     for bad in [
-        Message::UploadCredit(TCP_CREDIT_WINDOW),
-        Message::DownloadCredit(TCP_CREDIT_WINDOW + 1),
+        Message::UploadCredit(TCP_CREDIT_INITIAL),
+        Message::DownloadCredit(TCP_CREDIT_INITIAL + 1),
     ] {
         session.receive(&mut link, bad, now + TICK * 20).unwrap();
     }
     session.tick(&mut link, now + TICK * 20).unwrap();
-    assert_eq!(link.outgoing.len(), TCP_CREDIT_WINDOW as usize);
+    assert_eq!(link.outgoing.len(), TCP_CREDIT_INITIAL as usize);
 
     // A valid acknowledgment restores precisely its own cumulative credit.
     // Duplicate/backwards acknowledgments cannot restore credit twice.
@@ -2386,17 +2386,88 @@ fn tcp_suite_bounds_unread_download_and_stops_bulk_before_acknowledging_upload()
             .unwrap();
         session.tick(&mut link, now + TICK * 21).unwrap();
     }
-    assert_eq!(link.outgoing.len(), TCP_CREDIT_WINDOW as usize + 8);
+    assert_eq!(link.outgoing.len(), TCP_CREDIT_INITIAL as usize + 8);
     session
         .receive(&mut link, Message::StartUpload, now + TICK * 22)
         .unwrap();
     session.tick(&mut link, now + TICK * 22).unwrap();
     let after_handoff = link.outgoing.len();
-    assert_eq!(after_handoff, TCP_CREDIT_WINDOW as usize + 9);
+    assert_eq!(after_handoff, TCP_CREDIT_INITIAL as usize + 9);
     assert_eq!(message(link.outgoing.last().unwrap()), Message::ReadyUpload);
     for tick in 23..41 {
         session.tick(&mut link, now + TICK * tick).unwrap();
     }
     assert_eq!(link.outgoing.len(), after_handoff);
     assert!(matches!(session.stage, Stage::ReceiveUpload(_)));
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn tcp_suite_high_bdp_handoff_stops_bulk_with_one_bounded_flight_in_fifo() {
+    use super::train::TCP_CREDIT_MAX;
+    use crate::DirectUserMessagePath;
+
+    let now = Instant::now();
+    let route = Route::DirectReply(DirectUserMessagePath {
+        origin: NodeId(CLIENT),
+        remote: "192.0.2.2:5000".parse().unwrap(),
+        socket: crate::moon_tcp::FIRST_STREAM_SOCKET,
+    });
+    let mut link = TestLink::new(CLIENT);
+    let mut session = Session::new(
+        CLIENT,
+        Key {
+            session: 2,
+            network: NETWORK,
+        },
+        route,
+        PeerSpeedTestOptions::unpaced(2_000),
+        Stage::SendDownload(SendTrain::new(now)),
+        now,
+    )
+    .unwrap();
+    session.suite = true;
+    session.tcp_credit = true;
+    session.operation = Some(Operation::Download);
+    session.expiry = now + Duration::from_secs(4);
+
+    let mut acknowledgments = std::collections::VecDeque::new();
+    let rtt = Duration::from_millis(150);
+    let mut acknowledged = 0;
+    for tick in 0..135 {
+        let time = now + TICK * tick;
+        let before = acknowledged;
+        while acknowledgments.front().is_some_and(|(at, _)| *at <= time) {
+            let (_, next) = acknowledgments.pop_front().unwrap();
+            acknowledged = next;
+        }
+        if acknowledged != before {
+            session
+                .receive(&mut link, Message::DownloadCredit(acknowledged), time)
+                .unwrap();
+        }
+        session.tick(&mut link, time).unwrap();
+        for packet in std::mem::take(&mut link.outgoing) {
+            let Message::Download(sequence) = message(&packet) else {
+                panic!("bulk only")
+            };
+            acknowledgments.push_back((time + rtt, sequence + 1));
+        }
+        link.routes.clear();
+        assert!(acknowledgments.len() <= TCP_CREDIT_MAX as usize);
+    }
+    assert!(
+        acknowledged > 1024,
+        "delivery must warm past the fixed diagnostic window"
+    );
+    assert!(acknowledgments.len() > 128);
+    let handoff = now + TICK * 135;
+    session
+        .receive(&mut link, Message::StartUpload, handoff)
+        .unwrap();
+    session.tick(&mut link, handoff).unwrap();
+    // Ready is the very next frame behind what TCP already admitted; no
+    // further synthetic download is written or waits for those receipts.
+    assert_eq!(link.outgoing.len(), 1);
+    assert_eq!(message(&link.outgoing[0]), Message::ReadyUpload);
 }
