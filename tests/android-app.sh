@@ -31,6 +31,13 @@ for _ in {1..120}; do
     sleep 1
 done
 [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]] || { cat "$log" >&2; exit 1; }
+# The screen-bound speed-panel assertions compare the positions of both
+# gauges and the graph in one view. avdmanager's generic profile can clip
+# the scrollable dialog, so use the same phone viewport as local UI QA.
+adb shell wm size 1080x2400
+adb shell wm density 420
+adb shell wm size
+adb shell wm density
 adb shell input keyevent 82
 adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
 adb install -r apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
