@@ -364,6 +364,11 @@ async fn read_frames(
     socket: i64,
     remote: SocketAddr,
 ) -> io::Result<()> {
+    let mut received_frames = 0_u64;
+    let mut received_bytes = 0_u64;
+    let mut next_read_sample = tokio::time::Instant::now();
+    let mut next_queue_sample = next_read_sample;
+    let mut admitted_bytes = 0_u64;
     loop {
         let data = tokio::time::timeout(READ_TIMEOUT, async {
             let length = usize::from(reader.read_u16().await?);
@@ -375,14 +380,45 @@ async fn read_frames(
             Ok::<_, io::Error>(data)
         })
         .await??;
-        incoming
-            .send(Datagram {
-                socket,
-                remote,
-                data,
-            })
-            .await
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        received_frames += 1;
+        received_bytes += data.len() as u64;
+        let now = tokio::time::Instant::now();
+        if now >= next_read_sample {
+            crate::speed_diagnostics::record(format_args!(
+                "event=tcp-read socket={socket} frames={received_frames} bytes={received_bytes}"
+            ));
+            next_read_sample = now + Duration::from_secs(1);
+        }
+        let permit = match incoming.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                let sampled = now >= next_queue_sample;
+                if sampled {
+                    crate::speed_diagnostics::record(format_args!(
+                        "event=tcp-ingress-queue-full socket={socket} decoded_frames={received_frames} decoded_bytes={received_bytes} admitted_bytes={admitted_bytes}"
+                    ));
+                    next_queue_sample = now + Duration::from_secs(1);
+                }
+                let result = incoming.reserve().await;
+                if sampled {
+                    crate::speed_diagnostics::record(format_args!(
+                        "event=tcp-ingress-queue-wait-end socket={socket} wait_ms={} admitted={}",
+                        now.elapsed().as_millis(),
+                        result.is_ok(),
+                    ));
+                }
+                result.map_err(|_| io::ErrorKind::BrokenPipe)?
+            }
+        };
+        admitted_bytes += data.len() as u64;
+        permit.send(Datagram {
+            socket,
+            remote,
+            data,
+        });
     }
 }
 
@@ -396,6 +432,7 @@ async fn write_frames(
     let mut next_sample = tokio::time::Instant::now();
     while let Some(data) = packets.recv().await {
         let size = u16::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+        let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(PROBE_TIMEOUT, async {
             writer.write_u16(size).await?;
             writer.write_all(&data).await
@@ -403,10 +440,19 @@ async fn write_frames(
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))
         .and_then(|result| result);
+        let waited = started.elapsed();
         if let Err(error) = &result {
             crate::speed_diagnostics::record(format_args!(
-                "event=tcp-write-failed socket={socket} written_frames={frames} written_bytes={bytes} error={:?}",
+                "event=tcp-write-failed socket={socket} written_frames={frames} written_bytes={bytes} wait_ms={} pending_frames={} error={:?}",
+                waited.as_millis(),
+                packets.len(),
                 error.kind(),
+            ));
+        } else if waited >= Duration::from_millis(250) {
+            crate::speed_diagnostics::record(format_args!(
+                "event=tcp-write-resumed socket={socket} written_frames={frames} written_bytes={bytes} wait_ms={} pending_frames={}",
+                waited.as_millis(),
+                packets.len(),
             ));
         }
         result?;
@@ -532,6 +578,186 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(received.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    async fn loopback_moon_stream(streams: &MoonTcpStreams) -> (i64, SocketAddr, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connector = tokio::net::TcpSocket::new_v4().unwrap();
+        connector.set_send_buffer_size(4096).unwrap();
+        let local = connector
+            .connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut remote, _) = listener.accept().await.unwrap();
+        let address = local.peer_addr().unwrap();
+        let permit = streams.0.capacity.clone().try_acquire_owned().unwrap();
+        let (connection, ()) = tokio::join!(
+            attach(streams.0.clone(), local, address, None, None, permit),
+            async {
+                let mut preface = [0; 4];
+                remote.read_exact(&mut preface).await.unwrap();
+                assert_eq!(preface, PREFACE);
+                remote.write_all(&PREFACE).await.unwrap();
+            },
+        );
+        (connection.unwrap(), address, remote)
+    }
+
+    // Use distinguishable frames and retry the exact same sequence only on
+    // WouldBlock. The reader will prove what actually went over the stream.
+    const TEST_FRAME_SIZE: usize = 48 * 1024;
+
+    fn saturate_loopback_queue(
+        wire: &MoonTcpTransport<NoUdp>,
+        socket: i64,
+        address: SocketAddr,
+    ) -> u8 {
+        for seq in 0..=64 {
+            let payload = vec![seq; TEST_FRAME_SIZE];
+            match wire
+                .try_enqueue_direct(WirePacket {
+                    socket,
+                    remote: address,
+                    ttl: 0,
+                    payload: &payload,
+                })
+                .unwrap()
+            {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return seq,
+                Err(error) => panic!("unexpected admission failure: {error}"),
+            }
+        }
+        panic!("outgoing channel was not saturated");
+    }
+
+    async fn read_tagged_frame(remote: &mut TcpStream, seq: u8, bytes: usize) {
+        assert_eq!(usize::from(remote.read_u16().await.unwrap()), bytes);
+        let mut frame = vec![0; bytes];
+        remote.read_exact(&mut frame).await.unwrap();
+        assert!(
+            frame.iter().all(|&byte| byte == seq),
+            "out of order or corrupt frame {seq}"
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_short_reader_pause_preserves_frames_and_other_stream() {
+        let (wire, streams) = MoonTcpTransport::new(NoUdp);
+        let (socket, address, mut stalled) = loopback_moon_stream(&streams).await;
+        let (other, other_address, mut healthy) = loopback_moon_stream(&streams).await;
+        let first_rejected = saturate_loopback_queue(&wire, socket, address);
+        // Yield to the writer, leaving the peer deliberately idle. The small
+        // sender buffer makes multiple large queued writes exceed kernel capacity.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            wire.send(OutgoingPacket {
+                socket: other,
+                remote: other_address,
+                ttl: 0,
+                payload: vec![99; MIN_DATAGRAM],
+            })
+            .await
+            .unwrap();
+            read_tagged_frame(&mut healthy, 99, MIN_DATAGRAM).await;
+        })
+        .await
+        .unwrap();
+        let payload = vec![first_rejected; TEST_FRAME_SIZE];
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let retry = async {
+                loop {
+                    match wire
+                        .try_enqueue_direct(WirePacket {
+                            socket,
+                            remote: address,
+                            ttl: 0,
+                            payload: &payload,
+                        })
+                        .unwrap()
+                    {
+                        Ok(()) => break,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(error) => panic!("unexpected retry failure: {error}"),
+                    }
+                }
+            };
+            let receive = async {
+                for seq in 0..=first_rejected {
+                    read_tagged_frame(&mut stalled, seq, TEST_FRAME_SIZE).await;
+                }
+            };
+            tokio::join!(retry, receive);
+        })
+        .await
+        .unwrap();
+        // Closing explicitly after the last expected frame bounds the negative
+        // assertion: no duplicate frame reached the peer, just EOF.
+        streams.close(socket);
+        let error = tokio::time::timeout(Duration::from_secs(1), stalled.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn loopback_sustained_reader_stall_closes_only_that_stream() {
+        let (wire, streams) = MoonTcpTransport::new(NoUdp);
+        let mut closed = streams.closed_streams();
+        let (socket, address, stalled) = loopback_moon_stream(&streams).await;
+        let (other, other_address, mut healthy) = loopback_moon_stream(&streams).await;
+        saturate_loopback_queue(&wire, socket, address);
+        // Keep the peer open and send no traffic in either direction. Only the
+        // frame writer deadline, not EOF or the read idle deadline, can fire.
+        assert_eq!(
+            tokio::time::timeout(PROBE_TIMEOUT * 2, closed.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            socket
+        );
+        assert!(!streams.is_connected(socket));
+        assert_eq!(streams.0.capacity.available_permits(), MAX_STREAMS - 1);
+        assert!(streams.is_connected(other));
+        wire.send(OutgoingPacket {
+            socket: other,
+            remote: other_address,
+            ttl: 0,
+            payload: vec![100; MIN_DATAGRAM],
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            read_tagged_frame(&mut healthy, 100, MIN_DATAGRAM),
+        )
+        .await
+        .unwrap();
+        drop(stalled);
+    }
+
+    #[tokio::test]
+    async fn loopback_partial_frame_eof_is_not_delivered() {
+        let (wire, streams) = MoonTcpTransport::new(NoUdp);
+        let mut closed = streams.closed_streams();
+        let (socket, _, mut remote) = loopback_moon_stream(&streams).await;
+        remote.write_u16(64).await.unwrap();
+        remote.write_all(&[1; MIN_DATAGRAM]).await.unwrap();
+        remote.shutdown().await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), closed.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            socket
+        );
+        assert!(matches!(
+            wire.incoming.lock().await.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
