@@ -211,3 +211,60 @@ fn inbound_capacity_retries_and_retired_duplicate_opens_cannot_take_a_slot() {
             .any(|session| session.key == key(MOON_INCOMING))
     );
 }
+
+#[test]
+fn concurrent_opposite_directions_count_each_bulk_packet_once() {
+    let start = Instant::now();
+    let (endpoint, at_client, at_server) = paths(false);
+    let (mut client, mut server) = (Engine::default(), Engine::default());
+    let (mut cw, mut sw) = (Wire::default(), Wire::default());
+    let options = PeerSpeedTestOptions {
+        duration_ms: 500,
+        max_bytes_per_second: 32 * 1024,
+        max_bytes_per_direction: 10 * 1024,
+    };
+    let mut pending = [PeerMeasurementMode::Download, PeerMeasurementMode::Upload].map(|mode| {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        client.measure_moon(
+            &mut cw,
+            endpoint,
+            NETWORK,
+            (options, mode),
+            (reply, PeerMeasurementObserver::default()),
+            start,
+        );
+        result
+    });
+    let mut duplicated = [0, 0];
+    for tick in 0..400 {
+        let now = start + TICK * tick;
+        for frame in std::mem::take(&mut cw.frames) {
+            server.receive_direct(&mut sw, at_server, &frame, now);
+            if matches!(Message::decode(&frame).unwrap().1, Message::Upload(_)) {
+                server.receive_direct(&mut sw, at_server, &frame, now);
+                duplicated[0] += 1;
+            }
+        }
+        for frame in std::mem::take(&mut sw.frames) {
+            client.receive_direct(&mut cw, at_client, &frame, now);
+            if matches!(Message::decode(&frame).unwrap().1, Message::Download(_)) {
+                client.receive_direct(&mut cw, at_client, &frame, now);
+                duplicated[1] += 1;
+            }
+        }
+        client.tick(&mut cw, now);
+        server.tick(&mut sw, now);
+    }
+    assert!(duplicated.iter().all(|count| *count > 0));
+    let [download, upload] = pending
+        .each_mut()
+        .map(|reply| reply.try_recv().unwrap().unwrap().measurement);
+    assert!(download.upload.is_none());
+    assert!(upload.download.is_none());
+    for (count, report) in duplicated
+        .iter()
+        .zip([upload.upload.unwrap(), download.download.unwrap()])
+    {
+        assert_eq!(report.bytes_received, count * PAYLOAD_BYTES as u64);
+    }
+}

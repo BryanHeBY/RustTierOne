@@ -49,8 +49,10 @@ const ADMISSION_INTERVAL: Duration = Duration::from_millis(40);
 // displace locally initiated measurements. These limits bound state, not Mbps.
 const MOON_INCOMING: usize = 8;
 const MOON_OUTGOING: usize = 8;
+#[cfg(feature = "moon-endpoints")]
 const MOON_PENDING: usize = 8;
 const MOON_RETIRED: usize = 64;
+#[cfg(feature = "moon-endpoints")]
 const MOON_QUEUE_TIMEOUT: Duration = OPERATION_OPEN_TIMEOUT;
 const TICK: Duration = Duration::from_millis(10);
 const FIRST_LATENCY_SAMPLE: Duration = Duration::from_millis(250);
