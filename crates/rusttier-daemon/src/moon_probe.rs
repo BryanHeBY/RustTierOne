@@ -17,7 +17,7 @@ use tokio::{
 use crate::{
     moon_endpoints::Config,
     moon_preferences::Preferences,
-    wire::{Underlay, connect_moon_tcp},
+    wire::{MoonTcpBinding, Underlay, connect_moon_tcp},
 };
 
 const ATTEMPT: Duration = Duration::from_secs(3);
@@ -141,7 +141,7 @@ impl MoonProbe {
             (world, root, endpoint),
             requested_address,
             network_id,
-            |target, stream| async move {
+            |target, stream, _| async move {
                 self.streams
                     .speed_test_moon_path_with_progress(node, target, stream, limits, progress)
                     .await
@@ -169,12 +169,43 @@ impl MoonProbe {
             target,
             requested_address,
             network_id,
-            |target, stream| async move {
-                self.streams
-                    .measurement_moon_path_with_observer(
-                        node, target, stream, limits, mode, observer,
-                    )
-                    .await
+            |target, mut stream, binding| async move {
+                if let Some(binding) = binding {
+                    self.streams
+                        .measurement_moon_tcp_with_connector(
+                            node,
+                            target,
+                            (limits, mode),
+                            observer,
+                            |address| {
+                                let first = stream.take();
+                                let binding = binding.clone();
+                                async move {
+                                    if let Some(first) = first {
+                                        return Ok(first);
+                                    }
+                                    let (stream, actual) = tokio::time::timeout(
+                                        ATTEMPT,
+                                        connect_moon_tcp(address, &self.underlay),
+                                    )
+                                    .await
+                                    .map_err(|_| rusttier::PeerSpeedTestError::Timeout)?
+                                    .map_err(|_| rusttier::PeerSpeedTestError::Unavailable)?;
+                                    if actual != binding {
+                                        return Err(rusttier::PeerSpeedTestError::Unavailable);
+                                    }
+                                    Ok(stream)
+                                }
+                            },
+                        )
+                        .await
+                } else {
+                    self.streams
+                        .measurement_moon_path_with_observer(
+                            node, target, None, limits, mode, observer,
+                        )
+                        .await
+                }
             },
         )
         .await
@@ -187,7 +218,11 @@ impl MoonProbe {
         (world, root, endpoint): (u64, u64, MoonEndpoint),
         requested_address: Option<SocketAddr>,
         network_id: u64,
-        measure: impl FnOnce(rusttier::MoonSpeedTestTarget, Option<tokio::net::TcpStream>) -> F,
+        measure: impl FnOnce(
+            rusttier::MoonSpeedTestTarget,
+            Option<tokio::net::TcpStream>,
+            Option<MoonTcpBinding>,
+        ) -> F,
     ) -> Result<T, rusttier::PeerSpeedTestError>
     where
         F: std::future::Future<Output = Result<T, rusttier::PeerSpeedTestError>>,
@@ -196,7 +231,13 @@ impl MoonProbe {
         let transport = endpoint.transport();
         let mut trace = MeasurementPreflight::new(transport);
         trace.record("enter");
-        let slot = self.capacity.try_acquire().map_err(|_| Error::Busy)?;
+        let acquire = || async {
+            tokio::time::timeout(ATTEMPT, self.capacity.acquire())
+                .await
+                .map_err(|_| Error::Timeout)?
+                .map_err(|_| Error::Unavailable)
+        };
+        let slot = acquire().await?;
         trace.enter("credentials");
         let peers = node.peer_speed_test_networks(vec![root]).await?;
         let peer_verified = peers
@@ -261,10 +302,7 @@ impl MoonProbe {
             })?;
             trace.record("verified");
             trace.enter("reacquire-slot");
-            (
-                address,
-                self.capacity.try_acquire().map_err(|_| Error::Busy)?,
-            )
+            (address, acquire().await?)
         };
         let tcp = if transport == MoonTransport::Tcp {
             trace.enter("tcp-connect");
@@ -302,7 +340,7 @@ impl MoonProbe {
             network_id,
         };
         trace.enter("engine");
-        let measure = measure(target, stream);
+        let measure = measure(target, stream, binding.clone());
         tokio::select! {
             biased;
             result = check_path => result,

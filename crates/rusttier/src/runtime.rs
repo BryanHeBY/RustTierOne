@@ -623,7 +623,8 @@ impl NodeHandle {
     /// Enable or disable serving authorized peer speed tests on this running node.
     ///
     /// The responder is enabled at startup, checks shared network authorization
-    /// before sending a test train, and occupies at most one active measurement session.
+    /// before sending a test train. Ordinary peer measurements and bounded concurrent
+    /// exact Moon sessions use separate admission limits.
     #[cfg(feature = "peer-speed-test")]
     pub async fn set_peer_speed_test_responder(&self, enabled: bool) -> Result<(), RuntimeError> {
         self.request(|reply| Command::SetPeerSpeedTestResponder(enabled, reply))

@@ -93,6 +93,9 @@ pub(super) enum Message {
     ChallengeSuiteV2(u64),
     DownloadCredit(u32),
     UploadCredit(u32),
+    // A credit-capable, independently authenticated, single-direction TCP operation.
+    OpenTcpOperation(Operation, PeerSpeedTestOptions),
+    ChallengeTcpOperation(Operation, u64),
 }
 
 impl Message {
@@ -128,13 +131,16 @@ impl Message {
             Self::ChallengeSuiteV2(_) => (28, 8),
             Self::DownloadCredit(_) => (29, 4),
             Self::UploadCredit(_) => (30, 4),
+            Self::OpenTcpOperation(..) => (31, 13),
+            Self::ChallengeTcpOperation(..) => (32, 9),
         };
         let mut output = Vec::with_capacity(HEADER + len);
         output.extend([VERSION, tag]);
         output.extend(key.session.to_be_bytes());
         output.extend(key.network.to_be_bytes());
         match self {
-            Self::ChallengeOperation(operation, nonce) => {
+            Self::ChallengeOperation(operation, nonce)
+            | Self::ChallengeTcpOperation(operation, nonce) => {
                 output.extend(nonce.to_be_bytes());
                 output.push(operation as u8);
             }
@@ -142,11 +148,14 @@ impl Message {
             | Self::OpenReversed(options)
             | Self::OpenSuiteV1(options, _)
             | Self::OpenSuiteV2(options, _)
-            | Self::OpenOperation(_, options) => {
+            | Self::OpenOperation(_, options)
+            | Self::OpenTcpOperation(_, options) => {
                 output.extend(options.duration_ms.to_be_bytes());
                 output.extend(options.max_bytes_per_second.to_be_bytes());
                 output.extend(options.max_bytes_per_direction.to_be_bytes());
-                if let Self::OpenOperation(operation, _) = self {
+                if let Self::OpenOperation(operation, _) | Self::OpenTcpOperation(operation, _) =
+                    self
+                {
                     output.push(operation as u8);
                 } else if let Self::OpenSuiteV1(_, id) | Self::OpenSuiteV2(_, id) = self {
                     output.extend(id.to_be_bytes());
@@ -203,13 +212,13 @@ impl Message {
             })
         };
         let message = match (payload[1], tail.len()) {
-            (1 | 17, 12) | (23, 13) | (25 | 27, 16) => {
+            (1 | 17, 12) | (23 | 31, 13) | (25 | 27, 16) => {
                 let options = PeerSpeedTestOptions {
                     duration_ms: read_count()?,
                     max_bytes_per_second: u32::from_be_bytes(tail[4..8].try_into().ok()?),
                     max_bytes_per_direction: u32::from_be_bytes(tail[8..12].try_into().ok()?),
                 };
-                let options = if matches!(payload[1], 23 | 25 | 27) {
+                let options = if matches!(payload[1], 23 | 25 | 27 | 31) {
                     options.validate_measurement()
                 } else {
                     options.validate()
@@ -218,6 +227,7 @@ impl Message {
                 match payload[1] {
                     17 => Self::OpenReversed(options),
                     23 => Self::OpenOperation(Operation::decode(tail[12])?, options),
+                    31 => Self::OpenTcpOperation(Operation::decode(tail[12])?, options),
                     25 | 27 => {
                         let id = u32::from_be_bytes(tail[12..].try_into().ok()?);
                         if id == 0 {
@@ -249,6 +259,10 @@ impl Message {
             },
             (18, 8) => Self::ChallengeReversed(u64::from_be_bytes(tail.try_into().ok()?)),
             (24, 9) => Self::ChallengeOperation(
+                Operation::decode(tail[8])?,
+                u64::from_be_bytes(tail[..8].try_into().ok()?),
+            ),
+            (32, 9) => Self::ChallengeTcpOperation(
                 Operation::decode(tail[8])?,
                 u64::from_be_bytes(tail[..8].try_into().ok()?),
             ),

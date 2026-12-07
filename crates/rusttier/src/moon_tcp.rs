@@ -582,6 +582,13 @@ mod tests {
 
     async fn loopback_moon_stream(streams: &MoonTcpStreams) -> (i64, SocketAddr, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        loopback_moon_stream_on(streams, &listener).await
+    }
+
+    async fn loopback_moon_stream_on(
+        streams: &MoonTcpStreams,
+        listener: &TcpListener,
+    ) -> (i64, SocketAddr, TcpStream) {
         let connector = tokio::net::TcpSocket::new_v4().unwrap();
         connector.set_send_buffer_size(4096).unwrap();
         let local = connector
@@ -639,6 +646,41 @@ mod tests {
             frame.iter().all(|&byte| byte == seq),
             "out of order or corrupt frame {seq}"
         );
+    }
+
+    #[tokio::test]
+    async fn loopback_moon_control_and_upload_are_independent_of_blocked_download() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (wire, streams) = MoonTcpTransport::new(NoUdp);
+        let (download, address, _blocked) = loopback_moon_stream_on(&streams, &listener).await;
+        let (control, control_address, mut control_peer) =
+            loopback_moon_stream_on(&streams, &listener).await;
+        let (upload, upload_address, mut upload_peer) =
+            loopback_moon_stream_on(&streams, &listener).await;
+        assert_eq!(address, control_address);
+        assert_eq!(address, upload_address);
+        assert_ne!(download, control);
+        assert_ne!(upload, control);
+        assert_ne!(upload, download);
+        saturate_loopback_queue(&wire, download, address);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for (socket, tag, peer) in [
+                (control, 201, &mut control_peer),
+                (upload, 202, &mut upload_peer),
+            ] {
+                wire.send(OutgoingPacket {
+                    socket,
+                    remote: address,
+                    ttl: 0,
+                    payload: vec![tag; MIN_DATAGRAM],
+                })
+                .await
+                .unwrap();
+                read_tagged_frame(peer, tag, MIN_DATAGRAM).await;
+            }
+        })
+        .await
+        .expect("blocked download must not delay another physical stream");
     }
 
     #[tokio::test]

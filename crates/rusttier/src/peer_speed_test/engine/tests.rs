@@ -2602,3 +2602,173 @@ fn tcp_suite_high_bdp_handoff_stops_bulk_with_one_bounded_flight_in_fifo() {
     assert_eq!(link.outgoing.len(), 1);
     assert_eq!(message(&link.outgoing[0]), Message::ReadyUpload);
 }
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn independent_tcp_operation_rejects_wrong_socket_identity_and_network() {
+    use crate::{DirectUserMessagePath, ResolvedMoonEndpoint, moon_tcp::FIRST_STREAM_SOCKET};
+
+    let address = "192.0.2.10:9993".parse().unwrap();
+    let endpoint = ResolvedMoonEndpoint::stream(13, SERVER, address, FIRST_STREAM_SOCKET).unwrap();
+    let server_path = DirectUserMessagePath {
+        origin: NodeId(CLIENT),
+        socket: FIRST_STREAM_SOCKET + 1,
+        remote: "192.0.2.20:46000".parse().unwrap(),
+    };
+    let client_path = DirectUserMessagePath {
+        origin: NodeId(SERVER),
+        socket: FIRST_STREAM_SOCKET,
+        remote: address,
+    };
+    let (mut client, mut server) = (Engine::default(), Engine::default());
+    let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
+    let (reply, _result) = tokio::sync::oneshot::channel();
+    let start = Instant::now();
+    let options = PeerSpeedTestOptions::unpaced(1_000);
+    client.measure_moon(
+        &mut cw,
+        endpoint,
+        NETWORK,
+        (options, PeerMeasurementMode::Upload),
+        (reply, PeerMeasurementObserver::default()),
+        start,
+    );
+    let open = cw.outgoing.pop().unwrap();
+    let (key, packet) = Message::decode(&open).unwrap();
+    assert_eq!(
+        packet,
+        Message::OpenTcpOperation(Operation::Upload, options)
+    );
+    server.receive_direct(&mut sw, server_path, &open, start);
+    let challenge = sw.outgoing.pop().unwrap();
+    assert!(matches!(
+        message(&challenge),
+        Message::ChallengeTcpOperation(Operation::Upload, _)
+    ));
+
+    for path in [
+        DirectUserMessagePath {
+            socket: client_path.socket + 2,
+            ..client_path
+        },
+        DirectUserMessagePath {
+            origin: NodeId(SERVER + 1),
+            ..client_path
+        },
+        DirectUserMessagePath {
+            remote: "192.0.2.10:9994".parse().unwrap(),
+            ..client_path
+        },
+    ] {
+        client.receive_direct(&mut cw, path, &challenge, start + TICK);
+    }
+    let changed_key = Key {
+        network: NETWORK + 1,
+        ..key
+    };
+    client.receive_direct(
+        &mut cw,
+        client_path,
+        &message(&challenge).encode(changed_key, &[0; PAYLOAD_BYTES]),
+        start + TICK,
+    );
+    assert!(cw.outgoing.is_empty());
+
+    client.receive_direct(&mut cw, client_path, &challenge, start + TICK);
+    client.tick(&mut cw, start + TICK);
+    let confirm = cw.outgoing.pop().expect("correct exact route can confirm");
+    assert!(matches!(message(&confirm), Message::Confirm(_)));
+    for path in [
+        DirectUserMessagePath {
+            socket: server_path.socket + 2,
+            ..server_path
+        },
+        DirectUserMessagePath {
+            origin: NodeId(CLIENT + 1),
+            ..server_path
+        },
+    ] {
+        server.receive_direct(&mut sw, path, &confirm, start + TICK * 2);
+    }
+    server.tick(&mut sw, start + TICK * 2);
+    assert!(sw.outgoing.is_empty());
+    server.receive_direct(&mut sw, server_path, &confirm, start + TICK * 3);
+    server.tick(&mut sw, start + TICK * 3);
+    assert!(
+        sw.outgoing
+            .iter()
+            .any(|bytes| message(bytes) == Message::Ready)
+    );
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn independent_tcp_interops_with_legacy_ping_responder_on_the_same_socket() {
+    use crate::{DirectUserMessagePath, ResolvedMoonEndpoint, moon_tcp::FIRST_STREAM_SOCKET};
+
+    let address = "192.0.2.10:9993".parse().unwrap();
+    let endpoint = ResolvedMoonEndpoint::stream(13, SERVER, address, FIRST_STREAM_SOCKET).unwrap();
+    let server_path = DirectUserMessagePath {
+        origin: NodeId(CLIENT),
+        socket: FIRST_STREAM_SOCKET + 1,
+        remote: "192.0.2.20:46000".parse().unwrap(),
+    };
+    let client_path = DirectUserMessagePath {
+        origin: NodeId(SERVER),
+        socket: FIRST_STREAM_SOCKET,
+        remote: address,
+    };
+    let (mut client, mut server) = (Engine::default(), Engine::default());
+    let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
+    let (reply, mut result) = tokio::sync::oneshot::channel();
+    let start = Instant::now();
+    client.measure_moon(
+        &mut cw,
+        endpoint,
+        NETWORK,
+        (
+            PeerSpeedTestOptions::unpaced(1_000),
+            PeerMeasurementMode::Ping,
+        ),
+        (reply, PeerMeasurementObserver::default()),
+        start,
+    );
+    let mut fallback = false;
+    for tick in 1..600 {
+        let now = start + TICK * tick;
+        for (packet, route) in std::mem::take(&mut cw.outgoing)
+            .into_iter()
+            .zip(std::mem::take(&mut cw.routes))
+        {
+            assert!(
+                matches!(route, Route::Moon { socket: Some(s), .. } if s == FIRST_STREAM_SOCKET)
+            );
+            match message(&packet) {
+                Message::OpenTcpOperation(..) => {
+                    assert_eq!(packet[1], 31);
+                    continue; // tag 31 is not understood by the legacy responder
+                }
+                Message::OpenOperation(Operation::Ping, _) => {
+                    assert_eq!(packet[1], 23);
+                    assert!(now >= start + SUITE_FALLBACK);
+                    fallback = true;
+                }
+                _ => {}
+            }
+            server.receive_direct(&mut sw, server_path, &packet, now);
+        }
+        for packet in std::mem::take(&mut sw.outgoing) {
+            client.receive_direct(&mut cw, client_path, &packet, now);
+        }
+        client.tick(&mut cw, now);
+        server.tick(&mut sw, now);
+        if let Ok(result) = result.try_recv() {
+            let result = result.unwrap();
+            assert!(fallback);
+            assert_eq!(result.local_socket, FIRST_STREAM_SOCKET);
+            assert!(!result.measurement.rtt.is_zero());
+            return;
+        }
+    }
+    panic!("legacy responder did not complete bounded Ping after fallback");
+}

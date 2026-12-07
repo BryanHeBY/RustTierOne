@@ -145,6 +145,105 @@ impl MoonTcpStreams {
             .await
     }
 
+    /// Run independent authenticated operations over fresh TCP connections.
+    ///
+    /// The connector must apply the same host underlay and socket-protection
+    /// policy for every call. All streams are pinned to the exact target
+    /// address and Moon identity; dropping this future closes the active
+    /// stream. In Both mode the local socket in the returned result identifies
+    /// the control/latency stream, not either data stream.
+    #[cfg(feature = "peer-speed-test")]
+    pub async fn measurement_moon_tcp_with_connector<F, Fut>(
+        &self,
+        node: &NodeHandle,
+        target: crate::MoonSpeedTestTarget,
+        (options, mode): (crate::PeerSpeedTestOptions, crate::PeerMeasurementMode),
+        observer: crate::PeerMeasurementObserver,
+        mut connect: F,
+    ) -> Result<crate::MoonMeasurementResult, crate::PeerSpeedTestError>
+    where
+        F: FnMut(SocketAddr) -> Fut,
+        Fut: std::future::Future<Output = Result<TcpStream, crate::PeerSpeedTestError>>,
+    {
+        let options = options.validate_measurement()?;
+        self.measure_independent_moon_tcp(target, mode, observer, move |mode, progress| {
+            let stream = connect(target.address);
+            async move {
+                let stream = stream.await?;
+                self.measurement_moon_path(node, target, Some(stream), options, mode, progress)
+                    .await
+            }
+        })
+        .await
+    }
+
+    #[cfg(feature = "peer-speed-test")]
+    async fn measure_independent_moon_tcp<F, Fut>(
+        &self,
+        target: crate::MoonSpeedTestTarget,
+        mode: crate::PeerMeasurementMode,
+        observer: crate::PeerMeasurementObserver,
+        mut phase: F,
+    ) -> Result<crate::MoonMeasurementResult, crate::PeerSpeedTestError>
+    where
+        F: FnMut(crate::PeerMeasurementMode, crate::peer_speed_test::ProgressSender) -> Fut,
+        Fut: std::future::Future<
+                Output = Result<crate::MoonMeasurementResult, crate::PeerSpeedTestError>,
+            >,
+    {
+        use crate::{PeerMeasurementMode as Mode, PeerSpeedTestError as Error};
+        let publish = |result: crate::MoonMeasurementResult| {
+            if let Some(confirmed) = &observer.confirmed {
+                confirmed.send_replace(Some(result.measurement));
+            }
+        };
+        let checked = |result: crate::MoonMeasurementResult| {
+            if result.endpoint.world == target.world
+                && result.endpoint.root == target.root
+                && same_moon_address(result.endpoint.address, target.address)
+                && result.endpoint.stream_socket() == Some(result.local_socket)
+                && result.measurement.peer_id == target.root
+                && result.measurement.network_id == target.network_id
+            {
+                Ok(result)
+            } else {
+                Err(Error::Unavailable)
+            }
+        };
+        if mode != Mode::Both {
+            let result = checked(phase(mode, observer.progress.clone()).await?)?;
+            publish(result);
+            return Ok(result);
+        }
+
+        let mut summary = checked(phase(Mode::Ping, observer.progress.clone()).await?)?;
+        publish(summary);
+        let download = phase(Mode::Download, observer.progress.clone())
+            .await
+            .and_then(checked);
+        if let Ok(download) = download {
+            summary.measurement.download = download.measurement.download;
+            publish(summary);
+        } else if matches!(download, Err(Error::Unauthorized)) {
+            // A revoked credential invalidates further operations.
+            return Err(Error::Unauthorized);
+        }
+
+        // A stalled data connection does not own either the control socket or
+        // the next data phase. Keep any verified result, but do not silently
+        // report a full success for a partial measurement.
+        let upload = phase(Mode::Upload, observer.progress.clone())
+            .await
+            .and_then(checked);
+        if let Ok(upload) = upload {
+            summary.measurement.upload = upload.measurement.upload;
+            publish(summary);
+        }
+        download?;
+        upload?;
+        Ok(summary)
+    }
+
     async fn attach_diagnostic_path(
         &self,
         world: u64,

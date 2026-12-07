@@ -455,13 +455,15 @@ impl Engine {
             let operation = ClientPlan::first(mode);
             session.operation = Some(operation);
             session.suite = route.is_moon() && mode == PeerMeasurementMode::Both;
-            session.tcp_credit = session.suite && route.is_moon_tcp();
+            session.tcp_credit = route.is_moon_tcp();
             session.expiry = now + OPERATION_OPEN_TIMEOUT;
             let open = if session.suite {
                 // Separate log correlation from the opaque wire/session key.
                 let id = ((nonce()? >> 32) as u32).max(1);
                 session.suite_trace_id = Some(id);
                 session.suite_open(id)
+            } else if session.tcp_credit {
+                Message::OpenTcpOperation(operation, options)
             } else {
                 Message::OpenOperation(operation, options)
             };
@@ -661,6 +663,12 @@ impl Engine {
             #[cfg(feature = "moon-endpoints")]
             Message::OpenSuiteV1(options, id) if matches!(source, Route::DirectReply(_)) => {
                 (options, false, Some(Operation::Ping), Some(id), false)
+            }
+            #[cfg(feature = "moon-endpoints")]
+            Message::OpenTcpOperation(operation, options)
+                if matches!(source, Route::DirectReply(_)) && source.is_moon_tcp() =>
+            {
+                (options, false, Some(operation), None, true)
             }
             #[cfg(feature = "moon-endpoints")]
             Message::OpenSuiteV2(options, id)
@@ -1173,7 +1181,12 @@ impl Session {
                 Message::ChallengeSuiteV1(proof) => self.suite && !self.tcp_credit && proof != 0,
                 Message::ChallengeSuiteV2(proof) => self.suite && self.tcp_credit && proof != 0,
                 Message::ChallengeOperation(op, proof) => {
-                    op == expected && proof != 0 && (!self.suite || self.legacy_opened.is_some())
+                    op == expected
+                        && proof != 0
+                        && ((!self.suite && !self.tcp_credit) || self.legacy_opened.is_some())
+                }
+                Message::ChallengeTcpOperation(op, proof) => {
+                    op == expected && proof != 0 && self.tcp_credit && !self.suite
                 }
                 _ => false,
             };
@@ -1194,12 +1207,18 @@ impl Session {
     }
 
     fn challenge(&self, nonce: u64) -> Message {
-        if self.tcp_credit {
-            Message::ChallengeSuiteV2(nonce)
-        } else if self.suite {
-            Message::ChallengeSuiteV1(nonce)
+        if self.suite {
+            if self.tcp_credit {
+                Message::ChallengeSuiteV2(nonce)
+            } else {
+                Message::ChallengeSuiteV1(nonce)
+            }
         } else if let Some(operation) = self.operation {
-            Message::ChallengeOperation(operation, nonce)
+            if self.tcp_credit {
+                Message::ChallengeTcpOperation(operation, nonce)
+            } else {
+                Message::ChallengeOperation(operation, nonce)
+            }
         } else if self.reversed {
             Message::ChallengeReversed(nonce)
         } else {
@@ -1426,6 +1445,7 @@ impl Session {
                 Message::Challenge(proof)
                 | Message::ChallengeReversed(proof)
                 | Message::ChallengeOperation(_, proof)
+                | Message::ChallengeTcpOperation(_, proof)
                 | Message::ChallengeSuiteV1(proof)
                 | Message::ChallengeSuiteV2(proof),
             ) if challenge_accepted => {
@@ -1433,7 +1453,10 @@ impl Session {
                     message,
                     Message::ChallengeSuiteV1(_) | Message::ChallengeSuiteV2(_)
                 );
-                self.tcp_credit = matches!(message, Message::ChallengeSuiteV2(_));
+                self.tcp_credit = matches!(
+                    message,
+                    Message::ChallengeSuiteV2(_) | Message::ChallengeTcpOperation(..)
+                );
                 if self.suite_trace_id.is_some() {
                     self.trace(
                         "suite-negotiated",
@@ -1479,6 +1502,7 @@ impl Session {
                 open @ (Message::Open(_)
                 | Message::OpenReversed(_)
                 | Message::OpenOperation(..)
+                | Message::OpenTcpOperation(..)
                 | Message::OpenSuiteV1(..)
                 | Message::OpenSuiteV2(..)),
             ) if if self.suite {
@@ -1486,6 +1510,10 @@ impl Session {
                     || open == Message::OpenOperation(Operation::Ping, self.options)
             } else {
                 match self.operation {
+                    Some(op) if self.tcp_credit => {
+                        open == Message::OpenTcpOperation(op, self.options)
+                            || open == Message::OpenOperation(op, self.options)
+                    }
                     Some(op) => open == Message::OpenOperation(op, self.options),
                     None => matches!(open, Message::Open(_) | Message::OpenReversed(_)),
                 }
@@ -1511,7 +1539,11 @@ impl Session {
                         None => Stage::ReceiveUpload(ReceiveTrain::new(self.options, now)),
                     },
                     Some(Message::Ready),
-                    transfer_timeout,
+                    if receiver_owned_upload {
+                        TCP_UPLOAD_FIRST_BYTE
+                    } else {
+                        transfer_timeout
+                    },
                     now,
                 );
             }
@@ -2069,6 +2101,17 @@ impl Session {
                         format_args!("reason=no-suite-challenge"),
                     );
                     let old_open = Message::OpenOperation(Operation::Ping, options);
+                    self.send(link, old_open)?;
+                    self.retry = Some((old_open, now + RETRY));
+                }
+            } else if let Message::OpenTcpOperation(op, options) = message {
+                let fallback = self.opened + SUITE_FALLBACK;
+                if now < fallback {
+                    self.send(link, message)?;
+                    self.retry = Some((message, (now + RETRY).min(fallback)));
+                } else {
+                    self.legacy_opened = Some(now);
+                    let old_open = Message::OpenOperation(op, options);
                     self.send(link, old_open)?;
                     self.retry = Some((old_open, now + RETRY));
                 }

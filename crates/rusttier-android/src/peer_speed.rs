@@ -117,39 +117,35 @@ async fn measure_moon(
         }
     }
     let address = verified.ok_or(PeerSpeedTestError::Unavailable)?;
-    let tcp = if endpoint.transport() == MoonTransport::Tcp {
-        publish_stage(host, token, "tcp-connect");
-        Some(
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                moon_paths::connect(host, binding, address),
-            )
-            .await
-            .map_err(|_| PeerSpeedTestError::Timeout)?
-            .map_err(|_| PeerSpeedTestError::Unavailable)?,
-        )
-    } else {
-        None
-    };
     let target = MoonSpeedTestTarget {
         world,
         root,
         address,
         network_id,
     };
-    publish_stage(host, token, "measure");
-    let result = if let Some(tcp) = tcp {
+    let result = if endpoint.transport() == MoonTransport::Tcp {
         streams
-            .measurement_moon_path_with_observer(
+            .measurement_moon_tcp_with_connector(
                 node,
                 target,
-                Some(tcp),
-                options,
-                PeerMeasurementMode::Both,
+                (options, PeerMeasurementMode::Both),
                 observer,
+                |address| async move {
+                    publish_stage(host, token, "tcp-connect");
+                    let stream = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        moon_paths::connect(host, binding, address),
+                    )
+                    .await
+                    .map_err(|_| PeerSpeedTestError::Timeout)?
+                    .map_err(|_| PeerSpeedTestError::Unavailable)?;
+                    publish_stage(host, token, "measure");
+                    Ok(stream)
+                },
             )
             .await?
     } else {
+        publish_stage(host, token, "measure");
         let path = rusttier::ResolvedMoonEndpoint::udp_on_socket(world, root, address, binding)
             .ok_or(PeerSpeedTestError::Unavailable)?;
         node.moon_measurement_with_observer(

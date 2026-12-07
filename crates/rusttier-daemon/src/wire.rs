@@ -52,6 +52,7 @@ struct Binding {
 type SharedRelay = Arc<RwLock<relay::Relay>>;
 
 #[cfg(feature = "moon-endpoints")]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct MoonTcpBinding(Option<Binding>);
 
 #[cfg(feature = "moon-endpoints")]
