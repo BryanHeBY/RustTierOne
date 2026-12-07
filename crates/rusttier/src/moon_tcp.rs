@@ -126,7 +126,18 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
             .outgoing
             .try_send(packet.payload)
             .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                mpsc::error::TrySendError::Full(_) => {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static FULL: AtomicU64 = AtomicU64::new(0);
+                    let count = FULL.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                    if count.is_power_of_two() {
+                        eprintln!(
+                            "rusttier-speed: event=moon-tcp-queue-full socket={} total={count}",
+                            packet.socket
+                        );
+                    }
+                    io::ErrorKind::WouldBlock.into()
+                }
                 mpsc::error::TrySendError::Closed(_) => io::ErrorKind::NotConnected.into(),
             })
     }

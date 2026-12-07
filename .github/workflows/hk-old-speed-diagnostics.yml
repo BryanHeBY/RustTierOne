@@ -1,0 +1,53 @@
+name: HK old-baseline service diagnostics
+on:
+  push:
+    branches: [ci/hk-old-speed-diagnostics-20261207]
+permissions:
+  contents: read
+jobs:
+  debian-amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    env:
+      LIBCLANG_PATH: /usr/lib/llvm-20/lib
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare Clang 20 and stable Rust
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-20 libclang-20-dev build-essential pkg-config
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: hk-old-debian-diagnostics
+      - name: Build with glibc 2.31 and package only the service
+        run: |
+          set -euo pipefail
+          docker build -t rusttier-deb-focal -f packaging/linux/debian/compat.Dockerfile packaging/linux/debian
+          sysroot=$(mktemp -d)
+          container=$(docker create rusttier-deb-focal)
+          trap 'docker rm "$container" >/dev/null; rm -rf -- "$sysroot"' EXIT
+          docker export "$container" | tar -xf - -C "$sysroot" --no-same-owner --no-same-permissions
+          test "$(git rev-parse HEAD^)" = b1ac1b71fefb979add2d68484abcbd155cf058d5
+          bash packaging/linux/debian/build-client.sh "$sysroot" target/debian-bin
+          mkdir -p out
+          docker run --rm --network none -v "$PWD:/source:ro" -v "$PWD/out:/output" rusttier-deb-focal \
+            sh /source/packaging/linux/build.sh deb-service /source/target/debian-bin 0.1.0.4001 /output
+          pkg=out/rusttier-one_0.1.0.4001-4_amd64.deb
+          test "$(dpkg-deb -f "$pkg" Architecture)" = amd64
+          dpkg-deb -x "$pkg" "$RUNNER_TEMP/hk-diagnostic-extracted"
+          bin="$RUNNER_TEMP/hk-diagnostic-extracted/usr/bin/rusttier-one"
+          for event in responder-start-download download-done-created download-done-enqueue moon-tcp-queue-full; do
+            LC_ALL=C grep -aFq -- "$event" "$bin"
+          done
+          docker run --rm --network none -v "$RUNNER_TEMP/hk-diagnostic-extracted:/build:ro" debian:12 /build/usr/bin/rusttier-one --version
+          printf 'source_baseline=%s\ndiagnostic_commit=%s\n' "$(git rev-parse HEAD^)" "$(git rev-parse HEAD)" > out/SOURCE.txt
+          (cd out && sha256sum ./*.deb SOURCE.txt > SHA256SUMS)
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rusttier-hk-old-baseline-diagnostic-amd64
+          path: out/*
+          if-no-files-found: error

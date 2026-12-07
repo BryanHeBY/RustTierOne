@@ -71,9 +71,9 @@ export "PKG_CONFIG_PATH_$target_env="
 
 rustc --version
 "$tools/clang++" --version
-cargo build --locked --release --target "$target" -p rusttier-daemon -p rusttier-cli -p rusttier-idtool -p rusttier-desktop-ui
+cargo build --locked --release --target "$target" -p rusttier-daemon -p rusttier-cli -p rusttier-idtool
 mkdir -p "$output"
-for program in rusttier-one rusttier-cli rusttier-idtool rusttier-desktop-ui; do
+for program in rusttier-one rusttier-cli rusttier-idtool; do
     binary="$CARGO_TARGET_DIR/$target/release/$program"
     glibc=$(LC_ALL=C readelf --version-info "$binary" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -n 1)
     if [[ $(printf '%s\n' "$glibc" GLIBC_2.31 | sort -V | tail -n 1) != GLIBC_2.31 ]]; then

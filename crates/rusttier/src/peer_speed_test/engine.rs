@@ -857,11 +857,24 @@ impl Session {
     }
 
     fn send(&self, link: &mut impl Link, message: Message) -> Result<bool, RuntimeError> {
-        link.send(
+        let result = link.send(
             self.peer,
             self.route,
             &message.encode(self.key, &self.pattern),
-        )
+        );
+        if let Message::DownloadDone(report) = message {
+            let queue = match &result {
+                Ok(true) => "accepted",
+                Ok(false) => "backpressured",
+                Err(_) => "error",
+            };
+            eprintln!(
+                "rusttier-speed: event=download-done-enqueue queue={queue} sent={} sender_ms={}",
+                report.sent,
+                report.duration().as_millis()
+            );
+        }
+        result
     }
 
     fn cancel(&self, link: &mut impl Link) {
@@ -1112,6 +1125,10 @@ impl Session {
             }
             (Stage::WaitDownloadStart, Message::StartDownload) => {
                 self.check(link, now)?;
+                eprintln!(
+                    "rusttier-speed: event=responder-start-download requested_ms={}",
+                    self.options.duration_ms
+                );
                 self.last_latency_reply = None;
                 self.advance(
                     Stage::SendDownload(SendTrain::new(now)),
@@ -1383,6 +1400,13 @@ impl Session {
             progress.pending_probe = None;
         }
         if let Some((stage, message)) = transition {
+            if let Message::DownloadDone(report) = message {
+                eprintln!(
+                    "rusttier-speed: event=download-done-created sent={} sender_ms={}",
+                    report.sent,
+                    report.duration().as_millis()
+                );
+            }
             self.check(link, now)?;
             self.advance(stage, Some(message), HANDSHAKE, now);
         }
