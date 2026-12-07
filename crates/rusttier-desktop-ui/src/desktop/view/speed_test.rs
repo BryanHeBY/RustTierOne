@@ -303,8 +303,10 @@ impl DesktopView {
                         report,
                         duration_ms,
                         rate_scale,
-                        !active && status.is_some(),
-                        timed_out,
+                        SpeedPanelStage {
+                            settled: !active && status.is_some(),
+                            timed_out,
+                        },
                         cx,
                     ))
                     .child(div().text_sm().child(
@@ -727,14 +729,18 @@ fn download_color(cx: &App) -> Hsla {
     }
 }
 
+struct SpeedPanelStage {
+    settled: bool,
+    timed_out: bool,
+}
+
 fn speed_metrics_panel(
     local: impl Fn(&'static str, &'static str) -> &'static str + Copy,
     trace: &SpeedTrace,
     report: Option<&PeerMeasurementReport>,
     duration_ms: u32,
     rate_scale: f64,
-    settled: bool,
-    timed_out: bool,
+    SpeedPanelStage { settled, timed_out }: SpeedPanelStage,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
