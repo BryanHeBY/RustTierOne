@@ -284,7 +284,7 @@ class LiveSpeedPanelTest {
                 result.value = null
                 failure.value = JSONObject().put("error", "timeout")
             }
-            bounds(text(R.string.peer_speed_timeout))
+            bounds(text(R.string.peer_speed_upload_timeout))
             assertEquals(idle, fullLayout(10))
             assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let { find(it, text(R.string.peer_speed_ready)) })
             bounds(text(R.string.peer_speed_mbps_value, 3.75))
@@ -295,7 +295,7 @@ class LiveSpeedPanelTest {
             bounds(text(R.string.peer_speed_mbps_value, 1.59))
             bounds(text(R.string.peer_speed_mbps_value, 47.77))
             bounds(text(R.string.peer_speed_ms_value, 4.2))
-            bounds(text(R.string.peer_speed_timeout))
+            bounds(text(R.string.peer_speed_upload_timeout))
             assertEquals(idle, fullLayout(10))
             assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let {
                 find(it, text(R.string.peer_speed_complete_confirmed))
