@@ -1,0 +1,46 @@
+name: Android ARM64 diagnostic APK
+on:
+  push:
+    branches: [ci/android-full-diagnostics-20261207]
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: "0"
+      NDK_VERSION: "28.2.13676358"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          rustup default stable
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;35.0.0" < <(yes)
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: android-ndk-28.2-arm64
+          save-if: false
+      - name: Build and validate diagnostic APK
+        run: |
+          sh apps/android/build-native.sh arm64-v8a
+          args=(-p apps/android --no-daemon -PrusttierAbi=arm64-v8a :app:assembleRelease)
+          if ! apps/android/gradlew "${args[@]}" -PrusttierCentralMirror=true; then
+            apps/android/gradlew "${args[@]}"
+          fi
+          apk=$(find apps/android/app/build/outputs/apk/release -maxdepth 1 -name '*unsigned.apk' -print -quit)
+          test -n "$apk"
+          unzip -Z1 "$apk" | grep -Fx lib/arm64-v8a/libRustTierOneJNI.so
+          python3 tests/android-elf.py --apk "$apk"
+          sha256sum "$apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rusttier-android-arm64-diagnostic-unsigned
+          path: apps/android/app/build/outputs/apk/release/*unsigned.apk
+          if-no-files-found: error
