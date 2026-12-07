@@ -1,5 +1,6 @@
 //! Display discovered peers, their stable IDs, and the current physical paths.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,8 +16,16 @@ use rusttier_i18n::Language;
 use rusttier_management_client::peer_speed_test::PeerSpeedTestSupport;
 
 use super::{DesktopView, status_badge};
-use crate::management::{Peer, SpeedSupportState};
+use crate::management::{Peer, PeerPath, SpeedSupportState};
 use crate::strings::localized;
+
+fn physical_path_groups(paths: &[PeerPath]) -> BTreeMap<&str, Vec<&PeerPath>> {
+    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for path in paths {
+        groups.entry(path.address.as_str()).or_default().push(path);
+    }
+    groups
+}
 
 const COLUMNS: [PeerColumn; 6] = [
     PeerColumn::Name,
@@ -73,8 +82,9 @@ impl PeerTable {
     }
 
     fn detail_count(&self) -> usize {
-        self.expanded
-            .map_or(0, |index| 1 + self.peers[index].paths.len().max(1))
+        self.expanded.map_or(0, |index| {
+            1 + physical_path_groups(&self.peers[index].paths).len().max(1)
+        })
     }
 
     fn visible_row(&self, row: usize) -> Option<PeerRow> {
@@ -427,7 +437,8 @@ impl PeerTable {
                     )
                 });
         }
-        let Some(path) = peer.paths.get(index - 1) else {
+        let groups = physical_path_groups(&peer.paths);
+        let Some((address, paths)) = groups.into_iter().nth(index - 1) else {
             return row
                 .text_color(theme.muted_foreground)
                 .child(local("No physical path is recorded.", "尚无物理路径记录。"));
@@ -436,27 +447,63 @@ impl PeerTable {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let status = if path.expired {
-            local("Expired", "已过期")
-        } else if path.preferred {
-            local("Preferred", "首选")
+        let details = paths
+            .iter()
+            .map(|path| {
+                let status = if path.expired {
+                    local("Expired", "已过期")
+                } else if path.preferred {
+                    local("Preferred", "首选")
+                } else if path.active {
+                    local("Active", "活跃")
+                } else {
+                    local("Known", "已知")
+                };
+                let age = if path.last_receive == 0 {
+                    "—".to_owned()
+                } else {
+                    format!("{} s", now.saturating_sub(path.last_receive) / 1000)
+                };
+                let mut detail = format!("{status} · {age}");
+                if let Some(socket) = path.local_socket {
+                    detail.push_str(&format!(" · {} {socket}", local("Socket", "套接字")));
+                }
+                if let Some(port) = path.local_port.filter(|port| *port != 0) {
+                    detail.push_str(&format!(" · {} {port}", local("Local port", "本地端口")));
+                }
+                detail
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let expired = paths.iter().filter(|path| path.expired).count();
+        let active = paths
+            .iter()
+            .filter(|path| path.active && !path.expired)
+            .count();
+        let preferred = paths.iter().any(|path| path.preferred && !path.expired);
+        let summary = if matches!(self.language, Language::SimplifiedChinese) {
+            format!("{} 条路径 · {active} 活跃 · {expired} 过期", paths.len())
         } else {
-            local("Known", "已知")
-        };
-        let age = if path.last_receive == 0 {
-            "—".to_owned()
-        } else {
-            format!("{} s", now.saturating_sub(path.last_receive) / 1000)
+            format!(
+                "{} paths · {active} active · {expired} expired",
+                paths.len()
+            )
         };
         row.child(
             div()
                 .flex_1()
                 .truncate()
                 .font_family(theme.mono_font_family.clone())
-                .child(path.address.clone()),
+                .child(address.to_owned()),
         )
-        .child(status)
-        .child(div().text_color(theme.muted_foreground).child(age))
+        .when(preferred, |row| row.child(local("Preferred", "首选")))
+        .child(
+            Button::new(("physical-path-details", index))
+                .xsmall()
+                .ghost()
+                .label(summary)
+                .tooltip(details),
+        )
     }
 }
 
@@ -918,5 +965,29 @@ mod tests {
         assert!(table.update_layout(px(736.)));
         assert_eq!(table.widths[1..], dragged);
         assert!(!table.horizontally_overflows());
+    }
+}
+
+#[cfg(test)]
+mod path_groups_tests {
+    use super::{PeerPath, physical_path_groups};
+
+    #[test]
+    fn same_remote_keeps_socket_identity_and_liveness() {
+        let paths: Vec<PeerPath> = serde_json::from_value(serde_json::json!([
+            {"address":"192.0.2.1/9993","active":true,"expired":false,"preferred":true,"lastReceive":1,"localSocket":0,"localPort":9993},
+            {"address":"192.0.2.1/9993","active":false,"expired":true,"preferred":false,"lastReceive":0,"localSocket":7},
+            {"address":"192.0.2.1/9994","active":false,"expired":false,"preferred":false,"lastReceive":0}
+        ])).unwrap();
+        let groups = physical_path_groups(&paths);
+        let same = &groups["192.0.2.1/9993"];
+        assert_eq!(groups.len(), 2);
+        assert_eq!(same.len(), 2);
+        assert_eq!(same[0].local_socket, Some(0));
+        assert_eq!(same[0].local_port, Some(9993));
+        assert!(same[0].preferred && !same[0].expired);
+        assert_eq!(same[1].local_socket, Some(7));
+        assert!(same[1].expired);
+        assert_eq!(groups["192.0.2.1/9994"][0].local_socket, None);
     }
 }

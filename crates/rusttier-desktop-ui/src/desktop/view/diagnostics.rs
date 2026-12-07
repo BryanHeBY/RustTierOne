@@ -10,7 +10,7 @@ use gpui_kit::*;
 use rusttier_management_client::probe::{ProbeOutcome, ProbeTarget};
 use rusttier_management_client::service::{Operation, StartupPolicy, Status};
 
-use super::{DesktopView, Page, status_badge};
+use super::{DesktopView, Page, speed_test::compact_choice, status_badge};
 use crate::management::Action;
 
 impl DesktopView {
@@ -342,10 +342,19 @@ impl DesktopView {
         let Some(report) = self.snapshot().map(|snapshot| snapshot.report()) else {
             return;
         };
+        self.save_diagnostic_json(report, "rusttier-diagnostics.json", cx);
+    }
+
+    pub(super) fn save_diagnostic_json(
+        &self,
+        report: String,
+        filename: &str,
+        cx: &mut Context<Self>,
+    ) {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .map(std::path::PathBuf::from)
             .unwrap_or_default();
-        let choice = cx.prompt_for_new_path(&home, Some("rusttier-diagnostics.json"));
+        let choice = cx.prompt_for_new_path(&home, Some(filename));
         let executor = cx.background_executor().clone();
         cx.spawn(async move |view, cx| {
             let Ok(Ok(Some(path))) = choice.await else {
@@ -381,7 +390,7 @@ impl DesktopView {
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .border_t_1()
             .border_color(cx.theme().border)
             .pt_4()
@@ -403,18 +412,16 @@ impl DesktopView {
                     .gap_2()
                     .children(networks.iter().map(|network| {
                         let id = network.id.clone();
-                        let button = Button::new(SharedString::from(format!("probe-{}", id)))
-                            .small()
-                            .label(if network.name.is_empty() {
-                                id.clone()
-                            } else {
-                                format!("{} · {id}", network.name)
-                            });
-                        let button = if selected == Some(id.as_str()) {
-                            button.primary()
+                        let button = compact_choice(
+                            Button::new(SharedString::from(format!("probe-{id}"))),
+                            selected == Some(id.as_str()),
+                            cx,
+                        )
+                        .label(if network.name.is_empty() {
+                            id.clone()
                         } else {
-                            button.outline()
-                        };
+                            format!("{} · {id}", network.name)
+                        });
                         button.on_click(cx.listener(move |view, _, _, cx| {
                             view.selected_network = Some(id.clone());
                             cx.notify();
@@ -424,6 +431,7 @@ impl DesktopView {
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .gap_2()
                     .child(
                         div()

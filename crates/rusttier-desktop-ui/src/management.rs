@@ -81,6 +81,8 @@ pub(crate) struct PeerPath {
     pub expired: bool,
     pub preferred: bool,
     pub last_receive: u64,
+    pub local_socket: Option<u64>,
+    pub local_port: Option<u16>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq)]

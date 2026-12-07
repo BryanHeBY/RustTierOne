@@ -2,8 +2,7 @@
 
 use std::collections::VecDeque;
 
-use gpui_kit::base::Selectable;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -15,10 +14,35 @@ use rusttier_management_client::peer_speed_test::{
 use super::DesktopView;
 use crate::management::{
     Action, Network, Peer, PeerSpeedTestState, RateSample, SpeedSupportState, SpeedSupportTarget,
-    SpeedTestDestination, SpeedTrace,
+    SpeedTestDestination, SpeedTestRun, SpeedTrace,
 };
 
 const DURATIONS: [u32; 3] = [2, 5, 10];
+// Keep graph, legends, and gauges in the same two columns even for legacy upload-first peers.
+const SPEED_COLUMNS: [PeerSpeedTestPhase; 2] =
+    [PeerSpeedTestPhase::Download, PeerSpeedTestPhase::Upload];
+const SPEED_COLUMN_GAP: f32 = 8.;
+
+// Keep repeated choice controls quieter than a dialog's primary action.
+pub(super) fn compact_choice(button: Button, selected: bool, cx: &App) -> Button {
+    let button = button.small();
+    if selected {
+        let (ink, fill, hover, pressed) = if cx.theme().is_dark() {
+            (0xD8E9FF, 0x294359, 0x32546F, 0x3B607D)
+        } else {
+            (0x173751, 0xDDEBFA, 0xCDDFF1, 0xBED4EB)
+        };
+        button.custom(
+            ButtonCustomVariant::new(cx)
+                .color(rgb(fill).into())
+                .foreground(rgb(ink).into())
+                .hover(rgb(hover).into())
+                .active(rgb(pressed).into()),
+        )
+    } else {
+        button.outline()
+    }
+}
 
 pub(super) fn authorized_for_speed_test(network: &Network) -> bool {
     network.enabled.unwrap_or(true) && network.status == "OK"
@@ -291,10 +315,38 @@ impl DesktopView {
                             format!("{}: {}", view.local("Network", "网络"), report.network_id),
                         ))
                     })
-                    .when(moon, |dialog| {
+                    .when(moon && choices.len() == 1, |dialog| {
+                        dialog.child(
+                            div()
+                                .mt_3()
+                                .pt_3()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x_3()
+                                .gap_y_1()
+                                .text_sm()
+                                .child(view.local("Endpoint", "端点"))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(choices[0].label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(choices[0].detail.clone()),
+                                ),
+                        )
+                    })
+                    .when(moon && choices.len() > 1, |dialog| {
                         dialog.child(
                             div()
                                 .id("moon-speed-targets")
+                                .mt_2()
                                 .max_h(px(146.))
                                 .overflow_y_scroll()
                                 .flex()
@@ -306,29 +358,30 @@ impl DesktopView {
                                         choice.destination.support_target(current.network.clone());
                                     div()
                                         .flex()
-                                        .flex_col()
-                                        .gap_1()
+                                        .items_center()
+                                        .gap_2()
                                         .child(
-                                            Button::new(("moon-speed-endpoint", index))
-                                                .small()
-                                                .outline()
-                                                .selected(current.endpoint == Some(index))
-                                                .disabled(busy)
-                                                .label(choice.label.clone())
-                                                .on_click(cx.listener(
-                                                    move |view, _, window, cx| {
-                                                        form.update(cx, |form, cx| {
-                                                            form.endpoint = Some(index);
-                                                            cx.notify();
-                                                        });
-                                                        view.check_speed_targets(
-                                                            vec![auth.clone()],
-                                                            false,
-                                                            cx,
-                                                        );
-                                                        window.refresh();
-                                                    },
-                                                )),
+                                            compact_choice(
+                                                Button::new(("moon-speed-endpoint", index)),
+                                                current.endpoint == Some(index),
+                                                cx,
+                                            )
+                                            .disabled(busy)
+                                            .label(choice.label.clone())
+                                            .on_click(
+                                                cx.listener(move |view, _, window, cx| {
+                                                    form.update(cx, |form, cx| {
+                                                        form.endpoint = Some(index);
+                                                        cx.notify();
+                                                    });
+                                                    view.check_speed_targets(
+                                                        vec![auth.clone()],
+                                                        false,
+                                                        cx,
+                                                    );
+                                                    window.refresh();
+                                                }),
+                                            ),
                                         )
                                         .child(
                                             div()
@@ -341,30 +394,31 @@ impl DesktopView {
                     })
                     .child(
                         div()
-                            .text_sm()
-                            .child(view.local("Authorize through network", "授权网络")),
-                    )
-                    .child(
-                        div()
                             .id("speed-test-networks")
                             .max_h(px(124.))
                             .overflow_y_scroll()
                             .flex()
-                            .flex_col()
-                            .gap_1()
+                            .flex_wrap()
+                            .items_center()
+                            .mt_2()
+                            .gap_2()
+                            .text_sm()
+                            .child(view.local("Authorize through network", "授权网络"))
                             .children(networks.iter().enumerate().map(|(index, (id, caption))| {
                                 let form = selection.clone();
                                 let id = id.clone();
                                 let auth = target
                                     .as_ref()
                                     .map(|target| target.support_target(id.clone()));
-                                Button::new(("speed-network", index))
-                                    .small()
-                                    .outline()
-                                    .selected(id == current.network)
-                                    .disabled(busy)
-                                    .label(caption.clone())
-                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                compact_choice(
+                                    Button::new(("speed-network", index)),
+                                    id == current.network,
+                                    cx,
+                                )
+                                .disabled(busy)
+                                .label(caption.clone())
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
                                         form.update(cx, |form, cx| {
                                             form.network.clone_from(&id);
                                             cx.notify();
@@ -373,7 +427,8 @@ impl DesktopView {
                                             view.check_speed_targets(vec![auth.clone()], false, cx);
                                         }
                                         window.refresh();
-                                    }))
+                                    },
+                                ))
                             })),
                     )
                     .when_some(support_target.filter(|_| !supported), |dialog, target| {
@@ -427,49 +482,166 @@ impl DesktopView {
                             .items_center()
                             .gap_2()
                             .text_sm()
+                            .mt_2()
                             .child(view.local("Time per direction", "单向测试时间"))
                             .children(DURATIONS.into_iter().map(|seconds| {
                                 let form = selection.clone();
-                                Button::new(("speed-duration", seconds as usize))
-                                    .small()
-                                    .outline()
-                                    .selected(seconds == current.seconds)
-                                    .disabled(busy)
-                                    .label(format!("{seconds} {}", view.local("s", "秒")))
-                                    .on_click(move |_, window, cx| {
-                                        form.update(cx, |form, cx| {
-                                            form.seconds = seconds;
-                                            cx.notify();
-                                        });
-                                        window.refresh();
-                                    })
+                                compact_choice(
+                                    Button::new(("speed-duration", seconds as usize)),
+                                    seconds == current.seconds,
+                                    cx,
+                                )
+                                .disabled(busy)
+                                .label(format!("{seconds} {}", view.local("s", "秒")))
+                                .on_click(move |_, window, cx| {
+                                    form.update(cx, |form, cx| {
+                                        form.seconds = seconds;
+                                        cx.notify();
+                                    });
+                                    window.refresh();
+                                })
                             })),
                     )
                     .footer(
-                        Button::new("run-peer-speed-test")
-                            .primary()
-                            .icon(Icon::default().path("icons/gauge.svg"))
-                            .label(view.local("Start speed test", "开始测速"))
-                            .disabled(busy || !supported)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if let Some(target) = &target
-                                    && let Some(cancellation) =
-                                        &start_selection.read(cx).cancellation
-                                {
-                                    view.send(
-                                        Action::TestSpeed(
-                                            target.clone(),
-                                            options.clone(),
-                                            cancellation.subscribe(),
-                                        ),
-                                        cx,
-                                    );
-                                }
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .flex_wrap()
+                            .gap_2()
+                            .w_full()
+                            .child(
+                                Button::new("export-speed-diagnostics")
+                                    .small()
+                                    .outline()
+                                    .label(view.local("Export diagnostics", "导出诊断"))
+                                    .disabled(run.is_none())
+                                    .on_click({
+                                        let run = run.cloned();
+                                        cx.listener(move |view, _, _, cx| {
+                                            if let Some(run) = &run {
+                                                view.save_diagnostic_json(
+                                                    speed_diagnostics(run),
+                                                    "rusttier-speed-diagnostics.json",
+                                                    cx,
+                                                );
+                                            }
+                                        })
+                                    }),
+                            )
+                            .child(
+                                Button::new("run-peer-speed-test")
+                                    .small()
+                                    .outline()
+                                    .icon(Icon::default().path("icons/gauge.svg"))
+                                    .label(view.local("Start speed test", "开始测速"))
+                                    .disabled(busy || !supported)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        if let Some(target) = &target
+                                            && let Some(cancellation) =
+                                                &start_selection.read(cx).cancellation
+                                        {
+                                            view.send(
+                                                Action::TestSpeed(
+                                                    target.clone(),
+                                                    options.clone(),
+                                                    cancellation.subscribe(),
+                                                ),
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
                     )
             })
         });
     }
+}
+
+// Copy an allow-listed report, not the management JSON or arbitrary error text.
+fn speed_diagnostics(run: &SpeedTestRun) -> String {
+    encode_speed_diagnostics(
+        &run.destination,
+        run.duration_ms,
+        &run.state,
+        &run.trace,
+        run.confirmed_report(),
+    )
+}
+
+fn encode_speed_diagnostics(
+    destination: &SpeedTestDestination,
+    duration_ms: u32,
+    state: &PeerSpeedTestState,
+    trace: &SpeedTrace,
+    report: Option<&PeerMeasurementReport>,
+) -> String {
+    use PeerMeasurementReply as Reply;
+    use serde_json::json;
+    let transport = match destination {
+        SpeedTestDestination::Peer(_) => "peer",
+        SpeedTestDestination::Moon { endpoint, .. } if endpoint.starts_with("tcp://") => "moon-tcp",
+        SpeedTestDestination::Moon { .. } => "moon-udp",
+    };
+    let outcome = match state {
+        PeerSpeedTestState::Running => None,
+        PeerSpeedTestState::Complete(Err(_)) => Some("service"),
+        PeerSpeedTestState::Complete(Ok(reply)) => Some(match reply {
+            Reply::Complete { .. } => "complete",
+            Reply::SharedNetworkRequired => "shared-network-required",
+            Reply::Unauthorized => "unauthorized",
+            Reply::Busy => "busy",
+            Reply::Unavailable => "unavailable",
+            Reply::MeasurementUnconfirmed => "measurement-unconfirmed",
+            Reply::TimedOut => "timeout",
+            Reply::Cancelled => "cancelled",
+            Reply::InvalidOptions => "invalid",
+        }),
+    };
+    let samples = |phase, samples: &VecDeque<RateSample>| {
+        samples
+            .iter()
+            .map(|sample| {
+                json!({
+                    "kind": "progress",
+                    "phase": phase,
+                    "elapsedMs": sample.elapsed_ms,
+                    "mbps": sample.bits_per_second / 1_000_000.,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut events = samples("download", &trace.download);
+    events.extend(samples("upload", &trace.upload));
+    let direction = |transfer: Option<&PeerSpeedTestTransfer>| {
+        transfer.map(|d| {
+            json!({
+                "bytesSent": d.bytes_sent,
+                "bytesReceived": d.bytes_received,
+                "durationMs": d.duration_ms,
+                "mbps": d.bits_per_second / 1_000_000.,
+            })
+        })
+    };
+    let bundle = json!({
+        "schemaVersion": 1,
+        "platform": "desktop",
+        "transport": transport,
+        "directionDurationMs": duration_ms,
+        "lastPhase": trace.phase,
+        "lastPhaseElapsedMs": trace.phase_elapsed_ms,
+        "latencyMs": report.map(|r| r.rtt_ms).or(trace.rtt_ms),
+        "jitterMs": report.and_then(|r| r.jitter_ms).or(trace.jitter_ms),
+        "loadedLatencyMs": trace.loaded_latency_ms,
+        "events": events,
+        "terminal": outcome.map(|outcome| json!({
+            "outcome": outcome,
+            "download": direction(report.and_then(|r| r.download.as_ref())),
+            "upload": direction(report.and_then(|r| r.upload.as_ref())),
+        })),
+    });
+    serde_json::to_string_pretty(&bundle)
+        .expect("speed diagnostics JSON contains only serializable values")
 }
 
 fn test_message(
@@ -537,11 +709,11 @@ fn speed_metrics_panel(
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(SPEED_COLUMN_GAP))
         .child(
             div()
                 .flex()
-                .gap_2()
+                .gap(px(SPEED_COLUMN_GAP))
                 .child(latency_metric(
                     local("Latency", "延迟"),
                     report.map(|report| report.rtt_ms).or(trace.rtt_ms),
@@ -556,7 +728,7 @@ fn speed_metrics_panel(
         .child(
             div()
                 .flex()
-                .gap_2()
+                .gap(px(SPEED_COLUMN_GAP))
                 .child(gauge(
                     GaugeReading {
                         title: local("Download", "下载"),
@@ -827,15 +999,20 @@ fn gauge(reading: GaugeReading<'_>, cx: &App) -> Div {
                 ),
         )
         .child(
-            div().relative().w(relative(0.48)).h(px(3.)).child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .h_full()
-                    .w(relative(progress))
-                    .bg(theme.muted_foreground.opacity(0.35)),
-            ),
+            div()
+                .relative()
+                .w(relative(0.48))
+                .h(px(3.))
+                .bg(theme.border)
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .h_full()
+                        .w(relative(progress))
+                        .bg(theme.muted_foreground.opacity(0.35)),
+                ),
         )
         .child(
             div()
@@ -847,21 +1024,8 @@ fn gauge(reading: GaugeReading<'_>, cx: &App) -> Div {
         )
 }
 
-fn chart_phase_order(trace: &SpeedTrace) -> [PeerSpeedTestPhase; 2] {
-    use PeerSpeedTestPhase::{Download, Upload};
-    let upload_first = trace.finished_directions.first().map_or(
-        trace.phase == Some(Upload) && trace.download.is_empty(),
-        |phase| *phase == Upload,
-    );
-    if upload_first {
-        [Upload, Download]
-    } else {
-        [Download, Upload]
-    }
-}
-
-fn chart_sample_x(slot: usize, elapsed_ms: f64, horizontal_max: f64) -> f32 {
-    (slot as f32 + (elapsed_ms / horizontal_max).clamp(0., 1.) as f32) / 2.
+fn chart_sample_fraction(elapsed_ms: f64, horizontal_max: f64) -> f32 {
+    (elapsed_ms / horizontal_max).clamp(0., 1.) as f32
 }
 
 fn speed_chart(
@@ -872,7 +1036,7 @@ fn speed_chart(
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
-    let columns = chart_phase_order(trace).map(|phase| {
+    let columns = SPEED_COLUMNS.map(|phase| {
         if phase == PeerSpeedTestPhase::Upload {
             (
                 trace.upload.clone(),
@@ -888,6 +1052,7 @@ fn speed_chart(
         }
     });
     let legends = columns.each_ref().map(|(_, color, label)| (*color, *label));
+    let chart_track = theme.border;
     let horizontal_max = columns
         .iter()
         .filter_map(|(series, _, _)| series.back())
@@ -911,21 +1076,28 @@ fn speed_chart(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
                         let pad = px(4.);
-                        let w = bounds.size.width - 2. * pad;
+                        let gap = px(SPEED_COLUMN_GAP);
+                        let column_width = (bounds.size.width - gap) / 2.;
+                        let w = column_width - 2. * pad;
                         let h = bounds.size.height - 2. * pad;
                         if w <= px(0.) || h <= px(0.) {
                             return;
                         }
                         for (slot, (series, color, _)) in columns.iter().enumerate() {
+                            let left = bounds.origin.x + (column_width + gap) * slot as f32 + pad;
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(left, bounds.origin.y + pad + h),
+                                    size(w, px(1.)),
+                                ),
+                                chart_track,
+                            ));
                             let mut path = PathBuilder::stroke(px(2.));
                             for (i, sample) in series.iter().enumerate() {
-                                let x = chart_sample_x(slot, sample.elapsed_ms, horizontal_max);
+                                let x = chart_sample_fraction(sample.elapsed_ms, horizontal_max);
                                 let y =
                                     (sample.bits_per_second / vertical_max).clamp(0., 1.) as f32;
-                                let p = point(
-                                    bounds.origin.x + pad + x * w,
-                                    bounds.origin.y + pad + (1. - y) * h,
-                                );
+                                let p = point(left + x * w, bounds.origin.y + pad + (1. - y) * h);
                                 if series.len() == 1 {
                                     let radius = px(1.5);
                                     window.paint_quad(fill(
@@ -956,7 +1128,7 @@ fn speed_chart(
         .child(
             div()
                 .flex()
-                .gap_2()
+                .gap(px(SPEED_COLUMN_GAP))
                 .text_xs()
                 .children(legends.map(|(color, label)| chart_legend(label, color))),
         )
@@ -1009,6 +1181,46 @@ mod tests {
     use super::{direction_samples_settled, display_rate_value};
 
     #[test]
+    fn diagnostics_keep_timeout_and_zero_without_endpoint_or_private_error() {
+        use super::{
+            PeerMeasurementReply, PeerSpeedTestPhase, PeerSpeedTestState, RateSample,
+            SpeedTestDestination, SpeedTrace, encode_speed_diagnostics,
+        };
+        let destination = SpeedTestDestination::Moon {
+            world: "world-secret".into(),
+            root: "node-secret".into(),
+            endpoint: "tcp://192.0.2.11:9993".into(),
+        };
+        let trace = SpeedTrace {
+            phase: Some(PeerSpeedTestPhase::Download),
+            download: [RateSample {
+                elapsed_ms: 300.,
+                bits_per_second: 0.,
+            }]
+            .into(),
+            ..Default::default()
+        };
+        let state = PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::TimedOut));
+        let logged = encode_speed_diagnostics(&destination, 2000, &state, &trace, None);
+        let json: serde_json::Value = serde_json::from_str(&logged).unwrap();
+        assert_eq!(json["transport"], "moon-tcp");
+        assert_eq!(json["directionDurationMs"], 2000);
+        assert_eq!(json["terminal"]["outcome"], "timeout");
+        assert_eq!(json["events"][0]["mbps"].as_f64(), Some(0.));
+        let state = PeerSpeedTestState::Complete(Err("controller-secret".into()));
+        let errored = encode_speed_diagnostics(&destination, 2000, &state, &trace, None);
+        for secret in [
+            "192.0.2.11",
+            "world-secret",
+            "node-secret",
+            "controller-secret",
+        ] {
+            assert!(!logged.contains(secret));
+            assert!(!errored.contains(secret));
+        }
+    }
+
+    #[test]
     fn gauge_freezes_at_window_boundary_but_preserves_raw_late_graph_samples() {
         use PeerSpeedTestPhase::{Download, Upload};
         let mut trace = SpeedTrace {
@@ -1055,26 +1267,18 @@ mod tests {
     }
 
     use super::{
-        PeerSpeedTestPhase, PeerSpeedTestTransfer, RateSample, SpeedTrace, chart_phase_order,
-        chart_sample_x, direction_progress, display_rate_scale, gauge_rate,
+        PeerSpeedTestPhase, PeerSpeedTestTransfer, RateSample, SPEED_COLUMNS, SpeedTrace,
+        chart_sample_fraction, direction_progress, display_rate_scale, gauge_rate,
     };
 
     #[test]
     fn chart_binds_each_legend_to_its_own_phase_and_never_crosses_columns() {
         use PeerSpeedTestPhase::{Download, Upload};
-        let mut trace = SpeedTrace::default();
-        assert_eq!(chart_phase_order(&trace), [Download, Upload]);
-        trace.finished_directions.push(Download);
-        trace.phase = Some(Upload);
-        assert_eq!(chart_phase_order(&trace), [Download, Upload]);
-        trace.finished_directions[0] = Upload;
-        trace.phase = Some(Download);
-        assert_eq!(chart_phase_order(&trace), [Upload, Download]);
-        assert_eq!(chart_sample_x(0, 500., 2_000.), 0.125);
-        assert_eq!(chart_sample_x(0, 2_200., 2_000.), 0.5);
-        assert_eq!(chart_sample_x(1, 0., 2_000.), 0.5);
-        assert_eq!(chart_sample_x(1, 500., 2_000.), 0.625);
-        assert_eq!(chart_sample_x(1, 2_200., 2_000.), 1.);
+        assert_eq!(SPEED_COLUMNS, [Download, Upload]);
+        assert_eq!(chart_sample_fraction(-1., 2_000.), 0.);
+        assert_eq!(chart_sample_fraction(0., 2_000.), 0.);
+        assert_eq!(chart_sample_fraction(500., 2_000.), 0.25);
+        assert_eq!(chart_sample_fraction(2_200., 2_000.), 1.);
     }
 
     #[test]

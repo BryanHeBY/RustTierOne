@@ -138,9 +138,17 @@ fn moon_speed_colors(dark: bool) -> (u32, [u32; 3]) {
 }
 
 fn endpoint_label(endpoint: &str) -> String {
-    let scheme = endpoint.split_once("://").map_or("", |(scheme, _)| scheme);
-    let port = endpoint.rsplit_once(':').map_or("", |(_, port)| port);
-    format!("{} {port}", scheme.to_ascii_uppercase())
+    endpoint.split_once("://").map_or_else(
+        || endpoint.to_owned(),
+        |(scheme, authority)| format!("{} {authority}", scheme.to_ascii_uppercase()),
+    )
+}
+
+fn preference_change(root: &str, endpoint: &str, preferred: bool) -> Option<MoonPreference> {
+    (!preferred).then(|| MoonPreference {
+        root: root.to_owned(),
+        endpoint: endpoint.to_owned(),
+    })
 }
 
 fn endpoint_outcome<'a>(
@@ -493,8 +501,8 @@ impl DesktopView {
                 .items_center()
                 .justify_end()
                 .w(px(match self.language {
-                    Language::English => 110.,
-                    Language::SimplifiedChinese => 82.,
+                    Language::English => 206.,
+                    Language::SimplifiedChinese => 155.,
                 }))
                 .flex_shrink_0()
                 .child(content)
@@ -533,8 +541,8 @@ impl DesktopView {
                                     .p_2()
                                     .bg(theme.muted)
                                     .child(column(
-                                        1.,
-                                        header(self.local("Protocol / port", "协议 / 端口")),
+                                        2.2,
+                                        header(self.local("Endpoint", "端点")),
                                     ))
                                     .child(column(
                                         1.45,
@@ -571,6 +579,9 @@ impl DesktopView {
                                         .foreground(rgb(ink).into())
                                         .hover(rgb(hover).into())
                                         .active(rgb(active).into());
+                                    let preference = preference_change(id, &url, preferred);
+                                    let can_prefer = moon.endpoint_preference_supported;
+                                    let preference_world = moon.id.clone();
                                     let root_id = id.to_owned();
                                     let moon_id = moon.id.clone();
                                     let url_for_tooltip = url.clone();
@@ -578,13 +589,14 @@ impl DesktopView {
                                     div()
                                     .id(format!("moon-endpoint-{}-{id}-{index}", moon.id))
                                     .flex()
+                                    .items_center()
                                     .gap_1()
                                     .relative()
                                     .p_2()
                                     .border_t_1()
                                     .border_color(theme.border)
                                     .child(column(
-                                        1.,
+                                        2.2,
                                         div()
                                             .min_w_0()
                                             .flex()
@@ -614,7 +626,7 @@ impl DesktopView {
                                                     div()
                                                         .text_xs()
                                                         .text_color(theme.info)
-                                                        .child(self.local("Preferred", "优先")),
+                                                        .child(self.local("Preferred", "首选")),
                                                 )
                                             })
                                             .into_any_element(),
@@ -626,6 +638,28 @@ impl DesktopView {
                                     ))
                                     .child(column(1., div().child(elapsed).into_any_element()))
                                     .child(action_column(
+                                        div().flex().items_center().gap_1().when(can_prefer, |actions| {
+                                            actions.child(
+                                                Button::new(format!("moon-prefer-{moon_id}-{id}-{index}"))
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label(if preferred {
+                                                        self.local("Use auto", "恢复自动")
+                                                    } else {
+                                                        self.local("Prefer", "设为首选")
+                                                    })
+                                                    .tooltip(self.local(
+                                                        "Use this endpoint first when reachable; otherwise fall back automatically.",
+                                                        "端点可达时优先使用，否则自动回退。",
+                                                    ))
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        view.send(Action::SetMoonPreference(
+                                                            preference_world.clone(), preference.clone(),
+                                                        ), cx);
+                                                    })),
+                                            )
+                                        }).child(
                                         Button::new(format!(
                                             "moon-speed-row-{}-{id}-{index}",
                                             moon_id
@@ -645,6 +679,7 @@ impl DesktopView {
                                                 cx,
                                             );
                                         }))
+                                        )
                                         .into_any_element(),
                                     ))
                                 },
@@ -1172,5 +1207,32 @@ mod tests {
         assert_eq!(default_world("000000a2b3c4d5e6"), None);
         assert!(valid_hex("aB223344556677Cd", &[10, 16]));
         assert!(!valid_hex("0000000000000000", &[10, 16]));
+    }
+}
+
+#[cfg(test)]
+mod endpoint_row_tests {
+    use super::{endpoint_label, preference_change};
+
+    #[test]
+    fn labels_distinguish_same_port_and_keep_ipv6_authority() {
+        assert_eq!(
+            endpoint_label("tcp://hk.example.org:9993"),
+            "TCP hk.example.org:9993"
+        );
+        assert_eq!(endpoint_label("tcp://192.0.2.1:9993"), "TCP 192.0.2.1:9993");
+        assert_eq!(
+            endpoint_label("udp://[2001:db8::1]:9993"),
+            "UDP [2001:db8::1]:9993"
+        );
+    }
+
+    #[test]
+    fn row_preference_preserves_exact_root_and_url_and_can_clear() {
+        let url = "tcp://hk.example.org:9993";
+        let request = preference_change("abcd", url, false).unwrap();
+        assert_eq!(request.root, "abcd");
+        assert_eq!(request.endpoint, url);
+        assert!(preference_change("abcd", url, true).is_none());
     }
 }
