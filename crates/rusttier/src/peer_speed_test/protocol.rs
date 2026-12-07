@@ -84,6 +84,9 @@ pub(super) enum Message {
     PrepReply(u64),
     OpenOperation(Operation, PeerSpeedTestOptions),
     ChallengeOperation(Operation, u64),
+    // Additive negotiation: legacy v2 peers ignore these tags.
+    OpenSuiteV1(PeerSpeedTestOptions, u32),
+    ChallengeSuiteV1(u64),
 }
 
 impl Message {
@@ -113,6 +116,8 @@ impl Message {
             Self::PrepReply(_) => (22, 8),
             Self::OpenOperation(..) => (23, 13),
             Self::ChallengeOperation(..) => (24, 9),
+            Self::OpenSuiteV1(..) => (25, 16),
+            Self::ChallengeSuiteV1(_) => (26, 8),
         };
         let mut output = Vec::with_capacity(HEADER + len);
         output.extend([VERSION, tag]);
@@ -123,18 +128,24 @@ impl Message {
                 output.extend(nonce.to_be_bytes());
                 output.push(operation as u8);
             }
-            Self::Open(options) | Self::OpenReversed(options) | Self::OpenOperation(_, options) => {
+            Self::Open(options)
+            | Self::OpenReversed(options)
+            | Self::OpenSuiteV1(options, _)
+            | Self::OpenOperation(_, options) => {
                 output.extend(options.duration_ms.to_be_bytes());
                 output.extend(options.max_bytes_per_second.to_be_bytes());
                 output.extend(options.max_bytes_per_direction.to_be_bytes());
                 if let Self::OpenOperation(operation, _) = self {
                     output.push(operation as u8);
+                } else if let Self::OpenSuiteV1(_, id) = self {
+                    output.extend(id.to_be_bytes());
                 }
             }
             Self::Challenge(nonce)
             | Self::Confirm(nonce)
             | Self::LatencyProbe(nonce)
             | Self::ChallengeReversed(nonce)
+            | Self::ChallengeSuiteV1(nonce)
             | Self::PrepProbe(nonce)
             | Self::PrepReply(nonce)
             | Self::LatencyReply(nonce) => output.extend(nonce.to_be_bytes()),
@@ -178,13 +189,13 @@ impl Message {
             })
         };
         let message = match (payload[1], tail.len()) {
-            (1 | 17, 12) | (23, 13) => {
+            (1 | 17, 12) | (23, 13) | (25, 16) => {
                 let options = PeerSpeedTestOptions {
                     duration_ms: read_count()?,
                     max_bytes_per_second: u32::from_be_bytes(tail[4..8].try_into().ok()?),
                     max_bytes_per_direction: u32::from_be_bytes(tail[8..12].try_into().ok()?),
                 };
-                let options = if payload[1] == 23 {
+                let options = if matches!(payload[1], 23 | 25) {
                     options.validate_measurement()
                 } else {
                     options.validate()
@@ -193,6 +204,13 @@ impl Message {
                 match payload[1] {
                     17 => Self::OpenReversed(options),
                     23 => Self::OpenOperation(Operation::decode(tail[12])?, options),
+                    25 => {
+                        let id = u32::from_be_bytes(tail[12..].try_into().ok()?);
+                        if id == 0 {
+                            return None;
+                        }
+                        Self::OpenSuiteV1(options, id)
+                    }
                     _ => Self::Open(options),
                 }
             }
@@ -216,6 +234,7 @@ impl Message {
                 Operation::decode(tail[8])?,
                 u64::from_be_bytes(tail[..8].try_into().ok()?),
             ),
+            (26, 8) => Self::ChallengeSuiteV1(u64::from_be_bytes(tail.try_into().ok()?)),
             (19, 0) => Self::StartUpload,
             (20, 0) => Self::ReadyUpload,
             (15 | 16 | 21 | 22, 8) => {

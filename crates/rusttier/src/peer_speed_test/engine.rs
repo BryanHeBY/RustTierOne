@@ -24,6 +24,7 @@ use train::{ReceiveTrain, SendTrain};
 
 const HANDSHAKE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_millis(200);
+const SUITE_FALLBACK: Duration = Duration::from_secs(1);
 const COOLDOWN: Duration = Duration::from_secs(1);
 // A previous one-shot operation can still occupy the remote slot while its
 // terminal message is lost or a diagnostic stream closes. Give the new
@@ -319,9 +320,18 @@ impl Engine {
             let mut session = Session::new(peer, key, route, options, Stage::Opening, now)?;
             let operation = ClientPlan::first(mode);
             session.operation = Some(operation);
+            session.suite = route.is_moon() && mode == PeerMeasurementMode::Both;
             session.expiry = now + OPERATION_OPEN_TIMEOUT;
-            session.send(link, Message::OpenOperation(operation, options))?;
-            session.retry = Some((Message::OpenOperation(operation, options), now + RETRY));
+            let open = if session.suite {
+                // Separate log correlation from the opaque wire/session key.
+                let id = ((nonce()? >> 32) as u32).max(1);
+                session.suite_trace_id = Some(id);
+                Message::OpenSuiteV1(options, id)
+            } else {
+                Message::OpenOperation(operation, options)
+            };
+            session.send(link, open)?;
+            session.retry = Some((open, now + RETRY));
             Ok(session)
         })();
         match start {
@@ -468,23 +478,58 @@ impl Engine {
                     session.cancel(link);
                 }
                 self.finish(outcome, now);
+            } else if let Message::OpenSuiteV1(_, id) = message {
+                crate::speed_diagnostics::record(format_args!(
+                    "event=suite-admission side=responder suite_id={id} decision=slot-busy"
+                ));
+            } else if session.suite
+                && session.key == key
+                && session.peer == peer
+                && matches!(
+                    message,
+                    Message::ChallengeSuiteV1(_) | Message::Ready | Message::ReadyUpload
+                )
+            {
+                session.trace(
+                    "suite-control-rejected",
+                    format_args!("reason=path-mismatch"),
+                );
             }
             return;
         }
-        let (options, reversed, operation) = match message {
-            Message::Open(options) => (options, false, None),
-            Message::OpenReversed(options) => (options, true, None),
-            Message::OpenOperation(operation, options) => (options, false, Some(operation)),
+        let (options, reversed, operation, suite_id) = match message {
+            Message::Open(options) => (options, false, None, None),
+            Message::OpenReversed(options) => (options, true, None, None),
+            Message::OpenOperation(operation, options) => (options, false, Some(operation), None),
+            #[cfg(feature = "moon-endpoints")]
+            Message::OpenSuiteV1(options, id) if matches!(source, Route::DirectReply(_)) => {
+                (options, false, Some(Operation::Ping), Some(id))
+            }
             _ => return,
         };
         if !self.respondent
             || !self.available(now)
             || self.next_admission.is_some_and(|next| now < next)
         {
+            if let Some(id) = suite_id {
+                let reason = if !self.respondent {
+                    "disabled"
+                } else {
+                    "cooldown"
+                };
+                crate::speed_diagnostics::record(format_args!(
+                    "event=suite-admission side=responder suite_id={id} decision={reason}"
+                ));
+            }
             return;
         }
         self.next_admission = Some(now + ADMISSION_INTERVAL);
         if !link.authorize(peer, key.network).unwrap_or(false) {
+            if let Some(id) = suite_id {
+                crate::speed_diagnostics::record(format_args!(
+                    "event=suite-admission side=responder suite_id={id} decision=unauthorized"
+                ));
+            }
             return;
         }
         let Ok(proof) = nonce() else {
@@ -495,6 +540,11 @@ impl Engine {
         {
             session.reversed = reversed;
             session.operation = operation;
+            session.suite = suite_id.is_some();
+            session.suite_trace_id = suite_id;
+            if session.suite {
+                session.trace("suite-admission", format_args!("decision=accepted"));
+            }
             if matches!(session.send(link, session.challenge(proof)), Ok(true)) {
                 self.session = Some(session);
             }
@@ -811,6 +861,9 @@ struct Session {
     upload: Option<PeerSpeedTestDirection>,
     download: Option<PeerSpeedTestDirection>,
     operation: Option<Operation>,
+    suite: bool,
+    suite_trace_id: Option<u32>,
+    started: Instant,
     plan: Option<ClientPlan>,
     proposed_plan: bool,
     reversed: bool,
@@ -850,6 +903,9 @@ impl Session {
             upload: None,
             download: None,
             operation: None,
+            suite: false,
+            suite_trace_id: None,
+            started: now,
             plan: None,
             proposed_plan: false,
             reversed: false,
@@ -863,10 +919,12 @@ impl Session {
 
     fn trace(&self, event: &str, details: std::fmt::Arguments<'_>) {
         crate::speed_diagnostics::record(format_args!(
-            "event={event} test={} socket={:?} side={} {details}",
+            "event={event} test={} suite_id={:?} elapsed_ms={} socket={:?} side={} {details}",
             self.diagnostic_id,
+            self.suite_trace_id,
+            self.started.elapsed().as_millis(),
             self.route.diagnostic_socket(),
-            if self.reply.is_some() {
+            if self.reply.is_some() || matches!(self.stage, Stage::Opening) {
                 "client"
             } else {
                 "responder"
@@ -876,7 +934,13 @@ impl Session {
 
     fn accepts_challenge(&self, message: Message) -> bool {
         if let Some(expected) = self.operation {
-            return matches!(message, Message::ChallengeOperation(op, proof) if op == expected && proof != 0);
+            return match message {
+                Message::ChallengeSuiteV1(proof) => self.suite && proof != 0,
+                Message::ChallengeOperation(op, proof) => {
+                    op == expected && proof != 0 && (!self.suite || self.legacy_opened.is_some())
+                }
+                _ => false,
+            };
         }
         match message {
             Message::Challenge(proof) => proof != 0,
@@ -886,7 +950,9 @@ impl Session {
     }
 
     fn challenge(&self, nonce: u64) -> Message {
-        if let Some(operation) = self.operation {
+        if self.suite {
+            Message::ChallengeSuiteV1(nonce)
+        } else if let Some(operation) = self.operation {
             Message::ChallengeOperation(operation, nonce)
         } else if self.reversed {
             Message::ChallengeReversed(nonce)
@@ -903,6 +969,11 @@ impl Session {
         );
         let operation = match message {
             Message::Complete => Some("complete"),
+            Message::OpenSuiteV1(..) => Some("open-suite-v1"),
+            Message::ChallengeSuiteV1(_) => Some("challenge-suite-v1"),
+            Message::StartDownload if self.suite => Some("suite-start-download"),
+            Message::StartUpload if self.suite => Some("suite-start-upload"),
+            Message::ReadyUpload if self.suite => Some("suite-ready-upload"),
             Message::OpenOperation(Operation::Upload, _) => Some("open-upload"),
             Message::UploadDone(_) => Some("upload-done"),
             Message::UploadReport(_) => Some("upload-report"),
@@ -1079,8 +1150,13 @@ impl Session {
                 Stage::Opening,
                 Message::Challenge(proof)
                 | Message::ChallengeReversed(proof)
-                | Message::ChallengeOperation(_, proof),
+                | Message::ChallengeOperation(_, proof)
+                | Message::ChallengeSuiteV1(proof),
             ) if challenge_accepted => {
+                self.suite = matches!(message, Message::ChallengeSuiteV1(_));
+                if self.suite_trace_id.is_some() {
+                    self.trace("suite-negotiated", format_args!("suite={}", self.suite));
+                }
                 self.previous_udp_completion = None;
                 if self.operation == Some(Operation::Upload) {
                     self.trace("control-receive", format_args!("message=challenge-upload"));
@@ -1117,10 +1193,19 @@ impl Session {
             }
             (
                 Stage::Unconfirmed(proof),
-                open @ (Message::Open(_) | Message::OpenReversed(_) | Message::OpenOperation(..)),
-            ) if match self.operation {
-                Some(op) => open == Message::OpenOperation(op, self.options),
-                None => matches!(open, Message::Open(_) | Message::OpenReversed(_)),
+                open @ (Message::Open(_)
+                | Message::OpenReversed(_)
+                | Message::OpenOperation(..)
+                | Message::OpenSuiteV1(..)),
+            ) if if self.suite {
+                self.suite_trace_id
+                    .is_some_and(|id| open == Message::OpenSuiteV1(self.options, id))
+                    || open == Message::OpenOperation(Operation::Ping, self.options)
+            } else {
+                match self.operation {
+                    Some(op) => open == Message::OpenOperation(op, self.options),
+                    None => matches!(open, Message::Open(_) | Message::OpenReversed(_)),
+                }
             } && now >= self.opened + if self.reversed { PLAN_RETRY } else { RETRY } =>
             {
                 // A repeated Open can recover one lost Challenge. Each such response
@@ -1186,6 +1271,9 @@ impl Session {
                     .is_none_or(|deadline| now < deadline)
                 {
                     train.receive(sequence);
+                    if self.suite && train.unique > 0 {
+                        self.retry = None;
+                    }
                 }
             }
             (Stage::ReceiveUpload(train), Message::UploadDone(report))
@@ -1227,6 +1315,28 @@ impl Session {
                     now,
                 );
             }
+            (Stage::WaitPingComplete, Message::StartDownload) if self.suite => {
+                self.check(link, now)?;
+                self.operation = Some(Operation::Download);
+                self.last_latency_reply = None;
+                self.advance(
+                    Stage::SendDownload(SendTrain::new(now)),
+                    None,
+                    self.options.duration() + HANDSHAKE,
+                    now,
+                );
+            }
+            (Stage::WaitComplete, Message::StartUpload) if self.suite => {
+                self.check(link, now)?;
+                self.operation = Some(Operation::Upload);
+                self.last_latency_reply = None;
+                self.advance(
+                    Stage::ReceiveUpload(ReceiveTrain::new(self.options, now)),
+                    Some(Message::ReadyUpload),
+                    self.options.duration() + HANDSHAKE,
+                    now,
+                );
+            }
             (Stage::WaitDownloadStart, Message::StartDownload) => {
                 self.check(link, now)?;
                 self.last_latency_reply = None;
@@ -1257,7 +1367,8 @@ impl Session {
             }
             #[cfg(feature = "moon-endpoints")]
             (Stage::SendDownload(_), Message::Complete)
-                if self.operation == Some(Operation::Download)
+                if !self.suite
+                    && self.operation == Some(Operation::Download)
                     && self.options.is_unpaced()
                     && matches!(self.route, Route::DirectReply(_))
                     && !self.route.is_moon_tcp() =>
@@ -1277,7 +1388,8 @@ impl Session {
             (
                 Stage::WaitComplete | Stage::WaitReverseComplete | Stage::WaitPingComplete,
                 Message::Complete,
-            ) => {
+            ) if !self.suite || self.operation == Some(Operation::Upload) => {
+                self.check(link, now)?;
                 return Ok(Outcome::RemoteCompleted);
             }
             _ => {}
@@ -1311,6 +1423,16 @@ impl Session {
         now: Instant,
     ) -> Result<Outcome, PeerSpeedTestError> {
         self.check(link, now)?;
+        if self.suite
+            && let PendingCompletion::Independent { operation, .. } = pending
+        {
+            if operation == Operation::Upload {
+                // The authenticated report already confirms upload. The final close
+                // is advisory: the responder retains its own bounded expiry.
+                let _ = self.send(link, Message::Complete);
+            }
+            return self.finish_completion(pending, now);
+        }
         if self.send(link, Message::Complete)? {
             return self.finish_completion(pending, now);
         }
@@ -1360,6 +1482,22 @@ impl Session {
         let Some(next) = plan.next(operation) else {
             return Ok(Outcome::Measured(plan.result));
         };
+
+        if self.suite {
+            self.operation = Some(next);
+            self.last_latency_reply = None;
+            let (stage, message, timeout) = match next {
+                Operation::Download => (
+                    Stage::ReceiveDownload(ReceiveTrain::new(self.options, now)),
+                    Message::StartDownload,
+                    self.options.duration() + HANDSHAKE,
+                ),
+                Operation::Upload => (Stage::AwaitUploadReady, Message::StartUpload, HANDSHAKE),
+                Operation::Ping => unreachable!("ping is the first phase"),
+            };
+            self.advance(stage, Some(message), timeout, now);
+            return Ok(Outcome::Active);
+        }
 
         // Reserve the same local slot and exact bound route across independent
         // operations. A lost Complete can keep the remote busy until its own
@@ -1431,7 +1569,9 @@ impl Session {
             };
             // The responder is independently time-bounded. Losing our best-effort
             // Complete cannot invalidate bytes already received in the local window.
-            let _ = self.send(link, Message::Complete);
+            if !self.suite {
+                let _ = self.send(link, Message::Complete);
+            }
             return self.finish_completion(
                 PendingCompletion::Independent {
                     operation: Operation::Download,
@@ -1448,6 +1588,7 @@ impl Session {
             let stage = match &self.stage {
                 Stage::Opening => "opening",
                 Stage::Confirming => "confirming",
+                Stage::AwaitUploadReady => "upload-await-ready",
                 Stage::SendUpload(_) => "upload-send",
                 Stage::ReceiveUpload(_) => "upload-receive",
                 Stage::QueueUploadDone(_) => "upload-drain",
@@ -1532,7 +1673,22 @@ impl Session {
                 );
                 self.previous_udp_completion = (remaining > 1).then_some((key, remaining - 1));
             }
-            if let Message::OpenReversed(options) = message {
+            if let Message::OpenSuiteV1(options, _) = message {
+                let fallback = self.opened + SUITE_FALLBACK;
+                if now < fallback {
+                    self.send(link, message)?;
+                    self.retry = Some((message, (now + RETRY).min(fallback)));
+                } else {
+                    self.legacy_opened = Some(now);
+                    self.trace(
+                        "suite-fallback-offer",
+                        format_args!("reason=no-suite-challenge"),
+                    );
+                    let old_open = Message::OpenOperation(Operation::Ping, options);
+                    self.send(link, old_open)?;
+                    self.retry = Some((old_open, now + RETRY));
+                }
+            } else if let Message::OpenReversed(options) = message {
                 let fallback = self.opened + PLAN_FALLBACK;
                 if now < fallback {
                     self.send(link, message)?;

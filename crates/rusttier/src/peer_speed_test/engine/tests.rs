@@ -1234,7 +1234,7 @@ fn new_measurement_waits_for_the_previous_responder_slot_after_lost_complete() {
 
 #[cfg(feature = "moon-endpoints")]
 #[test]
-fn composed_moon_plan_keeps_the_first_authenticated_socket_across_keys() {
+fn legacy_moon_fallback_keeps_the_first_authenticated_socket_across_keys() {
     use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
 
     let address = "192.0.2.10:9993".parse().unwrap();
@@ -1271,6 +1271,7 @@ fn composed_moon_plan_keeps_the_first_authenticated_socket_across_keys() {
             .zip(std::mem::take(&mut cw.routes))
         {
             match message(&packet) {
+                Message::OpenSuiteV1(..) => continue,
                 Message::OpenOperation(Operation::Ping, _) => {}
                 _ => assert!(
                     matches!(route, Route::Moon { endpoint: selected, socket: Some(17) } if selected == endpoint)
@@ -1312,6 +1313,171 @@ fn composed_moon_plan_keeps_the_first_authenticated_socket_across_keys() {
     let result = result.try_recv().unwrap().unwrap();
     assert_eq!(result.endpoint, endpoint);
     assert_eq!(result.local_socket, 17);
+    assert_eq!(result.measurement.network_id, NETWORK);
+    assert!(result.measurement.download.unwrap().bytes_received > 8 * 1024 * 1024);
+    assert!(result.measurement.upload.unwrap().bytes_received > 8 * 1024 * 1024);
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn moon_suite_uses_one_authenticated_session_and_fences_transport_and_phase() {
+    for tcp in [false, true] {
+        moon_suite_case(tcp, false, false);
+    }
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn moon_suite_cancels_at_handoff_and_retains_confirmed_download() {
+    moon_suite_case(true, true, false);
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn moon_suite_completed_upload_survives_blocked_final_close() {
+    moon_suite_case(false, false, true);
+}
+
+#[cfg(feature = "moon-endpoints")]
+fn moon_suite_case(tcp: bool, cancel: bool, block_final_close: bool) {
+    use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
+
+    let address = "192.0.2.10:9993".parse().unwrap();
+    let socket = if tcp {
+        crate::moon_tcp::FIRST_STREAM_SOCKET
+    } else {
+        17
+    };
+    let endpoint = if tcp {
+        ResolvedMoonEndpoint::stream(13, SERVER, address, socket).unwrap()
+    } else {
+        ResolvedMoonEndpoint::udp(13, SERVER, address)
+    };
+    let server_path = DirectUserMessagePath {
+        origin: NodeId(CLIENT),
+        socket: socket + 2,
+        remote: "192.0.2.20:46000".parse().unwrap(),
+    };
+    let client_path = DirectUserMessagePath {
+        origin: NodeId(SERVER),
+        socket,
+        remote: address,
+    };
+    let (mut client, mut server) = (Engine::default(), Engine::default());
+    let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
+    if block_final_close {
+        cw.reject_complete = 1;
+    }
+    let (reply, mut result) = tokio::sync::oneshot::channel();
+    let (confirmed, snapshot) = tokio::sync::watch::channel(None);
+    let start = Instant::now();
+    let (mut key, mut suite_challenges, mut final_complete, mut dropped_ready) =
+        (None, 0, 0, false);
+    client.measure_moon(
+        &mut cw,
+        endpoint,
+        NETWORK,
+        (
+            PeerSpeedTestOptions::unpaced(1_000),
+            PeerMeasurementMode::Both,
+        ),
+        (
+            reply,
+            PeerMeasurementObserver {
+                progress: None,
+                confirmed: Some(confirmed),
+            },
+        ),
+        start,
+    );
+    for tick in 1..1200 {
+        let now = start + TICK * tick;
+        for (packet, route) in std::mem::take(&mut cw.outgoing)
+            .into_iter()
+            .zip(std::mem::take(&mut cw.routes))
+        {
+            let (seen, control) = Message::decode(&packet).unwrap();
+            assert_eq!(seen, *key.get_or_insert(seen));
+            match control {
+                Message::OpenSuiteV1(..) => {}
+                Message::OpenOperation(..) => panic!("suite reopened an operation"),
+                _ => assert!(
+                    matches!(route, Route::Moon { endpoint: selected, socket: Some(bound) } if bound == socket && selected == endpoint)
+                ),
+            }
+            if control == Message::Complete {
+                final_complete += 1;
+                assert!(!client.active());
+            }
+            if control == Message::StartUpload {
+                let partial = snapshot.borrow();
+                assert!(partial.as_ref().unwrap().download.is_some());
+                assert!(partial.as_ref().unwrap().upload.is_none());
+                drop(partial);
+                if cancel {
+                    let saved = snapshot.borrow().unwrap().download.unwrap();
+                    drop(result);
+                    client.tick(&mut cw, now);
+                    let cancelled = std::mem::take(&mut cw.outgoing);
+                    assert_eq!(cancelled.len(), 1);
+                    assert_eq!(message(&cancelled[0]), Message::Cancel);
+                    server.receive_direct(&mut sw, server_path, &cancelled[0], now);
+                    assert!(!client.active());
+                    assert!(!server.active());
+                    assert!(saved.bytes_received > 0);
+                    return;
+                }
+                // An old phase's delayed request must not restart download.
+                let old = Message::StartDownload.encode(seen, &[0; PAYLOAD_BYTES]);
+                server.receive_direct(&mut sw, server_path, &old, now);
+            }
+            server.receive_direct(&mut sw, server_path, &packet, now);
+        }
+        for (packet, route) in std::mem::take(&mut sw.outgoing)
+            .into_iter()
+            .zip(std::mem::take(&mut sw.routes))
+        {
+            assert!(matches!(route, Route::DirectReply(received) if received == server_path));
+            let (seen, control) = Message::decode(&packet).unwrap();
+            assert_eq!(Some(seen), key);
+            if matches!(control, Message::ChallengeSuiteV1(_)) {
+                suite_challenges += 1;
+            }
+            if control == Message::ReadyUpload && !dropped_ready {
+                dropped_ready = true;
+                client.receive_direct(
+                    &mut cw,
+                    DirectUserMessagePath {
+                        socket: socket + 1,
+                        ..client_path
+                    },
+                    &packet,
+                    now,
+                );
+                assert!(matches!(
+                    client.session.as_ref().unwrap().stage,
+                    Stage::AwaitUploadReady
+                ));
+                continue;
+            }
+            client.receive_direct(&mut cw, client_path, &packet, now);
+        }
+        client.tick(&mut cw, now);
+        server.tick(&mut sw, now);
+        if !client.active() && !server.active() {
+            break;
+        }
+    }
+    assert!(
+        !cancel,
+        "interrupted the running suite at the upload handoff"
+    );
+    let result = result.try_recv().unwrap().unwrap();
+    assert_eq!(suite_challenges, 1);
+    assert_eq!(final_complete, usize::from(!block_final_close));
+    assert!(dropped_ready);
+    assert_eq!(result.endpoint, endpoint);
+    assert_eq!(result.local_socket, socket);
     assert_eq!(result.measurement.network_id, NETWORK);
     assert!(result.measurement.download.unwrap().bytes_received > 8 * 1024 * 1024);
     assert!(result.measurement.upload.unwrap().bytes_received > 8 * 1024 * 1024);
@@ -1918,6 +2084,9 @@ fn composed_moon_handoff_case(tcp: bool, drop_upload: bool) {
                 continue;
             }
             let (key, control) = Message::decode(&packet).unwrap();
+            if matches!(control, Message::OpenSuiteV1(..)) {
+                continue;
+            }
             if !tcp {
                 match control {
                     Message::OpenOperation(Operation::Download, _) => download_key = Some(key),
