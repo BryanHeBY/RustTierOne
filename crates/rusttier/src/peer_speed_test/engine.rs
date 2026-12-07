@@ -1,6 +1,7 @@
 //! Pace two one-way transfers and admit only controller-authorized peers.
 
 mod route;
+mod sequence;
 mod support;
 mod train;
 
@@ -474,6 +475,19 @@ impl Engine {
             _ => {}
         }
         if let Some(session) = self.session.as_mut() {
+            if session.key == key && session.peer == peer {
+                sequence::event(
+                    key.session,
+                    "rx",
+                    session.stage.label(),
+                    bytes,
+                    if session.route.accepts(source) {
+                        "matched"
+                    } else {
+                        "wrong-path"
+                    },
+                );
+            }
             if session.key == key && session.peer == peer && session.route.accepts(source) {
                 #[cfg(feature = "moon-endpoints")]
                 if matches!(session.stage, Stage::Opening) && session.accepts_challenge(message) {
@@ -551,6 +565,7 @@ impl Engine {
             }
             return;
         }
+        sequence::event(key.session, "rx", "admission", bytes, "authorized-open");
         let Ok(proof) = nonce() else {
             return;
         };
@@ -594,6 +609,22 @@ impl Engine {
         let Some(session) = self.session.take() else {
             return;
         };
+        sequence::event(
+            session.key.session,
+            "end",
+            session.stage.label(),
+            &[],
+            match &outcome {
+                Ok(Outcome::Measured(_) | Outcome::Completed(_)) => "complete",
+                Ok(Outcome::RemoteCompleted) => "remote-complete",
+                Ok(Outcome::Dropped) => "dropped",
+                Ok(Outcome::Active) => "active",
+                Err(PeerSpeedTestError::Timeout) => "timeout",
+                Err(PeerSpeedTestError::MeasurementUnconfirmed) => "unconfirmed",
+                Err(PeerSpeedTestError::Cancelled) => "cancelled",
+                Err(_) => "error",
+            },
+        );
         if let Some(reply) = session.reply {
             match outcome {
                 Ok(Outcome::Completed(result)) => match reply {
@@ -682,6 +713,53 @@ enum Stage {
         pending: PendingCompletion,
         retry_at: Instant,
     },
+}
+
+impl Stage {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Opening => "opening",
+            Self::Unconfirmed(_) => "unconfirmed",
+            Self::Confirming => "confirming",
+            Self::SendUpload(_) => "send-upload",
+            Self::ReceiveUpload(_) => "receive-upload",
+            Self::QueueUploadDone(_) => "queue-upload-done",
+            Self::WaitUploadReport(_) => "wait-upload-report",
+            Self::WaitDownloadStart => "wait-download-start",
+            Self::SendDownload(_) => "send-download",
+            Self::ReceiveDownload(_) => "receive-download",
+            Self::WaitComplete => "wait-complete",
+            Self::Preparing(_) => "preparing",
+            Self::WaitPingComplete => "wait-ping-complete",
+            Self::WaitUploadStart => "wait-upload-start",
+            Self::AwaitUploadReady => "await-upload-ready",
+            Self::WaitReverseComplete => "wait-reverse-complete",
+            Self::SendComplete { .. } => "send-complete",
+        }
+    }
+}
+
+fn send_observed(
+    link: &mut impl Link,
+    peer: u64,
+    route: Route,
+    key: Key,
+    stage: &'static str,
+    bytes: &[u8],
+) -> Result<bool, RuntimeError> {
+    let result = link.send(peer, route, bytes);
+    sequence::event(
+        key.session,
+        "tx",
+        stage,
+        bytes,
+        match &result {
+            Ok(true) => "admitted",
+            Ok(false) => "blocked",
+            Err(_) => "error",
+        },
+    );
+    result
 }
 
 #[derive(Clone, Copy)]
@@ -997,9 +1075,12 @@ impl Session {
     }
 
     fn send(&self, link: &mut impl Link, message: Message) -> Result<bool, RuntimeError> {
-        let result = link.send(
+        let result = send_observed(
+            link,
             self.peer,
             self.route,
+            self.key,
+            self.stage.label(),
             &message.encode(self.key, &self.pattern),
         );
         let operation = match message {
@@ -1063,6 +1144,13 @@ impl Session {
                 format_args!("phase={phase} budget_ms={}", timeout.as_millis()),
             );
         }
+        sequence::event(
+            self.key.session,
+            "stage",
+            self.stage.label(),
+            &[],
+            stage.label(),
+        );
         self.stage = stage;
         self.credit_sent = 0;
         self.retry = retry.map(|message| (message, now));
@@ -1090,6 +1178,13 @@ impl Session {
             .expiry
             .max(self.settle_deadline().unwrap_or(self.expiry));
         if now >= receive_deadline || self.reply.as_ref().is_some_and(Reply::is_closed) {
+            sequence::event(
+                self.key.session,
+                "reject",
+                self.stage.label(),
+                &[],
+                "deadline-or-closed",
+            );
             return Ok(Outcome::Active);
         }
         // Route, nonce key, identity, and session were checked by receive_from.
@@ -1830,9 +1925,12 @@ impl Session {
             {
                 // Reuse only the retired download key on the same bound route.
                 // A lost terminal packet must not stall the independently keyed upload.
-                let completion = link.send(
+                let completion = send_observed(
+                    link,
                     self.peer,
                     self.route,
+                    key,
+                    "retry-prior-complete",
                     &Message::Complete.encode(key, &self.pattern),
                 );
                 let queue = match completion {
@@ -1919,13 +2017,21 @@ impl Session {
         let pattern = &self.pattern;
         let waiting_for_download_payload = self.receiver_owned_download()
             && matches!(&self.stage, Stage::ReceiveDownload(train) if train.unique == 0);
+        let stage_label = self.stage.label();
         let transition = match &mut self.stage {
             Stage::SendUpload(train) => train
                 .send_with_credit(self.options, now, self.tcp_credit, |sequence| {
                     if self.options.is_unpaced() && !route.is_moon_tcp() && !link.bulk_ready() {
                         return Ok(false);
                     }
-                    link.send(peer, route, &Message::Upload(sequence).encode(key, pattern))
+                    send_observed(
+                        link,
+                        peer,
+                        route,
+                        key,
+                        stage_label,
+                        &Message::Upload(sequence).encode(key, pattern),
+                    )
                 })?
                 .map(|sent| (Stage::WaitUploadReport(sent), Message::UploadDone(sent))),
             Stage::SendDownload(train) => train
@@ -1933,9 +2039,12 @@ impl Session {
                     if self.options.is_unpaced() && !route.is_moon_tcp() && !link.bulk_ready() {
                         return Ok(false);
                     }
-                    link.send(
+                    send_observed(
+                        link,
                         peer,
                         route,
+                        key,
+                        stage_label,
                         &Message::Download(sequence).encode(key, pattern),
                     )
                 })?

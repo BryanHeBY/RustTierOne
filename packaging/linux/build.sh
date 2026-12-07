@@ -81,7 +81,7 @@ case "$format" in
             mv "$payload/one/usr/lib/systemd/system/rusttier-one.service" debian/rusttier-one.service
         fi
         chmod 755 debian/rules debian/rusttier-one.postinst debian/rusttier-one.prerm debian/rusttier-desktop.postinst
-        printf '%s\n' "rusttier-one ($version-5) unstable; urgency=medium" \
+        printf '%s\n' "rusttier-one ($version-6) unstable; urgency=medium" \
             '' '  * Package the RustTier service and desktop client separately.' '' \
             " -- RustTierOne contributors <BryanHeBY@users.noreply.github.com>  $(date -R)" \
             >debian/changelog

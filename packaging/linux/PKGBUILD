@@ -2,7 +2,7 @@
 pkgbase=rusttier-one
 pkgname=('rusttier-one' 'rusttier-desktop')
 pkgver=$RUSTTIER_PKG_VERSION
-pkgrel=8
+pkgrel=9
 arch=('x86_64' 'aarch64')
 url='https://github.com/BryanHeBY/RustTierOne'
 options=('!debug' '!strip')
