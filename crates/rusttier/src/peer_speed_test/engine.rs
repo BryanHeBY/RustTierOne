@@ -818,6 +818,7 @@ struct Session {
     legacy_opened: Option<Instant>,
     progress: Option<ProgressTap>,
     last_latency_reply: Option<Instant>,
+    remote_download_complete: bool,
 }
 
 impl Session {
@@ -856,6 +857,7 @@ impl Session {
             legacy_opened: None,
             progress: None,
             last_latency_reply: None,
+            remote_download_complete: false,
         })
     }
 
@@ -1252,6 +1254,25 @@ impl Session {
                     transfer_timeout,
                     now,
                 );
+            }
+            #[cfg(feature = "moon-endpoints")]
+            (Stage::SendDownload(_), Message::Complete)
+                if self.operation == Some(Operation::Download)
+                    && self.options.is_unpaced()
+                    && matches!(self.route, Route::DirectReply(_))
+                    && !self.route.is_moon_tcp() =>
+            {
+                // The receiving Moon client owns its measurement window. Remember
+                // its authenticated completion even if our sender has not yet
+                // advanced to WaitComplete. Do not shorten our send window.
+                self.check(link, now)?;
+                if !self.remote_download_complete {
+                    self.trace(
+                        "download-complete-before-sender-transition",
+                        format_args!(""),
+                    );
+                    self.remote_download_complete = true;
+                }
             }
             (
                 Stage::WaitComplete | Stage::WaitReverseComplete | Stage::WaitPingComplete,
@@ -1664,6 +1685,10 @@ impl Session {
             progress.pending_probe = None;
         }
         if let Some((stage, message)) = transition {
+            if self.remote_download_complete && matches!(message, Message::DownloadDone(_)) {
+                self.check(link, now)?;
+                return Ok(Outcome::RemoteCompleted);
+            }
             match message {
                 Message::UploadDone(report) => self.trace(
                     "upload-window-complete",

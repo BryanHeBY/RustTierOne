@@ -2089,3 +2089,71 @@ fn moon_tcp_upload_admits_done_before_starting_peer_report_budget() {
         );
     }
 }
+
+#[test]
+#[cfg(feature = "moon-endpoints")]
+fn moon_udp_responder_remembers_completion_before_sender_window_ends() {
+    let now = Instant::now();
+    let options = PeerSpeedTestOptions::unpaced(2_000);
+    let route = Route::DirectReply(crate::DirectUserMessagePath {
+        origin: NodeId(CLIENT),
+        socket: 4,
+        remote: "192.0.2.20:46000".parse().unwrap(),
+    });
+    let key = Key {
+        session: 123,
+        network: NETWORK,
+    };
+    for matched in [false, true] {
+        let mut responder = Engine::default();
+        let mut link = TestLink::new(CLIENT);
+        let mut session = Session::new(CLIENT, key, route, options, Stage::Opening, now).unwrap();
+        session.operation = Some(Operation::Download);
+        session.advance(
+            Stage::SendDownload(SendTrain::new(now)),
+            None,
+            options.duration() + HANDSHAKE,
+            now,
+        );
+        responder.session = Some(session);
+        responder.tick(&mut link, now + Duration::from_millis(20));
+        let complete_key = if matched {
+            key
+        } else {
+            Key {
+                session: 456,
+                ..key
+            }
+        };
+        let packet = Message::Complete.encode(complete_key, &[0; PAYLOAD_BYTES]);
+        responder.receive_from(
+            &mut link,
+            CLIENT,
+            route,
+            &packet,
+            now + Duration::from_millis(1_990),
+        );
+        assert!(
+            responder.active(),
+            "completion cannot shorten the transfer window"
+        );
+        responder.tick(&mut link, now + options.duration());
+        assert_eq!(responder.active(), !matched);
+        if matched {
+            let upload = Key {
+                session: 789,
+                ..key
+            };
+            let packet = Message::OpenOperation(Operation::Upload, options)
+                .encode(upload, &[0; PAYLOAD_BYTES]);
+            responder.receive_from(
+                &mut link,
+                CLIENT,
+                route,
+                &packet,
+                now + options.duration() + COOLDOWN,
+            );
+            assert_eq!(responder.session.as_ref().unwrap().key, upload);
+        }
+    }
+}
