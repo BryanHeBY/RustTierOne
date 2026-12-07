@@ -117,7 +117,8 @@
     <string name="discovered_peers">已发现的对端</string>
     <string name="vpn_route_conflict">其中一个地址或路由已被其他启用的网络占用。</string>
     <plurals name="vpn_network_count"><item quantity="other">%d 个网络</item></plurals>
-    <string name="back_moon">返回上一级</string>
+    <string name="back_moon">返回 Moon 列表</string>
+    <string name="back_moon_endpoint">返回 Moon 详情</string>
     <string name="moon_test_endpoint">探测此端点</string>
     <string name="moon_no_endpoints">未发布端点</string>
     <string name="moon_port">协议 / 端口</string>

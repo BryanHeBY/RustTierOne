@@ -61,6 +61,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -175,7 +176,14 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
     val selectedProfile = list.firstOrNull { it.id == selected }
     val inNetworkDetails = tab == 0 && selectedProfile != null
     var moonNavigation by rememberSaveable(stateSaver = MoonNavigation.Saver) { mutableStateOf(MoonNavigation()) }
-    val inMoonDetails = tab == 1 && moonNavigation.world != null
+    val currentMoonNavigation = moonNavigation
+    val inMoonDetails = tab == 1 && currentMoonNavigation.world != null
+    val backLabel = when {
+        inMoonDetails && currentMoonNavigation.url != null -> R.string.back_moon_endpoint
+        inMoonDetails -> R.string.back_moon
+        inNetworkDetails -> R.string.back_networks
+        else -> null
+    }
     val returnToNetworks: () -> Unit = {
         selected = null
         tab = 0
@@ -203,11 +211,7 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
                 AppTabs(tab, { next ->
                     if (next != 1) moonNavigation = MoonNavigation()
                     tab = next
-                }, when {
-                    inMoonDetails -> R.string.back_moon
-                    inNetworkDetails -> R.string.back_networks
-                    else -> null
-                }, goBack.takeIf { canReturnToNetworks })
+                }, backLabel, goBack.takeIf { canReturnToNetworks })
             }
         },
     ) { inset ->
@@ -320,12 +324,16 @@ private fun AppTabs(selected: Int, selectTab: (Int) -> Unit, backLabel: Int?, ba
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (backToNetworks != null) {
-            IconButton(onClick = backToNetworks, modifier = leadingSlot) {
-                Icon(
-                    leadingIcon,
-                    contentDescription = stringResource(backLabel ?: R.string.network_home),
-                    tint = leadingTint,
-                )
+            val destinationLabel = backLabel ?: R.string.network_home
+            val description = stringResource(destinationLabel)
+            // A different destination is a different action, even in the same slot.
+            key(destinationLabel) {
+                IconButton(
+                    onClick = backToNetworks,
+                    modifier = leadingSlot.semantics { contentDescription = description },
+                ) {
+                    Icon(leadingIcon, contentDescription = null, tint = leadingTint)
+                }
             }
         } else {
             Box(leadingSlot, contentAlignment = Alignment.Center) {

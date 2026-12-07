@@ -185,7 +185,8 @@ class VpnLifecycleTest {
         )
         val automation = instrumentation.uiAutomation
         val peers = context.getString(R.string.peers)
-        val back = context.getString(R.string.back_moon)
+        val backToMoonList = context.getString(R.string.back_moon)
+        val backToMoonDetails = context.getString(R.string.back_moon_endpoint)
         val endpointDescription = context.getString(R.string.moon_endpoint_row_description, endpoint, root,
             context.getString(R.string.moon_not_tested))
         val rootHeading = context.getString(R.string.moon_root, root)
@@ -199,7 +200,8 @@ class VpnLifecycleTest {
         suspend fun openEndpoint(stage: String) {
             automation.waitForControl(rootHeading, clickable = false)
             automation.clickScrollableControl(endpointDescription, rootHeading, stage)
-            automation.waitForControl(endpoint, clickable = false)
+            automation.waitForControl(backToMoonDetails, stage = stage)
+            automation.waitForControl(endpoint, clickable = false, stage = stage)
         }
         try {
             automation.clickControl(peers)
@@ -229,8 +231,9 @@ class VpnLifecycleTest {
             val detailBounds = Rect().also { automation.waitForControl(peers, clickable = false).getBoundsInScreen(it) }
             assertEquals(tabBounds, detailBounds)
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
-            automation.waitForControl(rootHeading, clickable = false)
-            automation.clickControl(back)
+            // The root label also exists on endpoint details. Wait for the actual
+            // parent screen before issuing a second back action.
+            automation.clickControl(backToMoonList, stage = "after system Back from endpoint details")
             waitForMoonList()
             automation.clickControl(fixture.name)
             openEndpoint("after reopening the Moon")
@@ -241,8 +244,8 @@ class VpnLifecycleTest {
                 R.string.moon_endpoint_row_description, "udp://192.0.2.1:9993", root,
                 context.getString(R.string.moon_not_tested),
             )
-            automation.waitForControl(remainingEndpoint)
-            automation.clickControl(back)
+            automation.waitForControl(remainingEndpoint, stage = "after the selected endpoint was removed")
+            automation.clickControl(backToMoonList, stage = "after the selected endpoint was removed")
             waitForMoonList()
         } finally {
             instrumentation.runOnMainSync {
@@ -430,8 +433,9 @@ private suspend fun ConnectivityManager.waitForVpnAddresses(
     assertEquals("Expected one VPN with $present and without $absent (observed $observed)", true, ready)
 }
 
-private suspend fun UiAutomation.clickControl(label: String) {
-    assertTrue("Could not click $label", waitForControl(label).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+private suspend fun UiAutomation.clickControl(label: String, stage: String = "") {
+    val control = waitForControl(label, stage = stage)
+    assertTrue("Could not click $label $stage", control.performAction(AccessibilityNodeInfo.ACTION_CLICK))
 }
 
 private suspend fun UiAutomation.clickScrollableControl(label: String, anchor: String, stage: String) {
@@ -457,7 +461,9 @@ private suspend fun UiAutomation.clickScrollableControl(label: String, anchor: S
     assertTrue("Could not click $label $stage", control.performAction(AccessibilityNodeInfo.ACTION_CLICK))
 }
 
-private suspend fun UiAutomation.waitForControl(label: String, clickable: Boolean = true): AccessibilityNodeInfo {
+private suspend fun UiAutomation.waitForControl(
+    label: String, clickable: Boolean = true, stage: String = "",
+): AccessibilityNodeInfo {
     return withTimeoutOrNull(10_000) {
         var node = rootInActiveWindow?.findControl(label, clickable)
         while (node == null) {
@@ -465,7 +471,7 @@ private suspend fun UiAutomation.waitForControl(label: String, clickable: Boolea
             node = rootInActiveWindow?.findControl(label, clickable)
         }
         node
-    } ?: error("Could not locate control: $label")
+    } ?: error("Could not locate control: $label $stage (visible: ${rootInActiveWindow?.controlSummary()})")
 }
 
 private fun AccessibilityNodeInfo.findControl(label: String, clickable: Boolean): AccessibilityNodeInfo? {
@@ -479,4 +485,10 @@ private fun AccessibilityNodeInfo.findControl(label: String, clickable: Boolean)
         return if (clickable) generateSequence(this) { it.parent }.firstOrNull { it.isClickable && it.isEnabled } else this
     }
     return null
+}
+
+private fun AccessibilityNodeInfo.controlSummary(): List<String> = buildList {
+    contentDescription?.let { add(it.toString()) }
+    text?.let { add(it.toString()) }
+    for (i in 0 until childCount) getChild(i)?.let { addAll(it.controlSummary()) }
 }

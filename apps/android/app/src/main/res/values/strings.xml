@@ -117,7 +117,8 @@
     <string name="discovered_peers">Discovered peers</string>
     <string name="vpn_route_conflict">An enabled network already owns one of these addresses or routes.</string>
     <plurals name="vpn_network_count"><item quantity="one">%d network</item><item quantity="other">%d networks</item></plurals>
-    <string name="back_moon">Back to Moon list or details</string>
+    <string name="back_moon">Back to Moon list</string>
+    <string name="back_moon_endpoint">Back to Moon details</string>
     <string name="moon_test_endpoint">Test this endpoint</string>
     <string name="moon_no_endpoints">No endpoints published</string>
     <string name="moon_port">Protocol / port</string>
