@@ -187,6 +187,7 @@ impl PeerSpeedTestOptions {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerSpeedTestDirection {
     /// Payload bytes submitted by the sending node.
+    /// Sender byte count, or zero when only the receiving window was measured.
     pub bytes_sent: u64,
     /// Payload bytes counted once by the receiving node.
     pub bytes_received: u64,

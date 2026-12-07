@@ -1719,3 +1719,177 @@ fn confirmed_zero_is_not_missing_and_a_small_nonzero_result_remains_exact() {
         assert_eq!(download.bits_per_second(), f64::from(received) * 4096.);
     }
 }
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn moon_tcp_download_closes_its_local_window_without_a_sender_report() {
+    use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
+
+    let address = "127.0.0.1:9993".parse().unwrap();
+    let socket = crate::moon_tcp::FIRST_STREAM_SOCKET;
+    let endpoint = ResolvedMoonEndpoint::stream(3, SERVER, address, socket).unwrap();
+    let source = DirectUserMessagePath {
+        origin: NodeId(SERVER),
+        socket,
+        remote: address,
+    };
+    for (completion_queue_full, deliver_payload) in [(false, true), (true, true), (false, false)] {
+        let start = Instant::now();
+        let mut wire = TestLink::new(SERVER);
+        wire.reject_complete = usize::from(completion_queue_full);
+        let (mut engine, key, mut result) = receiving_download(&mut wire, start);
+        let (tx, mut progress) = tokio::sync::mpsc::channel(8);
+        let session = engine.session.as_mut().unwrap();
+        session.route = Route::moon(endpoint);
+        session.progress = Some(ProgressTap::new(tx));
+        let data = |engine: &mut Engine, wire: &mut TestLink, path, millis, sequence| {
+            engine.receive_from(
+                wire,
+                SERVER,
+                Route::DirectReply(path),
+                &Message::Download(sequence).encode(key, &[0; PAYLOAD_BYTES]),
+                start + Duration::from_millis(millis),
+            );
+        };
+        data(
+            &mut engine,
+            &mut wire,
+            DirectUserMessagePath {
+                socket: socket + 1,
+                ..source
+            },
+            20,
+            20,
+        );
+        engine.tick(&mut wire, start + Duration::from_millis(99));
+        assert!(progress.try_recv().is_err());
+        if deliver_payload {
+            data(&mut engine, &mut wire, source, 100, 0);
+            let event = progress.try_recv().unwrap();
+            assert_eq!(event.phase, PeerSpeedTestPhase::Download);
+            assert_eq!(event.elapsed, Duration::ZERO);
+            data(&mut engine, &mut wire, source, 101, 0);
+            data(&mut engine, &mut wire, source, 2_099, 1);
+            data(&mut engine, &mut wire, source, 2_100, 2);
+        }
+        engine.tick(&mut wire, start + Duration::from_millis(2_099));
+        assert!(matches!(
+            result.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        if deliver_payload {
+            let event = progress.try_recv().unwrap();
+            assert_eq!(event.elapsed, Duration::from_millis(1_999));
+            // A late scheduler tick cannot enlarge the fixed sampling interval.
+            engine.tick(&mut wire, start + Duration::from_millis(2_500));
+            let download = result.try_recv().unwrap().unwrap().download.unwrap();
+            assert_eq!(download.duration, Duration::from_secs(2));
+            assert_eq!(download.bytes_received, (2 * PAYLOAD_BYTES) as u64);
+            assert_eq!(download.bytes_sent, 0);
+            assert!(!engine.active());
+        } else {
+            engine.tick(&mut wire, start + Duration::from_secs(4));
+            assert!(matches!(
+                result.try_recv().unwrap(),
+                Err(PeerSpeedTestError::Timeout)
+            ));
+        }
+    }
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn composed_moon_tcp_download_survives_lost_done_and_continues_to_upload() {
+    use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
+
+    let address = "192.0.2.10:9993".parse().unwrap();
+    let slot = crate::moon_tcp::FIRST_STREAM_SOCKET;
+    let endpoint = ResolvedMoonEndpoint::stream(13, SERVER, address, slot).unwrap();
+    let server_path = DirectUserMessagePath {
+        origin: NodeId(CLIENT),
+        socket: slot + 2,
+        remote: "192.0.2.20:46000".parse().unwrap(),
+    };
+    let client_path = DirectUserMessagePath {
+        origin: NodeId(SERVER),
+        socket: slot,
+        remote: address,
+    };
+    let (mut client, mut server) = (Engine::default(), Engine::default());
+    let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
+    let (reply, mut result) = tokio::sync::oneshot::channel();
+    let start = Instant::now();
+    client.measure_moon(
+        &mut cw,
+        endpoint,
+        NETWORK,
+        (
+            PeerSpeedTestOptions::unpaced(2_000),
+            PeerMeasurementMode::Both,
+        ),
+        (reply, PeerMeasurementObserver::default()),
+        start,
+    );
+    let mut forward_download_from = None;
+    for tick in 1..1600 {
+        let now = start + TICK * tick;
+        for (packet, route) in std::mem::take(&mut cw.outgoing)
+            .into_iter()
+            .zip(std::mem::take(&mut cw.routes))
+        {
+            match message(&packet) {
+                Message::OpenOperation(Operation::Ping, _) => {}
+                _ => assert!(
+                    matches!(route, Route::Moon { endpoint: selected, socket: Some(id) } if selected == endpoint && id == slot)
+                ),
+            }
+            if matches!(message(&packet), Message::StartDownload)
+                && now < *forward_download_from.get_or_insert(now + Duration::from_millis(250))
+            {
+                continue;
+            }
+            server.receive_direct(&mut sw, server_path, &packet, now);
+        }
+        for (packet, route) in std::mem::take(&mut sw.outgoing)
+            .into_iter()
+            .zip(std::mem::take(&mut sw.routes))
+        {
+            assert!(matches!(route, Route::DirectReply(received) if received == server_path));
+            if matches!(
+                message(&packet),
+                Message::ChallengeOperation(Operation::Download | Operation::Upload, _)
+            ) {
+                client.receive_direct(
+                    &mut cw,
+                    DirectUserMessagePath {
+                        socket: slot + 1,
+                        ..client_path
+                    },
+                    &packet,
+                    now,
+                );
+                assert!(matches!(
+                    client.session.as_ref().unwrap().stage,
+                    Stage::Opening
+                ));
+            }
+            if !matches!(message(&packet), Message::DownloadDone(_)) {
+                client.receive_direct(&mut cw, client_path, &packet, now);
+            }
+        }
+        client.tick(&mut cw, now);
+        server.tick(&mut sw, now);
+        if !client.active() && !server.active() {
+            break;
+        }
+    }
+    let result = result.try_recv().unwrap().unwrap();
+    assert_eq!(result.endpoint, endpoint);
+    assert_eq!(result.local_socket, slot);
+    assert_eq!(result.measurement.network_id, NETWORK);
+    let download = result.measurement.download.unwrap();
+    assert!(download.bytes_received > 0);
+    assert_eq!(download.duration, Duration::from_secs(2));
+    assert_eq!(download.bytes_sent, 0);
+    assert!(result.measurement.upload.unwrap().bytes_received > 8 * 1024 * 1024);
+}

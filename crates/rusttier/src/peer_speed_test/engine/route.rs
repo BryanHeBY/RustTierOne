@@ -24,6 +24,14 @@ impl Route {
         }
     }
 
+    pub(super) fn is_moon_tcp(self) -> bool {
+        match self {
+            #[cfg(feature = "moon-endpoints")]
+            Self::Moon { endpoint, .. } => endpoint.stream_socket().is_some(),
+            _ => false,
+        }
+    }
+
     pub(super) fn accepts(self, source: Self) -> bool {
         match (self, source) {
             (Self::Peer, Self::Peer) => true,

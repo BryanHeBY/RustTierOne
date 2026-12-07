@@ -887,10 +887,11 @@ impl Session {
     }
 
     fn advance(&mut self, stage: Stage, retry: Option<Message>, timeout: Duration, now: Instant) {
+        let receiver_owned = self.receiver_owned_download();
         if let Some(progress) = &mut self.progress {
             let phase = match stage {
                 Stage::SendUpload(_) => Some(PeerSpeedTestPhase::Upload),
-                Stage::ReceiveDownload(_) => Some(PeerSpeedTestPhase::Download),
+                Stage::ReceiveDownload(_) if !receiver_owned => Some(PeerSpeedTestPhase::Download),
                 _ => None,
             };
             if let Some(phase) = phase {
@@ -927,6 +928,7 @@ impl Session {
         }
         // Route, nonce key, identity, and session were checked by receive_from.
         // Optional probes neither extend the session deadline nor change a result.
+        let receiver_owned = self.receiver_owned_download();
         match message {
             Message::PrepProbe(probe)
                 if self.reply.is_none()
@@ -1090,6 +1092,21 @@ impl Session {
                 };
                 self.advance(stage, start, transfer_timeout, now);
             }
+            (Stage::ReceiveDownload(train), Message::Download(sequence)) if receiver_owned => {
+                let before = train.unique;
+                train.receive_in_window(sequence, now, self.options.duration(), self.expiry);
+                if before == 0
+                    && train.unique != 0
+                    && let Some(progress) = &mut self.progress
+                {
+                    progress.sample(PeerSpeedTestPhase::Download, 0, self.rtt, now);
+                }
+                if train.unique != 0 {
+                    self.retry = None;
+                }
+            }
+            // The sender report is not a prerequisite for a local TCP window.
+            (Stage::ReceiveDownload(_), Message::DownloadDone(_)) if receiver_owned => {}
             (Stage::ReceiveUpload(train), Message::Upload(sequence))
             | (Stage::ReceiveDownload(train), Message::Download(sequence)) => {
                 if train
@@ -1283,6 +1300,12 @@ impl Session {
         }
     }
 
+    fn receiver_owned_download(&self) -> bool {
+        self.operation == Some(Operation::Download)
+            && self.options.is_unpaced()
+            && self.route.is_moon_tcp()
+    }
+
     fn settle_deadline(&self) -> Option<Instant> {
         match &self.stage {
             Stage::ReceiveDownload(train) | Stage::ReceiveUpload(train) => train.settle_deadline(),
@@ -1293,6 +1316,28 @@ impl Session {
     fn tick(&mut self, link: &mut impl Link, now: Instant) -> Result<Outcome, PeerSpeedTestError> {
         if self.reply.as_ref().is_some_and(Reply::is_closed) {
             return Ok(Outcome::Dropped);
+        }
+        if self.receiver_owned_download()
+            && let Stage::ReceiveDownload(train) = &self.stage
+            && let Some(received) = train.local_result(now)
+        {
+            self.check(link, now)?;
+            let result = PeerSpeedTestDirection {
+                bytes_sent: 0, // unknown: no sender report was required
+                bytes_received: u64::from(received) * PAYLOAD_BYTES as u64,
+                duration: self.options.duration(),
+            };
+            // The responder is independently time-bounded. Losing our best-effort
+            // Complete cannot invalidate bytes already received in the local window.
+            let _ = self.send(link, Message::Complete);
+            return self.finish_completion(
+                PendingCompletion::Independent {
+                    operation: Operation::Download,
+                    transfer: Some(result),
+                    ping: None,
+                },
+                now,
+            );
         }
         // Expiry is the deadline for accepting a report, not for consuming it.
         // Once accepted, settlement is bounded by the report's immutable
@@ -1385,6 +1430,8 @@ impl Session {
         let key = self.key;
         let route = self.route;
         let pattern = &self.pattern;
+        let waiting_for_download_payload = self.receiver_owned_download()
+            && matches!(&self.stage, Stage::ReceiveDownload(train) if train.unique == 0);
         let transition = match &mut self.stage {
             Stage::SendUpload(train) => train
                 .send(self.options, now, |sequence| {
@@ -1464,7 +1511,7 @@ impl Session {
             use PeerSpeedTestPhase::{Download, Upload};
             match &self.stage {
                 Stage::SendUpload(train) => progress.sample(Upload, train.sent, self.rtt, now),
-                Stage::ReceiveDownload(train) => {
+                Stage::ReceiveDownload(train) if !waiting_for_download_payload => {
                     progress.sample(Download, train.unique, self.rtt, now)
                 }
                 _ => {}
@@ -1472,6 +1519,7 @@ impl Session {
         }
         // Emit optional probes only while data is flowing, and after the paced payload.
         if transition.is_none()
+            && !waiting_for_download_payload
             && matches!(self.stage, Stage::SendUpload(_) | Stage::ReceiveDownload(_))
             && let Some(probe) = self.progress.as_mut().and_then(|p| p.prepare_probe(now))
             && !matches!(self.send(link, Message::LatencyProbe(probe)), Ok(true))

@@ -319,6 +319,8 @@ Broadcast bonding sends Ethernet frames and extended Ethernet frames across all 
 
 With both `moon-endpoints` and `peer-speed-test` enabled, use `rusttier-cli speed-test-moon <world-id> --root <node-id> --endpoint <url>` or choose **Speed test** on a desktop Moon endpoint. The daemon selects a shared authorized network automatically unless you specify `--network`. When a hostname resolves to multiple addresses, the daemon authenticates the root on the chosen protocol and port before measuring one address. The result reports the actual address used. Use `--address` to pin one current DNS answer. The same `--mode` values apply. For authenticated `POST /moon/{id}/measurement`, place `root`, `endpoint`, optional `address`, and peer limits under `request`, with the limits in its `options` field. The selected physical endpoint is held for every phase.
 
+An uncapped Moon TCP download times the receiving window from the first accepted payload and reports throughput from bytes delivered within that window. It does not wait for a sender report: in structured results, download `bytesSent` is zero (unknown), while `bytesReceived` is the measured value. A download that receives no payload can still time out. Upload and capped, UDP, or legacy downloads keep their existing result semantics.
+
 Convert a RustTier Moon signing template for ZeroTier One's `genmoon` with:
 
 ```sh

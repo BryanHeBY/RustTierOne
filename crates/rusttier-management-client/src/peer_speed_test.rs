@@ -99,9 +99,9 @@ pub struct MoonSpeedTestEndpoint {
 pub struct PeerSpeedTestTransfer {
     /// Application payload bytes received at the destination.
     pub bytes_received: u64,
-    /// Application payload bytes sent by the origin.
+    /// Application payload bytes sent by the origin; zero when only the receiving window was measured.
     pub bytes_sent: u64,
-    /// Time from the sender's pacing window start to its last submitted payload, in milliseconds.
+    /// Length of the measurement window, in milliseconds.
     pub duration_ms: f64,
     /// Delivered application payload bits per second.
     pub bits_per_second: f64,

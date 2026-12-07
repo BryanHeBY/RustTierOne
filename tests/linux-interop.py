@@ -5861,13 +5861,19 @@ def test_peer_speed(node, peer, network, *, capped=True):
     until("successful peer speed test", complete, seconds=8)
 
 
-def verify_speed_measurement(node, report, peer, network, *, capped):
+def verify_speed_measurement(node, report, peer, network, *, capped, receiver_owned_download=False):
     if report["peerId"] != peer or report["networkId"] != network or report["rttMs"] <= 0:
         raise RuntimeError(f"{node.label} peer speed test returned invalid identity or timing: {report}")
     for direction in ("upload", "download"):
         transfer = report[direction]
-        valid_transfer = (0 < transfer["bytesReceived"] <= transfer["bytesSent"]
-                          and 0 < transfer["durationMs"] <= 500 and transfer["bitsPerSecond"] > 0)
+        if direction == "download" and receiver_owned_download:
+            # Uncapped exact Moon TCP is settled by the client without a sender report.
+            # A zero sent count is unknown, not an estimate based on received bytes.
+            valid_transfer = (transfer["bytesSent"] == 0 and transfer["bytesReceived"] > 0
+                              and transfer["durationMs"] == 500 and transfer["bitsPerSecond"] > 0)
+        else:
+            valid_transfer = (0 < transfer["bytesReceived"] <= transfer["bytesSent"]
+                              and 0 < transfer["durationMs"] <= 500 and transfer["bitsPerSecond"] > 0)
         within_caps = transfer["bytesSent"] <= 65536 and transfer["bitsPerSecond"] <= 131072 * 8
         if not valid_transfer or (capped and not within_caps):
             raise RuntimeError(f"{node.label} peer speed test returned invalid {direction}: {transfer}")
@@ -5926,7 +5932,8 @@ def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address):
             if status != 0 or data.get("outcome") != "complete":
                 raise RuntimeError(f"exact Moon speed test failed for {endpoint}: {status} {data}")
             report = data["report"]
-            verify_speed_measurement(client, report, root_id, network, capped=capped)
+            verify_speed_measurement(client, report, root_id, network, capped=capped,
+                                     receiver_owned_download=not capped and endpoint.startswith("tcp://"))
             if report.get("moonEndpoint") != {"moonId": world, "endpoint": endpoint, "address": address}:
                 raise RuntimeError(f"exact Moon speed test reported a different physical path: {report}")
             return True

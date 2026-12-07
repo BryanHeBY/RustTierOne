@@ -111,6 +111,7 @@ pub(super) struct ReceiveTrain {
     pub(super) unique: u32,
     started: Instant,
     finished: Option<(TrainReport, Instant)>,
+    local_window_end: Option<Instant>,
 }
 
 impl ReceiveTrain {
@@ -129,7 +130,33 @@ impl ReceiveTrain {
             unique: 0,
             started: now,
             finished: None,
+            local_window_end: None,
         }
+    }
+
+    // Use the first accepted data packet as the clock origin, not the request RTT.
+    pub(super) fn receive_in_window(
+        &mut self,
+        sequence: u32,
+        now: Instant,
+        duration: Duration,
+        overall_deadline: Instant,
+    ) {
+        if self.local_window_end.is_some_and(|end| now >= end)
+            || (self.local_window_end.is_none() && now + duration > overall_deadline)
+        {
+            return;
+        }
+        self.receive(sequence);
+        if self.unique != 0 {
+            self.local_window_end.get_or_insert(now + duration);
+        }
+    }
+
+    pub(super) fn local_result(&self, now: Instant) -> Option<u32> {
+        self.local_window_end
+            .filter(|end| now >= *end)
+            .map(|_| self.unique)
     }
 
     pub(super) fn receive(&mut self, sequence: u32) {
