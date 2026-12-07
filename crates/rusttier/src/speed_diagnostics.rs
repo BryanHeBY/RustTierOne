@@ -46,14 +46,23 @@ pub(crate) fn next_id() -> u64 {
     IDS.fetch_add(1, Relaxed)
 }
 
+#[cfg(feature = "moon-endpoints")]
+pub(crate) fn egress_enabled() -> bool {
+    stderr_enabled() || ENABLED.load(Relaxed)
+}
+
+fn stderr_enabled() -> bool {
+    *STDERR.get_or_init(|| {
+        std::env::var_os("RUSTTIER_SPEED_DIAGNOSTICS").is_some_and(|value| value == "1")
+    })
+}
+
 #[cfg_attr(
     not(any(feature = "moon-endpoints", feature = "peer-speed-test")),
     allow(dead_code)
 )]
 pub(crate) fn record(args: fmt::Arguments<'_>) {
-    let stderr = *STDERR.get_or_init(|| {
-        std::env::var_os("RUSTTIER_SPEED_DIAGNOSTICS").is_some_and(|value| value == "1")
-    });
+    let stderr = stderr_enabled();
     let capture = ENABLED.load(Relaxed);
     if !stderr && !capture {
         return;

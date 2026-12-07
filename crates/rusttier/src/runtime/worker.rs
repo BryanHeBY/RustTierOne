@@ -403,17 +403,108 @@ pub(super) async fn run(
     }
 }
 
+#[cfg(feature = "moon-endpoints")]
+#[derive(Default)]
+struct DirectUdpEgress {
+    completed: u64,
+    accepted: u64,
+    accepted_bytes: u64,
+    would_block: u64,
+    no_binding: u64,
+    other_errors: u64,
+    max_send_us: u128,
+}
+
+#[cfg(feature = "moon-endpoints")]
+impl DirectUdpEgress {
+    fn observe(&mut self, bytes: usize, result: &io::Result<()>, elapsed: Duration) {
+        self.completed += 1;
+        self.max_send_us = self.max_send_us.max(elapsed.as_micros());
+        match result {
+            Ok(()) => {
+                self.accepted += 1;
+                self.accepted_bytes += bytes as u64;
+            }
+            Err(err) => match err.kind() {
+                io::ErrorKind::WouldBlock => self.would_block += 1,
+                io::ErrorKind::NotConnected | io::ErrorKind::AddrNotAvailable => {
+                    self.no_binding += 1;
+                }
+                _ => self.other_errors += 1,
+            },
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.completed == 0 {
+            return;
+        }
+        // Built-in UDP transports report success after a successful socket
+        // send, not remote receipt. A wildcard send may use several bindings;
+        // count one completed transport operation, not kernel datagrams.
+        crate::speed_diagnostics::record(format_args!(
+            "event=direct-udp-egress completed={} transport_accepted={} transport_accepted_bytes={} would_block={} no_binding={} other_errors={} max_send_us={}",
+            self.completed,
+            self.accepted,
+            self.accepted_bytes,
+            self.would_block,
+            self.no_binding,
+            self.other_errors,
+            self.max_send_us,
+        ));
+        *self = Self::default();
+    }
+}
+
 async fn send_packets(
     transport: &impl WireTransport,
     mut packets: mpsc::Receiver<(OutgoingPacket, WireEgress)>,
     events: broadcast::Sender<RuntimeEvent>,
 ) {
-    while let Some((packet, egress)) = packets.recv().await {
+    #[cfg(feature = "moon-endpoints")]
+    let mut udp = DirectUdpEgress::default();
+    #[cfg(feature = "moon-endpoints")]
+    let flush_timer = tokio::time::sleep(Duration::ZERO);
+    #[cfg(feature = "moon-endpoints")]
+    tokio::pin!(flush_timer);
+    loop {
+        #[cfg(feature = "moon-endpoints")]
+        let incoming = if udp.completed != 0 {
+            tokio::select! {
+                biased;
+                _ = &mut flush_timer => {
+                    udp.flush();
+                    continue;
+                }
+                packet = packets.recv() => packet,
+            }
+        } else {
+            packets.recv().await
+        };
+        #[cfg(not(feature = "moon-endpoints"))]
+        let incoming = packets.recv().await;
+        let Some((packet, egress)) = incoming else {
+            break;
+        };
         let remote = packet.remote;
+        #[cfg(feature = "moon-endpoints")]
+        let udp_sample = (matches!(egress, WireEgress::Direct)
+            && packet.socket < crate::moon_tcp::FIRST_STREAM_SOCKET
+            && crate::speed_diagnostics::egress_enabled())
+        .then(|| (packet.payload.len(), Instant::now()));
         let result = match egress {
             WireEgress::Ordinary => transport.send(packet).await,
             WireEgress::Direct => transport.send_direct(packet).await,
         };
+        #[cfg(feature = "moon-endpoints")]
+        if let Some((bytes, started)) = udp_sample {
+            if udp.completed == 0 {
+                flush_timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + Duration::from_millis(500));
+            }
+            udp.observe(bytes, &result, started.elapsed());
+        }
         if let Err(error) = result {
             let _ = events.send(RuntimeEvent::TransmitFailed {
                 remote,
@@ -421,6 +512,38 @@ async fn send_packets(
             });
         }
     }
+    #[cfg(feature = "moon-endpoints")]
+    udp.flush();
+}
+
+#[cfg(all(test, feature = "moon-endpoints"))]
+#[test]
+fn direct_udp_egress_counts_transport_success_not_admission() {
+    let mut samples = DirectUdpEgress::default();
+    let result = |kind: io::ErrorKind| Err(kind.into());
+    samples.observe(1200, &Ok(()), Duration::from_micros(20));
+    samples.observe(
+        1200,
+        &result(io::ErrorKind::WouldBlock),
+        Duration::from_micros(500),
+    );
+    samples.observe(
+        1200,
+        &result(io::ErrorKind::AddrNotAvailable),
+        Duration::from_micros(5),
+    );
+    samples.observe(
+        1200,
+        &result(io::ErrorKind::PermissionDenied),
+        Duration::from_micros(3),
+    );
+    assert_eq!(samples.completed, 4);
+    assert_eq!(samples.accepted, 1);
+    assert_eq!(samples.accepted_bytes, 1200);
+    assert_eq!(samples.would_block, 1);
+    assert_eq!(samples.no_binding, 1);
+    assert_eq!(samples.other_errors, 1);
+    assert_eq!(samples.max_send_us, 500);
 }
 
 async fn drive(
