@@ -104,9 +104,9 @@ impl MoonProbe {
         requested_address: Option<SocketAddr>,
         network_id: u64,
         options: rusttier::PeerSpeedTestOptions,
-        (mode, progress): (
+        (mode, observer): (
             rusttier::PeerMeasurementMode,
-            Option<tokio::sync::mpsc::Sender<rusttier::PeerSpeedTestProgress>>,
+            rusttier::PeerMeasurementObserver,
         ),
     ) -> Result<rusttier::MoonMeasurementResult, rusttier::PeerSpeedTestError> {
         let limits = options.validate_measurement()?;
@@ -117,7 +117,9 @@ impl MoonProbe {
             network_id,
             |target, stream| async move {
                 self.streams
-                    .measurement_moon_path(node, target, stream, limits, mode, progress)
+                    .measurement_moon_path_with_observer(
+                        node, target, stream, limits, mode, observer,
+                    )
                     .await
             },
         )

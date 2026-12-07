@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{ManagementClient, success_body};
 
 const RESPONDER_PATH: &str = "/config/peer-speed-test-responder";
+const MEASUREMENT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Persistent local policy for accepting incoming speed tests.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -411,14 +412,29 @@ impl ManagementClient {
         mode: PeerMeasurementMode,
         on_progress: impl FnMut(PeerSpeedTestProgress),
     ) -> Result<PeerMeasurementReply, Box<dyn Error>> {
+        self.peer_measurement_with_partial(peer, options, mode, on_progress)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    /// Run the measurement with live samples and retain any confirmed direction on timeout.
+    pub async fn peer_measurement_with_partial(
+        &self,
+        peer: &str,
+        options: &PeerSpeedTestRequest,
+        mode: PeerMeasurementMode,
+        on_progress: impl FnMut(PeerSpeedTestProgress),
+    ) -> Result<(PeerMeasurementReply, Option<PeerMeasurementReport>), Box<dyn Error>> {
         if peer.len() != 10 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("invalid peer ID".into());
         }
-        self.speed_test_stream(
+        self.measurement_with_partial(
             &format!("/peer/{peer}/measurement"),
-            &serde_json::json!({"mode": mode, "request": options}),
-            on_progress, Some("the local service does not support client-controlled measurement; update the local service"),
-        ).await
+            options,
+            mode,
+            on_progress,
+        )
+        .await
     }
 
     /// Run a client-selected Moon measurement and report live observations.
@@ -429,52 +445,115 @@ impl ManagementClient {
         mode: PeerMeasurementMode,
         on_progress: impl FnMut(PeerSpeedTestProgress),
     ) -> Result<PeerMeasurementReply, Box<dyn Error>> {
+        self.moon_measurement_with_partial(moon, options, mode, on_progress)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    /// Run the measurement with live samples and retain any confirmed direction on timeout.
+    pub async fn moon_measurement_with_partial(
+        &self,
+        moon: &str,
+        options: &MoonSpeedTestRequest,
+        mode: PeerMeasurementMode,
+        on_progress: impl FnMut(PeerSpeedTestProgress),
+    ) -> Result<(PeerMeasurementReply, Option<PeerMeasurementReport>), Box<dyn Error>> {
         if !matches!(moon.len(), 10 | 16) || !moon.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("invalid Moon ID".into());
         }
-        self.speed_test_stream(
+        self.measurement_with_partial(
             &format!("/moon/{moon}/measurement"),
+            options,
+            mode,
+            on_progress,
+        )
+        .await
+    }
+
+    async fn measurement_with_partial(
+        &self,
+        path: &str,
+        options: &impl Serialize,
+        mode: PeerMeasurementMode,
+        on_progress: impl FnMut(PeerSpeedTestProgress),
+    ) -> Result<(PeerMeasurementReply, Option<PeerMeasurementReport>), Box<dyn Error>> {
+        let (reply, confirmed) = self.speed_test_stream_with_budget(
+            path,
             &serde_json::json!({"mode": mode, "request": options}),
-            on_progress, Some("the local service does not support client-controlled measurement; update the local service"),
-        ).await
+            on_progress,
+            Some("the local service does not support client-controlled measurement; update the local service"),
+            MEASUREMENT_TIMEOUT,
+        ).await?;
+        let partial = if matches!(reply, PeerMeasurementReply::TimedOut) {
+            confirmed.filter(|r| r.download.is_some() || r.upload.is_some())
+        } else {
+            None
+        };
+        Ok((reply, partial))
     }
 
     async fn speed_test_stream<R: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         options: &impl Serialize,
-        mut on_progress: impl FnMut(PeerSpeedTestProgress),
+        on_progress: impl FnMut(PeerSpeedTestProgress),
         unsupported: Option<&'static str>,
     ) -> Result<R, Box<dyn Error>> {
+        self.speed_test_stream_with_budget(
+            path,
+            options,
+            on_progress,
+            unsupported,
+            MEASUREMENT_TIMEOUT,
+        )
+        .await
+        .map(|(reply, _)| reply)
+    }
+
+    async fn speed_test_stream_with_budget<R: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        options: &impl Serialize,
+        mut on_progress: impl FnMut(PeerSpeedTestProgress),
+        unsupported: Option<&'static str>,
+        budget: Duration,
+    ) -> Result<(R, Option<PeerMeasurementReport>), Box<dyn Error>> {
         let data = Bytes::from(serde_json::to_vec(options)?);
         let mut request = self.request(Method::POST, path, Some(data))?;
         request.headers_mut().insert(
             ACCEPT,
             HeaderValue::from_static(SPEED_TEST_STREAM_CONTENT_TYPE),
         );
-        let response = self.send(request).await?;
-        if response.status() == StatusCode::NOT_FOUND
-            && let Some(message) = unsupported
-        {
-            return Err(message.into());
-        }
-        if !response.status().is_success()
-            || response
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|header| header.to_str().ok())
-                != Some(SPEED_TEST_STREAM_CONTENT_TYPE)
-        {
-            let data = crate::success_body(response).await?;
-            return Ok(serde_json::from_slice(&data)?);
-        }
 
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            read_progress(response.into_body(), &mut on_progress),
-        )
+        // The HTTP transport has an idle timeout, not a total measurement
+        // timeout. Include response headers and both body formats in one budget.
+        tokio::time::timeout(budget, async {
+            let response = self.send(request).await?;
+            if response.status() == StatusCode::NOT_FOUND
+                && let Some(message) = unsupported
+            {
+                return Err(message.into());
+            }
+            if !response.status().is_success()
+                || response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|header| header.to_str().ok())
+                    != Some(SPEED_TEST_STREAM_CONTENT_TYPE)
+            {
+                let data = crate::success_body(response).await?;
+                return Ok((serde_json::from_slice(&data)?, None));
+            }
+
+            read_progress(response.into_body(), &mut on_progress).await
+        })
         .await
-        .map_err(|_| "speed test stream did not return a final result in time")?
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "speed test stream did not return a final result in time",
+            )
+        })?
     }
 
     async fn speed_test(
@@ -492,7 +571,7 @@ impl ManagementClient {
 async fn read_progress<B, R: serde::de::DeserializeOwned>(
     mut body: B,
     mut on_progress: impl FnMut(PeerSpeedTestProgress),
-) -> Result<R, Box<dyn Error>>
+) -> Result<(R, Option<PeerMeasurementReport>), Box<dyn Error>>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
     B::Error: Error + 'static,
@@ -502,21 +581,39 @@ where
         if let Ok(chunk) = frame?.into_data() {
             stream.feed(&chunk, &mut on_progress)?;
             if stream.reply.is_some() {
-                return stream.finish();
+                return stream.finish_with_partial();
             }
         }
     }
-    stream.finish()
+    stream.finish_with_partial()
 }
 
 // Both ends are deliberately bounded even when a daemon sends pathological frames.
 const MAX_STREAM_BYTES: usize = 128 * 1024;
 const MAX_FRAME_BYTES: usize = 8 * 1024;
 
+// Keep the existing public event shape intact. Older clients ignore fields
+// added to a result frame, and older daemons omit this optional field.
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+enum ReceivedMeasurementEvent<R> {
+    Progress {
+        sample: PeerSpeedTestProgress,
+    },
+    Result {
+        reply: R,
+        confirmed: Option<Box<PeerMeasurementReport>>,
+    },
+    Error {
+        status: u16,
+    },
+}
+
 struct ProgressFrames<R = PeerSpeedTestReply> {
     current: Vec<u8>,
     total: usize,
     reply: Option<R>,
+    confirmed: Option<PeerMeasurementReport>,
 }
 
 impl<R> Default for ProgressFrames<R> {
@@ -525,6 +622,7 @@ impl<R> Default for ProgressFrames<R> {
             current: Vec::new(),
             total: 0,
             reply: None,
+            confirmed: None,
         }
     }
 }
@@ -553,9 +651,12 @@ impl<R: serde::de::DeserializeOwned> ProgressFrames<R> {
             let event = serde_json::from_slice(&self.current)?;
             self.current.clear();
             match event {
-                MeasurementEvent::Progress { sample } => on_progress(sample),
-                MeasurementEvent::Result { reply } => self.reply = Some(reply),
-                MeasurementEvent::Error { status } => {
+                ReceivedMeasurementEvent::Progress { sample } => on_progress(sample),
+                ReceivedMeasurementEvent::Result { reply, confirmed } => {
+                    self.reply = Some(reply);
+                    self.confirmed = confirmed.map(|report| *report);
+                }
+                ReceivedMeasurementEvent::Error { status } => {
                     let status = StatusCode::from_u16(status)?;
                     return Err(format!("daemon returned HTTP {status}").into());
                 }
@@ -564,12 +665,19 @@ impl<R: serde::de::DeserializeOwned> ProgressFrames<R> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn finish(self) -> Result<R, Box<dyn Error>> {
+        self.finish_with_partial().map(|(reply, _)| reply)
+    }
+
+    fn finish_with_partial(self) -> Result<(R, Option<PeerMeasurementReport>), Box<dyn Error>> {
         if !self.current.is_empty() {
             return Err("incomplete speed test frame".into());
         }
-        self.reply
-            .ok_or_else(|| "speed test ended without a final result".into())
+        match self.reply {
+            Some(reply) => Ok((reply, self.confirmed)),
+            None => Err("speed test ended without a final result".into()),
+        }
     }
 }
 
@@ -631,6 +739,57 @@ mod progress_tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn total_measurement_deadline_also_bounds_headers_and_plain_json_body() {
+        use std::num::NonZeroU16;
+        use std::path::Path;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for headers in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = ManagementClient::from_credentials(
+                addr.ip(),
+                Path::new(""),
+                NonZeroU16::new(addr.port()),
+                Some("test-token"),
+            )
+            .unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert!(request.len() < 4096);
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                if headers {
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 256\r\n\r\n{")
+                        .await
+                        .unwrap();
+                }
+                std::future::pending::<()>().await;
+            });
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.speed_test_stream_with_budget::<PeerMeasurementReply>(
+                    "/peer/0000000001/measurement",
+                    &PeerSpeedTestRequest::default(),
+                    |_| panic!("unexpected progress"),
+                    None,
+                    Duration::from_millis(100),
+                ),
+            )
+            .await;
+            server.abort();
+            let error = result.expect("measurement budget never fired").unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::TimedOut,
+            );
+        }
+    }
+
     #[test]
     fn parses_split_live_frames_and_authoritative_result() {
         let mut stream = ProgressFrames::<PeerSpeedTestReply>::default();
@@ -645,6 +804,28 @@ mod progress_tests {
         assert_eq!(observed[0].phase, PeerSpeedTestPhase::Upload);
         assert_eq!(observed[0].bits_per_second, Some(700.));
         assert_eq!(stream.finish().unwrap(), PeerSpeedTestReply::Busy);
+    }
+
+    #[test]
+    fn timeout_retains_confirmed_transfer_without_reclassifying_the_run() {
+        let data = br#"{"event":"result","reply":{"outcome":"timed-out"},"confirmed":{"peerId":"0000000001","networkId":"0000000000000001","rttMs":10.0,"download":{"bytesReceived":2048,"bytesSent":2560,"durationMs":2000.0,"bitsPerSecond":8192.0}}}
+"#;
+        let mut frames = ProgressFrames::<PeerMeasurementReply>::default();
+        frames
+            .feed(data, |_| panic!("unexpected progress"))
+            .unwrap();
+        let (outcome, partial) = frames.finish_with_partial().unwrap();
+        assert_eq!(outcome, PeerMeasurementReply::TimedOut);
+        let partial = partial.unwrap();
+        assert_eq!(partial.download.unwrap().bytes_received, 2048);
+        assert!(partial.upload.is_none());
+        let old: MeasurementEvent<PeerMeasurementReply> = serde_json::from_slice(data).unwrap();
+        assert!(matches!(
+            old,
+            MeasurementEvent::Result {
+                reply: PeerMeasurementReply::TimedOut
+            }
+        ));
     }
 
     #[test]
@@ -699,7 +880,7 @@ mod progress_tests {
         .await
         .expect("terminal reply must not wait for EOF")
         .unwrap();
-        assert_eq!(reply, PeerSpeedTestReply::Busy);
+        assert_eq!(reply, (PeerSpeedTestReply::Busy, None));
     }
 
     #[test]
