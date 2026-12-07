@@ -110,3 +110,6 @@ pub fn core_version() -> (i32, i32, i32) {
     unsafe { rusttier_sys::ZT_version(&mut major, &mut minor, &mut revision) };
     (major, minor, revision)
 }
+
+#[doc(hidden)]
+pub mod speed_diagnostics;

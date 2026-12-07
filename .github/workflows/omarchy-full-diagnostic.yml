@@ -1,0 +1,64 @@
+name: Omarchy detailed speed diagnostics
+
+on:
+  push:
+    branches: ['ci/omarchy-full-diagnostics-*']
+
+permissions:
+  contents: read
+
+jobs:
+  arm64:
+    name: Build ARM64 diagnostic packages
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare native tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev makepkg pacman-package-manager libarchive-tools fakeroot zstd libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev
+          sudo install -d /var/lib/pacman/local
+          sudo pacman-db-upgrade
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: linux-packages-arm64
+          save-if: false
+      - name: Build diagnostic binaries and pack Arch packages
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool -p rusttier-desktop-ui
+          LC_ALL=C strings target/release/rusttier-one > "$RUNNER_TEMP/rusttier-diagnostic-strings"
+          for marker in RUSTTIER_SPEED_DIAGNOSTICS tcp-queue-full tcp-written tcp-write-failed tcp-closed deadline upload-window-complete upload-report-ready control-send control-receive; do
+            grep -F "$marker" "$RUNNER_TEMP/rusttier-diagnostic-strings" >/dev/null
+          done
+          # Enable the opt-in only in this diagnostic package. Normal releases retain the stock unit.
+          sed -i 's/^pkgrel=3$/pkgrel=7/' packaging/linux/PKGBUILD
+          grep -Fx 'pkgrel=7' packaging/linux/PKGBUILD
+          sed -i '/^\[Service\]$/a Environment=RUSTTIER_SPEED_DIAGNOSTICS=1' packaging/linux/rusttier-one.service
+          grep -Fx 'Environment=RUSTTIER_SPEED_DIAGNOSTICS=1' packaging/linux/rusttier-one.service
+          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+          sh packaging/linux/build.sh pacman target/release "$version" target/omarchy-diag
+          cd target/omarchy-diag
+          test "$(find . -maxdepth 1 -name '*.pkg.tar.zst' | wc -l)" -eq 2
+          for package in *.pkg.tar.zst; do
+            bsdtar -xOf "$package" .PKGINFO | grep -E '^(pkgname|pkgver|arch) = '
+            bsdtar -xOf "$package" .PKGINFO | grep -Fx 'arch = aarch64'
+            bsdtar -xOf "$package" .PKGINFO | grep -Fx "pkgver = $version-7"
+          done
+          bsdtar -xOf "rusttier-one-$version-7-aarch64.pkg.tar.zst" usr/lib/systemd/system/rusttier-one.service | grep -Fx 'Environment=RUSTTIER_SPEED_DIAGNOSTICS=1'
+          sha256sum *.pkg.tar.zst > SHA256SUMS
+      - name: Upload just the two Arch packages and checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rusttier-omarchy-arm64-detailed-diagnostic
+          path: |
+            target/omarchy-diag/*.pkg.tar.zst
+            target/omarchy-diag/SHA256SUMS
+          compression-level: 0
+          if-no-files-found: error

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -38,6 +38,7 @@ struct Connection {
     listener: Option<SocketAddr>,
     remote: SocketAddr,
     outgoing: mpsc::Sender<Vec<u8>>,
+    queue_full_recorded: AtomicBool,
     // Dropping the sender interrupts reads and writes before draining queued frames.
     _stop: oneshot::Sender<()>,
 }
@@ -159,7 +160,15 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
                 .outgoing
                 .try_reserve()
                 .map_err(|error| match error {
-                    mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
+                    mpsc::error::TrySendError::Full(()) => {
+                        if !session.queue_full_recorded.swap(true, Ordering::Relaxed) {
+                            crate::speed_diagnostics::record(format_args!(
+                                "event=tcp-queue-full socket={}",
+                                packet.socket
+                            ));
+                        }
+                        io::ErrorKind::WouldBlock
+                    }
                     mpsc::error::TrySendError::Closed(()) => io::ErrorKind::NotConnected,
                 })?;
             slot.send(packet.payload.to_vec());
@@ -309,6 +318,7 @@ async fn attach(
             expected,
             listener,
             outgoing,
+            queue_full_recorded: AtomicBool::new(false),
             _stop: stop,
         },
     );
@@ -317,9 +327,23 @@ async fn attach(
         let _permit = permit;
         tokio::select! {
             biased;
-            _ = stopped => {},
-            _ = read_frames(reader, &shared.incoming, socket, remote) => {},
-            _ = write_frames(writer, packets) => {},
+            _ = stopped => {
+                crate::speed_diagnostics::record(format_args!(
+                    "event=tcp-closed socket={socket} source=local-stop"
+                ));
+            },
+            result = read_frames(reader, &shared.incoming, socket, remote) => {
+                let error = result.err().map(|error| error.kind());
+                crate::speed_diagnostics::record(format_args!(
+                    "event=tcp-closed socket={socket} source=read error={error:?}"
+                ));
+            },
+            result = write_frames(writer, packets, socket) => {
+                let error = result.err().map(|error| error.kind());
+                crate::speed_diagnostics::record(format_args!(
+                    "event=tcp-closed socket={socket} source=write error={error:?}"
+                ));
+            },
         }
         if shared
             .connections
@@ -365,14 +389,36 @@ async fn read_frames(
 async fn write_frames(
     mut writer: OwnedWriteHalf,
     mut packets: mpsc::Receiver<Vec<u8>>,
+    socket: i64,
 ) -> io::Result<()> {
+    let mut frames = 0_u64;
+    let mut bytes = 0_u64;
+    let mut next_sample = tokio::time::Instant::now();
     while let Some(data) = packets.recv().await {
         let size = u16::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidData)?;
-        tokio::time::timeout(PROBE_TIMEOUT, async {
+        let result = tokio::time::timeout(PROBE_TIMEOUT, async {
             writer.write_u16(size).await?;
             writer.write_all(&data).await
         })
-        .await??;
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))
+        .and_then(|result| result);
+        if let Err(error) = &result {
+            crate::speed_diagnostics::record(format_args!(
+                "event=tcp-write-failed socket={socket} written_frames={frames} written_bytes={bytes} error={:?}",
+                error.kind(),
+            ));
+        }
+        result?;
+        frames += 1;
+        bytes += u64::from(size);
+        let now = tokio::time::Instant::now();
+        if now >= next_sample {
+            crate::speed_diagnostics::record(format_args!(
+                "event=tcp-written socket={socket} frames={frames} bytes={bytes}"
+            ));
+            next_sample = now + Duration::from_secs(1);
+        }
     }
     Ok(())
 }
@@ -411,6 +457,7 @@ mod tests {
                     listener: None,
                     remote,
                     outgoing,
+                    queue_full_recorded: AtomicBool::new(false),
                     _stop,
                 },
             );

@@ -183,3 +183,21 @@ Run it with `--cli-compat` to compare status, peer, network, and membership text
 Run with `--adhoc` to exercise the controllerless IPv6 ad-hoc network on both clients. The test checks each client's 6plane address and ICMP traffic, opens TCP connections at both ends of the configured port range, and verifies that listeners on the adjacent ports are unreachable. Use `--underlay-family 6` to repeat the scenario over IPv6 UDP.
 
 Run with `--planet-updates --rusttier-idtool target/debug/rusttier-idtool` to bootstrap both clients on a private Planet signed by the Rust tool. The isolated root offers a revision signed by an unannounced key, then the authorized rotation and a revision signed by the new key. The test observes the rejected update on the underlay, carries IPv4 and IPv6 TCP after rotation, and verifies that both clients restore the accepted revision while the root is stopped. Use `--underlay-family 6` to repeat it over IPv6 UDP.
+
+
+## Moon speed-test release gate
+
+- Run the engine regressions for 2, 5 and 10 second receive windows on both
+  transports, including missing terminal frames, duplicate and late data,
+  and empty windows. For TCP upload, assert that a blocked local queue cannot
+  start the peer-report deadline; cover both recovery and permanent blockage.
+- The Linux interop CI runs the exact Moon CLI against a real isolated
+  responder on IPv4 and IPv6. Run TCP and UDP at 2, 5 and 10 seconds each
+  for download, upload, and both. Verify duration, byte accounting, exact
+  endpoint, and that single-direction tests do not report another direction.
+- For release acceptance, run the reproductions on Android and Omarchy
+  against the same identified server build; also check a 2-second run against
+  the preceding server build. Record client/server SHAs, selected transport,
+  phase windows and terminal outcomes. The UI must preserve confirmed results,
+  keep unconfirmed upload separate, and display missing jitter without
+  inventing zero. Isolated CI does not substitute for device/link acceptance.

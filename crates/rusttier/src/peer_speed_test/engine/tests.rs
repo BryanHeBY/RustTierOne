@@ -13,6 +13,8 @@ struct TestLink {
     outgoing: Vec<Vec<u8>>,
     routes: Vec<Route>,
     reject_complete: usize,
+    block_upload_done: bool,
+    block_bulk: bool,
 }
 
 impl TestLink {
@@ -23,11 +25,17 @@ impl TestLink {
             outgoing: Vec::new(),
             routes: Vec::new(),
             reject_complete: 0,
+            block_upload_done: false,
+            block_bulk: false,
         }
     }
 }
 
 impl Link for TestLink {
+    fn bulk_ready(&self) -> bool {
+        !self.block_bulk
+    }
+
     fn authorize(&mut self, peer: u64, network: u64) -> Result<bool, RuntimeError> {
         Ok(self.authorized && peer == self.peer && network == NETWORK)
     }
@@ -36,6 +44,9 @@ impl Link for TestLink {
         assert_eq!(peer, self.peer);
         if self.reject_complete > 0 && message(payload) == Message::Complete {
             self.reject_complete -= 1;
+            return Ok(false);
+        }
+        if self.block_upload_done && matches!(message(payload), Message::UploadDone(_)) {
             return Ok(false);
         }
         self.outgoing.push(payload.to_vec());
@@ -1722,12 +1733,30 @@ fn confirmed_zero_is_not_missing_and_a_small_nonzero_result_remains_exact() {
 
 #[cfg(feature = "moon-endpoints")]
 #[test]
-fn moon_tcp_download_closes_its_local_window_without_a_sender_report() {
+fn moon_download_closes_its_local_window_without_a_sender_report() {
+    for (tcp, duration_ms) in [false, true]
+        .into_iter()
+        .flat_map(|tcp| [2_000, 5_000, 10_000].map(|duration| (tcp, duration)))
+    {
+        moon_download_window_case(tcp, duration_ms);
+    }
+}
+
+#[cfg(feature = "moon-endpoints")]
+fn moon_download_window_case(tcp: bool, duration_ms: u64) {
     use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
 
     let address = "127.0.0.1:9993".parse().unwrap();
-    let socket = crate::moon_tcp::FIRST_STREAM_SOCKET;
-    let endpoint = ResolvedMoonEndpoint::stream(3, SERVER, address, socket).unwrap();
+    let socket = if tcp {
+        crate::moon_tcp::FIRST_STREAM_SOCKET
+    } else {
+        4
+    };
+    let endpoint = if tcp {
+        ResolvedMoonEndpoint::stream(3, SERVER, address, socket).unwrap()
+    } else {
+        ResolvedMoonEndpoint::udp_on_socket(3, SERVER, address, socket).unwrap()
+    };
     let source = DirectUserMessagePath {
         origin: NodeId(SERVER),
         socket,
@@ -1741,6 +1770,8 @@ fn moon_tcp_download_closes_its_local_window_without_a_sender_report() {
         let (tx, mut progress) = tokio::sync::mpsc::channel(8);
         let session = engine.session.as_mut().unwrap();
         session.route = Route::moon(endpoint);
+        session.options = PeerSpeedTestOptions::unpaced(duration_ms as u32);
+        session.expiry = start + session.options.duration() + HANDSHAKE;
         session.progress = Some(ProgressTap::new(tx));
         let data = |engine: &mut Engine, wire: &mut TestLink, path, millis, sequence| {
             engine.receive_from(
@@ -1769,26 +1800,29 @@ fn moon_tcp_download_closes_its_local_window_without_a_sender_report() {
             assert_eq!(event.phase, PeerSpeedTestPhase::Download);
             assert_eq!(event.elapsed, Duration::ZERO);
             data(&mut engine, &mut wire, source, 101, 0);
-            data(&mut engine, &mut wire, source, 2_099, 1);
-            data(&mut engine, &mut wire, source, 2_100, 2);
+            data(&mut engine, &mut wire, source, duration_ms + 99, 1);
+            data(&mut engine, &mut wire, source, duration_ms + 100, 2);
         }
-        engine.tick(&mut wire, start + Duration::from_millis(2_099));
+        engine.tick(&mut wire, start + Duration::from_millis(duration_ms + 99));
         assert!(matches!(
             result.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
         if deliver_payload {
             let event = progress.try_recv().unwrap();
-            assert_eq!(event.elapsed, Duration::from_millis(1_999));
+            assert_eq!(event.elapsed, Duration::from_millis(duration_ms - 1));
             // A late scheduler tick cannot enlarge the fixed sampling interval.
-            engine.tick(&mut wire, start + Duration::from_millis(2_500));
+            engine.tick(&mut wire, start + Duration::from_millis(duration_ms + 500));
             let download = result.try_recv().unwrap().unwrap().download.unwrap();
-            assert_eq!(download.duration, Duration::from_secs(2));
+            assert_eq!(download.duration, Duration::from_millis(duration_ms));
             assert_eq!(download.bytes_received, (2 * PAYLOAD_BYTES) as u64);
             assert_eq!(download.bytes_sent, 0);
             assert!(!engine.active());
         } else {
-            engine.tick(&mut wire, start + Duration::from_secs(4));
+            engine.tick(
+                &mut wire,
+                start + Duration::from_millis(duration_ms) + HANDSHAKE,
+            );
             assert!(matches!(
                 result.try_recv().unwrap(),
                 Err(PeerSpeedTestError::Timeout)
@@ -1892,4 +1926,88 @@ fn composed_moon_tcp_download_survives_lost_done_and_continues_to_upload() {
     assert_eq!(download.duration, Duration::from_secs(2));
     assert_eq!(download.bytes_sent, 0);
     assert!(result.measurement.upload.unwrap().bytes_received > 8 * 1024 * 1024);
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn moon_tcp_upload_admits_done_before_starting_peer_report_budget() {
+    use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
+
+    let remote = "127.0.0.1:9993".parse().unwrap();
+    let socket = crate::moon_tcp::FIRST_STREAM_SOCKET;
+    let endpoint = ResolvedMoonEndpoint::stream(3, SERVER, remote, socket).unwrap();
+    for recovers in [false, true] {
+        let start = Instant::now();
+        let mut link = TestLink::new(SERVER);
+        link.block_upload_done = true;
+        // A different route's queue must not gate the direct stream.
+        link.block_bulk = true;
+        let (mut engine, key, mut result) = receiving_download(&mut link, start);
+        let session = engine.session.as_mut().unwrap();
+        session.route = Route::moon(endpoint);
+        session.operation = Some(Operation::Upload);
+        session.advance(
+            Stage::SendUpload(SendTrain::new(start)),
+            None,
+            Duration::from_secs(2) + HANDSHAKE,
+            start,
+        );
+
+        engine.tick(&mut link, start + Duration::from_secs(1));
+        let accepted = link
+            .outgoing
+            .iter()
+            .filter(|frame| matches!(message(frame), Message::Upload(_)))
+            .count() as u32;
+        assert!(accepted > 0);
+        let end = start + Duration::from_secs(2);
+        engine.tick(&mut link, end);
+        engine.tick(&mut link, end + Duration::from_millis(900));
+        assert!(matches!(
+            engine.session.as_ref().unwrap().stage,
+            Stage::QueueUploadDone(_)
+        ));
+        assert!(
+            !link
+                .outgoing
+                .iter()
+                .any(|frame| matches!(message(frame), Message::UploadDone(_)))
+        );
+
+        if !recovers {
+            engine.tick(&mut link, end + HANDSHAKE);
+            assert!(matches!(
+                result.try_recv().unwrap(),
+                Err(PeerSpeedTestError::Timeout)
+            ));
+            assert!(!engine.active());
+            continue;
+        }
+        link.block_upload_done = false;
+        let admitted = end + HANDSHAKE - Duration::from_millis(100);
+        engine.tick(&mut link, admitted);
+        let session = engine.session.as_ref().unwrap();
+        assert!(matches!(session.stage, Stage::WaitUploadReport(_)));
+        assert_eq!(session.expiry, admitted + HANDSHAKE);
+        assert!(link.outgoing.iter().any(
+            |frame| matches!(message(frame), Message::UploadDone(report) if report.sent == accepted)
+        ));
+        engine.receive_from(
+            &mut link,
+            SERVER,
+            Route::DirectReply(DirectUserMessagePath {
+                origin: NodeId(SERVER),
+                socket,
+                remote,
+            }),
+            &Message::UploadReport(accepted).encode(key, &[0; PAYLOAD_BYTES]),
+            admitted + Duration::from_millis(500),
+        );
+        let result = result.try_recv().unwrap().unwrap().upload.unwrap();
+        assert_eq!(result.duration, Duration::from_secs(2));
+        assert_eq!(
+            result.bytes_received,
+            u64::from(accepted) * PAYLOAD_BYTES as u64
+        );
+    }
 }

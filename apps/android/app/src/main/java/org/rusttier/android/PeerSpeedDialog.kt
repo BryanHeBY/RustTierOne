@@ -307,7 +307,10 @@ internal fun SpeedTestDialogContent(
                             "unavailable" -> R.string.peer_speed_unavailable
                             "unauthorized" -> R.string.peer_speed_no_authorization
                             "busy" -> R.string.peer_speed_busy
-                            "timeout" -> R.string.peer_speed_timeout
+                            "timeout" -> if (state.live.phase == SpeedPhase.Upload &&
+                                state.confirmedPartial?.uploadMbps == null) {
+                                R.string.peer_speed_upload_timeout
+                            } else R.string.peer_speed_timeout
                             "cancelled" -> R.string.peer_speed_cancelled
                             "network-changed" -> R.string.moon_speed_network_changed
                             "measurement-unconfirmed" -> R.string.peer_speed_measurement_unconfirmed
@@ -387,6 +390,9 @@ private fun speedRateText(mbps: Double): String =
     else stringResource(R.string.peer_speed_mbps_value, mbps)
 
 // One rhythm for both metric columns, gauges and the chart legend.
+internal fun settledGaugeRate(confirmed: Double?, sample: Double?, timedOut: Boolean): Double? =
+    confirmed ?: sample.takeUnless { timedOut }
+
 private val speedPanelRowGap = 8.dp
 private val speedPanelDetailGap = 4.dp
 private val speedGaugeEdgeInset = 4.dp
@@ -434,7 +440,8 @@ internal fun LiveSpeedPanel(
                 val lastRate = live.lastPhaseRate(phase, seconds.coerceAtLeast(1) * 1000L)
                 SpeedGauge(
                     stringResource(if (upload) R.string.peer_speed_upload else R.string.peer_speed_download),
-                    finalRate ?: lastRate,
+                    settledGaugeRate(finalRate, lastRate, !running &&
+                        (failure == R.string.peer_speed_timeout || failure == R.string.peer_speed_upload_timeout)),
                     gaugeScale,
                     when {
                         done -> 1f

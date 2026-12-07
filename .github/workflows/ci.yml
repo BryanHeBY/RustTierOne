@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main, dev, 'ci/omarchy-full-diagnostics-moon-matrix-20261207']
     tags: ['v*']
   pull_request:
   workflow_dispatch:

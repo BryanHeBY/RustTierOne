@@ -24,10 +24,33 @@ impl Route {
         }
     }
 
+    pub(super) fn diagnostic_socket(self) -> Option<i64> {
+        match self {
+            #[cfg(feature = "moon-endpoints")]
+            Self::Moon { socket, .. } => socket,
+            #[cfg(feature = "moon-endpoints")]
+            Self::DirectReply(path) => Some(path.socket),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_moon(self) -> bool {
+        #[cfg(feature = "moon-endpoints")]
+        {
+            matches!(self, Self::Moon { .. })
+        }
+        #[cfg(not(feature = "moon-endpoints"))]
+        {
+            false
+        }
+    }
+
     pub(super) fn is_moon_tcp(self) -> bool {
         match self {
             #[cfg(feature = "moon-endpoints")]
             Self::Moon { endpoint, .. } => endpoint.stream_socket().is_some(),
+            #[cfg(feature = "moon-endpoints")]
+            Self::DirectReply(path) => path.socket >= crate::moon_tcp::FIRST_STREAM_SOCKET,
             _ => false,
         }
     }

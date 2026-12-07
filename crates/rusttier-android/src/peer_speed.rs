@@ -311,6 +311,7 @@ pub(super) async fn run(
     'request: loop {
         let request = serde_json::from_str::<Request>(&requests.borrow_and_update());
         if let Ok(request) = request {
+            let diagnostics_cursor = rusttier::speed_diagnostics::enable_capture();
             let binding = bindings.borrow_and_update().id();
             let (progress, mut samples) = mpsc::channel(16);
             let (confirmed, retained) = watch::channel(None);
@@ -365,10 +366,12 @@ pub(super) async fn run(
                     result = &mut measure => break result,
                 }
             };
-            let encoded = match result {
+            let mut encoded = match result {
                 Ok((report, address)) => encode_measurement(&request.token, report, address),
                 Err(error) => encode_failure(&request.token, error, retained.borrow().as_ref()),
             };
+            encoded["coreTrace"] =
+                serde_json::json!(rusttier::speed_diagnostics::lines_since(diagnostics_cursor));
             let _ = host.publish_peer_speed(&encoded.to_string());
         }
         if requests.changed().await.is_err() {
