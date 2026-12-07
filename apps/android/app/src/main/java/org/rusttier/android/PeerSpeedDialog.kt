@@ -103,6 +103,7 @@ internal data class SpeedLive(
         if (next != phase && (next == SpeedPhase.Latency || next in transferOrder)) return this
         val rate = value.optDouble("mbps").takeIf { it.isFinite() && it >= 0 }
         val elapsed = value.optLong("elapsedMs", -1)
+        if (next == phase && elapsed >= 0 && elapsed < elapsedMs) return this
         val previous = samples.lastOrNull { it.phase == next }
         if (rate != null && (elapsed < 0 || (previous != null && elapsed <= previous.elapsedMs))) return this
         val nextSamples = if (rate != null && next != SpeedPhase.Latency) {
@@ -146,6 +147,18 @@ internal fun JSONObject.confirmedSpeedDirections(): ConfirmedSpeedDirections? {
     } else null
 }
 
+private fun ConfirmedSpeedDirections?.mergeConfirmed(
+    newer: ConfirmedSpeedDirections?,
+): ConfirmedSpeedDirections? {
+    if (this == null) return newer
+    if (newer == null) return this
+    return ConfirmedSpeedDirections(
+        newer.downloadMbps ?: downloadMbps,
+        newer.uploadMbps ?: uploadMbps,
+        newer.jitterMs ?: jitterMs,
+    )
+}
+
 internal fun PeerSpeedState.finish(value: JSONObject, testedAt: Long): PeerSpeedState {
     val error = value.optString("error").ifBlank { null }
     fun nonnegative(name: String): Double? = value.optDouble(name).takeIf { it.isFinite() && it >= 0 }
@@ -159,9 +172,21 @@ internal fun PeerSpeedState.finish(value: JSONObject, testedAt: Long): PeerSpeed
         testedAt = testedAt,
         address = value.optString("address").takeIf { !value.isNull("address") },
     ) else null
-    val confirmed = value.confirmedSpeedDirections().takeIf { error == "timeout" }
+    val confirmed = if (error == "timeout") confirmedPartial.mergeConfirmed(value.confirmedSpeedDirections()) else null
     return copy(running = false, measurement = measurement, error = error, confirmedPartial = confirmed,
         diagnostics = diagnostics?.finish(value, SystemClock.elapsedRealtime()))
+}
+
+internal fun PeerSpeedState.receiveEvent(value: JSONObject, observedAt: Long, testedAt: Long): PeerSpeedState {
+    if (!running || token != value.optString("token")) return this
+    return when (val kind = value.optString("kind")) {
+        "confirmed" -> copy(confirmedPartial = confirmedPartial.mergeConfirmed(value.confirmedSpeedDirections()))
+        "progress", "diagnostic" -> copy(
+            live = if (kind == "progress") live.update(value) else live,
+            diagnostics = diagnostics?.observe(value, observedAt),
+        )
+        else -> finish(value, testedAt)
+    }
 }
 
 internal object PeerSpeedTests {
@@ -214,22 +239,9 @@ internal object PeerSpeedTests {
             PeerSpeedCapabilities.receive(value)
             return
         }
-        val token = value.optString("token")
-        val kind = value.optString("kind")
         val observedAt = SystemClock.elapsedRealtime()
-        state.update { observed ->
-            val current = observed?.takeIf { it.running && it.token == token } ?: return@update observed
-            when (kind) {
-                "confirmed" -> value.confirmedSpeedDirections()?.let {
-                    current.copy(confirmedPartial = it)
-                } ?: current
-                "progress", "diagnostic" -> current.copy(
-                    live = if (kind == "progress") current.live.update(value) else current.live,
-                    diagnostics = current.diagnostics?.observe(value, observedAt),
-                )
-                else -> current.finish(value, System.currentTimeMillis())
-            }
-        }
+        val testedAt = System.currentTimeMillis()
+        state.update { current -> current?.receiveEvent(value, observedAt, testedAt) }
     }
 }
 

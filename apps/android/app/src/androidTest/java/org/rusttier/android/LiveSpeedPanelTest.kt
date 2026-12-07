@@ -79,6 +79,7 @@ class LiveSpeedPanelTest {
         assertEquals(3.75, loaded.mbps!!, 0.0)
         assertEquals(22.5, loaded.loadedLatencyMs!!, 0.0)
         assertEquals(upload.samples, loaded.samples)
+        assertSame(loaded, loaded.update(sample("upload", 240, loaded = 1.0, jitter = 0.0)))
         val download = loaded.update(sample("download"))
         assertNull(download.loadedLatencyMs)
         assertNull(download.mbps)
@@ -116,6 +117,33 @@ class LiveSpeedPanelTest {
         for (error in listOf("network-changed", "unauthorized", "cancelled")) {
             assertNull(state.finish(timeout.put("error", error), 1L).confirmedPartial)
         }
+    }
+
+    @Test
+    fun clientEventsPublishEachConfirmationAndIgnoreOldRunsAfterTimeout() {
+        fun JSONObject.inRun(token: String = "new") = put("token", token)
+        val run = PeerSpeedState("sample", "new")
+        val download = run.receiveEvent(
+            JSONObject().inRun().put("kind", "confirmed").put("confirmedDownloadMbps", 14.5),
+            1L, 10L,
+        )
+        assertTrue(download.running)
+        assertEquals(14.5, download.confirmedPartial!!.downloadMbps!!, 0.0)
+        assertNull(download.confirmedPartial!!.uploadMbps)
+        assertNull(download.confirmedPartial!!.jitterMs)
+        val liveUpload = download.receiveEvent(sample("upload", 100, 100.0).inRun().put("kind", "progress"), 2L, 10L)
+        val upload = JSONObject().inRun().put("kind", "confirmed").put("confirmedUploadMbps", 0.0)
+        assertSame(liveUpload, liveUpload.receiveEvent(JSONObject(upload.toString()).inRun("old"), 3L, 10L))
+        val both = liveUpload.receiveEvent(upload, 4L, 10L)
+        assertEquals(14.5, both.confirmedPartial!!.downloadMbps!!, 0.0)
+        assertEquals(0.0, both.confirmedPartial!!.uploadMbps!!, 0.0)
+        val timedOut = liveUpload.receiveEvent(JSONObject().inRun().put("error", "timeout"), 5L, 10L)
+        assertEquals("timeout", timedOut.error)
+        assertEquals(14.5, timedOut.confirmedPartial!!.downloadMbps!!, 0.0)
+        assertNull(timedOut.confirmedPartial!!.uploadMbps)
+        assertSame(timedOut, timedOut.receiveEvent(upload, 6L, 10L))
+        val cancelled = liveUpload.receiveEvent(JSONObject().inRun().put("error", "cancelled"), 7L, 10L)
+        assertNull(cancelled.confirmedPartial)
     }
 
     @Test
