@@ -27,6 +27,7 @@ jobs:
           key: windows-x64-msvc
           save-if: false
       - name: Run Windows migration tests
-        run: cargo test --locked -p rusttier-daemon --lib migration::
+        run: |
+          cargo test --locked -p rusttier-daemon --lib migration::
       - name: Check Windows migration GUI
         run: cargo check --locked -p rusttier-desktop-ui
