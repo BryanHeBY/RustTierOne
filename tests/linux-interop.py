@@ -5163,7 +5163,8 @@ def test_private_network(args, cleanup, root, rust, stock, moon_id, root_address
                                         stdout=output, stderr=subprocess.STDOUT)
     cleanup.callback(stop, root.process)
 
-    stock.start(cleanup, args.rusttier_one if stock.rust else args.upstream, headless=args.peer_speed_test)
+    remote_binary = (args.legacy_speed_responder or args.rusttier_one) if stock.rust else args.upstream
+    stock.start(cleanup, remote_binary, headless=args.peer_speed_test)
     stock_id = until("remote private client management API", lambda: stock.request("info"))["address"]
     if args.peer_speed_test:
         stock.command("join", network)
@@ -5271,7 +5272,8 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             raise RuntimeError("the speed test fixture unexpectedly assigned virtual IP addresses")
         if known_peer_ips():
             raise RuntimeError("the headless peers exchanged address credentials before the first request")
-        test_exact_moon_speed(args.rusttier_idtool, rust, stock, stock_id, network, stock_address)
+        test_exact_moon_speed(args.rusttier_idtool, rust, stock, stock_id, network, stock_address,
+                              legacy_responder=args.legacy_speed_responder is not None)
         if not omit_ips:
             until("on-demand signed IPv4 and IPv6 learned without a TAP",
                   lambda: known_peer_ips() == set(stock_addresses.values()))
@@ -5889,7 +5891,7 @@ def verify_speed_measurement(node, report, peer, network, *, capped, receiver_ow
             raise RuntimeError(f"{node.label} peer speed test returned invalid {direction}: {transfer}")
 
 
-def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address):
+def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address, *, legacy_responder=False):
     fixture = moon.home / "speed-fixture"
     fixture.mkdir()
     template = json.loads(run(idtool, "initmoon", moon.home / "identity.public").stdout)
@@ -5961,7 +5963,10 @@ def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address):
     if ":" in root_address:
         assert_test(tcp, listen)
     test_peer_speed(client, root_id, network)
-    test_peer_speed(client, root_id, network, capped=False)
+    # Legacy peers do not always report a full uncapped send window on the
+    # ordinary overlay. Require that window in the same-version CI matrix.
+    if not legacy_responder:
+        test_peer_speed(client, root_id, network, capped=False)
     support = client.command("--json", "speed-test-support", root_id, "--network", network, check=False)
     if support.returncode or json.loads(support.stdout) != {"status": "confirmed", "moonEndpoint": True}:
         raise RuntimeError(f"RustTier responder did not confirm both test modes: {support.stdout} {support.stderr}")
@@ -5972,8 +5977,8 @@ def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address):
     assert_test(udp, f"{host}:{PORT}", "--network", network, capped=False)
     assert_test(tcp, listen, "--network", network, "--address", listen, capped=False)
     for endpoint, address in ((udp, f"{host}:{PORT}"), (tcp, listen)):
-        for duration_ms in (2000, 5000, 10000):
-            for mode in ("download", "upload", "both"):
+        for duration_ms in ((2000,) if legacy_responder else (2000, 5000, 10000)):
+            for mode in (("both",) if legacy_responder else ("download", "upload", "both")):
                 assert_test(endpoint, address, "--network", network, capped=False,
                             duration_ms=duration_ms, mode=mode)
                 print(f"Exact Moon matrix passed: {endpoint} {mode} {duration_ms} ms", flush=True)
@@ -6337,6 +6342,8 @@ def main():
                         help="check certified peer addresses and pause cleanup with --private-controller")
     parser.add_argument("--peer-speed-test", action="store_true",
                         help="use two RustTier clients with --private-controller for bidirectional speed tests")
+    parser.add_argument("--legacy-speed-responder", type=Path,
+                        help="check a 2-second exact Moon run on both transports against an older daemon")
     parser.add_argument("--exit-node", action="store_true", help="also test IPv4 and IPv6 forwarding through the upstream client")
     parser.add_argument("--relay-resume", action="store_true",
                         help="pause the daemon to test the post-resume UDP grace with --tcp-relay")
@@ -6487,6 +6494,8 @@ def main():
         parser.error("--peer-network-ips-only requires --private-controller")
     if args.peer_speed_test and (not args.private_controller or not args.rusttier_idtool or args.peer_network_ips_only):
         parser.error("--peer-speed-test requires --private-controller and --rusttier-idtool and runs separately from --peer-network-ips-only")
+    if args.legacy_speed_responder and not args.peer_speed_test:
+        parser.error("--legacy-speed-responder requires --peer-speed-test")
     if args.managed_route_updates and args.exit_node:
         parser.error("--managed-route-updates runs a separate test")
     if args.dns_controller and args.exit_node:
@@ -6515,6 +6524,8 @@ def main():
         args.upstream = args.upstream.resolve(strict=True)
     args.rusttier_one = args.rusttier_one.resolve(strict=True)
     args.rusttier_cli = args.rusttier_cli.resolve(strict=True)
+    if args.legacy_speed_responder:
+        args.legacy_speed_responder = args.legacy_speed_responder.resolve(strict=True)
     if args.rusttier_idtool:
         args.rusttier_idtool = args.rusttier_idtool.resolve(strict=True)
     if args.tcp_relay:

@@ -195,6 +195,14 @@ Run with `--planet-updates --rusttier-idtool target/debug/rusttier-idtool` to bo
   responder on IPv4 and IPv6. Run TCP and UDP at 2, 5 and 10 seconds each
   for download, upload, and both. Verify duration, byte accounting, exact
   endpoint, and that single-direction tests do not report another direction.
+- Add `--legacy-speed-responder /path/to/previous/rusttier-one` to the
+  same isolated interop command to check an older responder. This runs the
+  2-second bidirectional Moon probes over both transports; the full
+  same-version matrix remains mandatory. Use a verified previous executable,
+  not the daemon running on a production host.
+- The Moon TCP unit module uses real loopback streams to check FIFO recovery
+  after a reader pauses, stream isolation during sustained write blockage,
+  permit reclamation, and no delivery of an incomplete frame.
 - For release acceptance, run the reproductions on Android and Omarchy
   against the same identified server build; also check a 2-second run against
   the preceding server build. Record client/server SHAs, selected transport,
