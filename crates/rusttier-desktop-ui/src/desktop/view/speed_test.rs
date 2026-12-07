@@ -28,6 +28,7 @@ struct Selection {
     network: Option<String>,
     seconds: u32,
     endpoint: Option<usize>,
+    cancellation: Option<tokio::sync::watch::Sender<()>>,
 }
 
 #[derive(Clone)]
@@ -153,6 +154,7 @@ impl DesktopView {
             network: None,
             seconds: DURATIONS[0],
             endpoint: (choices.len() == 1).then_some(0),
+            cancellation: Some(tokio::sync::watch::channel(()).0),
         });
         if moon && choices.len() == 1 {
             self.check_speed_targets(vec![choices[0].destination.support_target(None)], false, cx);
@@ -181,20 +183,16 @@ impl DesktopView {
                             == Some(SpeedSupportState::Complete(
                                 PeerSpeedTestSupport::Unconfirmed,
                             )));
+                let duration_ms = current.seconds * 1000;
                 let run = view.data.speed_test.as_ref().filter(|run| {
-                    Some(&run.destination) == target && run.network == current.network
+                    run.matches_selection(target, current.network.as_deref(), duration_ms)
                 });
                 let status = run.map(|run| &run.state);
                 let empty_trace = SpeedTrace::default();
                 let trace = run.map_or(&empty_trace, |run| &run.trace);
-                let duration_ms = run.map_or(current.seconds * 1000, |run| run.duration_ms);
                 let active = matches!(status, Some(PeerSpeedTestState::Running));
-                let report = match status {
-                    Some(PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Complete {
-                        report,
-                    }))) => Some(report.as_ref()),
-                    _ => None,
-                };
+                let report = run.and_then(|run| run.confirmed_report());
+                let completed_report = run.and_then(|run| run.completed_report());
                 let rate_scale = display_rate_scale(
                     trace
                         .download
@@ -212,13 +210,20 @@ impl DesktopView {
                 let theme = cx.theme();
                 let options = PeerSpeedTestRequest {
                     network_id: current.network.clone(),
-                    duration_ms: Some(current.seconds * 1000),
+                    duration_ms: Some(duration_ms),
                     max_bytes_per_second: None,
                     max_bytes_per_direction: None,
                 };
                 let target = target.cloned();
+                let dismissal = selection.clone();
+                let start_selection = selection.clone();
                 dialog
                     .title(view.local("Speed test", "测速"))
+                    .on_close(move |_, _, cx| {
+                        dismissal.update(cx, |selection, _| {
+                            selection.cancellation.take();
+                        });
+                    })
                     .child(
                         div()
                             .text_sm()
@@ -265,7 +270,7 @@ impl DesktopView {
                                             view.local("Measuring upload…", "正在测量上传…")
                                         }
                                     }
-                                } else if report.is_some() {
+                                } else if completed_report.is_some() {
                                     view.local("Measurement complete", "测速完成")
                                 } else {
                                     view.local("Ready to measure", "准备测速")
@@ -281,7 +286,7 @@ impl DesktopView {
                             ),
                         ))
                     })
-                    .when_some(report, |dialog, report| {
+                    .when_some(completed_report, |dialog, report| {
                         dialog.child(div().text_xs().text_color(theme.muted_foreground).child(
                             format!("{}: {}", view.local("Network", "网络"), report.network_id),
                         ))
@@ -447,9 +452,16 @@ impl DesktopView {
                             .label(view.local("Start speed test", "开始测速"))
                             .disabled(busy || !supported)
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                if let Some(target) = &target {
+                                if let Some(target) = &target
+                                    && let Some(cancellation) =
+                                        &start_selection.read(cx).cancellation
+                                {
                                     view.send(
-                                        Action::TestSpeed(target.clone(), options.clone()),
+                                        Action::TestSpeed(
+                                            target.clone(),
+                                            options.clone(),
+                                            cancellation.subscribe(),
+                                        ),
                                         cx,
                                     );
                                 }
@@ -537,9 +549,7 @@ fn speed_metrics_panel(
                 ))
                 .child(latency_metric(
                     local("Jitter", "抖动"),
-                    report
-                        .and_then(|report| report.jitter_ms)
-                        .or(trace.jitter_ms),
+                    report.map_or(trace.jitter_ms, |report| report.jitter_ms),
                     cx,
                 )),
         )
@@ -552,14 +562,16 @@ fn speed_metrics_panel(
                         title: local("Download", "下载"),
                         transfer: report.and_then(|r| r.download.as_ref()),
                         samples: &trace.download,
-                        settled: trace
-                            .finished_directions
-                            .contains(&PeerSpeedTestPhase::Download)
-                            || settled,
+                        duration_ms,
+                        historical: settled
+                            || direction_samples_settled(
+                                trace,
+                                PeerSpeedTestPhase::Download,
+                                duration_ms,
+                            ),
                         final_caption: local("Average received", "实收均速"),
                         live_caption: local("Live received", "实时接收"),
                         last_caption: local("Last sample", "末次采样"),
-                        last_nonzero_caption: local("Last nonzero sample", "末次非零采样"),
                         progress: direction_progress(
                             trace,
                             PeerSpeedTestPhase::Download,
@@ -576,14 +588,16 @@ fn speed_metrics_panel(
                         title: local("Upload", "上传"),
                         transfer: report.and_then(|r| r.upload.as_ref()),
                         samples: &trace.upload,
-                        settled: trace
-                            .finished_directions
-                            .contains(&PeerSpeedTestPhase::Upload)
-                            || settled,
+                        duration_ms,
+                        historical: settled
+                            || direction_samples_settled(
+                                trace,
+                                PeerSpeedTestPhase::Upload,
+                                duration_ms,
+                            ),
                         final_caption: local("Peer-received average", "对端实收均速"),
                         live_caption: local("Live local send", "实时发送"),
                         last_caption: local("Last sample", "末次采样"),
-                        last_nonzero_caption: local("Last nonzero sample", "末次非零采样"),
                         progress: direction_progress(
                             trace,
                             PeerSpeedTestPhase::Upload,
@@ -653,6 +667,15 @@ fn direction_progress(
     (trace.phase_elapsed_ms / f64::from(duration_ms.max(1))).clamp(0., 1.) as f32
 }
 
+fn direction_samples_settled(
+    trace: &SpeedTrace,
+    direction: PeerSpeedTestPhase,
+    duration_ms: u32,
+) -> bool {
+    trace.finished_directions.contains(&direction)
+        || (trace.phase == Some(direction) && trace.phase_elapsed_ms >= f64::from(duration_ms))
+}
+
 // A shared display scale, not a traffic cap: both gauges and the trace use
 // rounded steps so the scale only changes when the run crosses one.
 fn display_rate_scale(samples: impl IntoIterator<Item = f64>) -> f64 {
@@ -672,11 +695,11 @@ struct GaugeReading<'a> {
     title: &'static str,
     transfer: Option<&'a PeerSpeedTestTransfer>,
     samples: &'a VecDeque<RateSample>,
-    settled: bool,
+    duration_ms: u32,
+    historical: bool,
     final_caption: &'static str,
     live_caption: &'static str,
     last_caption: &'static str,
-    last_nonzero_caption: &'static str,
     progress: f32,
     color: Hsla,
     rate_scale: f64,
@@ -685,25 +708,33 @@ struct GaugeReading<'a> {
 fn gauge_rate(
     transfer: Option<&PeerSpeedTestTransfer>,
     samples: &VecDeque<RateSample>,
-    settled: bool,
+    duration_ms: u32,
 ) -> Option<f64> {
     if let Some(transfer) = transfer {
-        // A measured zero in the final response is authoritative.
+        // A measured zero in the final or confirmed partial response is authoritative.
         return Some(transfer.bits_per_second);
     }
-    let latest = samples.back()?;
-    if !settled {
-        return Some(latest.bits_per_second);
-    }
-    // Retain the last traffic-bearing live sample between phases rather
-    // than showing the idle tail as the completed direction's result.
-    Some(
-        samples
-            .iter()
-            .rev()
-            .find(|sample| sample.bits_per_second > 0.)
-            .unwrap_or(latest)
-            .bits_per_second,
+    // Late drain samples still belong in the graph but cannot replace the
+    // newest reading inside the selected measurement window, including zero.
+    let deadline = f64::from(duration_ms);
+    samples
+        .iter()
+        .rev()
+        .find(|sample| sample.elapsed_ms <= deadline)
+        .map(|sample| sample.bits_per_second)
+}
+
+fn display_rate_value(rate: Option<f64>) -> String {
+    rate.map_or_else(
+        || "—".to_owned(),
+        |value| {
+            let mbps = value / 1e6;
+            if mbps > 0. && mbps < 0.01 {
+                "<0.01".to_owned()
+            } else {
+                format!("{mbps:.2}")
+            }
+        },
     )
 }
 
@@ -712,31 +743,29 @@ fn gauge(reading: GaugeReading<'_>, cx: &App) -> Div {
         title,
         transfer,
         samples,
-        settled,
+        duration_ms,
+        historical,
         final_caption,
         live_caption,
         last_caption,
-        last_nonzero_caption,
         progress,
         color,
         rate_scale,
     } = reading;
     let theme = cx.theme();
     let track = theme.border;
-    let rate = gauge_rate(transfer, samples, settled);
+    let rate = gauge_rate(transfer, samples, duration_ms);
     let caption = if transfer.is_some() {
         final_caption
     } else if rate.is_none() {
         ""
-    } else if settled && rate.is_some_and(|rate| rate > 0.) {
-        last_nonzero_caption
-    } else if settled {
+    } else if historical {
         last_caption
     } else {
         live_caption
     };
     let fraction = rate.map_or(0., |value| value / rate_scale);
-    let value = rate.map_or_else(|| "—".to_owned(), |value| format!("{:.2}", value / 1e6));
+    let value = display_rate_value(rate);
     div()
         .flex_1()
         .min_w_0()
@@ -977,6 +1006,54 @@ fn speed_arc(
 
 #[cfg(test)]
 mod tests {
+    use super::{direction_samples_settled, display_rate_value};
+
+    #[test]
+    fn gauge_freezes_at_window_boundary_but_preserves_raw_late_graph_samples() {
+        use PeerSpeedTestPhase::{Download, Upload};
+        let mut trace = SpeedTrace {
+            phase: Some(Download),
+            phase_elapsed_ms: 1999.,
+            download: [RateSample {
+                elapsed_ms: 1999.,
+                bits_per_second: 2500.,
+            }]
+            .into(),
+            ..Default::default()
+        };
+        assert!(!direction_samples_settled(&trace, Download, 2_000));
+        assert_eq!(gauge_rate(None, &trace.download, 2_000), Some(2500.));
+        trace.phase_elapsed_ms = 3_750.;
+        trace.download.extend([
+            RateSample {
+                elapsed_ms: 2_001.,
+                bits_per_second: 0.,
+            },
+            RateSample {
+                elapsed_ms: 3_750.,
+                bits_per_second: 50_000_000.,
+            },
+        ]);
+        assert!(direction_samples_settled(&trace, Download, 2_000));
+        assert!(!direction_samples_settled(&trace, Upload, 2_000));
+        assert_eq!(gauge_rate(None, &trace.download, 2_000), Some(2500.));
+        assert_eq!(trace.download[1].bits_per_second, 0.);
+        assert_eq!(trace.download[2].bits_per_second, 50_000_000.);
+        trace.download.insert(
+            1,
+            RateSample {
+                elapsed_ms: 2_000.,
+                bits_per_second: 0.,
+            },
+        );
+        assert_eq!(gauge_rate(None, &trace.download, 2_000), Some(0.));
+        assert_eq!(gauge_rate(None, &trace.download, 5_000), Some(50_000_000.));
+        assert_eq!(gauge_rate(None, &trace.download, 500), None);
+        assert_eq!(display_rate_value(Some(2500.)), "<0.01");
+        assert_eq!(display_rate_value(Some(0.)), "0.00");
+        assert_eq!(display_rate_value(None), "—");
+    }
+
     use super::{
         PeerSpeedTestPhase, PeerSpeedTestTransfer, RateSample, SpeedTrace, chart_phase_order,
         chart_sample_x, direction_progress, display_rate_scale, gauge_rate,
@@ -1001,7 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn gauges_distinguish_idle_tail_from_final_delivered_result() {
+    fn confirmed_delivered_result_overrides_any_live_reading() {
         let samples = [
             RateSample {
                 elapsed_ms: 100.,
@@ -1013,8 +1090,8 @@ mod tests {
             },
         ]
         .into();
-        assert_eq!(gauge_rate(None, &samples, false), Some(0.));
-        assert_eq!(gauge_rate(None, &samples, true), Some(20_000_000.));
+        assert_eq!(gauge_rate(None, &samples, 200), Some(0.));
+        assert_eq!(gauge_rate(None, &samples, 199), Some(20_000_000.));
         let mut transfer = PeerSpeedTestTransfer {
             bytes_received: 250_000,
             bytes_sent: 300_000,
@@ -1022,12 +1099,12 @@ mod tests {
             bits_per_second: 10_000_000.,
         };
         assert_eq!(
-            gauge_rate(Some(&transfer), &samples, true),
+            gauge_rate(Some(&transfer), &samples, 199),
             Some(10_000_000.)
         );
         transfer.bits_per_second = 0.;
-        assert_eq!(gauge_rate(Some(&transfer), &samples, true), Some(0.));
-        assert_eq!(gauge_rate(None, &Default::default(), true), None);
+        assert_eq!(gauge_rate(Some(&transfer), &samples, 199), Some(0.));
+        assert_eq!(gauge_rate(None, &Default::default(), 200), None);
     }
 
     #[test]

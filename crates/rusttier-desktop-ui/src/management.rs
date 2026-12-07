@@ -16,8 +16,9 @@ use rusttier_management_client::ManagementClient;
 use rusttier_management_client::moon_probe::{MoonPreference, MoonProbeRequest, MoonProbeResult};
 use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 use rusttier_management_client::peer_speed_test::{
-    MoonSpeedTestRequest, PeerMeasurementMode, PeerMeasurementReply, PeerSpeedTestPhase,
-    PeerSpeedTestProgress, PeerSpeedTestRequest, PeerSpeedTestSupport, SpeedTestResponderSetting,
+    MoonSpeedTestRequest, PeerMeasurementMode, PeerMeasurementReply, PeerMeasurementReport,
+    PeerSpeedTestPhase, PeerSpeedTestProgress, PeerSpeedTestRequest, PeerSpeedTestSupport,
+    SpeedTestResponderSetting,
 };
 use rusttier_management_client::probe::{ProbeResult, ProbeTarget};
 use rusttier_management_client::service::{self, Operation, Status as ServiceStatus};
@@ -207,6 +208,47 @@ pub(crate) struct SpeedTestRun {
     pub state: PeerSpeedTestState,
     pub duration_ms: u32,
     pub trace: SpeedTrace,
+    confirmed_partial: Option<PeerMeasurementReport>,
+}
+
+type SpeedMeasurement = (PeerMeasurementReply, Option<PeerMeasurementReport>);
+
+impl SpeedTestRun {
+    pub(crate) fn completed_report(&self) -> Option<&PeerMeasurementReport> {
+        match &self.state {
+            PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Complete { report })) => {
+                Some(report)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn confirmed_report(&self) -> Option<&PeerMeasurementReport> {
+        self.completed_report().or(self.confirmed_partial.as_ref())
+    }
+
+    fn finish(&mut self, result: Result<SpeedMeasurement, String>) {
+        let reply = result.map(|(reply, partial)| {
+            self.confirmed_partial = if matches!(reply, PeerMeasurementReply::TimedOut) {
+                partial
+            } else {
+                None
+            };
+            reply
+        });
+        self.state = PeerSpeedTestState::Complete(reply);
+    }
+
+    pub(crate) fn matches_selection(
+        &self,
+        destination: Option<&SpeedTestDestination>,
+        network: Option<&str>,
+        duration_ms: u32,
+    ) -> bool {
+        Some(&self.destination) == destination
+            && self.network.as_deref() == network
+            && self.duration_ms == duration_ms
+    }
 }
 
 /// Bounded UI history kept through completion; a final report remains authoritative.
@@ -424,7 +466,11 @@ pub(crate) enum Action {
     GrantDesktopAccess,
     Probe(String, ProbeTarget),
     ProbeMoon(String, u64, MoonProbeRequest),
-    TestSpeed(SpeedTestDestination, PeerSpeedTestRequest),
+    TestSpeed(
+        SpeedTestDestination,
+        PeerSpeedTestRequest,
+        watch::Receiver<()>,
+    ),
     CheckSpeedSupport {
         node: String,
         targets: Vec<SpeedSupportTarget>,
@@ -600,12 +646,13 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                         published.clone(),
                     );
                 }
-                if let Action::TestSpeed(ref destination, ref options) = action {
+                if let Action::TestSpeed(ref destination, ref options, ref cancellation) = action {
                     start_speed_test(
                         state.clone(),
                         service,
                         destination.clone(),
                         options.clone(),
+                        cancellation.clone(),
                         published.clone(),
                     );
                 }
@@ -856,6 +903,7 @@ fn start_speed_test(
     service: Option<ServiceStatus>,
     target: SpeedTestDestination,
     options: PeerSpeedTestRequest,
+    cancellation: watch::Receiver<()>,
     published: watch::Sender<Arc<View>>,
 ) {
     static NEXT_SPEED_RUN: AtomicU64 = AtomicU64::new(0);
@@ -876,6 +924,7 @@ fn start_speed_test(
             state: PeerSpeedTestState::Running,
             duration_ms: options.duration_ms.unwrap_or(2_000),
             trace: SpeedTrace::default(),
+            confirmed_partial: None,
         });
         true
     }) {
@@ -891,54 +940,68 @@ fn start_speed_test(
                 .build()
                 .map_err(|error| error.to_string())
                 .and_then(|runtime| {
-                    runtime
-                        .block_on(async {
-                            let client = connect(&state, service)?;
-                            let on_progress = |sample| {
-                                update_speed_run(&response, id, |run| run.trace.absorb(sample));
-                            };
-                            match &destination {
-                                SpeedTestDestination::Peer(peer) => {
-                                    client
-                                        .peer_measurement_with_progress(
-                                            peer,
-                                            &options,
-                                            PeerMeasurementMode::Both,
-                                            on_progress,
-                                        )
-                                        .await
-                                }
-                                SpeedTestDestination::Moon {
-                                    world,
-                                    root,
-                                    endpoint,
-                                } => {
-                                    client
-                                        .moon_measurement_with_progress(
-                                            world,
-                                            &MoonSpeedTestRequest {
-                                                root: root.clone(),
-                                                endpoint: endpoint.clone(),
-                                                address: None,
-                                                options,
-                                            },
-                                            PeerMeasurementMode::Both,
-                                            on_progress,
-                                        )
-                                        .await
-                                }
+                    runtime.block_on(measurement_until_dismissed(cancellation, async {
+                        let client = connect(&state, service)?;
+                        let on_progress = |sample| {
+                            update_speed_run(&response, id, |run| run.trace.absorb(sample));
+                        };
+                        match &destination {
+                            SpeedTestDestination::Peer(peer) => {
+                                client
+                                    .peer_measurement_with_partial(
+                                        peer,
+                                        &options,
+                                        PeerMeasurementMode::Both,
+                                        on_progress,
+                                    )
+                                    .await
                             }
-                        })
-                        .map_err(|error| error.to_string())
+                            SpeedTestDestination::Moon {
+                                world,
+                                root,
+                                endpoint,
+                            } => {
+                                client
+                                    .moon_measurement_with_partial(
+                                        world,
+                                        &MoonSpeedTestRequest {
+                                            root: root.clone(),
+                                            endpoint: endpoint.clone(),
+                                            address: None,
+                                            options,
+                                        },
+                                        PeerMeasurementMode::Both,
+                                        on_progress,
+                                    )
+                                    .await
+                            }
+                        }
+                    }))
                 });
             update_speed_run(&response, id, |run| {
-                run.state = PeerSpeedTestState::Complete(result);
+                run.finish(result);
             });
         });
     if let Err(error) = worker {
         update_speed_run(&published, id, |run| {
             run.state = PeerSpeedTestState::Complete(Err(error.to_string()));
         });
+    }
+}
+
+async fn measurement_until_dismissed(
+    mut dismissal: watch::Receiver<()>,
+    measure: impl Future<Output = Result<SpeedMeasurement, Box<dyn Error>>>,
+) -> Result<SpeedMeasurement, String> {
+    tokio::select! {
+        biased;
+        // Each popup owns its own sender; dropping it cancels only this popup's request.
+        _ = dismissal.changed() => Ok((PeerMeasurementReply::Cancelled, None)),
+        result = measure => match result {
+            Err(error) if error.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::TimedOut) =>
+                Ok((PeerMeasurementReply::TimedOut, None)),
+            result => result.map_err(|error| error.to_string()),
+        }
     }
 }
 
@@ -1677,7 +1740,94 @@ mod tests {
 
 #[cfg(test)]
 mod live_desktop_tests {
+    #[test]
+    fn a_completed_run_only_matches_its_selected_duration_path_and_network() {
+        let destination = super::SpeedTestDestination::Peer("peer".into());
+        let run = super::SpeedTestRun {
+            id: 1,
+            destination: destination.clone(),
+            network: Some("network".into()),
+            state: super::PeerSpeedTestState::Complete(Ok(super::PeerMeasurementReply::TimedOut)),
+            duration_ms: 2_000,
+            trace: super::SpeedTrace::default(),
+            confirmed_partial: None,
+        };
+        assert!(run.matches_selection(Some(&destination), Some("network"), 2_000));
+        assert!(!run.matches_selection(Some(&destination), Some("network"), 5_000));
+        assert!(!run.matches_selection(Some(&destination), Some("network"), 10_000));
+        assert!(!run.matches_selection(Some(&destination), None, 2_000));
+        assert!(!run.matches_selection(None, Some("network"), 2_000));
+    }
+
+    #[tokio::test]
+    async fn popup_dismissal_is_scoped_and_typed_deadline_is_localizable() {
+        let (first, first_request) = tokio::sync::watch::channel(());
+        let (_second, second_request) = tokio::sync::watch::channel(());
+        drop(first);
+        let cancelled =
+            super::measurement_until_dismissed(first_request, std::future::pending()).await;
+        assert!(matches!(
+            cancelled,
+            Ok((super::PeerMeasurementReply::Cancelled, None))
+        ));
+        let timed_out = super::measurement_until_dismissed(second_request, async {
+            Err(Box::<dyn std::error::Error>::from(std::io::Error::from(
+                std::io::ErrorKind::TimedOut,
+            )))
+        })
+        .await;
+        assert!(matches!(
+            timed_out,
+            Ok((super::PeerMeasurementReply::TimedOut, None))
+        ));
+    }
+
     use super::*;
+
+    #[test]
+    fn timeout_preserves_confirmed_transfer_without_publishing_a_complete_report() {
+        use rusttier_management_client::peer_speed_test::PeerSpeedTestTransfer;
+        let mut run = SpeedTestRun {
+            id: 8,
+            destination: SpeedTestDestination::Peer("peer".into()),
+            network: None,
+            state: PeerSpeedTestState::Running,
+            duration_ms: 2_000,
+            trace: SpeedTrace::default(),
+            confirmed_partial: None,
+        };
+        let report = PeerMeasurementReport {
+            peer_id: "peer".into(),
+            network_id: "network".into(),
+            rtt_ms: 90.,
+            jitter_ms: Some(3.),
+            upload: None,
+            download: Some(PeerSpeedTestTransfer {
+                bytes_received: 0,
+                bytes_sent: 42,
+                duration_ms: 2_000.,
+                bits_per_second: 0.,
+            }),
+            moon_endpoint: None,
+        };
+        run.finish(Ok((PeerMeasurementReply::TimedOut, Some(report.clone()))));
+        assert!(matches!(
+            run.state,
+            PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::TimedOut))
+        ));
+        assert_eq!(run.confirmed_report(), Some(&report));
+        assert!(run.completed_report().is_none());
+        run.finish(Ok((PeerMeasurementReply::Cancelled, Some(report.clone()))));
+        assert!(run.confirmed_report().is_none());
+        run.finish(Ok((
+            PeerMeasurementReply::Complete {
+                report: Box::new(report.clone()),
+            },
+            None,
+        )));
+        assert_eq!(run.confirmed_report(), Some(&report));
+        assert_eq!(run.completed_report(), Some(&report));
+    }
 
     fn network(id: &str, enabled: bool) -> Network {
         Network {
@@ -1763,6 +1913,7 @@ mod live_desktop_tests {
                 state: PeerSpeedTestState::Running,
                 duration_ms: 2_000,
                 trace: SpeedTrace::default(),
+                confirmed_partial: None,
             }),
             ..View::default()
         }));
