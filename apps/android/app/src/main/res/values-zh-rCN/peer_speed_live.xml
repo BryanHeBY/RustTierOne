@@ -14,7 +14,7 @@
     <string name="peer_speed_finished_phase">末次有流量样本</string>
     <string name="peer_speed_local_sent">本机发出</string>
     <string name="peer_speed_local_received">本机实收</string>
-    <string name="peer_speed_recent_sample">末次非零：%1$.2f</string>
+    <string name="peer_speed_recent_sample">末次非零：%1$s</string>
     <string name="peer_speed_complete">测速完成</string>
     <string name="peer_speed_metric_latency">延迟</string>
     <string name="peer_speed_metric_jitter">抖动</string>

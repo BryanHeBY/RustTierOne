@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use rusttier::{
     MoonEndpoint, MoonSpeedTestTarget, MoonTcpStreams, MoonTransport, NodeHandle,
-    PeerMeasurementMode, PeerMeasurementResult, PeerSpeedTestError, PeerSpeedTestOptions,
-    PeerSpeedTestPhase, PeerSpeedTestProgress, PeerSpeedTestSupport,
+    PeerMeasurementMode, PeerMeasurementObserver, PeerMeasurementResult, PeerSpeedTestError,
+    PeerSpeedTestOptions, PeerSpeedTestPhase, PeerSpeedTestProgress, PeerSpeedTestSupport,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -65,7 +65,7 @@ async fn measure_moon(
     binding: i64,
     request: &MoonRequest,
     (root, network_id, options): (u64, u64, PeerSpeedTestOptions),
-    progress: Option<mpsc::Sender<PeerSpeedTestProgress>>,
+    observer: PeerMeasurementObserver,
 ) -> Result<(PeerMeasurementResult, Option<SocketAddr>), PeerSpeedTestError> {
     let invalid = |_| PeerSpeedTestError::InvalidOptions;
     let world = hex_id(&request.world, 16).map_err(invalid)?;
@@ -134,24 +134,24 @@ async fn measure_moon(
     };
     let result = if let Some(tcp) = tcp {
         streams
-            .measurement_moon_path(
+            .measurement_moon_path_with_observer(
                 node,
                 target,
                 Some(tcp),
                 options,
                 PeerMeasurementMode::Both,
-                progress,
+                observer,
             )
             .await?
     } else {
         let path = rusttier::ResolvedMoonEndpoint::udp_on_socket(world, root, address, binding)
             .ok_or(PeerSpeedTestError::Unavailable)?;
-        node.moon_measurement_with_progress(
+        node.moon_measurement_with_observer(
             path,
             network_id,
             options,
             PeerMeasurementMode::Both,
-            progress,
+            observer,
         )
         .await?
     };
@@ -241,6 +241,27 @@ fn encode_measurement(
     })
 }
 
+fn encode_failure(token: &str, error: &str, confirmed: Option<&PeerMeasurementResult>) -> Value {
+    let mut report = json!({"token": token, "error": error});
+    // Only the same request's confirmed throughput may survive a later timeout. A path,
+    // authorization or cancellation error must not carry old measurements across that boundary.
+    let Some(confirmed) = confirmed.filter(|confirmed| {
+        error == "timeout" && (confirmed.download.is_some() || confirmed.upload.is_some())
+    }) else {
+        return report;
+    };
+    if let Some(download) = confirmed.download {
+        report["confirmedDownloadMbps"] = json!(download.bits_per_second() / 1_000_000.0);
+    }
+    if let Some(upload) = confirmed.upload {
+        report["confirmedUploadMbps"] = json!(upload.bits_per_second() / 1_000_000.0);
+    }
+    if let Some(jitter) = confirmed.jitter {
+        report["confirmedJitterMs"] = json!(jitter.as_secs_f64() * 1000.0);
+    }
+    report
+}
+
 fn encode_progress(token: &str, progress: PeerSpeedTestProgress) -> Value {
     let phase = match progress.phase {
         PeerSpeedTestPhase::Latency => "latency",
@@ -271,20 +292,25 @@ pub(super) async fn run(
         if let Ok(request) = request {
             let binding = bindings.borrow_and_update().id();
             let (progress, mut samples) = mpsc::channel(16);
+            let (confirmed, retained) = watch::channel(None);
+            let observer = PeerMeasurementObserver {
+                progress: Some(progress),
+                confirmed: Some(confirmed),
+            };
             let measure = async {
                 let options = request.parse().map_err(error_code)?;
                 if let Some(moon) = &request.moon {
-                    measure_moon(host, node, streams, binding, moon, options, Some(progress))
+                    measure_moon(host, node, streams, binding, moon, options, observer)
                         .await
                         .map_err(error_code)
                 } else {
                     let (peer, network, options) = options;
-                    node.peer_measurement_with_progress(
+                    node.peer_measurement_with_observer(
                         peer,
                         network,
                         options,
                         PeerMeasurementMode::Both,
-                        Some(progress),
+                        observer,
                     )
                     .await
                     .map(|report| (report, None))
@@ -310,7 +336,7 @@ pub(super) async fn run(
             };
             let encoded = match result {
                 Ok((report, address)) => encode_measurement(&request.token, report, address),
-                Err(error) => json!({"token": request.token, "error": error}),
+                Err(error) => encode_failure(&request.token, error, retained.borrow().as_ref()),
             };
             let _ = host.publish_peer_speed(&encoded.to_string());
         }
@@ -393,6 +419,50 @@ mod tests {
         assert_eq!(value["loadedLatencyMs"].as_f64(), Some(0.83));
         assert!(value.get("uploadMbps").is_none());
         assert!(value.get("limitMbps").is_none());
+    }
+
+    #[test]
+    fn only_timeout_can_retain_completed_authenticated_directions() {
+        let download = PeerSpeedTestDirection {
+            bytes_sent: 198_750,
+            bytes_received: 198_750,
+            duration: Duration::from_secs(1),
+        };
+        let mut confirmed = PeerMeasurementResult {
+            peer_id: 1,
+            network_id: 2,
+            rtt: Duration::from_millis(15),
+            jitter: Some(Duration::from_micros(4200)),
+            upload: None,
+            download: Some(download),
+        };
+        let timeout = encode_failure("test", "timeout", Some(&confirmed));
+        assert_eq!(timeout["error"], "timeout");
+        assert_eq!(timeout["confirmedDownloadMbps"].as_f64(), Some(1.59));
+        assert_eq!(timeout["confirmedJitterMs"].as_f64(), Some(4.2));
+        assert!(timeout.get("confirmedUploadMbps").is_none());
+        assert!(timeout.get("downloadMbps").is_none());
+        let success = encode_measurement("test", confirmed, None);
+        assert!(success.get("confirmedDownloadMbps").is_none());
+        assert_eq!(success["downloadMbps"].as_f64(), Some(1.59));
+        for error in [
+            "unauthorized",
+            "network-changed",
+            "unavailable",
+            "cancelled",
+        ] {
+            assert_eq!(
+                encode_failure("test", error, Some(&confirmed)),
+                json!({"token": "test", "error": error})
+            );
+        }
+        let fallback = json!({"token": "test", "error": "timeout"});
+        assert_eq!(encode_failure("test", "timeout", None), fallback);
+        confirmed.download = None;
+        assert_eq!(
+            encode_failure("test", "timeout", Some(&confirmed)),
+            fallback
+        );
     }
 
     #[test]

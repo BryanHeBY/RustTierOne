@@ -54,6 +54,38 @@ class LiveSpeedPanelTest {
     }
 
     @Test
+    fun gaugeFreezesAtTransferWindowButKeepsEveryChartSample() {
+        val active = SpeedLive().update(sample("download", 300, 3.75))
+        val withTail = active.update(sample("download", 2001, 0.0))
+        assertEquals(3.75, withTail.lastPhaseRate(SpeedPhase.Download, 2000L)!!, 0.0)
+        assertEquals(0.0, withTail.samples.last().mbps, 0.0)
+        val withLateTraffic = withTail.update(sample("download", 3750, 8.0))
+        assertEquals(3.75, withLateTraffic.lastPhaseRate(SpeedPhase.Download, 2000L)!!, 0.0)
+        assertEquals(8.0, withLateTraffic.samples.last().mbps, 0.0)
+        val realZero = active.update(sample("download", 2000, 0.0)).update(sample("download", 2001, 0.0))
+        assertEquals(0.0, realZero.lastPhaseRate(SpeedPhase.Download, 2000L)!!, 0.0)
+        val noSample = SpeedLive().update(sample("upload", 2001, 0.0))
+        assertNull(noSample.lastPhaseRate(SpeedPhase.Upload, 2000L))
+    }
+
+    @Test
+    fun timeoutRetainsOnlyConfirmedDirectionsAndNeverBecomesSuccess() {
+        val state = PeerSpeedState("sample", "mock")
+        val timeout = JSONObject().put("error", "timeout")
+            .put("confirmedDownloadMbps", 0.0).put("confirmedJitterMs", 4.2)
+        val partial = state.finish(timeout, 1L)
+        assertEquals("timeout", partial.error)
+        assertNull(partial.measurement)
+        assertEquals(0.0, partial.confirmedPartial!!.downloadMbps!!, 0.0)
+        assertNull(partial.confirmedPartial!!.uploadMbps)
+        assertEquals(4.2, partial.confirmedPartial!!.jitterMs!!, 0.0)
+        assertNull(state.finish(JSONObject().put("error", "timeout").put("confirmedJitterMs", 4.2), 1L).confirmedPartial)
+        for (error in listOf("network-changed", "unauthorized", "cancelled")) {
+            assertNull(state.finish(timeout.put("error", error), 1L).confirmedPartial)
+        }
+    }
+
+    @Test
     fun uncappedMeasurementsScaleBothGaugesToRealThroughput() {
         val download = SpeedLive().update(sample("download", 20, 452.0))
         val upload = download.update(sample("upload", 20, 31.0))
@@ -72,13 +104,15 @@ class LiveSpeedPanelTest {
         val live = mutableStateOf(SpeedLive())
         val running = mutableStateOf(false)
         val result = mutableStateOf<SpeedMeasurement?>(null)
+        val failure = mutableStateOf<JSONObject?>(null)
         val testedAt = 1_796_630_400_000L
         try {
             instrumentation.runOnMainSync {
                 activity.setContent {
                     MaterialTheme {
-                        val state = if (running.value || result.value != null) {
-                            PeerSpeedState("sample", "mock", running.value, result.value, live = live.value)
+                        val state = if (running.value || result.value != null || failure.value != null) {
+                            val snapshot = PeerSpeedState("sample", "mock", running.value, result.value, live = live.value)
+                            failure.value?.let { snapshot.finish(it, testedAt) } ?: snapshot
                         } else null
                         SpeedTestDialogContent("sample", "Test telemetry (no network)", emptyList(), null,
                             "sample", running.value, state) {}
@@ -153,8 +187,12 @@ class LiveSpeedPanelTest {
             capture("03-download")
             instrumentation.runOnMainSync {
                 live.value = live.value.update(sample("download", 1150, loaded = 22.5))
-                    .update(sample("download", 1600, 0.0))
-                    .update(sample("upload"))
+                    .update(sample("download", 2200, 0.0))
+                    .update(sample("download", 3750, 8.0))
+            }
+            bounds(text(R.string.peer_speed_mbps_value, 3.75))
+            instrumentation.runOnMainSync {
+                live.value = live.value.update(sample("upload"))
                     .update(sample("upload", 240, 15.0))
                     .update(sample("upload", 420, 32.0))
                     .update(sample("upload", 680, 39.0))
@@ -162,23 +200,51 @@ class LiveSpeedPanelTest {
             }
             bounds(text(R.string.peer_speed_mbps_value, 47.77))
             bounds(text(R.string.peer_speed_mbps_value, 3.75))
-            assertEquals(idle, fullLayout(9))
+            assertEquals(idle, fullLayout(10))
             bounds(text(R.string.peer_speed_local_sent))
             capture("04-upload")
             instrumentation.runOnMainSync {
                 running.value = false
-                result.value = SpeedMeasurement(1.5, 1.59, 2000.0, 2000.0, 15.3, testedAt, "192.0.2.13:9993")
+                result.value = SpeedMeasurement(1.5, 1.59, 2000.0, 2000.0, 15.3, testedAt,
+                    "192.0.2.13:9993", jitterMs = 4.2)
             }
             bounds(text(R.string.peer_speed_complete_confirmed))
-            bounds(text(R.string.peer_speed_recent_sample, 47.77))
+            bounds(text(R.string.peer_speed_recent_sample, text(R.string.peer_speed_mbps_value, 47.77)))
+            bounds(text(R.string.peer_speed_ms_value, 4.2))
             bounds(text(R.string.peer_speed_mbps_value, 1.5))
             bounds("192.0.2.13:9993")
             val date = DateUtils.formatDateTime(activity, testedAt,
                 DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_YEAR)
             bounds(text(R.string.moon_tested_at, date))
             bounds(text(R.string.peer_speed_mbps_value, 1.59))
-            assertEquals(idle, fullLayout(9))
+            assertEquals(idle, fullLayout(10))
             capture("05-completed")
+            instrumentation.runOnMainSync {
+                result.value = checkNotNull(result.value).copy(downloadMbps = 0.0, uploadMbps = 0.004)
+            }
+            bounds(text(R.string.peer_speed_mbps_value, 0.0))
+            bounds("<" + text(R.string.peer_speed_mbps_value, 0.01))
+            assertEquals(idle, fullLayout(10))
+            instrumentation.runOnMainSync {
+                result.value = null
+                failure.value = JSONObject().put("error", "timeout")
+            }
+            bounds(text(R.string.peer_speed_timeout))
+            assertEquals(idle, fullLayout(10))
+            assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let { find(it, text(R.string.peer_speed_ready)) })
+            bounds(text(R.string.peer_speed_mbps_value, 3.75))
+            instrumentation.runOnMainSync {
+                failure.value = JSONObject().put("error", "timeout")
+                    .put("confirmedDownloadMbps", 1.59).put("confirmedJitterMs", 4.2)
+            }
+            bounds(text(R.string.peer_speed_mbps_value, 1.59))
+            bounds(text(R.string.peer_speed_mbps_value, 47.77))
+            bounds(text(R.string.peer_speed_ms_value, 4.2))
+            bounds(text(R.string.peer_speed_timeout))
+            assertEquals(idle, fullLayout(10))
+            assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let {
+                find(it, text(R.string.peer_speed_complete_confirmed))
+            })
         } finally {
             instrumentation.runOnMainSync { activity.finish() }
         }

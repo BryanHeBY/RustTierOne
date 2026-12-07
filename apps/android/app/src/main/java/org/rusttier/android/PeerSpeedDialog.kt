@@ -65,7 +65,7 @@ internal fun speedNetworks(peer: Peer, connection: ConnectionState): List<Connec
 internal data class SpeedMeasurement(
     val uploadMbps: Double, val downloadMbps: Double,
     val uploadDurationMs: Double, val downloadDurationMs: Double,
-    val latencyMs: Double, val testedAt: Long, val address: String?,
+    val latencyMs: Double, val testedAt: Long, val address: String?, val jitterMs: Double? = null,
 )
 
 internal data class MoonSpeedPath(val world: String, val endpoint: MoonEndpointRow, val observedAddress: String?)
@@ -114,11 +114,40 @@ internal data class SpeedLive(
     }
 }
 
+internal data class ConfirmedSpeedDirections(
+    val downloadMbps: Double?,
+    val uploadMbps: Double?,
+    val jitterMs: Double?,
+)
+
 internal data class PeerSpeedState(
     val target: String, val token: String, val running: Boolean = true,
     val measurement: SpeedMeasurement? = null, val error: String? = null,
     val live: SpeedLive = SpeedLive(),
+    val confirmedPartial: ConfirmedSpeedDirections? = null,
 )
+
+internal fun PeerSpeedState.finish(value: JSONObject, testedAt: Long): PeerSpeedState {
+    val error = value.optString("error").ifBlank { null }
+    fun nonnegative(name: String): Double? = value.optDouble(name).takeIf { it.isFinite() && it >= 0 }
+    val measurement = if (error == null) SpeedMeasurement(
+        uploadMbps = value.getDouble("uploadMbps"),
+        downloadMbps = value.getDouble("downloadMbps"),
+        uploadDurationMs = value.getDouble("uploadDurationMs"),
+        downloadDurationMs = value.getDouble("downloadDurationMs"),
+        latencyMs = value.getDouble("latencyMs"),
+        jitterMs = nonnegative("jitterMs"),
+        testedAt = testedAt,
+        address = value.optString("address").takeIf { !value.isNull("address") },
+    ) else null
+    val confirmed = if (error == "timeout") {
+        val download = nonnegative("confirmedDownloadMbps")
+        val upload = nonnegative("confirmedUploadMbps")
+        if (download != null || upload != null) ConfirmedSpeedDirections(download, upload,
+            nonnegative("confirmedJitterMs")) else null
+    } else null
+    return copy(running = false, measurement = measurement, error = error, confirmedPartial = confirmed)
+}
 
 internal object PeerSpeedTests {
     private val state = MutableStateFlow<PeerSpeedState?>(null)
@@ -158,17 +187,7 @@ internal object PeerSpeedTests {
             state.value = current.copy(live = current.live.update(value))
             return
         }
-        val error = value.optString("error").ifBlank { null }
-        val measurement = if (error == null) SpeedMeasurement(
-            uploadMbps = value.getDouble("uploadMbps"),
-            downloadMbps = value.getDouble("downloadMbps"),
-            uploadDurationMs = value.getDouble("uploadDurationMs"),
-            downloadDurationMs = value.getDouble("downloadDurationMs"),
-            latencyMs = value.getDouble("latencyMs"),
-            testedAt = System.currentTimeMillis(),
-            address = value.optString("address").takeIf { !value.isNull("address") },
-        ) else null
-        state.value = current.copy(running = false, measurement = measurement, error = error)
+        state.value = current.finish(value, System.currentTimeMillis())
     }
 }
 
@@ -213,9 +232,8 @@ internal fun SpeedTestDialogContent(
                         style = MaterialTheme.typography.labelMedium)
                     Text(stringResource(if (moon == null) R.string.peer_speed_current_path else R.string.moon_speed_exact_path),
                         color = colors.onSurfaceVariant)
-                    LiveSpeedPanel(state?.live ?: SpeedLive(), seconds, running, state?.measurement)
-                    state?.error?.let { error ->
-                        val message = when (error) {
+                    val failure = state?.error?.let { error ->
+                        when (error) {
                             "unavailable" -> R.string.peer_speed_unavailable
                             "unauthorized" -> R.string.peer_speed_no_authorization
                             "busy" -> R.string.peer_speed_busy
@@ -224,8 +242,8 @@ internal fun SpeedTestDialogContent(
                             "measurement-unconfirmed" -> R.string.peer_speed_measurement_unconfirmed
                             else -> R.string.peer_speed_failed
                         }
-                        Text(stringResource(message), color = colors.error)
                     }
+                    LiveSpeedPanel(state?.live ?: SpeedLive(), seconds, running, state?.measurement, failure, state?.confirmedPartial)
                     if (state?.measurement != null) {
                         TextButton(onClick = { PeerSpeedTests.clear(target) }) {
                             Text(stringResource(R.string.peer_speed_edit_options))
@@ -283,12 +301,15 @@ internal fun SpeedTestDialogContent(
     )
 }
 
-internal fun SpeedLive.lastPhaseRate(phase: SpeedPhase): Double? {
-    val last = samples.lastOrNull { it.phase == phase } ?: return null
-    // The transition can emit an empty final interval. Keep the last active sample in the
-    // completed-phase gauge while preserving every interval (including zero) in the chart.
-    return samples.lastOrNull { it.phase == phase && it.mbps > 0.0 }?.mbps ?: last.mbps
-}
+internal fun SpeedLive.lastPhaseRate(phase: SpeedPhase, windowMs: Long): Double? =
+    // Late traffic stays in the chart, but the live numeric gauge reports only the selected
+    // transfer window; a real zero measured at its deadline is still a valid gauge sample.
+    samples.lastOrNull { it.phase == phase && it.elapsedMs <= windowMs }?.mbps
+
+@Composable
+private fun speedRateText(mbps: Double): String =
+    if (mbps > 0.0 && mbps < 0.01) "<" + stringResource(R.string.peer_speed_mbps_value, 0.01)
+    else stringResource(R.string.peer_speed_mbps_value, mbps)
 
 @Composable
 internal fun LiveSpeedPanel(
@@ -296,16 +317,20 @@ internal fun LiveSpeedPanel(
     seconds: Int,
     running: Boolean = true,
     result: SpeedMeasurement? = null,
+    failure: Int? = null,
+    confirmedPartial: ConfirmedSpeedDirections? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val label = when {
-        result != null -> R.string.peer_speed_complete
+        failure != null -> failure
+        result != null -> R.string.peer_speed_complete_confirmed
         !running -> R.string.peer_speed_ready
         live.phase == SpeedPhase.Upload -> R.string.peer_speed_upload
         live.phase == SpeedPhase.Download -> R.string.peer_speed_download
         else -> R.string.peer_speed_phase_latency
     }
-    val peak = maxOf(live.peakMbps, result?.uploadMbps ?: 0.0, result?.downloadMbps ?: 0.0)
+    val peak = maxOf(live.peakMbps, result?.uploadMbps ?: confirmedPartial?.uploadMbps ?: 0.0,
+        result?.downloadMbps ?: confirmedPartial?.downloadMbps ?: 0.0)
     // Scale the drawings, not the traffic. Shared bands keep the two gauges comparable.
     val gaugeScale = speedGaugeScale(peak)
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
@@ -313,19 +338,21 @@ internal fun LiveSpeedPanel(
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
             SpeedMetric(stringResource(R.string.peer_speed_metric_latency), result?.latencyMs ?: live.latencyMs,
                 Modifier.weight(1f))
-            SpeedMetric(stringResource(R.string.peer_speed_metric_jitter), live.jitterMs, Modifier.weight(1f))
+            val jitterMs = if (result != null) result.jitterMs else confirmedPartial?.jitterMs ?: live.jitterMs
+            SpeedMetric(stringResource(R.string.peer_speed_metric_jitter), jitterMs, Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
             for (phase in listOf(SpeedPhase.Download, SpeedPhase.Upload)) {
                 val upload = phase == SpeedPhase.Upload
-                val finalRate = if (upload) result?.uploadMbps else result?.downloadMbps
+                val confirmedRate = if (upload) confirmedPartial?.uploadMbps else confirmedPartial?.downloadMbps
+                val finalRate = (if (upload) result?.uploadMbps else result?.downloadMbps) ?: confirmedRate
                 val active = running && live.phase == phase
-                val done = result != null || (running && live.transferOrder.size == 2 &&
+                val done = finalRate != null || (running && live.transferOrder.size == 2 &&
                     live.transferOrder.first() == phase)
-                val lastRate = live.lastPhaseRate(phase)
+                val lastRate = live.lastPhaseRate(phase, seconds.coerceAtLeast(1) * 1000L)
                 SpeedGauge(
                     stringResource(if (upload) R.string.peer_speed_upload else R.string.peer_speed_download),
-                    finalRate ?: (if (active) live.mbps else lastRate),
+                    finalRate ?: lastRate,
                     gaugeScale,
                     when {
                         done -> 1f
@@ -334,15 +361,16 @@ internal fun LiveSpeedPanel(
                     },
                     if (upload) colors.onSurfaceVariant else colors.primary,
                     Modifier.weight(1f),
-                    if (result != null) lastRate?.takeIf { it > 0 } else null, done && result == null,
-                    if (active && live.mbps != null) {
+                    if (result != null) lastRate?.takeIf { it > 0 } else null, done && finalRate == null,
+                    if (active && lastRate != null) {
                         if (upload) R.string.peer_speed_local_sent else R.string.peer_speed_local_received
                     } else null,
                 )
             }
         }
-        Text(stringResource(if (result != null) R.string.peer_speed_complete_confirmed else label), maxLines = 1, overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        Text(stringResource(label), Modifier.fillMaxWidth(), minLines = 2, maxLines = 2,
+            textAlign = TextAlign.Center, overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodySmall, color = if (failure != null) colors.error else colors.onSurfaceVariant)
         SpeedHistory(live, seconds, gaugeScale)
     }
 }
@@ -435,7 +463,7 @@ private fun SpeedGauge(
                         Offset(inset, inset), area, style = stroke)
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(mbps?.let { stringResource(R.string.peer_speed_mbps_value, it) } ?: "—",
+                    Text(mbps?.let { speedRateText(it) } ?: "—",
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.headlineMedium.copy(
                             fontWeight = FontWeight.Normal, fontFeatureSettings = "tnum"))
@@ -445,7 +473,7 @@ private fun SpeedGauge(
         }
         val detail = when {
             localSampleLabel != null -> stringResource(localSampleLabel)
-            liveRate != null -> stringResource(R.string.peer_speed_recent_sample, liveRate)
+            liveRate != null -> stringResource(R.string.peer_speed_recent_sample, speedRateText(liveRate))
             finishedPhase && mbps != null && mbps > 0 -> stringResource(R.string.peer_speed_finished_phase)
             else -> " "
         }
