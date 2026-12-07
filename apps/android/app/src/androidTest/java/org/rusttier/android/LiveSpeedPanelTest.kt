@@ -287,13 +287,21 @@ class LiveSpeedPanelTest {
             bounds(text(R.string.peer_speed_upload_timeout))
             assertEquals(idle, fullLayout(10))
             assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let { find(it, text(R.string.peer_speed_ready)) })
-            bounds(text(R.string.peer_speed_mbps_value, 3.75))
+            // Timeout keeps the chart/layout but never promotes live samples to results.
+            assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let {
+                find(it, text(R.string.peer_speed_mbps_value, 3.75))
+            })
+            assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let {
+                find(it, text(R.string.peer_speed_mbps_value, 47.77))
+            })
             instrumentation.runOnMainSync {
                 failure.value = JSONObject().put("error", "timeout")
                     .put("confirmedDownloadMbps", 1.59).put("confirmedJitterMs", 4.2)
             }
             bounds(text(R.string.peer_speed_mbps_value, 1.59))
-            bounds(text(R.string.peer_speed_mbps_value, 47.77))
+            assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let {
+                find(it, text(R.string.peer_speed_mbps_value, 47.77))
+            })
             bounds(text(R.string.peer_speed_ms_value, 4.2))
             bounds(text(R.string.peer_speed_upload_timeout))
             assertEquals(idle, fullLayout(10))
