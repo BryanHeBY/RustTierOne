@@ -109,6 +109,8 @@ pub(super) struct ReceiveTrain {
     highest: Option<u32>,
     unpaced: bool,
     pub(super) unique: u32,
+    pub(super) report_logged: bool,
+    pub(super) report_accept_logged: bool,
     started: Instant,
     finished: Option<(TrainReport, Instant)>,
 }
@@ -127,6 +129,8 @@ impl ReceiveTrain {
             highest: None,
             unpaced: options.is_unpaced(),
             unique: 0,
+            report_logged: false,
+            report_accept_logged: false,
             started: now,
             finished: None,
         }

@@ -46,6 +46,8 @@ mod peer_display_names;
 #[cfg(feature = "peer-speed-test")]
 mod peer_speed_test;
 mod runtime;
+#[cfg(any(feature = "moon-endpoints", feature = "peer-speed-test"))]
+mod speed_trace;
 mod state;
 mod transport;
 

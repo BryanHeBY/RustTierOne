@@ -315,12 +315,19 @@ async fn attach(
     let (reader, writer) = stream.into_split();
     tokio::spawn(async move {
         let _permit = permit;
-        tokio::select! {
+        let (reason, error) = tokio::select! {
             biased;
-            _ = stopped => {},
-            _ = read_frames(reader, &shared.incoming, socket, remote) => {},
-            _ = write_frames(writer, packets) => {},
-        }
+            _ = stopped => ("requested", None),
+            result = read_frames(reader, &shared.incoming, socket, remote) => {
+                ("read", result.err().map(|err| err.kind()))
+            }
+            result = write_frames(writer, packets) => {
+                ("write", result.err().map(|err| err.kind()))
+            }
+        };
+        crate::speed_trace::emit(format_args!(
+            "event=tcp-stream-closed socket={socket} source={reason} error={error:?}"
+        ));
         if shared
             .connections
             .write()

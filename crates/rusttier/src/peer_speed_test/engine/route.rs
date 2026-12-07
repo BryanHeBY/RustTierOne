@@ -16,6 +16,30 @@ pub(crate) enum Route {
 }
 
 impl Route {
+    pub(super) fn trace_route(self) -> (&'static str, Option<i64>) {
+        match self {
+            Self::Peer => ("overlay", None),
+            #[cfg(feature = "moon-endpoints")]
+            Self::Moon { endpoint, socket } => (
+                if endpoint.stream_socket().is_some() {
+                    "moon-tcp"
+                } else {
+                    "moon-udp"
+                },
+                socket,
+            ),
+            #[cfg(feature = "moon-endpoints")]
+            Self::DirectReply(path) => (
+                if path.socket >= crate::moon_tcp::FIRST_STREAM_SOCKET {
+                    "moon-tcp"
+                } else {
+                    "moon-udp"
+                },
+                Some(path.socket),
+            ),
+        }
+    }
+
     #[cfg(feature = "moon-endpoints")]
     pub(super) fn moon(endpoint: ResolvedMoonEndpoint) -> Self {
         Self::Moon {

@@ -873,11 +873,44 @@ impl Session {
     }
 
     fn send(&self, link: &mut impl Link, message: Message) -> Result<bool, RuntimeError> {
-        link.send(
+        let result = link.send(
             self.peer,
             self.route,
             &message.encode(self.key, &self.pattern),
-        )
+        );
+        if crate::speed_trace::enabled() {
+            let control = match message {
+                Message::StartDownload => Some(("start-download", None)),
+                Message::DownloadDone(report) => Some(("download-done", Some(report.sent))),
+                Message::UploadDone(report) => Some(("upload-done", Some(report.sent))),
+                Message::Complete => Some(("complete", None)),
+                _ => None,
+            };
+            if let Some((kind, sent_packets)) = control {
+                let queue = match result {
+                    Ok(true) => "accepted",
+                    Ok(false) => "backpressured",
+                    Err(_) => "error",
+                };
+                self.log_trace(format_args!(
+                    "event=control-queue kind={kind} queue={queue} sent_packets={sent_packets:?}",
+                ));
+            }
+        }
+        result
+    }
+
+    fn log_trace(&self, event: std::fmt::Arguments<'_>) {
+        let (transport, socket) = self.route.trace_route();
+        crate::speed_trace::emit(format_args!(
+            "role={} transport={transport} socket={socket:?} operation={:?} {event}",
+            if self.reply.is_some() {
+                "initiator"
+            } else {
+                "responder"
+            },
+            self.operation
+        ));
     }
 
     fn cancel(&self, link: &mut impl Link) {
@@ -895,6 +928,23 @@ impl Session {
             };
             if let Some(phase) = phase {
                 progress.sample(phase, 0, self.rtt, now);
+            }
+        }
+        if crate::speed_trace::enabled() {
+            let phase = match stage {
+                Stage::ReceiveDownload(_) => Some("receive-download"),
+                Stage::SendDownload(_) => Some("send-download"),
+                Stage::ReceiveUpload(_) => Some("receive-upload"),
+                Stage::SendUpload(_) => Some("send-upload"),
+                Stage::SendComplete { .. } => Some("queue-complete"),
+                _ => None,
+            };
+            if let Some(phase) = phase {
+                self.log_trace(format_args!(
+                    "event=phase phase={phase} deadline_ms={} elapsed_ms={}",
+                    timeout.as_millis(),
+                    now.saturating_duration_since(self.opened).as_millis(),
+                ));
             }
         }
         self.stage = stage;
@@ -1004,6 +1054,7 @@ impl Session {
             self.options.duration() + HANDSHAKE
         };
         let challenge_accepted = self.accepts_challenge(message);
+        let mut report_decision = None;
         match (&mut self.stage, message) {
             (
                 Stage::Opening,
@@ -1101,8 +1152,18 @@ impl Session {
             }
             (Stage::ReceiveUpload(train), Message::UploadDone(report))
             | (Stage::ReceiveDownload(train), Message::DownloadDone(report)) => {
+                let first = crate::speed_trace::enabled() && !train.report_logged;
                 train.finish(report, self.options, now);
-                if train.settle_deadline().is_some() {
+                let accepted = train.settle_deadline().is_some();
+                if first
+                    || (accepted && !train.report_accept_logged && crate::speed_trace::enabled())
+                {
+                    train.report_logged = true;
+                    train.report_accept_logged |= accepted;
+                    report_decision =
+                        Some((report.sent, report.duration(), train.unique, accepted));
+                }
+                if accepted {
                     self.retry = None;
                 }
             }
@@ -1173,6 +1234,13 @@ impl Session {
                 return Ok(Outcome::RemoteCompleted);
             }
             _ => {}
+        }
+        if let Some((sent_packets, sender_window, received_packets, accepted)) = report_decision {
+            self.log_trace(format_args!(
+                "event=report-received sent_packets={sent_packets} received_packets={received_packets} sender_window_ms={} accepted={accepted} elapsed_ms={}",
+                sender_window.as_millis(),
+                now.saturating_duration_since(self.opened).as_millis(),
+            ));
         }
         Ok(Outcome::Active)
     }
@@ -1298,6 +1366,21 @@ impl Session {
         // Once accepted, settlement is bounded by the report's immutable
         // deadline; the next tick can finish it even if the executor ran late.
         if now >= self.expiry && self.settle_deadline().is_none() {
+            if crate::speed_trace::enabled() {
+                let (phase, received_packets) = match &self.stage {
+                    Stage::ReceiveDownload(train) => ("receive-download", Some(train.unique)),
+                    Stage::ReceiveUpload(train) => ("receive-upload", Some(train.unique)),
+                    Stage::SendComplete { .. } => ("queue-complete", None),
+                    Stage::WaitComplete | Stage::WaitReverseComplete => ("wait-complete", None),
+                    Stage::Opening | Stage::Confirming => ("handshake", None),
+                    _ => ("other", None),
+                };
+                self.log_trace(format_args!(
+                    "event=deadline phase={phase} received_packets={received_packets:?} elapsed_ms={} direction_duration_ms={}",
+                    now.saturating_duration_since(self.opened).as_millis(),
+                    self.options.duration_ms,
+                ));
+            }
             return Err(
                 if self.operation.is_some()
                     && matches!(self.stage, Stage::Opening | Stage::Confirming)
