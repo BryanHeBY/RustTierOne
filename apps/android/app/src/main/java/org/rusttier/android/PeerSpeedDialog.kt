@@ -7,12 +7,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -45,6 +43,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
@@ -181,6 +180,17 @@ internal fun SpeedTestDialog(
     val target = moon?.let { "${it.world}/$peerId/${it.endpoint.url}" } ?: peerId
     val results by PeerSpeedTests.view.collectAsState()
     val state = results?.takeIf { it.target == target }
+    SpeedTestDialogContent(peerId, peerName, networks, moon, target, results?.running == true, state, dismiss)
+    DisposableEffect(target) {
+        onDispose { PeerSpeedTests.clear(target) }
+    }
+}
+
+@Composable
+internal fun SpeedTestDialogContent(
+    peerId: String, peerName: String?, networks: List<ConnectionState>, moon: MoonSpeedPath?,
+    target: String, anyRunning: Boolean, state: PeerSpeedState?, dismiss: () -> Unit,
+) {
     val running = state?.running == true
     val colors = MaterialTheme.colorScheme
     val defaultNetwork = networks.firstOrNull { entry ->
@@ -191,79 +201,93 @@ internal fun SpeedTestDialog(
     val selected = networks.firstOrNull { it.profileId == network } ?: defaultNetwork
     val supportTarget = selected?.profileId?.let { SpeedSupportTarget(peerId, it) }
     val support = observeSpeedSupport(supportTarget.takeUnless { running })
-    DisposableEffect(target) {
-        onDispose { PeerSpeedTests.clear(target) }
-    }
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text(stringResource(R.string.peer_speed_test)) },
         text = {
-            Column(Modifier.heightIn(max = 450.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(moon?.endpoint?.url ?: peerName ?: peerId, style = MaterialTheme.typography.titleSmall)
-                if (peerName != null || moon != null) Text(peerId, fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.labelMedium)
-                Text(stringResource(if (moon == null) R.string.peer_speed_current_path else R.string.moon_speed_exact_path),
-                    color = colors.onSurfaceVariant)
-                LiveSpeedPanel(state?.live ?: SpeedLive(), seconds, running, state?.measurement)
-                if (!running && state?.measurement == null) {
-                    Text(stringResource(R.string.peer_speed_network), style = MaterialTheme.typography.labelLarge)
-                    networks.forEach { entry ->
-                        Row(Modifier.fillMaxWidth().clickable(enabled = !running) { network = entry.profileId },
-                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            RadioButton(selected = entry.profileId == selected?.profileId, onClick = null, enabled = !running)
-                            Column(Modifier.weight(1f)) {
-                                entry.networkName?.takeIf(String::isNotBlank)?.let { Text(it) }
-                                Text(entry.profileId.orEmpty(), fontFamily = FontFamily.Monospace,
-                                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            Column(Modifier.fillMaxWidth().height(496.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(moon?.endpoint?.url ?: peerName ?: peerId, style = MaterialTheme.typography.titleSmall)
+                    if (peerName != null || moon != null) Text(peerId, fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelMedium)
+                    Text(stringResource(if (moon == null) R.string.peer_speed_current_path else R.string.moon_speed_exact_path),
+                        color = colors.onSurfaceVariant)
+                    LiveSpeedPanel(state?.live ?: SpeedLive(), seconds, running, state?.measurement)
+                    state?.error?.let { error ->
+                        val message = when (error) {
+                            "unavailable" -> R.string.peer_speed_unavailable
+                            "unauthorized" -> R.string.peer_speed_no_authorization
+                            "busy" -> R.string.peer_speed_busy
+                            "timeout" -> R.string.peer_speed_timeout
+                            "network-changed" -> R.string.moon_speed_network_changed
+                            "measurement-unconfirmed" -> R.string.peer_speed_measurement_unconfirmed
+                            else -> R.string.peer_speed_failed
+                        }
+                        Text(stringResource(message), color = colors.error)
+                    }
+                    if (state?.measurement != null) {
+                        TextButton(onClick = { PeerSpeedTests.clear(target) }) {
+                            Text(stringResource(R.string.peer_speed_edit_options))
+                        }
+                    }
+                    if (!running && state?.measurement == null) {
+                        Text(stringResource(R.string.peer_speed_network), style = MaterialTheme.typography.labelLarge)
+                        networks.forEach { entry ->
+                            Row(Modifier.fillMaxWidth().clickable(enabled = !running) { network = entry.profileId },
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                RadioButton(selected = entry.profileId == selected?.profileId, onClick = null, enabled = !running)
+                                Column(Modifier.weight(1f)) {
+                                    entry.networkName?.takeIf(String::isNotBlank)?.let { Text(it) }
+                                    Text(entry.profileId.orEmpty(), fontFamily = FontFamily.Monospace,
+                                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                                }
                             }
                         }
-                    }
-                    Text(stringResource(R.string.peer_speed_duration), style = MaterialTheme.typography.labelLarge)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(2, 5, 10).forEach { duration ->
-                            FilterChip(selected = seconds == duration, onClick = { seconds = duration },
-                                enabled = !running, label = { Text(stringResource(R.string.peer_speed_seconds, duration)) })
+                        Text(stringResource(R.string.peer_speed_duration), style = MaterialTheme.typography.labelLarge)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(2, 5, 10).forEach { duration ->
+                                FilterChip(selected = seconds == duration, onClick = { seconds = duration },
+                                    enabled = !running, label = { Text(stringResource(R.string.peer_speed_seconds, duration)) })
+                            }
+                        }
+                        // The legacy shared-network check is not proof that the exact
+                        // Moon endpoint supports the independent measurement protocol.
+                        if (moon == null || support?.canAttempt(true) != true) {
+                            SpeedSupportStatus(supportTarget, support, moon != null)
                         }
                     }
-                    // The legacy shared-network check is not proof that the exact
-                    // Moon endpoint supports the independent measurement protocol.
-                    if (moon == null || support?.canAttempt(true) != true) {
-                        SpeedSupportStatus(supportTarget, support, moon != null)
-                    }
                 }
-                state?.error?.let { error ->
-                    val message = when (error) {
-                        "unavailable" -> R.string.peer_speed_unavailable
-                        "unauthorized" -> R.string.peer_speed_no_authorization
-                        "busy" -> R.string.peer_speed_busy
-                        "timeout" -> R.string.peer_speed_timeout
-                        "network-changed" -> R.string.moon_speed_network_changed
-                        "measurement-unconfirmed" -> R.string.peer_speed_measurement_unconfirmed
-                        else -> R.string.peer_speed_failed
-                    }
-                    Text(stringResource(message), color = colors.error)
-                }
-                state?.measurement?.let { measurement ->
-                    measurement.address?.let { Text(it, fontFamily = FontFamily.Monospace) }
-                    val time = DateUtils.formatDateTime(LocalContext.current, measurement.testedAt,
+                // Reserve the same footer in every phase; result metadata never lives below the scroll viewport.
+                val measurement = state?.measurement
+                val testedAt = measurement?.let {
+                    DateUtils.formatDateTime(LocalContext.current, it.testedAt,
                         DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_YEAR)
-                    Text(stringResource(R.string.moon_tested_at, time), color = colors.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = { PeerSpeedTests.clear(target) }) {
-                        Text(stringResource(R.string.peer_speed_edit_options))
-                    }
+                }
+                Column(Modifier.fillMaxWidth()) {
+                    Text(measurement?.address ?: " ", fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(testedAt?.let { stringResource(R.string.moon_tested_at, it) } ?: " ",
+                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         },
         confirmButton = {
             Button(onClick = { selected?.profileId?.let { PeerSpeedTests.start(target, peerId, it, seconds, moon) } },
-                enabled = support?.canAttempt(moon != null) == true && results?.running != true) {
+                enabled = support?.canAttempt(moon != null) == true && !anyRunning) {
                 Text(stringResource(R.string.moon_speed_start))
             }
         },
         dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(android.R.string.cancel)) } },
     )
+}
+
+internal fun SpeedLive.lastPhaseRate(phase: SpeedPhase): Double? {
+    val last = samples.lastOrNull { it.phase == phase } ?: return null
+    // The transition can emit an empty final interval. Keep the last active sample in the
+    // completed-phase gauge while preserving every interval (including zero) in the chart.
+    return samples.lastOrNull { it.phase == phase && it.mbps > 0.0 }?.mbps ?: last.mbps
 }
 
 @Composable
@@ -285,13 +309,12 @@ internal fun LiveSpeedPanel(
     // Scale the drawings, not the traffic. Shared bands keep the two gauges comparable.
     val gaugeScale = speedGaugeScale(peak)
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
             SpeedMetric(stringResource(R.string.peer_speed_metric_latency), result?.latencyMs ?: live.latencyMs,
                 Modifier.weight(1f))
             SpeedMetric(stringResource(R.string.peer_speed_metric_jitter), live.jitterMs, Modifier.weight(1f))
         }
-        Spacer(Modifier.height(6.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
             for (phase in listOf(SpeedPhase.Download, SpeedPhase.Upload)) {
                 val upload = phase == SpeedPhase.Upload
@@ -299,7 +322,7 @@ internal fun LiveSpeedPanel(
                 val active = running && live.phase == phase
                 val done = result != null || (running && live.transferOrder.size == 2 &&
                     live.transferOrder.first() == phase)
-                val lastRate = live.samples.lastOrNull { it.phase == phase }?.mbps
+                val lastRate = live.lastPhaseRate(phase)
                 SpeedGauge(
                     stringResource(if (upload) R.string.peer_speed_upload else R.string.peer_speed_download),
                     finalRate ?: (if (active) live.mbps else lastRate),
@@ -311,10 +334,14 @@ internal fun LiveSpeedPanel(
                     },
                     if (upload) colors.onSurfaceVariant else colors.primary,
                     Modifier.weight(1f),
+                    if (result != null) lastRate?.takeIf { it > 0 } else null, done && result == null,
+                    if (active && live.mbps != null) {
+                        if (upload) R.string.peer_speed_local_sent else R.string.peer_speed_local_received
+                    } else null,
                 )
             }
         }
-        Text(stringResource(label), maxLines = 1, overflow = TextOverflow.Ellipsis,
+        Text(stringResource(if (result != null) R.string.peer_speed_complete_confirmed else label), maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         SpeedHistory(live, seconds, gaugeScale)
     }
@@ -327,13 +354,13 @@ private fun SpeedMetric(label: String, ms: Double?, modifier: Modifier) {
         Text(label, style = MaterialTheme.typography.bodyLarge)
         val spoken = ms?.let { stringResource(R.string.peer_speed_ms_value, it) } ?: "—"
         // Keep the complete localized value available to TalkBack while styling the unit separately.
-        Row(Modifier.clearAndSetSemantics { contentDescription = spoken },
-            verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(Modifier.clearAndSetSemantics { contentDescription = spoken },
+            horizontalAlignment = Alignment.CenterHorizontally) {
             Text(if (ms == null) "—" else spoken.substringBeforeLast(' '),
-                Modifier.alignByBaseline(), color = lerp(colors.error, colors.onSurface, 0.22f),
+                color = lerp(colors.error, colors.onSurface, 0.22f),
                 fontSize = 32.sp, lineHeight = 40.sp, fontWeight = FontWeight.Normal,
                 style = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum"), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(spoken.substringAfterLast(' ', "ms"), Modifier.alignByBaseline(),
+            Text(spoken.substringAfterLast(' ', "ms"),
                 style = MaterialTheme.typography.bodySmall,
                 color = if (ms == null) colors.onSurface.copy(alpha = 0f) else colors.onSurface)
         }
@@ -343,21 +370,20 @@ private fun SpeedMetric(label: String, ms: Double?, modifier: Modifier) {
 @Composable
 private fun SpeedHistory(live: SpeedLive, seconds: Int, scaleMbps: Double) {
     val colors = MaterialTheme.colorScheme
+    val phaseOrder = live.transferOrder + listOf(SpeedPhase.Download, SpeedPhase.Upload).filterNot { it in live.transferOrder }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(stringResource(R.string.peer_speed_live_history), style = MaterialTheme.typography.labelLarge)
         val graphDescription = stringResource(R.string.peer_speed_graph_description, live.samples.size)
-        Canvas(Modifier.fillMaxWidth().height(64.dp).semantics { contentDescription = graphDescription }) {
+        Canvas(Modifier.fillMaxWidth().height(48.dp).semantics { contentDescription = graphDescription }) {
             val length = seconds * 1000L
-            val scaleMs = maxOf(length * 2, live.samples.maxOfOrNull {
-                it.elapsedMs + if (it.phase == live.transferOrder.getOrNull(1)) length else 0L
-            } ?: 0L)
-            for (phase in listOf(SpeedPhase.Upload, SpeedPhase.Download)) {
+            // Each transfer owns one chart half, including when a final sample exceeds its duration.
+            val halfScale = maxOf(1L, length, live.samples.maxOfOrNull { it.elapsedMs } ?: 0L)
+            for ((index, phase) in phaseOrder.withIndex()) {
                 val color = if (phase == SpeedPhase.Upload) colors.onSurfaceVariant else colors.primary
-                val start = if (phase == live.transferOrder.getOrNull(1)) length else 0L
                 var last: Offset? = null
                 for (sample in live.samples.filter { it.phase == phase }) {
                     val point = Offset(
-                        ((start + sample.elapsedMs).toDouble() / scaleMs).toFloat() * size.width,
+                        (index + sample.elapsedMs.toFloat() / halfScale) * size.width / 2,
                         (1 - sample.mbps / scaleMbps).toFloat() * (size.height - 4.dp.toPx()) + 2.dp.toPx(),
                     )
                     last?.let { drawLine(color, it, point, 2.dp.toPx(), StrokeCap.Round) }
@@ -366,11 +392,14 @@ private fun SpeedHistory(live: SpeedLive, seconds: Int, scaleMbps: Double) {
                 }
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(stringResource(R.string.peer_speed_download), color = colors.primary,
-                style = MaterialTheme.typography.labelSmall)
-            Text(stringResource(R.string.peer_speed_upload), color = colors.onSurfaceVariant,
-                style = MaterialTheme.typography.labelSmall)
+        Row(Modifier.fillMaxWidth()) {
+            for (phase in phaseOrder) {
+                val upload = phase == SpeedPhase.Upload
+                Text(stringResource(if (upload) R.string.peer_speed_upload else R.string.peer_speed_download),
+                    Modifier.weight(1f), textAlign = TextAlign.Center,
+                    color = if (upload) colors.onSurfaceVariant else colors.primary,
+                    style = MaterialTheme.typography.labelSmall)
+            }
         }
     }
 }
@@ -384,7 +413,8 @@ internal fun speedGaugeScale(peakMbps: Double): Double {
 @Composable
 private fun SpeedGauge(
     label: String, mbps: Double?, scaleMbps: Double, progress: Float,
-    tint: androidx.compose.ui.graphics.Color, modifier: Modifier,
+    tint: androidx.compose.ui.graphics.Color, modifier: Modifier, liveRate: Double?, finishedPhase: Boolean,
+    localSampleLabel: Int?,
 ) {
     val colors = MaterialTheme.colorScheme
     val progressDescription = stringResource(R.string.peer_speed_phase_progress, label)
@@ -393,7 +423,7 @@ private fun SpeedGauge(
         Text(label, style = MaterialTheme.typography.bodyLarge)
         BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 3.dp),
             contentAlignment = Alignment.Center) {
-            val diameter = maxWidth.coerceAtMost(176.dp)
+            val diameter = maxWidth.coerceAtMost(112.dp)
             Box(Modifier.size(diameter, diameter * 0.78f), contentAlignment = Alignment.Center) {
                 Canvas(Modifier.matchParentSize()) {
                     val stroke = Stroke(8.dp.toPx(), cap = StrokeCap.Butt)
@@ -413,6 +443,15 @@ private fun SpeedGauge(
                 }
             }
         }
+        val detail = when {
+            localSampleLabel != null -> stringResource(localSampleLabel)
+            liveRate != null -> stringResource(R.string.peer_speed_recent_sample, liveRate)
+            finishedPhase && mbps != null && mbps > 0 -> stringResource(R.string.peer_speed_finished_phase)
+            else -> " "
+        }
+        Text(detail,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
         Canvas(Modifier.size(width = 72.dp, height = 6.dp).semantics {
             contentDescription = progressDescription
             progressBarRangeInfo = ProgressBarRangeInfo(progress, 0f..1f)

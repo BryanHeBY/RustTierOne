@@ -2,8 +2,11 @@
 package org.rusttier.android
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Rect
+import java.io.File
 import android.os.SystemClock
+import android.text.format.DateUtils
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
@@ -69,9 +72,18 @@ class LiveSpeedPanelTest {
         val live = mutableStateOf(SpeedLive())
         val running = mutableStateOf(false)
         val result = mutableStateOf<SpeedMeasurement?>(null)
+        val testedAt = 1_796_630_400_000L
         try {
             instrumentation.runOnMainSync {
-                activity.setContent { MaterialTheme { LiveSpeedPanel(live.value, 2, running.value, result.value) } }
+                activity.setContent {
+                    MaterialTheme {
+                        val state = if (running.value || result.value != null) {
+                            PeerSpeedState("sample", "mock", running.value, result.value, live = live.value)
+                        } else null
+                        SpeedTestDialogContent("sample", "Test telemetry (no network)", emptyList(), null,
+                            "sample", running.value, state) {}
+                    }
+                }
             }
             fun bounds(expected: String): Rect {
                 val deadline = SystemClock.elapsedRealtime() + 5_000
@@ -91,7 +103,28 @@ class LiveSpeedPanelTest {
                 bounds(text(R.string.peer_speed_metric_jitter)),
                 bounds(text(R.string.peer_speed_graph_description, count)),
             )
-            val idle = layout(0)
+            fun fullLayout(count: Int) = layout(count) + listOf(
+                bounds(text(R.string.peer_speed_test)),
+                bounds(text(R.string.moon_speed_start)),
+                bounds(text(android.R.string.cancel)),
+            )
+            fun capture(stage: String) {
+                if (InstrumentationRegistry.getArguments().getString("captureSpeedDialog") != "true") return
+                instrumentation.waitForIdleSync()
+                // Accessibility reflects composition before the emulator compositor presents it.
+                SystemClock.sleep(250)
+                instrumentation.waitForIdleSync()
+                val bitmap = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
+                try {
+                    File(context.filesDir, "speed-$stage.png").outputStream().use {
+                        check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                    }
+                } finally {
+                    bitmap.recycle()
+                }
+            }
+            val idle = fullLayout(0)
+            capture("01-idle")
             val downloadLabel = bounds(text(R.string.peer_speed_download))
             val uploadLabel = bounds(text(R.string.peer_speed_upload))
             assertTrue(idle[2].bottom <= downloadLabel.top)
@@ -105,26 +138,47 @@ class LiveSpeedPanelTest {
             }
             bounds(text(R.string.peer_speed_ms_value, 15.3))
             bounds(text(R.string.peer_speed_ms_value, 3.1))
-            assertEquals(idle, layout(0))
+            assertEquals(idle, fullLayout(0))
+            capture("02-latency")
             instrumentation.runOnMainSync {
                 live.value = live.value.update(sample("download"))
-                    .update(sample("download", 130, 3.75))
+                    .update(sample("download", 130, 18.0))
+                    .update(sample("download", 360, 32.5))
+                    .update(sample("download", 640, 45.0))
+                    .update(sample("download", 900, 3.75))
             }
             bounds(text(R.string.peer_speed_mbps_value, 3.75))
-            assertEquals(idle, layout(1))
+            assertEquals(idle, fullLayout(4))
+            bounds(text(R.string.peer_speed_local_received))
+            capture("03-download")
             instrumentation.runOnMainSync {
-                live.value = live.value.update(sample("download", 280, loaded = 22.5))
-                    .update(sample("upload")).update(sample("upload", 135, 1.25))
+                live.value = live.value.update(sample("download", 1150, loaded = 22.5))
+                    .update(sample("download", 1600, 0.0))
+                    .update(sample("upload"))
+                    .update(sample("upload", 240, 15.0))
+                    .update(sample("upload", 420, 32.0))
+                    .update(sample("upload", 680, 39.0))
+                    .update(sample("upload", 1200, 47.77))
             }
-            bounds(text(R.string.peer_speed_mbps_value, 1.25))
-            assertEquals(idle, layout(2))
+            bounds(text(R.string.peer_speed_mbps_value, 47.77))
+            bounds(text(R.string.peer_speed_mbps_value, 3.75))
+            assertEquals(idle, fullLayout(9))
+            bounds(text(R.string.peer_speed_local_sent))
+            capture("04-upload")
             instrumentation.runOnMainSync {
                 running.value = false
-                result.value = SpeedMeasurement(1.1, 3.4, 2000.0, 2000.0, 15.3, 0L, null)
+                result.value = SpeedMeasurement(1.5, 1.59, 2000.0, 2000.0, 15.3, testedAt, "192.0.2.13:9993")
             }
-            bounds(text(R.string.peer_speed_complete))
-            bounds(text(R.string.peer_speed_mbps_value, 3.4))
-            assertEquals(idle, layout(2))
+            bounds(text(R.string.peer_speed_complete_confirmed))
+            bounds(text(R.string.peer_speed_recent_sample, 47.77))
+            bounds(text(R.string.peer_speed_mbps_value, 1.5))
+            bounds("192.0.2.13:9993")
+            val date = DateUtils.formatDateTime(activity, testedAt,
+                DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_YEAR)
+            bounds(text(R.string.moon_tested_at, date))
+            bounds(text(R.string.peer_speed_mbps_value, 1.59))
+            assertEquals(idle, fullLayout(9))
+            capture("05-completed")
         } finally {
             instrumentation.runOnMainSync { activity.finish() }
         }

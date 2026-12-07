@@ -10,6 +10,11 @@
     <string name="peer_speed_loaded_rtt">Latest latency under load %1$.1f ms</string>
     <string name="peer_speed_loaded_rtt_pending">Latest latency under load —</string>
     <string name="peer_speed_ready">Ready to test</string>
+    <string name="peer_speed_complete_confirmed">Complete · Confirmed average</string>
+    <string name="peer_speed_finished_phase">Last active sample</string>
+    <string name="peer_speed_local_sent">Sent locally</string>
+    <string name="peer_speed_local_received">Received locally</string>
+    <string name="peer_speed_recent_sample">Last nonzero: %1$.2f</string>
     <string name="peer_speed_complete">Test complete</string>
     <string name="peer_speed_metric_latency">Latency</string>
     <string name="peer_speed_metric_jitter">Jitter</string>
