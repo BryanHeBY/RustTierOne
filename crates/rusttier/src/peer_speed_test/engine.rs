@@ -790,6 +790,7 @@ impl ProgressTap {
 }
 
 struct Session {
+    diagnostic_id: u64,
     peer: u64,
     key: Key,
     route: Route,
@@ -826,6 +827,7 @@ impl Session {
         let mut pattern = [0; PAYLOAD_BYTES];
         getrandom::fill(&mut pattern).map_err(|error| io::Error::other(error.to_string()))?;
         Ok(Self {
+            diagnostic_id: crate::speed_diagnostics::next_id(),
             peer,
             key,
             route,
@@ -851,6 +853,19 @@ impl Session {
         })
     }
 
+    fn trace(&self, event: &str, details: std::fmt::Arguments<'_>) {
+        crate::speed_diagnostics::record(format_args!(
+            "event={event} test={} socket={:?} side={} {details}",
+            self.diagnostic_id,
+            self.route.diagnostic_socket(),
+            if self.reply.is_some() {
+                "client"
+            } else {
+                "responder"
+            },
+        ));
+    }
+
     fn accepts_challenge(&self, message: Message) -> bool {
         if let Some(expected) = self.operation {
             return matches!(message, Message::ChallengeOperation(op, proof) if op == expected && proof != 0);
@@ -873,11 +888,28 @@ impl Session {
     }
 
     fn send(&self, link: &mut impl Link, message: Message) -> Result<bool, RuntimeError> {
-        link.send(
+        let result = link.send(
             self.peer,
             self.route,
             &message.encode(self.key, &self.pattern),
-        )
+        );
+        let operation = match message {
+            Message::UploadDone(_) => Some("upload-done"),
+            Message::UploadReport(_) => Some("upload-report"),
+            _ => None,
+        };
+        if let Some(operation) = operation {
+            let queue = match &result {
+                Ok(true) => "accepted",
+                Ok(false) => "blocked",
+                Err(_) => "error",
+            };
+            self.trace(
+                "control-send",
+                format_args!("message={operation} queue={queue}"),
+            );
+        }
+        result
     }
 
     fn cancel(&self, link: &mut impl Link) {
@@ -897,6 +929,20 @@ impl Session {
             if let Some(phase) = phase {
                 progress.sample(phase, 0, self.rtt, now);
             }
+        }
+        let phase = match &stage {
+            Stage::ReceiveDownload(_) => Some("download-receive"),
+            Stage::SendDownload(_) => Some("download-send"),
+            Stage::SendUpload(_) => Some("upload-send"),
+            Stage::ReceiveUpload(_) => Some("upload-receive"),
+            Stage::WaitUploadReport(_) => Some("upload-wait-report"),
+            _ => None,
+        };
+        if let Some(phase) = phase {
+            self.trace(
+                "phase",
+                format_args!("phase={phase} budget_ms={}", timeout.as_millis()),
+            );
         }
         self.stage = stage;
         self.retry = retry.map(|message| (message, now));
@@ -928,6 +974,17 @@ impl Session {
         }
         // Route, nonce key, identity, and session were checked by receive_from.
         // Optional probes neither extend the session deadline nor change a result.
+        match message {
+            Message::UploadDone(report) => self.trace(
+                "control-receive",
+                format_args!("message=upload-done frames={}", report.sent),
+            ),
+            Message::UploadReport(received) => self.trace(
+                "control-receive",
+                format_args!("message=upload-report frames={received}"),
+            ),
+            _ => {}
+        }
         let receiver_owned = self.receiver_owned_download();
         match message {
             Message::PrepProbe(probe)
@@ -1343,6 +1400,17 @@ impl Session {
         // Once accepted, settlement is bounded by the report's immutable
         // deadline; the next tick can finish it even if the executor ran late.
         if now >= self.expiry && self.settle_deadline().is_none() {
+            let stage = match &self.stage {
+                Stage::Opening => "opening",
+                Stage::Confirming => "confirming",
+                Stage::SendUpload(_) => "upload-send",
+                Stage::ReceiveUpload(_) => "upload-receive",
+                Stage::WaitUploadReport(_) => "upload-wait-report",
+                Stage::SendDownload(_) => "download-send",
+                Stage::ReceiveDownload(_) => "download-receive",
+                _ => "other",
+            };
+            self.trace("deadline", format_args!("stage={stage}"));
             return Err(
                 if self.operation.is_some()
                     && matches!(self.stage, Stage::Opening | Stage::Confirming)
@@ -1528,6 +1596,17 @@ impl Session {
             progress.pending_probe = None;
         }
         if let Some((stage, message)) = transition {
+            match message {
+                Message::UploadDone(report) => self.trace(
+                    "upload-window-complete",
+                    format_args!("accepted_frames={}", report.sent),
+                ),
+                Message::UploadReport(received) => self.trace(
+                    "upload-report-ready",
+                    format_args!("received_frames={received}"),
+                ),
+                _ => {}
+            }
             self.check(link, now)?;
             self.advance(stage, Some(message), HANDSHAKE, now);
         }

@@ -24,6 +24,16 @@ impl Route {
         }
     }
 
+    pub(super) fn diagnostic_socket(self) -> Option<i64> {
+        match self {
+            #[cfg(feature = "moon-endpoints")]
+            Self::Moon { socket, .. } => socket,
+            #[cfg(feature = "moon-endpoints")]
+            Self::DirectReply(path) => Some(path.socket),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_moon_tcp(self) -> bool {
         match self {
             #[cfg(feature = "moon-endpoints")]
