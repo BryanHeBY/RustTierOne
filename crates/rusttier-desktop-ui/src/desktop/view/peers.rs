@@ -15,7 +15,7 @@ use gpui_kit::*;
 use rusttier_i18n::Language;
 use rusttier_management_client::peer_speed_test::PeerSpeedTestSupport;
 
-use super::{DesktopView, status_badge};
+use super::{DesktopView, speed_test::speed_action, status_badge};
 use crate::management::{Peer, PeerPath, SpeedSupportState};
 use crate::strings::localized;
 
@@ -402,10 +402,7 @@ impl PeerTable {
                     )
                 })
                 .child(
-                    Button::new("peer-speed-test")
-                        .small()
-                        .primary()
-                        .icon(Icon::default().path("icons/gauge.svg"))
+                    speed_action("peer-speed-test", cx)
                         .label(local("Speed test", "测速"))
                         .disabled(!speed_available)
                         .tooltip(support_hint)

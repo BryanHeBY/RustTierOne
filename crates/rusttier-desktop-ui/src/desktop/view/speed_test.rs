@@ -23,6 +23,30 @@ const SPEED_COLUMNS: [PeerSpeedTestPhase; 2] =
     [PeerSpeedTestPhase::Download, PeerSpeedTestPhase::Upload];
 const SPEED_COLUMN_GAP: f32 = 8.;
 
+// Keep the lavender action distinct from reachability badges and chart series.
+fn speed_action_colors(dark: bool) -> (u32, [u32; 3]) {
+    if dark {
+        (0xEFDEFF, [0x49365F, 0x594272, 0x664E81])
+    } else {
+        (0x493060, [0xEDE0FA, 0xE3D2F4, 0xDCC7EF])
+    }
+}
+
+// A single visual treatment for the same action, independent of entry point.
+pub(super) fn speed_action(id: impl Into<ElementId>, cx: &App) -> Button {
+    let (ink, [fill, hover, active]) = speed_action_colors(cx.theme().is_dark());
+    Button::new(id)
+        .small()
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .color(rgb(fill).into())
+                .foreground(rgb(ink).into())
+                .hover(rgb(hover).into())
+                .active(rgb(active).into()),
+        )
+        .icon(Icon::default().path(crate::desktop::SPEED_ACTION_ICON))
+}
+
 // Keep repeated choice controls quieter than a dialog's primary action.
 pub(super) fn compact_choice(button: Button, selected: bool, cx: &App) -> Button {
     let button = button.small();
@@ -530,10 +554,7 @@ impl DesktopView {
                                     }),
                             )
                             .child(
-                                Button::new("run-peer-speed-test")
-                                    .small()
-                                    .outline()
-                                    .icon(Icon::default().path("icons/gauge.svg"))
+                                speed_action("run-peer-speed-test", cx)
                                     .label(view.local("Start speed test", "开始测速"))
                                     .disabled(busy || !supported)
                                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -1179,6 +1200,32 @@ fn speed_arc(
 #[cfg(test)]
 mod tests {
     use super::{direction_samples_settled, display_rate_value};
+
+    #[test]
+    fn speed_action_text_is_legible_in_both_themes_and_interaction_states() {
+        fn luminance(rgb: u32) -> f64 {
+            [16, 8, 0]
+                .into_iter()
+                .zip([0.2126, 0.7152, 0.0722])
+                .map(|(shift, weight)| {
+                    let value = f64::from((rgb >> shift) & 0xff) / 255.;
+                    weight
+                        * if value <= 0.04045 {
+                            value / 12.92
+                        } else {
+                            ((value + 0.055) / 1.055).powf(2.4)
+                        }
+                })
+                .sum()
+        }
+        for dark in [false, true] {
+            let (ink, backgrounds) = super::speed_action_colors(dark);
+            let ink = luminance(ink);
+            for bg in backgrounds.map(luminance) {
+                assert!((ink.max(bg) + 0.05) / (ink.min(bg) + 0.05) >= 4.5);
+            }
+        }
+    }
 
     #[test]
     fn diagnostics_keep_timeout_and_zero_without_endpoint_or_private_error() {

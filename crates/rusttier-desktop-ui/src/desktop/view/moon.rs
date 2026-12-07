@@ -19,7 +19,7 @@ use rusttier_management_client::moon_probe::{
 
 use super::{
     DesktopView,
-    speed_test::{SpeedTestChoice, authorized_for_speed_test},
+    speed_test::{SpeedTestChoice, authorized_for_speed_test, speed_action},
     status_badge,
 };
 use crate::management::{Action, MoonEntry, MoonProbeState, SpeedTestDestination};
@@ -125,15 +125,6 @@ fn exact_speed_choice(
         },
         label: endpoint.to_owned(),
         detail: format!("{root_label} {root}"),
-    }
-}
-
-// Keep the lavender action distinct from reachability badges and chart series.
-fn moon_speed_colors(dark: bool) -> (u32, [u32; 3]) {
-    if dark {
-        (0xEFDEFF, [0x49365F, 0x594272, 0x664E81])
-    } else {
-        (0x493060, [0xEDE0FA, 0xE3D2F4, 0xDCC7EF])
     }
 }
 
@@ -512,7 +503,6 @@ impl DesktopView {
             && self.snapshot().is_some_and(|snapshot| {
                 snapshot.moon_speed_test && snapshot.networks.iter().any(authorized_for_speed_test)
             });
-        let (ink, [tint, hover, active]) = moon_speed_colors(theme.is_dark());
         let header = |text: &'static str| {
             div()
                 .text_color(theme.muted_foreground)
@@ -574,11 +564,7 @@ impl DesktopView {
                                         format!("{} · {}", moon.name, moon.id)
                                     };
                                     let can_test = speed_enabled && valid_hex(id, &[10]);
-                                    let style = ButtonCustomVariant::new(cx)
-                                        .color(rgb(tint).into())
-                                        .foreground(rgb(ink).into())
-                                        .hover(rgb(hover).into())
-                                        .active(rgb(active).into());
+
                                     let preference = preference_change(id, &url, preferred);
                                     let can_prefer = moon.endpoint_preference_supported;
                                     let preference_world = moon.id.clone();
@@ -660,13 +646,7 @@ impl DesktopView {
                                                     })),
                                             )
                                         }).child(
-                                        Button::new(format!(
-                                            "moon-speed-row-{}-{id}-{index}",
-                                            moon_id
-                                        ))
-                                        .small()
-                                        .custom(style)
-                                        .icon(Icon::default().path("icons/gauge.svg"))
+                                        speed_action(format!("moon-speed-row-{moon_id}-{id}-{index}"), cx)
                                         .label(self.local("Speed test", "测速"))
                                         .tooltip(url_for_tooltip)
                                         .disabled(!can_test)
@@ -1152,34 +1132,8 @@ impl DesktopView {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_world, exact_speed_choice, moon_speed_colors, valid_hex};
+    use super::{default_world, exact_speed_choice, valid_hex};
     use crate::management::SpeedTestDestination;
-
-    #[test]
-    fn moon_speed_action_text_is_legible_in_both_themes_and_interaction_states() {
-        fn luminance(rgb: u32) -> f64 {
-            [16, 8, 0]
-                .into_iter()
-                .zip([0.2126, 0.7152, 0.0722])
-                .map(|(shift, weight)| {
-                    let value = f64::from((rgb >> shift) & 0xff) / 255.;
-                    weight
-                        * if value <= 0.04045 {
-                            value / 12.92
-                        } else {
-                            ((value + 0.055) / 1.055).powf(2.4)
-                        }
-                })
-                .sum()
-        }
-        for dark in [false, true] {
-            let (ink, backgrounds) = moon_speed_colors(dark);
-            let ink = luminance(ink);
-            for bg in backgrounds.map(luminance) {
-                assert!((ink.max(bg) + 0.05) / (ink.min(bg) + 0.05) >= 4.5);
-            }
-        }
-    }
 
     #[test]
     fn exact_speed_choice_does_not_inherit_the_rows_other_transport() {

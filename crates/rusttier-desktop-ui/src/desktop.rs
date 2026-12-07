@@ -27,7 +27,12 @@ const MARK: &str = "rusttier.png";
 const DESKTOP_ID: &str = "org.rusttier.desktop";
 const APP_NAME: &str = "RustTierOne";
 const ICON: &[u8] = include_bytes!("../assets/rusttier.png");
-const NAVIGATION_ICONS: &[(&str, &[u8])] = &[
+pub(crate) const SPEED_ACTION_ICON: &str = "actions/speed-test.svg";
+const DESKTOP_SVGS: &[(&str, &[u8])] = &[
+    (
+        SPEED_ACTION_ICON,
+        include_bytes!("../../../branding/actions/speed-test.svg"),
+    ),
     (
         "navigation/network.svg",
         include_bytes!("../../../branding/navigation/network.svg"),
@@ -53,7 +58,7 @@ impl AssetSource for Assets {
         if path == MARK {
             return Ok(Some(Cow::Borrowed(ICON)));
         }
-        if let Some((_, svg)) = NAVIGATION_ICONS.iter().find(|(name, _)| *name == path) {
+        if let Some((_, svg)) = DESKTOP_SVGS.iter().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(svg)));
         }
         gpui_kit::assets::Assets.load(path)
@@ -62,7 +67,7 @@ impl AssetSource for Assets {
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
         let mut paths = gpui_kit::assets::Assets.list(path)?;
         paths.extend(
-            NAVIGATION_ICONS
+            DESKTOP_SVGS
                 .iter()
                 .filter(|(name, _)| name.starts_with(path))
                 .map(|(name, _)| SharedString::from(*name)),
@@ -246,4 +251,23 @@ fn make_tray(language: Language) -> Result<TrayIcon, Box<dyn Error>> {
     #[cfg(target_os = "linux")]
     let builder = builder.with_title(APP_NAME);
     Ok(builder.build()?)
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+
+    #[test]
+    fn speed_action_icon_is_bundled_and_discoverable() {
+        let asset = Assets.load(SPEED_ACTION_ICON).unwrap().unwrap();
+        let svg = std::str::from_utf8(&asset).unwrap();
+        assert!(svg.contains("<svg") && svg.contains("<path"));
+        assert!(
+            Assets
+                .list("actions/")
+                .unwrap()
+                .iter()
+                .any(|path| path.as_ref() == SPEED_ACTION_ICON)
+        );
+    }
 }
