@@ -248,8 +248,18 @@ class LiveSpeedPanelTest {
                     .update(sample("download", 3750, 8.0))
             }
             bounds(text(R.string.peer_speed_mbps_value, 3.75))
+            val downloadBeforeUpload = live.value
             instrumentation.runOnMainSync {
-                live.value = live.value.update(sample("upload"))
+                running.value = false
+                failure.value = JSONObject().put("error", "timeout").put("confirmedDownloadMbps", 1.59)
+            }
+            bounds(text(R.string.peer_speed_upload_timeout))
+            bounds(text(R.string.peer_speed_mbps_value, 1.59))
+            assertEquals(idle, fullLayout(6))
+            instrumentation.runOnMainSync {
+                failure.value = null
+                running.value = true
+                live.value = downloadBeforeUpload.update(sample("upload"))
                     .update(sample("upload", 240, 15.0))
                     .update(sample("upload", 420, 32.0))
                     .update(sample("upload", 680, 39.0))

@@ -314,7 +314,8 @@ internal fun SpeedTestDialogContent(
                             "unavailable" -> R.string.peer_speed_unavailable
                             "unauthorized" -> R.string.peer_speed_no_authorization
                             "busy" -> R.string.peer_speed_busy
-                            "timeout" -> if (state.live.phase == SpeedPhase.Upload &&
+                            "timeout" -> if ((state.live.phase == SpeedPhase.Upload ||
+                                state.confirmedPartial?.downloadMbps != null) &&
                                 state.confirmedPartial?.uploadMbps == null) {
                                 R.string.peer_speed_upload_timeout
                             } else R.string.peer_speed_timeout

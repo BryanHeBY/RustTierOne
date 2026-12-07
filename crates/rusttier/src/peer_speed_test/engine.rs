@@ -30,6 +30,9 @@ const COOLDOWN: Duration = Duration::from_secs(1);
 // independently authenticated Open time for remote expiry, cooldown, and retries.
 const OPERATION_OPEN_TIMEOUT: Duration =
     HANDSHAKE.saturating_add(HANDSHAKE).saturating_add(COOLDOWN);
+// Only the UDP download-to-upload handoff gets extra recovery time.
+const UDP_HANDOFF_OPEN_TIMEOUT: Duration = Duration::from_secs(8);
+const UDP_HANDOFF_COMPLETE_RETRIES: u8 = 5;
 const CHECK_AUTHORIZATION: Duration = Duration::from_millis(100);
 const ADMISSION_INTERVAL: Duration = Duration::from_millis(40);
 const TICK: Duration = Duration::from_millis(10);
@@ -802,6 +805,7 @@ struct Session {
     expiry: Instant,
     authorization: Instant,
     retry: Option<(Message, Instant)>,
+    previous_udp_completion: Option<(Key, u8)>,
     stage: Stage,
     reply: Option<Reply>,
     upload: Option<PeerSpeedTestDirection>,
@@ -839,6 +843,7 @@ impl Session {
             expiry: now + HANDSHAKE,
             authorization: now + CHECK_AUTHORIZATION,
             retry: None,
+            previous_udp_completion: None,
             stage,
             reply: None,
             upload: None,
@@ -895,6 +900,8 @@ impl Session {
             &message.encode(self.key, &self.pattern),
         );
         let operation = match message {
+            Message::Complete => Some("complete"),
+            Message::OpenOperation(Operation::Upload, _) => Some("open-upload"),
             Message::UploadDone(_) => Some("upload-done"),
             Message::UploadReport(_) => Some("upload-report"),
             _ => None,
@@ -1072,6 +1079,10 @@ impl Session {
                 | Message::ChallengeReversed(proof)
                 | Message::ChallengeOperation(_, proof),
             ) if challenge_accepted => {
+                self.previous_udp_completion = None;
+                if self.operation == Some(Operation::Upload) {
+                    self.trace("control-receive", format_args!("message=challenge-upload"));
+                }
                 self.reversed = matches!(message, Message::ChallengeReversed(_));
                 self.check(link, now)?;
                 let opened = if self.reversed {
@@ -1332,6 +1343,13 @@ impl Session {
         // Reserve the same local slot and exact bound route across independent
         // operations. A lost Complete can keep the remote busy until its own
         // deadline and cooldown; retry only the new Open, not previous data.
+        let udp_handoff = operation == Operation::Download
+            && next == Operation::Upload
+            && self.receiver_owned_download()
+            && !self.route.is_moon_tcp();
+        if udp_handoff {
+            self.previous_udp_completion = Some((self.key, UDP_HANDOFF_COMPLETE_RETRIES));
+        }
         self.key.session = nonce()?;
         self.operation = Some(next);
         self.opened = now;
@@ -1339,7 +1357,11 @@ impl Session {
         self.advance(
             Stage::Opening,
             Some(Message::OpenOperation(next, self.options)),
-            OPERATION_OPEN_TIMEOUT,
+            if udp_handoff {
+                UDP_HANDOFF_OPEN_TIMEOUT
+            } else {
+                OPERATION_OPEN_TIMEOUT
+            },
             now,
         );
         Ok(Outcome::Active)
@@ -1414,6 +1436,20 @@ impl Session {
                 _ => "other",
             };
             self.trace("deadline", format_args!("stage={stage}"));
+            if self.route.is_moon()
+                && !self.route.is_moon_tcp()
+                && self.options.is_unpaced()
+                && self.operation == Some(Operation::Upload)
+                && self
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.result.download.is_some())
+                && matches!(self.stage, Stage::Opening | Stage::Confirming)
+            {
+                // This peer already authenticated and completed download. Keep its
+                // confirmed result via the normal partial-timeout path.
+                return Err(PeerSpeedTestError::Timeout);
+            }
             return Err(
                 if self.operation.is_some()
                     && matches!(self.stage, Stage::Opening | Stage::Confirming)
@@ -1454,6 +1490,27 @@ impl Session {
         if let Some((message, retry)) = self.retry
             && now >= retry
         {
+            if matches!(message, Message::OpenOperation(Operation::Upload, _))
+                && let Some((key, remaining)) = self.previous_udp_completion
+            {
+                // Reuse only the retired download key on the same bound route.
+                // A lost terminal packet must not stall the independently keyed upload.
+                let completion = link.send(
+                    self.peer,
+                    self.route,
+                    &Message::Complete.encode(key, &self.pattern),
+                );
+                let queue = match completion {
+                    Ok(true) => "accepted",
+                    Ok(false) => "blocked",
+                    Err(_) => "error",
+                };
+                self.trace(
+                    "control-send",
+                    format_args!("message=retry-download-complete queue={queue}"),
+                );
+                self.previous_udp_completion = (remaining > 1).then_some((key, remaining - 1));
+            }
             if let Message::OpenReversed(options) = message {
                 let fallback = self.opened + PLAN_FALLBACK;
                 if now < fallback {

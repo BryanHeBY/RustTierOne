@@ -1834,11 +1834,36 @@ fn moon_download_window_case(tcp: bool, duration_ms: u64) {
 #[cfg(feature = "moon-endpoints")]
 #[test]
 fn composed_moon_tcp_download_survives_lost_done_and_continues_to_upload() {
+    composed_moon_handoff_case(true, false);
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn composed_moon_udp_retries_lost_complete_and_accepts_late_upload_challenge() {
+    composed_moon_handoff_case(false, false);
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn composed_moon_udp_times_out_at_handoff_and_keeps_confirmed_download() {
+    composed_moon_handoff_case(false, true);
+}
+
+#[cfg(feature = "moon-endpoints")]
+fn composed_moon_handoff_case(tcp: bool, drop_upload: bool) {
     use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
 
     let address = "192.0.2.10:9993".parse().unwrap();
-    let slot = crate::moon_tcp::FIRST_STREAM_SOCKET;
-    let endpoint = ResolvedMoonEndpoint::stream(13, SERVER, address, slot).unwrap();
+    let slot = if tcp {
+        crate::moon_tcp::FIRST_STREAM_SOCKET
+    } else {
+        4
+    };
+    let endpoint = if tcp {
+        ResolvedMoonEndpoint::stream(13, SERVER, address, slot).unwrap()
+    } else {
+        ResolvedMoonEndpoint::udp_on_socket(13, SERVER, address, slot).unwrap()
+    };
     let server_path = DirectUserMessagePath {
         origin: NodeId(CLIENT),
         socket: slot + 2,
@@ -1852,6 +1877,7 @@ fn composed_moon_tcp_download_survives_lost_done_and_continues_to_upload() {
     let (mut client, mut server) = (Engine::default(), Engine::default());
     let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
     let (reply, mut result) = tokio::sync::oneshot::channel();
+    let (confirmed, snapshot) = tokio::sync::watch::channel(None);
     let start = Instant::now();
     client.measure_moon(
         &mut cw,
@@ -1861,11 +1887,20 @@ fn composed_moon_tcp_download_survives_lost_done_and_continues_to_upload() {
             PeerSpeedTestOptions::unpaced(2_000),
             PeerMeasurementMode::Both,
         ),
-        (reply, PeerMeasurementObserver::default()),
+        (
+            reply,
+            PeerMeasurementObserver {
+                progress: None,
+                confirmed: Some(confirmed),
+            },
+        ),
         start,
     );
     let mut forward_download_from = None;
-    for tick in 1..1600 {
+    let mut download_key = None;
+    let mut download_completions = 0;
+    let mut forward_upload_from = None;
+    for tick in 1..2200 {
         let now = start + TICK * tick;
         for (packet, route) in std::mem::take(&mut cw.outgoing)
             .into_iter()
@@ -1881,6 +1916,28 @@ fn composed_moon_tcp_download_survives_lost_done_and_continues_to_upload() {
                 && now < *forward_download_from.get_or_insert(now + Duration::from_millis(250))
             {
                 continue;
+            }
+            let (key, control) = Message::decode(&packet).unwrap();
+            if !tcp {
+                match control {
+                    Message::OpenOperation(Operation::Download, _) => download_key = Some(key),
+                    Message::Complete if download_key == Some(key) => {
+                        download_completions += 1;
+                        if download_completions == 1 {
+                            continue;
+                        }
+                    }
+                    Message::OpenOperation(Operation::Upload, _) => {
+                        assert_ne!(Some(key), download_key);
+                        if drop_upload
+                            || now
+                                < *forward_upload_from.get_or_insert(now + Duration::from_secs(6))
+                        {
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
             }
             server.receive_direct(&mut sw, server_path, &packet, now);
         }
@@ -1917,7 +1974,19 @@ fn composed_moon_tcp_download_survives_lost_done_and_continues_to_upload() {
             break;
         }
     }
-    let result = result.try_recv().unwrap().unwrap();
+    let result = result.try_recv().unwrap();
+    if drop_upload {
+        assert!(matches!(result, Err(PeerSpeedTestError::Timeout)));
+        let confirmed = snapshot.borrow().unwrap();
+        assert!(confirmed.upload.is_none());
+        assert_eq!(confirmed.download.unwrap().duration, Duration::from_secs(2));
+        assert_eq!(
+            download_completions,
+            1 + usize::from(UDP_HANDOFF_COMPLETE_RETRIES)
+        );
+        return;
+    }
+    let result = result.unwrap();
     assert_eq!(result.endpoint, endpoint);
     assert_eq!(result.local_socket, slot);
     assert_eq!(result.measurement.network_id, NETWORK);
@@ -1925,7 +1994,16 @@ fn composed_moon_tcp_download_survives_lost_done_and_continues_to_upload() {
     assert!(download.bytes_received > 0);
     assert_eq!(download.duration, Duration::from_secs(2));
     assert_eq!(download.bytes_sent, 0);
-    assert!(result.measurement.upload.unwrap().bytes_received > 8 * 1024 * 1024);
+    let upload = result.measurement.upload.unwrap();
+    if tcp {
+        assert!(upload.bytes_received > 8 * 1024 * 1024);
+    } else {
+        assert!(upload.bytes_received > 0);
+        assert_eq!(
+            download_completions,
+            1 + usize::from(UDP_HANDOFF_COMPLETE_RETRIES)
+        );
+    }
 }
 
 #[cfg(feature = "moon-endpoints")]
