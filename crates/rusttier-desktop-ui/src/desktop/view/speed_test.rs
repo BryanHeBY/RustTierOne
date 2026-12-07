@@ -309,30 +309,39 @@ impl DesktopView {
                         },
                         cx,
                     ))
-                    .child(div().text_sm().child(
-                        test_message(view, status, busy, trace.phase).unwrap_or_else(|| {
-                            if active {
-                                match trace.phase {
-                                    None => view.local("Connecting…", "正在连接…"),
-                                    Some(PeerSpeedTestPhase::Latency) => view.local(
-                                        "Measuring latency and jitter…",
-                                        "正在测量延迟和抖动…",
-                                    ),
-                                    Some(PeerSpeedTestPhase::Download) => {
-                                        view.local("Measuring download…", "正在测量下载…")
+                    .child(
+                        div().text_sm().child(
+                            test_message(
+                                |english, chinese| view.local(english, chinese),
+                                status,
+                                busy,
+                                trace.phase,
+                                report.is_some_and(|r| r.download.is_some() && r.upload.is_none()),
+                            )
+                            .unwrap_or_else(|| {
+                                if active {
+                                    match trace.phase {
+                                        None => view.local("Connecting…", "正在连接…"),
+                                        Some(PeerSpeedTestPhase::Latency) => view.local(
+                                            "Measuring latency and jitter…",
+                                            "正在测量延迟和抖动…",
+                                        ),
+                                        Some(PeerSpeedTestPhase::Download) => {
+                                            view.local("Measuring download…", "正在测量下载…")
+                                        }
+                                        Some(PeerSpeedTestPhase::Upload) => {
+                                            view.local("Measuring upload…", "正在测量上传…")
+                                        }
                                     }
-                                    Some(PeerSpeedTestPhase::Upload) => {
-                                        view.local("Measuring upload…", "正在测量上传…")
-                                    }
+                                } else if completed_report.is_some() {
+                                    view.local("Measurement complete", "测速完成")
+                                } else {
+                                    view.local("Ready to measure", "准备测速")
                                 }
-                            } else if completed_report.is_some() {
-                                view.local("Measurement complete", "测速完成")
-                            } else {
-                                view.local("Ready to measure", "准备测速")
-                            }
-                            .to_owned()
-                        }),
-                    ))
+                                .to_owned()
+                            }),
+                        ),
+                    )
                     .when_some(trace.loaded_latency_ms, |dialog, ms| {
                         dialog.child(div().text_xs().text_color(theme.muted_foreground).child(
                             format!(
@@ -673,48 +682,53 @@ fn encode_speed_diagnostics(
 }
 
 fn test_message(
-    view: &DesktopView,
+    local: impl Fn(&'static str, &'static str) -> &'static str,
     status: Option<&PeerSpeedTestState>,
     busy: bool,
     phase: Option<PeerSpeedTestPhase>,
+    download_confirmed_without_upload: bool,
 ) -> Option<String> {
     use PeerMeasurementReply as Reply;
     let text = match status {
-        None if busy => view.local("Another speed test is running…", "另一项测速正在运行…"),
+        None if busy => local("Another speed test is running…", "另一项测速正在运行…"),
         None | Some(PeerSpeedTestState::Complete(Ok(Reply::Complete { .. }))) => return None,
         Some(PeerSpeedTestState::Running) => return None,
         Some(PeerSpeedTestState::Complete(Err(error)))
-            if error.contains("the local service does not support client-controlled measurement") =>
+            if error
+                .contains("the local service does not support client-controlled measurement") =>
         {
-            view.local(
+            local(
                 "Update the local RustTierOne service to use this speed test.",
                 "请升级本机 RustTierOne 服务以使用此测速功能。",
             )
         }
         Some(PeerSpeedTestState::Complete(Err(error))) => return Some(error.clone()),
         Some(PeerSpeedTestState::Complete(Ok(reply))) => match reply {
-            Reply::SharedNetworkRequired | Reply::Unauthorized => view.local(
+            Reply::SharedNetworkRequired | Reply::Unauthorized => local(
                 "A shared authorized network is required.",
                 "测速需要双方已获授权的共享网络。",
             ),
-            Reply::MeasurementUnconfirmed => view.local(
-                "Could not confirm that the peer supports independent measurements. Update the peer or retry.",
-                "未能确认对端支持独立测速。请升级对端或重试。",
+            Reply::MeasurementUnconfirmed => local(
+                "The peer did not confirm the speed test handshake. Check the connection and retry.",
+                "未收到对端的测速握手确认。请检查连接后重试。",
             ),
-            Reply::Unavailable => view.local(
+            Reply::Unavailable => local(
                 "The peer's speed test responder is unavailable.",
                 "对端测速响应服务不可用。",
             ),
-            Reply::Busy => view.local("The speed test responder is busy.", "测速响应服务正忙。"),
+            Reply::Busy => local("The speed test responder is busy.", "测速响应服务正忙。"),
+            // A final download report is stronger evidence than the last sampled phase.
+            Reply::TimedOut if download_confirmed_without_upload => local(
+                "Download finished; upload did not finish in time.",
+                "下载已完成，上传未能在时限内完成。",
+            ),
             Reply::TimedOut => match phase {
-                Some(PeerSpeedTestPhase::Upload) => view.local("Upload timed out.", "上传超时。"),
-                Some(PeerSpeedTestPhase::Download) => view.local("Download timed out.", "下载超时。"),
-                _ => view.local("The measurement timed out.", "测速超时。"),
+                Some(PeerSpeedTestPhase::Upload) => local("Upload timed out.", "上传超时。"),
+                Some(PeerSpeedTestPhase::Download) => local("Download timed out.", "下载超时。"),
+                _ => local("The measurement timed out.", "测速超时。"),
             },
-            Reply::Cancelled => view.local("The measurement was cancelled.", "测速已取消。"),
-            Reply::InvalidOptions => {
-                view.local("The measurement limits are invalid.", "测速限制无效。")
-            }
+            Reply::Cancelled => local("The measurement was cancelled.", "测速已取消。"),
+            Reply::InvalidOptions => local("The measurement limits are invalid.", "测速限制无效。"),
             Reply::Complete { .. } => return None,
         },
     };
@@ -1226,6 +1240,41 @@ fn speed_arc(
 #[cfg(test)]
 mod tests {
     use super::{direction_samples_settled, display_rate_value};
+
+    #[test]
+    fn timeout_uses_confirmed_download_instead_of_stale_progress() {
+        use super::{
+            PeerMeasurementReply, PeerSpeedTestPhase::*, PeerSpeedTestState, test_message,
+        };
+        let state = PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::TimedOut));
+        let message = |phase, confirmed| {
+            test_message(|en, _| en, Some(&state), false, phase, confirmed).unwrap()
+        };
+
+        for phase in [None, Some(Download), Some(Upload)] {
+            assert_eq!(
+                message(phase, true),
+                "Download finished; upload did not finish in time."
+            );
+        }
+        assert_eq!(message(Some(Download), false), "Download timed out.");
+        assert_eq!(message(Some(Upload), false), "Upload timed out.");
+        assert_eq!(message(None, false), "The measurement timed out.");
+    }
+
+    #[test]
+    fn unconfirmed_handshake_does_not_claim_peer_version_incompatibility() {
+        use super::{PeerMeasurementReply, PeerSpeedTestState, test_message};
+        let unconfirmed =
+            PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::MeasurementUnconfirmed));
+        let unsupported = PeerSpeedTestState::Complete(Err(
+            "the local service does not support client-controlled measurement".into(),
+        ));
+        let message = |state| test_message(|en, _| en, Some(state), false, None, false).unwrap();
+
+        assert!(message(&unconfirmed).contains("did not confirm the speed test handshake"));
+        assert!(message(&unsupported).contains("Update the local RustTierOne service"));
+    }
 
     #[test]
     fn speed_action_text_is_legible_in_both_themes_and_interaction_states() {
