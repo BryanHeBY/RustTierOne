@@ -265,6 +265,11 @@ fn encode_failure(token: &str, error: &str, confirmed: Option<&PeerMeasurementRe
     }) else {
         return report;
     };
+    add_confirmed_directions(&mut report, confirmed);
+    report
+}
+
+fn add_confirmed_directions(report: &mut Value, confirmed: &PeerMeasurementResult) {
     if let Some(download) = confirmed.download {
         report["confirmedDownloadMbps"] = json!(download.bits_per_second() / 1_000_000.0);
         report["downloadBytesSent"] = json!(download.bytes_sent);
@@ -280,7 +285,15 @@ fn encode_failure(token: &str, error: &str, confirmed: Option<&PeerMeasurementRe
     if let Some(jitter) = confirmed.jitter {
         report["confirmedJitterMs"] = json!(jitter.as_secs_f64() * 1000.0);
     }
-    report
+}
+
+fn encode_confirmed(token: &str, confirmed: &PeerMeasurementResult) -> Option<Value> {
+    if confirmed.download.is_none() && confirmed.upload.is_none() {
+        return None;
+    }
+    let mut report = json!({"kind": "confirmed", "token": token});
+    add_confirmed_directions(&mut report, confirmed);
+    Some(report)
 }
 
 fn encode_progress(token: &str, progress: PeerSpeedTestProgress) -> Value {
@@ -314,7 +327,7 @@ pub(super) async fn run(
             let diagnostics_cursor = rusttier::speed_diagnostics::enable_capture();
             let binding = bindings.borrow_and_update().id();
             let (progress, mut samples) = mpsc::channel(16);
-            let (confirmed, retained) = watch::channel(None);
+            let (confirmed, mut retained) = watch::channel(None);
             let observer = PeerMeasurementObserver {
                 progress: Some(progress),
                 confirmed: Some(confirmed),
@@ -359,6 +372,13 @@ pub(super) async fn run(
                         continue 'request;
                     }
                     _ = bindings.changed(), if request.moon.is_some() => break Err("network-changed"),
+                    Ok(()) = retained.changed() => {
+                        let report = retained.borrow_and_update().as_ref()
+                            .and_then(|confirmed| encode_confirmed(&request.token, confirmed));
+                        if let Some(report) = report {
+                            let _ = host.publish_peer_speed(&report.to_string());
+                        }
+                    }
                     Some(sample) = samples.recv() => {
                         let encoded = encode_progress(&request.token, sample);
                         let _ = host.publish_peer_speed(&encoded.to_string());
@@ -470,6 +490,11 @@ mod tests {
             upload: None,
             download: Some(download),
         };
+        let event = encode_confirmed("test", &confirmed).expect("completed direction");
+        assert_eq!(event["kind"], "confirmed");
+        assert_eq!(event["token"], "test");
+        assert_eq!(event["confirmedDownloadMbps"].as_f64(), Some(1.59));
+        assert!(event.get("confirmedUploadMbps").is_none());
         let timeout = encode_failure("test", "timeout", Some(&confirmed));
         assert_eq!(timeout["error"], "timeout");
         assert_eq!(timeout["confirmedDownloadMbps"].as_f64(), Some(1.59));

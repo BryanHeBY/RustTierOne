@@ -147,13 +147,15 @@ class LiveSpeedPanelTest {
         val running = mutableStateOf(false)
         val result = mutableStateOf<SpeedMeasurement?>(null)
         val failure = mutableStateOf<JSONObject?>(null)
+        val confirmed = mutableStateOf<ConfirmedSpeedDirections?>(null)
         val testedAt = 1_796_630_400_000L
         try {
             instrumentation.runOnMainSync {
                 activity.setContent {
                     MaterialTheme {
                         val state = if (running.value || result.value != null || failure.value != null) {
-                            val snapshot = PeerSpeedState("sample", "mock", running.value, result.value, live = live.value)
+                            val snapshot = PeerSpeedState("sample", "mock", running.value, result.value, live = live.value,
+                                confirmedPartial = confirmed.value)
                             failure.value?.let { snapshot.finish(it, testedAt) } ?: snapshot
                         } else null
                         SpeedTestDialogContent("sample", "Test telemetry (no network)", emptyList(), null,
@@ -255,9 +257,21 @@ class LiveSpeedPanelTest {
             }
             bounds(text(R.string.peer_speed_mbps_value, 47.77))
             bounds(text(R.string.peer_speed_mbps_value, 3.75))
+            instrumentation.runOnMainSync {
+                confirmed.value = JSONObject().put("confirmedDownloadMbps", 1.59).confirmedSpeedDirections()
+            }
+            bounds(text(R.string.peer_speed_mbps_value, 1.59))
+            bounds(text(R.string.peer_speed_mbps_value, 47.77))
             assertEquals(idle, fullLayout(10))
             bounds(text(R.string.peer_speed_local_sent))
             capture("04-upload")
+            instrumentation.runOnMainSync {
+                confirmed.value = JSONObject().put("confirmedDownloadMbps", 1.59)
+                    .put("confirmedUploadMbps", 1.5).confirmedSpeedDirections()
+            }
+            bounds(text(R.string.peer_speed_mbps_value, 1.59))
+            bounds(text(R.string.peer_speed_mbps_value, 1.5))
+            assertEquals(idle, fullLayout(10))
             instrumentation.runOnMainSync {
                 running.value = false
                 result.value = SpeedMeasurement(1.5, 1.59, 2000.0, 2000.0, 15.3, testedAt,
@@ -311,6 +325,7 @@ class LiveSpeedPanelTest {
             // Legacy peers can report upload first; the visible columns must not swap.
             instrumentation.runOnMainSync {
                 failure.value = null
+                confirmed.value = null
                 running.value = true
                 live.value = SpeedLive().update(sample("upload")).update(sample("upload", 120, 14.5))
             }

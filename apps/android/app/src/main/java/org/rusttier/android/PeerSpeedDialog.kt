@@ -137,6 +137,15 @@ internal data class PeerSpeedState(
     val diagnostics: SpeedDiagnostics? = null,
 )
 
+internal fun JSONObject.confirmedSpeedDirections(): ConfirmedSpeedDirections? {
+    fun nonnegative(name: String): Double? = optDouble(name).takeIf { it.isFinite() && it >= 0 }
+    val download = nonnegative("confirmedDownloadMbps")
+    val upload = nonnegative("confirmedUploadMbps")
+    return if (download != null || upload != null) {
+        ConfirmedSpeedDirections(download, upload, nonnegative("confirmedJitterMs"))
+    } else null
+}
+
 internal fun PeerSpeedState.finish(value: JSONObject, testedAt: Long): PeerSpeedState {
     val error = value.optString("error").ifBlank { null }
     fun nonnegative(name: String): Double? = value.optDouble(name).takeIf { it.isFinite() && it >= 0 }
@@ -150,12 +159,7 @@ internal fun PeerSpeedState.finish(value: JSONObject, testedAt: Long): PeerSpeed
         testedAt = testedAt,
         address = value.optString("address").takeIf { !value.isNull("address") },
     ) else null
-    val confirmed = if (error == "timeout") {
-        val download = nonnegative("confirmedDownloadMbps")
-        val upload = nonnegative("confirmedUploadMbps")
-        if (download != null || upload != null) ConfirmedSpeedDirections(download, upload,
-            nonnegative("confirmedJitterMs")) else null
-    } else null
+    val confirmed = value.confirmedSpeedDirections().takeIf { error == "timeout" }
     return copy(running = false, measurement = measurement, error = error, confirmedPartial = confirmed,
         diagnostics = diagnostics?.finish(value, SystemClock.elapsedRealtime()))
 }
@@ -216,6 +220,9 @@ internal object PeerSpeedTests {
         state.update { observed ->
             val current = observed?.takeIf { it.running && it.token == token } ?: return@update observed
             when (kind) {
+                "confirmed" -> value.confirmedSpeedDirections()?.let {
+                    current.copy(confirmedPartial = it)
+                } ?: current
                 "progress", "diagnostic" -> current.copy(
                     live = if (kind == "progress") current.live.update(value) else current.live,
                     diagnostics = current.diagnostics?.observe(value, observedAt),
@@ -451,7 +458,7 @@ internal fun LiveSpeedPanel(
                     if (upload) colors.onSurfaceVariant else colors.primary,
                     Modifier.weight(1f),
                     if (result != null) lastRate?.takeIf { it > 0 } else null, done && finalRate == null,
-                    if (active && lastRate != null) {
+                    if (active && finalRate == null && lastRate != null) {
                         if (upload) R.string.peer_speed_local_sent else R.string.peer_speed_local_received
                     } else null,
                 )
