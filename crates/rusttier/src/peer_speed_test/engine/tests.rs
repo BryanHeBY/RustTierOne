@@ -1235,17 +1235,23 @@ fn new_measurement_waits_for_the_previous_responder_slot_after_lost_complete() {
 #[cfg(feature = "moon-endpoints")]
 #[test]
 fn legacy_moon_fallback_keeps_the_first_authenticated_socket_across_keys() {
-    legacy_moon_fallback_case(false);
+    legacy_moon_fallback_case(false, false);
 }
 
 #[cfg(feature = "moon-endpoints")]
 #[test]
 fn legacy_moon_fallback_keeps_download_when_upload_report_is_lost() {
-    legacy_moon_fallback_case(true);
+    legacy_moon_fallback_case(true, false);
 }
 
 #[cfg(feature = "moon-endpoints")]
-fn legacy_moon_fallback_case(drop_upload_report: bool) {
+#[test]
+fn legacy_moon_udp_handles_delayed_ready_done_and_report_without_extending_measurement() {
+    legacy_moon_fallback_case(false, true);
+}
+
+#[cfg(feature = "moon-endpoints")]
+fn legacy_moon_fallback_case(drop_upload_report: bool, delayed_upload: bool) {
     use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
 
     let address = "192.0.2.10:9993".parse().unwrap();
@@ -1265,6 +1271,9 @@ fn legacy_moon_fallback_case(drop_upload_report: bool) {
     let (reply, mut result) = tokio::sync::oneshot::channel();
     let (confirmed, snapshot) = tokio::sync::watch::channel(None);
     let mut upload_reports = 0;
+    let mut ready_at = None;
+    let mut done_at = None;
+    let mut report_at = None;
     let start = Instant::now();
     client.measure_moon(
         &mut cw,
@@ -1283,8 +1292,19 @@ fn legacy_moon_fallback_case(drop_upload_report: bool) {
         ),
         start,
     );
-    for tick in 1..1200 {
+    let mut client_delayed = VecDeque::new();
+    let mut server_delayed = VecDeque::new();
+    for tick in 1..1800 {
         let now = start + TICK * tick;
+        for (queue, engine, wire, path) in [
+            (&mut client_delayed, &mut server, &mut sw, server_path),
+            (&mut server_delayed, &mut client, &mut cw, client_path),
+        ] {
+            while queue.front().is_some_and(|(due, _)| now >= *due) {
+                let (_, packet): (_, Vec<u8>) = queue.pop_front().unwrap();
+                engine.receive_direct(wire, path, &packet, now);
+            }
+        }
         for (packet, route) in std::mem::take(&mut cw.outgoing)
             .into_iter()
             .zip(std::mem::take(&mut cw.routes))
@@ -1295,6 +1315,11 @@ fn legacy_moon_fallback_case(drop_upload_report: bool) {
                 _ => assert!(
                     matches!(route, Route::Moon { endpoint: selected, socket: Some(17) } if selected == endpoint)
                 ),
+            }
+            if delayed_upload && matches!(message(&packet), Message::UploadDone(_)) {
+                done_at.get_or_insert(now);
+                client_delayed.push_back((now + Duration::from_millis(800), packet));
+                continue;
             }
             server.receive_direct(&mut sw, server_path, &packet, now);
         }
@@ -1318,8 +1343,21 @@ fn legacy_moon_fallback_case(drop_upload_report: bool) {
                 );
                 assert!(matches!(client.moon.front().unwrap().stage, Stage::Opening));
             }
+            if delayed_upload
+                && matches!(message(&packet), Message::Ready)
+                && matches!(server.moon.front().unwrap().stage, Stage::ReceiveUpload(_))
+            {
+                ready_at.get_or_insert(now);
+                server_delayed.push_back((now + Duration::from_millis(1500), packet));
+                continue;
+            }
             if matches!(message(&packet), Message::UploadReport(_)) {
                 upload_reports += 1;
+                if delayed_upload {
+                    report_at.get_or_insert(now);
+                    server_delayed.push_back((now + Duration::from_millis(1400), packet));
+                    continue;
+                }
                 if drop_upload_report {
                     continue;
                 }
@@ -1347,7 +1385,16 @@ fn legacy_moon_fallback_case(drop_upload_report: bool) {
     assert_eq!(result.local_socket, 17);
     assert_eq!(result.measurement.network_id, NETWORK);
     assert!(result.measurement.download.unwrap().bytes_received > 8 * 1024 * 1024);
-    assert!(result.measurement.upload.unwrap().bytes_received > 8 * 1024 * 1024);
+    let upload = result.measurement.upload.unwrap();
+    assert!(upload.bytes_received > 8 * 1024 * 1024);
+    assert_eq!(upload.duration, Duration::from_secs(1));
+    if delayed_upload {
+        assert!(
+            done_at.unwrap() + Duration::from_millis(800)
+                > ready_at.unwrap() + Duration::from_secs(3)
+        );
+        assert!(report_at.unwrap() + Duration::from_millis(1400) > done_at.unwrap() + HANDSHAKE);
+    }
 }
 
 #[cfg(feature = "moon-endpoints")]

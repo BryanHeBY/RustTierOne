@@ -45,6 +45,14 @@ impl Route {
         }
     }
 
+    pub(super) fn is_direct_udp(self) -> bool {
+        #[cfg(feature = "moon-endpoints")]
+        if matches!(self, Self::Moon { .. } | Self::DirectReply(_)) {
+            return !self.is_moon_tcp();
+        }
+        false
+    }
+
     pub(super) fn is_moon_tcp(self) -> bool {
         match self {
             #[cfg(feature = "moon-endpoints")]

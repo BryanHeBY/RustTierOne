@@ -32,6 +32,10 @@ const TCP_UPLOAD_FIRST_BYTE: Duration = HANDSHAKE.saturating_mul(2);
 // Once the sender's selected duration ends, the final data and the peer's
 // report can still be in transit. This never extends either measuring window.
 const TCP_UPLOAD_REPORT_WAIT: Duration = HANDSHAKE.saturating_mul(2);
+// The UDP receiver has separate first-data and sender-finish budgets. The
+// client's report deadline is relative to its own measurement window, which
+// can end before the responder's first-data-relative finish allowance.
+const UDP_UPLOAD_REPORT_WAIT: Duration = HANDSHAKE.saturating_mul(2);
 const RETRY: Duration = Duration::from_millis(200);
 const SUITE_FALLBACK: Duration = Duration::from_secs(1);
 const COOLDOWN: Duration = Duration::from_secs(1);
@@ -1337,6 +1341,7 @@ impl Session {
         }
         let receiver_owned = self.receiver_owned_download();
         let receiver_owned_upload = self.receiver_owned_upload();
+        let unpaced_moon_udp = self.route.is_direct_udp() && self.options.is_unpaced();
         if receiver_owned_upload && let Message::UploadReport(received) = message {
             // A report may arrive while the sender's optional Done still
             // waits for queue admission. It is useful only after our own
@@ -1541,6 +1546,8 @@ impl Session {
                     Some(Message::Ready),
                     if receiver_owned_upload {
                         TCP_UPLOAD_FIRST_BYTE
+                    } else if unpaced_moon_udp && self.operation == Some(Operation::Upload) {
+                        HANDSHAKE
                     } else {
                         transfer_timeout
                     },
@@ -1596,6 +1603,25 @@ impl Session {
                 }
             }
             (Stage::ReceiveUpload(_), Message::UploadDone(_)) if receiver_owned_upload => {}
+            (Stage::ReceiveUpload(train), Message::Upload(sequence))
+                if unpaced_moon_udp && self.operation == Some(Operation::Upload) =>
+            {
+                let first = train.unique == 0 && train.settle_deadline().is_none();
+                if train
+                    .settle_deadline()
+                    .is_none_or(|deadline| now < deadline)
+                {
+                    train.receive(sequence);
+                    if first && train.unique > 0 {
+                        // Only first valid data fixes this deadline; subsequent
+                        // packets cannot extend the session. The sender's Done
+                        // still supplies the sequence bound and duration.
+                        self.expiry = now + self.options.duration() + HANDSHAKE;
+                        self.retry = None;
+                        self.trace("upload-first-byte", format_args!("transport=udp"));
+                    }
+                }
+            }
             (Stage::ReceiveUpload(train), Message::Upload(sequence))
             | (Stage::ReceiveDownload(train), Message::Download(sequence)) => {
                 if train
@@ -1690,6 +1716,8 @@ impl Session {
                     Some(Message::ReadyUpload),
                     if self.receiver_owned_upload() {
                         TCP_UPLOAD_FIRST_BYTE
+                    } else if unpaced_moon_udp {
+                        HANDSHAKE
                     } else {
                         self.options.duration() + HANDSHAKE
                     },
@@ -2003,7 +2031,11 @@ impl Session {
                 _ => "other",
             };
             self.trace("deadline", format_args!("stage={stage}"));
-            if self.receiver_owned_upload()
+            if (self.receiver_owned_upload()
+                || (self.route.is_direct_udp()
+                    && self.options.is_unpaced()
+                    && self.operation == Some(Operation::Upload)
+                    && self.reply.is_none()))
                 && matches!(
                     self.stage,
                     Stage::ReceiveUpload(_) | Stage::WaitReverseComplete
@@ -2302,7 +2334,17 @@ impl Session {
                     self.advance(Stage::QueueUploadDone(report), None, HANDSHAKE, now);
                 }
             } else {
-                self.advance(stage, Some(message), HANDSHAKE, now);
+                let report_wait = if route.is_moon()
+                    && !route.is_moon_tcp()
+                    && self.options.is_unpaced()
+                    && self.operation == Some(Operation::Upload)
+                    && matches!(message, Message::UploadDone(_))
+                {
+                    UDP_UPLOAD_REPORT_WAIT
+                } else {
+                    HANDSHAKE
+                };
+                self.advance(stage, Some(message), report_wait, now);
             }
         }
         Ok(Outcome::Active)
