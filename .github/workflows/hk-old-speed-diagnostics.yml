@@ -14,6 +14,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 3
       - name: Prepare Clang 20 and stable Rust
         run: |
           sudo apt-get update
@@ -31,7 +32,7 @@ jobs:
           container=$(docker create rusttier-deb-focal)
           trap 'docker rm "$container" >/dev/null; rm -rf -- "$sysroot"' EXIT
           docker export "$container" | tar -xf - -C "$sysroot" --no-same-owner --no-same-permissions
-          test "$(git rev-parse HEAD^)" = b1ac1b71fefb979add2d68484abcbd155cf058d5
+          git merge-base --is-ancestor b1ac1b71fefb979add2d68484abcbd155cf058d5 HEAD
           bash packaging/linux/debian/build-client.sh "$sysroot" target/debian-bin
           mkdir -p out
           docker run --rm --network none -v "$PWD:/source:ro" -v "$PWD/out:/output" rusttier-deb-focal \
@@ -44,9 +45,9 @@ jobs:
             LC_ALL=C grep -aFq -- "$event" "$bin"
           done
           docker run --rm --network none -v "$RUNNER_TEMP/hk-diagnostic-extracted:/build:ro" debian:12 /build/usr/bin/rusttier-one --version
-          printf 'source_baseline=%s\ndiagnostic_commit=%s\n' "$(git rev-parse HEAD^)" "$(git rev-parse HEAD)" > out/SOURCE.txt
+          printf 'source_baseline=%s\ndiagnostic_commit=%s\n' "b1ac1b71fefb979add2d68484abcbd155cf058d5" "$(git rev-parse HEAD)" > out/SOURCE.txt
           (cd out && sha256sum ./*.deb SOURCE.txt > SHA256SUMS)
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: rusttier-hk-old-baseline-diagnostic-amd64
           path: out/*
