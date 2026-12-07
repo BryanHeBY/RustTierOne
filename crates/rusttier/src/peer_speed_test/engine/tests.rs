@@ -1322,24 +1322,51 @@ fn legacy_moon_fallback_keeps_the_first_authenticated_socket_across_keys() {
 #[test]
 fn moon_suite_uses_one_authenticated_session_and_fences_transport_and_phase() {
     for tcp in [false, true] {
-        moon_suite_case(tcp, false, false);
+        moon_suite_case(tcp, false, false, None);
     }
 }
 
 #[cfg(feature = "moon-endpoints")]
 #[test]
 fn moon_suite_cancels_at_handoff_and_retains_confirmed_download() {
-    moon_suite_case(true, true, false);
+    moon_suite_case(true, true, false, None);
 }
 
 #[cfg(feature = "moon-endpoints")]
 #[test]
 fn moon_suite_completed_upload_survives_blocked_final_close() {
-    moon_suite_case(false, false, true);
+    moon_suite_case(false, false, true, None);
 }
 
 #[cfg(feature = "moon-endpoints")]
-fn moon_suite_case(tcp: bool, cancel: bool, block_final_close: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TcpUploadFault {
+    BlockedDone,
+    LostDone,
+    NoPayload,
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn tcp_suite_upload_uses_first_byte_clock_and_does_not_wait_for_sender_done() {
+    for fault in [TcpUploadFault::BlockedDone, TcpUploadFault::LostDone] {
+        moon_suite_case(true, false, false, Some(fault));
+    }
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn tcp_suite_no_upload_payload_times_out_with_download_still_confirmed() {
+    moon_suite_case(true, false, false, Some(TcpUploadFault::NoPayload));
+}
+
+#[cfg(feature = "moon-endpoints")]
+fn moon_suite_case(
+    tcp: bool,
+    cancel: bool,
+    block_final_close: bool,
+    upload_fault: Option<TcpUploadFault>,
+) {
     use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
 
     let address = "192.0.2.10:9993".parse().unwrap();
@@ -1371,6 +1398,12 @@ fn moon_suite_case(tcp: bool, cancel: bool, block_final_close: bool) {
     let (reply, mut result) = tokio::sync::oneshot::channel();
     let (confirmed, snapshot) = tokio::sync::watch::channel(None);
     let start = Instant::now();
+    let mut ready_queued = None;
+    let mut first_upload_queued = None;
+    let mut delayed_upload: Vec<Vec<u8>> = Vec::new();
+    let mut report_seen = false;
+    let duration_ms = if upload_fault.is_some() { 2_000 } else { 1_000 };
+    cw.block_upload_done = upload_fault == Some(TcpUploadFault::BlockedDone);
     let (mut key, mut suite_challenges, mut final_complete, mut dropped_ready) =
         (None, 0, 0, false);
     client.measure_moon(
@@ -1378,7 +1411,7 @@ fn moon_suite_case(tcp: bool, cancel: bool, block_final_close: bool) {
         endpoint,
         NETWORK,
         (
-            PeerSpeedTestOptions::unpaced(1_000),
+            PeerSpeedTestOptions::unpaced(duration_ms),
             PeerMeasurementMode::Both,
         ),
         (
@@ -1392,6 +1425,11 @@ fn moon_suite_case(tcp: bool, cancel: bool, block_final_close: bool) {
     );
     for tick in 1..1200 {
         let now = start + TICK * tick;
+        if first_upload_queued.is_some_and(|first| now >= first + Duration::from_millis(850)) {
+            for packet in std::mem::take(&mut delayed_upload) {
+                server.receive_direct(&mut sw, server_path, &packet, now);
+            }
+        }
         for (packet, route) in std::mem::take(&mut cw.outgoing)
             .into_iter()
             .zip(std::mem::take(&mut cw.routes))
@@ -1431,6 +1469,18 @@ fn moon_suite_case(tcp: bool, cancel: bool, block_final_close: bool) {
                 let old = Message::StartDownload.encode(seen, &[0; PAYLOAD_BYTES]);
                 server.receive_direct(&mut sw, server_path, &old, now);
             }
+            match control {
+                Message::Upload(_) if upload_fault == Some(TcpUploadFault::NoPayload) => continue,
+                Message::Upload(_) if upload_fault.is_some() => {
+                    let first = *first_upload_queued.get_or_insert(now);
+                    if now < first + Duration::from_millis(850) {
+                        delayed_upload.push(packet);
+                        continue;
+                    }
+                }
+                Message::UploadDone(_) if upload_fault.is_some() => continue,
+                _ => {}
+            }
             server.receive_direct(&mut sw, server_path, &packet, now);
         }
         for (packet, route) in std::mem::take(&mut sw.outgoing)
@@ -1445,6 +1495,19 @@ fn moon_suite_case(tcp: bool, cancel: bool, block_final_close: bool) {
                 Message::ChallengeSuiteV1(_) | Message::ChallengeSuiteV2(_)
             ) {
                 suite_challenges += 1;
+            }
+            if upload_fault.is_some() {
+                assert_ne!(
+                    control,
+                    Message::Cancel,
+                    "a responder expiry is not cancellation"
+                );
+                if matches!(control, Message::UploadReport(_)) {
+                    report_seen = true;
+                }
+                if control == Message::ReadyUpload {
+                    ready_queued.get_or_insert(now);
+                }
             }
             if control == Message::ReadyUpload && !dropped_ready {
                 dropped_ready = true;
@@ -1463,6 +1526,11 @@ fn moon_suite_case(tcp: bool, cancel: bool, block_final_close: bool) {
                 ));
                 continue;
             }
+            if control == Message::ReadyUpload
+                && ready_queued.is_some_and(|queued| now < queued + Duration::from_millis(1_550))
+            {
+                continue;
+            }
             client.receive_direct(&mut cw, client_path, &packet, now);
         }
         client.tick(&mut cw, now);
@@ -1475,7 +1543,16 @@ fn moon_suite_case(tcp: bool, cancel: bool, block_final_close: bool) {
         !cancel,
         "interrupted the running suite at the upload handoff"
     );
-    let result = result.try_recv().unwrap().unwrap();
+    let result = result.try_recv().unwrap();
+    if upload_fault == Some(TcpUploadFault::NoPayload) {
+        assert!(matches!(result, Err(PeerSpeedTestError::Timeout)));
+        assert!(!report_seen);
+        let confirmed = snapshot.borrow().unwrap();
+        assert!(confirmed.download.unwrap().bytes_received > 0);
+        assert!(confirmed.upload.is_none());
+        return;
+    }
+    let result = result.unwrap();
     assert_eq!(suite_challenges, 1);
     assert_eq!(final_complete, usize::from(!block_final_close));
     assert!(dropped_ready);
@@ -1484,7 +1561,22 @@ fn moon_suite_case(tcp: bool, cancel: bool, block_final_close: bool) {
     assert_eq!(result.measurement.network_id, NETWORK);
     let floor = if tcp { 4 } else { 8 } * 1024 * 1024;
     assert!(result.measurement.download.unwrap().bytes_received > floor);
-    assert!(result.measurement.upload.unwrap().bytes_received > floor);
+    let upload = result.measurement.upload.unwrap();
+    if upload_fault.is_some() {
+        assert!(report_seen);
+        assert!(
+            first_upload_queued.unwrap() + Duration::from_millis(850)
+                > ready_queued.unwrap() + HANDSHAKE
+        );
+        assert_eq!(
+            upload.duration,
+            Duration::from_millis(u64::from(duration_ms))
+        );
+        assert!(upload.bytes_received > 0);
+        assert!(upload.bytes_received <= upload.bytes_sent);
+    } else {
+        assert!(upload.bytes_received > floor);
+    }
 }
 
 #[test]

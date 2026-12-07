@@ -23,6 +23,12 @@ use route::Route;
 use train::{ReceiveTrain, SendTrain, TCP_CREDIT_BATCH};
 
 const HANDSHAKE: Duration = Duration::from_secs(2);
+// A queued Ready is not a wire delivery. Allow a bounded Ready/first-data
+// round trip separately from the receiver's selected measurement duration.
+const TCP_UPLOAD_FIRST_BYTE: Duration = HANDSHAKE.saturating_mul(2);
+// Once the sender's selected duration ends, the final data and the peer's
+// report can still be in transit. This never extends either measuring window.
+const TCP_UPLOAD_REPORT_WAIT: Duration = HANDSHAKE.saturating_mul(2);
 const RETRY: Duration = Duration::from_millis(200);
 const SUITE_FALLBACK: Duration = Duration::from_secs(1);
 const COOLDOWN: Duration = Duration::from_secs(1);
@@ -474,7 +480,8 @@ impl Engine {
                     session.route.bind(source);
                 }
                 let outcome = session.receive(link, message, now);
-                if matches!(&outcome, Err(error) if !matches!(error, PeerSpeedTestError::Cancelled))
+                if message != Message::Cancel
+                    && matches!(&outcome, Err(error) if !matches!(error, PeerSpeedTestError::Cancelled))
                 {
                     session.cancel(link);
                 }
@@ -1099,6 +1106,31 @@ impl Session {
             _ => {}
         }
         let receiver_owned = self.receiver_owned_download();
+        let receiver_owned_upload = self.receiver_owned_upload();
+        if receiver_owned_upload && let Message::UploadReport(received) = message {
+            // A report may arrive while the sender's optional Done still
+            // waits for queue admission. It is useful only after our own
+            // window and can never confirm more data than we admitted.
+            let report = match &self.stage {
+                Stage::QueueUploadDone(report) | Stage::WaitUploadReport(report) => Some(*report),
+                Stage::SendUpload(train) => train.window_report(self.options, now),
+                _ => None,
+            };
+            if let Some(report) = report
+                && received > 0
+                && received <= report.sent
+            {
+                self.check(link, now)?;
+                return self.complete_operation(
+                    link,
+                    Operation::Upload,
+                    Some(direction(report, received)),
+                    None,
+                    now,
+                );
+            }
+            return Ok(Outcome::Active);
+        }
         match message {
             Message::PrepProbe(probe)
                 if self.reply.is_none()
@@ -1304,6 +1336,23 @@ impl Session {
             }
             // A sender report never extends or gates a receiver-owned Moon window.
             (Stage::ReceiveDownload(_), Message::DownloadDone(_)) if receiver_owned => {}
+            (Stage::ReceiveUpload(train), Message::Upload(sequence)) if receiver_owned_upload => {
+                let first = train.window_end().is_none();
+                let duration = self.options.duration();
+                // receive() already rejected traffic at the absolute
+                // first-byte deadline. Start exactly one receiver window
+                // after the first valid payload, not after Ready admission.
+                train.receive_in_window(sequence, now, duration, self.expiry + duration);
+                if first && let Some(end) = train.window_end() {
+                    self.expiry = end + HANDSHAKE;
+                    self.retry = None;
+                    self.trace(
+                        "upload-first-byte",
+                        format_args!("window_ms={}", duration.as_millis()),
+                    );
+                }
+            }
+            (Stage::ReceiveUpload(_), Message::UploadDone(_)) if receiver_owned_upload => {}
             (Stage::ReceiveUpload(train), Message::Upload(sequence))
             | (Stage::ReceiveDownload(train), Message::Download(sequence)) => {
                 if train
@@ -1396,7 +1445,11 @@ impl Session {
                 self.advance(
                     Stage::ReceiveUpload(ReceiveTrain::new(self.options, now)),
                     Some(Message::ReadyUpload),
-                    self.options.duration() + HANDSHAKE,
+                    if self.receiver_owned_upload() {
+                        TCP_UPLOAD_FIRST_BYTE
+                    } else {
+                        self.options.duration() + HANDSHAKE
+                    },
                     now,
                 );
             }
@@ -1609,6 +1662,10 @@ impl Session {
             && self.route.is_moon()
     }
 
+    fn receiver_owned_upload(&self) -> bool {
+        self.tcp_credit && self.operation == Some(Operation::Upload) && self.options.is_unpaced()
+    }
+
     fn flush_tcp_credit(&mut self, link: &mut impl Link) -> Result<(), RuntimeError> {
         if !self.tcp_credit {
             return Ok(());
@@ -1666,6 +1723,26 @@ impl Session {
                 now,
             );
         }
+        if self.receiver_owned_upload()
+            && let Stage::ReceiveUpload(train) = &self.stage
+            && let Some(received) = train.local_result(now)
+            && now < self.expiry
+        {
+            self.check(link, now)?;
+            self.trace(
+                "upload-report-ready",
+                format_args!("received_frames={received}"),
+            );
+            // The peer-local result must not wait for a TCP control frame
+            // queued behind the older bulk direction. Retry our report only
+            // within the unextended grace from the end of the receive window.
+            self.advance(
+                Stage::WaitReverseComplete,
+                Some(Message::UploadReport(received)),
+                self.expiry.saturating_duration_since(now),
+                now,
+            );
+        }
         // Expiry is the deadline for accepting a report, not for consuming it.
         // Once accepted, settlement is bounded by the report's immutable
         // deadline; the next tick can finish it even if the executor ran late.
@@ -1683,6 +1760,17 @@ impl Session {
                 _ => "other",
             };
             self.trace("deadline", format_args!("stage={stage}"));
+            if self.receiver_owned_upload()
+                && matches!(
+                    self.stage,
+                    Stage::ReceiveUpload(_) | Stage::WaitReverseComplete
+                )
+            {
+                // A responder deadline is not a remote user cancellation.
+                // Let the client's bounded timeout preserve confirmed phases
+                // instead of overwriting them with an ambiguous Cancel.
+                return Ok(Outcome::RemoteCompleted);
+            }
             if self.route.is_moon()
                 && !self.route.is_moon_tcp()
                 && self.options.is_unpaced()
@@ -1946,7 +2034,19 @@ impl Session {
             if let Message::UploadDone(report) = message
                 && route.is_moon_tcp()
             {
-                self.advance(Stage::QueueUploadDone(report), None, HANDSHAKE, now);
+                if self.receiver_owned_upload() {
+                    // The independently timed peer report is authoritative.
+                    // Keep retrying advisory Done for older suite-v2 peers,
+                    // but don't gate receipt or restart its grace on admission.
+                    self.advance(
+                        Stage::WaitUploadReport(report),
+                        Some(Message::UploadDone(report)),
+                        TCP_UPLOAD_REPORT_WAIT,
+                        now,
+                    );
+                } else {
+                    self.advance(Stage::QueueUploadDone(report), None, HANDSHAKE, now);
+                }
             } else {
                 self.advance(stage, Some(message), HANDSHAKE, now);
             }

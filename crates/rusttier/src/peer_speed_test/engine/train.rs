@@ -239,6 +239,19 @@ impl SendTrain {
         Ok((self.sent == options.packet_limit()).then(|| self.report()))
     }
 
+    pub(super) fn window_report(
+        &self,
+        options: PeerSpeedTestOptions,
+        now: Instant,
+    ) -> Option<TrainReport> {
+        (options.is_unpaced() && self.sent > 0 && now >= self.started + options.duration()).then(
+            || TrainReport {
+                sent: self.sent,
+                elapsed_us: options.duration_ms * 1_000,
+            },
+        )
+    }
+
     pub(super) fn retry_delay(&self) -> Duration {
         if self.blocked {
             Duration::from_millis(1)
@@ -302,6 +315,10 @@ impl ReceiveTrain {
         if self.unique != 0 {
             self.local_window_end.get_or_insert(now + duration);
         }
+    }
+
+    pub(super) fn window_end(&self) -> Option<Instant> {
+        self.local_window_end
     }
 
     pub(super) fn local_result(&self, now: Instant) -> Option<u32> {
