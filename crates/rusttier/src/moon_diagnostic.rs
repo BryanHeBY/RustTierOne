@@ -166,7 +166,7 @@ impl MoonTcpStreams {
         Fut: std::future::Future<Output = Result<TcpStream, crate::PeerSpeedTestError>>,
     {
         let options = options.validate_measurement()?;
-        self.measure_independent_moon_tcp(target, mode, observer, move |mode, progress| {
+        Self::measure_independent_moon_tcp(target, mode, observer, move |mode, progress| {
             let stream = connect(target.address);
             async move {
                 let stream = stream.await?;
@@ -179,7 +179,6 @@ impl MoonTcpStreams {
 
     #[cfg(feature = "peer-speed-test")]
     async fn measure_independent_moon_tcp<F, Fut>(
-        &self,
         target: crate::MoonSpeedTestTarget,
         mode: crate::PeerMeasurementMode,
         observer: crate::PeerMeasurementObserver,
@@ -308,5 +307,129 @@ struct ProbeStream<'a>(&'a MoonTcpStreams, i64);
 impl Drop for ProbeStream<'_> {
     fn drop(&mut self) {
         self.0.close(self.1);
+    }
+}
+
+#[cfg(all(test, feature = "peer-speed-test"))]
+mod independent_tests {
+    use super::*;
+    use crate::{
+        MoonMeasurementResult, MoonSpeedTestTarget, PeerMeasurementMode as Mode,
+        PeerMeasurementObserver, PeerMeasurementResult, PeerSpeedTestDirection,
+        PeerSpeedTestError as Error, moon_tcp::FIRST_STREAM_SOCKET,
+    };
+    use std::{future::ready, time::Duration};
+
+    fn target() -> MoonSpeedTestTarget {
+        MoonSpeedTestTarget {
+            world: 11,
+            root: 12,
+            address: "192.0.2.10:9993".parse().unwrap(),
+            network_id: 13,
+        }
+    }
+
+    fn result(target: MoonSpeedTestTarget, mode: Mode, offset: i64) -> MoonMeasurementResult {
+        let socket = FIRST_STREAM_SOCKET + offset;
+        let direction = PeerSpeedTestDirection {
+            bytes_sent: 1_024,
+            bytes_received: 1_024,
+            duration: Duration::from_secs(1),
+        };
+        MoonMeasurementResult {
+            endpoint: ResolvedMoonEndpoint::stream(
+                target.world,
+                target.root,
+                target.address,
+                socket,
+            )
+            .unwrap(),
+            local_socket: socket,
+            measurement: PeerMeasurementResult {
+                peer_id: target.root,
+                network_id: target.network_id,
+                rtt: Duration::from_millis(10 + offset as u64),
+                jitter: (mode == Mode::Ping).then_some(Duration::from_millis(2)),
+                upload: (mode == Mode::Upload).then_some(direction),
+                download: (mode == Mode::Download).then_some(direction),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn one_stalled_direction_cannot_discard_the_other_direction_or_ping() {
+        let target = target();
+        let (confirmed, snapshot) = tokio::sync::watch::channel(None);
+        let mut operations = Vec::new();
+        let summary = MoonTcpStreams::measure_independent_moon_tcp(
+            target,
+            Mode::Both,
+            PeerMeasurementObserver {
+                progress: None,
+                confirmed: Some(confirmed),
+            },
+            |mode, _| {
+                operations.push(mode);
+                let value = match mode {
+                    Mode::Ping => Ok(result(target, mode, 0)),
+                    Mode::Download => Err(Error::Timeout),
+                    Mode::Upload => {
+                        assert!(snapshot.borrow().is_some_and(|r| r.jitter.is_some()));
+                        Ok(result(target, mode, 2))
+                    }
+                    Mode::Both => unreachable!(),
+                };
+                ready(value)
+            },
+        )
+        .await;
+        assert!(matches!(summary, Err(Error::Timeout)));
+        assert_eq!(operations, [Mode::Ping, Mode::Download, Mode::Upload]);
+        let kept = snapshot.borrow().unwrap();
+        assert_eq!(kept.rtt, Duration::from_millis(10));
+        assert_eq!(kept.jitter, Some(Duration::from_millis(2)));
+        assert!(kept.download.is_none());
+        assert_eq!(kept.upload.unwrap().bytes_received, 1_024);
+    }
+
+    #[tokio::test]
+    async fn publish_download_before_upload_and_keep_it_after_upload_failure() {
+        let target = target();
+        let (confirmed, snapshot) = tokio::sync::watch::channel(None);
+        let summary = MoonTcpStreams::measure_independent_moon_tcp(
+            target,
+            Mode::Both,
+            PeerMeasurementObserver {
+                progress: None,
+                confirmed: Some(confirmed),
+            },
+            |mode, _| {
+                ready(match mode {
+                    Mode::Ping => Ok(result(target, mode, 0)),
+                    Mode::Download => Ok(result(target, mode, 1)),
+                    Mode::Upload => {
+                        let before = snapshot.borrow().unwrap();
+                        assert_eq!(before.download.unwrap().bytes_received, 1_024);
+                        assert!(before.upload.is_none());
+                        // A foreign result is not trusted even after the selected root
+                        // previously completed both Ping and Download.
+                        Ok(result(
+                            MoonSpeedTestTarget {
+                                root: target.root + 1,
+                                ..target
+                            },
+                            mode,
+                            2,
+                        ))
+                    }
+                    Mode::Both => unreachable!(),
+                })
+            },
+        )
+        .await;
+        assert!(matches!(summary, Err(Error::Unavailable)));
+        let kept = snapshot.borrow().unwrap();
+        assert!(kept.download.is_some());
+        assert!(kept.upload.is_none());
     }
 }
