@@ -147,6 +147,19 @@ class LiveSpeedPanelTest {
     }
 
     @Test
+    fun exactUdpUploadHidesAdmissionButPreservesPeerReport() {
+        val download = SpeedSample(SpeedPhase.Download, 2_000, 8.0)
+        val admitted = SpeedSample(SpeedPhase.Upload, 2_000, 900.0)
+        val live = SpeedLive(samples = listOf(download, admitted), peakMbps = 900.0)
+        assertEquals(listOf(download, admitted), live.displayedSamples(false))
+        assertEquals(listOf(download), live.displayedSamples(true))
+        val visibleUpload = live.displayedSamples(true).lastPhaseRate(SpeedPhase.Upload, 2_000)
+        assertNull(settledGaugeRate(null, visibleUpload, false))
+        assertNull(settledGaugeRate(null, visibleUpload, true))
+        assertEquals(1.769472, settledGaugeRate(1.769472, visibleUpload, true)!!, 0.0)
+    }
+
+    @Test
     fun terminalTimeoutKeepsConfirmedRatesButDoesNotPresentLiveUploadAsAResult() {
         assertEquals(23.1, settledGaugeRate(23.1, 0.0, true)!!, 0.0)
         assertEquals(0.0, settledGaugeRate(0.0, 124.9, true)!!, 0.0)

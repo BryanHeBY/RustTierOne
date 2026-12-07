@@ -26,4 +26,5 @@
     <string name="peer_speed_export_failed">无法保存诊断。</string>
     <string name="peer_speed_stop">停止测速</string>
     <string name="peer_speed_cancelled">测速已停止。</string>
+    <string name="peer_speed_upload_report_only">上传：仅显示确认结果</string>
 </resources>

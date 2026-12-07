@@ -247,11 +247,17 @@ impl DesktopView {
                 );
                 let report = run.and_then(|run| run.confirmed_report());
                 let completed_report = run.and_then(|run| run.completed_report());
+                let confirmed_upload_only = matches!(
+                    target,
+                    Some(SpeedTestDestination::Moon { endpoint, .. })
+                        if !endpoint.starts_with("tcp://")
+                );
+                let upload_samples = visible_upload_samples(&trace.upload, confirmed_upload_only);
                 let rate_scale = display_rate_scale(
                     trace
                         .download
                         .iter()
-                        .chain(&trace.upload)
+                        .chain(upload_samples.into_iter().flatten())
                         .map(|sample| sample.bits_per_second)
                         .chain(
                             report
@@ -306,6 +312,7 @@ impl DesktopView {
                         SpeedPanelStage {
                             settled: !active && status.is_some(),
                             timed_out,
+                            confirmed_upload_only,
                         },
                         cx,
                     ))
@@ -746,6 +753,7 @@ fn download_color(cx: &App) -> Hsla {
 struct SpeedPanelStage {
     settled: bool,
     timed_out: bool,
+    confirmed_upload_only: bool,
 }
 
 fn speed_metrics_panel(
@@ -754,10 +762,17 @@ fn speed_metrics_panel(
     report: Option<&PeerMeasurementReport>,
     duration_ms: u32,
     rate_scale: f64,
-    SpeedPanelStage { settled, timed_out }: SpeedPanelStage,
+    SpeedPanelStage {
+        settled,
+        timed_out,
+        confirmed_upload_only,
+    }: SpeedPanelStage,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
+    let empty_upload = VecDeque::new();
+    let upload_samples =
+        visible_upload_samples(&trace.upload, confirmed_upload_only).unwrap_or(&empty_upload);
     div()
         .flex()
         .flex_col()
@@ -812,7 +827,7 @@ fn speed_metrics_panel(
                     GaugeReading {
                         title: local("Upload", "上传"),
                         transfer: report.and_then(|r| r.upload.as_ref()),
-                        samples: &trace.upload,
+                        samples: upload_samples,
                         duration_ms,
                         timed_out,
                         historical: settled
@@ -836,7 +851,15 @@ fn speed_metrics_panel(
                     cx,
                 )),
         )
-        .child(speed_chart(local, trace, duration_ms, rate_scale, cx))
+        .child(speed_chart(
+            local,
+            trace,
+            upload_samples,
+            confirmed_upload_only,
+            duration_ms,
+            rate_scale,
+            cx,
+        ))
 }
 
 fn latency_metric(label: &'static str, sample: Option<f64>, cx: &App) -> Div {
@@ -930,6 +953,14 @@ struct GaugeReading<'a> {
     progress: f32,
     color: Hsla,
     rate_scale: f64,
+}
+
+// Exact Moon UDP progress counts queue admissions, not peer-received datagrams.
+fn visible_upload_samples(
+    samples: &VecDeque<RateSample>,
+    confirmed_upload_only: bool,
+) -> Option<&VecDeque<RateSample>> {
+    (!confirmed_upload_only).then_some(samples)
 }
 
 fn gauge_rate(
@@ -1092,6 +1123,8 @@ fn chart_sample_fraction(elapsed_ms: f64, horizontal_max: f64) -> f32 {
 fn speed_chart(
     local: impl Fn(&'static str, &'static str) -> &'static str,
     trace: &SpeedTrace,
+    upload_samples: &VecDeque<RateSample>,
+    confirmed_upload_only: bool,
     duration_ms: u32,
     vertical_max: f64,
     cx: &App,
@@ -1100,9 +1133,13 @@ fn speed_chart(
     let columns = SPEED_COLUMNS.map(|phase| {
         if phase == PeerSpeedTestPhase::Upload {
             (
-                trace.upload.clone(),
+                upload_samples.clone(),
                 theme.muted_foreground,
-                local("Local upload", "本地发送"),
+                if confirmed_upload_only {
+                    local("Upload: final report only", "上传：仅显示确认结果")
+                } else {
+                    local("Local upload", "本地发送")
+                },
             )
         } else {
             (
@@ -1404,6 +1441,41 @@ mod tests {
         assert_eq!(chart_sample_fraction(0., 2_000.), 0.);
         assert_eq!(chart_sample_fraction(500., 2_000.), 0.25);
         assert_eq!(chart_sample_fraction(2_200., 2_000.), 1.);
+    }
+
+    #[test]
+    fn exact_udp_upload_hides_admission_but_preserves_peer_report() {
+        use super::visible_upload_samples;
+
+        let admitted = [RateSample {
+            elapsed_ms: 2_000.,
+            bits_per_second: 900_000_000.,
+        }]
+        .into_iter()
+        .collect();
+        assert!(visible_upload_samples(&admitted, false).is_some());
+        assert!(visible_upload_samples(&admitted, true).is_none());
+        let empty = Default::default();
+        let displayed = visible_upload_samples(&admitted, true).unwrap_or(&empty);
+        assert_eq!(gauge_rate(None, displayed, 2_000, false), None);
+        assert_eq!(gauge_rate(None, displayed, 2_000, true), None);
+        let peer_report = PeerSpeedTestTransfer {
+            bits_per_second: 1_769_472.,
+            bytes_received: 432 * 1024,
+            bytes_sent: 0,
+            duration_ms: 2_000.,
+        };
+        let delivered = gauge_rate(Some(&peer_report), displayed, 2_000, true);
+        assert_eq!(delivered, Some(1_769_472.));
+        assert_eq!(
+            display_rate_scale(
+                displayed
+                    .iter()
+                    .map(|sample| sample.bits_per_second)
+                    .chain(delivered)
+            ),
+            2_000_000.
+        );
     }
 
     #[test]

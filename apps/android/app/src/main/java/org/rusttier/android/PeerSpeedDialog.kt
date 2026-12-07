@@ -337,7 +337,12 @@ internal fun SpeedTestDialogContent(
                             else -> R.string.peer_speed_failed
                         }
                     }
-                    LiveSpeedPanel(state?.live ?: SpeedLive(), seconds, running, state?.measurement, failure, state?.confirmedPartial)
+                    LiveSpeedPanel(
+                        state?.live ?: SpeedLive(), seconds, running, state?.measurement,
+                        failure, state?.confirmedPartial,
+                        confirmedUploadOnly = moon != null &&
+                            !moon.endpoint.url.startsWith("tcp://", ignoreCase = true),
+                    )
                     if (state?.measurement != null) {
                         TextButton(onClick = { PeerSpeedTests.clear(target) }) {
                             Text(stringResource(R.string.peer_speed_edit_options))
@@ -400,9 +405,12 @@ internal fun SpeedTestDialogContent(
 }
 
 internal fun SpeedLive.lastPhaseRate(phase: SpeedPhase, windowMs: Long): Double? =
+    samples.lastPhaseRate(phase, windowMs)
+
+internal fun List<SpeedSample>.lastPhaseRate(phase: SpeedPhase, windowMs: Long): Double? =
     // Late traffic stays in the chart, but the live numeric gauge reports only the selected
     // transfer window; a real zero measured at its deadline is still a valid gauge sample.
-    samples.lastOrNull { it.phase == phase && it.elapsedMs <= windowMs }?.mbps
+    lastOrNull { it.phase == phase && it.elapsedMs <= windowMs }?.mbps
 
 @Composable
 private fun speedRateText(mbps: Double): String =
@@ -412,6 +420,10 @@ private fun speedRateText(mbps: Double): String =
 // One rhythm for both metric columns, gauges and the chart legend.
 internal fun settledGaugeRate(confirmed: Double?, sample: Double?, timedOut: Boolean): Double? =
     confirmed ?: sample.takeUnless { timedOut }
+
+// Exact Moon UDP progress reflects queue admission, not delivery to the other node.
+internal fun SpeedLive.displayedSamples(confirmedUploadOnly: Boolean): List<SpeedSample> =
+    if (confirmedUploadOnly) samples.filterNot { it.phase == SpeedPhase.Upload } else samples
 
 private val speedPanelRowGap = 8.dp
 private val speedPanelDetailGap = 4.dp
@@ -427,6 +439,7 @@ internal fun LiveSpeedPanel(
     result: SpeedMeasurement? = null,
     failure: Int? = null,
     confirmedPartial: ConfirmedSpeedDirections? = null,
+    confirmedUploadOnly: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val label = when {
@@ -437,7 +450,9 @@ internal fun LiveSpeedPanel(
         live.phase == SpeedPhase.Download -> R.string.peer_speed_download
         else -> R.string.peer_speed_phase_latency
     }
-    val peak = maxOf(live.peakMbps, result?.uploadMbps ?: confirmedPartial?.uploadMbps ?: 0.0,
+    val displayedSamples = live.displayedSamples(confirmedUploadOnly)
+    val visiblePeak = if (confirmedUploadOnly) displayedSamples.maxOfOrNull { it.mbps } ?: 0.0 else live.peakMbps
+    val peak = maxOf(visiblePeak, result?.uploadMbps ?: confirmedPartial?.uploadMbps ?: 0.0,
         result?.downloadMbps ?: confirmedPartial?.downloadMbps ?: 0.0)
     // Scale the drawings, not the traffic. Shared bands keep the two gauges comparable.
     val gaugeScale = speedGaugeScale(peak)
@@ -457,7 +472,7 @@ internal fun LiveSpeedPanel(
                 val active = running && live.phase == phase
                 val done = finalRate != null || (running && live.transferOrder.size == 2 &&
                     live.transferOrder.first() == phase)
-                val lastRate = live.lastPhaseRate(phase, seconds.coerceAtLeast(1) * 1000L)
+                val lastRate = displayedSamples.lastPhaseRate(phase, seconds.coerceAtLeast(1) * 1000L)
                 SpeedGauge(
                     stringResource(if (upload) R.string.peer_speed_upload else R.string.peer_speed_download),
                     settledGaugeRate(finalRate, lastRate, !running &&
@@ -480,7 +495,7 @@ internal fun LiveSpeedPanel(
         Text(stringResource(label), Modifier.fillMaxWidth(), minLines = 2, maxLines = 2,
             textAlign = TextAlign.Center, overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.bodySmall, color = if (failure != null) colors.error else colors.onSurfaceVariant)
-        SpeedHistory(live, seconds, gaugeScale)
+        SpeedHistory(displayedSamples, seconds, gaugeScale, confirmedUploadOnly)
     }
 }
 
@@ -505,15 +520,15 @@ private fun SpeedMetric(label: String, ms: Double?, modifier: Modifier) {
 }
 
 @Composable
-private fun SpeedHistory(live: SpeedLive, seconds: Int, scaleMbps: Double) {
+private fun SpeedHistory(samples: List<SpeedSample>, seconds: Int, scaleMbps: Double, confirmedUploadOnly: Boolean) {
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(speedPanelDetailGap)) {
         Text(stringResource(R.string.peer_speed_live_history), style = MaterialTheme.typography.labelLarge)
-        val graphDescription = stringResource(R.string.peer_speed_graph_description, live.samples.size)
+        val graphDescription = stringResource(R.string.peer_speed_graph_description, samples.size)
         Canvas(Modifier.fillMaxWidth().height(speedChartHeight).semantics { contentDescription = graphDescription }) {
             val length = seconds * 1000L
             // Each transfer owns one chart half, including when a final sample exceeds its duration.
-            val halfScale = maxOf(1L, length, live.samples.maxOfOrNull { it.elapsedMs } ?: 0L)
+            val halfScale = maxOf(1L, length, samples.maxOfOrNull { it.elapsedMs } ?: 0L)
             val gap = speedPanelRowGap.toPx()
             val edge = speedGaugeEdgeInset.toPx()
             val columnWidth = (size.width - gap).coerceAtLeast(0f) / 2
@@ -527,7 +542,7 @@ private fun SpeedHistory(live: SpeedLive, seconds: Int, scaleMbps: Double) {
                 drawLine(colors.outlineVariant, Offset(left, edge + plotHeight),
                     Offset(left + plotWidth, edge + plotHeight), 1.dp.toPx())
                 var last: Offset? = null
-                for (sample in live.samples.filter { it.phase == phase }) {
+                for (sample in samples.filter { it.phase == phase }) {
                     val point = Offset(
                         left + (sample.elapsedMs.toFloat() / halfScale).coerceIn(0f, 1f) * plotWidth,
                         edge + (1 - sample.mbps / scaleMbps).toFloat().coerceIn(0f, 1f) * plotHeight,
@@ -541,7 +556,12 @@ private fun SpeedHistory(live: SpeedLive, seconds: Int, scaleMbps: Double) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(speedPanelRowGap)) {
             for (phase in speedDirections) {
                 val upload = phase == SpeedPhase.Upload
-                Text(stringResource(if (upload) R.string.peer_speed_upload else R.string.peer_speed_download),
+                val legend = when {
+                    upload && confirmedUploadOnly -> R.string.peer_speed_upload_report_only
+                    upload -> R.string.peer_speed_upload
+                    else -> R.string.peer_speed_download
+                }
+                Text(stringResource(legend),
                     Modifier.weight(1f), textAlign = TextAlign.Center,
                     color = if (upload) colors.onSurfaceVariant else colors.primary,
                     style = MaterialTheme.typography.labelSmall)

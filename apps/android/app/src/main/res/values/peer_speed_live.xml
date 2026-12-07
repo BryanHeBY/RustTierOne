@@ -26,4 +26,5 @@
     <string name="peer_speed_export_failed">Could not save diagnostics.</string>
     <string name="peer_speed_stop">Stop test</string>
     <string name="peer_speed_cancelled">Test stopped.</string>
+    <string name="peer_speed_upload_report_only">Upload: final report only</string>
 </resources>
