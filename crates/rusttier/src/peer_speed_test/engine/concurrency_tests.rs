@@ -11,11 +11,17 @@ const NETWORK: u64 = 0x0123_4567_89ab_cdef;
 struct Wire {
     frames: Vec<Vec<u8>>,
     unauthorized: bool,
+    credential_advertisements: Vec<(u64, u64)>,
 }
 
 impl Link for Wire {
     fn authorize(&mut self, peer: u64, network: u64) -> Result<bool, RuntimeError> {
         Ok(!self.unauthorized && matches!(peer, CLIENT | SERVER) && network == NETWORK)
+    }
+
+    fn prepare_support(&mut self, peer: u64, network: u64) -> Result<bool, RuntimeError> {
+        self.credential_advertisements.push((peer, network));
+        self.authorize(peer, network)
     }
 
     fn send(&mut self, _peer: u64, _route: Route, frame: &[u8]) -> Result<bool, RuntimeError> {
@@ -267,4 +273,105 @@ fn concurrent_opposite_directions_count_each_bulk_packet_once() {
     {
         assert_eq!(report.bytes_received, count * PAYLOAD_BYTES as u64);
     }
+}
+
+#[test]
+fn udp_open_refreshes_asymmetric_cached_credentials_and_retries_one_lost_advertisement() {
+    for lose_first in [false, true] {
+        let start = Instant::now();
+        let (endpoint, at_client, at_server) = paths(false);
+        let (mut client, mut server) = (Engine::default(), Engine::default());
+        let (mut cw, mut sw) = (
+            Wire::default(),
+            Wire {
+                unauthorized: true,
+                ..Wire::default()
+            },
+        );
+        let mut result = measure(&mut client, &mut cw, endpoint, start);
+        let mut attempted = 0;
+        for tick in 0..400 {
+            let now = start + TICK * tick;
+            for credentials in std::mem::take(&mut cw.credential_advertisements) {
+                assert_eq!(credentials, (SERVER, NETWORK));
+                attempted += 1;
+                if attempted > usize::from(lose_first) {
+                    sw.unauthorized = false;
+                }
+            }
+            for frame in std::mem::take(&mut cw.frames) {
+                server.receive_direct(&mut sw, at_server, &frame, now);
+                if sw.unauthorized {
+                    assert!(!server.active());
+                    assert!(sw.frames.is_empty());
+                }
+            }
+            for frame in std::mem::take(&mut sw.frames) {
+                client.receive_direct(&mut cw, at_client, &frame, now);
+            }
+            client.tick(&mut cw, now);
+            server.tick(&mut sw, now);
+        }
+        assert!(result.try_recv().unwrap().is_ok());
+        assert_eq!(attempted, 1 + usize::from(lose_first));
+    }
+}
+
+#[test]
+fn udp_credential_refresh_never_replaces_local_authorization() {
+    let start = Instant::now();
+    let (endpoint, _, _) = paths(false);
+    let mut client = Engine::default();
+    let mut cw = Wire {
+        unauthorized: true,
+        ..Wire::default()
+    };
+    assert!(matches!(
+        measure(&mut client, &mut cw, endpoint, start)
+            .try_recv()
+            .unwrap(),
+        Err(PeerSpeedTestError::Unauthorized)
+    ));
+    assert!(cw.frames.is_empty() && cw.credential_advertisements.is_empty());
+
+    cw.unauthorized = false;
+    let mut result = measure(&mut client, &mut cw, endpoint, start);
+    assert_eq!(cw.credential_advertisements.len(), 1);
+    cw.unauthorized = true;
+    client.tick(&mut cw, start + UDP_OPEN_CREDENTIAL_REFRESH);
+    assert!(matches!(
+        result.try_recv().unwrap(),
+        Err(PeerSpeedTestError::Unauthorized)
+    ));
+    assert_eq!(cw.credential_advertisements.len(), 1);
+    assert!(!client.active());
+}
+
+#[test]
+fn udp_challenge_on_selected_route_is_confirmed_support_even_when_ready_is_lost() {
+    let start = Instant::now();
+    let (endpoint, at_client, at_server) = paths(false);
+    let (mut client, mut server) = (Engine::default(), Engine::default());
+    let (mut cw, mut sw) = (Wire::default(), Wire::default());
+    let mut result = measure(&mut client, &mut cw, endpoint, start);
+    let mut dropped_ready = 0;
+    for tick in 0..400 {
+        let now = start + TICK * tick;
+        for frame in std::mem::take(&mut cw.frames) {
+            server.receive_direct(&mut sw, at_server, &frame, now);
+        }
+        for frame in std::mem::take(&mut sw.frames) {
+            match Message::decode(&frame).unwrap().1 {
+                Message::Ready => dropped_ready += 1,
+                _ => client.receive_direct(&mut cw, at_client, &frame, now),
+            }
+        }
+        client.tick(&mut cw, now);
+        server.tick(&mut sw, now);
+    }
+    assert!(dropped_ready > 1);
+    assert!(matches!(
+        result.try_recv().unwrap(),
+        Err(PeerSpeedTestError::Timeout)
+    ));
 }

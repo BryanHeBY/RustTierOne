@@ -47,6 +47,8 @@ const OPERATION_OPEN_TIMEOUT: Duration =
 // Only the UDP download-to-upload handoff gets extra recovery time.
 const UDP_HANDOFF_OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const UDP_HANDOFF_COMPLETE_RETRIES: u8 = 5;
+// Native membership advertisements are rate-limited to once per second.
+const UDP_OPEN_CREDENTIAL_REFRESH: Duration = Duration::from_millis(1_100);
 const CHECK_AUTHORIZATION: Duration = Duration::from_millis(100);
 const ADMISSION_INTERVAL: Duration = Duration::from_millis(40);
 // Each direction of ownership has its own quota so inbound saturation cannot
@@ -471,6 +473,7 @@ impl Engine {
             } else {
                 Message::OpenOperation(operation, options)
             };
+            session.refresh_udp_open_credentials(link, now);
             session.send(link, open)?;
             session.retry = Some((open, now + RETRY));
             Ok(session)
@@ -1098,6 +1101,7 @@ struct Session {
     expiry: Instant,
     authorization: Instant,
     retry: Option<(Message, Instant)>,
+    refresh_udp_credentials_at: Option<Instant>,
     previous_udp_completion: Option<(Key, u8)>,
     stage: Stage,
     reply: Option<Reply>,
@@ -1142,6 +1146,7 @@ impl Session {
             expiry: now + HANDSHAKE,
             authorization: now + CHECK_AUTHORIZATION,
             retry: None,
+            refresh_udp_credentials_at: None,
             previous_udp_completion: None,
             stage,
             reply: None,
@@ -1301,6 +1306,29 @@ impl Session {
         self.credit_sent = 0;
         self.retry = retry.map(|message| (message, now));
         self.expiry = now + timeout;
+    }
+
+    fn refresh_udp_open_credentials(&mut self, link: &mut impl Link, now: Instant) {
+        if !self.route.is_moon()
+            || self.route.is_moon_tcp()
+            || !matches!(self.stage, Stage::Opening)
+            || self
+                .refresh_udp_credentials_at
+                .is_some_and(|next| now < next)
+        {
+            return;
+        }
+        self.refresh_udp_credentials_at = Some(now + UDP_OPEN_CREDENTIAL_REFRESH);
+        // A cached remote COM doesn't prove the remote still has ours. Reuse
+        // the existing signed control advertisement on this network while
+        // Open is pending, never an alternate measurement path. A delayed or
+        // unavailable advertisement does not relax either endpoint's check.
+        let outcome = match link.prepare_support(self.peer, self.key.network) {
+            Ok(true) => "requested",
+            Ok(false) => "not-ready",
+            Err(_) => "error",
+        };
+        self.trace("udp-open-credentials", format_args!("outcome={outcome}"));
     }
 
     fn check(&mut self, link: &mut impl Link, now: Instant) -> Result<(), PeerSpeedTestError> {
@@ -2060,6 +2088,15 @@ impl Session {
                 // confirmed result via the normal partial-timeout path.
                 return Err(PeerSpeedTestError::Timeout);
             }
+            if self.route.is_moon()
+                && !self.route.is_moon_tcp()
+                && self.operation.is_some()
+                && matches!(self.stage, Stage::Confirming)
+            {
+                // A matching Challenge already proved support on this exact UDP
+                // route. Waiting for Ready is a timeout, not missing capability.
+                return Err(PeerSpeedTestError::Timeout);
+            }
             return Err(
                 if self.operation.is_some()
                     && matches!(self.stage, Stage::Opening | Stage::Confirming)
@@ -2100,6 +2137,9 @@ impl Session {
         if let Some((message, retry)) = self.retry
             && now >= retry
         {
+            if self.operation.is_some() {
+                self.refresh_udp_open_credentials(link, now);
+            }
             if matches!(message, Message::OpenOperation(Operation::Upload, _))
                 && let Some((key, remaining)) = self.previous_udp_completion
             {
