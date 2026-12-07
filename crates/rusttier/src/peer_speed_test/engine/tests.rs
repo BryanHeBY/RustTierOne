@@ -1271,7 +1271,7 @@ fn legacy_moon_fallback_keeps_the_first_authenticated_socket_across_keys() {
             .zip(std::mem::take(&mut cw.routes))
         {
             match message(&packet) {
-                Message::OpenSuiteV1(..) => continue,
+                Message::OpenSuiteV1(..) | Message::OpenSuiteV2(..) => continue,
                 Message::OpenOperation(Operation::Ping, _) => {}
                 _ => assert!(
                     matches!(route, Route::Moon { endpoint: selected, socket: Some(17) } if selected == endpoint)
@@ -1399,7 +1399,7 @@ fn moon_suite_case(tcp: bool, cancel: bool, block_final_close: bool) {
             let (seen, control) = Message::decode(&packet).unwrap();
             assert_eq!(seen, *key.get_or_insert(seen));
             match control {
-                Message::OpenSuiteV1(..) => {}
+                Message::OpenSuiteV1(..) | Message::OpenSuiteV2(..) => {}
                 Message::OpenOperation(..) => panic!("suite reopened an operation"),
                 _ => assert!(
                     matches!(route, Route::Moon { endpoint: selected, socket: Some(bound) } if bound == socket && selected == endpoint)
@@ -1440,7 +1440,10 @@ fn moon_suite_case(tcp: bool, cancel: bool, block_final_close: bool) {
             assert!(matches!(route, Route::DirectReply(received) if received == server_path));
             let (seen, control) = Message::decode(&packet).unwrap();
             assert_eq!(Some(seen), key);
-            if matches!(control, Message::ChallengeSuiteV1(_)) {
+            if matches!(
+                control,
+                Message::ChallengeSuiteV1(_) | Message::ChallengeSuiteV2(_)
+            ) {
                 suite_challenges += 1;
             }
             if control == Message::ReadyUpload && !dropped_ready {
@@ -1479,8 +1482,9 @@ fn moon_suite_case(tcp: bool, cancel: bool, block_final_close: bool) {
     assert_eq!(result.endpoint, endpoint);
     assert_eq!(result.local_socket, socket);
     assert_eq!(result.measurement.network_id, NETWORK);
-    assert!(result.measurement.download.unwrap().bytes_received > 8 * 1024 * 1024);
-    assert!(result.measurement.upload.unwrap().bytes_received > 8 * 1024 * 1024);
+    let floor = if tcp { 4 } else { 8 } * 1024 * 1024;
+    assert!(result.measurement.download.unwrap().bytes_received > floor);
+    assert!(result.measurement.upload.unwrap().bytes_received > floor);
 }
 
 #[test]
@@ -2084,7 +2088,7 @@ fn composed_moon_handoff_case(tcp: bool, drop_upload: bool) {
                 continue;
             }
             let (key, control) = Message::decode(&packet).unwrap();
-            if matches!(control, Message::OpenSuiteV1(..)) {
+            if matches!(control, Message::OpenSuiteV1(..) | Message::OpenSuiteV2(..)) {
                 continue;
             }
             if !tcp {
@@ -2325,4 +2329,74 @@ fn moon_udp_responder_remembers_completion_before_sender_window_ends() {
             assert_eq!(responder.session.as_ref().unwrap().key, upload);
         }
     }
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn tcp_suite_bounds_unread_download_and_stops_bulk_before_acknowledging_upload() {
+    use super::train::TCP_CREDIT_WINDOW;
+    use crate::DirectUserMessagePath;
+
+    let now = Instant::now();
+    let key = Key {
+        session: 2,
+        network: NETWORK,
+    };
+    let route = Route::DirectReply(DirectUserMessagePath {
+        origin: NodeId(CLIENT),
+        remote: "192.0.2.2:5000".parse().unwrap(),
+        socket: crate::moon_tcp::FIRST_STREAM_SOCKET,
+    });
+    let mut link = TestLink::new(CLIENT);
+    let mut session = Session::new(
+        CLIENT,
+        key,
+        route,
+        PeerSpeedTestOptions::unpaced(2_000),
+        Stage::SendDownload(SendTrain::new(now)),
+        now,
+    )
+    .unwrap();
+    session.suite = true;
+    session.tcp_credit = true;
+    session.operation = Some(Operation::Download);
+    session.expiry = now + Duration::from_secs(4);
+
+    // The transport accepts all writes into a modeled kernel/proxy buffer,
+    // but the receiving engine stops consuming frames. No extra payload can
+    // overtake a phase boundary just because the kernel still accepts writes.
+    for tick in 1..20 {
+        session.tick(&mut link, now + TICK * tick).unwrap();
+    }
+    assert_eq!(link.outgoing.len(), TCP_CREDIT_WINDOW as usize);
+    for bad in [
+        Message::UploadCredit(TCP_CREDIT_WINDOW),
+        Message::DownloadCredit(TCP_CREDIT_WINDOW + 1),
+    ] {
+        session.receive(&mut link, bad, now + TICK * 20).unwrap();
+    }
+    session.tick(&mut link, now + TICK * 20).unwrap();
+    assert_eq!(link.outgoing.len(), TCP_CREDIT_WINDOW as usize);
+
+    // A valid acknowledgment restores precisely its own cumulative credit.
+    // Duplicate/backwards acknowledgments cannot restore credit twice.
+    for credit in [8, 8, 4] {
+        session
+            .receive(&mut link, Message::DownloadCredit(credit), now + TICK * 21)
+            .unwrap();
+        session.tick(&mut link, now + TICK * 21).unwrap();
+    }
+    assert_eq!(link.outgoing.len(), TCP_CREDIT_WINDOW as usize + 8);
+    session
+        .receive(&mut link, Message::StartUpload, now + TICK * 22)
+        .unwrap();
+    session.tick(&mut link, now + TICK * 22).unwrap();
+    let after_handoff = link.outgoing.len();
+    assert_eq!(after_handoff, TCP_CREDIT_WINDOW as usize + 9);
+    assert_eq!(message(link.outgoing.last().unwrap()), Message::ReadyUpload);
+    for tick in 23..41 {
+        session.tick(&mut link, now + TICK * tick).unwrap();
+    }
+    assert_eq!(link.outgoing.len(), after_handoff);
+    assert!(matches!(session.stage, Stage::ReceiveUpload(_)));
 }

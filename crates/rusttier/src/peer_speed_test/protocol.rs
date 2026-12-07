@@ -87,6 +87,12 @@ pub(super) enum Message {
     // Additive negotiation: legacy v2 peers ignore these tags.
     OpenSuiteV1(PeerSpeedTestOptions, u32),
     ChallengeSuiteV1(u64),
+    // V2 explicitly negotiates bounded TCP bulk credit. ACKs are transport
+    // flow control only, never the final upload measurement.
+    OpenSuiteV2(PeerSpeedTestOptions, u32),
+    ChallengeSuiteV2(u64),
+    DownloadCredit(u32),
+    UploadCredit(u32),
 }
 
 impl Message {
@@ -118,6 +124,10 @@ impl Message {
             Self::ChallengeOperation(..) => (24, 9),
             Self::OpenSuiteV1(..) => (25, 16),
             Self::ChallengeSuiteV1(_) => (26, 8),
+            Self::OpenSuiteV2(..) => (27, 16),
+            Self::ChallengeSuiteV2(_) => (28, 8),
+            Self::DownloadCredit(_) => (29, 4),
+            Self::UploadCredit(_) => (30, 4),
         };
         let mut output = Vec::with_capacity(HEADER + len);
         output.extend([VERSION, tag]);
@@ -131,13 +141,14 @@ impl Message {
             Self::Open(options)
             | Self::OpenReversed(options)
             | Self::OpenSuiteV1(options, _)
+            | Self::OpenSuiteV2(options, _)
             | Self::OpenOperation(_, options) => {
                 output.extend(options.duration_ms.to_be_bytes());
                 output.extend(options.max_bytes_per_second.to_be_bytes());
                 output.extend(options.max_bytes_per_direction.to_be_bytes());
                 if let Self::OpenOperation(operation, _) = self {
                     output.push(operation as u8);
-                } else if let Self::OpenSuiteV1(_, id) = self {
+                } else if let Self::OpenSuiteV1(_, id) | Self::OpenSuiteV2(_, id) = self {
                     output.extend(id.to_be_bytes());
                 }
             }
@@ -146,6 +157,7 @@ impl Message {
             | Self::LatencyProbe(nonce)
             | Self::ChallengeReversed(nonce)
             | Self::ChallengeSuiteV1(nonce)
+            | Self::ChallengeSuiteV2(nonce)
             | Self::PrepProbe(nonce)
             | Self::PrepReply(nonce)
             | Self::LatencyReply(nonce) => output.extend(nonce.to_be_bytes()),
@@ -157,7 +169,9 @@ impl Message {
                 output.extend(report.sent.to_be_bytes());
                 output.extend(report.elapsed_us.to_be_bytes());
             }
-            Self::UploadReport(count) => output.extend(count.to_be_bytes()),
+            Self::UploadReport(count) | Self::UploadCredit(count) | Self::DownloadCredit(count) => {
+                output.extend(count.to_be_bytes())
+            }
             Self::CapabilityQuery => output.push(0),
             Self::CapabilityReply { moon_endpoint } => output.push(u8::from(moon_endpoint)),
             Self::Ready
@@ -189,13 +203,13 @@ impl Message {
             })
         };
         let message = match (payload[1], tail.len()) {
-            (1 | 17, 12) | (23, 13) | (25, 16) => {
+            (1 | 17, 12) | (23, 13) | (25 | 27, 16) => {
                 let options = PeerSpeedTestOptions {
                     duration_ms: read_count()?,
                     max_bytes_per_second: u32::from_be_bytes(tail[4..8].try_into().ok()?),
                     max_bytes_per_direction: u32::from_be_bytes(tail[8..12].try_into().ok()?),
                 };
-                let options = if matches!(payload[1], 23 | 25) {
+                let options = if matches!(payload[1], 23 | 25 | 27) {
                     options.validate_measurement()
                 } else {
                     options.validate()
@@ -204,12 +218,16 @@ impl Message {
                 match payload[1] {
                     17 => Self::OpenReversed(options),
                     23 => Self::OpenOperation(Operation::decode(tail[12])?, options),
-                    25 => {
+                    25 | 27 => {
                         let id = u32::from_be_bytes(tail[12..].try_into().ok()?);
                         if id == 0 {
                             return None;
                         }
-                        Self::OpenSuiteV1(options, id)
+                        if payload[1] == 27 {
+                            Self::OpenSuiteV2(options, id)
+                        } else {
+                            Self::OpenSuiteV1(options, id)
+                        }
                     }
                     _ => Self::Open(options),
                 }
@@ -235,6 +253,9 @@ impl Message {
                 u64::from_be_bytes(tail[..8].try_into().ok()?),
             ),
             (26, 8) => Self::ChallengeSuiteV1(u64::from_be_bytes(tail.try_into().ok()?)),
+            (28, 8) => Self::ChallengeSuiteV2(u64::from_be_bytes(tail.try_into().ok()?)),
+            (29, 4) => Self::DownloadCredit(read_count()?),
+            (30, 4) => Self::UploadCredit(read_count()?),
             (19, 0) => Self::StartUpload,
             (20, 0) => Self::ReadyUpload,
             (15 | 16 | 21 | 22, 8) => {

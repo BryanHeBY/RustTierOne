@@ -20,7 +20,7 @@ use super::{
 };
 
 use route::Route;
-use train::{ReceiveTrain, SendTrain};
+use train::{ReceiveTrain, SendTrain, TCP_CREDIT_BATCH};
 
 const HANDSHAKE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_millis(200);
@@ -321,12 +321,13 @@ impl Engine {
             let operation = ClientPlan::first(mode);
             session.operation = Some(operation);
             session.suite = route.is_moon() && mode == PeerMeasurementMode::Both;
+            session.tcp_credit = session.suite && route.is_moon_tcp();
             session.expiry = now + OPERATION_OPEN_TIMEOUT;
             let open = if session.suite {
                 // Separate log correlation from the opaque wire/session key.
                 let id = ((nonce()? >> 32) as u32).max(1);
                 session.suite_trace_id = Some(id);
-                Message::OpenSuiteV1(options, id)
+                session.suite_open(id)
             } else {
                 Message::OpenOperation(operation, options)
             };
@@ -478,7 +479,7 @@ impl Engine {
                     session.cancel(link);
                 }
                 self.finish(outcome, now);
-            } else if let Message::OpenSuiteV1(_, id) = message {
+            } else if let Message::OpenSuiteV1(_, id) | Message::OpenSuiteV2(_, id) = message {
                 crate::speed_diagnostics::record(format_args!(
                     "event=suite-admission side=responder suite_id={id} decision=slot-busy"
                 ));
@@ -487,7 +488,10 @@ impl Engine {
                 && session.peer == peer
                 && matches!(
                     message,
-                    Message::ChallengeSuiteV1(_) | Message::Ready | Message::ReadyUpload
+                    Message::ChallengeSuiteV1(_)
+                        | Message::ChallengeSuiteV2(_)
+                        | Message::Ready
+                        | Message::ReadyUpload
                 )
             {
                 session.trace(
@@ -497,13 +501,21 @@ impl Engine {
             }
             return;
         }
-        let (options, reversed, operation, suite_id) = match message {
-            Message::Open(options) => (options, false, None, None),
-            Message::OpenReversed(options) => (options, true, None, None),
-            Message::OpenOperation(operation, options) => (options, false, Some(operation), None),
+        let (options, reversed, operation, suite_id, tcp_credit) = match message {
+            Message::Open(options) => (options, false, None, None, false),
+            Message::OpenReversed(options) => (options, true, None, None, false),
+            Message::OpenOperation(operation, options) => {
+                (options, false, Some(operation), None, false)
+            }
             #[cfg(feature = "moon-endpoints")]
             Message::OpenSuiteV1(options, id) if matches!(source, Route::DirectReply(_)) => {
-                (options, false, Some(Operation::Ping), Some(id))
+                (options, false, Some(Operation::Ping), Some(id), false)
+            }
+            #[cfg(feature = "moon-endpoints")]
+            Message::OpenSuiteV2(options, id)
+                if matches!(source, Route::DirectReply(_)) && source.is_moon_tcp() =>
+            {
+                (options, false, Some(Operation::Ping), Some(id), true)
             }
             _ => return,
         };
@@ -541,6 +553,7 @@ impl Engine {
             session.reversed = reversed;
             session.operation = operation;
             session.suite = suite_id.is_some();
+            session.tcp_credit = tcp_credit;
             session.suite_trace_id = suite_id;
             if session.suite {
                 session.trace("suite-admission", format_args!("decision=accepted"));
@@ -862,6 +875,8 @@ struct Session {
     download: Option<PeerSpeedTestDirection>,
     operation: Option<Operation>,
     suite: bool,
+    tcp_credit: bool,
+    credit_sent: u32,
     suite_trace_id: Option<u32>,
     started: Instant,
     plan: Option<ClientPlan>,
@@ -904,6 +919,8 @@ impl Session {
             download: None,
             operation: None,
             suite: false,
+            tcp_credit: false,
+            credit_sent: 0,
             suite_trace_id: None,
             started: now,
             plan: None,
@@ -935,7 +952,8 @@ impl Session {
     fn accepts_challenge(&self, message: Message) -> bool {
         if let Some(expected) = self.operation {
             return match message {
-                Message::ChallengeSuiteV1(proof) => self.suite && proof != 0,
+                Message::ChallengeSuiteV1(proof) => self.suite && !self.tcp_credit && proof != 0,
+                Message::ChallengeSuiteV2(proof) => self.suite && self.tcp_credit && proof != 0,
                 Message::ChallengeOperation(op, proof) => {
                     op == expected && proof != 0 && (!self.suite || self.legacy_opened.is_some())
                 }
@@ -949,8 +967,18 @@ impl Session {
         }
     }
 
+    fn suite_open(&self, id: u32) -> Message {
+        if self.tcp_credit {
+            Message::OpenSuiteV2(self.options, id)
+        } else {
+            Message::OpenSuiteV1(self.options, id)
+        }
+    }
+
     fn challenge(&self, nonce: u64) -> Message {
-        if self.suite {
+        if self.tcp_credit {
+            Message::ChallengeSuiteV2(nonce)
+        } else if self.suite {
             Message::ChallengeSuiteV1(nonce)
         } else if let Some(operation) = self.operation {
             Message::ChallengeOperation(operation, nonce)
@@ -971,6 +999,8 @@ impl Session {
             Message::Complete => Some("complete"),
             Message::OpenSuiteV1(..) => Some("open-suite-v1"),
             Message::ChallengeSuiteV1(_) => Some("challenge-suite-v1"),
+            Message::OpenSuiteV2(..) => Some("open-suite-v2"),
+            Message::ChallengeSuiteV2(_) => Some("challenge-suite-v2"),
             Message::StartDownload if self.suite => Some("suite-start-download"),
             Message::StartUpload if self.suite => Some("suite-start-upload"),
             Message::ReadyUpload if self.suite => Some("suite-ready-upload"),
@@ -1027,6 +1057,7 @@ impl Session {
             );
         }
         self.stage = stage;
+        self.credit_sent = 0;
         self.retry = retry.map(|message| (message, now));
         self.expiry = now + timeout;
     }
@@ -1145,17 +1176,26 @@ impl Session {
             self.options.duration() + HANDSHAKE
         };
         let challenge_accepted = self.accepts_challenge(message);
+        let replay_suite_open = self.suite_trace_id.map(|id| self.suite_open(id));
         match (&mut self.stage, message) {
             (
                 Stage::Opening,
                 Message::Challenge(proof)
                 | Message::ChallengeReversed(proof)
                 | Message::ChallengeOperation(_, proof)
-                | Message::ChallengeSuiteV1(proof),
+                | Message::ChallengeSuiteV1(proof)
+                | Message::ChallengeSuiteV2(proof),
             ) if challenge_accepted => {
-                self.suite = matches!(message, Message::ChallengeSuiteV1(_));
+                self.suite = matches!(
+                    message,
+                    Message::ChallengeSuiteV1(_) | Message::ChallengeSuiteV2(_)
+                );
+                self.tcp_credit = matches!(message, Message::ChallengeSuiteV2(_));
                 if self.suite_trace_id.is_some() {
-                    self.trace("suite-negotiated", format_args!("suite={}", self.suite));
+                    self.trace(
+                        "suite-negotiated",
+                        format_args!("suite={} tcp_credit={}", self.suite, self.tcp_credit),
+                    );
                 }
                 self.previous_udp_completion = None;
                 if self.operation == Some(Operation::Upload) {
@@ -1196,10 +1236,10 @@ impl Session {
                 open @ (Message::Open(_)
                 | Message::OpenReversed(_)
                 | Message::OpenOperation(..)
-                | Message::OpenSuiteV1(..)),
+                | Message::OpenSuiteV1(..)
+                | Message::OpenSuiteV2(..)),
             ) if if self.suite {
-                self.suite_trace_id
-                    .is_some_and(|id| open == Message::OpenSuiteV1(self.options, id))
+                replay_suite_open.is_some_and(|replay| open == replay)
                     || open == Message::OpenOperation(Operation::Ping, self.options)
             } else {
                 match self.operation {
@@ -1326,8 +1366,31 @@ impl Session {
                     now,
                 );
             }
-            (Stage::WaitComplete, Message::StartUpload) if self.suite => {
+            (Stage::SendDownload(train), Message::DownloadCredit(received))
+            | (Stage::SendUpload(train), Message::UploadCredit(received))
+                if self.tcp_credit =>
+            {
+                train.acknowledge(received);
+            }
+            (stage @ (Stage::WaitComplete | Stage::SendDownload(_)), Message::StartUpload)
+                if self.suite
+                    && (matches!(stage, Stage::WaitComplete)
+                        || (self.tcp_credit && self.options.is_unpaced())) =>
+            {
+                // In unpaced suite v2 the client owns the download window.
+                // Stop generating this phase on its authenticated handoff;
+                // previously admitted frames still drain in FIFO order.
+                let outstanding = match stage {
+                    Stage::SendDownload(train) => Some(train.outstanding()),
+                    _ => None,
+                };
                 self.check(link, now)?;
+                if let Some(outstanding) = outstanding {
+                    self.trace(
+                        "suite-download-stop",
+                        format_args!("unacknowledged_frames={outstanding}"),
+                    );
+                }
                 self.operation = Some(Operation::Upload);
                 self.last_latency_reply = None;
                 self.advance(
@@ -1546,6 +1609,28 @@ impl Session {
             && self.route.is_moon()
     }
 
+    fn flush_tcp_credit(&mut self, link: &mut impl Link) -> Result<(), RuntimeError> {
+        if !self.tcp_credit {
+            return Ok(());
+        }
+        // TCP reads ordered frames. A higher authenticated sequence proves
+        // the earlier bytes drained from the connection, even if the runtime
+        // dropped one while dispatching. Measurement still counts unique data.
+        let (train, credit): (_, fn(u32) -> Message) = match &self.stage {
+            Stage::ReceiveDownload(train) => (train, Message::DownloadCredit),
+            Stage::ReceiveUpload(train) => (train, Message::UploadCredit),
+            _ => return Ok(()),
+        };
+        let watermark = train.tcp_watermark();
+        let message = credit(watermark);
+        if watermark.saturating_sub(self.credit_sent) >= TCP_CREDIT_BATCH
+            && self.send(link, message)?
+        {
+            self.credit_sent = watermark;
+        }
+        Ok(())
+    }
+
     fn settle_deadline(&self) -> Option<Instant> {
         match &self.stage {
             Stage::ReceiveDownload(train) | Stage::ReceiveUpload(train) => train.settle_deadline(),
@@ -1673,7 +1758,7 @@ impl Session {
                 );
                 self.previous_udp_completion = (remaining > 1).then_some((key, remaining - 1));
             }
-            if let Message::OpenSuiteV1(options, _) = message {
+            if let Message::OpenSuiteV1(options, _) | Message::OpenSuiteV2(options, _) = message {
                 let fallback = self.opened + SUITE_FALLBACK;
                 if now < fallback {
                     self.send(link, message)?;
@@ -1739,6 +1824,7 @@ impl Session {
             return Ok(Outcome::Active);
         }
 
+        self.flush_tcp_credit(link)?;
         let peer = self.peer;
         let key = self.key;
         let route = self.route;
@@ -1747,7 +1833,7 @@ impl Session {
             && matches!(&self.stage, Stage::ReceiveDownload(train) if train.unique == 0);
         let transition = match &mut self.stage {
             Stage::SendUpload(train) => train
-                .send(self.options, now, |sequence| {
+                .send_with_credit(self.options, now, self.tcp_credit, |sequence| {
                     if self.options.is_unpaced() && !route.is_moon_tcp() && !link.bulk_ready() {
                         return Ok(false);
                     }
@@ -1755,7 +1841,7 @@ impl Session {
                 })?
                 .map(|sent| (Stage::WaitUploadReport(sent), Message::UploadDone(sent))),
             Stage::SendDownload(train) => train
-                .send(self.options, now, |sequence| {
+                .send_with_credit(self.options, now, self.tcp_credit, |sequence| {
                     if self.options.is_unpaced() && !route.is_moon_tcp() && !link.bulk_ready() {
                         return Ok(false);
                     }

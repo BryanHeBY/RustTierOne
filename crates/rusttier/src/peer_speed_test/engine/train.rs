@@ -10,6 +10,10 @@ const SETTLE: Duration = Duration::from_millis(150);
 const CLOCK_ROUNDING: Duration = Duration::from_micros(1);
 pub(super) const SECOND: u128 = 1_000_000_000;
 const UNPACED_BATCH: usize = 128;
+// Bound the amount of synthetic data ahead of controls across the whole
+// path, not just the userspace queue. About 128 KiB payload per direction.
+pub(super) const TCP_CREDIT_WINDOW: u32 = 128;
+pub(super) const TCP_CREDIT_BATCH: u32 = 8;
 const REORDER_WINDOW: u32 = 1 << 16;
 
 pub(super) struct SendTrain {
@@ -18,6 +22,7 @@ pub(super) struct SendTrain {
     credit: u128,
     pub(super) sent: u32,
     elapsed_us: u32,
+    acknowledged: u32,
     blocked: bool,
 }
 
@@ -29,8 +34,35 @@ impl SendTrain {
             credit: 0,
             sent: 0,
             elapsed_us: 0,
+            acknowledged: 0,
             blocked: false,
         }
+    }
+
+    pub(super) fn outstanding(&self) -> u32 {
+        self.sent - self.acknowledged
+    }
+
+    pub(super) fn acknowledge(&mut self, frames: u32) {
+        if frames <= self.sent {
+            self.acknowledged = self.acknowledged.max(frames);
+        }
+    }
+
+    pub(super) fn send_with_credit(
+        &mut self,
+        options: PeerSpeedTestOptions,
+        now: Instant,
+        credit: bool,
+        mut send: impl FnMut(u32) -> Result<bool, RuntimeError>,
+    ) -> Result<Option<TrainReport>, RuntimeError> {
+        let limit = self.acknowledged.saturating_add(TCP_CREDIT_WINDOW);
+        self.send(options, now, |sequence| {
+            if credit && sequence >= limit {
+                return Ok(false);
+            }
+            send(sequence)
+        })
     }
 
     pub(super) fn send(
@@ -159,6 +191,10 @@ impl ReceiveTrain {
             .map(|_| self.unique)
     }
 
+    pub(super) fn tcp_watermark(&self) -> u32 {
+        self.highest.map_or(0, |sequence| sequence + 1)
+    }
+
     pub(super) fn receive(&mut self, sequence: u32) {
         if self.unpaced {
             if sequence == u32::MAX
@@ -199,6 +235,7 @@ impl ReceiveTrain {
         {
             *packet = true;
             self.unique += 1;
+            self.highest = Some(self.highest.map_or(sequence, |value| value.max(sequence)));
         }
     }
 
