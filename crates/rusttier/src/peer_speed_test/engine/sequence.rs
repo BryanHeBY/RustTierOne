@@ -10,6 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const LIMIT: u64 = 2_000_000;
 const WINDOW: Duration = Duration::from_secs(120);
 static CAPTURE: OnceLock<Option<Capture>> = OnceLock::new();
+#[cfg(target_os = "android")]
+static ANDROID_CAPTURE: std::sync::Mutex<Option<Capture>> = std::sync::Mutex::new(None);
 
 #[derive(Clone, Copy)]
 struct Event {
@@ -25,8 +27,50 @@ struct Event {
 struct Capture {
     tx: SyncSender<Event>,
     started: Instant,
+    dropped: std::sync::Arc<AtomicU64>,
 }
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "android")]
+/// Owns one temporary, private Android trace file.
+pub struct AndroidSequenceCapture(Option<std::thread::JoinHandle<bool>>);
+
+#[cfg(target_os = "android")]
+impl Drop for AndroidSequenceCapture {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            let _ = ANDROID_CAPTURE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl AndroidSequenceCapture {
+    /// Close input and wait for the buffered trace to finish writing.
+    pub fn finish(mut self) -> bool {
+        let _ = ANDROID_CAPTURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.0
+            .take()
+            .is_some_and(|thread| thread.join().unwrap_or(false))
+    }
+}
+
+#[cfg(target_os = "android")]
+/// Begin one capture in an app-private cache file that does not already exist.
+pub fn arm_android_sequence(path: PathBuf) -> Option<AndroidSequenceCapture> {
+    let mut slot = ANDROID_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return None;
+    }
+    let (capture, writer) = spawn_writer(path)?;
+    *slot = Some(capture);
+    Some(AndroidSequenceCapture(Some(writer)))
+}
 
 fn start() -> Option<Capture> {
     let path = PathBuf::from(std::env::var_os("RUSTTIER_SPEED_SEQUENCE_FILE")?);
@@ -34,6 +78,10 @@ fn start() -> Option<Capture> {
 }
 
 fn start_at(path: PathBuf) -> Option<Capture> {
+    spawn_writer(path).map(|(capture, _)| capture)
+}
+
+fn spawn_writer(path: PathBuf) -> Option<(Capture, std::thread::JoinHandle<bool>)> {
     if !path.is_absolute() {
         eprintln!("rusttier-speed-sequence: expected an absolute capture path");
         return None;
@@ -58,7 +106,9 @@ fn start_at(path: PathBuf) -> Option<Capture> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros();
-    std::thread::Builder::new()
+    let dropped = std::sync::Arc::new(AtomicU64::new(0));
+    let writer_dropped = dropped.clone();
+    let writer = std::thread::Builder::new()
         .name("rto-speed-sequence".into())
         .spawn(move || {
             let write = || -> std::io::Result<()> {
@@ -91,7 +141,7 @@ fn start_at(path: PathBuf) -> Option<Capture> {
                                 writeln!(
                                     out,
                                     "# terminal count={count} dropped={}",
-                                    DROPPED.load(Relaxed)
+                                    writer_dropped.load(Relaxed)
                                 )?;
                                 out.flush()?;
                             }
@@ -104,7 +154,7 @@ fn start_at(path: PathBuf) -> Option<Capture> {
                         writeln!(
                             out,
                             "# checkpoint count={count} dropped={}",
-                            DROPPED.load(Relaxed)
+                            writer_dropped.load(Relaxed)
                         )?;
                         out.flush()?;
                         last_flush = Instant::now();
@@ -113,16 +163,27 @@ fn start_at(path: PathBuf) -> Option<Capture> {
                 writeln!(
                     out,
                     "# end reason={end} count={count} dropped={}",
-                    DROPPED.load(Relaxed)
+                    writer_dropped.load(Relaxed)
                 )?;
                 out.flush()
             };
-            if let Err(error) = write() {
-                eprintln!("rusttier-speed-sequence: writer stopped: {error}");
+            match write() {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("rusttier-speed-sequence: writer stopped: {error}");
+                    false
+                }
             }
         })
         .ok()?;
-    Some(Capture { tx, started })
+    Some((
+        Capture {
+            tx,
+            started,
+            dropped,
+        },
+        writer,
+    ))
 }
 
 // Shared across the two endpoints; log neither the network identifier nor any
@@ -155,9 +216,26 @@ pub(super) fn event(
     bytes: &[u8],
     result: &'static str,
 ) {
-    let Some(capture) = CAPTURE.get_or_init(start) else {
-        return;
-    };
+    #[cfg(target_os = "android")]
+    {
+        let slot = ANDROID_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(capture) = slot.as_ref() {
+            return capture_event(capture, session, kind, stage, bytes, result);
+        }
+    }
+    if let Some(capture) = CAPTURE.get_or_init(start) {
+        capture_event(capture, session, kind, stage, bytes, result);
+    }
+}
+
+fn capture_event(
+    capture: &Capture,
+    session: u64,
+    kind: &'static str,
+    stage: &'static str,
+    bytes: &[u8],
+    result: &'static str,
+) {
     let elapsed = capture.started.elapsed();
     if elapsed > WINDOW {
         return;
@@ -174,7 +252,7 @@ pub(super) fn event(
         result,
     };
     if capture.tx.try_send(event).is_err() {
-        DROPPED.fetch_add(1, Relaxed);
+        capture.dropped.fetch_add(1, Relaxed);
     }
 }
 

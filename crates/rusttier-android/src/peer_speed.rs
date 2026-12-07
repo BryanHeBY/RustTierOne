@@ -25,6 +25,8 @@ struct Request {
     network: String,
     seconds: u32,
     moon: Option<MoonRequest>,
+    #[cfg(target_os = "android")]
+    sequence_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -325,6 +327,11 @@ pub(super) async fn run(
         let request = serde_json::from_str::<Request>(&requests.borrow_and_update());
         if let Ok(request) = request {
             let diagnostics_cursor = rusttier::speed_diagnostics::enable_capture();
+            #[cfg(target_os = "android")]
+            let sequence = request
+                .sequence_path
+                .clone()
+                .and_then(rusttier::arm_android_sequence);
             let binding = bindings.borrow_and_update().id();
             let (progress, mut samples) = mpsc::channel(16);
             let (confirmed, mut retained) = watch::channel(None);
@@ -390,6 +397,14 @@ pub(super) async fn run(
                 Ok((report, address)) => encode_measurement(&request.token, report, address),
                 Err(error) => encode_failure(&request.token, error, retained.borrow().as_ref()),
             };
+            #[cfg(target_os = "android")]
+            if let Some(sequence) = sequence {
+                encoded["sequenceReady"] = json!(
+                    tokio::task::spawn_blocking(move || sequence.finish())
+                        .await
+                        .unwrap_or(false)
+                );
+            }
             encoded["coreTrace"] =
                 serde_json::json!(rusttier::speed_diagnostics::lines_since(diagnostics_cursor));
             let _ = host.publish_peer_speed(&encoded.to_string());
@@ -409,6 +424,8 @@ mod tests {
     fn independent_speed_requests_validate_ids_and_leave_throughput_uncapped() {
         let mut request = Request {
             token: "test".to_owned(),
+            #[cfg(target_os = "android")]
+            sequence_path: None,
             peer: "aabbccddee".to_owned(),
             network: "aabbccddee000001".to_owned(),
             seconds: 4,

@@ -54,6 +54,17 @@ class LiveSpeedPanelTest {
     }
 
     @Test
+    fun sequenceExportAvailableOnTimeoutOnlyAfterNativeWriterConfirmation() {
+        val initial = PeerSpeedState("moon", "run")
+        val timeout = JSONObject().put("error", "timeout")
+        assertTrue(!initial.finish(timeout, 123L).sequenceReady)
+        val captured = initial.finish(timeout.put("sequenceReady", true), 124L)
+        assertTrue(captured.sequenceReady)
+        assertEquals("timeout", captured.error)
+        assertTrue(!captured.running)
+    }
+
+    @Test
     fun diagnosticsBoundHistoryAndDoNotLoseTheOutcome() {
         var record = SpeedDiagnostics("moon-udp", 2000, 0)
         repeat(250) { record = record.observe(sample("upload", it.toLong(), 0.0)

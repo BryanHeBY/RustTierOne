@@ -11,6 +11,8 @@ use tokio::sync::oneshot;
 use crate::RuntimeError;
 
 pub(crate) use engine::Engine;
+#[cfg(target_os = "android")]
+pub use engine::{AndroidSequenceCapture, arm_android_sequence};
 pub(crate) use protocol::{MAX_MESSAGE, TYPE_ID};
 
 pub(crate) type PeerReply = oneshot::Sender<Result<PeerSpeedTestResult, PeerSpeedTestError>>;

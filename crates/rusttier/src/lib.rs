@@ -113,3 +113,5 @@ pub fn core_version() -> (i32, i32, i32) {
 
 #[doc(hidden)]
 pub mod speed_diagnostics;
+#[cfg(all(target_os = "android", feature = "peer-speed-test"))]
+pub use peer_speed_test::{AndroidSequenceCapture, arm_android_sequence};

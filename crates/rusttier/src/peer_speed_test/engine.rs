@@ -2,6 +2,8 @@
 
 mod route;
 mod sequence;
+#[cfg(target_os = "android")]
+pub use sequence::{AndroidSequenceCapture, arm_android_sequence};
 mod support;
 mod train;
 

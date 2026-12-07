@@ -17,7 +17,7 @@ android {
         applicationId = "org.rusttier.android"
         minSdk = 24
         targetSdk = 36
-        versionCode = 2
+        versionCode = 3
         versionName = "0.1.0"
         ndk.abiFilters += rusttierAbi.get()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

@@ -174,4 +174,5 @@
     <string name="moon_endpoint_prefer_description">Prefer %1$s for root %2$s</string>
     <string name="moon_endpoint_restore_description">Restore automatic selection for %1$s, root %2$s</string>
     <string name="moon_speed_start">Start speed test</string>
+    <string name="peer_speed_export_sequence">Export sequence log</string>
 </resources>

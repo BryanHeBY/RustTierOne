@@ -174,4 +174,5 @@
     <string name="moon_endpoint_prefer_description">优先使用端点 %1$s，根节点 %2$s</string>
     <string name="moon_endpoint_restore_description">取消端点 %1$s 的优先选择，根节点 %2$s</string>
     <string name="moon_speed_start">开始测速</string>
+    <string name="peer_speed_export_sequence">导出逐包日志</string>
 </resources>

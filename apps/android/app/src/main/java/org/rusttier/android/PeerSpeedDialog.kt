@@ -136,6 +136,7 @@ internal data class PeerSpeedState(
     val live: SpeedLive = SpeedLive(),
     val confirmedPartial: ConfirmedSpeedDirections? = null,
     val diagnostics: SpeedDiagnostics? = null,
+    val sequenceReady: Boolean = false,
 )
 
 internal fun JSONObject.confirmedSpeedDirections(): ConfirmedSpeedDirections? {
@@ -174,7 +175,8 @@ internal fun PeerSpeedState.finish(value: JSONObject, testedAt: Long): PeerSpeed
     ) else null
     val confirmed = if (error == "timeout") confirmedPartial.mergeConfirmed(value.confirmedSpeedDirections()) else null
     return copy(running = false, measurement = measurement, error = error, confirmedPartial = confirmed,
-        diagnostics = diagnostics?.finish(value, SystemClock.elapsedRealtime()))
+        diagnostics = diagnostics?.finish(value, SystemClock.elapsedRealtime()),
+        sequenceReady = value.optBoolean("sequenceReady"))
 }
 
 internal fun PeerSpeedState.receiveEvent(value: JSONObject, observedAt: Long, testedAt: Long): PeerSpeedState {
@@ -193,7 +195,7 @@ internal object PeerSpeedTests {
     private val state = MutableStateFlow<PeerSpeedState?>(null)
     val view = state.asStateFlow()
 
-    fun start(target: String, peer: String, network: String, seconds: Int, moon: MoonSpeedPath?) {
+    fun start(context: android.content.Context, target: String, peer: String, network: String, seconds: Int, moon: MoonSpeedPath?) {
         if (state.value?.running == true) return
         if (!PeerSpeedCapabilities.canAttempt(SpeedSupportTarget(peer, network), moon != null)) return
         val transport = when {
@@ -209,6 +211,15 @@ internal object PeerSpeedTests {
         moon?.let {
             request.put("moon", JSONObject().put("world", it.world).put("endpoint", it.endpoint.url)
                 .put("observedAddress", it.observedAddress))
+        }
+        if (moon != null) {
+            val directory = java.io.File(context.cacheDir, "speed-sequence")
+            if (directory.isDirectory || directory.mkdirs()) {
+                // Keep only the most recent completed traces, never one currently being written.
+                directory.listFiles()?.filter { it.isFile && it.name.matches(Regex("[a-f0-9-]{36}\\.tsv")) }
+                    ?.sortedByDescending { it.lastModified() }?.drop(2)?.forEach { it.delete() }
+                request.put("sequence_path", java.io.File(directory, "${next.token}.tsv").absolutePath)
+            }
         }
         if (!RustTierVpnService.testPeerSpeed(request.toString())) {
             state.update { current ->
@@ -269,6 +280,23 @@ internal fun SpeedTestDialogContent(
     val diagnosticsLabel = stringResource(R.string.peer_speed_export_diagnostics)
     val scope = rememberCoroutineScope()
     var pendingReport by rememberSaveable(target) { mutableStateOf<String?>(null) }
+    var pendingSequence by rememberSaveable(target) { mutableStateOf<String?>(null) }
+    val exportSequence = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/tab-separated-values")) { uri ->
+        val token = pendingSequence
+        pendingSequence = null
+        if (uri != null && token != null) scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    val source = java.io.File(context.cacheDir, "speed-sequence/$token.tsv")
+                    source.inputStream().use { input ->
+                        checkNotNull(context.contentResolver.openOutputStream(uri, "wt"))
+                            .use { output -> input.copyTo(output) }
+                    }
+                }.isSuccess
+            }
+            if (!saved) Toast.makeText(context, R.string.peer_speed_export_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         val report = pendingReport
         pendingReport = null
@@ -317,6 +345,17 @@ internal fun SpeedTestDialogContent(
                 Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(moon?.endpoint?.url ?: peerName ?: peerId, style = MaterialTheme.typography.titleSmall)
+                    if (state?.sequenceReady == true) {
+                        TextButton(enabled = pendingSequence == null, onClick = {
+                            pendingSequence = state.token
+                            try {
+                                exportSequence.launch("rusttier-speed-sequence-${state.token.take(8)}.tsv")
+                            } catch (_: android.content.ActivityNotFoundException) {
+                                pendingSequence = null
+                                Toast.makeText(context, R.string.peer_speed_export_failed, Toast.LENGTH_SHORT).show()
+                            }
+                        }) { Text(stringResource(R.string.peer_speed_export_sequence)) }
+                    }
                     if (peerName != null || moon != null) Text(peerId, fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.labelMedium)
                     Text(stringResource(if (moon == null) R.string.peer_speed_current_path else R.string.moon_speed_exact_path),
@@ -386,7 +425,7 @@ internal fun SpeedTestDialogContent(
             }
         },
         confirmButton = {
-            Button(onClick = { selected?.profileId?.let { PeerSpeedTests.start(target, peerId, it, seconds, moon) } },
+            Button(onClick = { selected?.profileId?.let { PeerSpeedTests.start(context, target, peerId, it, seconds, moon) } },
                 enabled = support?.canAttempt(moon != null) == true && !anyRunning) {
                 Text(stringResource(R.string.moon_speed_start))
             }
