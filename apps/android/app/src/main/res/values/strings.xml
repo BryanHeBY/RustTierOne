@@ -176,4 +176,15 @@
     <string name="moon_speed_start">Start speed test</string>
     <string name="copy_network_id">Copy network ID</string>
     <string name="value_copied_to_clipboard">Copied to clipboard</string>
+    <string name="moon_root_name_unknown">—</string>
+    <string name="moon_verified_endpoint">Verified endpoint</string>
+    <string name="moon_configured_endpoint">Configured endpoint</string>
+    <string name="moon_show_endpoints">Show %1$s</string>
+    <string name="moon_hide_endpoints">Hide %1$s</string>
+    <string name="moon_endpoints_expanded">Expanded</string>
+    <string name="moon_endpoints_collapsed">Collapsed</string>
+    <plurals name="moon_endpoint_count">
+        <item quantity="one">%d endpoint</item>
+        <item quantity="other">%d endpoints</item>
+    </plurals>
 </resources>
