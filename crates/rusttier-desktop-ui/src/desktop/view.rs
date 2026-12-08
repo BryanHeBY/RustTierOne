@@ -12,7 +12,6 @@ mod speed_test;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::SyncSender;
 
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -40,7 +39,7 @@ pub(super) struct DesktopView {
     state_dir: PathBuf,
     language: Language,
     strings: &'static Strings,
-    requests: SyncSender<Action>,
+    requests: crate::management::Requests,
     data: Arc<View>,
     _updates: Task<()>,
     page: Page,
@@ -69,7 +68,7 @@ impl DesktopView {
     pub(super) fn new(
         state_dir: PathBuf,
         language: Language,
-        requests: SyncSender<Action>,
+        requests: crate::management::Requests,
         mut published: ViewUpdates,
         window: &mut Window,
         cx: &mut Context<Self>,

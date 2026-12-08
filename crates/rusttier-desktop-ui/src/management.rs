@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use hyper::{Method, body::Bytes};
 use rusttier_management_client::ManagementClient;
-use rusttier_management_client::moon_probe::{MoonPreference, MoonProbeRequest, MoonProbeResult};
+use rusttier_management_client::moon_probe::{
+    MoonPathSnapshot, MoonPreference, MoonProbeRequest, MoonProbeResult,
+};
 use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 use rusttier_management_client::peer_speed_test::{
     MoonSpeedTestRequest, PeerMeasurementMode, PeerMeasurementReply, PeerMeasurementReport,
@@ -96,6 +98,10 @@ pub(crate) struct MoonEntry {
     pub roots: Vec<MoonRoot>,
     #[serde(default)]
     pub timestamp: Option<u64>,
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(skip)]
+    pub observations: Vec<TimedMoonProbe>,
     #[serde(default)]
     pub rusttier_endpoints: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -202,7 +208,7 @@ pub(crate) enum MoonProbeState {
 const MOON_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 const MOON_PROBE_TTL: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TimedMoonProbe {
     pub row: MoonProbeResult,
     checked: Instant,
@@ -492,7 +498,7 @@ pub(crate) enum ConnectionFailure {
     Custom(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Observation {
     None,
     Peers,
@@ -613,10 +619,50 @@ impl PeerCache {
 }
 
 pub(crate) type ViewUpdates = watch::Receiver<Arc<View>>;
-pub(crate) type Worker = (SyncSender<Action>, ViewUpdates);
+pub(crate) type Worker = (Requests, ViewUpdates);
+
+#[derive(Clone, Copy)]
+struct VisiblePage {
+    page: Observation,
+    revision: u64,
+}
+
+/// UI observation is latest-state, not another entry in the bounded action
+/// queue. Closing or minimizing the window cannot lose the only stop signal.
+#[derive(Clone)]
+pub(crate) struct Requests {
+    actions: SyncSender<Action>,
+    visible: watch::Sender<VisiblePage>,
+}
+
+impl Requests {
+    pub(crate) fn try_send(&self, action: Action) -> Result<(), String> {
+        if let Action::Observe(page) = action {
+            self.visible.send_if_modified(|visible| {
+                if visible.page == page {
+                    return false;
+                }
+                visible.page = page;
+                visible.revision = visible.revision.wrapping_add(1);
+                true
+            });
+            // An already-queued action is itself sufficient to wake the worker.
+            let _ = self.actions.try_send(Action::Refresh);
+            Ok(())
+        } else {
+            self.actions
+                .try_send(action)
+                .map_err(|error| error.to_string())
+        }
+    }
+}
 
 pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
     let (send, receive) = mpsc::sync_channel(8);
+    let (visible, observed_page) = watch::channel(VisiblePage {
+        page: Observation::None,
+        revision: 0,
+    });
     let (published, view) = watch::channel(Arc::new(View::default()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -625,7 +671,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
         .name("rusttier-desktop-management".into())
         .spawn(move || {
             let mut action = Action::Refresh;
-            let mut observation = Observation::None;
+            let mut observed_revision = 0;
             let mut moon_refresh = MoonRefresh::default();
             let mut peer_cache = PeerCache::default();
             let mut probe = None;
@@ -712,21 +758,18 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                         published.clone(),
                     );
                 }
-                if let Action::Observe(next) = action {
-                    observation = next;
-                    if !matches!(next, Observation::Peers) {
-                        published.send_if_modified(|view| {
-                            if !view.moon_probe_active {
-                                return false;
-                            }
-                            let view = Arc::make_mut(view);
-                            view.moon_probe_active = false;
-                            view.moon_probe_epoch += 1;
-                            view.moon_probes
-                                .retain(|_, state| !matches!(state, MoonProbeState::Running));
-                            true
-                        });
-                    }
+                let visible = *observed_page.borrow();
+                let observation = visible.page;
+                if visible.revision != observed_revision {
+                    observed_revision = visible.revision;
+                    moon_refresh.started = None;
+                    published.send_modify(|view| {
+                        let view = Arc::make_mut(view);
+                        view.moon_probe_active = false;
+                        view.moon_probe_epoch += 1;
+                        view.moon_probes
+                            .retain(|_, state| !matches!(state, MoonProbeState::Running));
+                    });
                 }
                 let refresh_peers = matches!(action, Action::RefreshPeers);
                 if refresh_peers {
@@ -763,7 +806,8 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                 } else {
                     None
                 };
-                let observed = matches!(observation, Observation::Peers);
+                let observed = observation == Observation::Peers
+                    && observed_page.borrow().revision == visible.revision;
                 let now = Instant::now();
                 let (changed, auto_targets) = moon_refresh.observe(observed, result.as_ref().ok());
                 let mut next = Some(View {
@@ -828,7 +872,14 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                         .then_some((auto_targets, MoonProbeRequest::default()))
                 });
                 if let Some((targets, filter)) = request
-                    && probe_moons(state.clone(), service, targets, filter, &published)
+                    && probe_moons(
+                        state.clone(),
+                        service,
+                        targets,
+                        filter,
+                        &published,
+                        observed_page.clone(),
+                    )
                 {
                     moon_refresh.started = Some(now);
                 }
@@ -839,7 +890,13 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                 };
             }
         })?;
-    Ok((send, view))
+    Ok((
+        Requests {
+            actions: send,
+            visible,
+        },
+        view,
+    ))
 }
 
 fn start_speed_support(
@@ -1123,6 +1180,7 @@ struct MoonProbeContext {
     tcp_fallback_active: bool,
     networks: Vec<Network>,
     definitions: Vec<(String, u64)>,
+    signatures: Vec<(String, Option<String>)>,
 }
 
 impl MoonRefresh {
@@ -1141,14 +1199,21 @@ impl MoonRefresh {
         let context = snapshot.and_then(|snapshot| {
             let mut networks = snapshot.networks.clone();
             networks.sort_by(|x, y| x.id.cmp(&y.id));
-            let mut definitions = moon_probe_targets(snapshot.moons.as_ref()?.as_ref().ok()?);
+            let moons = snapshot.moons.as_ref()?.as_ref().ok()?;
+            let mut definitions = moon_probe_targets(moons);
             definitions.sort();
+            let mut signatures: Vec<_> = moons
+                .iter()
+                .map(|moon| (moon.id.clone(), moon.signature.clone()))
+                .collect();
+            signatures.sort();
             Some(MoonProbeContext {
                 node: snapshot.status.address.clone(),
                 online: snapshot.status.online,
                 tcp_fallback_active: snapshot.status.tcp_fallback_active,
                 networks,
                 definitions,
+                signatures,
             })
         });
         let changed = self.context != context;
@@ -1186,7 +1251,12 @@ fn probe_moons(
     mut targets: Vec<(String, u64)>,
     filter: MoonProbeRequest,
     published: &watch::Sender<Arc<View>>,
+    mut visibility: watch::Receiver<VisiblePage>,
 ) -> bool {
+    let page = *visibility.borrow();
+    if page.page != Observation::Peers {
+        return false;
+    }
     let mut previous = BTreeMap::new();
     let mut epoch = 0;
     if targets.is_empty()
@@ -1249,6 +1319,7 @@ fn probe_moons(
                         let result = runtime.block_on(async {
                             tokio::select! {
                                 biased;
+                                _ = visibility.wait_for(|current| current.revision != page.revision) => None,
                                 _ = changes.wait_for(|view| {
                                     view.moon_probe_epoch != epoch || !moon_probe_allowed(view)
                                 }) => None,
@@ -1453,6 +1524,58 @@ async fn operate(
     operate_with_client(&client, action, observation, peer_cache, classify).await
 }
 
+async fn read_moon_observations(client: &ManagementClient, moons: &mut [MoonEntry]) {
+    async fn read_one(client: &ManagementClient, moon: Option<&mut MoonEntry>) {
+        let Some(moon) = moon else { return };
+        if !moon.waiting
+            && moon.timestamp.is_some()
+            && moon.signature.is_some()
+            && is_network_id(&moon.id)
+            && let Ok(snapshot) = client.moon_path_snapshot(&moon.id).await
+        {
+            record_moon_observations(moon, snapshot, Instant::now());
+        }
+    }
+
+    // Bound fan-out and the amount of time the Peers snapshot may be delayed.
+    // A timeout leaves already received evidence intact.
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        for chunk in moons.chunks_mut(4) {
+            let mut entries = chunk.iter_mut();
+            tokio::join!(
+                read_one(client, entries.next()),
+                read_one(client, entries.next()),
+                read_one(client, entries.next()),
+                read_one(client, entries.next()),
+            );
+        }
+    })
+    .await;
+}
+
+fn record_moon_observations(moon: &mut MoonEntry, snapshot: MoonPathSnapshot, received: Instant) {
+    // Check both signed definition fields. An update can land in the daemon
+    // between the managed-Moon response and the path-snapshot response.
+    if moon.timestamp != Some(snapshot.timestamp)
+        || moon.signature.as_deref() != Some(&snapshot.signature)
+    {
+        return;
+    }
+    moon.observations = snapshot
+        .observed
+        .into_iter()
+        .filter_map(|observation| {
+            let age = Duration::from_millis(observation.age_ms);
+            let checked = received.checked_sub(age)?;
+            Some(TimedMoonProbe {
+                row: observation.result,
+                checked,
+                expired: age >= MOON_PROBE_TTL,
+            })
+        })
+        .collect();
+}
+
 async fn operate_with_client(
     client: &ManagementClient,
     action: Action,
@@ -1502,7 +1625,7 @@ async fn operate_with_client(
             Default::default()
         };
         peer_cache.update(&status.address, response);
-        let moons = if include_peers {
+        let mut moons: Option<Result<Vec<MoonEntry>, String>> = if include_peers {
             Some(
                 request(client, Method::GET, "/moon/managed", None)
                     .await
@@ -1511,6 +1634,13 @@ async fn operate_with_client(
         } else {
             None
         };
+        // The capability is part of the existing Peers snapshot. A daemon
+        // that doesn't advertise it never receives per-Moon snapshot calls.
+        if capabilities.moon_path_snapshot
+            && let Some(Ok(moons)) = &mut moons
+        {
+            read_moon_observations(client, moons).await;
+        }
         Ok::<_, Box<dyn Error>>(Snapshot {
             status,
             networks,
@@ -2256,6 +2386,26 @@ mod moon_watch_tests {
     use super::*;
 
     #[test]
+    fn background_notification_is_not_lost_when_the_action_queue_is_full() {
+        let (actions, _receive) = mpsc::sync_channel(1);
+        let (visible, observed) = watch::channel(VisiblePage {
+            page: Observation::Peers,
+            revision: 1,
+        });
+        let requests = Requests { actions, visible };
+        requests.try_send(Action::Refresh).unwrap();
+        requests
+            .try_send(Action::Observe(Observation::None))
+            .unwrap();
+        assert!(observed.borrow().page == Observation::None);
+        requests
+            .try_send(Action::Observe(Observation::Peers))
+            .unwrap();
+        assert!(observed.borrow().page == Observation::Peers);
+        assert_eq!(observed.borrow().revision, 3);
+    }
+
+    #[test]
     fn observer_entry_reentry_and_interval_are_independent_of_four_second_snapshots() {
         let mut watch = MoonRefresh::default();
         let start = Instant::now();
@@ -2284,12 +2434,17 @@ mod moon_watch_tests {
         view.moon_probes
             .insert(target.clone(), MoonProbeState::Running);
         let (sender, watch) = watch::channel(Arc::new(view));
+        let (_visibility, observed) = watch::channel(VisiblePage {
+            page: Observation::Peers,
+            revision: 1,
+        });
         assert!(!probe_moons(
             PathBuf::new(),
             None,
             vec![target.clone()],
             MoonProbeRequest::default(),
-            &sender
+            &sender,
+            observed
         ));
         finish_moon_probe(&sender, &target, 2, Err("old result".into()));
         assert_eq!(
@@ -2303,6 +2458,50 @@ mod moon_watch_tests {
         );
         release_moon_probe_job(&sender, 3, BTreeMap::new());
         assert!(!watch.borrow().probing_moons());
+    }
+
+    #[test]
+    fn service_snapshot_respects_signed_generation_and_keeps_original_age() {
+        let received = Instant::now();
+        let mut moon: MoonEntry = serde_json::from_value(json!({
+            "id": "000000123456789a",
+            "name": "",
+            "waiting": false,
+            "directRootPath": false,
+            "timestamp": 2,
+            "signature": "current",
+            "roots": [],
+        }))
+        .unwrap();
+        let snapshot = |timestamp, signature, age_ms| {
+            serde_json::from_value(json!({
+                "timestamp": timestamp,
+                "signature": signature,
+                "preferred": null,
+                "observed": [{
+                    "ageMs": age_ms,
+                    "result": {
+                        "root": "123456789a",
+                        "endpoint": "tcp://192.0.2.1:9993",
+                        "address": "192.0.2.1:9993",
+                        "outcome": "verified",
+                        "tcpConnected": true,
+                        "elapsedMs": 12,
+                    },
+                }],
+            }))
+            .unwrap()
+        };
+        record_moon_observations(&mut moon, snapshot(1, "current", 1), received);
+        record_moon_observations(&mut moon, snapshot(2, "other-signature", 1), received);
+        assert!(moon.observations.is_empty());
+        let later = received + Duration::from_secs(2);
+        record_moon_observations(&mut moon, snapshot(2, "current", 59_000), received);
+        assert!(!moon.observations[0].stale(received));
+        let original = moon.observations[0].checked;
+        record_moon_observations(&mut moon, snapshot(2, "current", 61_000), later);
+        assert_eq!(moon.observations[0].checked, original);
+        assert!(moon.observations[0].stale(later));
     }
 
     #[test]

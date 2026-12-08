@@ -8,7 +8,6 @@ mod view;
 use std::borrow::Cow;
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
 use gpui_kit::{
@@ -22,7 +21,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 use appearance::Appearance;
 
-use crate::management::{self, Action, ViewUpdates};
+use crate::management::{self, ViewUpdates};
 
 const MARK: &str = "rusttier.png";
 const DESKTOP_ID: &str = "org.rusttier.desktop";
@@ -84,7 +83,7 @@ struct Desktop {
     language: Language,
     font: Font,
     appearance: Appearance,
-    worker: SyncSender<Action>,
+    worker: crate::management::Requests,
     state: ViewUpdates,
     tray: Option<TrayIcon>,
     tray_model: tray::Model,

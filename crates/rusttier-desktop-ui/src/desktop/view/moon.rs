@@ -441,44 +441,70 @@ impl DesktopView {
     fn moon_endpoint_summary(
         &self,
         state: Option<&MoonProbeState>,
+        observed: &[crate::management::TimedMoonProbe],
         root: Option<&str>,
         endpoint: &str,
         cx: &Context<Self>,
     ) -> (&'static str, Hsla, Option<u64>) {
         let theme = cx.theme();
         let now = std::time::Instant::now();
-        let (outcome, elapsed) = match state {
-            Some(MoonProbeState::Running) => {
-                return (self.local("Testing…", "探测中…"), theme.warning, None);
-            }
-            Some(MoonProbeState::Complete(Ok(rows))) => {
-                let matching = || {
-                    rows.iter().filter(|result| {
-                        result.row.endpoint == endpoint
-                            && root.is_none_or(|root| result.row.root == root)
-                    })
-                };
-                let outcome = endpoint_outcome(
-                    matching()
-                        .filter(|result| !result.stale(now))
-                        .map(|result| &result.row),
-                );
-                if outcome.0.is_none() && matching().any(|result| result.stale(now)) {
-                    return (self.local("Stale", "已过期"), theme.muted_foreground, None);
-                }
-                outcome
-            }
-            _ => (None, None),
+        if matches!(state, Some(MoonProbeState::Running)) {
+            return (self.local("Testing…", "探测中…"), theme.warning, None);
+        }
+        let local = match state {
+            Some(MoonProbeState::Complete(Ok(rows))) => rows.as_slice(),
+            _ => &[],
         };
-        match outcome {
-            Some(MoonProbeOutcome::Verified) => {
+        let selected = |result: &&crate::management::TimedMoonProbe| {
+            result.row.endpoint == endpoint && root.is_none_or(|root| result.row.root == root)
+        };
+        let latest = |rows: &[crate::management::TimedMoonProbe]| {
+            endpoint_outcome(
+                rows.iter()
+                    .filter(selected)
+                    .filter(|r| !r.stale(now))
+                    .map(|r| &r.row),
+            )
+        };
+        let (mut outcome, mut elapsed) = latest(local);
+        let mut from_service = false;
+        if outcome.is_none() {
+            (outcome, elapsed) = latest(observed);
+            from_service = outcome.is_some();
+        }
+        if outcome.is_none()
+            && local
+                .iter()
+                .chain(observed)
+                .filter(selected)
+                .any(|r| r.stale(now))
+        {
+            return (self.local("Stale", "已过期"), theme.muted_foreground, None);
+        }
+        match (outcome, from_service) {
+            (Some(MoonProbeOutcome::Verified), true) => (
+                self.local("Service: verified", "服务记录：已验证"),
+                theme.success,
+                elapsed,
+            ),
+            (Some(MoonProbeOutcome::Unverified), true) => (
+                self.local("Service: unverified", "服务记录：未验证"),
+                theme.warning,
+                None,
+            ),
+            (Some(_), true) => (
+                self.local("Service: unavailable", "服务记录：不可用"),
+                theme.danger,
+                None,
+            ),
+            (Some(MoonProbeOutcome::Verified), false) => {
                 (self.local("Verified", "已验证"), theme.success, elapsed)
             }
-            Some(MoonProbeOutcome::Unverified) => {
+            (Some(MoonProbeOutcome::Unverified), false) => {
                 (self.local("Unverified", "未验证"), theme.warning, None)
             }
-            Some(_) => (self.local("Unavailable", "不可用"), theme.danger, None),
-            None => (
+            (Some(_), false) => (self.local("Unavailable", "不可用"), theme.danger, None),
+            (None, _) => (
                 self.local("Not tested", "未探测"),
                 theme.muted_foreground,
                 None,
@@ -486,9 +512,23 @@ impl DesktopView {
         }
     }
 
+    fn moon_observed_rows(&self, moon: &MoonEntry) -> &[crate::management::TimedMoonProbe] {
+        self.snapshot()
+            .and_then(|snapshot| snapshot.moons.as_ref()?.as_ref().ok())
+            .and_then(|moons| {
+                moons.iter().find(|current| {
+                    current.id == moon.id
+                        && current.timestamp == moon.timestamp
+                        && current.signature == moon.signature
+                })
+            })
+            .map_or(&[], |moon| moon.observations.as_slice())
+    }
+
     fn moon_endpoint_table(&self, moon: &MoonEntry, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let state = self.moon_probe_state(moon);
+        let observed = self.moon_observed_rows(moon);
         let column = |width: f32, content: AnyElement| {
             div()
                 .flex()
@@ -557,7 +597,7 @@ impl DesktopView {
                             .children(root_endpoints(moon, root).into_iter().enumerate().map(
                                 |(index, url)| {
                                     let (status, color, elapsed) =
-                                        self.moon_endpoint_summary(state, Some(id), &url, cx);
+                                        self.moon_endpoint_summary(state, observed, Some(id), &url, cx);
                                     let caption = endpoint_label(&url);
                                     let preferred =
                                         moon.endpoint_preference.as_ref().is_some_and(|choice| {
@@ -695,6 +735,7 @@ impl DesktopView {
             .collect();
         let more = endpoints.len().saturating_sub(3);
         let state = self.moon_probe_state(moon);
+        let observed = self.moon_observed_rows(moon);
         let mut labels = div()
             .flex()
             .flex_wrap()
@@ -702,7 +743,8 @@ impl DesktopView {
             .gap_1()
             .max_w(px(244.));
         for (index, (root, endpoint)) in endpoints.into_iter().take(3).enumerate() {
-            let (_, color, _) = self.moon_endpoint_summary(state, Some(root), &endpoint, cx);
+            let (_, color, _) =
+                self.moon_endpoint_summary(state, observed, Some(root), &endpoint, cx);
             let label = endpoint_label(&endpoint);
             let focus = (root.to_owned(), endpoint);
             let moon = moon.clone();
@@ -752,6 +794,7 @@ impl DesktopView {
             };
             view.update(cx, |view, cx| {
                 let state = view.data.moon_probes.get(&key);
+                let observed = view.moon_observed_rows(&moon);
                 let mut detail = div()
                     .id("moon-endpoint-detail")
                     .max_h(px(300.))
@@ -781,7 +824,26 @@ impl DesktopView {
                                 .child(endpoint.clone()),
                         )
                         .child(format!("{} {root}", view.local("Root node", "根节点")));
-                    if let Some(MoonProbeState::Complete(Ok(results))) = state {
+                    let own = match state {
+                        Some(MoonProbeState::Complete(Ok(rows))) => rows.as_slice(),
+                        _ => &[],
+                    };
+                    let from_service = !own.iter().any(|r| {
+                        r.row.endpoint == endpoint
+                            && r.row.root == root
+                            && !r.stale(std::time::Instant::now())
+                    });
+                    let use_service = from_service
+                        && observed
+                            .iter()
+                            .any(|r| r.row.endpoint == endpoint && r.row.root == root);
+                    let results = if use_service { observed } else { own };
+                    let source_label = if use_service {
+                        view.local("Service observation · ", "服务记录 · ")
+                    } else {
+                        ""
+                    };
+                    {
                         for timed in results.iter().filter(|result| {
                             result.row.endpoint == endpoint && result.row.root == root
                         }) {
@@ -811,7 +873,7 @@ impl DesktopView {
                                 }
                             };
                             row = row.child(format!(
-                                "{} · {} {status}{}{stale}",
+                                "{source_label}{} · {} {status}{}{stale}",
                                 result.root,
                                 result
                                     .address
