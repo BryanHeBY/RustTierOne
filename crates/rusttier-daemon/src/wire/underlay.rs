@@ -141,6 +141,8 @@ impl UnderlayPolicy {
 pub(crate) struct Underlay {
     policy: Arc<watch::Sender<UnderlayPolicy>>,
     interface_events: Arc<watch::Sender<()>>,
+    #[cfg(feature = "moon-endpoints")]
+    path_revision: Arc<std::sync::atomic::AtomicU64>,
     taps: TapStates,
 }
 
@@ -149,6 +151,8 @@ impl Underlay {
         Self {
             policy: Arc::new(watch::Sender::new(policy)),
             interface_events: Arc::new(watch::Sender::new(())),
+            #[cfg(feature = "moon-endpoints")]
+            path_revision: Arc::default(),
             taps,
         }
     }
@@ -163,12 +167,24 @@ impl Underlay {
                 return false;
             }
             *previous = policy;
+            #[cfg(feature = "moon-endpoints")]
+            self.mark_path_changed();
             true
         });
     }
 
     pub fn subscribe(&self) -> watch::Receiver<UnderlayPolicy> {
         self.policy.subscribe()
+    }
+
+    #[cfg(feature = "moon-endpoints")]
+    pub(crate) fn path_revision(&self) -> u64 {
+        self.path_revision.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "moon-endpoints")]
+    pub(super) fn mark_path_changed(&self) {
+        self.path_revision.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(super) fn interfaces_changed(&self) {

@@ -45,6 +45,7 @@ pub(super) fn routes() -> Router<Control> {
 async fn capabilities() -> Json<Capabilities> {
     Json(Capabilities {
         moon_endpoints: cfg!(feature = "moon-endpoints"),
+        moon_path_snapshot: cfg!(feature = "moon-endpoints"),
         peer_display_names: cfg!(feature = "peer-display-names"),
         peer_network_ips: cfg!(feature = "peer-network-ips"),
         network_probe: cfg!(feature = "network-probe"),

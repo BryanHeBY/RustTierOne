@@ -33,13 +33,16 @@ pub(super) fn routes() -> Router<Control> {
         .route("/moon/managed/{id}", get(managed_moon))
         .route("/moon/{id}/reload", post(reload_moon));
     #[cfg(feature = "moon-endpoints")]
-    let routes = routes.route("/moon/{id}/probe", post(probe)).route(
-        "/moon/{id}/preference",
-        get(preference)
-            .put(prefer_endpoint)
-            .delete(automatic_endpoints)
-            .layer(DefaultBodyLimit::max(4096)),
-    );
+    let routes = routes
+        .route("/moon/{id}/probe", post(probe))
+        .route("/moon/{id}/path-snapshot", get(path_snapshot))
+        .route(
+            "/moon/{id}/preference",
+            get(preference)
+                .put(prefer_endpoint)
+                .delete(automatic_endpoints)
+                .layer(DefaultBodyLimit::max(4096)),
+        );
     #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
     let routes = routes
         .route(
@@ -267,6 +270,15 @@ async fn automatic_endpoints(State(control): State<Control>, Path(id): Path<Stri
 fn preference_error(error: std::io::Error) -> StatusCode {
     eprintln!("rusttier-one could not persist Moon endpoint preference: {error}");
     StatusCode::INTERNAL_SERVER_ERROR
+}
+
+#[cfg(feature = "moon-endpoints")]
+async fn path_snapshot(State(control): State<Control>, Path(id): Path<String>) -> Result {
+    let moon = current_moon(&control.node, moon_id(&id)?)
+        .await?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let service = control.moon_probe.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!(service.path_snapshot(&moon))))
 }
 
 #[cfg(feature = "moon-endpoints")]

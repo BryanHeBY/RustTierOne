@@ -112,6 +112,7 @@ async fn control_authenticates_and_manages_native_membership() {
             StatusCode::OK,
             Some(json!({
                 "moonEndpoints": cfg!(feature = "moon-endpoints"),
+                "moonPathSnapshot": cfg!(feature = "moon-endpoints"),
                 "peerDisplayNames": cfg!(feature = "peer-display-names"),
                 "peerNetworkIps": cfg!(feature = "peer-network-ips"),
                 "networkProbe": cfg!(feature = "network-probe"),

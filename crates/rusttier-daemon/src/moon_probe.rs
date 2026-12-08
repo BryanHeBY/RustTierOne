@@ -1,13 +1,19 @@
 //! Validate Moon endpoint choices and run diagnostics without changing the selected path.
 
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures_util::{StreamExt, stream};
 use rusttier::{
     Moon, MoonDiagnosticError, MoonEndpoint, MoonTcpStreams, MoonTransport, NodeHandle,
 };
 use rusttier_management_client::moon_probe::{
-    MoonProbeOutcome as Outcome, MoonProbeRequest, MoonProbeResult, MoonProbeTransport,
+    MoonPathSnapshot, MoonProbeOutcome as Outcome, MoonProbeRequest, MoonProbeResult,
+    MoonProbeTransport,
 };
 use tokio::{
     sync::{Semaphore, watch},
@@ -19,6 +25,10 @@ use crate::{
     moon_preferences::Preferences,
     wire::{MoonTcpBinding, Underlay, connect_moon_tcp},
 };
+
+mod observations;
+
+use observations::{Epoch, Observations};
 
 const ATTEMPT: Duration = Duration::from_secs(3);
 const TOTAL: Duration = Duration::from_secs(24);
@@ -85,6 +95,7 @@ pub(super) struct MoonProbe {
     streams: MoonTcpStreams,
     underlay: Underlay,
     capacity: Arc<Semaphore>,
+    observations: Arc<Mutex<Observations>>,
 }
 
 impl MoonProbe {
@@ -94,12 +105,14 @@ impl MoonProbe {
         streams: MoonTcpStreams,
         underlay: Underlay,
     ) -> Self {
+        let observations = Observations::new(config.clone(), underlay.path_revision());
         Self {
             config,
             preferences,
             streams,
             underlay,
             capacity: Arc::new(Semaphore::new(PARALLEL)),
+            observations: Arc::new(Mutex::new(observations)),
         }
     }
 
@@ -348,6 +361,31 @@ impl MoonProbe {
         }
     }
 
+    pub(super) fn path_snapshot(&self, moon: &Moon) -> MoonPathSnapshot {
+        let preferred = self
+            .preference(moon)
+            .as_ref()
+            .map(crate::moon_preferences::to_json);
+        let mut cache = self
+            .observations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.epoch(self.underlay.path_revision());
+        MoonPathSnapshot {
+            timestamp: moon.timestamp,
+            signature: hex::encode(&moon.signature),
+            preferred,
+            observed: cache.read(moon, Instant::now()),
+        }
+    }
+
+    fn observation_epoch(&self) -> Epoch {
+        self.observations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .epoch(self.underlay.path_revision())
+    }
+
     pub(super) async fn run(
         &self,
         node: &NodeHandle,
@@ -378,6 +416,7 @@ impl MoonProbe {
             MoonProbeTransport::Udp => MoonTransport::Udp,
             MoonProbeTransport::Tcp => MoonTransport::Tcp,
         });
+        let epoch = self.observation_epoch();
         let candidates = self
             .config
             .borrow()
@@ -425,22 +464,41 @@ impl MoonProbe {
                         Ok(Ok(_)) => "no usable DNS addresses".into(),
                         Err(_) => "diagnostic deadline expired during DNS resolution".into(),
                     });
-                    results.push(result);
+                    results.push((Instant::now(), result));
                 }
             }
         }
+        let world = moon.id;
         let mut probes = stream::iter(attempts)
-            .map(|(root, endpoint, address)| {
-                self.attempt(node, moon.id, root, endpoint, address, deadline)
+            .map(|(root, endpoint, address)| async move {
+                let result = self
+                    .attempt(node, world, root, endpoint, address, deadline)
+                    .await;
+                (Instant::now(), result)
             })
             .buffered(PARALLEL);
         while let Some(result) = probes.next().await {
             results.push(result);
         }
-        results.sort_by(|a, b| {
+        // Do not publish observations gathered across an underlay/configuration
+        // transition or after the signed definition has changed or been removed.
+        if node
+            .moons()
+            .await
+            .is_ok_and(|current| current.iter().any(|definition| definition == &moon))
+        {
+            let mut cache = self
+                .observations
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if cache.epoch(self.underlay.path_revision()) == epoch {
+                cache.store(&moon, results.iter().cloned(), Instant::now());
+            }
+        }
+        results.sort_by(|(_, a), (_, b)| {
             (&a.root, &a.endpoint, a.address).cmp(&(&b.root, &b.endpoint, b.address))
         });
-        Ok(results)
+        Ok(results.into_iter().map(|(_, result)| result).collect())
     }
 
     async fn attempt(

@@ -13,6 +13,8 @@ use crate::{ManagementClient, success_body};
 pub struct Capabilities {
     /// Extended Moon endpoint configuration and connectivity probes.
     pub moon_endpoints: bool,
+    /// Read-only in-memory snapshot of recent Moon path observations.
+    pub moon_path_snapshot: bool,
     /// Reported peer names and local aliases.
     pub peer_display_names: bool,
     /// Controller-certified network IPs in peer snapshots.

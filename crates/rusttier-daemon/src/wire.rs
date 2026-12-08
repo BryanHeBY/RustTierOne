@@ -210,6 +210,10 @@ impl Interfaces {
                 }
             };
             if let Some((change, periodic)) = change {
+                #[cfg(feature = "moon-endpoints")]
+                if !periodic {
+                    self.underlay.mark_path_changed();
+                }
                 self.invalidate(&change).await;
                 self.underlay.interfaces_changed();
                 let was_automatic = self.options.automatic_secondary();
@@ -277,6 +281,8 @@ impl Interfaces {
                 || published.as_ref() != Some(&current)
                 || !retired.is_empty()
             {
+                #[cfg(feature = "moon-endpoints")]
+                self.underlay.mark_path_changed();
                 let mut endpoints = current.clone();
                 if relay_socket.is_some() {
                     // Loopback signals IPv4 reachability for peer reprobes

@@ -89,7 +89,44 @@ pub struct MoonProbeResult {
     pub detail: Option<String>,
 }
 
+/// An existing probe observation, never a selection of the data path.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoonPathObservation {
+    /// Diagnostic outcome recorded by the daemon.
+    pub result: MoonProbeResult,
+    /// Age when the daemon produced this response, measured monotonically.
+    pub age_ms: u64,
+}
+
+/// Current preference plus recent explicit observations for one signed definition.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoonPathSnapshot {
+    /// Signed Moon definition timestamp in Unix milliseconds.
+    pub timestamp: u64,
+    /// Signed definition signature as lowercase hex, matching the Moon record.
+    pub signature: String,
+    /// Current local preference, not proof that this route is currently in use.
+    pub preferred: Option<MoonPreference>,
+    /// Recent results, sorted by root, endpoint and concrete address.
+    pub observed: Vec<MoonPathObservation>,
+}
+
 impl ManagementClient {
+    /// Read recent observations without running a probe or changing a preference.
+    pub async fn moon_path_snapshot(
+        &self,
+        world: &str,
+    ) -> Result<MoonPathSnapshot, Box<dyn Error>> {
+        if !matches!(world.len(), 10 | 16) || !world.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("invalid Moon world ID".into());
+        }
+        let request = self.request(Method::GET, &format!("/moon/{world}/path-snapshot"), None)?;
+        let result = self.request_success(request).await?;
+        Ok(serde_json::from_slice(&result)?)
+    }
+
     /// Read the configured Moon endpoint preference. `None` selects automatically.
     pub async fn moon_preference(
         &self,
