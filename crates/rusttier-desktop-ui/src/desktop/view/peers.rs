@@ -1,6 +1,6 @@
 //! Display discovered peers, their stable IDs, and the current physical paths.
 
-use super::values::value;
+use super::values::{chip, value};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -279,14 +279,14 @@ impl PeerTable {
                     .gap_1()
                     .min_w_0()
                     .max_w_full()
-                    .h(px(22.))
-                    .px_1p5()
-                    .rounded_md()
-                    .bg(theme.info.opacity(0.24))
                     .child(
-                        value(format!("peer-network-ip-{id}"), ips[0].address.to_string())
-                            .font_family(theme.mono_font_family.clone())
-                            .focusable(),
+                        chip(
+                            format!("peer-network-ip-{id}"),
+                            ips[0].address.to_string(),
+                            theme.info,
+                        )
+                        .font_family(theme.mono_font_family.clone())
+                        .focusable(),
                     )
                     .child(
                         Button::new(SharedString::from(format!("peer-network-ips-{id}")))
@@ -664,17 +664,25 @@ impl TableDelegate for PeerTable {
         let theme = cx.theme();
         if matches!(column, PeerColumn::Name) && peer.display_name.is_some() {
             return div()
-                .w_full()
-                .text_center()
-                .child(value(format!("peer-name-{}", peer.address), label))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(chip(
+                    format!("peer-name-{}", peer.address),
+                    label,
+                    theme.info,
+                ))
                 .into_any_element();
         }
         if column == PeerColumn::NodeId {
             return div()
-                .w_full()
-                .text_center()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
                 .child(
-                    value(format!("peer-id-value-{}", peer.address), label)
+                    chip(format!("peer-id-value-{}", peer.address), label, theme.info)
                         .font_family(theme.mono_font_family.clone()),
                 )
                 .into_any_element();

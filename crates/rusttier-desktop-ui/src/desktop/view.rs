@@ -393,8 +393,12 @@ impl Render for DesktopView {
                                         .items_center()
                                         .gap_1()
                                         .child(
-                                            values::value("local-node-id", address.clone())
-                                                .text_sm(),
+                                            values::chip(
+                                                "local-node-id",
+                                                address.clone(),
+                                                theme.info,
+                                            )
+                                            .text_sm(),
                                         )
                                         .child(values::copy_icon(
                                             "copy-node",

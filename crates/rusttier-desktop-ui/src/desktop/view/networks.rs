@@ -1,6 +1,6 @@
 //! Select a membership and edit its local policies without changing other networks.
 
-use super::values::{copy_icon, value};
+use super::values::{chip, copy_icon, neutral_chip};
 
 use crate::management::NetworkOperation;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -125,9 +125,15 @@ impl DesktopView {
                             .cursor_pointer()
                             .gap_1()
                             .p_3()
-                            .child(value(
-                                "network-list-name",
-                                network_title(network, self.strings.unnamed),
+                            .child(div().flex().items_center().gap_2().min_w_0().child(
+                                if network.name.is_empty() {
+                                    neutral_chip(self.strings.unnamed, theme.info)
+                                        .into_any_element()
+                                } else {
+                                    chip("network-list-name", network.name.clone(), theme.info)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .into_any_element()
+                                },
                             ))
                             .child(
                                 div()
@@ -136,13 +142,21 @@ impl DesktopView {
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .child(value("network-list-id", network.id.clone()))
+                                    .child(
+                                        chip("network-list-id", network.id.clone(), theme.info)
+                                            .font_family(theme.mono_font_family.clone()),
+                                    )
                                     .child(copy_icon(
                                         "copy-network-list-id",
                                         self.local("Copy network ID", "复制网络 ID"),
                                         network.id.clone(),
                                     )),
                             )
+                            .child(network_interface_and_ips(
+                                network,
+                                theme.info,
+                                "network-list",
+                            ))
                             .child(div().text_sm().child(network_status_label(
                                 self.language,
                                 &self.data,
@@ -280,19 +294,22 @@ impl DesktopView {
         div().flex().flex_col().gap_3()
             .child(div().flex().flex_wrap().items_center().justify_between().gap_3()
                 .child(div().flex().flex_wrap().items_center().gap_2()
-                    .child(value("network-detail-name", network_title(network, self.strings.unnamed)).text_lg().font_weight(FontWeight::SEMIBOLD))
+                    .child(if network.name.is_empty() {
+                        neutral_chip(self.strings.unnamed, theme.info).into_any_element()
+                    } else {
+                        chip("network-detail-name", network.name.clone(), theme.info)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .into_any_element()
+                    })
                     .child(status_badge(network_status_label(self.language, &self.data, network), status_color, theme.foreground)))
                 .when_some(network.enabled, |row, enabled| {
                     row.child(self.network_switch("enable-network", network, enabled, cx)
                         .label(if updating { self.local("Applying…", "正在应用…") } else { self.local("Enable this network", "启用此网络") }))
                 }))
             .child(div().flex().items_center().gap_1().text_sm().text_color(theme.muted_foreground)
-                .child(value("network-detail-id", id.clone()))
+                .child(chip("network-detail-id", id.clone(), theme.info).font_family(theme.mono_font_family.clone()))
                 .child(copy_icon("copy-network-detail-id", self.local("Copy network ID", "复制网络 ID"), id.clone())))
-            .when(network.port_device_name != "-", |pane| pane.child(div().text_sm().child(network.port_device_name.clone())))
-            .children(network.assigned_addresses.iter().enumerate().map(|(index, address)| {
-                value(("network-detail-ip", index), address.clone()).text_sm()
-            }))
+            .child(network_interface_and_ips(network, theme.info, "network-detail"))
             .when_some(network.login_url.clone().filter(|url| !url.is_empty() && network.status == "AUTHENTICATION_REQUIRED"), |pane, url| {
                 pane.child(Button::new("sign-in").primary().label(self.strings.sign_in).on_click(cx.listener(move |view, _, _, cx| {
                     view.feedback = crate::platform::open_login(&url).err().map(|error| error.to_string());
@@ -380,10 +397,29 @@ pub(in crate::desktop) fn network_status_label(
     }
 }
 
-fn network_title(network: &Network, fallback: &'static str) -> String {
-    if network.name.is_empty() {
-        fallback.to_owned()
-    } else {
-        network.name.clone()
-    }
+fn network_interface_and_ips(network: &Network, tint: Hsla, scope: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .text_xs()
+        .when(
+            !network.port_device_name.is_empty() && network.port_device_name != "-",
+            |row| {
+                row.child(chip(
+                    SharedString::from(format!("{scope}-interface")),
+                    network.port_device_name.clone(),
+                    tint,
+                ))
+            },
+        )
+        .children(
+            network
+                .assigned_addresses
+                .iter()
+                .filter(|address| !address.is_empty() && address.as_str() != "-")
+                .enumerate()
+                .map(|(index, address)| chip((scope, index), address.clone(), tint)),
+        )
 }

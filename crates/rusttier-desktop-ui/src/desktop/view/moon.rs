@@ -18,7 +18,7 @@ use rusttier_management_client::moon_probe::{
     MoonRootDefaultPath,
 };
 
-use super::values::{copy_icon, value};
+use super::values::{chip, copy_icon, value};
 use super::{
     DesktopView,
     speed_test::{SpeedTestChoice, authorized_for_speed_test, speed_action},
@@ -522,9 +522,10 @@ impl DesktopView {
                             row.name.is_some(),
                             |part| {
                                 part.child(
-                                    value(
+                                    chip(
                                         "moon-peer-name",
                                         row.name.unwrap_or_default().to_owned(),
+                                        theme.info,
                                     )
                                     .focusable(),
                                 )
@@ -534,7 +535,7 @@ impl DesktopView {
                     ))
                     .child(moon_column(
                         0.95,
-                        value("moon-root-id", row.id.to_owned())
+                        chip("moon-root-id", row.id.to_owned(), theme.info)
                             .focusable()
                             .font_family(theme.mono_font_family.clone()),
                     ))
@@ -551,11 +552,12 @@ impl DesktopView {
                                 row.default_path.is_some(),
                                 |part| {
                                     part.child(
-                                        value(
+                                        chip(
                                             "moon-default-path",
                                             row.default_path
                                                 .map(default_path_url)
                                                 .unwrap_or_default(),
+                                            theme.info,
                                         )
                                         .focusable()
                                         .font_family(theme.mono_font_family.clone()),
@@ -904,7 +906,7 @@ impl DesktopView {
                                             .flex()
                                             .items_center()
                                             .gap_1()
-                                            .child(value(("moon-endpoint-value", index), url.clone()).text_sm())
+                                            .child(chip(("moon-endpoint-value", index), url.clone(), theme.info).text_sm())
                                             .child(
                                                 Button::new(format!(
                                                     "moon-endpoint-details-{moon_id}-{id}-{index}",
