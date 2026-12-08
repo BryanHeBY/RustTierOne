@@ -108,17 +108,18 @@ impl Checks {
         if self.next_response.is_some_and(|next| now < next) {
             return;
         }
-        self.next_response = Some(now + RESPONSE_INTERVAL);
-        if link.authorize(peer, key.network).unwrap_or(false) {
-            let _ = send(
-                link,
-                peer,
-                key,
-                Message::CapabilityReply {
-                    moon_endpoint: cfg!(feature = "moon-endpoints"),
-                },
-            );
+        if !link.authorize(peer, key.network).unwrap_or(false) {
+            return;
         }
+        self.next_response = Some(now + RESPONSE_INTERVAL);
+        let _ = send(
+            link,
+            peer,
+            key,
+            Message::CapabilityReply {
+                moon_endpoint: cfg!(feature = "moon-endpoints"),
+            },
+        );
     }
 
     pub(super) fn confirm(
@@ -191,4 +192,56 @@ impl Checks {
 fn send(link: &mut impl Link, peer: u64, key: Key, message: Message) -> Result<(), RuntimeError> {
     let payload = message.encode(key, &[0; PAYLOAD_BYTES]);
     link.send(peer, Route::Peer, &payload).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct TestLink {
+        authorized: bool,
+        sends: usize,
+    }
+
+    impl Link for TestLink {
+        fn bulk_ready(&self) -> bool {
+            true
+        }
+
+        fn authorize(&mut self, _peer: u64, _network: u64) -> Result<bool, RuntimeError> {
+            Ok(self.authorized)
+        }
+
+        fn send(
+            &mut self,
+            _peer: u64,
+            _route: Route,
+            _payload: &[u8],
+        ) -> Result<bool, RuntimeError> {
+            self.sends += 1;
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn capability_responder_budget_is_only_spent_on_authorized_queries() {
+        let key = Key {
+            session: 1,
+            network: 2,
+        };
+        let now = Instant::now();
+        let mut checks = Checks::default();
+        let mut link = TestLink::default();
+
+        checks.respond(&mut link, 3, key, now);
+        assert_eq!(link.sends, 0);
+
+        link.authorized = true;
+        checks.respond(&mut link, 4, key, now);
+        checks.respond(&mut link, 5, key, now);
+        assert_eq!(link.sends, 1);
+        checks.respond(&mut link, 5, key, now + RESPONSE_INTERVAL);
+        assert_eq!(link.sends, 2);
+    }
 }
