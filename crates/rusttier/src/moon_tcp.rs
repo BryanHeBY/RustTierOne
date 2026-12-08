@@ -268,6 +268,21 @@ impl MoonTcpStreams {
         self.0.closed.subscribe()
     }
 
+    /// Classify a peer path's physical socket for Moon diagnostics. Unknown
+    /// relay/placeholder sockets and retired TCP streams are not reported.
+    pub fn peer_path_transport(&self, socket: u64) -> Option<crate::MoonTransport> {
+        let socket = i64::try_from(socket).ok()?;
+        if socket < FIRST_STREAM_SOCKET {
+            return Some(crate::MoonTransport::Udp);
+        }
+        self.0
+            .connections
+            .read()
+            .ok()?
+            .contains_key(&socket)
+            .then_some(crate::MoonTransport::Tcp)
+    }
+
     /// Stop routing packets over a stream and close it.
     pub fn close(&self, socket: i64) {
         self.0.connections.write().unwrap().remove(&socket);
@@ -965,5 +980,24 @@ mod tests {
         }
         root.shutdown().await.unwrap();
         client.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_path_transport_tests {
+    use super::*;
+
+    #[test]
+    fn default_path_unknown_relays_and_retired_streams_are_not_mislabeled_udp() {
+        let (_, streams) = MoonTcpTransport::new(crate::host::Detached);
+        assert_eq!(
+            streams.peer_path_transport(7),
+            Some(crate::MoonTransport::Udp)
+        );
+        assert_eq!(
+            streams.peer_path_transport(FIRST_STREAM_SOCKET as u64),
+            None
+        );
+        assert_eq!(streams.peer_path_transport((-2_i64) as u64), None);
     }
 }

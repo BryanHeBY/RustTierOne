@@ -13,7 +13,7 @@ use rusttier::{
 };
 use rusttier_management_client::moon_probe::{
     MoonPathSnapshot, MoonProbeOutcome as Outcome, MoonProbeRequest, MoonProbeResult,
-    MoonProbeTransport,
+    MoonProbeTransport, MoonRootDefaultPath,
 };
 use tokio::{
     sync::{Semaphore, watch},
@@ -361,7 +361,50 @@ impl MoonProbe {
         }
     }
 
-    pub(super) fn path_snapshot(&self, moon: &Moon) -> MoonPathSnapshot {
+    pub(super) async fn path_snapshot(
+        &self,
+        node: &NodeHandle,
+        moon: &Moon,
+    ) -> Result<Option<MoonPathSnapshot>, rusttier::RuntimeError> {
+        let epoch = self.observation_epoch();
+        let mut core_default_paths = Vec::new();
+        for root in moon.roots.iter().filter_map(|root| root.node_address()) {
+            let Ok(Some(peer)) = node.peer(root).await else {
+                continue;
+            };
+            // The native preferred bit describes the ordinary non-flow default,
+            // not an authenticated probe verdict or the path of a bonded flow.
+            if peer.bonded {
+                continue;
+            }
+            let Some(path) = peer
+                .paths
+                .iter()
+                .find(|p| p.preferred && !p.expired && p.last_receive != 0)
+            else {
+                continue;
+            };
+            let transport = match self.streams.peer_path_transport(path.local_socket) {
+                Some(MoonTransport::Udp) => MoonProbeTransport::Udp,
+                Some(MoonTransport::Tcp) => MoonProbeTransport::Tcp,
+                None => continue,
+            };
+            core_default_paths.push(MoonRootDefaultPath {
+                root: format!("{root:010x}"),
+                address: path.remote,
+                transport,
+            });
+        }
+        // A definition update during the asynchronous core reads invalidates the
+        // complete response, not just its cached observations.
+        if !node
+            .moons()
+            .await?
+            .iter()
+            .any(|definition| definition == moon)
+        {
+            return Ok(None);
+        }
         let preferred = self
             .preference(moon)
             .as_ref()
@@ -370,13 +413,16 @@ impl MoonProbe {
             .observations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        cache.epoch(self.underlay.path_revision());
-        MoonPathSnapshot {
+        if cache.epoch(self.underlay.path_revision()) != epoch {
+            core_default_paths.clear();
+        }
+        Ok(Some(MoonPathSnapshot {
             timestamp: moon.timestamp,
             signature: hex::encode(&moon.signature),
             preferred,
             observed: cache.read(moon, Instant::now()),
-        }
+            core_default_paths,
+        }))
     }
 
     fn observation_epoch(&self) -> Epoch {

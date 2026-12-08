@@ -98,6 +98,27 @@ async fn control_authenticates_and_manages_native_membership() {
         StatusCode::OK
     );
     assert_eq!(call(&app, "GET", "/moon", "").await.0, StatusCode::OK);
+    #[cfg(feature = "moon-endpoints")]
+    {
+        let snapshot = "/moon/0123456789/path-snapshot";
+        let unauthed = Request::builder()
+            .uri(snapshot)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(unauthed).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&app, "GET", snapshot, "").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "POST", snapshot, "{}").await.0,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
     let unauthed = Request::builder()
         .uri("/capabilities")
         .body(Body::empty())

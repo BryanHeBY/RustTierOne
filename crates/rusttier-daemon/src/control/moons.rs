@@ -278,7 +278,12 @@ async fn path_snapshot(State(control): State<Control>, Path(id): Path<String>) -
         .await?
         .ok_or(StatusCode::NOT_FOUND)?;
     let service = control.moon_probe.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(json!(service.path_snapshot(&moon))))
+    let snapshot = service
+        .path_snapshot(&control.node, &moon)
+        .await
+        .map_err(node_error)?
+        .ok_or(StatusCode::CONFLICT)?;
+    Ok(Json(json!(snapshot)))
 }
 
 #[cfg(feature = "moon-endpoints")]

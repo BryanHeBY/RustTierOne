@@ -99,6 +99,19 @@ pub struct MoonPathObservation {
     pub age_ms: u64,
 }
 
+/// Core's current default path to a Moon root, independent of diagnostics
+/// and of which configured endpoint URL resolves to this address.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoonRootDefaultPath {
+    /// Ten-digit root node ID.
+    pub root: String,
+    /// The concrete underlay destination known to the core.
+    pub address: SocketAddr,
+    /// Transport of the active physical socket; relay paths are excluded.
+    pub transport: MoonProbeTransport,
+}
+
 /// Current preference plus recent explicit observations for one signed definition.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,6 +124,9 @@ pub struct MoonPathSnapshot {
     pub preferred: Option<MoonPreference>,
     /// Recent results, sorted by root, endpoint and concrete address.
     pub observed: Vec<MoonPathObservation>,
+    /// Nonexpired default paths reported by the core, not probe verdicts or URL choices.
+    #[serde(default)]
+    pub core_default_paths: Vec<MoonRootDefaultPath>,
 }
 
 impl ManagementClient {
