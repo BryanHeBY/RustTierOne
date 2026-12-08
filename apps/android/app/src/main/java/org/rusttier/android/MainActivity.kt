@@ -418,7 +418,7 @@ private fun AddNetwork(existing: Set<String>, dismiss: () -> Unit, save: (Profil
 }
 
 @Composable
-private fun Peers(
+internal fun Peers(
     connection: ConnectionState, modifier: Modifier,
     visible: Boolean, moonNavigation: MoonNavigation, navigate: (MoonNavigation) -> Unit,
 ) {
