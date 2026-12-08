@@ -2250,3 +2250,78 @@ mod live_desktop_tests {
         assert_eq!(trace.download.back().unwrap().bits_per_second, 2_000.);
     }
 }
+
+#[cfg(test)]
+mod moon_watch_tests {
+    use super::*;
+
+    #[test]
+    fn observer_entry_reentry_and_interval_are_independent_of_four_second_snapshots() {
+        let mut watch = MoonRefresh::default();
+        let start = Instant::now();
+        assert!(!watch.due(start));
+        watch.observe(true, None);
+        assert!(watch.due(start));
+        watch.started = Some(start);
+        assert!(!watch.due(start + Duration::from_secs(4)));
+        assert!(!watch.due(start + MOON_PROBE_INTERVAL - Duration::from_millis(1)));
+        assert!(watch.due(start + MOON_PROBE_INTERVAL));
+        watch.observe(false, None);
+        assert!(!watch.due(start + MOON_PROBE_INTERVAL));
+        watch.observe(true, None);
+        assert!(watch.due(start + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn old_epoch_cannot_repaint_and_manual_cannot_start_a_second_batch() {
+        let target = (String::from("000000123456789a"), 2);
+        let mut view = View {
+            moon_probe_epoch: 3,
+            moon_probe_job: true,
+            moon_probe_active: true,
+            ..View::default()
+        };
+        view.moon_probes
+            .insert(target.clone(), MoonProbeState::Running);
+        let (sender, watch) = watch::channel(Arc::new(view));
+        assert!(!probe_moons(
+            PathBuf::new(),
+            None,
+            vec![target.clone()],
+            MoonProbeRequest::default(),
+            &sender
+        ));
+        finish_moon_probe(&sender, &target, 2, Err("old result".into()));
+        assert_eq!(
+            watch.borrow().moon_probes.get(&target),
+            Some(&MoonProbeState::Running)
+        );
+        finish_moon_probe(&sender, &target, 3, Err("new result".into()));
+        assert_eq!(
+            watch.borrow().moon_probes.get(&target),
+            Some(&MoonProbeState::Complete(Err("new result".into())))
+        );
+        release_moon_probe_job(&sender, 3, BTreeMap::new());
+        assert!(!watch.borrow().probing_moons());
+    }
+
+    #[test]
+    fn freshness_is_based_on_when_the_result_completed() {
+        let completed = Instant::now();
+        let timed = TimedMoonProbe {
+            row: serde_json::from_value(json!({
+                "root": "123456789a",
+                "endpoint": "udp://192.0.2.1:9993",
+                "address": "192.0.2.1:9993",
+                "outcome": "verified",
+                "tcpConnected": false,
+                "elapsedMs": 12,
+            }))
+            .unwrap(),
+            checked: completed,
+            expired: false,
+        };
+        assert!(!timed.stale(completed + MOON_PROBE_TTL - Duration::from_millis(1)));
+        assert!(timed.stale(completed + MOON_PROBE_TTL));
+    }
+}
