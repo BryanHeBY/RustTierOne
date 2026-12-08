@@ -2,6 +2,7 @@
 package org.rusttier.android
 
 import android.content.Context
+import android.os.SystemClock
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,7 +40,39 @@ internal data class MoonProbeState(
     val unavailable: Boolean = false,
     val rows: List<MoonProbeRow> = emptyList(),
     val testedAt: Map<MoonEndpointRow, Long> = emptyMap(),
+    val completedAt: Map<MoonEndpointRow, Long> = emptyMap(),
+    val unavailableAt: Long? = null,
 )
+
+private const val moonProbeTtlMs = 60_000L
+private const val moonProbeIntervalMs = 30_000L
+
+internal fun MoonProbeState.freshAt(now: Long): MoonProbeState {
+    val fresh = completedAt.filterValues { now - it < moonProbeTtlMs }
+    return copy(
+        unavailable = unavailable && (unavailableAt?.let { now - it < moonProbeTtlMs } == true),
+        rows = rows.filter { MoonEndpointRow(it.root, it.endpoint) in fresh },
+        testedAt = testedAt.filterKeys { it in fresh },
+        completedAt = fresh,
+    )
+}
+
+internal data class MoonProbeRequest(
+    val id: String, val endpoint: MoonEndpointRow? = null, val automatic: Boolean = false,
+) {
+    fun json() = JSONObject().put("world", id).put("root", endpoint?.root).put("endpoint", endpoint?.url).toString()
+
+    fun covers(other: MoonProbeRequest): Boolean =
+        id == other.id && (endpoint == null || endpoint == other.endpoint)
+}
+
+internal data class MoonRefreshPath(val selection: Long, val underlay: Long, val node: String)
+
+internal fun MoonEntry.hasLoadedEndpoints(): Boolean =
+    !waiting && !queued && revision != null && roots.any { it.endpoints.isNotEmpty() }
+
+internal fun MoonEntry.autoProbeDue(now: Long, lastCompletion: Long?): Boolean =
+    hasLoadedEndpoints() && (lastCompletion == null || now - lastCompletion >= moonProbeIntervalMs)
 
 internal data class MoonEntry(
     val id: String,
@@ -111,37 +144,92 @@ internal class MoonSettings private constructor(context: Context) {
     val probes = probeState.asStateFlow()
     private val refreshPending = MutableStateFlow(false)
     val refreshing = refreshPending.asStateFlow()
-    private data class ProbeRequest(val id: String, val endpoint: MoonEndpointRow? = null) {
-        fun json() = JSONObject().put("world", id).put("root", endpoint?.root).put("endpoint", endpoint?.url).toString()
+    private data class ActiveProbe(val request: MoonProbeRequest, val revision: Long?, val epoch: Long)
+
+    private val queuedProbes = ArrayDeque<MoonProbeRequest>()
+    private var activeProbe: ActiveProbe? = null
+    private var autoEnabled = false
+    private var path: MoonRefreshPath? = null
+    private var epoch = 0L
+    private val completed = mutableMapOf<String, Long>()
+
+    fun updateRefreshPath(next: MoonRefreshPath?) {
+        if (path == next) return
+        path = next
+        invalidateObservations()
     }
 
-    private val queuedProbes = ArrayDeque<ProbeRequest>()
-    private var activeProbe: ProbeRequest? = null
+    fun invalidateObservations() {
+        // Retain active ownership so its late reply cannot be confused with a new request.
+        epoch++
+        queuedProbes.clear()
+        completed.clear()
+        probeState.value = emptyMap()
+    }
+
+    fun setAutoProbes(enabled: Boolean) {
+        if (autoEnabled == enabled) return
+        autoEnabled = enabled
+        if (enabled) completed.clear()
+        else queuedProbes.removeAll { it.automatic }
+    }
+
+    fun autoProbe(visibleWorld: String?, now: Long = SystemClock.elapsedRealtime()) {
+        probeState.value = probeState.value.mapValues { (_, probe) -> probe.freshAt(now) }
+        if (!autoEnabled || path == null || refreshPending.value) return
+        queuedProbes.removeAll { it.automatic && visibleWorld != null && it.id != visibleWorld }
+        state.value.filter { moon ->
+            (visibleWorld == null || moon.id == visibleWorld) && moon.autoProbeDue(now, completed[moon.id])
+        }.forEach { enqueue(MoonProbeRequest(it.id, automatic = true)) }
+        probeNext()
+    }
 
     fun refresh() {
-        if (refreshPending.value || activeProbe != null) return
+        if (refreshPending.value) return
+        queuedProbes.removeAll { it.automatic }
         refreshPending.value = RustTierVpnService.refreshPeers()
     }
 
     fun probe(id: String, endpoint: MoonEndpointRow? = null) {
-        if (refreshPending.value || activeProbe != null) return
-        queuedProbes.addLast(ProbeRequest(id, endpoint))
+        enqueue(MoonProbeRequest(id, endpoint))
         probeNext()
     }
 
+    private fun enqueue(request: MoonProbeRequest) {
+        val active = activeProbe
+        if (active != null && active.epoch == epoch && active.request.covers(request)) return
+        if (queuedProbes.any { it.covers(request) && (!it.automatic || request.automatic) }) return
+        queuedProbes.removeAll { request.covers(it) && (!request.automatic || it.automatic) }
+        if (request.automatic) queuedProbes.addLast(request) else queuedProbes.addFirst(request)
+    }
+
     private fun probeNext() {
-        // The bridge carries one request at a time. Wait for its result before sending another.
-        val request = queuedProbes.removeFirstOrNull() ?: return
-        val started = RustTierVpnService.probeMoon(request.json())
-        activeProbe = request.takeIf { started }
-        val previous = probeState.value[request.id]
-        probeState.value = probeState.value + (request.id to MoonProbeState(started, !started, previous?.rows.orEmpty(), previous?.testedAt.orEmpty()))
-        if (!started) queuedProbes.clear()
+        if (activeProbe != null || refreshPending.value) return
+        // The native bridge carries only one request; retain ownership until its reply.
+        while (true) {
+            val request = queuedProbes.removeFirstOrNull() ?: return
+            if (request.automatic && (!autoEnabled || PeerSpeedTests.blocksMoonProbes() || path == null)) continue
+            val moon = applied.find { !it.waiting && it.revision != null && it.id == request.id } ?: continue
+            if (request.endpoint != null && request.endpoint !in moon.endpoints()) continue
+            val started = RustTierVpnService.probeMoon(request.json())
+            if (started) activeProbe = ActiveProbe(request, moon.revision, epoch)
+            val previous = probeState.value[request.id] ?: MoonProbeState()
+            if (started || !request.automatic) {
+                probeState.value = probeState.value + (request.id to previous.copy(
+                    running = started, unavailable = !started,
+                    unavailableAt = SystemClock.elapsedRealtime().takeUnless { started }))
+            }
+            if (!started) queuedProbes.clear()
+            return
+        }
     }
 
     fun clearProbes() {
         activeProbe = null
         queuedProbes.clear()
+        completed.clear()
+        path = null
+        epoch++
         refreshPending.value = false
         probeState.value = emptyMap()
     }
@@ -149,26 +237,37 @@ internal class MoonSettings private constructor(context: Context) {
     fun receiveProbe(encoded: String) {
         val result = JSONObject(encoded)
         val id = moonId(result.optString("id")) ?: return
-        val request = activeProbe?.takeIf { it.id == id } ?: return
+        val active = activeProbe?.takeIf { it.request.id == id } ?: return
         activeProbe = null
         val moon = applied.find { it.id == id }
-        if (moon == null || (result.optionalLong("revision") != null && result.optionalLong("revision") != moon.revision)) {
-            probeState.value = probeState.value - id
-        } else {
+        val now = SystemClock.elapsedRealtime()
+        if (active.epoch == epoch && moon != null && moon.revision == active.revision &&
+            (result.optionalLong("revision")?.let { it == moon.revision } != false)) {
+            completed[id] = now
             val rows = result.optJSONArray("results").objects().map { row ->
                 MoonProbeRow(row.optString("root"), row.optString("endpoint"), row.optional("address"),
                     row.optString("outcome"), row.optionalLong("elapsedMs"))
-            }
-            val endpoint = request.endpoint
-            val otherRows = if (endpoint == null) emptyList() else probeState.value[id]?.rows.orEmpty().filterNot {
-                it.root == endpoint.root && it.endpoint == endpoint.url
-            }
+            }.filter { MoonEndpointRow(it.root, it.endpoint) in moon.endpoints() }
+            val endpoint = active.request.endpoint
+            val previous = probeState.value[id]?.freshAt(now)
+            val unavailable = result.optBoolean("unavailable")
+            val replace = rows.mapTo(mutableSetOf()) { MoonEndpointRow(it.root, it.endpoint) }
+            if (endpoint != null && !unavailable) replace.add(endpoint)
+            val preserve = endpoint != null || unavailable
             val finished = System.currentTimeMillis()
-            val measured = rows.associate { MoonEndpointRow(it.root, it.endpoint) to finished }
-            val previousTimes = if (endpoint == null) emptyMap() else probeState.value[id]?.testedAt.orEmpty() - endpoint
             probeState.value = probeState.value + (id to MoonProbeState(
-                unavailable = result.optBoolean("unavailable"), rows = otherRows + rows,
-                testedAt = previousTimes + measured))
+                unavailable = unavailable,
+                rows = previous?.rows.orEmpty().filter {
+                    preserve && MoonEndpointRow(it.root, it.endpoint) !in replace
+                } + rows,
+                testedAt = previous?.testedAt.orEmpty().filterKeys { preserve && it !in replace } +
+                    rows.associate { MoonEndpointRow(it.root, it.endpoint) to finished },
+                completedAt = previous?.completedAt.orEmpty().filterKeys { preserve && it !in replace } +
+                    rows.associate { MoonEndpointRow(it.root, it.endpoint) to now },
+                unavailableAt = now.takeIf { unavailable },
+            ))
+        } else if (active.epoch == epoch) {
+            probeState.value = probeState.value - id
         }
         probeNext()
     }
@@ -207,21 +306,19 @@ internal class MoonSettings private constructor(context: Context) {
         val previous = applied.associateBy(MoonEntry::id)
         val current = nextApplied.associateBy(MoonEntry::id)
         probeState.value = probeState.value.filter { (id, probe) ->
-            id == activeProbe?.id || (id in current && !probe.running && previous[id]?.revision == current[id]?.revision)
+            id in current && previous[id]?.revision == current[id]?.revision
         }
         applied = nextApplied
         edits = nextEdits
         failures = edits.mapNotNull { edit -> results.optional(edit.token)?.let { edit.token to it } }.toMap()
         if (changed) persist()
         state.value = entries()
+        completed.keys.removeAll { it !in current || previous[it]?.revision != current[it]?.revision }
+        queuedProbes.removeAll { it.id !in current }
         if (refreshPending.value) {
-            state.value.filter { moon ->
-                !moon.waiting && moon.revision != null && moon.roots.any { it.endpoints.isNotEmpty() }
-            }.mapTo(queuedProbes) { ProbeRequest(it.id) }
-            probeNext()
             refreshPending.value = false
-        } else {
-            queuedProbes.removeAll { it.id !in current }
+            state.value.filter(MoonEntry::hasLoadedEndpoints).forEach { enqueue(MoonProbeRequest(it.id)) }
+            probeNext()
         }
         return updated
     }

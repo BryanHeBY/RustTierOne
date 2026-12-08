@@ -85,7 +85,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
-    private var visible = false
+    private var activityForeground by mutableStateOf(false)
     private var peerPage = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -102,12 +102,12 @@ class MainActivity : ComponentActivity() {
             val colors = if (dark) darkRustTierColors
             else lightColorScheme(primary = Color(0xFFA52D1D), onPrimary = Color(0xFFFFF9F6), background = Color(0xFFFBFAF8))
             MaterialTheme(colorScheme = colors) {
-                RustTierApp(appearance, { choice ->
+                RustTierApp(appearance, activityForeground, { choice ->
                     choice.save(this)
                     appearance = choice
                 }) { showPeers ->
                     peerPage = showPeers
-                    RustTierVpnService.observePeers(visible && peerPage)
+                    RustTierVpnService.observePeers(activityForeground && peerPage)
                 }
             }
         }
@@ -115,19 +115,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        visible = true
+        activityForeground = true
         RustTierVpnService.observePeers(peerPage)
     }
 
     override fun onStop() {
-        visible = false
+        activityForeground = false
         RustTierVpnService.observePeers(false)
         super.onStop()
     }
 }
 
 @Composable
-private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -> Unit, onPeerPage: (Boolean) -> Unit) {
+private fun RustTierApp(appearance: Appearance, visible: Boolean, changeAppearance: (Appearance) -> Unit, onPeerPage: (Boolean) -> Unit) {
     val context = LocalContext.current
     val profiles = remember { Profiles(context) }
     val list by profiles.entries.collectAsState()
@@ -288,7 +288,7 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
                     }
                 }
             }
-            1 -> Peers(connection, Modifier.padding(inset), moonNavigation) { moonNavigation = it }
+            1 -> Peers(connection, Modifier.padding(inset), visible, moonNavigation) { moonNavigation = it }
             2 -> Diagnostics(connection, Modifier.padding(inset))
             3 -> SettingsScreen(appearance, changeAppearance, openMoons = { tab = 1 }, modifier = Modifier.padding(inset))
         }
@@ -422,7 +422,7 @@ private fun AddNetwork(existing: Set<String>, dismiss: () -> Unit, save: (Profil
 @Composable
 private fun Peers(
     connection: ConnectionState, modifier: Modifier,
-    moonNavigation: MoonNavigation, navigate: (MoonNavigation) -> Unit,
+    visible: Boolean, moonNavigation: MoonNavigation, navigate: (MoonNavigation) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
@@ -432,7 +432,7 @@ private fun Peers(
     var aliasPeer by rememberSaveable { mutableStateOf<String?>(null) }
     var addressPeer by rememberSaveable { mutableStateOf<String?>(null) }
     var speedPeer by rememberSaveable { mutableStateOf<String?>(null) }
-    MoonPeerList(connection, modifier, moonNavigation, navigate) {
+    MoonPeerList(connection, modifier, visible, moonNavigation, navigate) {
         if (connection.peers.isEmpty()) item {
             Text(stringResource(R.string.no_peers), Modifier.padding(vertical = 10.dp), color = colors.onSurfaceVariant)
         }

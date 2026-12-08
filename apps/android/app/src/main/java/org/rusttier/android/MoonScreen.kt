@@ -1,6 +1,7 @@
 // Show Moon orbits and their signed endpoints in the Peers navigation stack.
 package org.rusttier.android
 
+import android.os.SystemClock
 import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -37,6 +38,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -58,11 +60,13 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 
 @Composable
 internal fun MoonPeerList(
     connection: ConnectionState,
     modifier: Modifier,
+    visible: Boolean,
     navigation: MoonNavigation,
     navigate: (MoonNavigation) -> Unit,
     peers: LazyListScope.() -> Unit,
@@ -71,8 +75,31 @@ internal fun MoonPeerList(
     val context = LocalContext.current
     val settings = remember { MoonSettings.get(context) }
     val entries by settings.view.collectAsState()
-    val probes by settings.probes.collectAsState()
+    val probeSnapshots by settings.probes.collectAsState()
+    val now = SystemClock.elapsedRealtime()
+    val probes = probeSnapshots.mapValues { (_, probe) -> probe.freshAt(now) }
     val refreshing by settings.refreshing.collectAsState()
+    val speedDialogOpen by PeerSpeedTests.dialogOpen.collectAsState()
+    val speedRun by PeerSpeedTests.view.collectAsState()
+    val underlay by RustTierVpnService.moonUnderlayGeneration.collectAsState()
+    val activePath = connection.nodeId?.takeIf { sessionActive }?.let {
+        MoonRefreshPath(connection.selectionGeneration, underlay, it)
+    }
+    val auto = visible && activePath != null && speedDialogOpen == 0 && speedRun?.running != true
+    DisposableEffect(settings, auto, activePath) {
+        settings.updateRefreshPath(activePath)
+        settings.setAutoProbes(auto)
+        onDispose { settings.setAutoProbes(false) }
+    }
+    val topology = entries.map { Triple(it.id, it.revision, it.endpoints()) }
+    LaunchedEffect(settings, auto, activePath, navigation.world, topology) {
+        if (!auto) return@LaunchedEffect
+        while (true) {
+            settings.autoProbe(navigation.world)
+            // Expire display shortly after TTL; the queue separately limits active probes.
+            delay(5_000)
+        }
+    }
     val busy = refreshing || probes.values.any(MoonProbeState::running)
     var showAdd by rememberSaveable { mutableStateOf(false) }
     var removing by rememberSaveable { mutableStateOf<String?>(null) }

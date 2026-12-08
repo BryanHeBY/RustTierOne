@@ -217,9 +217,14 @@ class RustTierVpnService : VpnService() {
     }
 
     internal fun socketBound(network: Network?): List<String> {
+        val previous = underlying
         underlying = network
         main.post {
             if (!destroyed && running != null && underlying == network) {
+                if (previous != network) {
+                    MoonSettings.get(this).invalidateObservations()
+                    moonUnderlayEpoch.value++
+                }
                 setUnderlyingNetworks(network?.let { arrayOf(it) })
             }
         }
@@ -235,6 +240,9 @@ class RustTierVpnService : VpnService() {
             if (current.stopping) {
                 pending = selection
                 return
+            }
+            if (current.selection.generation != selection.generation) {
+                MoonSettings.get(this).invalidateObservations()
             }
             current.selection = selection
             sendProfiles(current.id, selection)
@@ -387,6 +395,8 @@ class RustTierVpnService : VpnService() {
         private var peerSession: Long? = null
         @get:androidx.annotation.VisibleForTesting
         internal val nativeSessionIdForTest: Long? get() = peerSession
+        private val moonUnderlayEpoch = MutableStateFlow(0L)
+        internal val moonUnderlayGeneration = moonUnderlayEpoch.asStateFlow()
         private var peersObserved = false
         private var latestSelectionGeneration = 0L
 

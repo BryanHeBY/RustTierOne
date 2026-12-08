@@ -192,6 +192,12 @@ internal fun PeerSpeedState.receiveEvent(value: JSONObject, observedAt: Long, te
 internal object PeerSpeedTests {
     private val state = MutableStateFlow<PeerSpeedState?>(null)
     val view = state.asStateFlow()
+    private val shownDialogs = MutableStateFlow(0)
+    val dialogOpen = shownDialogs.asStateFlow()
+
+    fun blocksMoonProbes(): Boolean = shownDialogs.value != 0 || state.value?.running == true
+
+    fun trackDialog(visible: Boolean) { shownDialogs.value += if (visible) 1 else -1 }
 
     fun start(target: String, peer: String, network: String, seconds: Int, moon: MoonSpeedPath?) {
         if (state.value?.running == true) return
@@ -255,7 +261,11 @@ internal fun SpeedTestDialog(
     val state = results?.takeIf { it.target == target }
     SpeedTestDialogContent(peerId, peerName, networks, moon, target, results?.running == true, state, dismiss)
     DisposableEffect(target) {
-        onDispose { PeerSpeedTests.clear(target) }
+        PeerSpeedTests.trackDialog(true)
+        onDispose {
+            PeerSpeedTests.trackDialog(false)
+            PeerSpeedTests.clear(target)
+        }
     }
 }
 
