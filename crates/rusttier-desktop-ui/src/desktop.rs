@@ -1,6 +1,7 @@
 //! Run one shared GPUI window and a native tray for the desktop session.
 
 mod appearance;
+mod tray;
 mod typography;
 mod view;
 
@@ -11,17 +12,17 @@ use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, AssetSource, Bounds, Font, Global, QuitMode, SharedString,
-    Styled, TitlebarOptions, WindowBounds, WindowOptions, base::Root, point, px, size,
+    AnyWindowHandle, App, AppContext, AssetSource, Bounds, ClipboardItem, Font, Global, QuitMode,
+    SharedString, Styled, TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, base::Root,
+    point, px, size,
 };
 use rusttier_i18n::Language;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::menu::{Menu, MenuEvent};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use appearance::Appearance;
 
 use crate::management::{self, Action, ViewUpdates};
-use crate::strings::localized;
 
 const MARK: &str = "rusttier.png";
 const DESKTOP_ID: &str = "org.rusttier.desktop";
@@ -78,6 +79,7 @@ impl AssetSource for Assets {
 
 struct Desktop {
     window: Option<AnyWindowHandle>,
+    view: Option<WeakEntity<view::DesktopView>>,
     state_dir: PathBuf,
     language: Language,
     font: Font,
@@ -85,6 +87,7 @@ struct Desktop {
     worker: SyncSender<Action>,
     state: ViewUpdates,
     tray: Option<TrayIcon>,
+    tray_model: tray::Model,
     instance: crate::platform::Instance,
 }
 
@@ -103,7 +106,11 @@ pub(super) fn run(
         gpui_kit::init(cx);
         cx.set_app_identity(DESKTOP_ID, APP_NAME);
         let font = typography::initialize(cx);
-        let tray = make_tray(language)
+        let tray_model = tray::Model::from_view(Some(&state.borrow()), language);
+        let tray = tray_model
+            .menu(language)
+            .map_err(|err| -> Box<dyn Error> { Box::new(err) })
+            .and_then(make_tray)
             .inspect_err(|error| eprintln!("rusttier-desktop-ui tray: {error}"))
             .ok();
         let has_tray = tray.is_some();
@@ -114,6 +121,7 @@ pub(super) fn run(
         });
         cx.set_global(Desktop {
             window: None,
+            view: None,
             state_dir,
             language,
             font,
@@ -121,6 +129,7 @@ pub(super) fn run(
             worker,
             state,
             tray,
+            tray_model,
             instance,
         });
         if !tray_only || !has_tray {
@@ -135,12 +144,9 @@ pub(super) fn run(
                         if cx.global::<Desktop>().instance.take_open_request() {
                             show_window(cx);
                         }
+                        cx.global_mut::<Desktop>().refresh_tray();
                         while let Ok(event) = MenuEvent::receiver().try_recv() {
-                            match event.id.as_ref() {
-                                "open" => show_window(cx),
-                                "quit" => cx.quit(),
-                                _ => {}
-                            }
+                            handle_tray_menu(event.id.as_ref(), cx);
                         }
                         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
                             if matches!(
@@ -207,6 +213,7 @@ fn show_window(cx: &mut App) {
             .detach();
         let view =
             cx.new(|cx| view::DesktopView::new(state_dir, language, worker, state, window, cx));
+        cx.global_mut::<Desktop>().view = Some(view.downgrade());
         cx.new(|cx| Root::new(view, window, cx).font(font))
     }) {
         Ok(window) => {
@@ -224,21 +231,66 @@ fn show_window(cx: &mut App) {
     }
 }
 
-fn make_tray(language: Language) -> Result<TrayIcon, Box<dyn Error>> {
-    let menu = Menu::new();
-    let open = MenuItem::with_id(
-        "open",
-        localized(language, "Open RustTierOne", "打开 RustTierOne"),
-        true,
-        None,
-    );
-    let quit = MenuItem::with_id(
-        "quit",
-        localized(language, "Quit RustTierOne", "退出 RustTierOne"),
-        true,
-        None,
-    );
-    menu.append_items(&[&open, &quit])?;
+impl Desktop {
+    fn refresh_tray(&mut self) {
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        let model = match self.state.has_changed() {
+            Ok(false) => return,
+            Ok(true) => {
+                tray::Model::from_view(Some(&self.state.borrow_and_update()), self.language)
+            }
+            Err(_) => tray::Model::from_view(None, self.language),
+        };
+        if model == self.tray_model {
+            return;
+        }
+        match model.menu(self.language) {
+            Ok(menu) => {
+                tray.set_menu(Some(Box::new(menu)));
+                self.tray_model = model;
+            }
+            Err(err) => eprintln!("rusttier-desktop-ui tray menu: {err}"),
+        }
+    }
+}
+
+fn open_network_from_tray(cx: &mut App, network: Option<String>, enabled: Option<bool>) {
+    show_window(cx);
+    let desktop = cx.global::<Desktop>();
+    if let (Some(window), Some(view)) = (desktop.window, desktop.view.clone()) {
+        let _ = window.update(cx, |_, window, cx| {
+            let _ = view.update(cx, |view, cx| {
+                view.open_network_from_tray(network, enabled, window, cx);
+            });
+        });
+    }
+}
+
+fn handle_tray_menu(id: &str, cx: &mut App) {
+    match id {
+        tray::OPEN => show_window(cx),
+        tray::QUIT => cx.quit(),
+        tray::JOIN if cx.global::<Desktop>().tray_model.can_join() => {
+            open_network_from_tray(cx, None, None);
+        }
+        _ => match cx.global::<Desktop>().tray_model.resolve(id) {
+            Some(tray::Command::Copy(value)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(value))
+            }
+            Some(tray::Command::Details(network)) => {
+                open_network_from_tray(cx, Some(network), None)
+            }
+            Some(tray::Command::SetEnabled { id, enabled }) => {
+                open_network_from_tray(cx, Some(id), Some(enabled));
+            }
+            None => {}
+        },
+    }
+}
+
+fn make_tray(menu: Menu) -> Result<TrayIcon, Box<dyn Error>> {
     let rgba = image::load_from_memory_with_format(ICON, image::ImageFormat::Png)?.into_rgba8();
     let (width, height) = rgba.dimensions();
     let icon = Icon::from_rgba(rgba.into_raw(), width, height)?;

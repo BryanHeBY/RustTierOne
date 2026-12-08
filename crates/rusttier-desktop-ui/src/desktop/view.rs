@@ -25,6 +25,7 @@ use rusttier_i18n::Language;
 
 use crate::management::{Action, NetworkOperation, Observation, Snapshot, View, ViewUpdates};
 use crate::strings::{Strings, localized};
+pub(super) use networks::network_status_label;
 use peers::PeerTable;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -166,6 +167,43 @@ impl DesktopView {
             #[cfg(unix)]
             importing: false,
         }
+    }
+
+    pub(super) fn open_network_from_tray(
+        &mut self,
+        network: Option<String>,
+        enabled: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = None;
+        if let Some(id) = &network {
+            let Some(member) = self
+                .snapshot()
+                .and_then(|snapshot| snapshot.networks.iter().find(|member| member.id == *id))
+            else {
+                return;
+            };
+            if let Some(enabled) = enabled
+                && member.enabled == Some(!enabled)
+            {
+                changed = Some(NetworkOperation::One {
+                    id: id.clone(),
+                    enabled,
+                });
+            }
+        }
+        self.select_page(Page::Networks, cx);
+        self.selected_network = network;
+        self.leaving = None;
+        self.joining = self.selected_network.is_none();
+        if self.joining {
+            self.join_id.update(cx, |input, cx| input.focus(window, cx));
+        }
+        if let Some(operation) = changed {
+            self.change_networks(operation, cx);
+        }
+        cx.notify();
     }
 
     fn send(&mut self, action: Action, cx: &mut Context<Self>) {

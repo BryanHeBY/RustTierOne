@@ -9,7 +9,9 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::{DesktopView, status_badge};
-use crate::management::{self, Action, Network};
+use crate::management::{self, Action, Network, View};
+use crate::strings::{Strings, localized};
+use rusttier_i18n::Language;
 
 impl DesktopView {
     pub(super) fn networks(&self, cx: &Context<Self>) -> Div {
@@ -132,7 +134,11 @@ impl DesktopView {
                                     .text_color(theme.muted_foreground)
                                     .child(network.id.clone()),
                             )
-                            .child(div().text_sm().child(self.network_status_label(network)))
+                            .child(div().text_sm().child(network_status_label(
+                                self.language,
+                                &self.data,
+                                network,
+                            )))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.selected_network = Some(id.clone());
                                 view.leaving = None;
@@ -266,7 +272,7 @@ impl DesktopView {
             .child(div().flex().flex_wrap().items_center().justify_between().gap_3()
                 .child(div().flex().flex_wrap().items_center().gap_2()
                     .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(network_title(network, self.strings.unnamed)))
-                    .child(status_badge(self.network_status_label(network), status_color, theme.foreground)))
+                    .child(status_badge(network_status_label(self.language, &self.data, network), status_color, theme.foreground)))
                 .when_some(network.enabled, |row, enabled| {
                     row.child(self.network_switch("enable-network", network, enabled, cx)
                         .label(if updating { self.local("Applying…", "正在应用…") } else { self.local("Enable this network", "启用此网络") }))
@@ -345,15 +351,19 @@ impl DesktopView {
                 );
             }))
     }
+}
 
-    fn network_status_label(&self, network: &Network) -> &'static str {
-        if self.data.network_enabling(network) {
-            self.local("Waiting to connect", "等待连接")
-        } else if network.enabled == Some(false) {
-            self.local("Paused", "已暂停")
-        } else {
-            self.strings.network_status(&network.status)
-        }
+pub(in crate::desktop) fn network_status_label(
+    language: Language,
+    view: &View,
+    network: &Network,
+) -> &'static str {
+    if view.network_enabling(network) {
+        localized(language, "Waiting to connect", "等待连接")
+    } else if network.enabled == Some(false) {
+        localized(language, "Paused", "已暂停")
+    } else {
+        Strings::for_language(language).network_status(&network.status)
     }
 }
 
