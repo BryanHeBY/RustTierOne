@@ -176,7 +176,7 @@
     <string name="moon_speed_start">开始测速</string>
     <string name="copy_network_id">复制网络 ID</string>
     <string name="value_copied_to_clipboard">已复制到剪贴板</string>
-    <string name="moon_root_name_unknown">—</string>
+    <string name="moon_world_details">世界详情</string>
     <string name="moon_verified_endpoint">已验证端点</string>
     <string name="moon_configured_endpoint">配置端点</string>
     <string name="moon_show_endpoints">展开%1$s</string>

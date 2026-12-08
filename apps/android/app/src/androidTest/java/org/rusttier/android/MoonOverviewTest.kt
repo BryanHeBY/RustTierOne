@@ -21,6 +21,8 @@ import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -66,6 +68,8 @@ class MoonOverviewTest {
         val context = inst.targetContext
         val activity = inst.startActivitySync(Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        val detailClicks = AtomicInteger()
+        val opened = AtomicReference<MoonEndpointRow?>()
         val capture = InstrumentationRegistry.getArguments().getString("captureMoonOverview") == "true"
         try {
             inst.runOnMainSync {
@@ -74,7 +78,7 @@ class MoonOverviewTest {
                         Surface(Modifier.fillMaxSize().statusBarsPadding()) {
                             Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
                                 MoonWorldOverview(world, world.rootCards(samplePeers), observations,
-                                    sessionActive = true, openWorld = {}, openEndpoint = {})
+                                    sessionActive = true, openWorld = { detailClicks.incrementAndGet() }, openEndpoint = opened::set)
                             }
                         }
                     }
@@ -103,18 +107,29 @@ class MoonOverviewTest {
             val expandButton = await(expand)
             assertNull(find(automation.rootInActiveWindow, v4Root.endpoints[1]))
             screenshot("moon-overview-collapsed")
-            val bounds = Rect().also(expandButton::getBoundsInScreen)
-            val down = SystemClock.uptimeMillis()
-            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
-                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
-                    bounds.exactCenterX(), bounds.exactCenterY(), 0)
-                event.source = InputDevice.SOURCE_TOUCHSCREEN
-                try { assertTrue(automation.injectInputEvent(event, true)) } finally { event.recycle() }
+            fun tap(node: AccessibilityNodeInfo) {
+                val bounds = Rect().also(node::getBoundsInScreen)
+                val down = SystemClock.uptimeMillis()
+                for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                    val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
+                        bounds.exactCenterX(), bounds.exactCenterY(), 0)
+                    event.source = InputDevice.SOURCE_TOUCHSCREEN
+                    try { assertTrue(automation.injectInputEvent(event, true)) } finally { event.recycle() }
+                }
             }
+            tap(expandButton)
             await(collapse)
             await(v4Root.endpoints[1])
             SystemClock.sleep(220) // Wait for the click ripple before capturing the fixture.
             screenshot("moon-overview-expanded")
+            assertEquals(0, detailClicks.get())
+            assertNull(opened.get())
+            tap(await(v4Root.endpoints[1]))
+            inst.waitForIdleSync()
+            assertEquals(MoonEndpointRow(v4Root.id, v4Root.endpoints[1]), opened.get())
+            tap(await(activity.getString(R.string.moon_world_details)))
+            inst.waitForIdleSync()
+            assertEquals(1, detailClicks.get())
         } finally {
             inst.runOnMainSync { activity.finish() }
         }

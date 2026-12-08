@@ -216,17 +216,22 @@ internal fun MoonWorldOverview(
     moon: MoonEntry, roots: List<MoonRootCard>, probe: MoonProbeState?, sessionActive: Boolean,
     openWorld: () -> Unit, openEndpoint: (MoonEndpointRow) -> Unit,
 ) {
-    Card(onClick = openWorld, modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = moonDetailColor())) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (moon.name.isNotEmpty()) SelectableValue(moon.name, style = MaterialTheme.typography.titleSmall)
-            SelectableValue(moon.id, fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.bodySmall)
-            MoonStatus(moon, sessionActive)
-            for (root in roots) key(root.node) {
-                HorizontalDivider()
-                MoonRootOverview(moon.id, root, probe, openEndpoint)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val namedWorld = moon.name.isNotEmpty()
+                if (namedWorld) SelectableValue(moon.name, style = MaterialTheme.typography.titleSmall)
+                if (namedWorld || roots.size != 1) {
+                    SelectableValue(moon.id, fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                MoonStatus(moon, sessionActive)
             }
+            TextButton(onClick = openWorld) { Text(stringResource(R.string.moon_world_details)) }
+        }
+        for (root in roots) key(root.node) {
+            MoonRootOverview(moon.id, root, probe, openEndpoint)
         }
     }
 }
@@ -237,34 +242,33 @@ internal fun MoonRootOverview(
 ) {
     var expanded by rememberSaveable(world, root.node) { mutableStateOf(false) }
     val subtle = MaterialTheme.colorScheme.onSurfaceVariant
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (root.name != null) {
-            SelectableValue(root.name, style = MaterialTheme.typography.titleSmall)
-        } else {
-            Text(stringResource(R.string.moon_root_name_unknown), color = subtle,
-                style = MaterialTheme.typography.titleSmall)
-        }
-        SelectableValue(root.node, fontFamily = FontFamily.Monospace,
-            style = MaterialTheme.typography.bodySmall)
-        // A verified probe establishes that a candidate responded, not that it was selected.
-        root.endpointPreview(probe)?.let { preview ->
-            Text(stringResource(if (preview.verified) R.string.moon_verified_endpoint
-                else R.string.moon_configured_endpoint), color = subtle, style = MaterialTheme.typography.labelSmall)
-            SelectableValue(preview.authority, fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.bodySmall)
-        }
-        if (root.endpoints.isEmpty()) {
-            Text(stringResource(R.string.moon_no_endpoints), color = subtle,
-                style = MaterialTheme.typography.bodySmall)
-        } else {
-            val count = androidx.compose.ui.res.pluralStringResource(
-                R.plurals.moon_endpoint_count, root.endpoints.size, root.endpoints.size)
-            val expansion = stringResource(if (expanded) R.string.moon_endpoints_expanded else R.string.moon_endpoints_collapsed)
-            TextButton(
-                onClick = { expanded = !expanded },
-                modifier = Modifier.semantics { stateDescription = expansion },
-            ) {
-                Text(stringResource(if (expanded) R.string.moon_hide_endpoints else R.string.moon_show_endpoints, count))
+    PeerIdentityCard(root.name, root.node, "MOON", StatusTone.Moon) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                // A verified probe establishes that a candidate responded, not that it was selected.
+                val preview = root.endpointPreview(probe)
+                if (preview != null) {
+                    Text(stringResource(if (preview.verified) R.string.moon_verified_endpoint
+                        else R.string.moon_configured_endpoint), color = subtle,
+                        style = MaterialTheme.typography.labelSmall)
+                    SelectableValue(preview.authority, fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Text(stringResource(R.string.moon_no_endpoints), color = subtle,
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (root.endpoints.isNotEmpty()) {
+                val count = androidx.compose.ui.res.pluralStringResource(
+                    R.plurals.moon_endpoint_count, root.endpoints.size, root.endpoints.size)
+                val expansion = stringResource(if (expanded) R.string.moon_endpoints_expanded else R.string.moon_endpoints_collapsed)
+                TextButton(
+                    onClick = { expanded = !expanded },
+                    modifier = Modifier.semantics { stateDescription = expansion },
+                ) {
+                    Text(stringResource(if (expanded) R.string.moon_hide_endpoints else R.string.moon_show_endpoints, count))
+                }
             }
         }
         if (expanded) for (endpoint in root.endpoints) {

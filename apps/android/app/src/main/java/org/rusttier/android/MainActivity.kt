@@ -40,7 +40,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -445,82 +444,60 @@ private fun Peers(
                 "moon" -> StatusTone.Moon
                 else -> StatusTone.Neutral
             }
-            Card(
-                Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
-            ) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            peer.name?.let { name ->
-                                SelectableValue(name, Modifier.weight(1f, fill = false),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            SelectableValue(peer.id, fontFamily = FontFamily.Monospace,
-                                style = if (peer.name == null) MaterialTheme.typography.titleSmall
-                                    else MaterialTheme.typography.labelSmall,
-                                color = if (peer.name == null) colors.onSurface else colors.onSurfaceVariant)
-                        }
-                        StatusBadge(peer.role, roleTone)
+            PeerIdentityCard(peer.name, peer.id, peer.role, roleTone) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    StatusBadge(
+                        stringResource(if (peer.direct) R.string.path_direct else R.string.path_unknown),
+                        if (peer.direct) StatusTone.Positive else StatusTone.Warning,
+                    )
+                    peer.latency?.let {
+                        Text(stringResource(R.string.latency, it), style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant)
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        StatusBadge(
-                            stringResource(if (peer.direct) R.string.path_direct else R.string.path_unknown),
-                            if (peer.direct) StatusTone.Positive else StatusTone.Warning,
-                        )
-                        peer.latency?.let {
-                            Text(stringResource(R.string.latency, it), style = MaterialTheme.typography.bodySmall,
-                                color = colors.onSurfaceVariant)
-                        }
-                        androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-                        TextButton(onClick = { aliasPeer = peer.id }) { Text(stringResource(R.string.edit_peer_alias)) }
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.weight(1f)) {
-                            val readable = stringResource(R.string.peer_ips)
-                            val entry = peer.networkIps.firstOrNull()
-                            if (entry == null) {
-                                if (!peer.role.equals("planet", ignoreCase = true) &&
-                                    connection.profiles.values.any { it.status == "OK" }
-                                ) {
-                                    TextButton(onClick = { addressPeer = peer.id }) {
-                                        Text(stringResource(R.string.peer_ips_lookup))
-                                    }
+                    androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
+                    TextButton(onClick = { aliasPeer = peer.id }) { Text(stringResource(R.string.edit_peer_alias)) }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        val readable = stringResource(R.string.peer_ips)
+                        val entry = peer.networkIps.firstOrNull()
+                        if (entry == null) {
+                            if (!peer.role.equals("planet", ignoreCase = true) &&
+                                connection.profiles.values.any { it.status == "OK" }
+                            ) {
+                                TextButton(onClick = { addressPeer = peer.id }) {
+                                    Text(stringResource(R.string.peer_ips_lookup))
                                 }
+                            }
+                        } else {
+                            val chipColor = if (colors.surface.luminance() < 0.5f) {
+                                Color(0xFF233A50)
                             } else {
-                                val chipColor = if (colors.surface.luminance() < 0.5f) {
-                                    Color(0xFF233A50)
-                                } else {
-                                    Color(0xFFC9DDF1)
-                                }
-                                Surface(onClick = { addressPeer = peer.id },
-                                    modifier = Modifier.semantics { contentDescription = "$readable · ${entry.address}" },
-                                    shape = MaterialTheme.shapes.small, color = chipColor) {
-                                    Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        SelectableValue(entry.address, Modifier.weight(1f, fill = false),
-                                            style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
-                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        if (peer.networkIps.size > 1) Text("⋯", style = MaterialTheme.typography.bodySmall)
-                                    }
+                                Color(0xFFC9DDF1)
+                            }
+                            Surface(onClick = { addressPeer = peer.id },
+                                modifier = Modifier.semantics { contentDescription = "$readable · ${entry.address}" },
+                                shape = MaterialTheme.shapes.small, color = chipColor) {
+                                Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    SelectableValue(entry.address, Modifier.weight(1f, fill = false),
+                                        style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (peer.networkIps.size > 1) Text("⋯", style = MaterialTheme.typography.bodySmall)
                                 }
                             }
                         }
-                        if (!speedSupported && sharedNetworks.isNotEmpty()) {
-                            TextButton(onClick = { speedPeer = peer.id }) {
-                                Text(stringResource(R.string.peer_speed_support_check))
-                            }
+                    }
+                    if (!speedSupported && sharedNetworks.isNotEmpty()) {
+                        TextButton(onClick = { speedPeer = peer.id }) {
+                            Text(stringResource(R.string.peer_speed_support_check))
                         }
-                        TextButton(onClick = { speedPeer = peer.id }, enabled = speedSupported) {
-                            Text(stringResource(R.string.peer_speed_test))
-                        }
+                    }
+                    TextButton(onClick = { speedPeer = peer.id }, enabled = speedSupported) {
+                        Text(stringResource(R.string.peer_speed_test))
                     }
                 }
             }

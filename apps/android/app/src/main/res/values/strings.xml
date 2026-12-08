@@ -176,7 +176,7 @@
     <string name="moon_speed_start">Start speed test</string>
     <string name="copy_network_id">Copy network ID</string>
     <string name="value_copied_to_clipboard">Copied to clipboard</string>
-    <string name="moon_root_name_unknown">—</string>
+    <string name="moon_world_details">World details</string>
     <string name="moon_verified_endpoint">Verified endpoint</string>
     <string name="moon_configured_endpoint">Configured endpoint</string>
     <string name="moon_show_endpoints">Show %1$s</string>
