@@ -1,8 +1,9 @@
 //! Apply Android Moon edits on the existing VPN session and report their results.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusttier::{MoonDiagnosticError, MoonEndpoint, MoonTcpStreams, MoonTransport, NodeHandle};
@@ -79,6 +80,121 @@ impl ProbeRequest {
     }
 }
 
+// Four borrowed workers, not detached tasks. Dropping the World future on a
+// binding change also drops every live socket/probe future and the pending work.
+async fn probe_world<T, R, F>(
+    endpoints: impl IntoIterator<Item = T>,
+    probe: impl Fn(T) -> F,
+) -> Vec<R>
+where
+    F: Future<Output = R>,
+{
+    let endpoints = Mutex::new(endpoints.into_iter().enumerate());
+    let worker = || async {
+        let mut completed = Vec::new();
+        loop {
+            let next = endpoints.lock().unwrap().next();
+            let Some((index, endpoint)) = next else {
+                return completed;
+            };
+            completed.push((index, probe(endpoint).await));
+        }
+    };
+    let (a, b, c, d) = tokio::join!(worker(), worker(), worker(), worker());
+    let mut completed: Vec<_> = a.into_iter().chain(b).chain(c).chain(d).collect();
+    completed.sort_unstable_by_key(|(index, _)| *index);
+    completed.into_iter().map(|(_, result)| result).collect()
+}
+
+#[cfg(test)]
+mod probe_world_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::task::Poll;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fast_candidates_progress_with_one_slow_candidate_and_failures() {
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = tokio::sync::Semaphore::new(0);
+        let live = Cell::new(0);
+        let peak = Cell::new(0);
+        let order = RefCell::new(Vec::new());
+        let scheduler = probe_world(0..9, |i| {
+            let gate = &gate;
+            let live = &live;
+            let peak = &peak;
+            let order = &order;
+            let entered_tx = &entered_tx;
+            async move {
+                live.set(live.get() + 1);
+                peak.set(peak.get().max(live.get()));
+                entered_tx.send(i).unwrap();
+                if i < 4 {
+                    gate.acquire().await.unwrap().forget();
+                }
+                order.borrow_mut().push(i);
+                live.set(live.get() - 1);
+                if i == 2 { Err(i) } else { Ok(i) }
+            }
+        });
+        let control = async {
+            for expected in 0..4 {
+                assert_eq!(entered_rx.recv().await, Some(expected));
+            }
+            assert!(matches!(
+                entered_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+            gate.add_permits(1);
+            for _ in 4..9 {
+                assert!(entered_rx.recv().await.is_some());
+            }
+            assert_eq!(order.borrow().len(), 6);
+            assert!(!order.borrow().contains(&3));
+            gate.add_permits(3);
+        };
+        let (results, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(scheduler, control)
+        })
+        .await
+        .expect("blocked candidates must not stall the other workers");
+        assert_eq!(peak.get(), 4);
+        assert_eq!(
+            results,
+            (0..9)
+                .map(|i| if i == 2 { Err(i) } else { Ok(i) })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dropping_world_cancels_inflight_without_starting_queued_candidates() {
+        struct CountDrop<'a>(&'a Cell<usize>);
+        impl Drop for CountDrop<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let started = Cell::new(0);
+        let dropped = Cell::new(0);
+        let mut scheduler = Box::pin(probe_world(0..10, |_| async {
+            started.set(started.get() + 1);
+            let _watch = CountDrop(&dropped);
+            std::future::pending::<()>().await;
+        }));
+        std::future::poll_fn(|cx| {
+            assert!(scheduler.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(started.get(), 4);
+        drop(scheduler);
+        assert_eq!(dropped.get(), 4);
+        assert_eq!(started.get(), 4);
+    }
+}
+
 pub(super) async fn probe_requests(
     host: &Arc<Host>,
     node: &NodeHandle,
@@ -120,34 +236,51 @@ pub(super) async fn probe_requests(
         let binding = bindings.borrow_and_update().id();
         let deadline = Instant::now() + Duration::from_secs(24);
         let measure = async {
-            let mut results = Vec::new();
-            for (root, endpoint) in endpoints {
-                let addresses = timeout_at(
-                    deadline,
-                    moon_paths::resolve_addresses(host, binding, &endpoint),
-                )
-                .await;
-                if let Ok(Ok(addresses)) = addresses
+            let results: Vec<_> = probe_world(endpoints, |(root, endpoint)| async move {
+                let mut results = Vec::new();
+                let addresses = if Instant::now() < deadline {
+                    timeout_at(
+                        deadline,
+                        moon_paths::resolve_addresses(host, binding, &endpoint),
+                    )
+                    .await
+                    .ok()
+                } else {
+                    None
+                };
+                if let Some(Ok(addresses)) = addresses
                     && !addresses.is_empty()
                 {
                     for address in addresses {
-                        let result = probe_address(
-                            host,
-                            node,
-                            streams,
-                            (moon.id, root),
-                            &endpoint,
-                            (binding, address),
-                            deadline,
-                        )
-                        .await;
+                        let result = if Instant::now() < deadline {
+                            probe_address(
+                                host,
+                                node,
+                                streams,
+                                (moon.id, root),
+                                &endpoint,
+                                (binding, address),
+                                deadline,
+                            )
+                            .await
+                        } else {
+                            AddressProbe {
+                                status: "timed-out",
+                                elapsed: None,
+                            }
+                        };
                         results.push(json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(),
                             "address": address, "outcome": result.status, "elapsedMs": result.elapsed}));
                     }
                 } else {
                     results.push(json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(), "outcome": "dns-failed"}));
                 }
-            }
+                results
+            })
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
             json!({"id": world, "revision": moon.timestamp, "results": results})
         };
         let result = tokio::select! {
