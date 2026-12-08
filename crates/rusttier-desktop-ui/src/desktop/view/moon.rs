@@ -446,14 +446,27 @@ impl DesktopView {
         cx: &Context<Self>,
     ) -> (&'static str, Hsla, Option<u64>) {
         let theme = cx.theme();
+        let now = std::time::Instant::now();
         let (outcome, elapsed) = match state {
             Some(MoonProbeState::Running) => {
                 return (self.local("Testing…", "探测中…"), theme.warning, None);
             }
             Some(MoonProbeState::Complete(Ok(rows))) => {
-                endpoint_outcome(rows.iter().filter(|row| {
-                    row.endpoint == endpoint && root.is_none_or(|root| row.root == root)
-                }))
+                let matching = || {
+                    rows.iter().filter(|result| {
+                        result.row.endpoint == endpoint
+                            && root.is_none_or(|root| result.row.root == root)
+                    })
+                };
+                let outcome = endpoint_outcome(
+                    matching()
+                        .filter(|result| !result.stale(now))
+                        .map(|result| &result.row),
+                );
+                if outcome.0.is_none() && matching().any(|result| result.stale(now)) {
+                    return (self.local("Stale", "已过期"), theme.muted_foreground, None);
+                }
+                outcome
             }
             _ => (None, None),
         };
@@ -769,10 +782,15 @@ impl DesktopView {
                         )
                         .child(format!("{} {root}", view.local("Root node", "根节点")));
                     if let Some(MoonProbeState::Complete(Ok(results))) = state {
-                        for result in results
-                            .iter()
-                            .filter(|result| result.endpoint == endpoint && result.root == root)
-                        {
+                        for timed in results.iter().filter(|result| {
+                            result.row.endpoint == endpoint && result.row.root == root
+                        }) {
+                            let result = &timed.row;
+                            let stale = if timed.stale(std::time::Instant::now()) {
+                                view.local(" · Stale", " · 已过期")
+                            } else {
+                                ""
+                            };
                             let status = match result.outcome {
                                 MoonProbeOutcome::Verified => {
                                     view.local("Moon verified", "已验证 Moon")
@@ -793,7 +811,7 @@ impl DesktopView {
                                 }
                             };
                             row = row.child(format!(
-                                "{} · {} {status}{}",
+                                "{} · {} {status}{}{stale}",
                                 result.root,
                                 result
                                     .address

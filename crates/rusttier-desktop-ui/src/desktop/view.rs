@@ -44,6 +44,7 @@ pub(super) struct DesktopView {
     data: Arc<View>,
     _updates: Task<()>,
     page: Page,
+    foreground: bool,
     selected_network: Option<String>,
     selected_peer: Option<String>,
     peer_table: Entity<TableState<PeerTable>>,
@@ -74,7 +75,11 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Self {
         let data = published.borrow_and_update().clone();
-        cx.observe_window_activation(window, |view, _, cx| {
+        cx.observe_window_activation(window, |view, window, cx| {
+            view.foreground = window.is_window_active();
+            if view.page == Page::Peers {
+                view.observe_page(cx);
+            }
             if view.page == Page::Settings {
                 view.refresh_desktop_startup();
                 cx.notify();
@@ -136,6 +141,7 @@ impl DesktopView {
             data,
             _updates: updates,
             page: Page::Networks,
+            foreground: window.is_window_active(),
             selected_network: None,
             selected_peer: None,
             peer_table,
@@ -241,9 +247,13 @@ impl DesktopView {
             self.import_offer = import_offer::available(&self.state_dir);
         }
         self.content_scroll.set_offset(point(px(0.), px(0.)));
+        self.observe_page(cx);
+    }
+
+    fn observe_page(&mut self, cx: &mut Context<Self>) {
         self.send(
-            Action::Observe(match page {
-                Page::Peers => Observation::Peers,
+            Action::Observe(match self.page {
+                Page::Peers if self.foreground => Observation::Peers,
                 Page::Settings => Observation::Settings,
                 _ => Observation::None,
             }),
