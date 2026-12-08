@@ -34,7 +34,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 
 @StringRes
@@ -105,7 +104,7 @@ internal fun NetworkDetails(
             }
             state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             state.nodeId?.let { id ->
-                SelectableValue(id, fontFamily = FontFamily.Monospace)
+                TopologyValueChip(id, TopologyValueKind.Identifier)
                 TextButton(onClick = rememberRawValueCopy(R.string.node_id, id)) {
                     Text(stringResource(R.string.copy_node_id))
                 }
@@ -123,7 +122,7 @@ internal fun NetworkDetails(
         }
         if (state.status == "OK" || state.addresses.isNotEmpty()) {
             item { Text(stringResource(R.string.vpn_addresses), style = MaterialTheme.typography.titleMedium) }
-            items(state.addresses) { SelectableValue(it, fontFamily = FontFamily.Monospace) }
+            items(state.addresses) { TopologyValueChip(it, TopologyValueKind.Address) }
             if (state.addresses.isEmpty()) {
                 item {
                     Text(stringResource(R.string.vpn_no_addresses), color = MaterialTheme.colorScheme.onSurfaceVariant)

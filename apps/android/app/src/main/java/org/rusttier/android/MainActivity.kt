@@ -69,7 +69,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -268,7 +267,8 @@ private fun RustTierApp(appearance: Appearance, visible: Boolean, changeAppearan
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        if (title != profile.id) SelectableValue(title, style = MaterialTheme.typography.titleMedium)
+                                        if (title != profile.id) TopologyValueChip(title, TopologyValueKind.NetworkName,
+                                            style = MaterialTheme.typography.titleMedium)
                                         NetworkIdValue(profile.id, if (title == profile.id) MaterialTheme.typography.titleMedium
                                             else MaterialTheme.typography.bodySmall)
                                         ConnectionBadge(live ?: ConnectionState())
@@ -472,23 +472,10 @@ private fun Peers(
                                 }
                             }
                         } else {
-                            val chipColor = if (colors.surface.luminance() < 0.5f) {
-                                Color(0xFF233A50)
-                            } else {
-                                Color(0xFFC9DDF1)
-                            }
-                            Surface(onClick = { addressPeer = peer.id },
+                            TopologyValueChip(entry.address, TopologyValueKind.Address,
                                 modifier = Modifier.semantics { contentDescription = "$readable · ${entry.address}" },
-                                shape = MaterialTheme.shapes.small, color = chipColor) {
-                                Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    SelectableValue(entry.address, Modifier.weight(1f, fill = false),
-                                        style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (peer.networkIps.size > 1) Text("⋯", style = MaterialTheme.typography.bodySmall)
-                                }
-                            }
+                                singleLine = true, moreAddresses = peer.networkIps.size > 1,
+                                onClick = { addressPeer = peer.id })
                         }
                     }
                     if (!speedSupported && sharedNetworks.isNotEmpty()) {
@@ -530,8 +517,8 @@ private fun Peers(
                     }
                     peer.networkIps.groupBy(PeerIp::networkId).forEach { (network, addresses) ->
                         HorizontalDivider()
-                        SelectableValue(network, fontFamily = FontFamily.Monospace, color = colors.onSurfaceVariant)
-                        addresses.forEach { SelectableValue(it.address, fontFamily = FontFamily.Monospace) }
+                        TopologyValueChip(network, TopologyValueKind.Identifier)
+                        addresses.forEach { TopologyValueChip(it.address, TopologyValueKind.Address) }
                     }
                     active.forEach { network ->
                         network.profileId?.let { id ->

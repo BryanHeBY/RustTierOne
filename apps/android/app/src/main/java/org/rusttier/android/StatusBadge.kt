@@ -13,6 +13,9 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 
+internal val topologyChipShape = RoundedCornerShape(6.dp)
+internal val topologyChipPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 3.dp)
+
 internal enum class StatusTone { Neutral, Positive, Warning, Negative, Planet, Moon }
 
 @Composable
@@ -27,8 +30,8 @@ internal fun StatusBadge(label: String, tone: StatusTone) {
         StatusTone.Planet -> if (dark) Color(0xFF243755) to Color(0xFFBED7FF) else Color(0xFFDFEBFF) to Color(0xFF224778)
         StatusTone.Moon -> if (dark) Color(0xFF382C4B) to Color(0xFFE7CFFF) else Color(0xFFF0E4FC) to Color(0xFF57356F)
     }
-    Surface(shape = RoundedCornerShape(6.dp), color = background, contentColor = foreground) {
-        Text(label, Modifier.padding(horizontal = 8.dp, vertical = 3.dp), style = MaterialTheme.typography.labelSmall)
+    Surface(shape = topologyChipShape, color = background, contentColor = foreground) {
+        Text(label, Modifier.padding(topologyChipPadding), style = MaterialTheme.typography.labelSmall)
     }
 }
 

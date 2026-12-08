@@ -5,13 +5,16 @@ import android.content.ClipboardManager
 import android.os.Build
 import android.widget.Toast
 import androidx.annotation.StringRes
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -56,11 +59,42 @@ internal fun rememberRawValueCopy(@StringRes label: Int, value: String): () -> U
     }
 }
 
+internal enum class TopologyValueKind { Identifier, NetworkName, Address }
+
+@Composable
+internal fun TopologyValueChip(
+    value: String, kind: TopologyValueKind, modifier: Modifier = Modifier,
+    style: TextStyle = MaterialTheme.typography.bodySmall, singleLine: Boolean = false,
+    moreAddresses: Boolean = false, onClick: (() -> Unit)? = null,
+) {
+    val colors = MaterialTheme.colorScheme
+    val (background, foreground) = when (kind) {
+        TopologyValueKind.Identifier -> colors.surfaceVariant to colors.onSurfaceVariant
+        TopologyValueKind.NetworkName -> colors.primaryContainer to colors.onPrimaryContainer
+        TopologyValueKind.Address -> colors.secondaryContainer to colors.onSecondaryContainer
+    }
+    val content: @Composable () -> Unit = {
+        Row(Modifier.padding(topologyChipPadding), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SelectableValue(value, Modifier.weight(1f, fill = false),
+                fontFamily = if (kind == TopologyValueKind.NetworkName) null else FontFamily.Monospace,
+                style = style, maxLines = if (singleLine) 1 else Int.MAX_VALUE,
+                overflow = if (singleLine) TextOverflow.Ellipsis else TextOverflow.Clip)
+            if (moreAddresses) Text("⋯", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    if (onClick == null) {
+        Surface(modifier, shape = topologyChipShape, color = background, contentColor = foreground, content = content)
+    } else {
+        Surface(onClick, modifier, shape = topologyChipShape, color = background,
+            contentColor = foreground, content = content)
+    }
+}
+
 @Composable
 internal fun NetworkIdValue(id: String, style: TextStyle = MaterialTheme.typography.bodySmall) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        SelectableValue(id, Modifier.weight(1f, fill = false), fontFamily = FontFamily.Monospace,
-            style = style)
+        TopologyValueChip(id, TopologyValueKind.Identifier, Modifier.weight(1f, fill = false), style = style)
         IconButton(onClick = rememberRawValueCopy(R.string.network_id, id)) {
             Icon(painterResource(R.drawable.ic_copy_value), stringResource(R.string.copy_network_id),
                 Modifier.size(18.dp))

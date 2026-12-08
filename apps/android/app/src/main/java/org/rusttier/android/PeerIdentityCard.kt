@@ -12,7 +12,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
@@ -34,9 +33,8 @@ internal fun PeerIdentityCard(
                         SelectableValue(it, Modifier.weight(1f, fill = false),
                             style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    SelectableValue(node, fontFamily = FontFamily.Monospace,
-                        style = if (name == null) MaterialTheme.typography.titleSmall else MaterialTheme.typography.labelSmall,
-                        color = if (name == null) colors.onSurface else colors.onSurfaceVariant)
+                    TopologyValueChip(node, TopologyValueKind.Identifier,
+                        style = if (name == null) MaterialTheme.typography.titleSmall else MaterialTheme.typography.labelSmall)
                 }
                 StatusBadge(role, tone)
             }

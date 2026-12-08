@@ -252,8 +252,7 @@ internal fun MoonRootOverview(
                     Text(stringResource(if (preview.verified) R.string.moon_verified_endpoint
                         else R.string.moon_configured_endpoint), color = subtle,
                         style = MaterialTheme.typography.labelSmall)
-                    SelectableValue(preview.authority, fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.bodySmall)
+                    TopologyValueChip(preview.authority, TopologyValueKind.Address)
                 } else {
                     Text(stringResource(R.string.moon_no_endpoints), color = subtle,
                         style = MaterialTheme.typography.bodySmall)
@@ -275,8 +274,7 @@ internal fun MoonRootOverview(
             val label = endpoint.protocol.uppercase() + " " + endpoint.port
             Row(Modifier.fillMaxWidth().clickable { openEndpoint(endpoint) }.padding(vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                SelectableValue(endpoint.url, Modifier.weight(1f), fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.bodySmall)
+                TopologyValueChip(endpoint.url, TopologyValueKind.Address, Modifier.weight(1f, fill = false))
                 StatusBadge(label, probeTone(probe.rowsFor(endpoint), probe))
             }
         }
@@ -484,7 +482,7 @@ internal fun MoonDetail(
                 OutlinedCard(Modifier.fillMaxWidth(),
                     colors = CardDefaults.outlinedCardColors(containerColor = moonDetailColor())) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        row.address?.let { SelectableValue(it, fontFamily = monospace) }
+                        row.address?.let { TopologyValueChip(it, TopologyValueKind.Address) }
                         StatusBadge(stringResource(outcomeLabel(row.outcome)), probeTone(listOf(row), null))
                         row.elapsedMs?.let { Text(stringResource(R.string.latency, it)) }
                     }
