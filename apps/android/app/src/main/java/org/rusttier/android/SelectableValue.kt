@@ -21,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -59,7 +60,20 @@ internal fun rememberRawValueCopy(@StringRes label: Int, value: String): () -> U
     }
 }
 
-internal enum class TopologyValueKind { Identifier, NetworkName, Address }
+internal enum class TopologyValueKind { Identifier, NetworkName, NodeName, Address }
+
+internal fun topologyChipColors(kind: TopologyValueKind, dark: Boolean): Pair<Color, Color> =
+    if (dark) when (kind) {
+        TopologyValueKind.Identifier -> Color(0xFF2E3033) to Color(0xFFDEE1E5)
+        TopologyValueKind.NetworkName -> Color(0xFF263341) to Color(0xFFD3E4F7)
+        TopologyValueKind.NodeName -> Color(0xFF342C3E) to Color(0xFFE9DDF2)
+        TopologyValueKind.Address -> Color(0xFF22373A) to Color(0xFFCDE9E8)
+    } else when (kind) {
+        TopologyValueKind.Identifier -> Color(0xFFECEDEE) to Color(0xFF42474D)
+        TopologyValueKind.NetworkName -> Color(0xFFE6EFF8) to Color(0xFF344D67)
+        TopologyValueKind.NodeName -> Color(0xFFF0E9F5) to Color(0xFF554262)
+        TopologyValueKind.Address -> Color(0xFFE4F1F1) to Color(0xFF34585B)
+    }
 
 @Composable
 internal fun TopologyValueChip(
@@ -67,17 +81,16 @@ internal fun TopologyValueChip(
     style: TextStyle = MaterialTheme.typography.bodySmall, singleLine: Boolean = false,
     moreAddresses: Boolean = false, onClick: (() -> Unit)? = null,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val (background, foreground) = when (kind) {
-        TopologyValueKind.Identifier -> colors.surfaceVariant to colors.onSurfaceVariant
-        TopologyValueKind.NetworkName -> colors.primaryContainer to colors.onPrimaryContainer
-        TopologyValueKind.Address -> colors.secondaryContainer to colors.onSecondaryContainer
-    }
+    val (background, foreground) =
+        topologyChipColors(kind, MaterialTheme.colorScheme.surface.luminance() < 0.5f)
     val content: @Composable () -> Unit = {
         Row(Modifier.padding(topologyChipPadding), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             SelectableValue(value, Modifier.weight(1f, fill = false),
-                fontFamily = if (kind == TopologyValueKind.NetworkName) null else FontFamily.Monospace,
+                fontFamily = when (kind) {
+                    TopologyValueKind.Identifier, TopologyValueKind.Address -> FontFamily.Monospace
+                    TopologyValueKind.NetworkName, TopologyValueKind.NodeName -> null
+                },
                 style = style, maxLines = if (singleLine) 1 else Int.MAX_VALUE,
                 overflow = if (singleLine) TextOverflow.Ellipsis else TextOverflow.Clip)
             if (moreAddresses) Text("⋯", style = MaterialTheme.typography.bodySmall)

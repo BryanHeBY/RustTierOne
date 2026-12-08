@@ -12,7 +12,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 // Shared shell and identity header for discovered peers and the roots of a Moon World.
@@ -30,8 +29,8 @@ internal fun PeerIdentityCard(
                 Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     name?.let {
-                        SelectableValue(it, Modifier.weight(1f, fill = false),
-                            style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        TopologyValueChip(it, TopologyValueKind.NodeName, Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.titleSmall, singleLine = true)
                     }
                     TopologyValueChip(node, TopologyValueKind.Identifier,
                         style = if (name == null) MaterialTheme.typography.titleSmall else MaterialTheme.typography.labelSmall)
