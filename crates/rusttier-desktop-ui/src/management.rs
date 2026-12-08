@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use hyper::{Method, body::Bytes};
 use rusttier_management_client::ManagementClient;
 use rusttier_management_client::moon_probe::{
-    MoonPathSnapshot, MoonPreference, MoonProbeRequest, MoonProbeResult,
+    MoonPathSnapshot, MoonPreference, MoonProbeRequest, MoonProbeResult, MoonRootDefaultPath,
 };
 use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 use rusttier_management_client::peer_speed_test::{
@@ -102,6 +102,8 @@ pub(crate) struct MoonEntry {
     pub signature: Option<String>,
     #[serde(skip)]
     pub observations: Vec<TimedMoonProbe>,
+    #[serde(skip)]
+    pub default_paths: Vec<MoonRootDefaultPath>,
     #[serde(default)]
     pub rusttier_endpoints: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -1561,6 +1563,7 @@ fn record_moon_observations(moon: &mut MoonEntry, snapshot: MoonPathSnapshot, re
     {
         return;
     }
+    moon.default_paths = snapshot.core_default_paths;
     moon.observations = snapshot
         .observed
         .into_iter()
