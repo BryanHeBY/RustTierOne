@@ -345,9 +345,11 @@ fn responder_rejects_unproven_or_unauthorized_requests_without_amplification() {
     assert!(!server.active());
     assert!(wire.outgoing.is_empty());
 
+    // Rejecting an open must not throttle the next authorized admission.
+    assert!(server.next_admission.is_none());
     wire.authorized = true;
-    let start = start + ADMISSION_INTERVAL;
     server.receive_from(&mut wire, CLIENT, Route::Peer, &open, start);
+    assert_eq!(server.next_admission, Some(start + ADMISSION_INTERVAL));
     let challenge = wire.outgoing.pop().unwrap();
     let Message::Challenge(expected) = message(&challenge) else {
         panic!("expected a challenge");

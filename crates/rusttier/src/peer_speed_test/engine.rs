@@ -558,7 +558,6 @@ impl Engine {
         if !self.respondent || !admitted || self.next_admission.is_some_and(|next| now < next) {
             return;
         }
-        self.next_admission = Some(now + ADMISSION_INTERVAL);
         if !link.authorize(peer, key.network).unwrap_or(false) {
             #[cfg(feature = "speed-diagnostics")]
             sequence::event(
@@ -581,6 +580,7 @@ impl Engine {
             session.reversed = reversed;
             session.operation = operation;
             if matches!(session.send(link, session.challenge(proof)), Ok(true)) {
+                self.next_admission = Some(now + ADMISSION_INTERVAL);
                 if operation.is_some() {
                     self.responders.push(session);
                 } else {
