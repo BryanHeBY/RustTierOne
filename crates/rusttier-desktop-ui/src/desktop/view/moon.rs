@@ -553,6 +553,7 @@ impl DesktopView {
                                                 .map(default_path_url)
                                                 .unwrap_or_default(),
                                         )
+                                        .focusable()
                                         .font_family(theme.mono_font_family.clone()),
                                     )
                                 },
