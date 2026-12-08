@@ -27,6 +27,19 @@ class MoonRefreshTest {
     }
 
     @Test
+    fun unavailableNativeDispatchBacksOffAutomaticButNotManual() {
+        val cadence = MoonProbeCadence()
+        val other = loaded.copy(id = "000000aaaaaaaabb")
+        cadence.failedDispatch(loaded.id, automatic = false, now = 10_000)
+        assertTrue(cadence.due(loaded, 10_001))
+        cadence.failedDispatch(loaded.id, automatic = true, now = 11_000)
+        assertFalse(cadence.due(loaded, 13_000))
+        assertFalse(cadence.due(loaded, 40_999))
+        assertTrue(cadence.due(other, 13_000))
+        assertTrue(cadence.due(loaded, 41_000))
+    }
+
+    @Test
     fun fullWorldRequestsCoverAnEndpointButNotAnotherWorld() {
         val focused = MoonProbeRequest(loaded.id, endpoint)
         val automatic = MoonProbeRequest(loaded.id, automatic = true)

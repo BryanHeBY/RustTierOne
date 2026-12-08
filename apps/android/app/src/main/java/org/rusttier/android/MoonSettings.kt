@@ -74,6 +74,19 @@ internal fun MoonEntry.hasLoadedEndpoints(): Boolean =
 internal fun MoonEntry.autoProbeDue(now: Long, lastCompletion: Long?): Boolean =
     hasLoadedEndpoints() && (lastCompletion == null || now - lastCompletion >= moonProbeIntervalMs)
 
+// Negative dispatch acknowledgments throttle scheduling only; they are not endpoint results.
+internal class MoonProbeCadence {
+    private val cooldownFrom = mutableMapOf<String, Long>()
+
+    fun due(moon: MoonEntry, now: Long): Boolean = moon.autoProbeDue(now, cooldownFrom[moon.id])
+    fun completed(world: String, now: Long) { cooldownFrom[world] = now }
+    fun failedDispatch(world: String, automatic: Boolean, now: Long) {
+        if (automatic) cooldownFrom[world] = now
+    }
+    fun clear() = cooldownFrom.clear()
+    fun forgetChanged(predicate: (String) -> Boolean) { cooldownFrom.keys.removeAll(predicate) }
+}
+
 internal data class MoonEntry(
     val id: String,
     val seed: String? = null,
@@ -151,7 +164,7 @@ internal class MoonSettings private constructor(context: Context) {
     private var autoEnabled = false
     private var path: MoonRefreshPath? = null
     private var epoch = 0L
-    private val completed = mutableMapOf<String, Long>()
+    private val cadence = MoonProbeCadence()
 
     fun updateRefreshPath(next: MoonRefreshPath?) {
         if (path == next) return
@@ -163,14 +176,14 @@ internal class MoonSettings private constructor(context: Context) {
         // Retain active ownership so its late reply cannot be confused with a new request.
         epoch++
         queuedProbes.clear()
-        completed.clear()
+        cadence.clear()
         probeState.value = emptyMap()
     }
 
     fun setAutoProbes(enabled: Boolean) {
         if (autoEnabled == enabled) return
         autoEnabled = enabled
-        if (enabled) completed.clear()
+        if (enabled) cadence.clear()
         else queuedProbes.removeAll { it.automatic }
     }
 
@@ -179,7 +192,7 @@ internal class MoonSettings private constructor(context: Context) {
         if (!autoEnabled || path == null || refreshPending.value) return
         queuedProbes.removeAll { it.automatic && visibleWorld != null && it.id != visibleWorld }
         state.value.filter { moon ->
-            (visibleWorld == null || moon.id == visibleWorld) && moon.autoProbeDue(now, completed[moon.id])
+            (visibleWorld == null || moon.id == visibleWorld) && cadence.due(moon, now)
         }.forEach { enqueue(MoonProbeRequest(it.id, automatic = true)) }
         probeNext()
     }
@@ -219,7 +232,10 @@ internal class MoonSettings private constructor(context: Context) {
                     running = started, unavailable = !started,
                     unavailableAt = SystemClock.elapsedRealtime().takeUnless { started }))
             }
-            if (!started) queuedProbes.clear()
+            if (!started) {
+                cadence.failedDispatch(request.id, request.automatic, SystemClock.elapsedRealtime())
+                queuedProbes.clear()
+            }
             return
         }
     }
@@ -227,7 +243,7 @@ internal class MoonSettings private constructor(context: Context) {
     fun clearProbes() {
         activeProbe = null
         queuedProbes.clear()
-        completed.clear()
+        cadence.clear()
         path = null
         epoch++
         refreshPending.value = false
@@ -243,7 +259,7 @@ internal class MoonSettings private constructor(context: Context) {
         val now = SystemClock.elapsedRealtime()
         if (active.epoch == epoch && moon != null && moon.revision == active.revision &&
             (result.optionalLong("revision")?.let { it == moon.revision } != false)) {
-            completed[id] = now
+            cadence.completed(id, now)
             val rows = result.optJSONArray("results").objects().map { row ->
                 MoonProbeRow(row.optString("root"), row.optString("endpoint"), row.optional("address"),
                     row.optString("outcome"), row.optionalLong("elapsedMs"))
@@ -313,7 +329,7 @@ internal class MoonSettings private constructor(context: Context) {
         failures = edits.mapNotNull { edit -> results.optional(edit.token)?.let { edit.token to it } }.toMap()
         if (changed) persist()
         state.value = entries()
-        completed.keys.removeAll { it !in current || previous[it]?.revision != current[it]?.revision }
+        cadence.forgetChanged { it !in current || previous[it]?.revision != current[it]?.revision }
         queuedProbes.removeAll { it.id !in current }
         if (refreshPending.value) {
             refreshPending.value = false
