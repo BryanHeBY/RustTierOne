@@ -21,7 +21,7 @@ For example, build the daemon and CLI with only Moon endpoint extensions enabled
 cargo build --locked -p rusttier-daemon -p rusttier-cli --no-default-features --features rusttier-daemon/moon-endpoints
 ```
 
-`rusttier-cli capabilities` reads the authenticated `GET /capabilities` endpoint. The response contains boolean fields `moonEndpoints`, `peerDisplayNames`, `peerNetworkIps`, `networkProbe`, `peerSpeedTest`, and `linuxSplitDns`. These describe the running daemon's build. Check the individual operations for runtime availability.
+`rusttier-cli capabilities` reads the authenticated `GET /capabilities` endpoint. The response contains boolean fields `moonEndpoints`, `moonPathSnapshot`, `peerDisplayNames`, `peerNetworkIps`, `networkProbe`, `peerSpeedTest`, and `linuxSplitDns`. These describe the running daemon's build. Check the individual operations for runtime availability.
 
 ## macOS development package
 
@@ -312,6 +312,8 @@ On a RustTier Moon root, set `settings.moonTcpListen` to the local TCP addresses
 The daemon re-resolves hostnames every 15 seconds through the operating system's resolver and probes new addresses. The resolver needs to be reachable before the overlay comes up. A failed lookup can reuse its last successful answer for up to 60 seconds. Numeric addresses and hostnames can be used together, and changes to the DNS answers apply to the matching hostname entries.
 
 Use `rusttier-cli probe-moon <world-id>` to test advertised endpoints or filter with `--transport udp|tcp`, `--root <node-id>`, or `--endpoint <url>`. The management API exposes the same operation through `POST /moon/{id}/probe`. It reports each attempted address and verifies an authenticated reply on that address and transport. A successful TCP connection without the expected Moon response is reported as unverified. Use `--json` for automation. The command returns 0 when at least one address is verified, 1 when none are verified, and 2 if the request cannot run.
+
+Authenticated clients can read recent explicit probe results using `GET /moon/{id}/path-snapshot`. This does not resolve names, scan endpoints, or change selection. The daemon keeps at most 256 per-address observations in memory for 30 seconds, and drops them on relevant local underlay/configuration changes or a change to the signed definition. Compare the snapshot timestamp and signature with the Moon definition when displaying results across requests. The saved preference is separate from the core's current non-bonded default address and transport, when known. Neither the default address nor a probe result identifies which configured URL is selected.
 
 Use `rusttier-cli moon-preference <world-id> --root <node-id> --endpoint <url>` to prefer a configured endpoint for that Moon root. Omit both options to show the saved choice, or use `--auto` to clear it. The desktop app offers the same options under Peers → Moon orbits and exposes the choice via `GET`, `PUT` and `DELETE /moon/{id}/preference`. A preferred path becomes eligible after a direct, authenticated HELLO reply. Automatic paths remain available and take over after a preferred path closes or lacks a verified reply for 15 seconds. The daemon keeps testing the preferred endpoint so it can resume use when it recovers. These choices apply to paths to the selected root and are stored locally alongside the daemon state.
 
