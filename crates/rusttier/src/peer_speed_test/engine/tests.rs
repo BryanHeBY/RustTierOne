@@ -13,6 +13,7 @@ struct TestLink {
     outgoing: Vec<Vec<u8>>,
     routes: Vec<Route>,
     reject_complete: usize,
+    reject_challenge: bool,
 }
 
 impl TestLink {
@@ -23,6 +24,7 @@ impl TestLink {
             outgoing: Vec::new(),
             routes: Vec::new(),
             reject_complete: 0,
+            reject_challenge: false,
         }
     }
 }
@@ -36,6 +38,9 @@ impl Link for TestLink {
         assert_eq!(peer, self.peer);
         if self.reject_complete > 0 && message(payload) == Message::Complete {
             self.reject_complete -= 1;
+            return Ok(false);
+        }
+        if self.reject_challenge && matches!(message(payload), Message::Challenge(_)) {
             return Ok(false);
         }
         self.outgoing.push(payload.to_vec());
@@ -371,6 +376,32 @@ fn responder_rejects_unproven_or_unauthorized_requests_without_amplification() {
     server.tick(&mut wire, start + HANDSHAKE);
     assert!(!server.active());
     assert!(wire.outgoing.is_empty());
+}
+
+#[test]
+fn only_queued_peer_challenge_charges_admission_cooldown() {
+    let mut server = Engine::default();
+    let mut wire = TestLink::new(CLIENT);
+    let start = Instant::now();
+    let open = Message::Open(options()).encode(
+        Key {
+            session: 19,
+            network: NETWORK,
+        },
+        &[0; PAYLOAD_BYTES],
+    );
+
+    wire.reject_challenge = true;
+    server.receive_from(&mut wire, CLIENT, Route::Peer, &open, start);
+    assert!(!server.active());
+    assert!(wire.outgoing.is_empty());
+    assert!(server.next_admission.is_none());
+
+    wire.reject_challenge = false;
+    server.receive_from(&mut wire, CLIENT, Route::Peer, &open, start);
+    assert!(server.active());
+    assert_eq!(server.next_admission, Some(start + ADMISSION_INTERVAL));
+    assert!(matches!(message(&wire.outgoing[0]), Message::Challenge(_)));
 }
 
 #[test]
