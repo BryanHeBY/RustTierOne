@@ -17,6 +17,7 @@ use rusttier_management_client::moon_probe::{
     MoonPreference, MoonProbeOutcome, MoonProbeRequest, MoonProbeResult,
 };
 
+use super::values::{copy_icon, value};
 use super::{
     DesktopView,
     speed_test::{SpeedTestChoice, authorized_for_speed_test, speed_action},
@@ -257,11 +258,6 @@ impl DesktopView {
         let id = moon.id.clone();
         let expanded = self.moon.expanded.as_ref() == Some(&id);
         let expand_roots = moon_speed_roots(moon);
-        let title = if moon.name.is_empty() {
-            id.clone()
-        } else {
-            format!("{} · {id}", moon.name)
-        };
         let status = if moon.waiting {
             self.local("Waiting for signed definition", "等待签名定义")
         } else {
@@ -291,27 +287,51 @@ impl DesktopView {
                             .flex_col()
                             .items_start()
                             .child(
-                                Button::new(format!("show-moon-{id}"))
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::default().path(if expanded {
-                                        "icons/chevron-down.svg"
-                                    } else {
-                                        "icons/chevron-right.svg"
-                                    }))
-                                    .aria_expanded(expanded)
-                                    .label(title)
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.moon.expanded = (!expanded).then(|| id.clone());
-                                        if !expanded {
-                                            view.check_speed_support(
-                                                expand_roots.clone(),
-                                                false,
-                                                cx,
-                                            );
-                                        }
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .child(
+                                        Button::new(format!("show-moon-{id}"))
+                                            .small()
+                                            .ghost()
+                                            .icon(Icon::default().path(if expanded {
+                                                "icons/chevron-down.svg"
+                                            } else {
+                                                "icons/chevron-right.svg"
+                                            }))
+                                            .aria_expanded(expanded)
+                                            .accessibility_label(
+                                                self.local(
+                                                    "Moon endpoint details",
+                                                    "Moon 端点详情",
+                                                ),
+                                            )
+                                            .tooltip(
+                                                self.local(
+                                                    "Moon endpoint details",
+                                                    "Moon 端点详情",
+                                                ),
+                                            )
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.moon.expanded =
+                                                    (!expanded).then(|| id.clone());
+                                                if !expanded {
+                                                    view.check_speed_support(
+                                                        expand_roots.clone(),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(!moon.name.is_empty(), |row| {
+                                        row.child(value("moon-name-value", moon.name.clone()))
+                                            .child("·")
+                                    })
+                                    .child(value("moon-world-value", moon.id.clone())),
                             )
                             .child(status_badge(status, color, theme.foreground)),
                     )
@@ -598,7 +618,6 @@ impl DesktopView {
                                 |(index, url)| {
                                     let (status, color, elapsed) =
                                         self.moon_endpoint_summary(state, observed, Some(id), &url, cx);
-                                    let caption = endpoint_label(&url);
                                     let preferred =
                                         moon.endpoint_preference.as_ref().is_some_and(|choice| {
                                             choice.root == id && choice.endpoint == url
@@ -641,14 +660,16 @@ impl DesktopView {
                                             .flex()
                                             .items_center()
                                             .gap_1()
+                                            .child(value(("moon-endpoint-value", index), url.clone()).text_sm())
                                             .child(
                                                 Button::new(format!(
                                                     "moon-endpoint-details-{moon_id}-{id}-{index}",
                                                 ))
                                                 .xsmall()
                                                 .ghost()
-                                                .label(caption)
-                                                .tooltip(url.clone())
+                                                .label("⋯")
+                                                .accessibility_label(self.local("Endpoint details", "端点详情"))
+                                                .tooltip(self.local("Endpoint details", "端点详情"))
                                                 .on_click(cx.listener(
                                                     move |view, _, window, cx| {
                                                         view.open_moon_endpoints(
@@ -820,10 +841,31 @@ impl DesktopView {
                         .gap_1()
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .font_family(cx.theme().mono_font_family.clone())
-                                .child(endpoint.clone()),
+                                .child(value(
+                                    format!("moon-dialog-url-{root}-{endpoint}"),
+                                    endpoint.clone(),
+                                ))
+                                .child(copy_icon(
+                                    format!("moon-dialog-copy-{root}-{endpoint}"),
+                                    view.local("Copy endpoint", "复制端点"),
+                                    endpoint.clone(),
+                                )),
                         )
-                        .child(format!("{} {root}", view.local("Root node", "根节点")));
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(view.local("Root node", "根节点"))
+                                .child(value(
+                                    format!("moon-dialog-root-{root}-{endpoint}"),
+                                    root.to_owned(),
+                                )),
+                        );
                     let own = match state {
                         Some(MoonProbeState::Complete(Ok(rows))) => rows.as_slice(),
                         _ => &[],

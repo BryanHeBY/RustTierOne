@@ -1,5 +1,7 @@
 //! Display discovered peers, their stable IDs, and the current physical paths.
 
+use super::values::value;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,7 +29,9 @@ fn physical_path_groups(paths: &[PeerPath]) -> BTreeMap<&str, Vec<&PeerPath>> {
     groups
 }
 
-const COLUMNS: [PeerColumn; 6] = [
+const DISCLOSURE_WIDTH: f32 = 28.;
+const COLUMNS: [PeerColumn; 7] = [
+    PeerColumn::Disclosure,
     PeerColumn::Name,
     PeerColumn::NodeId,
     PeerColumn::NetworkIp,
@@ -35,10 +39,19 @@ const COLUMNS: [PeerColumn; 6] = [
     PeerColumn::Path,
     PeerColumn::Latency,
 ];
-const MIN_WIDTHS: [f32; 6] = [96., 136., 126., 78., 114., 68.];
+const ANONYMOUS_COLUMNS: [PeerColumn; 6] = [
+    PeerColumn::Disclosure,
+    PeerColumn::NodeId,
+    PeerColumn::NetworkIp,
+    PeerColumn::Role,
+    PeerColumn::Path,
+    PeerColumn::Latency,
+];
+const MIN_WIDTHS: [f32; 7] = [DISCLOSURE_WIDTH, 96., 136., 126., 78., 114., 68.];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PeerColumn {
+    Disclosure,
     Name,
     NodeId,
     NetworkIp,
@@ -57,8 +70,8 @@ pub(super) struct PeerTable {
     pub(super) peers: Arc<Vec<Peer>>,
     longest_name: Option<usize>,
     viewport: Pixels,
-    widths: [Pixels; 6],
-    resized: [Option<Pixels>; 6],
+    widths: [Pixels; 7],
+    resized: [Option<Pixels>; 7],
     expanded: Option<usize>,
     view: Option<WeakEntity<DesktopView>>,
 }
@@ -71,7 +84,7 @@ impl PeerTable {
             longest_name: None,
             viewport: px(0.),
             widths: MIN_WIDTHS.map(px),
-            resized: [None; 6],
+            resized: [None; 7],
             expanded: None,
             view: None,
         }
@@ -102,7 +115,11 @@ impl PeerTable {
     }
 
     fn columns(&self) -> &'static [PeerColumn] {
-        &COLUMNS[usize::from(self.longest_name.is_none())..]
+        if self.longest_name.is_none() {
+            &ANONYMOUS_COLUMNS
+        } else {
+            &COLUMNS
+        }
     }
 
     fn update_layout(&mut self, viewport: Pixels) -> bool {
@@ -139,6 +156,7 @@ impl PeerTable {
 
     fn distribute_widths(&mut self) {
         let weights = [
+            0.,
             (self.longest_name.unwrap_or_default() as f32 / 16.).clamp(1.15, 1.8),
             1.0,
             1.26,
@@ -147,14 +165,16 @@ impl PeerTable {
             0.86,
         ];
         let columns = self.columns();
-        let all_resized = columns
-            .iter()
-            .all(|&column| self.resized[column as usize].is_some());
+        let all_resized = columns.iter().all(|&column| {
+            column == PeerColumn::Disclosure || self.resized[column as usize].is_some()
+        });
         // Once every column has a manual width, spread any extra space in
         // proportion to those widths so the table still grows with the window.
         let flex_weights = COLUMNS.map(|column| {
             let index = column as usize;
-            if all_resized {
+            if column == PeerColumn::Disclosure {
+                0.
+            } else if all_resized {
                 self.preferred_width(column) / px(1.)
             } else if self.resized[index].is_none() {
                 weights[index]
@@ -183,6 +203,9 @@ impl PeerTable {
 
     pub(super) fn remember_widths(&mut self, widths: &[Pixels]) -> bool {
         for (&column, &width) in self.columns().iter().zip(widths) {
+            if column == PeerColumn::Disclosure {
+                continue;
+            }
             let index = column as usize;
             if width != self.widths[index] {
                 self.widths[index] = width;
@@ -198,6 +221,7 @@ impl PeerTable {
 
     fn title(&self, column: PeerColumn) -> &'static str {
         let (en, zh) = match column {
+            PeerColumn::Disclosure => ("", ""),
             PeerColumn::Name => ("Name", "名称"),
             PeerColumn::NodeId => ("Node ID", "节点 ID"),
             PeerColumn::NetworkIp => ("Network IP", "网络内 IP"),
@@ -210,6 +234,7 @@ impl PeerTable {
 
     fn cell_text(&self, peer: &Peer, column: PeerColumn) -> SharedString {
         match column {
+            PeerColumn::Disclosure => "".into(),
             PeerColumn::Name => peer
                 .display_name
                 .as_deref()
@@ -236,12 +261,7 @@ impl PeerTable {
             PeerColumn::Latency => "—".into(),
         }
     }
-    fn ip_cell(
-        &self,
-        peer: &Peer,
-        label: SharedString,
-        cx: &Context<TableState<Self>>,
-    ) -> AnyElement {
+    fn ip_cell(&self, peer: &Peer, cx: &Context<TableState<Self>>) -> AnyElement {
         let theme = cx.theme();
         let ips = peer.network_ips.clone();
         let language = self.language;
@@ -256,15 +276,28 @@ impl PeerTable {
             .flex()
             .items_center()
             .justify_center()
+            .gap_1()
             .px_1()
             .child(
+                value(format!("peer-network-ip-{id}"), ips[0].address.to_string())
+                    .font_family(theme.mono_font_family.clone()),
+            )
+            .child(
                 Button::new(SharedString::from(format!("peer-network-ips-{id}")))
-                    .small()
+                    .xsmall()
+                    .flex_shrink_0()
                     .custom(tint)
-                    .max_w_full()
-                    .truncate()
-                    .font_family(theme.mono_font_family.clone())
-                    .label(label)
+                    .label("⋯")
+                    .tooltip(localized(
+                        language,
+                        "Network IP addresses",
+                        "网络内 IP 地址",
+                    ))
+                    .accessibility_label(localized(
+                        language,
+                        "Network IP addresses",
+                        "网络内 IP 地址",
+                    ))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         let ips = ips.clone();
@@ -277,9 +310,8 @@ impl PeerTable {
                                     "网络内 IP 地址",
                                 ))
                                 .child(
-                                    div()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .child(id.clone()),
+                                    value("peer-ip-dialog-node-id", id.clone())
+                                        .font_family(cx.theme().mono_font_family.clone()),
                                 )
                                 .child(
                                     div()
@@ -289,7 +321,7 @@ impl PeerTable {
                                         .flex()
                                         .flex_col()
                                         .gap_2()
-                                        .children(ips.iter().map(|entry| {
+                                        .children(ips.iter().enumerate().map(|(index, entry)| {
                                             div()
                                                 .flex()
                                                 .flex_wrap()
@@ -297,11 +329,16 @@ impl PeerTable {
                                                 .gap_2()
                                                 .font_family(cx.theme().mono_font_family.clone())
                                                 .text_sm()
-                                                .child(entry.address.to_string())
+                                                .child(value(
+                                                    ("peer-ip-dialog-address", index),
+                                                    entry.address.to_string(),
+                                                ))
                                                 .child(
-                                                    div()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(entry.network_id.clone()),
+                                                    value(
+                                                        ("peer-ip-dialog-network-id", index),
+                                                        entry.network_id.clone(),
+                                                    )
+                                                    .text_color(cx.theme().muted_foreground),
                                                 )
                                         })),
                                 )
@@ -487,11 +524,9 @@ impl PeerTable {
             )
         };
         row.child(
-            div()
+            value(("peer-physical-address", index), address.to_owned())
                 .flex_1()
-                .truncate()
-                .font_family(theme.mono_font_family.clone())
-                .child(address.to_owned()),
+                .font_family(theme.mono_font_family.clone()),
         )
         .when(preferred, |row| row.child(local("Preferred", "首选")))
         .child(
@@ -515,10 +550,21 @@ impl TableDelegate for PeerTable {
 
     fn column(&self, index: usize, _: &App) -> Column {
         let column = self.columns()[index];
-        Column::new(self.title(column), self.title(column))
+        let key = if column == PeerColumn::Disclosure {
+            "disclosure"
+        } else {
+            self.title(column)
+        };
+        let definition = Column::new(key, self.title(column))
+            .resizable(column != PeerColumn::Disclosure)
             .min_width(MIN_WIDTHS[column as usize])
             .width(self.widths[column as usize])
-            .text_center()
+            .text_center();
+        if column == PeerColumn::Disclosure {
+            definition.fixed_left()
+        } else {
+            definition
+        }
     }
 
     fn cell_label(&self, row: usize, column: usize, _: &App) -> Option<SharedString> {
@@ -545,20 +591,14 @@ impl TableDelegate for PeerTable {
                 } else {
                     rgb(0xDFEDF8)
                 })
-                .child(div().absolute().inset_0().child(self.detail_line(
-                    &self.peers[expanded],
-                    detail,
-                    cx,
-                ))),
-            Some(PeerRow::Peer(index)) => {
-                let id = self.peers[index].address.clone();
-                let view = self.view.clone();
-                item.cursor_pointer().on_click(move |_, _, cx| {
-                    if let Some(view) = &view {
-                        let _ = view.update(cx, |view, cx| view.toggle_peer(&id, cx));
-                    }
-                })
-            }
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .pl(px(DISCLOSURE_WIDTH))
+                        .child(self.detail_line(&self.peers[expanded], detail, cx)),
+                ),
+            Some(PeerRow::Peer(_)) => item,
             None => item,
         }
     }
@@ -594,50 +634,60 @@ impl TableDelegate for PeerTable {
         let column = self.columns()[column];
         let label = self.cell_text(peer, column);
         if matches!(column, PeerColumn::NetworkIp) && !peer.network_ips.is_empty() {
-            return self.ip_cell(peer, label, cx);
+            return self.ip_cell(peer, cx);
         }
         let theme = cx.theme();
-        if matches!(column, PeerColumn::NodeId) {
+        if matches!(column, PeerColumn::Name) && peer.display_name.is_some() {
+            return div()
+                .w_full()
+                .text_center()
+                .child(value(format!("peer-name-{}", peer.address), label))
+                .into_any_element();
+        }
+        if column == PeerColumn::NodeId {
+            return div()
+                .w_full()
+                .text_center()
+                .child(
+                    value(format!("peer-id-value-{}", peer.address), label)
+                        .font_family(theme.mono_font_family.clone()),
+                )
+                .into_any_element();
+        }
+        if column == PeerColumn::Disclosure {
             let expanded = self.expanded == Some(index);
             let id = peer.address.clone();
             let view = self.view.clone();
-            let icon = if expanded {
-                "icons/chevron-down.svg"
+            let (icon, caption) = if expanded {
+                (
+                    "icons/chevron-down.svg",
+                    localized(self.language, "Collapse peer", "折叠对端"),
+                )
             } else {
-                "icons/chevron-right.svg"
-            };
-            let caption = if expanded {
-                ("Collapse peer", "折叠对端")
-            } else {
-                ("Expand peer", "展开对端")
+                (
+                    "icons/chevron-right.svg",
+                    localized(self.language, "Expand peer", "展开对端"),
+                )
             };
             return div()
                 .size_full()
                 .flex()
-                .items_center()
                 .justify_center()
-                .relative()
+                .items_center()
                 .child(
-                    div()
-                        .truncate()
-                        .font_family(theme.mono_font_family.clone())
-                        .child(label),
-                )
-                .child(
-                    div().absolute().left(px(2.)).child(
-                        Button::new(format!("expand-peer-{id}"))
-                            .xsmall()
-                            .ghost()
-                            .icon(Icon::default().path(icon))
-                            .tooltip(localized(self.language, caption.0, caption.1))
-                            .aria_expanded(expanded)
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(view) = &view {
-                                    let _ = view.update(cx, |view, cx| view.toggle_peer(&id, cx));
-                                }
-                            }),
-                    ),
+                    Button::new(format!("expand-peer-{id}"))
+                        .xsmall()
+                        .ghost()
+                        .icon(Icon::default().path(icon))
+                        .tooltip(caption)
+                        .accessibility_label(caption)
+                        .aria_expanded(expanded)
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(view) = &view {
+                                let _ = view.update(cx, |view, cx| view.toggle_peer(&id, cx));
+                            }
+                        }),
                 )
                 .into_any_element();
         }
@@ -682,6 +732,9 @@ impl TableDelegate for PeerTable {
         _: &mut Context<TableState<Self>>,
     ) -> Option<Pixels> {
         let column = self.columns()[column];
+        if column == PeerColumn::Disclosure {
+            return Some(px(DISCLOSURE_WIDTH));
+        }
         let style = window.text_style();
         let font = if matches!(column, PeerColumn::NodeId | PeerColumn::NetworkIp) {
             font("monospace")
@@ -870,6 +923,7 @@ impl DesktopView {
 
 #[cfg(test)]
 mod tests {
+    use super::DISCLOSURE_WIDTH;
     use super::{Arc, Language, Peer, PeerColumn, PeerRow, PeerTable, Pixels, px};
 
     #[test]
@@ -937,30 +991,92 @@ mod tests {
         assert_eq!(table.widths[id], px(188.));
         table.peers = Arc::default();
         assert!(table.update_layout(px(740.)));
-        assert_eq!(table.columns().len(), 5);
+        assert_eq!(table.columns().len(), 6);
         assert_eq!(table.widths[id], px(188.));
+    }
+
+    #[test]
+    fn disclosure_is_the_fixed_first_column_with_or_without_names() {
+        let mut table = PeerTable::new(Language::English);
+        for name in [None, Some("c".into())] {
+            table.peers = Arc::new(vec![Peer {
+                address: "0123456789".into(),
+                display_name: name,
+                role: "LEAF".into(),
+                latency: -1,
+                paths: Vec::new(),
+                network_ips: Vec::new(),
+            }]);
+            table.update_layout(px(1200.));
+            assert_eq!(table.columns()[0], PeerColumn::Disclosure);
+            let widths: Vec<_> = table
+                .columns()
+                .iter()
+                .map(|column| table.widths[*column as usize])
+                .collect();
+            assert_eq!(widths[0], px(DISCLOSURE_WIDTH));
+            table.expanded = Some(0);
+            assert!(matches!(
+                table.visible_row(1),
+                Some(PeerRow::Detail {
+                    expanded: 0,
+                    detail: 0
+                })
+            ));
+            table.expanded = None;
+            assert!(table.visible_row(1).is_none());
+        }
     }
 
     #[test]
     fn wide_table_fills_its_viewport_and_scrolls_only_below_its_preferred_width() {
         let mut table = PeerTable::new(Language::English);
         assert!(table.update_layout(px(1240.)));
-        let total: Pixels = table.widths[1..].iter().copied().sum();
+        let total: Pixels = table
+            .columns()
+            .iter()
+            .map(|column| table.widths[*column as usize])
+            .sum();
         assert!((total - px(1240.)).abs() < px(0.01));
         assert!(!table.horizontally_overflows());
 
-        let dragged = [px(164.), px(150.), px(124.), px(210.), px(88.)];
+        let dragged = [
+            px(DISCLOSURE_WIDTH),
+            px(164.),
+            px(150.),
+            px(124.),
+            px(210.),
+            px(88.),
+        ];
         assert!(table.remember_widths(&dragged));
-        assert!(table.resized[1..].iter().all(Option::is_some));
-        let total: Pixels = table.widths[1..].iter().copied().sum();
+        assert!(table.resized[2..].iter().all(Option::is_some));
+        let total: Pixels = table
+            .columns()
+            .iter()
+            .map(|column| table.widths[*column as usize])
+            .sum();
         assert!((total - px(1240.)).abs() < px(0.01));
         assert!(!table.horizontally_overflows());
 
         assert!(table.update_layout(px(600.)));
-        assert_eq!(table.widths[1..], dragged);
+        assert_eq!(
+            table
+                .columns()
+                .iter()
+                .map(|column| table.widths[*column as usize])
+                .collect::<Vec<_>>(),
+            dragged
+        );
         assert!(table.horizontally_overflows());
-        assert!(table.update_layout(px(736.)));
-        assert_eq!(table.widths[1..], dragged);
+        assert!(table.update_layout(px(736. + DISCLOSURE_WIDTH)));
+        assert_eq!(
+            table
+                .columns()
+                .iter()
+                .map(|column| table.widths[*column as usize])
+                .collect::<Vec<_>>(),
+            dragged
+        );
         assert!(!table.horizontally_overflows());
     }
 }

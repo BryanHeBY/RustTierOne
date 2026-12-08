@@ -9,6 +9,7 @@ mod networks;
 mod peers;
 mod settings;
 mod speed_test;
+mod values;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -386,17 +387,20 @@ impl Render for DesktopView {
                             .gap_3()
                             .child(status_badge(state, state_color, theme.foreground))
                             .when_some(node, |row, address| {
-                                let copy = address.clone();
                                 row.child(
-                                    Button::new("copy-node")
-                                        .small()
-                                        .outline()
-                                        .label(address)
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy.clone(),
-                                            ));
-                                        }),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            values::value("local-node-id", address.clone())
+                                                .text_sm(),
+                                        )
+                                        .child(values::copy_icon(
+                                            "copy-node",
+                                            self.local("Copy node ID", "复制节点 ID"),
+                                            address,
+                                        )),
                                 )
                             }),
                     ),
