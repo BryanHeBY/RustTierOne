@@ -191,11 +191,13 @@ class VpnLifecycleTest {
             context.getString(R.string.moon_not_tested))
         val rootHeading = context.getString(R.string.moon_root, root)
         val listBack = context.getString(R.string.network_home)
+        val worldDetails = context.getString(R.string.moon_world_details)
         suspend fun waitForMoonList() {
             // The heading can wrap or scroll off screen on a compact emulator.
             // Check the Peers list navigation and its actual Moon card instead.
             automation.waitForControl(listBack)
-            automation.waitForControl(fixture.name)
+            automation.waitForControl(fixture.name, clickable = false)
+            automation.waitForControl(worldDetails)
         }
         suspend fun openEndpoint(stage: String) {
             automation.waitForControl(rootHeading, clickable = false)
@@ -206,7 +208,7 @@ class VpnLifecycleTest {
         try {
             automation.clickControl(peers)
             val tabBounds = Rect().also { automation.waitForControl(peers, clickable = false).getBoundsInScreen(it) }
-            automation.clickControl(fixture.name)
+            automation.clickControl(worldDetails)
             automation.waitForControl(rootHeading, clickable = false)
             automation.clickControl(context.getString(R.string.peer_speed_test))
             automation.waitForControl(context.getString(R.string.moon_speed_choose_endpoint), clickable = false)
@@ -235,7 +237,7 @@ class VpnLifecycleTest {
             // parent screen before issuing a second back action.
             automation.clickControl(backToMoonList, stage = "after system Back from endpoint details")
             waitForMoonList()
-            automation.clickControl(fixture.name)
+            automation.clickControl(worldDetails)
             openEndpoint("after reopening the Moon")
             publish(listOf(fixture.copy(revision = 124L, roots = fixture.roots.map { root ->
                 root.copy(endpoints = root.endpoints - endpoint)
@@ -312,9 +314,11 @@ class VpnLifecycleTest {
                 moons.view.first { entries -> entries.any { it.id == world && !it.queued && it.waiting } }
             }
             instrumentation.runOnMainSync { moons.probe(world) }
-            val pendingProbe = withTimeout(5_000) {
+            val pendingProbe = withTimeoutOrNull(5_000) {
                 moons.probes.first { it[world]?.running == false }.getValue(world)
-            }
+            } ?: error("Manual probe of waiting Moon $world did not finish: " +
+                "probes=${moons.probes.value}, definition=${moons.view.value.find { it.id == world }}, " +
+                "VPN=${RustTierVpnService.connection.value.status}")
             assertTrue(pendingProbe.unavailable)
             assertTrue(pendingProbe.rows.isEmpty())
 

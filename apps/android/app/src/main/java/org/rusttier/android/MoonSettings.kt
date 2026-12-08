@@ -75,6 +75,15 @@ internal fun MoonEntry.autoProbeDue(now: Long, lastCompletion: Long?): Boolean =
     hasLoadedEndpoints() && (lastCompletion == null || now - lastCompletion >= moonProbeIntervalMs)
 
 // Negative dispatch acknowledgments throttle scheduling only; they are not endpoint results.
+// An explicit whole-World check must receive the native unavailable result while
+// the definition is pending. Automatic/focused requests must have a signed candidate.
+internal fun MoonEntry.allowsProbeDispatch(request: MoonProbeRequest): Boolean =
+    id == request.id && when {
+        request.endpoint != null -> hasLoadedEndpoints() && request.endpoint in endpoints()
+        request.automatic -> hasLoadedEndpoints()
+        else -> !queued
+    }
+
 internal class MoonProbeCadence {
     private val cooldownFrom = mutableMapOf<String, Long>()
 
@@ -222,8 +231,7 @@ internal class MoonSettings private constructor(context: Context) {
         while (true) {
             val request = queuedProbes.removeFirstOrNull() ?: return
             if (request.automatic && (!autoEnabled || PeerSpeedTests.blocksMoonProbes() || path == null)) continue
-            val moon = applied.find { !it.waiting && it.revision != null && it.id == request.id } ?: continue
-            if (request.endpoint != null && request.endpoint !in moon.endpoints()) continue
+            val moon = applied.find { it.allowsProbeDispatch(request) } ?: continue
             val started = RustTierVpnService.probeMoon(request.json())
             if (started) activeProbe = ActiveProbe(request, moon.revision, epoch)
             val previous = probeState.value[request.id] ?: MoonProbeState()

@@ -27,6 +27,16 @@ class MoonRefreshTest {
     }
 
     @Test
+    fun explicitWholeWorldProbeCanReportPendingWithoutProbingAnUnsignedEndpoint() {
+        val waiting = loaded.copy(waiting = true, revision = null, roots = emptyList())
+        assertTrue(waiting.allowsProbeDispatch(MoonProbeRequest(waiting.id)))
+        assertFalse(waiting.allowsProbeDispatch(MoonProbeRequest(waiting.id, automatic = true)))
+        assertFalse(waiting.allowsProbeDispatch(MoonProbeRequest(waiting.id, endpoint)))
+        assertTrue(loaded.allowsProbeDispatch(MoonProbeRequest(loaded.id, endpoint)))
+        assertFalse(loaded.allowsProbeDispatch(MoonProbeRequest(loaded.id, endpoint.copy(url = "udp://other.example:9993"))))
+    }
+
+    @Test
     fun unavailableNativeDispatchBacksOffAutomaticButNotManual() {
         val cadence = MoonProbeCadence()
         val other = loaded.copy(id = "000000aaaaaaaabb")
