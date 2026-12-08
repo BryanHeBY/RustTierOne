@@ -521,10 +521,13 @@ impl DesktopView {
                         div().when_else(
                             row.name.is_some(),
                             |part| {
-                                part.child(value(
-                                    "moon-peer-name",
-                                    row.name.unwrap_or_default().to_owned(),
-                                ))
+                                part.child(
+                                    value(
+                                        "moon-peer-name",
+                                        row.name.unwrap_or_default().to_owned(),
+                                    )
+                                    .focusable(),
+                                )
                             },
                             |part| part.child("—"),
                         ),
@@ -532,6 +535,7 @@ impl DesktopView {
                     .child(moon_column(
                         0.95,
                         value("moon-root-id", row.id.to_owned())
+                            .focusable()
                             .font_family(theme.mono_font_family.clone()),
                     ))
                     .child(moon_column(

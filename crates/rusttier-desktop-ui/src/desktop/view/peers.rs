@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::base::ElementExt;
 use gpui_kit::component::Size;
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, WindowExt};
@@ -266,90 +266,106 @@ impl PeerTable {
         let ips = peer.network_ips.clone();
         let language = self.language;
         let id = peer.address.clone();
-        let tint = ButtonCustomVariant::new(cx)
-            .color(theme.info.opacity(0.24))
-            .foreground(theme.foreground)
-            .hover(theme.info.opacity(0.33))
-            .active(theme.info.opacity(0.41));
         div()
             .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .gap_1()
             .px_1()
             .child(
-                value(format!("peer-network-ip-{id}"), ips[0].address.to_string())
-                    .font_family(theme.mono_font_family.clone()),
-            )
-            .child(
-                Button::new(SharedString::from(format!("peer-network-ips-{id}")))
-                    .xsmall()
-                    .flex_shrink_0()
-                    .custom(tint)
-                    .label("⋯")
-                    .tooltip(localized(
-                        language,
-                        "Network IP addresses",
-                        "网络内 IP 地址",
-                    ))
-                    .accessibility_label(localized(
-                        language,
-                        "Network IP addresses",
-                        "网络内 IP 地址",
-                    ))
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        let ips = ips.clone();
-                        let id = id.clone();
-                        window.open_dialog(cx, move |dialog, _, cx| {
-                            dialog
-                                .title(localized(
-                                    language,
-                                    "Network IP addresses",
-                                    "网络内 IP 地址",
-                                ))
-                                .child(
-                                    value("peer-ip-dialog-node-id", id.clone())
-                                        .font_family(cx.theme().mono_font_family.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .id("peer-ip-list")
-                                        .max_h(px(320.))
-                                        .overflow_y_scroll()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .children(ips.iter().enumerate().map(|(index, entry)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .max_w_full()
+                    .h(px(22.))
+                    .px_1p5()
+                    .rounded_md()
+                    .bg(theme.info.opacity(0.24))
+                    .child(
+                        value(format!("peer-network-ip-{id}"), ips[0].address.to_string())
+                            .font_family(theme.mono_font_family.clone())
+                            .focusable(),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("peer-network-ips-{id}")))
+                            .xsmall()
+                            .flex_shrink_0()
+                            .ghost()
+                            .label("⋯")
+                            .tooltip(localized(
+                                language,
+                                "Network IP addresses",
+                                "网络内 IP 地址",
+                            ))
+                            .accessibility_label(localized(
+                                language,
+                                "Network IP addresses",
+                                "网络内 IP 地址",
+                            ))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let ips = ips.clone();
+                                let id = id.clone();
+                                window.open_dialog(cx, move |dialog, _, cx| {
+                                    dialog
+                                        .title(localized(
+                                            language,
+                                            "Network IP addresses",
+                                            "网络内 IP 地址",
+                                        ))
+                                        .child(
+                                            value("peer-ip-dialog-node-id", id.clone())
+                                                .font_family(cx.theme().mono_font_family.clone()),
+                                        )
+                                        .child(
                                             div()
+                                                .id("peer-ip-list")
+                                                .max_h(px(320.))
+                                                .overflow_y_scroll()
                                                 .flex()
-                                                .flex_wrap()
-                                                .justify_between()
+                                                .flex_col()
                                                 .gap_2()
-                                                .font_family(cx.theme().mono_font_family.clone())
-                                                .text_sm()
-                                                .child(value(
-                                                    ("peer-ip-dialog-address", index),
-                                                    entry.address.to_string(),
-                                                ))
-                                                .child(
-                                                    value(
-                                                        ("peer-ip-dialog-network-id", index),
-                                                        entry.network_id.clone(),
-                                                    )
-                                                    .text_color(cx.theme().muted_foreground),
-                                                )
-                                        })),
-                                )
-                                .footer(
-                                    Button::new("close-peer-ips")
-                                        .outline()
-                                        .label(localized(language, "Close", "关闭"))
-                                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                                )
-                        });
-                    }),
+                                                .children(ips.iter().enumerate().map(
+                                                    |(index, entry)| {
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .font_family(
+                                                                cx.theme().mono_font_family.clone(),
+                                                            )
+                                                            .text_sm()
+                                                            .child(value(
+                                                                ("peer-ip-dialog-address", index),
+                                                                entry.address.to_string(),
+                                                            ))
+                                                            .child(
+                                                                value(
+                                                                    (
+                                                                        "peer-ip-dialog-network-id",
+                                                                        index,
+                                                                    ),
+                                                                    entry.network_id.clone(),
+                                                                )
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                ),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                        .footer(
+                                            Button::new("close-peer-ips")
+                                                .outline()
+                                                .label(localized(language, "Close", "关闭"))
+                                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                                        )
+                                });
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -633,8 +649,17 @@ impl TableDelegate for PeerTable {
         let peer = &self.peers[index];
         let column = self.columns()[column];
         let label = self.cell_text(peer, column);
-        if matches!(column, PeerColumn::NetworkIp) && !peer.network_ips.is_empty() {
-            return self.ip_cell(peer, cx);
+        if column == PeerColumn::NetworkIp {
+            if !peer.network_ips.is_empty() {
+                return self.ip_cell(peer, cx);
+            }
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(label)
+                .into_any_element();
         }
         let theme = cx.theme();
         if matches!(column, PeerColumn::Name) && peer.display_name.is_some() {
