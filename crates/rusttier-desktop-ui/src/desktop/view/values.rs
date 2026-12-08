@@ -4,7 +4,7 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
-    IconName, Sizable,
+    IconName, Sizable, Theme,
     button::{Button, ButtonVariants},
 };
 use gpui_kit::*;
@@ -67,7 +67,7 @@ fn copyable_value(id: ElementId, text: SharedString, hover_tint: Option<Hsla>) -
                     |_, _, _| (),
                     move |bounds, _, window, _| {
                         if hover_fit.get() && bounds.contains(&window.mouse_position()) {
-                            let mut background = fill(bounds, tint.opacity(0.14));
+                            let mut background = fill(bounds, tint);
                             background.corner_radii = px(6.).into();
                             window.paint_quad(background);
                         }
@@ -103,23 +103,72 @@ fn chip_style<E: Styled>(element: E, tint: Hsla) -> E {
         .h(px(22.))
         .px_1p5()
         .rounded_md()
-        .bg(tint.opacity(0.24))
+        .bg(tint)
         .flex()
         .items_center()
+}
+
+/// Lightweight topology data, not a status badge or a primary action.
+#[derive(Clone, Copy)]
+pub(super) enum ChipRole {
+    Address,
+    NetworkName,
+    NodeName,
+    Interface,
+    Id,
+}
+
+impl ChipRole {
+    fn colors(self, theme: &Theme) -> (Hsla, Hsla) {
+        let dark = theme.is_dark();
+        let (tint, rest, hover) = match self {
+            // Preserve the previous peer IP normal and hovered colors. The
+            // hover layer is composited over the 24% resting fill.
+            Self::Address => (theme.info, 0.24, (0.33 - 0.24) / (1. - 0.24)),
+            Self::NetworkName => (
+                rgb(if dark { 0x94b6de } else { 0x4975a2 }).into(),
+                0.12,
+                0.075,
+            ),
+            Self::NodeName => (
+                rgb(if dark { 0xc0a4db } else { 0x745992 }).into(),
+                0.11,
+                0.075,
+            ),
+            Self::Interface => (
+                rgb(if dark { 0xcab695 } else { 0x8e7050 }).into(),
+                0.10,
+                0.065,
+            ),
+            Self::Id => (theme.foreground, if dark { 0.075 } else { 0.065 }, 0.055),
+        };
+        (tint.opacity(rest), tint.opacity(hover))
+    }
 }
 
 pub(super) fn chip(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
-    tint: Hsla,
+    role: ChipRole,
+    theme: &Theme,
 ) -> Stateful<Div> {
-    chip_style(copyable_value(id.into(), text.into(), Some(tint)), tint)
+    let (background, hover) = role.colors(theme);
+    let element = chip_style(
+        copyable_value(id.into(), text.into(), Some(hover)),
+        background,
+    )
+    .text_color(theme.foreground);
+    if matches!(role, ChipRole::Id) {
+        element.font_family(theme.mono_font_family.clone())
+    } else {
+        element
+    }
 }
 
-pub(super) fn neutral_chip(text: impl Into<SharedString>, tint: Hsla) -> Div {
+pub(super) fn neutral_chip(text: impl Into<SharedString>, role: ChipRole, theme: &Theme) -> Div {
     chip_style(
         div().min_w_0().max_w_full().truncate().child(text.into()),
-        tint,
+        role.colors(theme).0,
     )
 }
 

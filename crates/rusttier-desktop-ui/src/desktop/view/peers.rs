@@ -1,6 +1,6 @@
 //! Display discovered peers, their stable IDs, and the current physical paths.
 
-use super::values::{chip, value};
+use super::values::{ChipRole, chip, value};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -283,7 +283,8 @@ impl PeerTable {
                         chip(
                             format!("peer-network-ip-{id}"),
                             ips[0].address.to_string(),
-                            theme.info,
+                            ChipRole::Address,
+                            theme,
                         )
                         .font_family(theme.mono_font_family.clone())
                         .focusable(),
@@ -540,9 +541,15 @@ impl PeerTable {
             )
         };
         row.child(
-            value(("peer-physical-address", index), address.to_owned())
-                .flex_1()
+            div().flex_1().min_w_0().flex().child(
+                chip(
+                    ("peer-physical-address", index),
+                    address.to_owned(),
+                    ChipRole::Address,
+                    theme,
+                )
                 .font_family(theme.mono_font_family.clone()),
+            ),
         )
         .when(preferred, |row| row.child(local("Preferred", "首选")))
         .child(
@@ -671,7 +678,8 @@ impl TableDelegate for PeerTable {
                 .child(chip(
                     format!("peer-name-{}", peer.address),
                     label,
-                    theme.info,
+                    ChipRole::NodeName,
+                    theme,
                 ))
                 .into_any_element();
         }
@@ -681,10 +689,12 @@ impl TableDelegate for PeerTable {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    chip(format!("peer-id-value-{}", peer.address), label, theme.info)
-                        .font_family(theme.mono_font_family.clone()),
-                )
+                .child(chip(
+                    format!("peer-id-value-{}", peer.address),
+                    label,
+                    ChipRole::Id,
+                    theme,
+                ))
                 .into_any_element();
         }
         if column == PeerColumn::Disclosure {

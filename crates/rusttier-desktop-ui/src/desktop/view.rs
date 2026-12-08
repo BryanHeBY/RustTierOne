@@ -396,7 +396,8 @@ impl Render for DesktopView {
                                             values::chip(
                                                 "local-node-id",
                                                 address.clone(),
-                                                theme.info,
+                                                values::ChipRole::Id,
+                                                &theme,
                                             )
                                             .text_sm(),
                                         )

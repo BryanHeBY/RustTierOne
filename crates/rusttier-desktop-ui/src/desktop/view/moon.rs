@@ -18,7 +18,7 @@ use rusttier_management_client::moon_probe::{
     MoonRootDefaultPath,
 };
 
-use super::values::{chip, copy_icon, value};
+use super::values::{ChipRole, chip, copy_icon, value};
 use super::{
     DesktopView,
     speed_test::{SpeedTestChoice, authorized_for_speed_test, speed_action},
@@ -525,7 +525,8 @@ impl DesktopView {
                                     chip(
                                         "moon-peer-name",
                                         row.name.unwrap_or_default().to_owned(),
-                                        theme.info,
+                                        ChipRole::NodeName,
+                                        theme,
                                     )
                                     .focusable(),
                                 )
@@ -535,9 +536,7 @@ impl DesktopView {
                     ))
                     .child(moon_column(
                         0.95,
-                        chip("moon-root-id", row.id.to_owned(), theme.info)
-                            .focusable()
-                            .font_family(theme.mono_font_family.clone()),
+                        chip("moon-root-id", row.id.to_owned(), ChipRole::Id, theme).focusable(),
                     ))
                     .child(moon_column(
                         2.3,
@@ -557,7 +556,8 @@ impl DesktopView {
                                             row.default_path
                                                 .map(default_path_url)
                                                 .unwrap_or_default(),
-                                            theme.info,
+                                            ChipRole::Address,
+                                            theme,
                                         )
                                         .focusable()
                                         .font_family(theme.mono_font_family.clone()),
@@ -906,7 +906,7 @@ impl DesktopView {
                                             .flex()
                                             .items_center()
                                             .gap_1()
-                                            .child(chip(("moon-endpoint-value", index), url.clone(), theme.info).text_sm())
+                                            .child(chip(("moon-endpoint-value", index), url.clone(), ChipRole::Address, theme).text_sm())
                                             .child(
                                                 Button::new(format!(
                                                     "moon-endpoint-details-{moon_id}-{id}-{index}",
