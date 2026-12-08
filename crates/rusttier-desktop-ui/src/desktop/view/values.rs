@@ -119,30 +119,30 @@ pub(super) enum ChipRole {
 }
 
 impl ChipRole {
-    fn colors(self, theme: &Theme) -> (Hsla, Hsla) {
+    // Keep the same semantic color families as Android, one step stronger
+    // on desktop. Opaque fills stay stable on alternating table rows and
+    // keep topology data separate from theme.info status badges.
+    fn palette(self, dark: bool) -> (u32, u32) {
+        match (self, dark) {
+            (Self::Id, false) => (0xe8e9ea, 0x42474d),
+            (Self::NetworkName, false) => (0xe2edf7, 0x344d67),
+            (Self::NodeName, false) => (0xede4f3, 0x554262),
+            (Self::Address, false) => (0xe0eeee, 0x34585b),
+            (Self::Interface, false) => (0xf1e9df, 0x614b36),
+            (Self::Id, true) => (0x323437, 0xdee1e5),
+            (Self::NetworkName, true) => (0x293746, 0xd3e4f7),
+            (Self::NodeName, true) => (0x382f43, 0xe9ddf2),
+            (Self::Address, true) => (0x253b3e, 0xcde9e8),
+            (Self::Interface, true) => (0x3a3228, 0xe9d5bd),
+        }
+    }
+
+    fn colors(self, theme: &Theme) -> (Hsla, Hsla, Hsla) {
         let dark = theme.is_dark();
-        let (tint, rest, hover) = match self {
-            // Preserve the previous peer IP normal and hovered colors. The
-            // hover layer is composited over the 24% resting fill.
-            Self::Address => (theme.info, 0.24, (0.33 - 0.24) / (1. - 0.24)),
-            Self::NetworkName => (
-                rgb(if dark { 0x94b6de } else { 0x4975a2 }).into(),
-                0.12,
-                0.075,
-            ),
-            Self::NodeName => (
-                rgb(if dark { 0xc0a4db } else { 0x745992 }).into(),
-                0.11,
-                0.075,
-            ),
-            Self::Interface => (
-                rgb(if dark { 0xcab695 } else { 0x8e7050 }).into(),
-                0.10,
-                0.065,
-            ),
-            Self::Id => (theme.foreground, if dark { 0.075 } else { 0.065 }, 0.055),
-        };
-        (tint.opacity(rest), tint.opacity(hover))
+        let (background, foreground) = self.palette(dark);
+        let foreground = Hsla::from(rgb(foreground));
+        let hover = foreground.opacity(if dark { 0.10 } else { 0.08 });
+        (rgb(background).into(), foreground, hover)
     }
 }
 
@@ -152,12 +152,12 @@ pub(super) fn chip(
     role: ChipRole,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let (background, hover) = role.colors(theme);
+    let (background, foreground, hover) = role.colors(theme);
     let element = chip_style(
         copyable_value(id.into(), text.into(), Some(hover)),
         background,
     )
-    .text_color(theme.foreground);
+    .text_color(foreground);
     if matches!(role, ChipRole::Id) {
         element.font_family(theme.mono_font_family.clone())
     } else {
@@ -166,10 +166,12 @@ pub(super) fn chip(
 }
 
 pub(super) fn neutral_chip(text: impl Into<SharedString>, role: ChipRole, theme: &Theme) -> Div {
+    let (background, foreground, _) = role.colors(theme);
     chip_style(
         div().min_w_0().max_w_full().truncate().child(text.into()),
-        role.colors(theme).0,
+        background,
     )
+    .text_color(foreground)
 }
 
 pub(super) fn copy_icon(id: impl Into<ElementId>, label: &'static str, raw: String) -> Button {
@@ -191,6 +193,58 @@ mod tests {
     use gpui_kit::{
         ClickEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent, point, px,
     };
+
+    #[test]
+    fn topology_palette_matches_android_families_and_keeps_readable_contrast_on_hover() {
+        use super::ChipRole::{Address, Id, Interface, NetworkName, NodeName};
+
+        fn channels(color: u32) -> [f64; 3] {
+            [16, 8, 0].map(|shift| f64::from((color >> shift) & 0xff) / 255.)
+        }
+        fn luminance(channels: [f64; 3]) -> f64 {
+            let [r, g, b] = channels.map(|v| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+
+        assert_eq!(Address.palette(false), (0xe0eeee, 0x34585b));
+        assert_eq!(Address.palette(true), (0x253b3e, 0xcde9e8));
+        for (role, android_light, android_dark) in [
+            (Id, 0xecedee, 0x2e3033),
+            (NetworkName, 0xe6eff8, 0x263341),
+            (NodeName, 0xf0e9f5, 0x342c3e),
+            (Address, 0xe4f1f1, 0x22373a),
+        ] {
+            let light = channels(role.palette(false).0);
+            let dark = channels(role.palette(true).0);
+            for (channel, android) in light.into_iter().zip(channels(android_light)) {
+                assert!(channel < android && android - channel <= 5.1 / 255.);
+            }
+            for (channel, android) in dark.into_iter().zip(channels(android_dark)) {
+                assert!(channel > android && channel - android <= 5.1 / 255.);
+            }
+        }
+        for role in [Address, Id, Interface, NetworkName, NodeName] {
+            for dark in [false, true] {
+                let (background, foreground) = role.palette(dark);
+                let bg = channels(background);
+                let fg = channels(foreground);
+                let opacity = if dark { 0.10 } else { 0.08 };
+                let hover =
+                    std::array::from_fn(|index| bg[index] * (1. - opacity) + fg[index] * opacity);
+                for surface in [bg, hover] {
+                    let f = luminance(fg);
+                    let s = luminance(surface);
+                    assert!((f.max(s) + 0.05) / (f.min(s) + 0.05) >= 4.5);
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_an_unmodified_single_left_click_requests_full_copy() {
