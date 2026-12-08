@@ -157,9 +157,17 @@ fn confirm_import(
 fn report(command: &mut Command) -> Result<Report, Box<dyn Error>> {
     let output = command.output()?;
     if !output.status.success() {
-        return Err(
-            io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_owned()).into(),
-        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let message = if detail.is_empty() {
+            format!(
+                "Migration helper exited with {} and returned no diagnostic.",
+                output.status
+            )
+        } else {
+            format!("{}: {detail}", output.status)
+        };
+        return Err(io::Error::other(message).into());
     }
     Ok(serde_json::from_slice(&output.stdout)?)
 }
