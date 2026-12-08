@@ -327,7 +327,7 @@ internal fun SpeedTestDialogContent(
                 Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(moon?.endpoint?.url ?: peerName ?: peerId, style = MaterialTheme.typography.titleSmall)
-                    if (peerName != null || moon != null) Text(peerId, fontFamily = FontFamily.Monospace,
+                    if (peerName != null || moon != null) SelectableValue(peerId, fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.labelMedium)
                     Text(stringResource(if (moon == null) R.string.peer_speed_current_path else R.string.moon_speed_exact_path),
                         color = colors.onSurfaceVariant)

@@ -269,10 +269,9 @@ private fun RustTierApp(appearance: Appearance, visible: Boolean, changeAppearan
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Text(title, style = MaterialTheme.typography.titleMedium)
-                                        if (title != profile.id) {
-                                            Text(profile.id, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-                                        }
+                                        if (title != profile.id) SelectableValue(title, style = MaterialTheme.typography.titleMedium)
+                                        NetworkIdValue(profile.id, if (title == profile.id) MaterialTheme.typography.titleMedium
+                                            else MaterialTheme.typography.bodySmall)
                                         ConnectionBadge(live ?: ConnectionState())
                                     }
                                     val label = stringResource(R.string.profile_vpn_connection, title)
@@ -457,11 +456,11 @@ private fun Peers(
                         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             peer.name?.let { name ->
-                                Text(name, Modifier.weight(1f, fill = false),
+                                SelectableValue(name, Modifier.weight(1f, fill = false),
                                     style = MaterialTheme.typography.titleSmall,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            Text(peer.id, fontFamily = FontFamily.Monospace,
+                            SelectableValue(peer.id, fontFamily = FontFamily.Monospace,
                                 style = if (peer.name == null) MaterialTheme.typography.titleSmall
                                     else MaterialTheme.typography.labelSmall,
                                 color = if (peer.name == null) colors.onSurface else colors.onSurfaceVariant)
@@ -506,7 +505,7 @@ private fun Peers(
                                     Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Text(entry.address, Modifier.weight(1f, fill = false),
+                                        SelectableValue(entry.address, Modifier.weight(1f, fill = false),
                                             style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
                                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         if (peer.networkIps.size > 1) Text("⋯", style = MaterialTheme.typography.bodySmall)
@@ -548,14 +547,14 @@ private fun Peers(
             text = {
                 Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(peer.id, fontFamily = FontFamily.Monospace)
+                    SelectableValue(peer.id, fontFamily = FontFamily.Monospace)
                     if (peer.networkIps.isEmpty()) {
                         Text(stringResource(R.string.peer_ips_unknown), color = colors.onSurfaceVariant)
                     }
                     peer.networkIps.groupBy(PeerIp::networkId).forEach { (network, addresses) ->
                         HorizontalDivider()
-                        Text(network, fontFamily = FontFamily.Monospace, color = colors.onSurfaceVariant)
-                        addresses.forEach { Text(it.address, fontFamily = FontFamily.Monospace) }
+                        SelectableValue(network, fontFamily = FontFamily.Monospace, color = colors.onSurfaceVariant)
+                        addresses.forEach { SelectableValue(it.address, fontFamily = FontFamily.Monospace) }
                     }
                     active.forEach { network ->
                         network.profileId?.let { id ->
@@ -628,7 +627,7 @@ private fun DiagnosticValue(label: Int, value: String) {
             stringResource(label), Modifier.weight(0.9f),
             color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
         )
-        Text(
+        SelectableValue(
             value, Modifier.weight(1.6f), fontFamily = FontFamily.Monospace,
             textAlign = TextAlign.End, style = MaterialTheme.typography.bodySmall,
         )

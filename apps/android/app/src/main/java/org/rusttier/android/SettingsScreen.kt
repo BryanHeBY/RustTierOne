@@ -114,7 +114,7 @@ internal fun SettingsScreen(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(stringResource(R.string.node_display_name), style = MaterialTheme.typography.titleMedium)
-                    Text(nameSettings.displayName ?: stringResource(R.string.node_name_not_shared),
+                    SelectableValue(nameSettings.displayName ?: stringResource(R.string.node_name_not_shared),
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 OutlinedButton(onClick = { editName = true }) { Text(stringResource(R.string.edit_node_name)) }

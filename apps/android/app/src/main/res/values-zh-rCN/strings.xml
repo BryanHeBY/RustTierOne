@@ -174,4 +174,6 @@
     <string name="moon_endpoint_prefer_description">优先使用端点 %1$s，根节点 %2$s</string>
     <string name="moon_endpoint_restore_description">取消端点 %1$s 的优先选择，根节点 %2$s</string>
     <string name="moon_speed_start">开始测速</string>
+    <string name="copy_network_id">复制网络 ID</string>
+    <string name="value_copied_to_clipboard">已复制到剪贴板</string>
 </resources>

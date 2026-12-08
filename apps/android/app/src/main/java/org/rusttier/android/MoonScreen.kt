@@ -159,8 +159,8 @@ internal fun MoonPeerList(
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (moon.name.isNotEmpty()) Text(moon.name, style = MaterialTheme.typography.titleSmall)
-                                Text(moon.id, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                                if (moon.name.isNotEmpty()) SelectableValue(moon.name, style = MaterialTheme.typography.titleSmall)
+                                SelectableValue(moon.id, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                                 MoonStatus(moon, sessionActive)
                             }
                             val endpoints = moon.endpoints()
@@ -301,7 +301,7 @@ internal fun MoonDetail(
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(if (endpoint == null) moon.name.ifBlank { moon.id } else stringResource(R.string.moon_endpoint_connectivity),
                     style = MaterialTheme.typography.titleLarge)
-                Text(endpoint?.url ?: moon.id, fontFamily = monospace,
+                SelectableValue(endpoint?.url ?: moon.id, fontFamily = monospace,
                     color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                 MoonStatus(moon, sessionActive)
                 if (endpoint != null) Text(stringResource(R.string.moon_root, endpoint.root))
@@ -322,7 +322,7 @@ internal fun MoonDetail(
                             stringResource(if (selected == null) R.string.moon_selection_automatic else R.string.moon_selection_preferred),
                             if (selected == null) StatusTone.Neutral else StatusTone.Moon,
                         )
-                        selected?.let { Text(it.url, fontFamily = monospace, style = MaterialTheme.typography.bodySmall) }
+                        selected?.let { SelectableValue(it.url, fontFamily = monospace, style = MaterialTheme.typography.bodySmall) }
                     }
                     Text(stringResource(R.string.moon_selection_fallback), color = colors.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall)
@@ -407,7 +407,7 @@ internal fun MoonDetail(
                 OutlinedCard(Modifier.fillMaxWidth(),
                     colors = CardDefaults.outlinedCardColors(containerColor = moonDetailColor())) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        row.address?.let { Text(it, fontFamily = monospace) }
+                        row.address?.let { SelectableValue(it, fontFamily = monospace) }
                         StatusBadge(stringResource(outcomeLabel(row.outcome)), probeTone(listOf(row), null))
                         row.elapsedMs?.let { Text(stringResource(R.string.latency, it)) }
                     }
@@ -452,7 +452,7 @@ private fun MoonSpeedPicker(
                             verticalAlignment = Alignment.CenterVertically) {
                             RadioButton(selected = checked, onClick = null)
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(endpoint.url, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                                SelectableValue(endpoint.url, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                                 Text(stringResource(R.string.moon_root, endpoint.root), color = colors.onSurfaceVariant,
                                     style = MaterialTheme.typography.labelSmall)
                             }
@@ -524,12 +524,12 @@ private fun MoonEndpointCard(
         colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow)) {
         Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(endpoint.url, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium,
+                SelectableValue(endpoint.url, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.align(Alignment.CenterVertically))
                 StatusBadge("${endpoint.protocol.uppercase()} ${endpoint.port}", StatusTone.Neutral)
             }
             resolved?.let {
-                Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                SelectableValue(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant)
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {

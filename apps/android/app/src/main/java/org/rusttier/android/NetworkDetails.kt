@@ -1,8 +1,6 @@
 // Display and edit routing policy for one saved network.
 package org.rusttier.android
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import androidx.annotation.StringRes
@@ -83,10 +81,9 @@ internal fun NetworkDetails(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
-            Text(title, style = MaterialTheme.typography.headlineSmall)
-            if (title != profile.id) {
-                Text(profile.id, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-            }
+            if (title != profile.id) SelectableValue(title, style = MaterialTheme.typography.headlineSmall)
+            NetworkIdValue(profile.id, if (title == profile.id) MaterialTheme.typography.headlineSmall
+                else MaterialTheme.typography.bodySmall)
         }
         item {
             val connectionLabel = stringResource(R.string.enable_this_network)
@@ -108,11 +105,10 @@ internal fun NetworkDetails(
             }
             state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             state.nodeId?.let { id ->
-                val clipboardLabel = stringResource(R.string.node_id)
-                TextButton(onClick = {
-                    context.getSystemService(ClipboardManager::class.java)
-                        .setPrimaryClip(ClipData.newPlainText(clipboardLabel, id))
-                }) { Text(stringResource(R.string.copy_node_id)) }
+                SelectableValue(id, fontFamily = FontFamily.Monospace)
+                TextButton(onClick = rememberRawValueCopy(R.string.node_id, id)) {
+                    Text(stringResource(R.string.copy_node_id))
+                }
             }
             if (state.status == "AUTHENTICATION_REQUIRED") {
                 val uri = state.authUrl?.let(Uri::parse)
@@ -127,7 +123,7 @@ internal fun NetworkDetails(
         }
         if (state.status == "OK" || state.addresses.isNotEmpty()) {
             item { Text(stringResource(R.string.vpn_addresses), style = MaterialTheme.typography.titleMedium) }
-            items(state.addresses) { Text(it, fontFamily = FontFamily.Monospace) }
+            items(state.addresses) { SelectableValue(it, fontFamily = FontFamily.Monospace) }
             if (state.addresses.isEmpty()) {
                 item {
                     Text(stringResource(R.string.vpn_no_addresses), color = MaterialTheme.colorScheme.onSurfaceVariant)
