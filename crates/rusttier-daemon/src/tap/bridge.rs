@@ -153,7 +153,7 @@ async fn bridge(
                         *pending = None;
                     }
                     _ = scan.tick() => {
-                        if tap.reconcile_addresses().await? {
+                        if tap.reconcile_link().await? {
                             routes.submit(tap.route_plan(&config, &policy, default_route_available(node.clone(), &config, &policy).await?));
                             sync_groups(port, subscriptions, tap.groups()).await?;
                         }

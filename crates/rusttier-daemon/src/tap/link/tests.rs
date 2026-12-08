@@ -85,6 +85,43 @@ fn route_fixture() -> NetworkConfig {
 
 #[tokio::test]
 #[ignore = "requires ip, /dev/net/tun, and CAP_NET_ADMIN in an isolated Linux network namespace"]
+async fn kernel_managed_mac_recovers_from_external_drift_without_new_config() {
+    let config = route_fixture();
+    let mut tap = Tap::open(&config, &TapStates::default(), false)
+        .await
+        .unwrap();
+    tap.apply(&config, &NetworkPolicy::default()).await.unwrap();
+    let index = tap.device.if_index().unwrap();
+    let addresses = tap.device.addresses().unwrap();
+
+    ip(&[
+        "link",
+        "set",
+        "dev",
+        &tap.name,
+        "address",
+        "02:aa:bb:cc:dd:ee",
+    ]);
+    assert_ne!(tap.device.mac_address().unwrap(), config.mac);
+    tap.reconcile_link().await.unwrap();
+    assert_eq!(tap.device.mac_address().unwrap(), config.mac);
+    assert_eq!(tap.device.if_index().unwrap(), index);
+    assert_eq!(tap.device.addresses().unwrap(), addresses);
+
+    ip(&[
+        "link",
+        "set",
+        "dev",
+        &tap.name,
+        "address",
+        "02:aa:bb:cc:dd:ee",
+    ]);
+    tap.apply(&config, &NetworkPolicy::default()).await.unwrap();
+    assert_eq!(tap.device.mac_address().unwrap(), config.mac);
+}
+
+#[tokio::test]
+#[ignore = "requires ip, /dev/net/tun, and CAP_NET_ADMIN in an isolated Linux network namespace"]
 async fn kernel_managed_addresses_survive_primary_removal() {
     use ipnet::IpNet;
 
@@ -112,7 +149,7 @@ async fn kernel_managed_addresses_survive_primary_removal() {
             .unwrap()
             .contains(&"fd18:1234::12".parse().unwrap())
     );
-    tap.reconcile_addresses().await.unwrap();
+    tap.reconcile_link().await.unwrap();
     assert!(
         tap.device
             .addresses()

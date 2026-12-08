@@ -37,7 +37,7 @@ pub(super) struct Tap {
     pub(super) dns: LinkDns,
     pub(super) device: Arc<AsyncDevice>,
     pub(super) name: String,
-    mac: [u8; 6],
+    expected_mac: [u8; 6],
     pub(super) mtu: u16,
     addresses: ManagedAddresses,
     routes: Option<ManagedRoutes>,
@@ -82,7 +82,7 @@ impl Tap {
         Ok(Self {
             device: Arc::new(device),
             name,
-            mac: config.mac,
+            expected_mac: config.mac,
             mtu,
             addresses: ManagedAddresses::default(),
             routes: Some(routes),
@@ -105,12 +105,8 @@ impl Tap {
             self.device.set_mtu(mtu)?;
             self.mtu = mtu;
         }
-        if self.mac != config.mac {
-            self.device.enabled(false)?;
-            self.device.set_mac_address(config.mac)?;
-            self.device.enabled(true)?;
-            self.mac = config.mac;
-        }
+        self.reconcile_mac(config.mac)?;
+        self.expected_mac = config.mac;
         self.addresses.set_desired(
             config
                 .assigned_addresses
@@ -127,7 +123,26 @@ impl Tap {
         Ok(())
     }
 
-    pub(super) async fn reconcile_addresses(&mut self) -> io::Result<bool> {
+    fn reconcile_mac(&self, expected_mac: [u8; 6]) -> io::Result<bool> {
+        // The controller's MAC identifies this node on the virtual network.
+        // Linux link managers can rewrite the host TAP after it was opened.
+        // Read the kernel value, not the last configuration received.
+        if self.device.mac_address()? == expected_mac {
+            return Ok(false);
+        }
+        self.device.set_mac_address(expected_mac)?;
+        if self.device.mac_address()? != expected_mac {
+            return Err(io::Error::other(
+                "TAP MAC did not match after reconciliation",
+            ));
+        }
+        Ok(true)
+    }
+
+    pub(super) async fn reconcile_link(&mut self) -> io::Result<bool> {
+        if self.reconcile_mac(self.expected_mac)? {
+            eprintln!("rusttier-one restored the managed MAC for {}", self.name);
+        }
         let actual = self
             .interface
             .states
