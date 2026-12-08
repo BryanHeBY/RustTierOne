@@ -106,95 +106,6 @@ where
     completed.into_iter().map(|(_, result)| result).collect()
 }
 
-#[cfg(test)]
-mod probe_world_tests {
-    use super::*;
-    use std::cell::{Cell, RefCell};
-    use std::task::Poll;
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn fast_candidates_progress_with_one_slow_candidate_and_failures() {
-        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = tokio::sync::Semaphore::new(0);
-        let live = Cell::new(0);
-        let peak = Cell::new(0);
-        let order = RefCell::new(Vec::new());
-        let scheduler = probe_world(0..9, |i| {
-            let gate = &gate;
-            let live = &live;
-            let peak = &peak;
-            let order = &order;
-            let entered_tx = &entered_tx;
-            async move {
-                live.set(live.get() + 1);
-                peak.set(peak.get().max(live.get()));
-                entered_tx.send(i).unwrap();
-                if i < 4 {
-                    gate.acquire().await.unwrap().forget();
-                }
-                order.borrow_mut().push(i);
-                live.set(live.get() - 1);
-                if i == 2 { Err(i) } else { Ok(i) }
-            }
-        });
-        let control = async {
-            for expected in 0..4 {
-                assert_eq!(entered_rx.recv().await, Some(expected));
-            }
-            assert!(matches!(
-                entered_rx.try_recv(),
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-            ));
-            gate.add_permits(1);
-            for _ in 4..9 {
-                assert!(entered_rx.recv().await.is_some());
-            }
-            assert_eq!(order.borrow().len(), 6);
-            assert!(!order.borrow().contains(&3));
-            gate.add_permits(3);
-        };
-        let (results, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(scheduler, control)
-        })
-        .await
-        .expect("blocked candidates must not stall the other workers");
-        assert_eq!(peak.get(), 4);
-        assert_eq!(
-            results,
-            (0..9)
-                .map(|i| if i == 2 { Err(i) } else { Ok(i) })
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn dropping_world_cancels_inflight_without_starting_queued_candidates() {
-        struct CountDrop<'a>(&'a Cell<usize>);
-        impl Drop for CountDrop<'_> {
-            fn drop(&mut self) {
-                self.0.set(self.0.get() + 1);
-            }
-        }
-
-        let started = Cell::new(0);
-        let dropped = Cell::new(0);
-        let mut scheduler = Box::pin(probe_world(0..10, |_| async {
-            started.set(started.get() + 1);
-            let _watch = CountDrop(&dropped);
-            std::future::pending::<()>().await;
-        }));
-        std::future::poll_fn(|cx| {
-            assert!(scheduler.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        assert_eq!(started.get(), 4);
-        drop(scheduler);
-        assert_eq!(dropped.get(), 4);
-        assert_eq!(started.get(), 4);
-    }
-}
-
 pub(super) async fn probe_requests(
     host: &Arc<Host>,
     node: &NodeHandle,
@@ -434,5 +345,94 @@ pub(super) async fn manage(
             },
             _ = tick.tick() => {},
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_world_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::task::Poll;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fast_candidates_progress_with_one_slow_candidate_and_failures() {
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = tokio::sync::Semaphore::new(0);
+        let live = Cell::new(0);
+        let peak = Cell::new(0);
+        let order = RefCell::new(Vec::new());
+        let scheduler = probe_world(0..9, |i| {
+            let gate = &gate;
+            let live = &live;
+            let peak = &peak;
+            let order = &order;
+            let entered_tx = &entered_tx;
+            async move {
+                live.set(live.get() + 1);
+                peak.set(peak.get().max(live.get()));
+                entered_tx.send(i).unwrap();
+                if i < 4 {
+                    gate.acquire().await.unwrap().forget();
+                }
+                order.borrow_mut().push(i);
+                live.set(live.get() - 1);
+                if i == 2 { Err(i) } else { Ok(i) }
+            }
+        });
+        let control = async {
+            for expected in 0..4 {
+                assert_eq!(entered_rx.recv().await, Some(expected));
+            }
+            assert!(matches!(
+                entered_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+            gate.add_permits(1);
+            for _ in 4..9 {
+                assert!(entered_rx.recv().await.is_some());
+            }
+            assert_eq!(order.borrow().len(), 6);
+            assert!(!order.borrow().contains(&3));
+            gate.add_permits(3);
+        };
+        let (results, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(scheduler, control)
+        })
+        .await
+        .expect("blocked candidates must not stall the other workers");
+        assert_eq!(peak.get(), 4);
+        assert_eq!(
+            results,
+            (0..9)
+                .map(|i| if i == 2 { Err(i) } else { Ok(i) })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dropping_world_cancels_inflight_without_starting_queued_candidates() {
+        struct CountDrop<'a>(&'a Cell<usize>);
+        impl Drop for CountDrop<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let started = Cell::new(0);
+        let dropped = Cell::new(0);
+        let mut scheduler = Box::pin(probe_world(0..10, |_| async {
+            started.set(started.get() + 1);
+            let _watch = CountDrop(&dropped);
+            std::future::pending::<()>().await;
+        }));
+        std::future::poll_fn(|cx| {
+            assert!(scheduler.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(started.get(), 4);
+        drop(scheduler);
+        assert_eq!(dropped.get(), 4);
+        assert_eq!(started.get(), 4);
     }
 }
