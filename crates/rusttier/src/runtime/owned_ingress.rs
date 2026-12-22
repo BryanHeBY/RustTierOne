@@ -103,6 +103,7 @@ impl State {
 pub struct OwnedIpInbox {
     state: Mutex<State>,
     wire_revision: AtomicU64,
+    queue_full: AtomicU64,
     ready: Notify,
 }
 
@@ -125,6 +126,7 @@ impl Default for OwnedIpInbox {
                 claimed: BTreeMap::new(),
             }),
             wire_revision: AtomicU64::new(0),
+            queue_full: AtomicU64::new(0),
             ready: Notify::new(),
         }
     }
@@ -135,6 +137,24 @@ impl OwnedIpInbox {
     pub fn epoch(&self) -> u64 {
         let state = self.state.lock().unwrap();
         if state.closed { 0 } else { state.epoch }
+    }
+
+    /// Count authenticated receipts rejected at capacity across this inbox's
+    /// lifetime. A full mapping still owns the frame. Falling through to the
+    /// ordinary TUN would change which service receives it under load.
+    pub fn queue_full(&self) -> u64 {
+        self.queue_full.load(Ordering::Relaxed)
+    }
+
+    fn reserve<'a, T>(&self, packets: &'a mpsc::Sender<T>) -> Option<mpsc::Permit<'a, T>> {
+        match packets.try_reserve() {
+            Ok(permit) => Some(permit),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.queue_full.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => None,
+        }
     }
 
     /// Wait for the packet actor to have work. The actor drains its current scopes.
@@ -285,7 +305,7 @@ impl OwnedIpInbox {
                         policy.accepts(origin, frame.ip_bytes())
                 }
             }
-            && let Ok(slot) = installed.packets.try_reserve()
+            && let Some(slot) = self.reserve(&installed.packets)
         {
             frame.scope_to(installed.gate.clone());
             slot.send(frame);
@@ -327,6 +347,13 @@ impl OwnedIpSubscription {
     #[cfg(feature = "private-service-ports")]
     pub fn is_current(&self) -> bool { self.gate.acquire().is_ok() }
 
+    /// Restore a coalesced wake after a bounded turn of dropped frames.
+    /// Never call for a pending writer. That case needs a TUN-writable event.
+    #[cfg(feature = "private-service-ports")]
+    pub fn rearm_if_queued(&self) {
+        rearm_pending(&self.receiver, &self.gate, &self.inbox.ready);
+    }
+
     /// Take one authenticated receipt for dispatch on the app's packet actor.
     /// Empty returns None and a revoked route reports PermissionDenied.
     pub fn next(&mut self) -> io::Result<Option<OwnedIpFrame>> {
@@ -343,6 +370,48 @@ impl OwnedIpSubscription {
         }
         Ok(None)
     }
+}
+
+#[cfg(feature = "private-service-ports")]
+fn rearm_pending<T>(receiver: &mpsc::Receiver<T>, gate: &WriteGate, ready: &Notify) {
+    // A producer arriving after an empty check issues its own notification.
+    if let Ok(_live) = gate.acquire()
+        && !receiver.is_empty()
+    {
+        ready.notify_one();
+    }
+}
+
+#[cfg(all(test, feature = "private-service-ports"))]
+#[test]
+fn rearm_only_queued_work_on_a_live_subscription() {
+    let (sender, mut receiver) = mpsc::channel(QUEUE_DEPTH);
+    let ready = Notify::new();
+    let gate = WriteGate(RwLock::new(true));
+    let woken = || std::pin::pin!(ready.notified()).enable();
+    rearm_pending(&receiver, &gate, &ready);
+    assert!(!woken());
+    for i in 0..QUEUE_DEPTH {
+        sender.try_send(i).unwrap();
+    }
+    let inbox = OwnedIpInbox::default();
+    assert!(inbox.reserve(&sender).is_none());
+    assert_eq!(inbox.queue_full(), 1);
+    assert_eq!(receiver.try_recv(), Ok(0));
+    inbox.reserve(&sender).unwrap().send(QUEUE_DEPTH);
+    assert_eq!(inbox.queue_full(), 1);
+    for i in 1..QUEUE_DEPTH {
+        assert_eq!(receiver.try_recv(), Ok(i));
+    }
+    rearm_pending(&receiver, &gate, &ready);
+    assert!(woken());
+    assert!(!woken());
+    gate.retire();
+    rearm_pending(&receiver, &gate, &ready);
+    assert!(!woken());
+    receiver.close();
+    assert!(inbox.reserve(&sender).is_none());
+    assert_eq!(inbox.queue_full(), 1);
 }
 
 impl Drop for OwnedIpSubscription {

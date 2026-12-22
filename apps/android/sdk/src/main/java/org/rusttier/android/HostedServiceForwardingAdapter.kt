@@ -66,6 +66,12 @@ internal interface HostedServiceForwardingEngine<Descriptor : Any> : HostedServi
     }
 }
 
+/** Native implementations classify and conditionally enqueue in one JNI call.
+ * Other engines retain the original two-step contract. */
+internal interface HostedCombinedReply {
+    fun classifyAndReply(packet: ByteArray): HostedServiceForwardingReply
+}
+
 /** One control-thread view for a confirmed and still-owned hosted TUN installation. */
 internal class HostedServiceForwardingOwner<Descriptor : Any>(
     private val installation: HostedServiceNativeInstall,
@@ -268,9 +274,13 @@ class HostedServiceForwardingAdapter internal constructor(
         override fun reply(packet: ByteArray): HostedServiceForwardingReply {
             if (Thread.currentThread() !== actor || closed) return HostedServiceForwardingReply.Denied
             return runCatching {
-                if (!engine.claimsReply(packet)) HostedServiceForwardingReply.Unclaimed
-                else if (mayOperate()) engine.replyClaimed(packet)
-                else HostedServiceForwardingReply.Denied
+                when {
+                    engine is HostedCombinedReply && mayOperate() -> engine.classifyAndReply(packet)
+                    // A retired lane is still responsible for classification.
+                    !engine.claimsReply(packet) -> HostedServiceForwardingReply.Unclaimed
+                    engine !is HostedCombinedReply && mayOperate() -> engine.replyClaimed(packet)
+                    else -> HostedServiceForwardingReply.Denied
+                }
             }.getOrElse {
                 revoke()
                 HostedServiceForwardingReply.Denied

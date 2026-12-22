@@ -91,7 +91,7 @@ internal class HostedServiceForwardingJni(
             writerRetired = true, operationsSettled = phase == 3, remainingRules = emptyList())
     }
 
-    private inner class Lane(val handle: Long) : HostedServiceForwardingEngine.EngineLane {
+    private inner class Lane(val handle: Long) : HostedServiceForwardingEngine.EngineLane, HostedCombinedReply {
         override fun dispatch() = when (RustTierServiceForwardingNative.dispatch(session, handle)) {
             1 -> HostedServiceForwardingWrite.Wrote
             0 -> HostedServiceForwardingWrite.Empty
@@ -102,9 +102,12 @@ internal class HostedServiceForwardingJni(
         override fun claimsReply(packet: ByteArray) =
             RustTierServiceForwardingNative.reply(session, handle, packet, true) != 3
 
-        override fun replyClaimed(packet: ByteArray) = when (RustTierServiceForwardingNative.reply(session, handle, packet, false)) {
+        override fun replyClaimed(packet: ByteArray) = classifyAndReply(packet)
+
+        override fun classifyAndReply(packet: ByteArray) = when (RustTierServiceForwardingNative.reply(session, handle, packet, false)) {
             0 -> HostedServiceForwardingReply.Queued
             2 -> HostedServiceForwardingReply.QueueFull
+            3 -> HostedServiceForwardingReply.Unclaimed
             else -> HostedServiceForwardingReply.Denied
         }
 

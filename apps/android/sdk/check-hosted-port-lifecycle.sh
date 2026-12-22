@@ -28,3 +28,5 @@ unshare -Urn bash -c '
 mkdir "$work/drafts"
 "$work/no-socket" java -XX:+DisableAttachMechanism -Djava.io.tmpdir="$work" \
     -cp "$work/classes:$classpath" org.rusttier.android.PortSourceSubnetsCheckKt "$work/drafts"
+"$work/no-socket" java -XX:+DisableAttachMechanism -Djava.io.tmpdir="$work" \
+    -cp "$work/classes:$classpath" org.rusttier.android.HostedRelayRegressionCheckKt

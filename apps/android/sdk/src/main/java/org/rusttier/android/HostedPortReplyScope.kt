@@ -1,6 +1,7 @@
 package org.rusttier.android
 
 import java.net.Inet4Address
+import java.util.BitSet
 
 /** Keep replies from the SDK's reserved TUN listener ports out of the ordinary host path. */
 class HostedPortReplyScope internal constructor(
@@ -10,7 +11,7 @@ class HostedPortReplyScope internal constructor(
 ) {
     private val tcp = tcp.toSet()
     private val udp = udp.toSet()
-    private val localBytes = local.address
+    private val address = local.address.addressWord(0)
 
     init {
         require(!local.isAnyLocalAddress && !local.isLoopbackAddress)
@@ -19,29 +20,60 @@ class HostedPortReplyScope internal constructor(
     }
 
     fun protects(packet: ByteArray): Boolean {
-        if (packet.size < 20 || (packet[0].toInt() and 0xf0) != 0x40) return false
-        val ports = when (packet[9].toInt() and 0xff) {
+        if (!packet.ipv4() || packet.addressWord(12) != address) return false
+        val ports = when (packet[9].toInt()) {
             6 -> tcp
             17 -> udp
             else -> return false
         }
-        if (ports.isEmpty() ||
-            !localBytes.indices.all { packet[12 + it] == localBytes[it] }
-        ) return false
-        val header = (packet[0].toInt() and 0x0f) * 4
-        // An initial fragment still has a source port. Leave clearly unrelated
-        // ports to ordinary egress. A continuation has no port and cannot
-        // safely fall through from this relay protocol and local address.
-        if (header < 20 || header > packet.size - 2 || packet.u16(6) and 0x1fff != 0) return true
-        val sourcePort = packet.u16(header)
-        return sourcePort == 0 || sourcePort in ports
+        return ports.isNotEmpty() && packet.matchesPort { it in ports }
     }
 
-    private fun ByteArray.u16(offset: Int): Int =
-        ((this[offset].toInt() and 0xff) shl 8) or (this[offset + 1].toInt() and 0xff)
+    /** Actor-confined, retained until this TUN ends. Reopening a listener
+     * adds a bit, not another packet classifier. Never age out old claims. */
+    internal class History {
+        private class Ports {
+            val tcp = BitSet()
+            val udp = BitSet()
+        }
+        private val byAddress = mutableMapOf<Int, Ports>()
+
+        fun remember(scope: HostedPortReplyScope) {
+            val ports = byAddress.getOrPut(scope.address) { Ports() }
+            scope.tcp.forEach { ports.tcp.set(it) }
+            scope.udp.forEach { ports.udp.set(it) }
+        }
+
+        fun protects(packet: ByteArray): Boolean {
+            if (byAddress.isEmpty() || !packet.ipv4()) return false
+            val address = byAddress[packet.addressWord(12)] ?: return false
+            val ports = when (packet[9].toInt()) {
+                6 -> address.tcp
+                17 -> address.udp
+                else -> return false
+            }
+            return !ports.isEmpty && packet.matchesPort { ports[it] }
+        }
+    }
 
     override fun equals(other: Any?): Boolean = other is HostedPortReplyScope &&
         local == other.local && tcp == other.tcp && udp == other.udp
 
     override fun hashCode(): Int = listOf(local, tcp, udp).hashCode()
+}
+
+private fun ByteArray.ipv4() = size >= 20 && (this[0].toInt() and 0xf0) == 0x40
+
+private fun ByteArray.u16(offset: Int): Int =
+    ((this[offset].toInt() and 0xff) shl 8) or (this[offset + 1].toInt() and 0xff)
+
+private fun ByteArray.addressWord(offset: Int) = (u16(offset) shl 16) or u16(offset + 2)
+
+private inline fun ByteArray.matchesPort(contains: (Int) -> Boolean): Boolean {
+    val header = (this[0].toInt() and 0x0f) * 4
+    // A non-initial fragment has no port. Ambiguous replies stay claimed
+    // under the matching local address and protocol, even after retirement.
+    if (header < 20 || header > size - 2 || u16(6) and 0x1fff != 0) return true
+    val sourcePort = u16(header)
+    return sourcePort == 0 || contains(sourcePort)
 }

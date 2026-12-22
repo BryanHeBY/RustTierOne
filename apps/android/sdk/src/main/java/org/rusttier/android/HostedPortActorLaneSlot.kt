@@ -26,7 +26,7 @@ internal class HostedPortActorLaneSlot<Lane : Closeable> {
     private var stopped = false
     // Old reply claims last for this TUN. Releasing a lane must not turn a
     // delayed reply from one of its relay ports into ordinary proxy traffic.
-    private val retiredPolicies = linkedSetOf<HostedPortReplyScope>()
+    private val retiredPolicies = HostedPortReplyScope.History()
 
     /** Owner/control path. A replaced lane must settle before the next new lane can enter. */
     fun stage(plan: Plan<Lane>): Boolean = synchronized(lock) {
@@ -75,7 +75,7 @@ internal class HostedPortActorLaneSlot<Lane : Closeable> {
             } else {
                 val lane = selected.plan.open()
                 synchronized(lock) {
-                    if (lane != null) retiredPolicies += selected.plan.replyScope
+                    if (lane != null) retiredPolicies.remember(selected.plan.replyScope)
                     selected.lane = lane
                     if (!selected.retired && lane != null) return lane
                 }
@@ -106,7 +106,7 @@ internal class HostedPortActorLaneSlot<Lane : Closeable> {
      * Retired replies stay owned even when there is no live service lane.
      */
     fun consumeReply(packet: ByteArray, submit: () -> Unit): Boolean {
-        if (retiredPolicies.none { it.protects(packet) }) return false
+        if (!retiredPolicies.protects(packet)) return false
         // A broken optional lane cannot stop the shared actor or release a
         // claimed reply to an ordinary egress.
         runCatching(submit)

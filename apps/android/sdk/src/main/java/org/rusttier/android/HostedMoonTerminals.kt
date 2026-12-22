@@ -58,15 +58,26 @@ class HostedMoonTerminals @JvmOverloads constructor(
 
     private val active = mutableMapOf<Action, Active>()
     private val current = mutableMapOf<Action, String>()
-    private val finished = linkedMapOf<String, HostedMoonSnapshot.Finished>()
+    // Keep the terminal independent of JSON export. Repeated taps and owner
+    // cancellation need no serialization on the callback thread.
+    private class Retained(val terminal: Terminal, snapshot: () -> HostedMoonSnapshot.Finished) {
+        val snapshot by lazy(snapshot)
+    }
+    private val finished = linkedMapOf<String, Retained>()
     private var retired = false
 
+    /** A second request for a busy action finishes locally. Look it up by
+     * request ID. The action still points at its original cancellable token. */
     @Synchronized
     fun begin(action: Action, startedMs: Long, durationMs: Int = 0): Request =
         Request(UUID.randomUUID().toString(), action, startedMs, durationMs).also { request ->
-            if (!retired) {
-                current[action] = request.id
-                active[action] = Active(request)
+            when {
+                retired -> finish(request, Terminal(request.id, action, Outcome.ScopeChanged, "lifecycle"), startedMs)
+                action in active -> finish(request, Terminal(request.id, action, Outcome.Busy, "local"), startedMs)
+                else -> {
+                    current[action] = request.id
+                    active[action] = Active(request)
+                }
             }
         }
 
@@ -254,10 +265,14 @@ class HostedMoonTerminals @JvmOverloads constructor(
                 it.request, it.qualification != null, it.observations.toList(),
                 (it.diagnostics ?: diagnostics(it.request)).toHostedJson(it.request.id, it.request.action),
             )
-        } ?: finished[requestId]
+        } ?: finished[requestId]?.snapshot
     }
 
-    fun latest(action: Action): Terminal? = result(action)?.terminal
+    @Synchronized
+    internal fun terminal(requestId: String): Terminal? = finished[requestId]?.terminal
+
+    @Synchronized
+    fun latest(action: Action): Terminal? = current[action]?.let(::terminal)
 
     /** Return a terminal only for the latest request for this action. */
     fun result(action: Action): HostedMoonResult? = (snapshot(action) as? HostedMoonSnapshot.Finished)?.result
@@ -319,12 +334,16 @@ class HostedMoonTerminals @JvmOverloads constructor(
     }
 
     private fun finish(request: Request, terminal: Terminal, nowMs: Long): Terminal {
-        val pending = active.remove(request.action)
-        val export = (pending?.diagnostics ?: diagnostics(request)).finishHosted(terminal, nowMs)
-            .toHostedJson(request.id, request.action)
-        finished[request.id] = HostedMoonSnapshot.Finished(
-            request, pending?.observations?.toList().orEmpty(), HostedMoonResult(terminal, export),
-        )
+        // Busy belongs only to the rejected request. Never transfer progress,
+        // cancellation or qualification state from the existing action.
+        val pending = active[request.action]?.takeIf { it.request === request }
+        if (pending != null) active.remove(request.action)
+        val record = pending?.diagnostics ?: diagnostics(request)
+        val observations = pending?.observations?.toList().orEmpty()
+        finished[request.id] = Retained(terminal) {
+            val export = record.finishHosted(terminal, nowMs).toHostedJson(request.id, request.action)
+            HostedMoonSnapshot.Finished(request, observations, HostedMoonResult(terminal, export))
+        }
         if (finished.size > MAX_FINISHED_REQUESTS) {
             val discard = finished.keys.first { it !in current.values }
             finished.remove(discard)

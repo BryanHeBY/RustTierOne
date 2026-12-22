@@ -371,10 +371,55 @@ struct Tuple {
     local: u16,
 }
 
+// Keep the reverse tuple available for the last ACK and retransmitted FINs.
+// This is a bounded relay cache, not the kernel TCP TIME_WAIT timer. A single
+// FIN must leave the opposite stream usable for as long as ingress is active.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Default)]
+struct TcpClose {
+    fin_end: [Option<u32>; 2],
+    acknowledged: [bool; 2],
+    deadline: Option<Instant>,
+}
+
+impl TcpClose {
+    // Call only after Packet::parse checked the IPv4 and TCP header lengths.
+    fn observe(&mut self, ip: Packet, bytes: &[u8], from_peer: bool, now: Instant) {
+        if ip.protocol != TCP {
+            return;
+        }
+        let side = usize::from(from_peer);
+        let other = 1 - side;
+        if ip.flags & 0x10 != 0 {
+            let ack = u32::from_be_bytes(bytes[28..32].try_into().unwrap());
+            self.acknowledged[other] |= self.fin_end[other] == Some(ack);
+        }
+        if ip.flags & 0x01 != 0 && self.fin_end[side].is_none() {
+            // FIN consumes one byte of sequence space, after any final data.
+            let seq = u32::from_be_bytes(bytes[24..28].try_into().unwrap());
+            let data = bytes.len() - 20 - usize::from(bytes[32] >> 4) * 4;
+            self.fin_end[side] = Some(seq.wrapping_add(data as u32 + 1));
+            if self.fin_end[other].is_some() {
+                self.deadline = Some(now + CLOSE_GRACE);
+            }
+        }
+    }
+
+    fn expires(self, limit: Instant) -> Instant {
+        self.deadline.map_or(limit, |deadline| limit.min(deadline))
+    }
+
+    fn reclaimable(self) -> bool {
+        self.acknowledged == [true, true]
+    }
+}
+
 struct Flow {
     member: u64,
     entrance_port: u16,
     until: Instant,
+    close: TcpClose,
     authority: Arc<ServiceReplyAuthority>,
 }
 
@@ -413,17 +458,37 @@ impl ServicePortTable {
             local: port,
         };
         self.flows.retain(|_, flow| now < flow.until);
+        let mut close = TcpClose::default();
+        let mut reclaim = None;
         if let Some(flow) = self.flows.get(&key) {
             if flow.member != origin.member || flow.entrance_port != ip.dst_port {
                 return Err(denied());
             }
-        } else if !ip.opens() || self.flows.len() >= MAX_FLOWS {
+            if !ip.opens() {
+                close = flow.close;
+            }
+        } else if !ip.opens() {
             return Err(denied());
+        } else if self.flows.len() >= MAX_FLOWS {
+            // Only a fully acknowledged close may lose its grace period early.
+            // Never evict a half-closed stream or a live datagram association.
+            reclaim = self.flows.iter()
+                .filter(|(_, flow)| flow.close.reclaimable())
+                .min_by_key(|(_, flow)| flow.until)
+                .map(|(key, _)| *key);
+            if reclaim.is_none() {
+                return Err(io::Error::new(io::ErrorKind::StorageFull, "service flow table full"));
+            }
         }
+        close.observe(ip, frame.ip_bytes(), true, now);
         let authority = Arc::new(
             frame.service_reply_authority(self.policy.uses_legacy_debug_guard())?,
         );
         frame.write_mapped_service(self.policy.tun, port, write)?;
+        // A transient TUN failure must not commit the staged FIN or eviction.
+        if let Some(retired) = reclaim {
+            self.flows.remove(&retired);
+        }
         if ip.resets() {
             self.flows.remove(&key);
         } else {
@@ -432,7 +497,8 @@ impl ServicePortTable {
                 Flow {
                     member: origin.member,
                     entrance_port: ip.dst_port,
-                    until: now + IDLE,
+                    until: close.expires(now + IDLE),
+                    close,
                     authority,
                 },
             );
@@ -474,7 +540,7 @@ impl ServicePortTable {
         };
         let flow = self
             .flows
-            .get(&key)
+            .get_mut(&key)
             .filter(|flow| now < flow.until && flow.authority.current())
             .ok_or_else(denied)?;
         let packet = ServiceReply {
@@ -484,6 +550,10 @@ impl ServicePortTable {
         };
         if ip.resets() {
             self.flows.remove(&key);
+        } else {
+            // Replies may shorten a closing lease but can never extend ingress authorization.
+            flow.close.observe(ip, bytes, false, now);
+            flow.until = flow.close.expires(flow.until);
         }
         Ok(packet)
     }

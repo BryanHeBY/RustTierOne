@@ -67,7 +67,7 @@ internal class HostedPortSdkLane private constructor(
             )
             if (opened <= 0) return forwardingOpenFailure(opened)
             handle = opened
-            return OpenResult.Opened(object : HostedServiceForwardingEngine.EngineLane {
+            return OpenResult.Opened(object : HostedServiceForwardingEngine.EngineLane, HostedCombinedReply {
                 override fun dispatch() = when (RustTierServiceForwardingNative.dispatch(session, opened)) {
                     1 -> HostedServiceForwardingWrite.Wrote
                     0 -> HostedServiceForwardingWrite.Empty
@@ -78,10 +78,13 @@ internal class HostedPortSdkLane private constructor(
                 override fun claimsReply(packet: ByteArray) =
                     RustTierServiceForwardingNative.reply(session, opened, packet, true) != 3
 
-                override fun replyClaimed(packet: ByteArray) =
+                override fun replyClaimed(packet: ByteArray) = classifyAndReply(packet)
+
+                override fun classifyAndReply(packet: ByteArray) =
                     when (RustTierServiceForwardingNative.reply(session, opened, packet, false)) {
                         0 -> HostedServiceForwardingReply.Queued
                         2 -> HostedServiceForwardingReply.QueueFull
+                        3 -> HostedServiceForwardingReply.Unclaimed
                         else -> HostedServiceForwardingReply.Denied
                     }
 

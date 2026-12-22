@@ -74,3 +74,44 @@ fn debug_ports_and_overlapping_ranges_are_rejected() {
     assert!(ServicePortPolicy::for_authorized_network(NETWORK, ENTRANCE, TUN, vec![], vec![debug]).is_err());
     assert!(ServicePortPolicy::for_authorized_network(NETWORK, ENTRANCE, TUN, vec![], vec![valid, valid]).is_err());
 }
+
+#[test]
+fn tcp_close_tracks_both_sides_and_never_renews_a_closing_flow() {
+    // Use the validated TCP layout, with four option bytes and three data bytes.
+    let now = Instant::now();
+    let mut bytes = [0u8; 47];
+    bytes[32] = 6 << 4;
+    let fin = Packet { flags: 0x11, ..packet(A, TCP) };
+    let ack = Packet { flags: 0x10, ..fin };
+    for side in [false, true] {
+        let mut close = TcpClose::default();
+        bytes[24..28].copy_from_slice(&(u32::MAX - 2).to_be_bytes());
+        close.observe(fin, &bytes, side, now);
+        assert_eq!(close.expires(now + IDLE), now + IDLE);
+        assert!(!close.reclaimable());
+        bytes[24..28].copy_from_slice(&40u32.to_be_bytes());
+        bytes[28..32].copy_from_slice(&1u32.to_be_bytes());
+        close.observe(fin, &bytes, !side, now);
+        assert_eq!(close.expires(now + IDLE), now + CLOSE_GRACE);
+        assert!(!close.reclaimable());
+        close.observe(fin, &bytes, !side, now + Duration::from_secs(1));
+        close.observe(ack, &bytes, side, now);
+        assert!(!close.reclaimable(), "incorrect ACK");
+        bytes[28..32].copy_from_slice(&44u32.to_be_bytes());
+        close.observe(ack, &bytes, side, now);
+        assert!(close.reclaimable());
+        assert_eq!(close.expires(now + IDLE), now + CLOSE_GRACE);
+        assert_eq!(close.expires(now), now, "no extension of ingress lease");
+    }
+}
+
+#[test]
+fn datagrams_never_enter_tcp_close_grace() {
+    let mut close = TcpClose::default();
+    let now = Instant::now();
+    for side in [false, true] {
+        close.observe(packet(A, UDP), &[0; 28], side, now);
+    }
+    assert_eq!(close.expires(now + IDLE), now + IDLE);
+    assert!(!close.reclaimable());
+}

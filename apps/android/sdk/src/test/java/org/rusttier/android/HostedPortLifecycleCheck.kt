@@ -141,6 +141,7 @@ fun main() {
     println("PASS an unknown native failure stays pending instead of claiming stopped or preparing")
 
     replyOwnership()
+    replyHistoryEquivalence()
     println("PASS only mapped replies enter service JNI even on a lane error or retirement")
 
     forwardingFaults()
@@ -217,4 +218,29 @@ private fun forwardingFaults() {
     check(slot.retire(plan) && slot.reconcile() == null)
     check(!slot.stage(plan) && !owner.state.settled)
     check(!slot.consumeReply(replyPacket(1, 39125)) {})
+}
+
+private fun replyHistoryEquivalence() {
+    val history = HostedPortReplyScope.History()
+    val scopes = (0 until 1000).map { index ->
+        val ip = byteArrayOf(10, 23, 0, (1 + index % 3).toByte())
+        val local = java.net.InetAddress.getByAddress(ip) as java.net.Inet4Address
+        val ports = setOf(30000 + index)
+        if (index % 2 == 0) HostedPortReplyScope(local, ports, emptySet())
+        else HostedPortReplyScope(local, emptySet(), ports)
+    }
+    scopes.forEach { history.remember(it) }
+    fun compare(packet: ByteArray) {
+        check(history.protects(packet) == scopes.any { it.protects(packet) })
+    }
+    for (protocol in listOf(1, 6, 17)) {
+        for (source in 1..4) for (port in listOf(0, 30000, 30001, 30499, 30999, 31000)) {
+            val packet = replyPacket(protocol, port, firstFragment = true)
+            packet[15] = source.toByte()
+            compare(packet)
+            compare(packet.copyOf(20))
+            packet[7] = 1
+            compare(packet)
+        }
+    }
 }

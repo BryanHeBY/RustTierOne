@@ -14,8 +14,8 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -40,14 +40,30 @@ internal class HostedPortRelay private constructor(
     ) {
         private val closed = AtomicBoolean()
         val port get() = (Os.getsockname(fd) as InetSocketAddress).port
-        val udp = HashMap<InetSocketAddress, DatagramSocket>()
+        val udp = HashMap<InetSocketAddress, UdpFlow>()
         fun close() { if (closed.compareAndSet(false, true)) runCatching { Os.close(fd) } }
     }
 
-    private class TcpFlow(val incoming: FileDescriptor, val outgoing: Socket) : Closeable {
-        private val closed = AtomicBoolean()
-        override fun close() {
-            if (!closed.compareAndSet(false, true)) return
+    private abstract class Flow(udp: Boolean) : Closeable {
+        val activity = HostedRelayActivity(udp)
+        val closed = AtomicBoolean()
+        final override fun close() {
+            if (closed.compareAndSet(false, true)) shutdown()
+        }
+        abstract fun shutdown()
+    }
+
+    private class UdpFlow : Flow(true) {
+        val socket = DatagramSocket(null)
+        val outgoing = HostedDatagramQueue()
+        override fun shutdown() {
+            outgoing.cancel()
+            socket.close() // wake the blocking receiver even when the target stays silent
+        }
+    }
+
+    private class TcpFlow(val incoming: FileDescriptor, val outgoing: Socket) : Flow(false) {
+        override fun shutdown() {
             runCatching { Os.shutdown(incoming, SHUT_RDWR) }
             runCatching { Os.close(incoming) }
             runCatching(outgoing::close)
@@ -60,7 +76,13 @@ internal class HostedPortRelay private constructor(
     private val stopped = AtomicBoolean()
     private val released = AtomicBoolean()
     private val lock = Any()
-    private val flows = linkedSetOf<Closeable>()
+    private val flows = linkedSetOf<Flow>()
+    // Aggregate by cause only. Queuing is not delivery and no endpoint is recorded.
+    internal val slotFull = AtomicLong()
+    internal val idleExpired = AtomicLong()
+    internal val udpQueueFull = AtomicLong()
+    internal val udpTargetFailed = AtomicLong()
+    internal val udpReplyFailed = AtomicLong()
     private val listeners = mutableListOf<Listener>()
     private class LocalEntry(val address: Inet4Address, val port: Int, val target: InetSocketAddress,
         val sources: Set<InetAddress>, val protocol: MappedTransport)
@@ -114,11 +136,15 @@ internal class HostedPortRelay private constructor(
         bindings.forEach { runCatching(it.borrowed::close) }
     }
 
-    private fun own(flow: Closeable) = synchronized(lock) {
-        permitted() && flows.size < 32 && flows.add(flow)
+    private fun own(flow: Flow) = synchronized(lock) {
+        when {
+            !permitted() -> false
+            flows.size < 32 -> flows.add(flow)
+            else -> { slotFull.incrementAndGet(); false }
+        }
     }
 
-    private fun release(flow: Closeable) {
+    private fun release(flow: Flow) {
         synchronized(lock) { flows.remove(flow) }
         runCatching(flow::close)
     }
@@ -127,9 +153,22 @@ internal class HostedPortRelay private constructor(
         val poll = listeners.map { listener -> StructPollfd().apply { fd = listener.fd; events = POLLIN.toShort() } }
             .toTypedArray()
         val buffer = ByteArray(65507)
+        var checked = System.nanoTime()
         try {
             while (permitted()) {
-                if (Os.poll(poll, 250) <= 0) continue
+                val ready = Os.poll(poll, 250)
+                val now = System.nanoTime()
+                if (now - checked >= 250_000_000L) {
+                    checked = now
+                    // Even a permanently readable listener must yield idle slots.
+                    // Never close a socket while holding the ownership lock.
+                    val expired = synchronized(lock) { flows.filter { it.activity.expire(now) } }
+                    for (flow in expired) {
+                        idleExpired.incrementAndGet()
+                        release(flow)
+                    }
+                }
+                if (ready <= 0) continue
                 for ((index, descriptor) in poll.withIndex()) {
                     if (!permitted()) return
                     if (descriptor.revents.toInt() and POLLIN == 0) continue
@@ -179,7 +218,10 @@ internal class HostedPortRelay private constructor(
                         while (permitted()) {
                             val size = Os.read(flow.incoming, bytes, 0, bytes.size)
                             if (size == 0) break
-                            if (permitted()) output.write(bytes, 0, size)
+                            if (permitted()) {
+                                output.write(bytes, 0, size)
+                                flow.activity.progress(fromPeer = true)
+                            }
                         }
                         if (permitted()) tcp.shutdownOutput()
                     } catch (_: Exception) { flow.close() }
@@ -196,6 +238,7 @@ internal class HostedPortRelay private constructor(
                                 val count = Os.write(flow.incoming, bytes, sent, size - sent)
                                 if (count <= 0) throw IOException("No relay progress")
                                 sent += count
+                                flow.activity.progress(fromPeer = false)
                             }
                         }
                         if (permitted()) Os.shutdown(flow.incoming, SHUT_WR)
@@ -214,36 +257,78 @@ internal class HostedPortRelay private constructor(
         val size = Os.recvfrom(listener.fd, bytes, 0, bytes.size, 0, from)
         if (!listener.allowed(from.address) || !permitted()) return
         val sessions = listener.udp
-        val socket = synchronized(sessions) { sessions[from] } ?: DatagramSocket(null).let { candidate ->
-            val ready = own(candidate) && runCatching {
-                candidate.soTimeout = 30_000
-                permitted() && connectUdp(candidate, listener.target) && candidate.remoteSocketAddress == listener.target
-            }.getOrDefault(false)
-            if (!ready || !permitted()) {
-                release(candidate)
+        val flow = synchronized(sessions) { sessions[from]?.takeUnless { it.closed.get() } } ?: run {
+            val candidate = try {
+                UdpFlow()
+            } catch (_: IOException) {
+                udpTargetFailed.incrementAndGet()
+                return
+            }
+            if (!own(candidate)) {
+                candidate.close()
                 return
             }
             synchronized(sessions) { sessions[from] = candidate }
-            workers.launch {
-                try {
-                    val packet = DatagramPacket(ByteArray(65507), 65507)
-                    while (permitted()) {
-                        packet.length = packet.data.size
-                        candidate.receive(packet)
-                        if (permitted()) Os.sendto(listener.fd, packet.data, 0, packet.length, 0, from)
-                    }
-                } catch (_: SocketTimeoutException) {
-                    // Connected targets have a bounded idle lifetime.
-                } catch (_: Exception) {
-                    // A target or listener can close while a response is pending.
-                } finally {
-                    synchronized(sessions) { sessions.remove(from, candidate) }
-                    release(candidate)
-                }
-            }
+            workers.launch { udpFlow(listener, from, candidate) }
             candidate
         }
-        if (permitted()) runCatching { socket.send(DatagramPacket(bytes, size, listener.target)) }
+        // A slow bind or send must not stall TCP accept or any other listener.
+        if (permitted() && !flow.outgoing.offer(bytes, size) && !flow.closed.get()) udpQueueFull.incrementAndGet()
+    }
+
+    private suspend fun udpFlow(listener: Listener, from: InetSocketAddress, flow: UdpFlow) {
+        val socket = flow.socket
+        try {
+            if (!permitted() || flow.closed.get()) return
+            if (!connectUdp(socket, listener.target) || socket.remoteSocketAddress != listener.target) {
+                udpTargetFailed.incrementAndGet()
+                return
+            }
+            coroutineScope {
+                // One sender preserves packet order. Either pump closing wakes
+                // its sibling before coroutineScope waits for child completion.
+                launch {
+                    try {
+                        while (permitted() && !flow.closed.get()) {
+                            val data = flow.outgoing.next() ?: break
+                            if (!permitted() || flow.closed.get()) break
+                            socket.send(DatagramPacket(data, data.size, listener.target))
+                            flow.activity.progress(fromPeer = true)
+                        }
+                    } catch (_: Exception) {
+                        if (permitted() && !flow.closed.get()) udpTargetFailed.incrementAndGet()
+                    } finally {
+                        flow.close()
+                    }
+                }
+                try {
+                    val packet = DatagramPacket(ByteArray(65507), 65507)
+                    while (permitted() && !flow.closed.get()) {
+                        packet.length = packet.data.size
+                        socket.receive(packet)
+                        if (!permitted() || flow.closed.get()) break
+                        try {
+                            Os.sendto(listener.fd, packet.data, 0, packet.length, 0, from)
+                            flow.activity.progress(fromPeer = false)
+                        } catch (failure: ErrnoException) {
+                            udpReplyFailed.incrementAndGet()
+                            // One full nonblocking receive-side socket loses a
+                            // datagram, not the rest of the source's session.
+                            if (failure.errno != EAGAIN && failure.errno != EINTR) break
+                        }
+                    }
+                } catch (_: Exception) {
+                    if (permitted() && !flow.closed.get()) udpTargetFailed.incrementAndGet()
+                } finally {
+                    flow.close()
+                }
+            }
+        } catch (_: Exception) {
+            if (permitted() && !flow.closed.get()) udpTargetFailed.incrementAndGet()
+        } finally {
+            synchronized(listener.udp) { listener.udp.remove(from, flow) }
+            release(flow)
+        }
     }
 
     private fun listen(

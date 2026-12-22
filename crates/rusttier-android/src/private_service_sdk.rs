@@ -464,7 +464,7 @@ fn dispatch_one(scope: &mut Scope) -> ServiceDispatch {
                 // real writer failure or continue under a revoked scope.
                 Err(error)
                     if !attempted_write
-                        && error.kind() == io::ErrorKind::PermissionDenied
+                        && matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::StorageFull)
                         && scope.inbound.is_current() =>
                 {
                     ServiceDispatch::Dropped
@@ -480,7 +480,14 @@ fn dispatch_hosted(scope: &mut Scope) -> c_int {
     if scope.legacy_debug_guard {
         return dispatch_one(scope).code();
     }
-    dispatch_shared(|| dispatch_one(scope)).code()
+    let result = dispatch_shared(|| dispatch_one(scope));
+    if result == ServiceDispatch::Dropped {
+        // The write budget was never entered. Yield to ordinary traffic,
+        // then wake for any queued work instead of waiting for POLLOUT.
+        scope.inbound.rearm_if_queued();
+        return ServiceDispatch::Empty.code();
+    }
+    result.code()
 }
 
 #[cfg(feature = "private-hosted-service-evidence")]
@@ -493,8 +500,8 @@ fn dispatch_shared(mut dispatch: impl FnMut() -> ServiceDispatch) -> ServiceDisp
             return result;
         }
     }
-    // Yield to the common actor and retain its existing retry notification.
-    ServiceDispatch::Retry
+    // This is a fairness boundary. Only a real pending TUN writer returns Retry.
+    ServiceDispatch::Dropped
 }
 
 #[cfg(all(test, feature = "private-hosted-service-evidence"))]
@@ -521,15 +528,10 @@ mod dispatch_tests {
 
     #[test]
     fn repeated_drops_yield_to_ordinary_work() {
-        use ServiceDispatch::{Dropped, Retry};
-        let mut attempts = 0;
-        assert!(
-            dispatch_shared(|| {
-                attempts += 1;
-                Dropped
-            }) == Retry
-        );
-        assert_eq!(attempts, 16);
+        use ServiceDispatch::{Dropped, Wrote};
+        let mut frames = std::iter::repeat_n(Dropped, 16).chain([Wrote]);
+        assert!(dispatch_shared(|| frames.next().unwrap()) == Dropped);
+        assert!(dispatch_shared(|| frames.next().unwrap()) == Wrote);
     }
 }
 
