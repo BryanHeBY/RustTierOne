@@ -239,6 +239,21 @@ unsafe extern "C" fn RT_IpPacket_free(packet: *mut RtIpPacket) {
     }
 }
 
+// The publisher is independent of the C reader mutex. Use has_changed only
+// for closure detection. A publish can occur after that check, so consume the
+// value and its change flag from one watch guard or we can lose a revision.
+fn read_configuration<T: Clone>(
+    configuration: &mut watch::Receiver<Option<T>>,
+    revision: &mut u64,
+) -> Result<Option<T>, RtResult> {
+    configuration.has_changed().map_err(|_| PORT_CLOSED)?;
+    let observed = configuration.borrow_and_update();
+    if observed.has_changed() {
+        *revision = revision.saturating_add(1);
+    }
+    Ok(observed.clone())
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn RT_IpPort_configuration(
     handle: *const RtIpPort,
@@ -257,19 +272,14 @@ unsafe extern "C" fn RT_IpPort_configuration(
         query(output, || {
             let port = handle.as_ref().ok_or(INVALID_ARGUMENT)?;
             let mut reader = port.reader.try_lock().map_err(lock_status)?;
-            let changed = reader
-                .configuration
-                .has_changed()
-                .map_err(|_| PORT_CLOSED)?;
-            if changed {
-                reader.revision = reader.revision.saturating_add(1);
-            }
-            revision.write(reader.revision);
-            let config = reader
-                .configuration
-                .borrow_and_update()
-                .clone()
-                .ok_or(NOT_FOUND)?;
+            let Reader {
+                configuration,
+                revision: local,
+                ..
+            } = &mut *reader;
+            let config = read_configuration(configuration, local)?;
+            revision.write(*local);
+            let config = config.ok_or(NOT_FOUND)?;
             Ok(RtNetworkSnapshot::new(config))
         })
     }
@@ -325,4 +335,24 @@ unsafe extern "C" fn RT_IpPort_free(handle: *mut RtIpPort) {
             Ok(())
         });
     }
+}
+
+#[test]
+fn configuration_version_tracks_the_observed_snapshot_and_withdrawal() {
+    let (publisher, mut config) = watch::channel(Some(1400));
+    let mut revision = 1;
+    let mut read = || {
+        let snapshot = read_configuration(&mut config, &mut revision);
+        (revision, snapshot)
+    };
+    assert_eq!(read(), (1, Ok(Some(1400))));
+    publisher.send_replace(Some(1280));
+    assert_eq!(read(), (2, Ok(Some(1280))));
+    assert_eq!(read(), (2, Ok(Some(1280))));
+    // A coalesced update increments once per observed snapshot, including None.
+    publisher.send_replace(Some(1300));
+    publisher.send_replace(None);
+    assert_eq!(read(), (3, Ok(None)));
+    drop(publisher);
+    assert_eq!(read(), (3, Err(PORT_CLOSED)));
 }

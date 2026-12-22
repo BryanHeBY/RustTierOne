@@ -246,7 +246,7 @@ async fn persist_settings(
     let mut current = control.local_config.clone().lock_owned().await;
     #[cfg(feature = "peer-speed-test")]
     let node = control.node.clone();
-    let (current, parsed) = tokio::task::spawn_blocking(move || {
+    let (current, parsed, directory_sync) = tokio::task::spawn_blocking(move || {
         let path = control.home_dir.join("local.conf");
         let version = FileVersion::read(&path).map_err(config_error)?;
         // Merge into the latest on-disk state, including edits made between poll ticks.
@@ -274,26 +274,90 @@ async fn persist_settings(
             return Err(StatusCode::CONFLICT);
         }
         staging.persist(path).map_err(config_error)?;
+        // persist() published this version. A subsequent directory sync error
+        // affects crash durability only. Keep the cache and live responder in
+        // step with visible bytes even when we must return an error to the caller.
         *current = config;
         #[cfg(unix)]
-        directory.sync_all().map_err(config_error)?;
-        Ok::<_, StatusCode>((current, parsed))
+        let directory_sync = Some(directory.sync_all());
+        #[cfg(not(unix))]
+        let directory_sync = None;
+        Ok::<_, StatusCode>((current, parsed, directory_sync))
     })
     .await
     .map_err(config_error)??;
     // Keep the same source lock as the reload loop. A concurrent reload cannot
     // apply an older value after the authenticated settings edit has returned.
     #[cfg(feature = "peer-speed-test")]
-    node.set_peer_speed_test_responder(parsed.settings.peer_speed_test_responder())
+    let responder = node
+        .set_peer_speed_test_responder(parsed.settings.peer_speed_test_responder())
         .await
-        .map_err(node_error)?;
+        .map_err(node_error);
     #[cfg(not(feature = "peer-speed-test"))]
-    let _ = parsed;
+    let responder = {
+        let _ = parsed;
+        Ok(())
+    };
     drop(current);
-    Ok(Json(json!({})))
+    publication_result(directory_sync, responder)
+}
+
+// Keep the existing status codes. Only describe the immediate responder
+// update here. The remaining live settings follow the normal reload cycle.
+fn publication_result(
+    directory_sync: Option<std::io::Result<()>>,
+    responder: std::result::Result<(), StatusCode>,
+) -> Result {
+    let directory_synced = matches!(directory_sync, Some(Ok(())));
+    let status = match directory_sync {
+        Some(Err(error)) => {
+            eprintln!("rusttier-one published local.conf but directory sync failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        _ => match responder {
+            Ok(()) => return Ok(Json(json!({}))),
+            Err(status) => status,
+        },
+    };
+    Err(super::ApiError::SettingsPublished {
+        status,
+        directory_synced,
+        responder_pending: responder.is_err(),
+    })
 }
 
 fn config_error(error: impl std::fmt::Display) -> StatusCode {
     eprintln!("rusttier-one could not persist local.conf: {error}");
     StatusCode::INTERNAL_SERVER_ERROR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    #[tokio::test]
+    async fn post_publish_failures_report_only_confirmed_state() {
+        let failed = || Some(Err(std::io::Error::other("directory sync failed")));
+        let pending = Err(StatusCode::SERVICE_UNAVAILABLE);
+        for (sync, apply, code, durability, retry) in [
+            (failed(), Ok(()), 500, "unconfirmed", false),
+            (failed(), pending, 500, "unconfirmed", true),
+            (Some(Ok(())), pending, 503, "confirmed", true),
+            (None, pending, 503, "unconfirmed", true),
+        ] {
+            let response = publication_result(sync, apply).into_response();
+            assert_eq!(response.status().as_u16(), code);
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({
+                    "published": true, "directorySync": durability, "responderPending": retry
+                })
+            );
+        }
+        assert!(matches!(publication_result(Some(Ok(())), Ok(())), Ok(Json(v)) if v == json!({})));
+    }
 }

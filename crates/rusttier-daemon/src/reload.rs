@@ -85,7 +85,7 @@ impl Reload {
                 .map(|error| error.to_string());
             if error != last_error {
                 if let Some(error) = &error {
-                    eprintln!("rusttier-one kept the active local.conf settings: {error}");
+                    eprintln!("rusttier-one could not fully apply local.conf: {error}");
                 }
                 last_error = error;
             }
@@ -99,6 +99,8 @@ impl Reload {
         let home = self.home.clone();
         let bind = self.bind;
         let current = self.source.clone().lock_owned().await;
+        // On a transient apply failure leave the version unobserved so the
+        // next poll retries, including when an earlier setting already took effect.
         let previous = observed.take();
         let (mut current, version, settings) = tokio::task::spawn_blocking(move || {
             let version = (

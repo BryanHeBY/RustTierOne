@@ -15,3 +15,6 @@ netlink-packet-core = "0.9"
 netlink-packet-route = "0.33"
 netlink-sys = "0.8"
 tokio = { version = "1", features = ["net", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

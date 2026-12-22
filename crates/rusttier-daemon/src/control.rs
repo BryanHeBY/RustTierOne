@@ -42,6 +42,11 @@ type Result = std::result::Result<Json<Value>, ApiError>;
 enum ApiError {
     Status(StatusCode),
     Empty(StatusCode),
+    SettingsPublished {
+        status: StatusCode,
+        directory_synced: bool,
+        responder_pending: bool,
+    },
     BondRotateFailed,
     BondMtuRejected(&'static str),
     #[cfg(feature = "moon-endpoints")]
@@ -59,6 +64,19 @@ impl IntoResponse for ApiError {
         match self {
             Self::Status(status) => status.into_response(),
             Self::Empty(status) => jsonp::empty(status),
+            Self::SettingsPublished {
+                status,
+                directory_synced,
+                responder_pending,
+            } => (
+                status,
+                Json(json!({
+                    "published": true,
+                    "directorySync": if directory_synced { "confirmed" } else { "unconfirmed" },
+                    "responderPending": responder_pending,
+                })),
+            )
+                .into_response(),
             Self::BondRotateFailed => (StatusCode::BAD_REQUEST, Json(json!({}))).into_response(),
             Self::BondMtuRejected(message) => {
                 (StatusCode::BAD_REQUEST, Json(json!(message))).into_response()

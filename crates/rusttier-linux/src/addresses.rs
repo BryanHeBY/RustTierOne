@@ -16,6 +16,10 @@ pub struct ManagedAddresses {
     actual: Vec<IpNet>,
     desired: BTreeSet<IpNet>,
     owned: BTreeSet<IpNet>,
+    // A missing ACK can mean the kernel already changed the interface. Keep
+    // ambiguous addresses separate: a fresh snapshot proves presence, never
+    // ownership, and must not authorize us to remove an administrator's address.
+    unconfirmed_adds: BTreeSet<IpNet>,
     last_error: Option<String>,
 }
 
@@ -59,9 +63,30 @@ impl ManagedAddresses {
         &mut self,
         index: u32,
         name: &str,
-        mut actual: Vec<IpNet>,
+        actual: Vec<IpNet>,
         on_error: impl FnOnce(&str),
     ) -> io::Result<bool> {
+        self.reconcile_with(
+            actual,
+            || interface_addresses(index, name),
+            |net, add| change(index, net, add),
+            on_error,
+        )
+        .await
+    }
+
+    // Each mutation owns its arguments. Keeping its future independent of
+    // the closure borrow lets the daemon spawn the entire TAP task as Send.
+    async fn reconcile_with<F>(
+        &mut self,
+        mut actual: Vec<IpNet>,
+        read: impl Fn() -> io::Result<Vec<IpNet>>,
+        mut mutate: impl FnMut(IpNet, bool) -> F,
+        on_error: impl FnOnce(&str),
+    ) -> io::Result<bool>
+    where
+        F: Future<Output = Result<(), netlink::ChangeError>>,
+    {
         // Addresses removed outside this reconciler no longer count as owned.
         self.owned.retain(|net| actual.contains(net));
         let mut failure = None;
@@ -72,21 +97,33 @@ impl ManagedAddresses {
             .copied()
             .collect::<Vec<_>>()
         {
-            match change(index, net, false).await {
+            match mutate(net, false).await {
                 Ok(()) => {
                     self.owned.remove(&net);
                     removed = true;
                 }
-                Err(error) if error.raw_os_error() == Some(libc::EADDRNOTAVAIL) => {
+                Err(change) if change.error.raw_os_error() == Some(libc::EADDRNOTAVAIL) => {
                     self.owned.remove(&net);
                     removed = true;
                 }
-                Err(error) => failure = Some(format!("could not remove {net}: {error}")),
+                Err(change) if change.unconfirmed => {
+                    actual = read()?;
+                    if actual.contains(&net) {
+                        failure = Some(format!(
+                            "could not confirm removal of {net}: {}",
+                            change.error
+                        ));
+                    } else {
+                        self.owned.remove(&net);
+                        removed = true;
+                    }
+                }
+                Err(change) => failure = Some(format!("could not remove {net}: {}", change.error)),
             }
         }
         // A kernel may drop secondary IPv4 addresses along with their primary.
         if removed {
-            actual = interface_addresses(index, name)?;
+            actual = read()?;
             self.owned.retain(|net| actual.contains(net));
         }
         let mut added = false;
@@ -94,21 +131,39 @@ impl ManagedAddresses {
             if actual.contains(&net) {
                 continue;
             }
-            match change(index, net, true).await {
+            match mutate(net, true).await {
                 Ok(()) => {
                     self.owned.insert(net);
+                    self.unconfirmed_adds.remove(&net);
                     actual.push(net);
                     added = true;
                 }
-                Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
-                    // An administrator may have installed the address after the snapshot.
-                    actual = interface_addresses(index, name)?;
+                Err(change)
+                    if change.error.raw_os_error() == Some(libc::EEXIST) || change.unconfirmed =>
+                {
+                    if change.unconfirmed {
+                        self.unconfirmed_adds.insert(net);
+                    }
+                    // Appearance after the snapshot does not prove who installed it.
+                    actual = read()?;
                     if !actual.contains(&net) {
-                        failure = Some(format!("could not add {net}: {error}"));
+                        failure = Some(format!("could not add {net}: {}", change.error));
                     }
                 }
-                Err(error) => failure = Some(format!("could not add {net}: {error}")),
+                Err(change) => failure = Some(format!("could not add {net}: {}", change.error)),
             }
+        }
+        self.unconfirmed_adds
+            .retain(|net| self.desired.contains(net) || actual.contains(net));
+        if failure.is_none()
+            && let Some(net) = self
+                .unconfirmed_adds
+                .iter()
+                .find(|net| actual.contains(net))
+        {
+            failure = Some(format!(
+                "address {net} appeared after an unconfirmed add; ownership cannot be established"
+            ));
         }
         if failure != self.last_error {
             if let Some(error) = &failure {
@@ -179,7 +234,7 @@ fn address_prefix(address: &getifaddrs::Address) -> Option<IpNet> {
     IpNet::new(address.ip_addr()?, prefix).ok()
 }
 
-async fn change(index: u32, net: IpNet, add: bool) -> io::Result<()> {
+async fn change(index: u32, net: IpNet, add: bool) -> Result<(), netlink::ChangeError> {
     let mut address = AddressMessage::default();
     address.header.index = index;
     address.header.prefix_len = net.prefix_len();
@@ -205,5 +260,181 @@ async fn change(index: u32, net: IpNet, add: bool) -> io::Result<()> {
     } else {
         RouteNetlinkMessage::DelAddress(address)
     };
-    netlink::change(message, add).await
+    netlink::change_tracked(message, add).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[tokio::test]
+    async fn exclusive_add_timeout_rechecks_without_claiming_an_ambiguous_address() {
+        let address: IpNet = "192.0.2.9/24".parse().unwrap();
+        let installed = RefCell::new(Vec::new());
+        let reads = Cell::new(0);
+        let errors = RefCell::new(Vec::new());
+        let mut owner = ManagedAddresses::default();
+        owner.set_desired([address].into());
+        owner
+            .reconcile_with(
+                Vec::new(),
+                || {
+                    reads.set(reads.get() + 1);
+                    Ok(installed.borrow().clone())
+                },
+                |net, add| {
+                    std::future::ready({
+                        assert!(add);
+                        installed.borrow_mut().push(net);
+                        Err(netlink::ChangeError {
+                            error: io::ErrorKind::TimedOut.into(),
+                            unconfirmed: true,
+                        })
+                    })
+                },
+                |error| errors.borrow_mut().push(error.to_owned()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reads.get(), 1);
+        assert_eq!(owner.actual(), &[address]);
+        assert!(owner.owned.is_empty());
+        assert!(errors.borrow()[0].contains("ownership cannot be established"));
+
+        owner.set_desired(BTreeSet::new());
+        owner
+            .reconcile_with(
+                vec![address],
+                || unreachable!(),
+                |_, _| async { panic!("an ambiguous address must never be deleted") },
+                |_| unreachable!(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*installed.borrow(), vec![address]);
+    }
+
+    #[tokio::test]
+    async fn acknowledged_add_is_owned_and_delete_timeout_uses_readback() {
+        let address: IpNet = "192.0.2.9/24".parse().unwrap();
+        let admin: IpNet = "192.0.2.10/24".parse().unwrap();
+        let installed = RefCell::new(vec![admin]);
+        let mut owner = ManagedAddresses::default();
+        owner.set_desired([address, admin].into());
+        owner
+            .reconcile_with(
+                vec![admin],
+                || unreachable!(),
+                |net, add| {
+                    std::future::ready({
+                        assert_eq!((net, add), (address, true));
+                        installed.borrow_mut().push(address);
+                        Ok(())
+                    })
+                },
+                |_| unreachable!(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner.owned, [address].into());
+        owner.set_desired(BTreeSet::new());
+        let current = installed.borrow().clone();
+        owner
+            .reconcile_with(
+                current,
+                || Ok(installed.borrow().clone()),
+                |net, add| {
+                    std::future::ready({
+                        assert_eq!((net, add), (address, false));
+                        installed.borrow_mut().retain(|item| *item != address);
+                        Err(netlink::ChangeError {
+                            error: io::ErrorKind::TimedOut.into(),
+                            unconfirmed: true,
+                        })
+                    })
+                },
+                |_| unreachable!(),
+            )
+            .await
+            .unwrap();
+        assert!(owner.owned.is_empty());
+        assert_eq!(owner.actual(), &[admin]);
+    }
+
+    #[tokio::test]
+    async fn negative_ack_neither_reads_back_nor_claims_an_address() {
+        let address: IpNet = "192.0.2.9/24".parse().unwrap();
+        let mut owner = ManagedAddresses::default();
+        owner.set_desired([address].into());
+        let failure = RefCell::new(String::new());
+        owner
+            .reconcile_with(
+                Vec::new(),
+                || unreachable!(),
+                |_, _| {
+                    std::future::ready({
+                        Err(netlink::ChangeError {
+                            error: io::ErrorKind::PermissionDenied.into(),
+                            unconfirmed: false,
+                        })
+                    })
+                },
+                |error| *failure.borrow_mut() = error.into(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            owner.owned.is_empty()
+                && owner.unconfirmed_adds.is_empty()
+                && owner.actual().is_empty()
+        );
+        assert!(failure.into_inner().contains("could not add"));
+    }
+
+    #[tokio::test]
+    async fn delayed_visibility_after_timeout_stays_unowned() {
+        let address: IpNet = "192.0.2.9/24".parse().unwrap();
+        let mut owner = ManagedAddresses::default();
+        owner.set_desired([address].into());
+        owner
+            .reconcile_with(
+                Vec::new(),
+                || Ok(Vec::new()),
+                |_, _| {
+                    std::future::ready({
+                        Err(netlink::ChangeError {
+                            error: io::ErrorKind::TimedOut.into(),
+                            unconfirmed: true,
+                        })
+                    })
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(owner.unconfirmed_adds.contains(&address));
+        let mut warning = String::new();
+        owner
+            .reconcile_with(
+                vec![address],
+                || unreachable!(),
+                |_, _| async { unreachable!() },
+                |value| warning = value.to_owned(),
+            )
+            .await
+            .unwrap();
+        assert!(warning.contains("ownership cannot be established"));
+        owner.set_desired(BTreeSet::new());
+        owner
+            .reconcile_with(
+                vec![address],
+                || unreachable!(),
+                |_, _| async { panic!("an ambiguous address must never be deleted") },
+                |_| unreachable!(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner.actual(), &[address]);
+    }
 }
