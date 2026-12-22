@@ -8,6 +8,28 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class VpnCallbackLifecycleTest {
     @Test
+    fun failedSocketReplacementPreservesTheCommittedGeneration() {
+        val wire = WireGeneration<String>()
+        val published = mutableListOf<String>()
+        check(wire.prepare(1, "old") && wire.finish(1, true, published::add))
+        val old = wire.get()
+        check(wire.prepare(2, "candidate"))
+        check(wire.get() === old)
+        check(wire.finish(2, false) { error("rollback may not publish") })
+        check(wire.get() === old && !wire.finish(2, true, published::add))
+        check(wire.prepare(2, "rejected") && !wire.finish(2, true) { false })
+        check(wire.get() === old)
+        check(wire.prepare(2, "new") && !wire.finish(1, true, published::add))
+        check(wire.finish(2, true, published::add) && wire.get()?.id == 2L)
+        check(!wire.prepare(1, "stale"))
+        check(wire.prepare(3, "late"))
+        wire.revoke()
+        check(wire.get() == null && !wire.finish(3, true, published::add))
+        check(!wire.prepare(4, "retired"))
+        assertEquals(listOf("old", "new"), published)
+    }
+
+    @Test
     fun queuedMoonCallbacksOnlyApplyToAnActiveSessionAtDelivery() {
         var activeId: Long? = 1L
         var stopping = false

@@ -309,7 +309,7 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
         return Ok(());
     }
     let host = Arc::new(host);
-    let first = Binding::open(1, |fd| host.protect(fd, 1))?;
+    let first = host.open_binding(1)?;
     let (binding, bindings) = watch::channel(first.clone());
     let store = DirectoryStateStore::open(home)?;
     let (transport, moon_streams) = rusttier::MoonTcpTransport::new(Underlay(bindings.clone()));
@@ -340,7 +340,7 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
                     }
                     _ = tokio::time::sleep(Duration::from_secs(2)), if retry => {},
                 }
-                match Binding::open(next_id, |fd| host.protect(fd, next_id)) {
+                match host.open_binding(next_id) {
                     Ok(next) => {
                         next_id += 1;
                         let retired_streams = active_streams.retire(&moon_streams);
@@ -660,6 +660,17 @@ fn network_view(
     })
 }
 
+// A retained, authorized TUN can still forward packets after a failed
+// replacement. Report its installed addresses AND the failed update. The UI
+// already displays this error separately from the current interface status.
+fn profile_interface_error(conflict: bool, interface_error: Option<&str>) -> Option<&str> {
+    if conflict {
+        Some("ROUTE_CONFLICT")
+    } else {
+        interface_error
+    }
+}
+
 async fn session_view(
     node: &NodeHandle,
     configs: &BTreeMap<u64, Option<NetworkConfig>>,
@@ -673,13 +684,7 @@ async fn session_view(
         .iter()
         .map(|(&id, config)| {
             let plan = installed.and_then(|installed| installed.0.get(&id));
-            let error = if conflicts.contains(&id) {
-                Some("ROUTE_CONFLICT")
-            } else if plan.is_none() {
-                interface_error
-            } else {
-                None
-            };
+            let error = profile_interface_error(conflicts.contains(&id), interface_error);
             network_view(id, config, plan, error)
         })
         .collect();
@@ -754,6 +759,25 @@ async fn session_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_tunnel_does_not_hide_a_replacement_error() {
+        let old = TunnelPlan {
+            ip: ManagedIpPlan {
+                mtu: 1400,
+                addresses: vec!["10.1.0.2/16".parse().unwrap()],
+                routes: Vec::new(),
+            },
+            dns: None,
+        };
+        let error = profile_interface_error(false, Some("replacement failed"));
+        let status = network_view(1, &None, Some(&old), error);
+        assert_eq!(status["error"], "replacement failed");
+        assert_eq!(status["hasInterface"], true);
+        assert_eq!(status["addresses"], json!(["10.1.0.2/16"]));
+        assert_eq!(profile_interface_error(true, error), Some("ROUTE_CONFLICT"));
+        assert_eq!(profile_interface_error(false, None), None);
+    }
 
     #[test]
     fn identical_policy_selections_keep_distinct_generations() {

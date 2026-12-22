@@ -216,15 +216,22 @@ class RustTierVpnService : VpnService() {
         }
     }
 
-    internal fun socketBound(network: Network?): List<String> {
+    internal fun socketAddresses(network: Network?): List<String> =
+        network?.let(connectivity::getLinkProperties)?.linkAddresses.orEmpty()
+            .mapNotNull { it.address.hostAddress?.substringBefore('%') }
+
+    internal fun socketBound(owner: TunnelHost, network: Network?): Boolean {
+        val previous = underlying
         underlying = network
-        main.post {
-            if (!destroyed && running != null && underlying == network) {
+        val queued = main.post {
+            // The same Network object may be reused after stopping a session.
+            val session = running
+            if (!destroyed && session?.host === owner && !session.stopping && underlying == network) {
                 setUnderlyingNetworks(network?.let { arrayOf(it) })
             }
         }
-        return network?.let(connectivity::getLinkProperties)?.linkAddresses.orEmpty()
-            .mapNotNull { it.address.hostAddress?.substringBefore('%') }
+        if (!queued) underlying = previous
+        return queued
     }
 
     private fun connect(selection: SelectionRequest) {
@@ -294,6 +301,7 @@ class RustTierVpnService : VpnService() {
         if (session.stopping) return
         session.stopping = true
         session.host.revoke()
+        underlying = null
         PeerSpeedTests.clear()
         PeerSpeedCapabilities.reset()
         NativeVpn.stop(session.id)
@@ -320,6 +328,8 @@ class RustTierVpnService : VpnService() {
 
     private fun finished(id: Long, error: String?) {
         val current = running?.takeIf { it.id == id } ?: return
+        current.host.revoke()
+        underlying = null
         running = null
         peerSession = null
         PeerSpeedTests.clear()

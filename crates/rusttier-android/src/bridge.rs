@@ -56,12 +56,62 @@ impl Host {
         result.map_err(io::Error::other)
     }
 
-    pub(super) fn protect(&self, fd: RawFd, binding: i64) -> io::Result<Vec<IpAddr>> {
+    pub(super) fn open_binding(&self, id: i64) -> io::Result<std::sync::Arc<super::wire::Binding>> {
+        // Probe the optional standalone callback before any side effects. A
+        // failed preparation must never fall back to a second, legacy protect.
+        let staged = self.call(|env, service| {
+            let class = env.get_object_class(service)?;
+            match env.get_method_id(&class, "prepareSocket", "(IJ)Ljava/lang/String;") {
+                Ok(_) => {
+                    // An incomplete callback pair cannot be rolled back. Fail
+                    // before protection and leave the current binding intact.
+                    env.get_method_id(&class, "finishSocket", "(JZ)Z")?;
+                    Ok(true)
+                }
+                Err(error) if env.exception_check()? => {
+                    let cause = env.exception_occurred()?;
+                    env.exception_clear()?;
+                    if env.is_instance_of(cause, "java/lang/NoSuchMethodError")? {
+                        Ok(false)
+                    } else {
+                        Err(error)
+                    }
+                }
+                Err(jni::errors::Error::MethodNotFound { .. }) => Ok(false),
+                Err(error) => Err(error),
+            }
+        })?;
+        let method = if staged {
+            "prepareSocket"
+        } else {
+            "protectSocket"
+        };
+        let opened = super::wire::Binding::open(id, |fd| self.protect(fd, id, method));
+        if staged {
+            // The callback is synchronous. No DNS or Moon operation can
+            // observe a prepared network before decoding, bind and registration.
+            let finished = self.call(|env, service| {
+                env.call_method(
+                    service,
+                    "finishSocket",
+                    "(JZ)Z",
+                    &[JValue::Long(id), JValue::Bool(opened.is_ok().into())],
+                )?
+                .z()
+            });
+            if opened.is_ok() && !finished? {
+                return Err(io::Error::other("transport socket generation retired"));
+            }
+        }
+        opened
+    }
+
+    fn protect(&self, fd: RawFd, binding: i64, method: &str) -> io::Result<Vec<IpAddr>> {
         let addresses = self.call(|env, service| {
             let value = env
                 .call_method(
                     service,
-                    "protectSocket",
+                    method,
                     "(IJ)Ljava/lang/String;",
                     &[JValue::Int(fd), JValue::Long(binding)],
                 )?

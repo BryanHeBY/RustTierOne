@@ -7,7 +7,6 @@ import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import androidx.annotation.Keep
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -20,24 +19,31 @@ internal class TunnelHost(
     private val onPeerSpeed: (String) -> Unit,
 ) {
     private val permitted = AtomicBoolean(true)
-    private data class WireBinding(val id: Long, val network: Network?)
-    private val wire = AtomicReference<WireBinding?>()
+    private val wire = WireGeneration<Network?>()
 
     fun revoke() {
         permitted.set(false)
+        wire.revoke()
     }
 
-    fun protectSocket(fd: Int, id: Long): String? {
+    // Legacy JNI callers do not have a separate commit callback.
+    fun protectSocket(fd: Int, id: Long): String? =
+        prepareSocket(fd, id)?.takeIf { finishSocket(id, true) }
+
+    fun prepareSocket(fd: Int, id: Long): String? {
         if (!permitted.get()) return null
         return runCatching {
             if (!service.protect(fd)) return null
             val candidates = service.underlays
             val bound = candidates.firstOrNull { network -> runCatching { bind(fd, network) }.isSuccess }
             if (candidates.isNotEmpty() && bound == null) return null
-            val addresses = JSONArray(service.socketBound(bound)).toString()
-            wire.set(WireBinding(id, bound))
-            addresses
+            val addresses = JSONArray(service.socketAddresses(bound)).toString()
+            addresses.takeIf { permitted.get() && wire.prepare(id, bound) }
         }.getOrNull()
+    }
+
+    fun finishSocket(id: Long, commit: Boolean): Boolean = wire.finish(id, commit) { network ->
+        permitted.get() && service.socketBound(this, network)
     }
 
     private fun bind(fd: Int, network: Network) {
