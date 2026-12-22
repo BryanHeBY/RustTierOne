@@ -474,7 +474,7 @@ fn paces_send_bursts_and_rejects_excessive_options() {
     };
     for ticks in 1..options.duration_ms / TICK.as_millis() as u32 {
         let now = start + TICK * ticks;
-        train.send(options, now, |_| Ok(true)).unwrap();
+        train.send(options, now, None, |_| Ok(true)).unwrap();
         let sent_bytes = u128::from(train.sent) * PAYLOAD_BYTES as u128;
         assert!(
             sent_bytes * SECOND
@@ -483,7 +483,12 @@ fn paces_send_bursts_and_rejects_excessive_options() {
     }
     assert_eq!(
         train
-            .send(options, start + options.duration(), |_| unreachable!())
+            .send(
+                options,
+                start + options.duration(),
+                None,
+                |_| unreachable!()
+            )
             .unwrap(),
         Some(TrainReport {
             sent: 15,
@@ -704,6 +709,160 @@ fn moon_responder_reuses_the_challenged_route_for_every_reply() {
         } else {
             assert!(wire.outgoing.is_empty());
         }
+    }
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn independent_authorized_moon_opens_get_overlapping_response_windows() {
+    use crate::DirectUserMessagePath;
+
+    let start = Instant::now();
+    let mut responder = Engine::default();
+    let mut wire = TestLink::new(CLIENT);
+    let pattern = [0; PAYLOAD_BYTES];
+
+    // A second normal authorized client should get its own challenge while
+    // the first window is still awaiting confirmation. Space the Opens by
+    // the global admission interval to isolate the session limit.
+    for (j, peer, operation, remote) in [
+        (1, CLIENT, Operation::Download, "192.0.2.10:59010"),
+        (2, CLIENT + 1, Operation::Upload, "192.0.2.11:59011"),
+    ] {
+        let path = DirectUserMessagePath {
+            origin: NodeId(peer),
+            socket: 5,
+            remote: remote.parse().unwrap(),
+        };
+        let key = Key {
+            session: j,
+            network: NETWORK,
+        };
+        wire.peer = peer;
+        responder.receive_direct(
+            &mut wire,
+            path,
+            &Message::OpenOperation(operation, options()).encode(key, &pattern),
+            start + ADMISSION_INTERVAL * (j - 1) as u32,
+        );
+        let response = wire
+            .outgoing
+            .pop()
+            .expect("an independent authorized Moon Open must get its own challenge");
+        let (response_key, response) = Message::decode(&response).unwrap();
+        assert_eq!(response_key, key);
+        assert!(matches!(
+            response,
+            Message::ChallengeOperation(kind, proof) if kind == operation && proof != 0
+        ));
+        assert!(matches!(wire.routes.pop(), Some(Route::DirectReply(actual)) if actual == path));
+    }
+}
+
+#[test]
+fn distinct_authorized_peers_do_not_exceed_responder_capacity() {
+    let start = Instant::now();
+    let mut engine = Engine::default();
+    let mut link = TestLink::new(CLIENT);
+    let pattern = [0; PAYLOAD_BYTES];
+    let open = |peer: u64,
+                nonce: u64,
+                offset: u32,
+                auth: bool,
+                engine: &mut Engine,
+                link: &mut TestLink| {
+        link.peer = peer;
+        link.authorized = auth;
+        let frame = Message::OpenOperation(Operation::Ping, options()).encode(
+            Key {
+                session: nonce,
+                network: NETWORK,
+            },
+            &pattern,
+        );
+        engine.receive_from(
+            link,
+            peer,
+            Route::Peer,
+            &frame,
+            start + ADMISSION_INTERVAL * offset,
+        );
+        let accepted = link.outgoing.pop().is_some();
+        link.routes.clear();
+        accepted
+    };
+    assert!(open(CLIENT, 1, 0, true, &mut engine, &mut link));
+    assert!(!open(CLIENT, 2, 1, true, &mut engine, &mut link));
+    assert!(!open(CLIENT + 20, 3, 2, false, &mut engine, &mut link));
+    for index in 1..MAX_RESPONDERS {
+        assert!(open(
+            CLIENT + index as u64,
+            3 + index as u64,
+            2 + index as u32,
+            true,
+            &mut engine,
+            &mut link
+        ));
+    }
+    assert!(!open(
+        CLIENT + MAX_RESPONDERS as u64,
+        100,
+        8,
+        true,
+        &mut engine,
+        &mut link
+    ));
+    assert_eq!(engine.responders.len(), MAX_RESPONDERS);
+}
+
+#[test]
+fn concurrent_responses_share_one_unpaced_tick_budget() {
+    #[derive(Default)]
+    struct RecordingLink(Vec<u64>);
+    impl Link for RecordingLink {
+        fn authorize(&mut self, _: u64, _: u64) -> Result<bool, RuntimeError> {
+            Ok(true)
+        }
+        fn send(&mut self, peer: u64, _: Route, payload: &[u8]) -> Result<bool, RuntimeError> {
+            assert!(matches!(message(payload), Message::Download(_)));
+            self.0.push(peer);
+            Ok(true)
+        }
+    }
+    let start = Instant::now();
+    let mut engine = Engine::default();
+    let mut wire = RecordingLink::default();
+    let opts = PeerSpeedTestOptions {
+        duration_ms: 500,
+        max_bytes_per_second: 0,
+        max_bytes_per_direction: 0,
+    };
+    assert!(opts.is_unpaced());
+    for index in 0..2 {
+        engine.responders.push(
+            Session::new(
+                CLIENT + index,
+                Key {
+                    session: index + 1,
+                    network: NETWORK,
+                },
+                Route::Peer,
+                opts,
+                Stage::SendDownload(SendTrain::new(start)),
+                start,
+            )
+            .unwrap(),
+        );
+    }
+    for first in [CLIENT, CLIENT + 1] {
+        engine.tick(&mut wire, start + TICK);
+        assert_eq!(wire.0.len(), UNPACED_BATCH);
+        assert_eq!(*wire.0.first().unwrap(), first);
+        assert_eq!(
+            wire.0.iter().filter(|&&peer| peer == CLIENT).count(),
+            UNPACED_BATCH / 2
+        );
+        wire.0.clear();
     }
 }
 
@@ -1160,6 +1319,94 @@ fn composed_plan_cancels_between_operations_and_never_downgrades() {
         message(payload),
         Message::OpenOperation(Operation::Ping, _) | Message::Cancel
     )));
+}
+
+#[test]
+fn immediate_local_measurement_uses_fresh_session_without_bypassing_admission() {
+    let (mut client, mut server) = (Engine::default(), Engine::default());
+    let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
+    let start = Instant::now();
+    let (reply, mut first) = tokio::sync::oneshot::channel();
+    client.measure(
+        &mut cw,
+        SERVER,
+        NETWORK,
+        (options(), PeerMeasurementMode::Upload),
+        (reply, PeerMeasurementObserver::default()),
+        start,
+    );
+    let (first_key, _) = Message::decode(&cw.outgoing[0]).unwrap();
+    let finish = (1..400)
+        .find_map(|tick| {
+            let now = start + TICK * tick;
+            step(now, &mut client, &mut cw, &mut server, &mut sw);
+            first.try_recv().ok().map(|result| {
+                result.expect("first upload must be confirmed");
+                now
+            })
+        })
+        .expect("first measurement did not complete");
+    assert!(!client.active());
+    assert!(!client.available(finish));
+    cw.outgoing.clear();
+
+    cw.authorized = false;
+    let (reply, mut denied) = tokio::sync::oneshot::channel();
+    client.measure(
+        &mut cw,
+        SERVER,
+        NETWORK,
+        (options(), PeerMeasurementMode::Ping),
+        (reply, PeerMeasurementObserver::default()),
+        finish,
+    );
+    assert!(
+        matches!(denied.try_recv(), Ok(Err(PeerSpeedTestError::Unauthorized))),
+        "idle local cooldown should not mask authorization"
+    );
+    assert!(cw.outgoing.is_empty());
+    cw.authorized = true;
+
+    let (reply, mut second) = tokio::sync::oneshot::channel();
+    client.measure(
+        &mut cw,
+        SERVER,
+        NETWORK,
+        (options(), PeerMeasurementMode::Ping),
+        (reply, PeerMeasurementObserver::default()),
+        finish,
+    );
+    assert!(
+        client.active(),
+        "idle local cooldown blocked new measurement"
+    );
+    let (second_key, _) = Message::decode(&cw.outgoing[0]).unwrap();
+    assert_ne!(first_key, second_key);
+    let (reply, mut busy) = tokio::sync::oneshot::channel();
+    client.measure(
+        &mut cw,
+        SERVER,
+        NETWORK,
+        (options(), PeerMeasurementMode::Ping),
+        (reply, PeerMeasurementObserver::default()),
+        finish,
+    );
+    assert!(matches!(busy.try_recv(), Ok(Err(PeerSpeedTestError::Busy))));
+
+    for tick in 1..800 {
+        step(
+            finish + TICK * tick,
+            &mut client,
+            &mut cw,
+            &mut server,
+            &mut sw,
+        );
+        if let Ok(result) = second.try_recv() {
+            result.expect("fresh measurement retries until the responder is ready");
+            return;
+        }
+    }
+    panic!("second measurement did not complete");
 }
 
 #[test]
@@ -1667,6 +1914,64 @@ fn confirmed_download_survives_later_upload_timeout_or_authorization_loss() {
         assert!(confirmed.download.unwrap().bytes_received > 0);
         assert!(confirmed.upload.is_none());
     }
+}
+
+#[test]
+fn confirmed_download_survives_a_later_unconfirmed_upload_open() {
+    let (mut client, mut server) = (Engine::default(), Engine::default());
+    let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
+    let (reply, mut result) = tokio::sync::oneshot::channel();
+    let (confirmed, snapshot) = tokio::sync::watch::channel(None);
+    let start = Instant::now();
+    client.measure(
+        &mut cw,
+        SERVER,
+        NETWORK,
+        (options(), PeerMeasurementMode::Both),
+        (
+            reply,
+            PeerMeasurementObserver {
+                progress: None,
+                confirmed: Some(confirmed),
+            },
+        ),
+        start,
+    );
+    assert!(snapshot.borrow().is_none());
+    let mut withheld = 0;
+    for tick in 1..1600 {
+        let now = start + TICK * tick;
+        for payload in std::mem::take(&mut cw.outgoing) {
+            match message(&payload) {
+                Message::OpenOperation(Operation::Upload, _) => {
+                    let saved = snapshot.borrow().unwrap();
+                    assert_eq!((saved.peer_id, saved.network_id), (SERVER, NETWORK));
+                    assert!(saved.download.unwrap().bytes_received > 0);
+                    assert!(saved.upload.is_none());
+                    withheld += 1;
+                }
+                Message::Upload(_) => panic!("unconfirmed upload must not start a data train"),
+                _ => server.receive_from(&mut sw, CLIENT, Route::Peer, &payload, now),
+            }
+        }
+        for payload in std::mem::take(&mut sw.outgoing) {
+            client.receive_from(&mut cw, SERVER, Route::Peer, &payload, now);
+        }
+        client.tick(&mut cw, now);
+        server.tick(&mut sw, now);
+        if !client.active() {
+            break;
+        }
+    }
+    assert!(withheld > 0);
+    assert!(matches!(
+        result.try_recv().unwrap(),
+        Err(PeerSpeedTestError::MeasurementUnconfirmed)
+    ));
+    let saved = snapshot.borrow().unwrap();
+    assert_eq!((saved.peer_id, saved.network_id), (SERVER, NETWORK));
+    assert!(saved.download.unwrap().bytes_received > 0);
+    assert!(saved.upload.is_none());
 }
 
 #[test]

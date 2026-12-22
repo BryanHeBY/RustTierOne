@@ -9,7 +9,7 @@ use super::{PAYLOAD_BYTES, PeerSpeedTestOptions, TICK, TrainReport};
 const SETTLE: Duration = Duration::from_millis(150);
 const CLOCK_ROUNDING: Duration = Duration::from_micros(1);
 pub(super) const SECOND: u128 = 1_000_000_000;
-const UNPACED_BATCH: usize = 128;
+pub(super) const UNPACED_BATCH: usize = 128;
 const REORDER_WINDOW: u32 = 1 << 16;
 
 pub(super) struct SendTrain {
@@ -37,6 +37,7 @@ impl SendTrain {
         &mut self,
         options: PeerSpeedTestOptions,
         now: Instant,
+        quantum: Option<usize>,
         mut send: impl FnMut(u32) -> Result<bool, RuntimeError>,
     ) -> Result<Option<TrainReport>, RuntimeError> {
         let deadline = self.started + options.duration();
@@ -53,7 +54,7 @@ impl SendTrain {
                 return Ok(Some(self.report()));
             }
             self.blocked = false;
-            for _ in 0..UNPACED_BATCH {
+            for _ in 0..quantum.unwrap_or(UNPACED_BATCH) {
                 if !send(self.sent)? {
                     self.blocked = true;
                     break;
@@ -75,7 +76,9 @@ impl SendTrain {
         let burst = rate * TICK.as_nanos() + packet_cost;
         self.credited = now;
         self.credit = (self.credit + elapsed * rate).min(burst);
-        while self.credit >= packet_cost && self.sent < options.packet_limit() {
+        let mut remaining = quantum.unwrap_or(usize::MAX);
+        while remaining > 0 && self.credit >= packet_cost && self.sent < options.packet_limit() {
+            remaining -= 1;
             if !send(self.sent)? {
                 // A full egress queue cannot count as accepted payload or accumulate a burst.
                 self.credit %= packet_cost;
@@ -251,7 +254,7 @@ mod tests {
         let mut receiver = ReceiveTrain::new(options, start);
         let mut attempts = 0;
         sender
-            .send(options, start + Duration::from_millis(1), |_| {
+            .send(options, start + Duration::from_millis(1), None, |_| {
                 attempts += 1;
                 Ok(false)
             })
@@ -261,7 +264,7 @@ mod tests {
         assert!(!sender.retry_delay().is_zero());
         for i in 1..100 {
             let done = sender
-                .send(options, start + TICK * i, |sequence| {
+                .send(options, start + TICK * i, None, |sequence| {
                     receiver.receive(sequence);
                     receiver.receive(sequence);
                     Ok(true)
@@ -272,7 +275,7 @@ mod tests {
         assert!(sender.retry_delay().is_zero());
         let end = start + Duration::from_secs(1);
         let report = sender
-            .send(options, end, |_| panic!("must stop at the deadline"))
+            .send(options, end, None, |_| panic!("must stop at the deadline"))
             .unwrap()
             .unwrap();
         assert!(usize::try_from(report.sent).unwrap() * PAYLOAD_BYTES > 8 * 1024 * 1024);
@@ -294,7 +297,7 @@ mod tests {
         let mut attempts = 0;
         for i in 1..=16 {
             sender
-                .send(options, start + Duration::from_millis(i * 7), |seq| {
+                .send(options, start + Duration::from_millis(i * 7), None, |seq| {
                     attempts += 1;
                     if seq >= ACCEPTED {
                         return Ok(false);
@@ -336,7 +339,9 @@ mod tests {
 
         let end = start + options.duration();
         let report = sender
-            .send(options, end + TICK, |_| panic!("must stop at the deadline"))
+            .send(options, end + TICK, None, |_| {
+                panic!("must stop at the deadline")
+            })
             .unwrap()
             .unwrap();
         assert_eq!(report.duration(), options.duration());
@@ -360,9 +365,12 @@ mod tests {
         let options = PeerSpeedTestOptions::unpaced(2_000);
         let start = Instant::now();
         let mut sender = SendTrain::new(start);
-        assert_eq!(sender.send(options, start, |_| Ok(false)).unwrap(), None);
+        assert_eq!(
+            sender.send(options, start, None, |_| Ok(false)).unwrap(),
+            None
+        );
         let report = sender
-            .send(options, start + options.duration(), |_| {
+            .send(options, start + options.duration(), None, |_| {
                 panic!("must stop at the deadline")
             })
             .unwrap()

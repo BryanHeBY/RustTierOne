@@ -11,6 +11,12 @@ use tokio::sync::oneshot;
 use crate::RuntimeError;
 
 pub(crate) use engine::Engine;
+#[cfg(all(test, feature = "moon-endpoints"))]
+pub(crate) use engine::opening_attempt::Attempt as OpeningAttempt;
+#[cfg(all(test, target_os = "linux", feature = "moon-endpoints", feature = "speed-diagnostics"))]
+pub(crate) use engine::opening_attempt::Terminal as OpeningTerminal;
+#[cfg(all(target_os = "android", feature = "speed-diagnostics"))]
+pub use engine::{AndroidSequenceCapture, arm_android_sequence};
 pub(crate) use protocol::{MAX_MESSAGE, TYPE_ID};
 
 pub(crate) type PeerReply = oneshot::Sender<Result<PeerSpeedTestResult, PeerSpeedTestError>>;

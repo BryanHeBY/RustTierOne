@@ -1,6 +1,6 @@
 //! Run a one-shot Moon probe on a host-selected UDP address or TCP stream.
 
-use std::{error::Error, fmt, io, net::SocketAddr};
+use std::{error::Error, fmt, future::Future, io, net::SocketAddr};
 
 use tokio::net::TcpStream;
 
@@ -58,10 +58,11 @@ impl MoonTcpStreams {
         address: SocketAddr,
         tcp: Option<TcpStream>,
     ) -> Result<u64, MoonDiagnosticError> {
-        let (path, _stream) = self
-            .attach_diagnostic_path(world, root, address, tcp)
-            .await?;
-        node.probe_moon_path(path).await
+        self.attach_diagnostic_path(world, root, address, tcp)
+            .await?
+            .run(|path| node.probe_moon_path(path))
+            .await
+            .ok_or(MoonDiagnosticError::Unavailable)?
     }
 
     /// Measure throughput on an exact UDP endpoint or a host-connected Moon TCP stream.
@@ -92,12 +93,14 @@ impl MoonTcpStreams {
         progress: Option<tokio::sync::mpsc::Sender<crate::PeerSpeedTestProgress>>,
     ) -> Result<crate::MoonSpeedTestResult, crate::PeerSpeedTestError> {
         let options = options.validate()?;
-        let (path, _stream) = self
-            .attach_diagnostic_path(target.world, target.root, target.address, tcp)
+        self.attach_diagnostic_path(target.world, target.root, target.address, tcp)
             .await
-            .map_err(RuntimeError::Io)?;
-        node.moon_speed_test_with_progress(path, target.network_id, options, progress)
+            .map_err(RuntimeError::Io)?
+            .run(|path| {
+                node.moon_speed_test_with_progress(path, target.network_id, options, progress)
+            })
             .await
+            .ok_or(crate::PeerSpeedTestError::Unavailable)?
     }
 
     /// Measure on the exact physical route; one attached stream is held for the entire suite.
@@ -137,12 +140,20 @@ impl MoonTcpStreams {
         observer: crate::PeerMeasurementObserver,
     ) -> Result<crate::MoonMeasurementResult, crate::PeerSpeedTestError> {
         let options = options.validate_measurement()?;
-        let (path, _stream) = self
-            .attach_diagnostic_path(target.world, target.root, target.address, tcp)
+        self.attach_diagnostic_path(target.world, target.root, target.address, tcp)
             .await
-            .map_err(RuntimeError::Io)?;
-        node.moon_measurement_with_observer(path, target.network_id, options, mode, observer)
+            .map_err(RuntimeError::Io)?
+            .run(|path| {
+                node.moon_measurement_with_observer(
+                    path,
+                    target.network_id,
+                    options,
+                    mode,
+                    observer,
+                )
+            })
             .await
+            .ok_or(crate::PeerSpeedTestError::Unavailable)?
     }
 
     async fn attach_diagnostic_path(
@@ -151,21 +162,28 @@ impl MoonTcpStreams {
         root: u64,
         address: SocketAddr,
         tcp: Option<TcpStream>,
-    ) -> io::Result<(ResolvedMoonEndpoint, Option<ProbeStream<'_>>)> {
-        let path = if let Some(tcp) = tcp {
-            let remote = tcp.peer_addr()?;
-            if !same_moon_address(remote, address) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "connected TCP peer differs from the requested Moon endpoint",
-                ));
-            }
-            self.connect(tcp, world, root).await?
-        } else {
-            ResolvedMoonEndpoint::udp(world, root, address)
+    ) -> io::Result<DiagnosticPath<'_>> {
+        let Some(tcp) = tcp else {
+            return Ok(DiagnosticPath::Udp(ResolvedMoonEndpoint::udp(
+                world, root, address,
+            )));
         };
-        let stream = path.stream_socket().map(|id| ProbeStream(self, id));
-        Ok((path, stream))
+        let remote = tcp.peer_addr()?;
+        if !same_moon_address(remote, address) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "connected TCP peer differs from the requested Moon endpoint",
+            ));
+        }
+        let path = self.connect(tcp, world, root).await?;
+        let socket = path
+            .stream_socket()
+            .expect("connected diagnostic path is a TCP stream");
+        Ok(DiagnosticPath::Tcp(TemporaryTcpPath {
+            exact: path,
+            socket,
+            streams: self,
+        }))
     }
 }
 
@@ -204,10 +222,47 @@ fn scope(address: SocketAddr) -> u32 {
     }
 }
 
-struct ProbeStream<'a>(&'a MoonTcpStreams, i64);
+enum DiagnosticPath<'a> {
+    Udp(ResolvedMoonEndpoint),
+    Tcp(TemporaryTcpPath<'a>),
+}
 
-impl Drop for ProbeStream<'_> {
-    fn drop(&mut self) {
-        self.0.close(self.1);
+impl DiagnosticPath<'_> {
+    async fn run<T, F>(self, operation: impl FnOnce(ResolvedMoonEndpoint) -> F) -> Option<T>
+    where
+        F: Future<Output = T>,
+    {
+        let exact = match &self {
+            Self::Udp(exact) => *exact,
+            Self::Tcp(tcp) => {
+                // This is only a pre-dispatch check; a later detach still
+                // belongs to the same socket, and cannot authorize replay.
+                if !tcp.streams.is_connected(tcp.socket) {
+                    return None;
+                }
+                tcp.exact
+            }
+        };
+        let result = operation(exact).await;
+        // Own the temporary socket until completion or cancellation of the
+        // workload. The persistent supervisor does not participate here.
+        drop(self);
+        Some(result)
     }
 }
+
+struct TemporaryTcpPath<'a> {
+    exact: ResolvedMoonEndpoint,
+    socket: i64,
+    streams: &'a MoonTcpStreams,
+}
+
+impl Drop for TemporaryTcpPath<'_> {
+    fn drop(&mut self) {
+        self.streams.close(self.socket);
+    }
+}
+
+#[cfg(test)]
+#[path = "moon_diagnostic_tests.rs"]
+mod tests;

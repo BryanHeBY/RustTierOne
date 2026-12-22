@@ -25,6 +25,7 @@ peer-display-names = ["rusttier/peer-display-names", "rusttier-cli/peer-display-
 peer-network-ips = ["rusttier-cli/peer-network-ips"]
 network-probe = ["rusttier-cli/network-probe"]
 peer-speed-test = ["rusttier/peer-speed-test", "rusttier-cli/peer-speed-test"]
+speed-diagnostics = ["peer-speed-test", "rusttier/speed-diagnostics"]
 linux-split-dns = ["dep:zbus"]
 trace = ["rusttier/trace"]
 

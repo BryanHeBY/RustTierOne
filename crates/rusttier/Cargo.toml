@@ -12,6 +12,7 @@ default = ["moon-endpoints", "peer-display-names", "peer-speed-test"]
 moon-endpoints = ["tokio/io-util"]
 peer-display-names = []
 peer-speed-test = ["dep:getrandom"]
+speed-diagnostics = ["peer-speed-test"]
 trace = ["rusttier-sys/trace"]
 
 [dependencies]

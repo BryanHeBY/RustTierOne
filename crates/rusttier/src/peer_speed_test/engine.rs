@@ -1,6 +1,12 @@
 //! Pace two one-way transfers and admit only controller-authorized peers.
 
+#[cfg(all(test, feature = "moon-endpoints"))]
+pub(crate) mod opening_attempt;
 mod route;
+#[cfg(feature = "speed-diagnostics")]
+mod sequence;
+#[cfg(all(target_os = "android", feature = "speed-diagnostics"))]
+pub use sequence::{AndroidSequenceCapture, arm_android_sequence};
 mod support;
 mod train;
 
@@ -20,7 +26,7 @@ use super::{
 };
 
 use route::Route;
-use train::{ReceiveTrain, SendTrain};
+use train::{ReceiveTrain, SendTrain, UNPACED_BATCH};
 
 const HANDSHAKE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_millis(200);
@@ -32,6 +38,11 @@ const OPERATION_OPEN_TIMEOUT: Duration =
     HANDSHAKE.saturating_add(HANDSHAKE).saturating_add(COOLDOWN);
 const CHECK_AUTHORIZATION: Duration = Duration::from_millis(100);
 const ADMISSION_INTERVAL: Duration = Duration::from_millis(40);
+// One independently authenticated operation per remote peer. A legacy session
+// still runs exclusively so its previous scheduling and cooldown are preserved.
+const MAX_RESPONDERS: usize = 4;
+// A one-second cooldown with one admission per 40 ms plus the active slots.
+const MAX_RESPONDER_COOLDOWNS: usize = 32;
 const TICK: Duration = Duration::from_millis(10);
 const FIRST_LATENCY_SAMPLE: Duration = Duration::from_millis(250);
 const LATENCY_INTERVAL: Duration = Duration::from_secs(1);
@@ -71,7 +82,7 @@ impl<S: StateStore> Link for Node<S> {
     }
 
     fn send(&mut self, peer: u64, route: Route, payload: &[u8]) -> Result<bool, RuntimeError> {
-        match route {
+        let result = match route {
             Route::Peer => self
                 .send_user_message(peer, TYPE_ID, payload)
                 .map(|()| true),
@@ -82,7 +93,17 @@ impl<S: StateStore> Link for Node<S> {
             #[cfg(feature = "moon-endpoints")]
             Route::DirectReply(path) => self.reply_moon_speed_message(path, payload),
         }
-        .map_err(Into::into)
+        .map_err(Into::into);
+        #[cfg(feature = "speed-diagnostics")]
+        sequence::submitted(
+            payload,
+            match &result {
+                Ok(true) => "admitted",
+                Ok(false) => "blocked",
+                Err(_) => "error",
+            },
+        );
+        result
     }
 }
 
@@ -126,6 +147,9 @@ pub(crate) struct Engine {
     session: Option<Session>,
     cooldown: Option<Instant>,
     next_admission: Option<Instant>,
+    responders: Vec<Session>,
+    responder_cooldowns: Vec<(u64, Instant)>,
+    responders_first: bool,
     support: support::Checks,
 }
 
@@ -142,26 +166,25 @@ impl Engine {
             session: None,
             cooldown: None,
             next_admission: None,
+            responders: Vec::new(),
+            responder_cooldowns: Vec::new(),
+            responders_first: false,
             support: support::Checks::default(),
         }
     }
 
     #[cfg(test)]
     fn active(&self) -> bool {
-        self.session.is_some()
+        self.session.is_some() || !self.responders.is_empty()
     }
 
     pub(crate) fn delay(&self, now: Instant) -> Option<Duration> {
-        if let Some(session) = self.session.as_ref() {
-            if session.options.is_unpaced()
-                && let Stage::SendUpload(train) | Stage::SendDownload(train) = &session.stage
-            {
-                return Some(train.retry_delay());
-            }
-            Some(TICK)
-        } else {
-            self.support.delay(now)
-        }
+        self.session
+            .iter()
+            .chain(&self.responders)
+            .map(Session::delay)
+            .chain(self.support.delay(now))
+            .min()
     }
 
     pub(crate) fn check_support(
@@ -177,16 +200,17 @@ impl Engine {
 
     pub(crate) fn set_respondent(&mut self, link: &mut impl Link, enabled: bool, now: Instant) {
         self.respondent = enabled;
-        if !enabled
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.reply.is_none())
-        {
-            if let Some(session) = self.session.take() {
+        if !enabled {
+            while let Some(session) = self.responders.pop() {
                 session.cancel(link);
+                self.remember_responder_cooldown(session.peer, now);
             }
-            self.cooldown = Some(now + COOLDOWN);
+            if self.session.as_ref().is_some_and(Session::is_responder)
+                && let Some(session) = self.session.take()
+            {
+                session.cancel(link);
+                self.cooldown = Some(now + COOLDOWN);
+            }
         }
     }
 
@@ -254,6 +278,8 @@ impl Engine {
             options,
             mode,
             (Reply::Measurement(reply), observer),
+            #[cfg(all(test, feature = "moon-endpoints"))]
+            None,
             now,
         );
     }
@@ -268,6 +294,30 @@ impl Engine {
         (reply, observer): (super::MoonMeasurementReply, PeerMeasurementObserver),
         now: Instant,
     ) {
+        self.measure_moon_inner(
+            link,
+            endpoint,
+            network,
+            (options, mode),
+            (reply, observer),
+            #[cfg(all(test, feature = "moon-endpoints"))]
+            None,
+            now,
+        );
+    }
+
+    #[cfg(feature = "moon-endpoints")]
+    #[allow(clippy::too_many_arguments)] // The extra argument is test-only.
+    pub(crate) fn measure_moon_inner(
+        &mut self,
+        link: &mut impl Link,
+        endpoint: crate::ResolvedMoonEndpoint,
+        network: u64,
+        (options, mode): (PeerSpeedTestOptions, PeerMeasurementMode),
+        (reply, observer): (super::MoonMeasurementReply, PeerMeasurementObserver),
+        #[cfg(all(test, feature = "moon-endpoints"))] attempt: Option<opening_attempt::Attempt>,
+        now: Instant,
+    ) {
         self.begin_measurement(
             link,
             Target {
@@ -278,10 +328,13 @@ impl Engine {
             options,
             mode,
             (Reply::MoonMeasurement(reply), observer),
+            #[cfg(all(test, feature = "moon-endpoints"))]
+            attempt,
             now,
         );
     }
 
+    #[allow(clippy::too_many_arguments)] // The extra argument is test-only.
     fn begin_measurement(
         &mut self,
         link: &mut impl Link,
@@ -293,6 +346,7 @@ impl Engine {
         options: PeerSpeedTestOptions,
         mode: PeerMeasurementMode,
         (reply, observer): (Reply, PeerMeasurementObserver),
+        #[cfg(all(test, feature = "moon-endpoints"))] attempt: Option<opening_attempt::Attempt>,
         now: Instant,
     ) {
         if reply.is_closed() {
@@ -303,7 +357,10 @@ impl Engine {
             if peer == 0 || peer >> 40 != 0 || network == 0 {
                 return Err(PeerSpeedTestError::InvalidOptions);
             }
-            if !self.available(now) {
+            // A finished local request holds no resources. The responder
+            // still enforces its cooldown; this fresh Open is retried within
+            // its normal bounded deadline until the peer can accept it.
+            if self.session.is_some() {
                 return Err(PeerSpeedTestError::Busy);
             }
             if !link.authorize(peer, network)? {
@@ -337,6 +394,10 @@ impl Engine {
                 });
                 session.reply = Some(reply);
                 session.progress = observer.progress.map(ProgressTap::new);
+                #[cfg(all(test, feature = "moon-endpoints"))]
+                {
+                    session.opening_attempt = attempt.map(|attempt| attempt.bind(&session));
+                }
                 self.session = Some(session);
             }
             Err(error) => reply.fail(error),
@@ -453,18 +514,23 @@ impl Engine {
             }
             _ => {}
         }
-        if let Some(session) = self.session.as_mut() {
-            if session.key == key && session.peer == peer && session.route.accepts(source) {
-                #[cfg(feature = "moon-endpoints")]
-                if matches!(session.stage, Stage::Opening) && session.accepts_challenge(message) {
-                    session.route.bind(source);
-                }
-                let outcome = session.receive(link, message, now);
-                if matches!(&outcome, Err(error) if !matches!(error, PeerSpeedTestError::Cancelled))
-                {
-                    session.cancel(link);
-                }
+        if let Some(session) = self.session.as_mut()
+            && session.matches_identity(peer, key)
+        {
+            if let Some(outcome) = session.receive_on(link, source, message, bytes, now) {
                 self.finish(outcome, now);
+            }
+            return;
+        }
+        if let Some(index) = self
+            .responders
+            .iter()
+            .position(|session| session.matches_identity(peer, key))
+        {
+            if let Some(outcome) =
+                self.responders[index].receive_on(link, source, message, bytes, now)
+            {
+                self.finish_responder(index, outcome, now);
             }
             return;
         }
@@ -474,16 +540,38 @@ impl Engine {
             Message::OpenOperation(operation, options) => (options, false, Some(operation)),
             _ => return,
         };
-        if !self.respondent
-            || !self.available(now)
-            || self.next_admission.is_some_and(|next| now < next)
-        {
+        self.responder_cooldowns.retain(|&(_, expiry)| now < expiry);
+        let admitted = if operation.is_some() {
+            self.session
+                .as_ref()
+                .is_none_or(|session| !session.is_responder() && session.operation.is_some())
+                && self.responders.len() < MAX_RESPONDERS
+                && self.responder_cooldowns.len() < MAX_RESPONDER_COOLDOWNS
+                && !self.responders.iter().any(|session| session.peer == peer)
+                && !self
+                    .responder_cooldowns
+                    .iter()
+                    .any(|&(known, _)| known == peer)
+        } else {
+            self.available(now)
+        };
+        if !self.respondent || !admitted || self.next_admission.is_some_and(|next| now < next) {
             return;
         }
         self.next_admission = Some(now + ADMISSION_INTERVAL);
         if !link.authorize(peer, key.network).unwrap_or(false) {
+            #[cfg(feature = "speed-diagnostics")]
+            sequence::event(
+                key.session,
+                "rx",
+                "admission",
+                bytes,
+                "authorization-denied",
+            );
             return;
         }
+        #[cfg(feature = "speed-diagnostics")]
+        sequence::event(key.session, "rx", "admission", bytes, "authorized-open");
         let Ok(proof) = nonce() else {
             return;
         };
@@ -493,24 +581,76 @@ impl Engine {
             session.reversed = reversed;
             session.operation = operation;
             if matches!(session.send(link, session.challenge(proof)), Ok(true)) {
-                self.session = Some(session);
+                if operation.is_some() {
+                    self.responders.push(session);
+                } else {
+                    self.session = Some(session);
+                }
             }
         }
     }
 
     pub(crate) fn tick(&mut self, link: &mut impl Link, now: Instant) {
         self.support.tick(link, now);
-        if let Some(session) = self.session.as_mut() {
-            let outcome = session.tick(link, now);
-            if outcome.is_err() || matches!(outcome, Ok(Outcome::Dropped)) {
-                session.cancel(link);
+        let senders = self
+            .session
+            .iter()
+            .chain(&self.responders)
+            .filter(|session| session.sends_bulk())
+            .count();
+        let quantum = (senders > 1).then(|| (UNPACED_BATCH / senders).max(1));
+        if !self.responders_first {
+            self.tick_primary(link, now, quantum);
+        }
+        let mut index = 0;
+        while index < self.responders.len() {
+            let outcome = self.responders[index].poll(link, now, quantum);
+            if matches!(outcome, Ok(Outcome::Active)) {
+                index += 1;
+            } else {
+                self.finish_responder(index, outcome, now);
             }
+        }
+        if self.responders_first {
+            self.tick_primary(link, now, quantum);
+        }
+        if self.responders.len() > 1 {
+            self.responders.rotate_left(1);
+        }
+        self.responders_first = !self.responders_first;
+    }
+
+    fn tick_primary(&mut self, link: &mut impl Link, now: Instant, quantum: Option<usize>) {
+        if let Some(session) = self.session.as_mut() {
+            let outcome = session.poll(link, now, quantum);
             self.finish(outcome, now);
         }
     }
 
     fn available(&self, now: Instant) -> bool {
-        self.session.is_none() && self.cooldown.is_none_or(|expiry| now >= expiry)
+        self.session.is_none()
+            && self.responders.is_empty()
+            && self.cooldown.is_none_or(|expiry| now >= expiry)
+    }
+
+    fn remember_responder_cooldown(&mut self, peer: u64, now: Instant) {
+        self.responder_cooldowns.retain(|&(_, expiry)| now < expiry);
+        self.responder_cooldowns.push((peer, now + COOLDOWN));
+    }
+
+    fn finish_responder(
+        &mut self,
+        index: usize,
+        outcome: Result<Outcome, PeerSpeedTestError>,
+        now: Instant,
+    ) {
+        if matches!(outcome, Ok(Outcome::Active)) {
+            return;
+        }
+        let session = self.responders.remove(index);
+        #[cfg(feature = "speed-diagnostics")]
+        session.record_end(&outcome);
+        self.remember_responder_cooldown(session.peer, now);
     }
 
     fn finish(&mut self, outcome: Result<Outcome, PeerSpeedTestError>, now: Instant) {
@@ -521,6 +661,17 @@ impl Engine {
         let Some(session) = self.session.take() else {
             return;
         };
+        #[cfg(all(test, feature = "moon-endpoints"))]
+        let mut session = session;
+        #[cfg(all(test, feature = "moon-endpoints"))]
+        let observed = session
+            .opening_attempt
+            .take()
+            .map(|attempt| attempt.classify(&session, &outcome));
+        #[cfg(all(test, feature = "moon-endpoints"))]
+        let mut delivered = false;
+        #[cfg(feature = "speed-diagnostics")]
+        session.record_end(&outcome);
         if let Some(reply) = session.reply {
             match outcome {
                 Ok(Outcome::Completed(result)) => match reply {
@@ -566,10 +717,22 @@ impl Engine {
                     _ => reply.fail(PeerSpeedTestError::Unavailable),
                 },
                 Err(error) => {
+                    #[cfg(all(test, feature = "moon-endpoints"))]
+                    match reply {
+                        Reply::MoonMeasurement(reply) => {
+                            delivered = reply.send(Err(error)).is_ok();
+                        }
+                        reply => reply.fail(error),
+                    }
+                    #[cfg(not(all(test, feature = "moon-endpoints")))]
                     reply.fail(error);
                 }
                 _ => {}
             }
+        }
+        #[cfg(all(test, feature = "moon-endpoints"))]
+        if let Some(observed) = observed {
+            observed.report(delivered);
         }
     }
 }
@@ -608,6 +771,30 @@ enum Stage {
         pending: PendingCompletion,
         retry_at: Instant,
     },
+}
+
+#[cfg(feature = "speed-diagnostics")]
+impl Stage {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Opening => "opening",
+            Self::Unconfirmed(_) => "unconfirmed",
+            Self::Confirming => "confirming",
+            Self::SendUpload(_) => "send-upload",
+            Self::ReceiveUpload(_) => "receive-upload",
+            Self::WaitUploadReport(_) => "wait-upload-report",
+            Self::WaitDownloadStart => "wait-download-start",
+            Self::SendDownload(_) => "send-download",
+            Self::ReceiveDownload(_) => "receive-download",
+            Self::WaitComplete => "wait-complete",
+            Self::Preparing(_) => "preparing",
+            Self::WaitPingComplete => "wait-ping-complete",
+            Self::WaitUploadStart => "wait-upload-start",
+            Self::AwaitUploadReady => "await-upload-ready",
+            Self::WaitReverseComplete => "wait-reverse-complete",
+            Self::SendComplete { .. } => "send-complete",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -812,6 +999,8 @@ struct Session {
     legacy_opened: Option<Instant>,
     progress: Option<ProgressTap>,
     last_latency_reply: Option<Instant>,
+    #[cfg(all(test, feature = "moon-endpoints"))]
+    opening_attempt: Option<opening_attempt::Attempt>,
 }
 
 impl Session {
@@ -848,7 +1037,98 @@ impl Session {
             legacy_opened: None,
             progress: None,
             last_latency_reply: None,
+            #[cfg(all(test, feature = "moon-endpoints"))]
+            opening_attempt: None,
         })
+    }
+
+    fn matches_identity(&self, peer: u64, key: Key) -> bool {
+        self.peer == peer && self.key == key
+    }
+
+    fn is_responder(&self) -> bool {
+        self.reply.is_none()
+    }
+
+    fn sends_bulk(&self) -> bool {
+        matches!(self.stage, Stage::SendUpload(_) | Stage::SendDownload(_))
+    }
+
+    fn delay(&self) -> Duration {
+        if self.options.is_unpaced()
+            && let Stage::SendUpload(train) | Stage::SendDownload(train) = &self.stage
+        {
+            return train.retry_delay();
+        }
+        TICK
+    }
+
+    fn receive_on(
+        &mut self,
+        link: &mut impl Link,
+        source: Route,
+        message: Message,
+        _bytes: &[u8],
+        now: Instant,
+    ) -> Option<Result<Outcome, PeerSpeedTestError>> {
+        let matches_path = self.route.accepts(source);
+        #[cfg(feature = "speed-diagnostics")]
+        sequence::event(
+            self.key.session,
+            "rx",
+            self.stage.label(),
+            _bytes,
+            if matches_path {
+                "matched"
+            } else {
+                "wrong-path"
+            },
+        );
+        if !matches_path {
+            return None;
+        }
+        #[cfg(feature = "moon-endpoints")]
+        if matches!(self.stage, Stage::Opening) && self.accepts_challenge(message) {
+            self.route.bind(source);
+        }
+        let outcome = self.receive(link, message, now);
+        if matches!(&outcome, Err(error) if !matches!(error, PeerSpeedTestError::Cancelled)) {
+            self.cancel(link);
+        }
+        Some(outcome)
+    }
+
+    fn poll(
+        &mut self,
+        link: &mut impl Link,
+        now: Instant,
+        quantum: Option<usize>,
+    ) -> Result<Outcome, PeerSpeedTestError> {
+        let outcome = self.tick(link, now, quantum);
+        if outcome.is_err() || matches!(outcome, Ok(Outcome::Dropped)) {
+            self.cancel(link);
+        }
+        outcome
+    }
+
+    #[cfg(feature = "speed-diagnostics")]
+    fn record_end(&self, outcome: &Result<Outcome, PeerSpeedTestError>) {
+        sequence::event(
+            self.key.session,
+            "end",
+            self.stage.label(),
+            &[],
+            match outcome {
+                Ok(Outcome::Measured(_) | Outcome::Completed(_)) => "complete",
+                Ok(Outcome::RemoteCompleted) => "remote-complete",
+                Ok(Outcome::Dropped) => "dropped",
+                Ok(Outcome::Active) => "active",
+                Err(PeerSpeedTestError::Timeout) => "timeout",
+                Err(PeerSpeedTestError::MeasurementUnconfirmed) => "unconfirmed",
+                Err(PeerSpeedTestError::Cancelled) => "cancelled",
+                Err(_) => "error",
+            },
+        );
     }
 
     fn accepts_challenge(&self, message: Message) -> bool {
@@ -898,6 +1178,18 @@ impl Session {
                 progress.sample(phase, 0, self.rtt, now);
             }
         }
+        #[cfg(feature = "speed-diagnostics")]
+        sequence::event(
+            self.key.session,
+            "stage",
+            self.stage.label(),
+            &[],
+            stage.label(),
+        );
+        #[cfg(all(test, feature = "moon-endpoints"))]
+        if let Some(attempt) = &mut self.opening_attempt {
+            attempt.enter(&stage);
+        }
         self.stage = stage;
         self.retry = retry.map(|message| (message, now));
         self.expiry = now + timeout;
@@ -924,6 +1216,14 @@ impl Session {
             .expiry
             .max(self.settle_deadline().unwrap_or(self.expiry));
         if now >= receive_deadline || self.reply.as_ref().is_some_and(Reply::is_closed) {
+            #[cfg(feature = "speed-diagnostics")]
+            sequence::event(
+                self.key.session,
+                "reject",
+                self.stage.label(),
+                &[],
+                "deadline-or-closed",
+            );
             return Ok(Outcome::Active);
         }
         // Route, nonce key, identity, and session were checked by receive_from.
@@ -1102,6 +1402,10 @@ impl Session {
                     progress.sample(PeerSpeedTestPhase::Download, 0, self.rtt, now);
                 }
                 if train.unique != 0 {
+                    #[cfg(all(test, feature = "moon-endpoints"))]
+                    if let Some(attempt) = &mut self.opening_attempt {
+                        attempt.application_traffic();
+                    }
                     self.retry = None;
                 }
             }
@@ -1114,6 +1418,12 @@ impl Session {
                     .is_none_or(|deadline| now < deadline)
                 {
                     train.receive(sequence);
+                    #[cfg(all(test, feature = "moon-endpoints"))]
+                    if train.unique != 0
+                        && let Some(attempt) = &mut self.opening_attempt
+                    {
+                        attempt.application_traffic();
+                    }
                 }
             }
             (Stage::ReceiveUpload(train), Message::UploadDone(report))
@@ -1313,9 +1623,20 @@ impl Session {
         }
     }
 
-    fn tick(&mut self, link: &mut impl Link, now: Instant) -> Result<Outcome, PeerSpeedTestError> {
+    fn tick(
+        &mut self,
+        link: &mut impl Link,
+        now: Instant,
+        quantum: Option<usize>,
+    ) -> Result<Outcome, PeerSpeedTestError> {
         if self.reply.as_ref().is_some_and(Reply::is_closed) {
             return Ok(Outcome::Dropped);
+        }
+        #[cfg(all(test, feature = "moon-endpoints"))]
+        if now < self.expiry
+            && let Some(attempt) = &mut self.opening_attempt
+        {
+            attempt.poll_detach();
         }
         if self.receiver_owned_download()
             && let Stage::ReceiveDownload(train) = &self.stage
@@ -1432,17 +1753,27 @@ impl Session {
         let pattern = &self.pattern;
         let waiting_for_download_payload = self.receiver_owned_download()
             && matches!(&self.stage, Stage::ReceiveDownload(train) if train.unique == 0);
+        #[cfg(all(test, feature = "moon-endpoints"))]
+        let opening_attempt = &mut self.opening_attempt;
         let transition = match &mut self.stage {
             Stage::SendUpload(train) => train
-                .send(self.options, now, |sequence| {
+                .send(self.options, now, quantum, |sequence| {
                     if self.options.is_unpaced() && !link.bulk_ready() {
                         return Ok(false);
                     }
-                    link.send(peer, route, &Message::Upload(sequence).encode(key, pattern))
+                    let admitted =
+                        link.send(peer, route, &Message::Upload(sequence).encode(key, pattern));
+                    #[cfg(all(test, feature = "moon-endpoints"))]
+                    if matches!(admitted, Ok(true))
+                        && let Some(attempt) = opening_attempt
+                    {
+                        attempt.application_traffic();
+                    }
+                    admitted
                 })?
                 .map(|sent| (Stage::WaitUploadReport(sent), Message::UploadDone(sent))),
             Stage::SendDownload(train) => train
-                .send(self.options, now, |sequence| {
+                .send(self.options, now, quantum, |sequence| {
                     if self.options.is_unpaced() && !link.bulk_ready() {
                         return Ok(false);
                     }

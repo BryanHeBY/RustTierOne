@@ -110,3 +110,7 @@ pub fn core_version() -> (i32, i32, i32) {
     unsafe { rusttier_sys::ZT_version(&mut major, &mut minor, &mut revision) };
     (major, minor, revision)
 }
+
+#[cfg(all(target_os = "android", feature = "speed-diagnostics"))]
+#[doc(hidden)]
+pub use peer_speed_test::{AndroidSequenceCapture, arm_android_sequence};

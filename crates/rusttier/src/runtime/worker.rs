@@ -105,6 +105,8 @@ pub(super) enum Command {
         options: crate::PeerSpeedTestOptions,
         mode: crate::PeerMeasurementMode,
         observer: crate::PeerMeasurementObserver,
+        #[cfg(test)]
+        attempt: Option<crate::peer_speed_test::OpeningAttempt>,
         reply: crate::peer_speed_test::MoonMeasurementReply,
     },
     #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
@@ -697,8 +699,21 @@ fn handle_command(
             options,
             mode,
             observer,
+            #[cfg(test)]
+            attempt,
             reply,
         } => {
+            #[cfg(test)]
+            state.speed.measure_moon_inner(
+                node,
+                endpoint,
+                network_id,
+                (options, mode),
+                (reply, observer),
+                attempt,
+                Instant::now(),
+            );
+            #[cfg(not(test))]
             state.speed.measure_moon(
                 node,
                 endpoint,

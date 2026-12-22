@@ -598,6 +598,28 @@ impl NodeHandle {
         mode: crate::PeerMeasurementMode,
         observer: crate::PeerMeasurementObserver,
     ) -> Result<crate::MoonMeasurementResult, crate::PeerSpeedTestError> {
+        self.moon_measurement_inner(
+            endpoint,
+            network_id,
+            options,
+            mode,
+            observer,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    pub(crate) async fn moon_measurement_inner(
+        &self,
+        endpoint: crate::ResolvedMoonEndpoint,
+        network_id: u64,
+        options: crate::PeerSpeedTestOptions,
+        mode: crate::PeerMeasurementMode,
+        observer: crate::PeerMeasurementObserver,
+        #[cfg(test)] attempt: Option<crate::peer_speed_test::OpeningAttempt>,
+    ) -> Result<crate::MoonMeasurementResult, crate::PeerSpeedTestError> {
         if endpoint.root == self.id.as_u64() || endpoint.world == 0 || endpoint.address.port() == 0
         {
             return Err(crate::PeerSpeedTestError::InvalidOptions);
@@ -613,6 +635,8 @@ impl NodeHandle {
                 options,
                 mode,
                 observer,
+                #[cfg(test)]
+                attempt,
                 reply,
             })
             .await
