@@ -41,15 +41,20 @@ impl SendTrain {
         mut send: impl FnMut(u32) -> Result<bool, RuntimeError>,
     ) -> Result<Option<TrainReport>, RuntimeError> {
         let deadline = self.started + options.duration();
-        if options.is_unpaced() {
-            if now >= deadline {
-                // Include the whole time-limited window, even if backpressure stopped
-                // accepting packets early. A zero-payload train keeps the zero report.
-                if self.sent != 0 {
-                    self.elapsed_us = options.duration_ms * 1_000;
-                }
-                return Ok(Some(self.report()));
+        if !options.is_unpaced() && self.sent >= options.packet_limit() {
+            // A volume-limited train ended at its last successful submission.
+            return Ok(Some(self.report()));
+        }
+        if now >= deadline {
+            // In either mode, a time-limited measurement includes the tail
+            // spent waiting for egress. Using the last successful send here
+            // inflates goodput under backpressure. Keep empty reports at zero.
+            if self.sent != 0 {
+                self.elapsed_us = options.duration_ms * 1_000;
             }
+            return Ok(Some(self.report()));
+        }
+        if options.is_unpaced() {
             if self.sent == u32::MAX {
                 return Ok(Some(self.report()));
             }
@@ -66,9 +71,6 @@ impl SendTrain {
                 }
             }
             return Ok(None);
-        }
-        if now >= deadline || self.sent >= options.packet_limit() {
-            return Ok(Some(self.report()));
         }
         let packet_cost = PAYLOAD_BYTES as u128 * SECOND;
         let rate = u128::from(options.max_bytes_per_second);
@@ -145,9 +147,22 @@ impl ReceiveTrain {
         duration: Duration,
         overall_deadline: Instant,
     ) {
-        if self.local_window_end.is_some_and(|end| now >= end)
-            || (self.local_window_end.is_none() && now + duration > overall_deadline)
-        {
+        if self.local_window_end.is_none() && now + duration > overall_deadline {
+            return;
+        }
+        self.receive_measured(sequence, now, duration);
+    }
+
+    // Done and its settlement grace authenticate and reconcile the sender
+    // report. Neither extends the receiver's half-open sampling interval.
+    // A reordered datagram still counts if it arrives before BOTH cutoffs.
+    pub(super) fn past_window(&self, now: Instant) -> bool {
+        self.local_window_end.is_some_and(|end| now >= end)
+            || self.settle_deadline().is_some_and(|end| now >= end)
+    }
+
+    pub(super) fn receive_measured(&mut self, sequence: u32, now: Instant, duration: Duration) {
+        if self.past_window(now) {
             return;
         }
         self.receive(sequence);
@@ -163,12 +178,14 @@ impl ReceiveTrain {
     }
 
     pub(super) fn receive(&mut self, sequence: u32) {
+        if self
+            .finished
+            .is_some_and(|(report, _)| sequence >= report.sent)
+        {
+            return;
+        }
         if self.unpaced {
-            if sequence == u32::MAX
-                || self
-                    .finished
-                    .is_some_and(|(report, _)| sequence >= report.sent)
-            {
+            if sequence == u32::MAX {
                 return;
             }
             if let Some(highest) = self.highest {
@@ -245,6 +262,36 @@ impl ReceiveTrain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settlement_accepts_reordering_only_inside_the_receiver_window() {
+        for options in [
+            PeerSpeedTestOptions::unpaced(2000),
+            PeerSpeedTestOptions::default(),
+        ] {
+            let mut receiver = ReceiveTrain::new(options, Instant::now());
+            let duration = options.duration();
+            let first = receiver.started + Duration::from_millis(100);
+            let end = first + duration;
+            receiver.receive_measured(1, first, duration);
+            receiver.finish(
+                TrainReport {
+                    sent: 4,
+                    elapsed_us: 2_000_000,
+                },
+                options,
+                end - Duration::from_millis(50),
+            );
+            // The first missing sequence can arrive after Done. Its duplicate
+            // and packets at or after the cutoff must not increase goodput.
+            receiver.receive_measured(0, end - Duration::from_millis(1), duration);
+            receiver.receive_measured(0, end - Duration::from_micros(1), duration);
+            receiver.receive_measured(2, end, duration);
+            receiver.receive_measured(3, end + Duration::from_millis(1), duration);
+            assert_eq!(receiver.unique, 2);
+            assert_eq!(receiver.result(end + SETTLE).unwrap().1, 2);
+        }
+    }
 
     #[test]
     fn time_only_train_exceeds_old_rate_and_volume_limits_and_respects_backpressure() {

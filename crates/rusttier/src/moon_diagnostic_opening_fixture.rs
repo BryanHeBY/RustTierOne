@@ -403,10 +403,10 @@ async fn temporary_measurement_real_signed_moon_opening_cut() {
         result = &mut measured => panic!("measurement did not remain Opening: {result:?}"),
         id = timeout(Duration::from_secs(4), async {
             loop {
-                if let Some(row) = rows(&trace).into_iter().find(|row| row[3] == "rx" && row[5] == "23" && row[8] == "authorized-open") {
-                    if counters.held_from_root.load(Ordering::Relaxed) != 0 {
-                        break row[2].clone();
-                    }
+                if let Some(row) = rows(&trace).into_iter().find(|row| row[3] == "rx" && row[5] == "23" && row[8] == "authorized-open")
+                    && counters.held_from_root.load(Ordering::Relaxed) != 0
+                {
+                    break row[2].clone();
                 }
                 sleep(Duration::from_millis(30)).await;
             }
@@ -473,8 +473,7 @@ async fn temporary_measurement_real_signed_moon_opening_cut() {
         fs::read_to_string(&trace)
             .unwrap()
             .lines()
-            .filter(|line| line.starts_with("# terminal"))
-            .next_back()
+            .rfind(|line| line.starts_with("# terminal"))
             .is_some_and(|line| line.ends_with("dropped=0"))
     );
     assert!(counters.sent_to_root.load(Ordering::Relaxed) > 0);

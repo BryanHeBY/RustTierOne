@@ -85,22 +85,22 @@ impl<S: StateStore> Link for Node<S> {
         let result = match route {
             Route::Peer => self
                 .send_user_message(peer, TYPE_ID, payload)
-                .map(|()| true),
+                .map(|()| true)
+                .map_err(RuntimeError::from),
             #[cfg(feature = "moon-endpoints")]
             Route::Moon { endpoint, socket } => {
                 self.send_moon_speed_message(endpoint, socket, payload)
             }
             #[cfg(feature = "moon-endpoints")]
             Route::DirectReply(path) => self.reply_moon_speed_message(path, payload),
-        }
-        .map_err(Into::into);
+        };
         #[cfg(feature = "speed-diagnostics")]
         sequence::submitted(
             payload,
             match &result {
                 Ok(true) => "admitted",
                 Ok(false) => "blocked",
-                Err(_) => "error",
+                Err(error) => sequence::runtime_failure(error),
             },
         );
         result
@@ -149,7 +149,7 @@ pub(crate) struct Engine {
     next_admission: Option<Instant>,
     responders: Vec<Session>,
     responder_cooldowns: Vec<(u64, Instant)>,
-    responders_first: bool,
+    bulk_cursor: usize,
     support: support::Checks,
 }
 
@@ -168,7 +168,7 @@ impl Engine {
             next_admission: None,
             responders: Vec::new(),
             responder_cooldowns: Vec::new(),
-            responders_first: false,
+            bulk_cursor: 0,
             support: support::Checks::default(),
         }
     }
@@ -596,34 +596,50 @@ impl Engine {
             .session
             .iter()
             .chain(&self.responders)
-            .filter(|session| session.sends_bulk())
+            .filter(|session| session.bulk_sent().is_some())
             .count();
         let quantum = (senders > 1).then(|| (UNPACED_BATCH / senders).max(1));
-        if !self.responders_first {
-            self.tick_primary(link, now, quantum);
-        }
-        let mut index = 0;
-        while index < self.responders.len() {
-            let outcome = self.responders[index].poll(link, now, quantum);
-            if matches!(outcome, Ok(Outcome::Active)) {
-                index += 1;
-            } else {
-                self.finish_responder(index, outcome, now);
+        // Slot 0 is the primary, slots 1..=n are the responders. Rotating
+        // those two groups separately can keep the same responder in the
+        // middle forever when the shared queue has only one slot left.
+        let slots = self.responders.len() + 1;
+        let mut slot = self.bulk_cursor % slots;
+        let mut advanced = false;
+        for _ in 0..slots {
+            if slot > self.responders.len() {
+                slot = 0;
             }
-        }
-        if self.responders_first {
-            self.tick_primary(link, now, quantum);
-        }
-        if self.responders.len() > 1 {
-            self.responders.rotate_left(1);
-        }
-        self.responders_first = !self.responders_first;
-    }
-
-    fn tick_primary(&mut self, link: &mut impl Link, now: Instant, quantum: Option<usize>) {
-        if let Some(session) = self.session.as_mut() {
+            let session = if slot == 0 {
+                let Some(primary) = &mut self.session else {
+                    slot += 1;
+                    continue;
+                };
+                primary
+            } else {
+                &mut self.responders[slot - 1]
+            };
+            let before = session.bulk_sent();
             let outcome = session.poll(link, now, quantum);
-            self.finish(outcome, now);
+            // Advance past the first successful shared-queue sender. A
+            // private TCP queue can progress while that queue is full and
+            // must not consume a shared turn. Still poll every session for
+            // cancellation, authorization and control frames.
+            if !advanced
+                && !session.route.has_stream_queue()
+                && let (Some(old), Some(new)) = (before, session.bulk_sent())
+                && new > old
+            {
+                self.bulk_cursor = slot + 1;
+                advanced = true;
+            }
+            if slot == 0 {
+                self.finish(outcome, now);
+            } else if !matches!(outcome, Ok(Outcome::Active)) {
+                self.finish_responder(slot - 1, outcome, now);
+                // Removal shifts the next responder into the same slot.
+                continue;
+            }
+            slot += 1;
         }
     }
 
@@ -648,6 +664,9 @@ impl Engine {
             return;
         }
         let session = self.responders.remove(index);
+        if self.bulk_cursor > index + 1 {
+            self.bulk_cursor -= 1;
+        }
         #[cfg(feature = "speed-diagnostics")]
         session.record_end(&outcome);
         self.remember_responder_cooldown(session.peer, now);
@@ -812,7 +831,9 @@ struct Prep {
     started: Instant,
     next: Instant,
     probes: u32,
-    pending: Option<(u64, Instant)>,
+    // Ping spacing limits the probe rate, not the RTT. Keep each nonce
+    // until its first reply or the end of this bounded preparation stage.
+    pending: [Option<(u64, Instant)>; PREP_COUNT as usize],
     previous: Option<Duration>,
     rtt_sum: Duration,
     samples: u32,
@@ -831,7 +852,7 @@ impl Prep {
             started: now,
             next: now,
             probes: 0,
-            pending: None,
+            pending: [None; PREP_COUNT as usize],
             previous: None,
             rtt_sum: Duration::ZERO,
             samples: 0,
@@ -849,11 +870,15 @@ impl Prep {
     }
 
     fn observe(&mut self, reply: u64, now: Instant) -> Option<Duration> {
-        let (nonce, sent) = self.pending?;
-        if nonce != reply || now >= sent + self.interval {
+        let pending = self
+            .pending
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|(nonce, _)| nonce == reply))?;
+        let (_, sent) = pending.take()?;
+        // The legacy warmup still samples one interval at a time.
+        if self.interval == PREP_INTERVAL && now >= sent + self.interval {
             return None;
         }
-        self.pending = None;
         let sample = now.saturating_duration_since(sent);
         self.rtt_sum += sample;
         self.samples += 1;
@@ -1050,8 +1075,11 @@ impl Session {
         self.reply.is_none()
     }
 
-    fn sends_bulk(&self) -> bool {
-        matches!(self.stage, Stage::SendUpload(_) | Stage::SendDownload(_))
+    fn bulk_sent(&self) -> Option<u32> {
+        match &self.stage {
+            Stage::SendUpload(train) | Stage::SendDownload(train) => Some(train.sent),
+            _ => None,
+        }
     }
 
     fn delay(&self) -> Duration {
@@ -1078,10 +1106,15 @@ impl Session {
             "rx",
             self.stage.label(),
             _bytes,
-            if matches_path {
-                "matched"
-            } else {
-                "wrong-path"
+            match (&self.stage, message) {
+                _ if !matches_path => "wrong-path",
+                (Stage::ReceiveDownload(train), Message::Download(_))
+                | (Stage::ReceiveUpload(train), Message::Upload(_))
+                    if train.past_window(now) =>
+                {
+                    "tail"
+                }
+                _ => "matched",
             },
         );
         if !matches_path {
@@ -1126,6 +1159,7 @@ impl Session {
                 Err(PeerSpeedTestError::Timeout) => "timeout",
                 Err(PeerSpeedTestError::MeasurementUnconfirmed) => "unconfirmed",
                 Err(PeerSpeedTestError::Cancelled) => "cancelled",
+                Err(PeerSpeedTestError::Runtime(error)) => sequence::runtime_failure(error),
                 Err(_) => "error",
             },
         );
@@ -1259,11 +1293,11 @@ impl Session {
                                 PREP_BUDGET
                             }
                 {
-                    let matched = prep
-                        .pending
-                        .is_some_and(|(nonce, sent)| nonce == reply && now < sent + prep.interval);
+                    let previous = prep.samples;
                     let jitter = prep.observe(reply, now);
-                    if matched && let Some(progress) = &mut self.progress {
+                    if prep.samples != previous
+                        && let Some(progress) = &mut self.progress
+                    {
                         if self.operation == Some(Operation::Ping) {
                             if let Some(rtt) = prep.mean_rtt() {
                                 progress.idle_rtt = Some(rtt);
@@ -1413,11 +1447,22 @@ impl Session {
             (Stage::ReceiveDownload(_), Message::DownloadDone(_)) if receiver_owned => {}
             (Stage::ReceiveUpload(train), Message::Upload(sequence))
             | (Stage::ReceiveDownload(train), Message::Download(sequence)) => {
-                if train
-                    .settle_deadline()
-                    .is_none_or(|deadline| now < deadline)
-                {
-                    train.receive(sequence);
+                if !train.past_window(now) {
+                    train.receive_measured(sequence, now, self.options.duration());
+                    // A valid payload on this authenticated session proves
+                    // that its start message arrived. Never retire a final
+                    // report or a different stage's retry on that evidence.
+                    if train.unique != 0
+                        && matches!(
+                            self.retry,
+                            Some((
+                                Message::Ready | Message::ReadyUpload | Message::StartDownload,
+                                _
+                            ))
+                        )
+                    {
+                        self.retry = None;
+                    }
                     #[cfg(all(test, feature = "moon-endpoints"))]
                     if train.unique != 0
                         && let Some(attempt) = &mut self.opening_attempt
@@ -1722,7 +1767,9 @@ impl Session {
                 PREP_BUDGET
             };
             if now >= prep.started + budget
-                || (prep.probes == PREP_COUNT && (prep.pending.is_none() || now >= prep.next))
+                || (prep.probes == PREP_COUNT
+                    && (prep.pending.iter().all(Option::is_none)
+                        || (self.operation != Some(Operation::Ping) && now >= prep.next)))
             {
                 if self.operation == Some(Operation::Ping) {
                     let ping = (
@@ -1739,9 +1786,14 @@ impl Session {
                 );
             } else if prep.probes < PREP_COUNT && now >= prep.next {
                 let probe = nonce()?;
+                let slot = if self.operation == Some(Operation::Ping) {
+                    prep.probes as usize
+                } else {
+                    0
+                };
+                prep.pending[slot] = Some((probe, now));
                 prep.probes += 1;
                 prep.next = now + prep.interval;
-                prep.pending = Some((probe, now));
                 self.send(link, Message::PrepProbe(probe))?;
             }
             return Ok(Outcome::Active);
@@ -1758,7 +1810,7 @@ impl Session {
         let transition = match &mut self.stage {
             Stage::SendUpload(train) => train
                 .send(self.options, now, quantum, |sequence| {
-                    if self.options.is_unpaced() && !link.bulk_ready() {
+                    if !route.has_stream_queue() && !link.bulk_ready() {
                         return Ok(false);
                     }
                     let admitted =
@@ -1774,7 +1826,7 @@ impl Session {
                 .map(|sent| (Stage::WaitUploadReport(sent), Message::UploadDone(sent))),
             Stage::SendDownload(train) => train
                 .send(self.options, now, quantum, |sequence| {
-                    if self.options.is_unpaced() && !link.bulk_ready() {
+                    if !route.has_stream_queue() && !link.bulk_ready() {
                         return Ok(false);
                     }
                     link.send(

@@ -32,6 +32,17 @@ impl Route {
         }
     }
 
+    // Direct TCP frames are admitted by try_enqueue_direct on the
+    // corresponding stream (including the reply path). Peer traffic and
+    // direct UDP still need space in the shared outgoing queue.
+    pub(super) fn has_stream_queue(self) -> bool {
+        match self {
+            #[cfg(feature = "moon-endpoints")]
+            Self::DirectReply(path) => path.socket >= crate::moon_tcp::FIRST_STREAM_SOCKET,
+            _ => self.is_moon_tcp(),
+        }
+    }
+
     pub(super) fn accepts(self, source: Self) -> bool {
         match (self, source) {
             (Self::Peer, Self::Peer) => true,

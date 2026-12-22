@@ -492,7 +492,7 @@ fn paces_send_bursts_and_rejects_excessive_options() {
             .unwrap(),
         Some(TrainReport {
             sent: 15,
-            elapsed_us: 470_000
+            elapsed_us: 500_000
         })
     );
 }
@@ -1098,18 +1098,18 @@ fn negotiated_idle_probe_requires_same_proven_path_and_stops_at_cancel() {
 fn idle_mean_and_jitter_use_only_valid_consecutive_round_trips() {
     let start = Instant::now();
     let mut prep = Prep::new(start);
-    prep.pending = Some((1, start));
+    prep.pending[0] = Some((1, start));
     assert_eq!(prep.observe(2, start + Duration::from_millis(8)), None);
     assert_eq!(prep.mean_rtt(), None);
     assert_eq!(prep.observe(1, start + Duration::from_millis(15)), None);
     assert_eq!(prep.mean_rtt(), Some(Duration::from_millis(15)));
-    prep.pending = Some((2, start + PREP_INTERVAL));
+    prep.pending[1] = Some((2, start + PREP_INTERVAL));
     assert_eq!(
         prep.observe(2, start + PREP_INTERVAL + Duration::from_millis(23)),
         Some(Duration::from_millis(8))
     );
     assert_eq!(prep.mean_rtt(), Some(Duration::from_millis(19)));
-    prep.pending = Some((3, start + PREP_INTERVAL * 2));
+    prep.pending[2] = Some((3, start + PREP_INTERVAL * 2));
     assert_eq!(
         prep.observe(3, start + PREP_INTERVAL * 2 + Duration::from_millis(19)),
         Some(Duration::from_millis(6))
@@ -1635,7 +1635,11 @@ fn receiving_download(
 
 #[test]
 fn accepted_download_report_settles_across_deadline_without_extending_for_duplicates() {
-    for report_arrival_ms in [3_900, 2_200] {
+    // In the third case Done arrives before the local window closes. In
+    // all three cases a repeated Done must not restart the settlement timer.
+    for (report_arrival_ms, first_ms, expected) in
+        [(3_900, 100, 1), (2_200, 100, 1), (2_200, 350, 2)]
+    {
         let mut link = TestLink::new(SERVER);
         let start = Instant::now();
         let (mut engine, key, mut result) = receiving_download(&mut link, start);
@@ -1656,7 +1660,7 @@ fn accepted_download_report_settles_across_deadline_without_extending_for_duplic
         inject(
             &mut engine,
             &mut link,
-            start + Duration::from_millis(100),
+            start + Duration::from_millis(first_ms),
             Message::Download(0),
         );
         inject(&mut engine, &mut link, report_at, done);
@@ -1689,7 +1693,7 @@ fn accepted_download_report_settles_across_deadline_without_extending_for_duplic
         let download = result.try_recv().unwrap().unwrap().download.unwrap();
         assert_eq!(download.duration, Duration::from_secs(2));
         assert_eq!(download.bytes_sent, 3 * PAYLOAD_BYTES as u64);
-        assert_eq!(download.bytes_received, 2 * PAYLOAD_BYTES as u64);
+        assert_eq!(download.bytes_received, expected * PAYLOAD_BYTES as u64);
     }
 }
 
@@ -1847,7 +1851,9 @@ fn accepted_upload_report_settles_even_if_next_tick_is_after_original_deadline()
             .iter()
             .map(|packet| message(packet))
             .collect::<Vec<_>>(),
-        [Message::UploadReport(2)]
+        // The second payload arrived during settlement but outside the
+        // receive window that began at +100 ms.
+        [Message::UploadReport(1)]
     );
 }
 
@@ -2197,4 +2203,386 @@ fn composed_moon_tcp_download_survives_lost_done_and_continues_to_upload() {
     assert_eq!(download.duration, Duration::from_secs(2));
     assert_eq!(download.bytes_sent, 0);
     assert!(result.measurement.upload.unwrap().bytes_received > 8 * 1024 * 1024);
+}
+
+#[test]
+fn paced_deadline_counts_the_blocked_tail_but_not_time_after_a_volume_cutoff() {
+    let start = Instant::now();
+    let opts = PeerSpeedTestOptions::default();
+    let mut tx = SendTrain::new(start);
+    let mut rx = ReceiveTrain::new(opts, start);
+    tx.send(opts, start + TICK, None, |sequence| {
+        rx.receive(sequence);
+        Ok(true)
+    })
+    .unwrap();
+    let end = start + opts.duration();
+    tx.send(opts, end - TICK, None, |_| Ok(false)).unwrap();
+    let report = tx
+        .send(opts, end, None, |_| unreachable!())
+        .unwrap()
+        .unwrap();
+    rx.finish(report, opts, end);
+    let (report, count) = rx.result(rx.settle_deadline().unwrap()).unwrap();
+    let delivered = direction(report, count);
+    assert_eq!(delivered.bytes_received, 5120);
+    assert_eq!(delivered.duration, opts.duration());
+    assert_eq!(delivered.bits_per_second(), 20_480.0);
+
+    let mut empty = SendTrain::new(start);
+    assert_eq!(
+        empty.send(opts, end, None, |_| unreachable!()).unwrap(),
+        Some(TrainReport::default())
+    );
+
+    let capped = PeerSpeedTestOptions {
+        max_bytes_per_direction: PAYLOAD_BYTES as u32,
+        ..opts
+    };
+    let mut short = SendTrain::new(start);
+    let completed = short
+        .send(capped, start + TICK, None, |_| Ok(true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.sent, 1);
+    assert_eq!(completed.duration(), TICK);
+    assert_eq!(
+        short.send(capped, end, None, |_| unreachable!()).unwrap(),
+        Some(completed)
+    );
+}
+
+#[derive(Default)]
+struct BudgetLink {
+    slots: usize,
+    counts: [usize; MAX_RESPONDERS + 1],
+}
+
+impl Link for BudgetLink {
+    fn authorize(&mut self, _: u64, _: u64) -> Result<bool, RuntimeError> {
+        Ok(true)
+    }
+
+    fn bulk_ready(&self) -> bool {
+        self.slots > 0
+    }
+
+    fn send(&mut self, peer: u64, route: Route, payload: &[u8]) -> Result<bool, RuntimeError> {
+        if matches!(message(payload), Message::Upload(_) | Message::Download(_)) {
+            if !route.has_stream_queue() {
+                self.slots = self.slots.checked_sub(1).expect("shared reserve consumed");
+            }
+            self.counts[(peer - CLIENT) as usize] += 1;
+        }
+        Ok(true)
+    }
+}
+
+fn sending_session(index: usize, opts: PeerSpeedTestOptions, start: Instant) -> Session {
+    let stage = if index == 0 {
+        Stage::SendUpload(SendTrain::new(start))
+    } else {
+        Stage::SendDownload(SendTrain::new(start))
+    };
+    Session::new(
+        CLIENT + index as u64,
+        Key {
+            session: index as u64 + 1,
+            network: NETWORK,
+        },
+        Route::Peer,
+        opts,
+        stage,
+        start,
+    )
+    .unwrap()
+}
+
+#[test]
+fn shared_egress_serves_every_sender_even_with_intermittent_capacity() {
+    let start = Instant::now();
+    let opts = PeerSpeedTestOptions::unpaced(2_000);
+    for primary in [false, true] {
+        for responders in 0..=MAX_RESPONDERS {
+            let senders = responders + usize::from(primary);
+            if senders == 0 {
+                continue;
+            }
+            for slots in [1, 9, 32, UNPACED_BATCH] {
+                let mut engine = Engine::default();
+                let (reply, _receive) = tokio::sync::oneshot::channel();
+                if primary {
+                    let mut session = sending_session(0, opts, start);
+                    session.operation = Some(Operation::Upload);
+                    session.reply = Some(Reply::Measurement(reply));
+                    engine.session = Some(session);
+                }
+                for i in 1..=responders {
+                    let mut session = sending_session(i, opts, start);
+                    session.operation = Some(Operation::Download);
+                    engine.responders.push(session);
+                }
+                let mut link = BudgetLink::default();
+                // With one slot per productive tick, rotating only the
+                // responders in sync with the primary used to starve some.
+                for tick in 1..=2 * senders {
+                    link.slots = if tick % 2 == 0 { slots } else { 0 };
+                    engine.tick(&mut link, start + TICK * tick as u32);
+                }
+                let expected = slots.min(UNPACED_BATCH / senders * senders);
+                for count in &link.counts[usize::from(!primary)..=responders] {
+                    assert_eq!(
+                        *count, expected,
+                        "primary={primary}, slots={slots}, responders={responders}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn responder_removal_while_wrapping_does_not_skip_or_double_poll_survivors() {
+    let start = Instant::now();
+    let opts = PeerSpeedTestOptions::unpaced(2_000);
+    let mut engine = Engine::default();
+    for i in 1..=4 {
+        engine.responders.push(sending_session(i, opts, start));
+    }
+    engine.bulk_cursor = 3;
+    engine.responders[2].expiry = start;
+    engine.responders[0].expiry = start;
+    let mut link = BudgetLink {
+        slots: 128,
+        ..Default::default()
+    };
+    engine.tick(&mut link, start + TICK);
+    assert_eq!(link.counts, [0, 0, 32, 0, 32]);
+    assert_eq!(engine.responders.len(), 2);
+    link.slots = 1;
+    engine.tick(&mut link, start + TICK * 2);
+    assert_eq!(link.counts, [0, 0, 33, 0, 32]);
+}
+
+#[test]
+fn paced_payload_respects_the_shared_reserve_even_when_credit_is_available() {
+    let start = Instant::now();
+    let mut session = sending_session(0, PeerSpeedTestOptions::default(), start);
+    let mut link = BudgetLink::default();
+    session.poll(&mut link, start + TICK, None).unwrap();
+    assert_eq!(session.bulk_sent(), Some(0));
+    link.slots = 2;
+    session.poll(&mut link, start + TICK * 2, None).unwrap();
+    assert_eq!(session.bulk_sent(), Some(2));
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn moon_tcp_uses_its_own_queue_on_both_paths_while_udp_shares_egress() {
+    use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
+    let start = Instant::now();
+    let address = "192.0.2.9:4567".parse().unwrap();
+    let socket = crate::moon_tcp::FIRST_STREAM_SOCKET;
+    let path = DirectUserMessagePath {
+        origin: NodeId(CLIENT),
+        socket,
+        remote: address,
+    };
+    let tcp = ResolvedMoonEndpoint::stream(3, CLIENT, address, socket).unwrap();
+    let udp = ResolvedMoonEndpoint::udp(3, CLIENT, address);
+    for (route, independent) in [
+        (Route::moon(tcp), true),
+        (Route::DirectReply(path), true),
+        (Route::moon(udp), false),
+        (
+            Route::DirectReply(DirectUserMessagePath { socket: 3, ..path }),
+            false,
+        ),
+    ] {
+        let mut session = sending_session(0, PeerSpeedTestOptions::unpaced(500), start);
+        session.route = route;
+        let mut link = BudgetLink::default();
+        session.poll(&mut link, start + TICK, Some(1)).unwrap();
+        assert_eq!(session.bulk_sent(), Some(u32::from(independent)));
+    }
+}
+
+#[test]
+fn valid_payload_stops_only_the_matching_start_retry() {
+    let start = Instant::now();
+    let opts = options();
+    for retry in [Message::Ready, Message::ReadyUpload, Message::StartDownload] {
+        let download = retry == Message::StartDownload;
+        let train = ReceiveTrain::new(opts, start);
+        let stage = if download {
+            Stage::ReceiveDownload(train)
+        } else {
+            Stage::ReceiveUpload(train)
+        };
+        let mut session = Session::new(
+            CLIENT,
+            Key {
+                session: 1,
+                network: NETWORK,
+            },
+            Route::Peer,
+            opts,
+            stage,
+            start,
+        )
+        .unwrap();
+        let payload: fn(u32) -> Message = if download {
+            Message::Download
+        } else {
+            Message::Upload
+        };
+        let mut wire = TestLink::new(CLIENT);
+        session.retry = Some((retry, start));
+        session
+            .receive(&mut wire, payload(opts.packet_limit()), start)
+            .unwrap();
+        session.tick(&mut wire, start, None).unwrap();
+        assert_eq!(message(&wire.outgoing.pop().unwrap()), retry);
+        session
+            .receive(&mut wire, payload(1), start + TICK)
+            .unwrap();
+        session.tick(&mut wire, start + RETRY, None).unwrap();
+        assert!(wire.outgoing.is_empty());
+        session.retry = Some((Message::UploadReport(1), start + RETRY));
+        session
+            .receive(&mut wire, payload(1), start + RETRY)
+            .unwrap();
+        assert!(session.retry.is_some());
+    }
+}
+
+#[test]
+fn ping_replies_crossing_probe_intervals_can_start_the_download_within_budget() {
+    for rtt_ms in [549, 550, 600] {
+        let start = Instant::now();
+        let rtt = Duration::from_millis(rtt_ms);
+        let mut engine = Engine::default();
+        let mut wire = TestLink::new(SERVER);
+        let (reply, _receive) = tokio::sync::oneshot::channel();
+        engine.measure(
+            &mut wire,
+            SERVER,
+            NETWORK,
+            (
+                PeerSpeedTestOptions::unpaced(2_000),
+                PeerMeasurementMode::Both,
+            ),
+            (reply, PeerMeasurementObserver::default()),
+            start,
+        );
+        let session = engine.session.as_mut().unwrap();
+        session.advance(
+            Stage::Preparing(Prep::with_interval(start, PING_INTERVAL)),
+            None,
+            HANDSHAKE,
+            start,
+        );
+        wire.outgoing.clear();
+        let mut replies = std::collections::VecDeque::new();
+        // Drive the real stage using a synthetic clock. A reply at exactly
+        // 550 ms can race the next scheduled send, so poll the sender first.
+        for ms in 0..=1_710 {
+            let now = start + Duration::from_millis(ms);
+            session.tick(&mut wire, now, None).unwrap();
+            for frame in wire.outgoing.drain(..) {
+                if let Message::PrepProbe(nonce) = message(&frame) {
+                    replies.push_back((now + rtt, nonce));
+                }
+            }
+            if let Some(&(due, nonce)) = replies.front()
+                && now == due
+            {
+                replies.pop_front();
+                session
+                    .receive(&mut wire, Message::PrepReply(nonce), now)
+                    .unwrap();
+                session
+                    .receive(
+                        &mut wire,
+                        Message::PrepReply(nonce),
+                        now + Duration::from_micros(1),
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(session.operation, Some(Operation::Download));
+        let result = &session.plan.as_ref().unwrap().result;
+        assert_eq!(result.rtt, rtt);
+        assert_eq!(result.jitter, Some(Duration::ZERO));
+    }
+}
+
+#[test]
+fn ping_reorders_replies_and_ignores_arrivals_at_the_budget_boundary() {
+    let start = Instant::now();
+    let mut prep = Prep::with_interval(start, PING_INTERVAL);
+    for i in 0..PREP_COUNT {
+        prep.pending[i as usize] = Some((u64::from(i) + 1, start + PING_INTERVAL * i));
+    }
+    let mut session = Session::new(
+        SERVER,
+        Key {
+            session: 1,
+            network: NETWORK,
+        },
+        Route::Peer,
+        PeerSpeedTestOptions::unpaced(2_000),
+        Stage::Preparing(prep),
+        start,
+    )
+    .unwrap();
+    session.operation = Some(Operation::Ping);
+    let mut wire = TestLink::new(SERVER);
+    for (nonce, delay) in [(2, 1200), (1, 1250), (1, 1300), (3, 1750)] {
+        session
+            .receive(
+                &mut wire,
+                Message::PrepReply(nonce),
+                start + Duration::from_millis(delay),
+            )
+            .unwrap();
+    }
+    let Stage::Preparing(prep) = session.stage else {
+        panic!("unexpected stage");
+    };
+    assert_eq!(prep.samples, 2);
+    assert_eq!(prep.mean_rtt(), Some(Duration::from_millis(950)));
+    assert_eq!(prep.jitter(), Some(Duration::from_millis(600)));
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn an_independent_stream_cannot_spend_another_senders_shared_turn() {
+    let start = Instant::now();
+    let opts = PeerSpeedTestOptions::unpaced(2_000);
+    let mut engine = Engine::default();
+    let mut primary = sending_session(0, opts, start);
+    primary.route = Route::moon(
+        crate::ResolvedMoonEndpoint::stream(
+            3,
+            CLIENT,
+            "192.0.2.9:4567".parse().unwrap(),
+            crate::moon_tcp::FIRST_STREAM_SOCKET,
+        )
+        .unwrap(),
+    );
+    let (reply, _receive) = tokio::sync::oneshot::channel();
+    primary.reply = Some(Reply::Measurement(reply));
+    engine.session = Some(primary);
+    for i in 1..=2 {
+        engine.responders.push(sending_session(i, opts, start));
+    }
+    let mut link = BudgetLink::default();
+    for tick in 0..8 {
+        // The private stream always accepts. If it advanced the shared
+        // cursor on every empty tick, responder 2 would never be first.
+        link.slots = (tick % 2) as usize;
+        engine.tick(&mut link, start + TICK * tick);
+    }
+    assert_eq!(link.counts, [8 * (UNPACED_BATCH / 3), 2, 2, 0, 0]);
 }

@@ -42,3 +42,21 @@ not a socket write or peer delivery. `rx matched` is an authenticated decoded
 message on the expected path; later state-machine validation can still reject
 it. This is an engine sequence, not an OS-level packet capture. TCP socket
 writes, kernel retransmissions and drops need separate transport evidence.
+
+A `tx` row with decision `mtu-exceeded` means the sending node found that
+the encoded Moon diagnostic packet exceeded the selected physical path MTU
+before queue admission. A session ending on this error also records
+`mtu-exceeded` in its local `end` row. The peer can receive a generic
+cancellation or time out if that message is lost. For downloads, check
+the responder's trace for the same session. A `blocked` decision alone
+cannot establish an MTU problem. These decisions do not measure the path
+MTU of ordinary forwarded traffic.
+
+For matching upload and download data, `rx / tail` marks arrivals after the
+local sampling or settlement cutoff. The terminal report excludes them.
+With `speed-diagnostics` and `moon-endpoints`, sample
+`MoonTcpStreams::queue_stats(socket)` before detaching the stream. Compare
+deltas of `blocked` (full to observed dequeue), `retry` (dequeue to next direct
+admission), and `write_time` (local framed writes). Only complete timing
+samples contribute to the first two. Ordinary traffic also contributes to
+writes. Compare with diagnostics disabled to measure instrumentation cost.

@@ -13,7 +13,12 @@ use crate::RuntimeError;
 pub(crate) use engine::Engine;
 #[cfg(all(test, feature = "moon-endpoints"))]
 pub(crate) use engine::opening_attempt::Attempt as OpeningAttempt;
-#[cfg(all(test, target_os = "linux", feature = "moon-endpoints", feature = "speed-diagnostics"))]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "moon-endpoints",
+    feature = "speed-diagnostics"
+))]
 pub(crate) use engine::opening_attempt::Terminal as OpeningTerminal;
 #[cfg(all(target_os = "android", feature = "speed-diagnostics"))]
 pub use engine::{AndroidSequenceCapture, arm_android_sequence};
@@ -197,7 +202,9 @@ pub struct PeerSpeedTestDirection {
     pub bytes_sent: u64,
     /// Payload bytes counted once by the receiving node.
     pub bytes_received: u64,
-    /// Sender time from pacing start through the last submitted packet, including pacing gaps.
+    /// Full timed window, including backpressure, or time to the final
+    /// submission if the volume limit ended the train early. Receiver-only
+    /// measurements use the local receive window.
     pub duration: Duration,
 }
 

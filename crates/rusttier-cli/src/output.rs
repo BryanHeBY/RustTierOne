@@ -14,6 +14,7 @@ mod peer;
 #[cfg(feature = "peer-speed-test")]
 pub(super) fn speed_test(
     reply: rusttier_management_client::peer_speed_test::PeerMeasurementReply,
+    partial: Option<&rusttier_management_client::peer_speed_test::PeerMeasurementReport>,
     json: bool,
     mode: rusttier_management_client::peer_speed_test::PeerMeasurementMode,
 ) -> Result<std::process::ExitCode, Box<dyn Error>> {
@@ -21,7 +22,7 @@ pub(super) fn speed_test(
     use std::process::ExitCode;
 
     if json {
-        println!("{}", measurement_json(&reply, mode)?);
+        println!("{}", measurement_json(&reply, mode, partial)?);
     } else {
         match &reply {
             Reply::Complete { report } => {
@@ -41,16 +42,7 @@ pub(super) fn speed_test(
                 if let Some(jitter) = report.jitter_ms {
                     print!(", jitter {jitter:.1} ms");
                 }
-                for (name, transfer) in [("download", &report.download), ("upload", &report.upload)]
-                {
-                    if let Some(transfer) = transfer {
-                        print!(
-                            ", {name} {:.2} Mbit/s ({:.2} s)",
-                            transfer.bits_per_second / 1e6,
-                            transfer.duration_ms / 1000.,
-                        );
-                    }
-                }
+                print_transfers(report);
                 println!();
             }
             Reply::SharedNetworkRequired => {
@@ -72,6 +64,11 @@ pub(super) fn speed_test(
                 )
             }
         }
+        if let Some(report) = partial.filter(|_| reply.allows_partial()) {
+            print!("Confirmed partial result for {}", report.peer_id);
+            print_transfers(report);
+            println!();
+        }
     }
     Ok(if matches!(reply, Reply::Complete { .. }) {
         ExitCode::SUCCESS
@@ -81,9 +78,23 @@ pub(super) fn speed_test(
 }
 
 #[cfg(feature = "peer-speed-test")]
+fn print_transfers(report: &rusttier_management_client::peer_speed_test::PeerMeasurementReport) {
+    for (name, transfer) in [("download", &report.download), ("upload", &report.upload)] {
+        if let Some(transfer) = transfer {
+            print!(
+                ", {name} {:.2} Mbit/s ({:.2} s)",
+                transfer.bits_per_second / 1e6,
+                transfer.duration_ms / 1000.,
+            );
+        }
+    }
+}
+
+#[cfg(feature = "peer-speed-test")]
 fn measurement_json(
     reply: &rusttier_management_client::peer_speed_test::PeerMeasurementReply,
     mode: rusttier_management_client::peer_speed_test::PeerMeasurementMode,
+    partial: Option<&rusttier_management_client::peer_speed_test::PeerMeasurementReport>,
 ) -> Result<String, Box<dyn Error>> {
     use rusttier_management_client::peer_speed_test::{
         PeerMeasurementMode, PeerMeasurementReply, PeerSpeedTestReply, PeerSpeedTestReport,
@@ -106,6 +117,13 @@ fn measurement_json(
             },
         };
         return Ok(serde_json::to_string_pretty(&legacy)?);
+    }
+    // A confirmed direction is supplementary. Keep the terminal failure
+    // and unsuccessful exit status, even when the download was measured.
+    if let Some(report) = partial.filter(|_| reply.allows_partial()) {
+        let mut value = serde_json::to_value(reply)?;
+        value["confirmed"] = serde_json::to_value(report)?;
+        return Ok(serde_json::to_string_pretty(&value)?);
     }
     Ok(serde_json::to_string_pretty(reply)?)
 }
@@ -137,6 +155,7 @@ fn full_json_keeps_legacy_report_and_ping_omits_unmeasured_rates() {
             report: Box::new(report.clone()),
         },
         PeerMeasurementMode::Both,
+        None,
     )
     .unwrap();
     let PeerSpeedTestReply::Complete { report: legacy } = serde_json::from_str(&full).unwrap()
@@ -148,12 +167,32 @@ fn full_json_keeps_legacy_report_and_ping_omits_unmeasured_rates() {
     assert!(!full.contains("jitterMs"));
 
     report.upload = None;
+    for reply in [
+        PeerMeasurementReply::TimedOut,
+        PeerMeasurementReply::MeasurementUnconfirmed,
+        PeerMeasurementReply::Unauthorized,
+        PeerMeasurementReply::Cancelled,
+    ] {
+        let json = measurement_json(&reply, PeerMeasurementMode::Both, Some(&report)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PeerMeasurementReply>(&json).unwrap(),
+            reply
+        );
+        let value: Value = serde_json::from_str(&json).unwrap();
+        if reply.allows_partial() {
+            assert_eq!(value["confirmed"]["download"]["bytesReceived"], 8);
+            assert!(value["confirmed"].get("upload").is_none());
+        } else {
+            assert!(value.get("confirmed").is_none());
+        }
+    }
     report.download = None;
     let ping = measurement_json(
         &PeerMeasurementReply::Complete {
             report: Box::new(report),
         },
         PeerMeasurementMode::Ping,
+        None,
     )
     .unwrap();
     let value: Value = serde_json::from_str(&ping).unwrap();

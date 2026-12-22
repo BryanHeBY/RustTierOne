@@ -217,6 +217,14 @@ pub enum PeerMeasurementReply {
     InvalidOptions,
 }
 
+impl PeerMeasurementReply {
+    /// Whether an earlier, independently confirmed transfer may accompany
+    /// this failure. Never release live samples on cancellation or revocation.
+    pub fn allows_partial(&self) -> bool {
+        matches!(self, Self::TimedOut | Self::MeasurementUnconfirmed)
+    }
+}
+
 /// Opt-in content type for the live local management stream.
 pub const SPEED_TEST_STREAM_CONTENT_TYPE: &str = "application/x-ndjson";
 
@@ -417,7 +425,7 @@ impl ManagementClient {
             .map(|(reply, _)| reply)
     }
 
-    /// Run the measurement with live samples and retain any confirmed direction on timeout.
+    /// Retain independently confirmed transfers if a later phase times out or is unconfirmed.
     pub async fn peer_measurement_with_partial(
         &self,
         peer: &str,
@@ -450,7 +458,7 @@ impl ManagementClient {
             .map(|(reply, _)| reply)
     }
 
-    /// Run the measurement with live samples and retain any confirmed direction on timeout.
+    /// Retain independently confirmed transfers if a later phase times out or is unconfirmed.
     pub async fn moon_measurement_with_partial(
         &self,
         moon: &str,
@@ -477,14 +485,14 @@ impl ManagementClient {
         mode: PeerMeasurementMode,
         on_progress: impl FnMut(PeerSpeedTestProgress),
     ) -> Result<(PeerMeasurementReply, Option<PeerMeasurementReport>), Box<dyn Error>> {
-        let (reply, confirmed) = self.speed_test_stream_with_budget(
+        let (reply, confirmed) = self.speed_test_stream_with_budget::<PeerMeasurementReply>(
             path,
             &serde_json::json!({"mode": mode, "request": options}),
             on_progress,
             Some("the local service does not support client-controlled measurement; update the local service"),
             MEASUREMENT_TIMEOUT,
         ).await?;
-        let partial = if matches!(reply, PeerMeasurementReply::TimedOut) {
+        let partial = if reply.allows_partial() {
             confirmed.filter(|r| r.download.is_some() || r.upload.is_some())
         } else {
             None
@@ -804,6 +812,23 @@ mod progress_tests {
         assert_eq!(observed[0].phase, PeerSpeedTestPhase::Upload);
         assert_eq!(observed[0].bits_per_second, Some(700.));
         assert_eq!(stream.finish().unwrap(), PeerSpeedTestReply::Busy);
+    }
+
+    #[test]
+    fn only_incomplete_phases_can_retain_confirmed_directions() {
+        use PeerMeasurementReply::*;
+        assert!(TimedOut.allows_partial());
+        assert!(MeasurementUnconfirmed.allows_partial());
+        for result in [
+            SharedNetworkRequired,
+            Unauthorized,
+            Busy,
+            Unavailable,
+            Cancelled,
+            InvalidOptions,
+        ] {
+            assert!(!result.allows_partial());
+        }
     }
 
     #[test]

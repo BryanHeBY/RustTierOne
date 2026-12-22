@@ -114,7 +114,6 @@ pub(super) fn measurement_reply(
     confirmed: &watch::Receiver<Option<PeerMeasurementResult>>,
 ) -> std::result::Result<(PeerMeasurementReply, Option<PeerMeasurementReport>), ApiError> {
     use PeerMeasurementReply as Reply;
-    let mut partial = None;
     let reply = match result {
         Ok(result) => Reply::Complete {
             report: Box::new(measurement_report(result, moon_endpoint)),
@@ -123,15 +122,19 @@ pub(super) fn measurement_reply(
         Err(PeerSpeedTestError::Busy) => Reply::Busy,
         Err(PeerSpeedTestError::Unavailable) => Reply::Unavailable,
         Err(PeerSpeedTestError::MeasurementUnconfirmed) => Reply::MeasurementUnconfirmed,
-        Err(PeerSpeedTestError::Timeout) => {
-            partial = (*confirmed.borrow())
-                .filter(|report| report.download.is_some() || report.upload.is_some())
-                .map(|report| measurement_report(report, None));
-            Reply::TimedOut
-        }
+        Err(PeerSpeedTestError::Timeout) => Reply::TimedOut,
         Err(PeerSpeedTestError::Cancelled) => Reply::Cancelled,
         Err(PeerSpeedTestError::InvalidOptions) => Reply::InvalidOptions,
         Err(PeerSpeedTestError::Runtime(error)) => return Err(node_error(error).into()),
+    };
+    // This watch is request-local and only advances after authenticated
+    // phase completion. A Ping or a live progress sample is not a transfer.
+    let partial = if reply.allows_partial() {
+        (*confirmed.borrow())
+            .filter(|report| report.download.is_some() || report.upload.is_some())
+            .map(|report| measurement_report(report, None))
+    } else {
+        None
     };
     Ok((reply, partial))
 }
@@ -457,6 +460,35 @@ mod progress_tests {
             measurement_reply(Err(PeerSpeedTestError::Unauthorized), None, &receive)
                 .unwrap_or_else(|_| panic!("expected typed refusal"));
         assert_eq!(reply, PeerMeasurementReply::Unauthorized);
+        assert!(partial.is_none());
+
+        let (reply, partial) =
+            measurement_reply(Err(PeerSpeedTestError::Cancelled), None, &receive)
+                .unwrap_or_else(|_| panic!("expected cancellation"));
+        assert_eq!(reply, PeerMeasurementReply::Cancelled);
+        assert!(partial.is_none());
+
+        let (reply, partial) = measurement_reply(
+            Err(PeerSpeedTestError::MeasurementUnconfirmed),
+            None,
+            &receive,
+        )
+        .unwrap_or_else(|_| panic!("expected an unconfirmed phase"));
+        assert_eq!(reply, PeerMeasurementReply::MeasurementUnconfirmed);
+        let partial = partial.unwrap();
+        assert_eq!(partial.download.unwrap().bytes_received, 1024);
+        assert!(partial.upload.is_none());
+
+        let (_sender, ping_only) = watch::channel(Some(PeerMeasurementResult {
+            download: None,
+            ..report
+        }));
+        let (_, partial) = measurement_reply(
+            Err(PeerSpeedTestError::MeasurementUnconfirmed),
+            None,
+            &ping_only,
+        )
+        .unwrap_or_else(|_| panic!("expected an unconfirmed phase"));
         assert!(partial.is_none());
 
         for headers in [streaming(), HeaderMap::new()] {

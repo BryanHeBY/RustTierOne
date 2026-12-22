@@ -230,12 +230,13 @@ impl SpeedTestRun {
     }
 
     fn finish(&mut self, result: Result<SpeedMeasurement, String>) {
+        // A transport failure has no terminal frame of its own. Clear the
+        // previous snapshot even when the result cannot be decoded.
+        self.confirmed_partial = None;
         let reply = result.map(|(reply, partial)| {
-            self.confirmed_partial = if matches!(reply, PeerMeasurementReply::TimedOut) {
-                partial
-            } else {
-                None
-            };
+            if reply.allows_partial() {
+                self.confirmed_partial = partial;
+            }
             reply
         });
         self.state = PeerSpeedTestState::Complete(reply);
@@ -1819,6 +1820,19 @@ mod live_desktop_tests {
         ));
         assert_eq!(run.confirmed_report(), Some(&report));
         assert!(run.completed_report().is_none());
+        run.finish(Ok((
+            PeerMeasurementReply::MeasurementUnconfirmed,
+            Some(report.clone()),
+        )));
+        assert_eq!(run.confirmed_report(), Some(&report));
+        assert!(run.completed_report().is_none());
+        run.finish(Err("stream closed".into()));
+        assert!(run.confirmed_report().is_none());
+        run.finish(Ok((
+            PeerMeasurementReply::Unauthorized,
+            Some(report.clone()),
+        )));
+        assert!(run.confirmed_report().is_none());
         run.finish(Ok((PeerMeasurementReply::Cancelled, Some(report.clone()))));
         assert!(run.confirmed_report().is_none());
         run.finish(Ok((

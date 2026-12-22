@@ -262,10 +262,15 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     #[cfg(feature = "peer-speed-test")]
     if let Command::SpeedTest { peer, limits } = &command {
         let mode = limits.measurement_mode()?;
-        let reply = client
-            .peer_measurement(peer, &limits.request(), mode)
+        let (reply, partial) = client
+            .peer_measurement_with_partial(peer, &limits.request(), mode, |_| {})
             .await?;
-        return output::speed_test(reply, options.json || options.upstream_json, mode);
+        return output::speed_test(
+            reply,
+            partial.as_ref(),
+            options.json || options.upstream_json,
+            mode,
+        );
     }
     #[cfg(feature = "peer-speed-test")]
     if let Command::SpeedTestResponder { enabled } = &command {
@@ -301,8 +306,8 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         use rusttier_management_client::peer_speed_test::MoonSpeedTestRequest;
 
         let mode = limits.measurement_mode()?;
-        let reply = client
-            .moon_measurement(
+        let (reply, partial) = client
+            .moon_measurement_with_partial(
                 id,
                 &MoonSpeedTestRequest {
                     root: root.clone(),
@@ -311,9 +316,15 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
                     options: limits.request(),
                 },
                 mode,
+                |_| {},
             )
             .await?;
-        return output::speed_test(reply, options.json || options.upstream_json, mode);
+        return output::speed_test(
+            reply,
+            partial.as_ref(),
+            options.json || options.upstream_json,
+            mode,
+        );
     }
 
     let names = command.requests_peer_names()

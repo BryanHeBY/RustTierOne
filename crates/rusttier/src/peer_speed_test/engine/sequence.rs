@@ -234,6 +234,22 @@ pub(super) fn event(
     }
 }
 
+// Only classify the native size check. Other InvalidData failures can
+// originate in unrelated transports. Never export arbitrary error text.
+pub(super) fn runtime_failure(error: &crate::RuntimeError) -> &'static str {
+    match error {
+        #[cfg(feature = "moon-endpoints")]
+        crate::RuntimeError::Io(cause)
+            if cause
+                .get_ref()
+                .is_some_and(|source| source.is::<crate::node::MoonPathMtuExceeded>()) =>
+        {
+            "mtu-exceeded"
+        }
+        _ => "error",
+    }
+}
+
 // This receives only locally encoded speed-protocol packets at the existing
 // link admission boundary. No tail bytes leave the fixed fields allowlist.
 pub(super) fn submitted(bytes: &[u8], result: &'static str) {
@@ -278,6 +294,20 @@ fn capture_event(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "moon-endpoints")]
+    #[test]
+    fn only_the_moon_mtu_marker_is_reported_as_an_oversized_packet() {
+        use std::io::{Error, ErrorKind};
+        let mtu = Error::new(ErrorKind::InvalidData, crate::node::MoonPathMtuExceeded);
+        let other = Error::new(ErrorKind::InvalidData, "unrelated transport error");
+        assert_eq!(super::runtime_failure(&mtu.into()), "mtu-exceeded");
+        assert_eq!(super::runtime_failure(&other.into()), "error");
+        assert_eq!(
+            super::runtime_failure(&crate::RuntimeError::Closed),
+            "error"
+        );
+    }
+
     #[test]
     fn writer_exports_both_sides_in_order_with_timestamp_and_terminal_marker() {
         use super::*;
