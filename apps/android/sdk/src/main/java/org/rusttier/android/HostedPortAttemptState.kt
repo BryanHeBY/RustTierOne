@@ -1,0 +1,72 @@
+package org.rusttier.android
+
+/**
+ * The owner, the packet actor and the receipt poller share one attempt. Keep the
+ * user intent and the displayed phase in a single snapshot so a late native
+ * Applied cannot override a concurrent stop. This class performs no I/O.
+ */
+internal class HostedPortAttemptState(private val authorization: Long) {
+    private data class Snapshot(
+        val enabled: Boolean,
+        val settled: Boolean,
+        val readback: HostedPortControlReadback,
+    )
+
+    @Volatile
+    private var snapshot = Snapshot(true, false, readback(HostedPortControlState.Prepared))
+
+    val enabled get() = snapshot.enabled
+    val settled get() = snapshot.settled
+    fun observation() = snapshot.readback
+
+    /** The caller fences the relay and actor after this intent becomes visible. */
+    @Synchronized
+    fun stop(failure: String?): Boolean {
+        if (!snapshot.enabled) return false
+        snapshot = Snapshot(false, false, readback(HostedPortControlState.WithdrawalPending, failure))
+        return true
+    }
+
+    /** No actor reservation or native lease exists yet, so there is nothing to drain. */
+    @Synchronized
+    fun preparationFailed(failure: String) {
+        val reason = snapshot.readback.issue ?: failure.takeIf { snapshot.enabled }
+        snapshot = Snapshot(false, true, readback(HostedPortControlState.Disabled, reason))
+    }
+
+    /**
+     * The caller supplies the matching receipt after activating the real relay.
+     * A terminal native result also needs the actor's reservation to be released
+     * before another attempt can replace this one.
+     */
+    @Synchronized
+    fun observe(receipt: HostedServiceForwardingReceipt, reservationReleased: Boolean) {
+        val previous = snapshot
+        if (previous.settled) return
+        val cleanup = receipt.cleanup
+        val terminal = reservationReleased && (cleanup == HostedServiceCleanupState.Withdrawn ||
+            cleanup == HostedServiceCleanupState.NotInstalled)
+        val issue = when {
+            receipt.openFailure == HostedServiceForwardingOpenFailure.DebugSafetyDenied -> "debug_safety_denied"
+            cleanup == HostedServiceCleanupState.NotInstalled ->
+                previous.readback.issue ?: "binding_unconfirmed".takeIf { previous.enabled }
+            else -> previous.readback.issue
+        }
+        val enabled = previous.enabled && cleanup == HostedServiceCleanupState.None
+        val phase = when {
+            terminal -> if (cleanup == HostedServiceCleanupState.Withdrawn) HostedPortControlState.Withdrawn
+                else HostedPortControlState.Disabled
+            !enabled -> HostedPortControlState.WithdrawalPending
+            else -> when (receipt.application) {
+                HostedServiceApplicationState.Disabled -> HostedPortControlState.Disabled
+                HostedServiceApplicationState.ReadyForAdmission -> HostedPortControlState.ReadyForAdmission
+                HostedServiceApplicationState.Prepared -> HostedPortControlState.Prepared
+                HostedServiceApplicationState.Applied -> HostedPortControlState.Applied
+            }
+        }
+        snapshot = Snapshot(enabled, terminal, readback(phase, issue))
+    }
+
+    private fun readback(phase: HostedPortControlState, issue: String? = null) =
+        HostedPortControlReadback(phase, authorization, issue)
+}

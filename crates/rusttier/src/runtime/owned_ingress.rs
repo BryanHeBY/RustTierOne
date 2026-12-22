@@ -1,0 +1,365 @@
+//! Explicit IPv4 input ownership for the private Android packet actor.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+
+use tokio::sync::{Notify, mpsc};
+
+use crate::{EthernetFrame, OwnedIpFrame, OwnedIpOrigin};
+
+mod claims;
+use claims::Claim;
+
+const MAX_DESTINATIONS: usize = 32;
+const QUEUE_DEPTH: usize = 16;
+
+type Destination = (u64, Ipv4Addr);
+
+pub(crate) struct WriteGate(RwLock<bool>);
+
+impl WriteGate {
+    pub(crate) fn acquire(&self) -> io::Result<RwLockReadGuard<'_, bool>> {
+        self.0
+            .try_read()
+            .ok()
+            .filter(|active| **active)
+            .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn retire(&self) {
+        *self.0.write().unwrap_or_else(|error| error.into_inner()) = false;
+    }
+}
+
+/// A host-approved source and local IPv4 destination on an exact network.
+/// A permit still requires normal native peer/member/address verification.
+#[derive(Clone, Copy)]
+pub struct OwnedIpRoute {
+    /// Network for the private destination.
+    pub network: u64,
+    /// Authorized remote member for this scope.
+    pub member: u64,
+    /// Exact source approved by the host and authenticated by the native node.
+    pub source: Ipv4Addr,
+    /// Exact destination on the active host interface.
+    pub destination: Ipv4Addr,
+}
+
+impl OwnedIpRoute {
+    fn destination_key(self) -> Destination {
+        (self.network, self.destination)
+    }
+
+    fn allows(self, origin: OwnedIpOrigin) -> bool {
+        self.network == origin.network
+            && self.network >> 24 == origin.controller
+            && self.member == origin.member
+            && self.source == origin.source
+            && self.destination == origin.destination
+    }
+}
+
+enum Admission {
+    Exact(OwnedIpRoute),
+    #[cfg(feature = "private-service-ports")]
+    Service(crate::private_service_ports::ServicePortPolicy),
+}
+
+struct Installed {
+    admission: Admission,
+    gate: Arc<WriteGate>,
+    packets: mpsc::Sender<OwnedIpFrame>,
+}
+
+struct ClaimedDestination {
+    ownership: Claim,
+    installed: Option<Installed>,
+}
+
+struct State {
+    epoch: u64,
+    revision: u64,
+    closed: bool,
+    bound: bool,
+    // Keep the exact ownership of retired work. Mapped ports retain their
+    // deny entry, while unrelated packets on a shared address stay ordinary.
+    claimed: BTreeMap<Destination, ClaimedDestination>,
+}
+
+impl State {
+    fn changed(&mut self) {
+        if let Some(next) = self.revision.checked_add(1) {
+            self.revision = next;
+        } else {
+            self.closed = true;
+        }
+    }
+}
+
+/// One inbox per runtime instance. Unclaimed destinations use the ordinary port.
+pub struct OwnedIpInbox {
+    state: Mutex<State>,
+    wire_revision: AtomicU64,
+    ready: Notify,
+}
+
+pub(crate) struct WireDispatch<'a>(&'a AtomicU64);
+
+impl Drop for WireDispatch<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+impl Default for OwnedIpInbox {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State {
+                epoch: 1,
+                revision: 1,
+                closed: false,
+                bound: false,
+                claimed: BTreeMap::new(),
+            }),
+            wire_revision: AtomicU64::new(0),
+            ready: Notify::new(),
+        }
+    }
+}
+
+impl OwnedIpInbox {
+    /// The current owner epoch. Zero denotes a stopped runtime.
+    pub fn epoch(&self) -> u64 {
+        let state = self.state.lock().unwrap();
+        if state.closed { 0 } else { state.epoch }
+    }
+
+    /// Wait for the packet actor to have work. The actor drains its current scopes.
+    pub async fn ready(&self) {
+        self.ready.notified().await;
+    }
+
+    /// Replace the current host epoch and invalidate all queued receipts.
+    pub fn advance(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.changed();
+        if let Some(next) = state.epoch.checked_add(1) {
+            state.epoch = next;
+        } else {
+            state.closed = true;
+        }
+        for registration in state.claimed.values_mut() {
+            if let Some(old) = registration.installed.take() {
+                old.gate.retire();
+            }
+        }
+    }
+
+    pub(crate) fn bind_runtime(&self) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed || state.bound {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        state.bound = true;
+        Ok(())
+    }
+
+    /// Invalidate all receipts and reject future registration permanently.
+    pub(crate) fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        for registration in state.claimed.values_mut() {
+            if let Some(old) = registration.installed.take() {
+                old.gate.retire();
+            }
+        }
+    }
+
+    /// Claim a private exact destination and accept only the approved source.
+    /// The actor must independently hold its current interface/route guard at write time.
+    pub fn attach(
+        self: &Arc<Self>,
+        epoch: u64,
+        route: OwnedIpRoute,
+    ) -> io::Result<OwnedIpSubscription> {
+        if route.network >> 24 == 0
+            || route.member == 0
+            || route.member >> 40 != 0
+            || route.source == route.destination
+            || !route.source.is_private()
+            || !route.destination.is_private()
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.install(epoch, route.destination_key(), Admission::Exact(route))
+    }
+
+    /// Own only configured transport ports on a shared network IPv4 address.
+    /// The legacy service policy still owns its dedicated address exclusively.
+    #[cfg(feature = "private-service-ports")]
+    pub fn attach_service(self: &Arc<Self>, epoch: u64, policy: crate::private_service_ports::ServicePortPolicy) -> io::Result<OwnedIpSubscription> {
+        self.install(epoch, policy.key(), Admission::Service(policy))
+    }
+
+    fn install(self: &Arc<Self>, epoch: u64, key: Destination, admission: Admission) -> io::Result<OwnedIpSubscription> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed || state.epoch != epoch {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let ownership = match &admission {
+            Admission::Exact(_) => Claim::exact(),
+            #[cfg(feature = "private-service-ports")]
+            Admission::Service(policy) => Claim::service(policy),
+        };
+        if let Some(old) = state.claimed.get(&key) {
+            if old.installed.is_some() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            if !old.ownership.can_follow(&ownership) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        } else if state.claimed.len() >= MAX_DESTINATIONS {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        state.changed();
+        if state.closed {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let gate = Arc::new(WriteGate(RwLock::new(true)));
+        let (packets, receiver) = mpsc::channel(QUEUE_DEPTH);
+        let installed = Some(Installed { admission, gate: gate.clone(), packets });
+        match state.claimed.entry(key) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(ClaimedDestination { ownership, installed });
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let claimed = entry.get_mut();
+                claimed.ownership.extend(ownership);
+                claimed.installed = installed;
+            }
+        }
+        Ok(OwnedIpSubscription {
+            inbox: self.clone(),
+            key,
+            gate,
+            receiver,
+        })
+    }
+
+    // The owner thread processes native callbacks synchronously. An older
+    // packet cannot bind a new subscription after a same-address reattach.
+    pub(crate) fn enter_wire(&self) -> WireDispatch<'_> {
+        let revision = self.state.lock().unwrap().revision;
+        self.wire_revision.store(revision, Ordering::Release);
+        WireDispatch(&self.wire_revision)
+    }
+
+    pub(crate) fn deliver(&self, mut frame: OwnedIpFrame) -> bool {
+        let origin = frame.origin();
+        let state = self.state.lock().unwrap();
+        let Some(claim) = state.claimed.get(&(origin.network, origin.destination)) else {
+            return false;
+        };
+        // Ownership answers whether ordinary ingress is allowed. Admission
+        // below separately authenticates the source and current write lease.
+        if !claim.ownership.matches(frame.ip_bytes()) {
+            return false;
+        }
+        if !state.closed
+            && self.wire_revision.load(Ordering::Acquire) == state.revision
+            && let Some(installed) = &claim.installed
+            && match &installed.admission {
+                Admission::Exact(route) => {
+                    #[cfg(feature = "private-service-ports")]
+                    let direct = !frame.uses_managed_route();
+                    #[cfg(not(feature = "private-service-ports"))]
+                    let direct = true;
+                    direct && route.allows(origin)
+                }
+                #[cfg(feature = "private-service-ports")]
+                Admission::Service(policy) => {
+                    (!frame.uses_managed_route() || policy.accepts_managed_route_source()) &&
+                        policy.accepts(origin, frame.ip_bytes())
+                }
+            }
+            && let Ok(slot) = installed.packets.try_reserve()
+        {
+            frame.scope_to(installed.gate.clone());
+            slot.send(frame);
+            self.ready.notify_one();
+        }
+        true
+    }
+
+    pub(crate) fn claims_frame(&self, network: u64, frame: &EthernetFrame<'_>) -> bool {
+        if frame.ether_type != 0x0800 {
+            return false;
+        }
+        let Some(bytes) = frame
+            .payload
+            .get(16..20)
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+        else {
+            return false;
+        };
+        self.state
+            .lock()
+            .unwrap()
+            .claimed
+            .get(&(network, bytes.into()))
+            .is_some_and(|claim| claim.ownership.matches(frame.payload))
+    }
+}
+
+/// Unique consumer for one approved route in the current host epoch.
+pub struct OwnedIpSubscription {
+    inbox: Arc<OwnedIpInbox>,
+    key: Destination,
+    gate: Arc<WriteGate>,
+    receiver: mpsc::Receiver<OwnedIpFrame>,
+}
+
+impl OwnedIpSubscription {
+    /// Whether this subscription's generation still allows packet operations.
+    #[cfg(feature = "private-service-ports")]
+    pub fn is_current(&self) -> bool { self.gate.acquire().is_ok() }
+
+    /// Take one authenticated receipt for dispatch on the app's packet actor.
+    /// Empty returns None and a revoked route reports PermissionDenied.
+    pub fn next(&mut self) -> io::Result<Option<OwnedIpFrame>> {
+        let _active = self.gate.acquire()?;
+        for _ in 0..QUEUE_DEPTH {
+            match self.receiver.try_recv() {
+                Ok(frame) if frame.still_native_current() => return Ok(Some(frame)),
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    return Err(io::ErrorKind::NotConnected.into());
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for OwnedIpSubscription {
+    fn drop(&mut self) {
+        let mut state = self.inbox.state.lock().unwrap();
+        if let Some(slot) = state.claimed.get_mut(&self.key)
+            && slot.installed
+                .as_ref()
+                .is_some_and(|entry| Arc::ptr_eq(&entry.gate, &self.gate))
+        {
+            slot.installed = None;
+            state.changed();
+        }
+        self.gate.retire();
+    }
+}
+
+#[cfg(test)]
+#[path = "owned_ingress_wire_tests.rs"]
+mod wire_tests;
