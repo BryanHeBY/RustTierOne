@@ -93,6 +93,9 @@ impl<S: StateStore> Node<S> {
         if self.callbacks.halted {
             return Err(Error::Halted);
         }
+        // The native core owns the signed world and can install a newer
+        // authenticated revision at any time. Never undo it to roll back the
+        // separate, local seed/name file. Report which step needs a retry.
         if let Some(encoded) = encoded {
             self.apply_moon(world, encoded)?;
         }
@@ -109,7 +112,18 @@ impl<S: StateStore> Node<S> {
         }
         let changed = previous.as_ref() != Some(&orbit);
         if changed {
-            self.persist_moon_orbit(world, Some(&orbit))?;
+            self.persist_moon_orbit(world, Some(&orbit)).map_err(|error| {
+                if let (Some(_), Error::State(source)) = (encoded, &error) {
+                    let kind = source.kind();
+                    return Error::State(io::Error::new(
+                        kind,
+                        format!(
+                            "signed Moon {world:016x} is installed. Orbit metadata durability could not be confirmed: {source}"
+                        ),
+                    ));
+                }
+                error
+            })?;
         }
         if let Err(error) = self.orbit(world, orbit.seed) {
             if changed {
@@ -298,7 +312,7 @@ impl<S: StateStore> Node<S> {
         endpoint: crate::ResolvedMoonEndpoint,
         local_socket: Option<i64>,
         payload: &[u8],
-    ) -> Result<bool, Error> {
+    ) -> Result<bool, crate::RuntimeError> {
         let socket = match (endpoint.local_socket(), local_socket) {
             (Some(expected), None) => expected,
             (Some(expected), Some(socket)) if expected == socket => socket,
@@ -325,7 +339,7 @@ impl<S: StateStore> Node<S> {
         &mut self,
         path: crate::DirectUserMessagePath,
         payload: &[u8],
-    ) -> Result<bool, Error> {
+    ) -> Result<bool, crate::RuntimeError> {
         self.send_direct_message(0, path.origin.as_u64(), path.socket, path.remote, payload)
     }
 
@@ -337,17 +351,17 @@ impl<S: StateStore> Node<S> {
         socket: i64,
         remote: std::net::SocketAddr,
         payload: &[u8],
-    ) -> Result<bool, Error> {
+    ) -> Result<bool, crate::RuntimeError> {
         let address = crate::net::to_native(remote);
         let length = payload
             .len()
             .try_into()
             .map_err(|_| Error::PacketTooLarge)?;
-        let mut queued = false;
+        let mut status = 0;
         self.call(|node| {
             // SAFETY: Native copies the datagram through the callback before returning.
-            queued = unsafe {
-                ffi::ZT_RustTier_sendMoonSpeedMessage(
+            status = unsafe {
+                ffi::ZT_RustTier_sendMoonSpeedMessageStatus(
                     node,
                     world,
                     peer,
@@ -356,10 +370,17 @@ impl<S: StateStore> Node<S> {
                     payload.as_ptr().cast(),
                     length,
                 )
-            } != 0;
+            };
             ffi::ZT_RESULT_OK
         })?;
-        Ok(queued)
+        // The authenticated envelope is already sized here. Retrying exactly
+        // the same payload as if an output slot were full cannot make it fit.
+        if status == -1 {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, super::MoonPathMtuExceeded).into(),
+            );
+        }
+        Ok(status == 1)
     }
 
     /// Start a one-shot diagnostic on a concrete path to a trusted Moon root.

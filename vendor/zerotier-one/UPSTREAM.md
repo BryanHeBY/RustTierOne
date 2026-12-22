@@ -84,4 +84,6 @@ Adaptive paths sample ECHO round trips on both active and idle links. Successful
 
 RustTier's peer credential queries check the active network and known peer before requesting a refresh. The refresh uses the core's existing, rate-limited membership request; it does not grant authorization or replace the credential verifier. The Rust host uses current verified membership when selecting a speed-test network and uses signed address ownership for public networks.
 
+RustTier selects the longest matching positive physical MTU in `Topology::getOutboundPathInfo`. The first matching rule still selects trust, even with a zero trust ID. Bond link limits still constrain the resulting budget. The internal `ZT_RustTier_sendMoonSpeedMessageStatus` reports an authenticated oversize direct message separately from a blocked send. The previous boolean entry point still returns success only for an admitted message. No native packet format changes are required.
+
 See [LICENSE.txt](LICENSE.txt) for the upstream license boundary and [LICENSE-MPL.txt](LICENSE-MPL.txt) for the core. Files under `ext/` retain their original terms and notices.

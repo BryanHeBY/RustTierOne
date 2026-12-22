@@ -4,6 +4,7 @@ mod bonding;
 mod callbacks;
 mod memberships;
 mod moons;
+
 mod snapshots;
 
 #[cfg(test)]
@@ -23,6 +24,22 @@ pub use memberships::NetworkMembership;
 
 use crate::host::{Detached, encode_mac};
 use crate::{AddressPrefix, EthernetFrame, Host, PhysicalPathConfig, StateStore, net};
+
+// Keep the public RuntimeError and C ABI stable. Diagnostics can distinguish
+// the selected path's size limit from unrelated InvalidData errors by type.
+#[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+#[derive(Debug)]
+pub(crate) struct MoonPathMtuExceeded;
+
+#[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+impl std::fmt::Display for MoonPathMtuExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Moon diagnostic packet exceeds the selected physical path MTU")
+    }
+}
+
+#[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+impl std::error::Error for MoonPathMtuExceeded {}
 
 /// A 40-bit ZeroTier node address.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

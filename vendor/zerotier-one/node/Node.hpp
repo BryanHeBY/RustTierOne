@@ -85,7 +85,7 @@ class Node : public NetworkController::Sender {
 	int64_t moonProbeLatency(uint64_t packetId);
 	bool receiveMoonProbe(uint64_t packetId, const Address& root, const Path& path, bool authenticatedDirectly);
 	void reportDirectUserMessage(void* tPtr, const ZT_UserMessage& message, const Path& path);
-	bool sendMoonSpeedMessage(uint64_t world, uint64_t recipient, int64_t socket, const InetAddress& address, const void* data, unsigned int length);
+	int sendMoonSpeedMessage(uint64_t world, uint64_t recipient, int64_t socket, const InetAddress& address, const void* data, unsigned int length);
 	uint64_t address() const;
 	void status(ZT_NodeStatus* status) const;
 	ZT_PeerList* peers() const;

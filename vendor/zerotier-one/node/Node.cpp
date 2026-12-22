@@ -1054,20 +1054,20 @@ void Node::reportDirectUserMessage(void* tPtr, const ZT_UserMessage& message, co
 	postEvent(tPtr, ZT_EVENT_RUSTTIER_DIRECT_USER_MESSAGE, &event);
 }
 
-bool Node::sendMoonSpeedMessage(uint64_t world, uint64_t recipient, int64_t socket, const InetAddress& address, const void* data, unsigned int length)
+int Node::sendMoonSpeedMessage(uint64_t world, uint64_t recipient, int64_t socket, const InetAddress& address, const void* data, unsigned int length)
 {
 	const Address destination(recipient);
 	if (destination.toInt() != recipient || destination.isReserved() || destination == RR->identity.address() || ! data || ! length || length > ZT_RUSTTIER_MOON_SPEED_MAX_PAYLOAD || socket < -1
 		|| ! ZT_RustTier_isMoonEndpointAddress(&address) || ! shouldUsePathForZeroTierTraffic(nullptr, destination, socket, address, false)) {
-		return false;
+		return 0;
 	}
 	const auto peer = RR->topology->getPeer(nullptr, destination);
 	if (! peer) {
-		return false;
+		return 0;
 	}
 	if (world) {
 		if (! RR->topology->isMoonRootIdentity(world, peer->identity())) {
-			return false;
+			return 0;
 		}
 	}
 	else {
@@ -1078,7 +1078,7 @@ bool Node::sendMoonSpeedMessage(uint64_t world, uint64_t recipient, int64_t sock
 			return route.origin == recipient && route.socket == socket && route.address == address && route.observed <= time && time - route.observed < 30000;
 		});
 		if (! observed) {
-			return false;
+			return 0;
 		}
 	}
 
@@ -1088,7 +1088,7 @@ bool Node::sendMoonSpeedMessage(uint64_t world, uint64_t recipient, int64_t sock
 	packet.armor(peer->key(), true, false, peer->aesKeysIfSupported(), peer->identity());
 	const auto mtu = RR->topology->getOutboundPathMtu(address, RR->topology->knownPathMtu(socket, address));
 	if (packet.size() > mtu) {
-		return false;
+		return -1;
 	}
 	return putDirectPacket(nullptr, socket, address, packet.data(), packet.size());
 }
@@ -1675,14 +1675,19 @@ int64_t ZT_RustTier_moonProbeLatency(ZT_Node* node, uint64_t packetId)
 	return node ? reinterpret_cast<ZeroTier::Node*>(node)->moonProbeLatency(packetId) : -1;
 }
 
-int ZT_RustTier_sendMoonSpeedMessage(ZT_Node* node, uint64_t world, uint64_t peer, int64_t socket, const struct sockaddr_storage* address, const void* data, unsigned int length)
+int ZT_RustTier_sendMoonSpeedMessageStatus(ZT_Node* node, uint64_t world, uint64_t peer, int64_t socket, const struct sockaddr_storage* address, const void* data, unsigned int length)
 {
 	try {
-		return node && address && reinterpret_cast<ZeroTier::Node*>(node)->sendMoonSpeedMessage(world, peer, socket, ZeroTier::InetAddress(address), data, length);
+		return node && address ? reinterpret_cast<ZeroTier::Node*>(node)->sendMoonSpeedMessage(world, peer, socket, ZeroTier::InetAddress(address), data, length) : 0;
 	}
 	catch (...) {
 		return 0;
 	}
+}
+
+int ZT_RustTier_sendMoonSpeedMessage(ZT_Node* node, uint64_t world, uint64_t peer, int64_t socket, const struct sockaddr_storage* address, const void* data, unsigned int length)
+{
+	return ZT_RustTier_sendMoonSpeedMessageStatus(node, world, peer, socket, address, data, length) == 1;
 }
 
 void ZT_RustTier_refreshMoons(ZT_Node* node)

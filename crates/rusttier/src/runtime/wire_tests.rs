@@ -905,6 +905,99 @@ fn direct_moon_speed_test_only_uses_authenticated_exact_routes() {
     let probe = client_host.borrow_mut().sent.pop().unwrap();
     assert_eq!((probe.socket, probe.remote), (9, root_address));
 
+    // A small control message can succeed on a path that cannot fit a
+    // measurement. Test both kinds of socket at the native callback, where
+    // the 18+4+1024 byte message also carries 36 bytes of envelope overhead.
+    for (remote, wider, specific) in [
+        (root_address, "10.30.1.0", 32),
+        ("[fd30:1::2]:19993".parse().unwrap(), "fd30:1::", 128),
+    ] {
+        let broad = crate::AddressPrefix {
+            address: wider.parse().unwrap(),
+            prefix_len: if remote.is_ipv4() { 24 } else { 64 },
+        };
+        let narrow = crate::AddressPrefix {
+            address: remote.ip(),
+            prefix_len: specific,
+        };
+        let wide_config = crate::PhysicalPathConfig {
+            mtu: 1400,
+            trusted_path_id: 0,
+        };
+        let narrow_config = crate::PhysicalPathConfig {
+            mtu: 880,
+            trusted_path_id: 0,
+        };
+        let udp = ResolvedMoonEndpoint::udp(world, root.id().as_u64(), remote);
+        let tcp = ResolvedMoonEndpoint::stream(
+            world,
+            root.id().as_u64(),
+            remote,
+            crate::moon_tcp::FIRST_STREAM_SOCKET,
+        )
+        .unwrap();
+        for paths in [
+            [(broad, wide_config), (narrow, narrow_config)],
+            [(narrow, narrow_config), (broad, wide_config)],
+        ] {
+            client
+                .configure_local(NodeOptions::default(), &paths)
+                .unwrap();
+            for target in [udp, tcp] {
+                let data = [0xa7; 18 + 4 + 1024];
+                client_host.borrow_mut().sent.clear();
+                assert!(
+                    client
+                        .send_moon_speed_message(target, None, &[7u8; 31])
+                        .unwrap()
+                );
+                assert_eq!(client_host.borrow_mut().sent.pop().unwrap().remote, remote);
+                let err = client
+                    .send_moon_speed_message(target, None, &data)
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, crate::RuntimeError::Io(e) if e.kind() == io::ErrorKind::InvalidData)
+                );
+                assert!(err.to_string().contains("physical path MTU"));
+                assert!(client_host.borrow().sent.is_empty());
+            }
+        }
+        client
+            .set_physical_path(
+                narrow,
+                Some(crate::PhysicalPathConfig {
+                    mtu: 1081,
+                    trusted_path_id: 0,
+                }),
+            )
+            .unwrap();
+        assert!(
+            client
+                .send_moon_speed_message(udp, None, &[7u8; 1046])
+                .is_err()
+        );
+        client
+            .set_physical_path(
+                narrow,
+                Some(crate::PhysicalPathConfig {
+                    mtu: 1082,
+                    trusted_path_id: 0,
+                }),
+            )
+            .unwrap();
+        assert!(
+            client
+                .send_moon_speed_message(udp, None, &[7u8; 1046])
+                .unwrap()
+        );
+        client.set_physical_path(narrow, None).unwrap();
+        assert!(
+            client
+                .send_moon_speed_message(udp, None, &[7u8; 1046])
+                .unwrap()
+        );
+    }
+
     root.background_tasks(now + 30_001).unwrap();
     assert!(!root.reply_moon_speed_message(observed, b"stale").unwrap());
 }

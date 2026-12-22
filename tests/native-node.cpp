@@ -984,10 +984,46 @@ void networkMetricsFollowTheLastActiveMember()
 	ZT_Node_delete(b);
 }
 
+void longestMtuPrefixPreservesPathTrustAndBondBudget()
+{
+	using namespace ZeroTier;
+	Host host;
+	ZT_Node *raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto *node = reinterpret_cast<Node *>(raw);
+	ZT_Node_Config options{};
+	for (const bool v6 : {false, true}) {
+		ZT_RustTier_PhysicalPath paths[2]{};
+		paths[0].network = InetAddress(v6 ? "2001:db8::/64" : "192.0.2.0/24");
+		paths[1].network = InetAddress(v6 ? "2001:db8::9/128" : "192.0.2.9/32");
+		paths[0].configuration.mtu = 1400;
+		paths[0].configuration.trustedPathId = 71;
+		paths[1].configuration.mtu = 880;
+		paths[1].configuration.trustedPathId = 72;
+		const InetAddress remote(v6 ? "2001:db8::9/9993" : "192.0.2.9/9993");
+		for (unsigned i = 0; i < 2; ++i) {
+			assert(ZT_RustTier_configureLocal(raw, &options, paths, 2) == ZT_RESULT_OK);
+			uint64_t trust = 0;
+			assert(node->RR->topology->getOutboundPathMtu(remote, 0, trust) == 880);
+			assert(trust == 71);
+			assert(node->RR->topology->getOutboundPathMtu(remote, 755, trust) == 755);
+			assert(trust == 71);
+			std::swap(paths[0], paths[1]);
+		}
+		paths[1].configuration.mtu = 0;
+		assert(ZT_RustTier_configureLocal(raw, &options, paths, 2) == ZT_RESULT_OK);
+		uint64_t trust = 0;
+		assert(node->RR->topology->getOutboundPathMtu(remote, 0, trust) == 1400);
+		assert(trust == 71);
+	}
+	ZT_Node_delete(raw);
+}
+
 } // namespace
 
 int main()
 {
+	longestMtuPrefixPreservesPathTrustAndBondBudget();
 	nodeInitializationRecoversFromTopologyFailure();
 	controllerBlocksDeduplicateOnlyAfterPersistence();
 	cachedPeerIsReturnedOnFirstLookup();

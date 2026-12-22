@@ -334,13 +334,24 @@ class Topology {
 	 */
 	inline void getOutboundPathInfo(const InetAddress& physicalAddress, unsigned int& mtu, uint64_t& trustedPathId)
 	{
-		for (unsigned int i = 0, j = _numConfiguredPhysicalPaths; i < j; ++i) {
-			if (_physicalPathConfig[i].first.containsAddress(physicalAddress)) {
-				trustedPathId = _physicalPathConfig[i].second.trustedPathId;
-				if (_physicalPathConfig[i].second.mtu > 0) {
-					mtu = _physicalPathConfig[i].second.mtu;
-				}
-				return;
+		bool matchedTrust = false;
+		bool matchedMtu = false;
+		unsigned int mtuPrefix = 0;
+		for (unsigned int i = 0; i < _numConfiguredPhysicalPaths; ++i) {
+			const auto& entry = _physicalPathConfig[i];
+			if (! entry.first.containsAddress(physicalAddress)) {
+				continue;
+			}
+			// Retain the original first-match trust policy. MTU overrides are independent.
+			if (! matchedTrust) {
+				trustedPathId = entry.second.trustedPathId;
+				matchedTrust = true;
+			}
+			const unsigned int bits = entry.first.netmaskBits();
+			if (entry.second.mtu > 0 && (! matchedMtu || bits > mtuPrefix)) {
+				mtu = entry.second.mtu;
+				mtuPrefix = bits;
+				matchedMtu = true;
 			}
 		}
 	}

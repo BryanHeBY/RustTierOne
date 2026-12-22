@@ -290,3 +290,99 @@ async fn paused_membership_retires_its_port_and_survives_restart() {
     assert!(node.network_memberships().await.unwrap().is_empty());
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn signed_moon_metadata_failure_remains_readable_and_retryable() {
+    use crate::{
+        DirectoryStateStore, Identity, MoonRoot, StateKey, StateStore, WorldSigningKey, WorldType,
+        sign_world,
+    };
+    struct StopAtMetadata(DirectoryStateStore, bool);
+    impl StateStore for StopAtMetadata {
+        fn load(&mut self, key: StateKey) -> std::io::Result<Option<Vec<u8>>> {
+            self.0.load(key)
+        }
+        fn save(&mut self, key: StateKey, value: Option<&[u8]>) -> std::io::Result<()> {
+            if matches!(key, StateKey::MoonOrbit(_)) && value.is_some() {
+                if self.1 {
+                    self.0.save(key, value)?;
+                }
+                return Err(std::io::Error::other("fixture metadata I/O"));
+            }
+            self.0.save(key, value)
+        }
+    }
+    for published_before_error in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let root = Identity::generate(None).unwrap();
+        let world = root.address().as_u64();
+        let signer = WorldSigningKey::generate().unwrap();
+        let signed = sign_world(
+            WorldType::Moon,
+            world,
+            7,
+            &signer,
+            signer.public_key(),
+            &[MoonRoot {
+                public_identity: root.public_string().unwrap(),
+                stable_endpoints: vec!["192.0.2.9:9993".parse().unwrap()],
+            }],
+        )
+        .unwrap();
+        let world_path = home
+            .path()
+            .join("moons.d")
+            .join(format!("{world:016x}.moon"));
+        let open = || DirectoryStateStore::open(home.path()).unwrap();
+        let runtime = NodeRuntime::start(
+            StopAtMetadata(open(), published_before_error),
+            NoWire,
+            NodeOptions::default(),
+        )
+        .await
+        .unwrap();
+        let node = runtime.handle();
+        let error = node
+            .configure_moon(world, None, Some("Office".into()), Some(signed.clone()))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("is installed. Orbit metadata durability could not be confirmed")
+        );
+        assert!(node.managed_moons().await.unwrap()[0].name.is_empty());
+        assert_eq!(std::fs::read(&world_path).unwrap(), signed);
+        runtime.shutdown().await.unwrap();
+
+        let runtime = NodeRuntime::start(open(), NoWire, NodeOptions::default())
+            .await
+            .unwrap();
+        let node = runtime.handle();
+        assert_eq!(node.moons().await.unwrap()[0].timestamp, 7);
+        assert_eq!(
+            node.managed_moons().await.unwrap()[0].name,
+            if published_before_error { "Office" } else { "" }
+        );
+        node.configure_moon(world, None, Some("Office".into()), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&world_path).unwrap(), signed);
+        runtime.shutdown().await.unwrap();
+
+        let runtime = NodeRuntime::start(open(), NoWire, NodeOptions::default())
+            .await
+            .unwrap();
+        let node = runtime.handle();
+        assert_eq!(node.managed_moons().await.unwrap()[0].name, "Office");
+        node.deorbit(world).await.unwrap();
+        assert!(node.managed_moons().await.unwrap().is_empty());
+        assert!(!world_path.exists());
+        runtime.shutdown().await.unwrap();
+        let runtime = NodeRuntime::start(open(), NoWire, NodeOptions::default())
+            .await
+            .unwrap();
+        assert!(runtime.handle().managed_moons().await.unwrap().is_empty());
+        runtime.shutdown().await.unwrap();
+    }
+}
