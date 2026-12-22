@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, main, mock
 from zipfile import ZipFile
 import json
+import tarfile
 
 import release
 
@@ -82,6 +83,37 @@ class SdkProvenanceTests(TestCase):
                     )
                     self.assertEqual(json.loads(packaged["manifest.json"])["source_commit"], COMMIT)
                     self.assertEqual(packaged[release.LIBRARIES[target][0]], b"inert test fixture")
+
+    def test_repacking_with_a_different_clock_preserves_bytes_and_modes(self):
+        for name, data in self.files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        for program in release.PROGRAMS:
+            (self.root / program).write_bytes(b"inert binary")
+        outputs = []
+        for stamp in (1_600_000_000, 1_800_000_000):
+            dest = self.root / str(stamp)
+            with (
+                mock.patch("time.time", return_value=stamp),
+                mock.patch.object(release, "revision", return_value=COMMIT),
+                mock.patch.object(release.subprocess, "check_output", return_value=b""),
+            ):
+                release.package_sdk(TARGET, self.root, dest)
+                release.package_linux(TARGET, self.root, dest)
+            sdk = dest / release.sdk_name(TARGET)
+            linux = dest / release.linux_name(TARGET)
+            outputs.append((sdk.read_bytes(), linux.read_bytes()))
+            with ZipFile(sdk) as archive:
+                for entry in archive.infolist():
+                    self.assertEqual(entry.date_time, (1980, 1, 1, 0, 0, 0))
+                    self.assertEqual(entry.external_attr >> 16, 0o100644)
+            with tarfile.open(linux) as archive:
+                for member in archive:
+                    self.assertEqual(member.mode, 0o755 if "/bin/" in member.name else 0o644)
+                    if "/bin/" in member.name:
+                        self.assertEqual(archive.extractfile(member).read(), b"inert binary")
+        self.assertEqual(*outputs)
 
     def test_requires_pinned_and_clean_checkout(self):
         with mock.patch.object(release, "revision", return_value=COMMIT):

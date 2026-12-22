@@ -2,6 +2,7 @@
 """Create and verify the versioned archives attached to RustTierOne releases."""
 
 import argparse
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ from shutil import copyfile
 import subprocess
 import tarfile
 import tomllib
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,10 +104,15 @@ def package_sdk(target, staged, output):
         raise ValueError("staged SDK header does not match the clean source checkout")
     metadata = manifest(target, files, source_commit)
     output.mkdir(parents=True, exist_ok=True)
-    with ZipFile(output / sdk_name(target), "w", ZIP_DEFLATED) as archive:
-        for name, data in files.items():
-            archive.writestr(name, data)
-        archive.writestr("manifest.json", json.dumps(metadata, indent=2) + "\n")
+    files["manifest.json"] = (json.dumps(metadata, indent=2) + "\n").encode("utf-8")
+    with ZipFile(output / sdk_name(target), "w") as archive:
+        for name, data in sorted(files.items()):
+            # ZIP's earliest DOS date is 1980. Supplying both date and Unix mode
+            # keeps identical staged inputs independent of local time and host OS.
+            entry = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            entry.create_system = 3
+            entry.external_attr = 0o100644 << 16
+            archive.writestr(entry, data, compress_type=ZIP_DEFLATED)
 
 
 def read_sdk(target, path, release_source=None):
@@ -168,8 +174,14 @@ def package_linux(target, binaries, output):
         "UPSTREAM.md": ROOT / "vendor/zerotier-one/UPSTREAM.md",
     })
     output.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(output / filename, "w:gz") as archive:
-        for name, source in files.items():
+    # TarInfo already uses the epoch. The outer gzip header would otherwise
+    # include the wall clock and the original file name on every repack.
+    with (
+        (output / filename).open("wb") as raw,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as compressed,
+        tarfile.open(mode="w", fileobj=compressed) as archive,
+    ):
+        for name, source in sorted(files.items()):
             with source.open("rb") as stream:
                 info = tarfile.TarInfo(f"{prefix}/{name}")
                 info.mode = 0o755 if name.startswith("bin/") else 0o644

@@ -17,3 +17,12 @@ dirty checkout; commit the intended source before building the library and
 packaging it. The release workflow also compiles and runs the public C fixture
 against the packaged library on its target platform to check binary agreement
 with the header. The ZIP's manifest alone does not prove binary provenance.
+
+For fixed inputs and the same compressor, the SDK ZIP uses sorted entries,
+the earliest DOS timestamp and regular-file mode 0644. Linux tarballs use a
+zero gzip timestamp and no embedded filename. Binary programs retain mode
+0755. Run `python3 -B -m unittest discover -s packaging -p test_release.py`
+to compare two synthetic builds with different wall clocks. Compiler output,
+signatures and the provenance of independent private SDKs require separate
+checks. The workspace's path dependencies and external native source still
+require a complete source tree. These archive rules do not enable Cargo publication.
