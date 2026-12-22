@@ -4,34 +4,32 @@ use std::collections::BTreeSet;
 use std::io;
 use std::time::Duration;
 
-use rusttier::{FramePort, NetworkConfig, NetworkStatus, NodeHandle};
+use rusttier::{FramePort, NetworkConfig, NetworkStatus, NodeHandle, ReceivedFrame};
 
 use crate::policy::{NetworkPolicies, NetworkPolicy};
 use crate::routes::RouteWorker;
 
-use super::frames::{HEADER_LEN, decode_frame, forward_frame};
 use super::link::Tap;
 use super::queues::{TapQueues, write_frame};
 use super::{MulticastGroup, TapState, TapStates};
 
 struct ActiveTap {
     routes: RouteWorker,
-    queues: Option<TapQueues>,
+    queues: TapQueues,
+    pending: Option<ReceivedFrame>,
     tap: Tap,
 }
 
 impl ActiveTap {
     async fn close(self) {
+        self.queues.close().await;
         self.routes.stop().await;
-        if let Some(queues) = self.queues {
-            queues.close().await;
-        }
         // The primary device is released when all queue descriptors are closed.
     }
 }
 
 pub(super) async fn run_port(
-    node: &NodeHandle,
+    node: NodeHandle,
     port: &mut FramePort,
     states: &TapStates,
     policies: &NetworkPolicies,
@@ -57,7 +55,7 @@ pub(super) async fn run_port(
 }
 
 async fn bridge(
-    node: &NodeHandle,
+    node: NodeHandle,
     port: &mut FramePort,
     states: &TapStates,
     policies: &NetworkPolicies,
@@ -69,7 +67,6 @@ async fn bridge(
     let sender = port.sender();
     let mut policy_updates = policies.subscribe(network);
     let mut tap = None::<ActiveTap>;
-    let mut buffer = vec![0; 65_536];
     let mut scan = tokio::time::interval(Duration::from_secs(1));
     scan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut route_retry = tokio::time::interval_at(
@@ -96,32 +93,31 @@ async fn bridge(
             }
             if tap.is_none() {
                 let mut device = Tap::open(&config, states, queue_count > 1).await?;
-                let queues = (queue_count > 1)
-                    .then(|| {
-                        TapQueues::attach(
-                            &device.device,
-                            &device.name,
-                            sender.clone(),
-                            device.mtu,
-                            queue_count,
-                        )
-                    })
-                    .transpose()?;
+                // Start readers only after applying the initial MTU and policy.
+                device.apply(&config, &policy).await?;
+                let queues = TapQueues::attach(
+                    &device.device,
+                    &device.name,
+                    sender.clone(),
+                    device.mtu,
+                    queue_count,
+                )?;
                 tap = Some(ActiveTap {
                     routes: device.route_worker(),
                     queues,
+                    pending: None,
                     tap: device,
                 });
+            } else if let Some(active) = tap.as_mut() {
+                active.tap.apply(&config, &policy).await?;
+                active.queues.set_mtu(active.tap.mtu);
             }
-            let ActiveTap { routes, queues, tap } = tap.as_mut().unwrap();
-            tap.apply(&config, &policy).await?;
-            if let Some(queues) = queues.as_ref() {
-                queues.set_mtu(tap.mtu);
-            }
+            let ActiveTap { routes, queues, pending, tap } = tap.as_mut().unwrap();
+            let mtu = queues.mtu.clone();
             routes.submit(tap.route_plan(
                 &config,
                 &policy,
-                default_route_available(node, &config, &policy).await?,
+                default_route_available(node.clone(), &config, &policy).await?,
             ));
             #[cfg(feature = "linux-split-dns")]
             tap.dns.configure(&config.dns, policy.dns);
@@ -137,34 +133,33 @@ async fn bridge(
                         break;
                     }
                     _ = policy_updates.changed() => break,
-                    error = async { queues.as_mut().unwrap().stopped().await }, if queues.is_some() => return Err(error),
-                    size = tap.device.recv(&mut buffer), if queues.is_none() => {
-                        let size = size?;
-                        if size == 0 {
-                            return Err(io::ErrorKind::UnexpectedEof.into());
-                        }
-                        if size <= HEADER_LEN + usize::from(tap.mtu)
-                            && let Some(frame) = decode_frame(&buffer[..size])
-                        {
-                            forward_frame(&sender, frame).await?;
+                    error = queues.stopped() => return Err(error),
+                    frame = port.receive_guarded(), if pending.is_none() => {
+                        let Some(frame) = frame else { return Ok(()) };
+                        if queue_count > 1 {
+                            queues.deliver(frame, &states.write_drops)?;
+                        } else {
+                            // Preserve single-queue backpressure. Only one frame
+                            // may be in flight, with no extra FIFO or drop point.
+                            *pending = Some(frame);
                         }
                     }
-                    frame = port.receive_guarded() => {
-                        let Some(frame) = frame else { return Ok(()) };
-                        if let Some(queues) = queues.as_ref() {
-                            queues.deliver(frame);
-                        } else if frame.frame().payload.len() <= usize::from(tap.mtu) {
-                            write_frame(&tap.device, &frame).await?;
-                        }
+                    result = async {
+                        write_frame(&tap.device, pending.as_ref().unwrap(), &mtu).await
+                    }, if pending.is_some() => {
+                        // write_frame only yields before a write, so cancellation
+                        // on policy refresh can safely retry this guarded frame.
+                        result?;
+                        *pending = None;
                     }
                     _ = scan.tick() => {
                         if tap.reconcile_addresses().await? {
-                            routes.submit(tap.route_plan(&config, &policy, default_route_available(node, &config, &policy).await?));
+                            routes.submit(tap.route_plan(&config, &policy, default_route_available(node.clone(), &config, &policy).await?));
                             sync_groups(port, subscriptions, tap.groups()).await?;
                         }
                     }
                     _ = route_retry.tick() => {
-                        routes.submit(tap.route_plan(&config, &policy, default_route_available(node, &config, &policy).await?));
+                        routes.submit(tap.route_plan(&config, &policy, default_route_available(node.clone(), &config, &policy).await?));
                         sync_groups(port, subscriptions, tap.groups()).await?;
                     }
                 }
@@ -179,7 +174,7 @@ async fn bridge(
 }
 
 async fn default_route_available(
-    node: &NodeHandle,
+    node: NodeHandle,
     config: &NetworkConfig,
     policy: &NetworkPolicy,
 ) -> io::Result<bool> {

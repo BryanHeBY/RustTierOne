@@ -74,6 +74,8 @@ pub use moon_diagnostic::MoonDiagnosticError;
 #[cfg(feature = "moon-endpoints")]
 pub use moon_endpoints::ResolvedMoonEndpoint;
 pub use moon_endpoints::{MoonEndpoint, MoonEndpointHost, MoonTransport};
+#[cfg(all(feature = "moon-endpoints", feature = "speed-diagnostics"))]
+pub use moon_tcp::MoonTcpQueueStats;
 #[cfg(feature = "moon-endpoints")]
 pub use moon_tcp::{MoonTcpStreams, MoonTcpTransport};
 pub use net::{
@@ -92,7 +94,7 @@ pub use peer_speed_test::{
 };
 pub use runtime::{
     FramePort, FrameSender, NodeHandle, NodeRuntime, OwnedFrame, ReceivedFrame, RuntimeError,
-    RuntimeEvent,
+    RuntimeEvent, RuntimeQueueStats,
 };
 #[doc(hidden)]
 pub use state::directory_watch::{StateDirectoryWatch, is_state_alias};

@@ -113,12 +113,13 @@ impl FramePort {
                 packet.authorization,
                 &self.sender.token,
                 &self.configuration,
-                None,
+                Some(packet.mtu_budget),
             ),
         })
     }
 
-    /// Send a frame through this port, subject to the current network authorization.
+    /// Submit an authorized frame to the node. As with [`FrameSender::send`],
+    /// success confirms local processing only.
     pub async fn send(&self, frame: OwnedFrame) -> Result<(), RuntimeError> {
         self.sender.send(frame).await
     }
@@ -191,6 +192,20 @@ impl ReceivedFrame {
     /// grant cannot make a frame valid again after its authorization expires.
     pub fn is_authorized(&self) -> bool {
         self.delivery.is_valid(None)
+    }
+
+    /// Check authorization and the Ethernet payload against the smallest
+    /// network MTU since admission. A later increase cannot revive a stale
+    /// frame held while a TAP was blocked.
+    pub fn is_deliverable(&self) -> bool {
+        self.delivery.is_valid(Some(self.frame.payload.len()))
+    }
+
+    /// Wait for authorization loss, an incompatible MTU, or port closure.
+    pub async fn invalidated(&self) {
+        self.delivery
+            .invalidated(Some(self.frame.payload.len()))
+            .await;
     }
 
     /// Wait for this frame to expire or its runtime port to close.
@@ -269,6 +284,11 @@ pub struct FrameSender {
 impl FrameSender {
     /// Send a frame while the network is authorized. A frame queued before a
     /// change to authorization is discarded if that authorization has expired.
+    ///
+    /// A single submission can fan out, fragment or wait for a peer path.
+    /// Success does not acknowledge physical delivery. Inspect [`NodeHandle::queue_stats`]
+    /// for callback rejections and subsequent transport failures. Retrying a whole
+    /// frame after a partial fan-out can duplicate traffic on a healthy path.
     pub async fn send(&self, frame: OwnedFrame) -> Result<(), RuntimeError> {
         self.send_authorized(frame, self.token.authorization(), false, None)
             .await
@@ -443,24 +463,37 @@ async fn receive_authorized<T>(
 
 /// Owner-thread bindings shared by the driver and synchronous native callbacks.
 #[derive(Clone, Default)]
-pub(super) struct PortRegistry(Rc<RefCell<HashMap<u64, PortBinding>>>);
+pub(super) struct PortRegistry {
+    bindings: Rc<RefCell<HashMap<u64, PortBinding>>>,
+    pub(super) queues: Arc<super::RuntimeQueueStats>,
+    pub(super) fragments: Rc<RefCell<super::worker::LocalFragments>>,
+}
 
 impl PortRegistry {
     pub(super) fn deliver_frame(&self, network: u64, frame: EthernetFrame<'_>) {
-        if let Some(port) = self.0.borrow().get(&network)
+        if let Some(port) = self.bindings.borrow().get(&network)
             && let Some(authorization) = port.token.authorization()
-            && let Ok(slot) = port.frames.try_reserve()
         {
-            slot.send(AuthorizedPacket {
-                authorization,
-                mtu_budget: port.token.mtu_budget(),
-                payload: OwnedFrame::from_borrowed(frame),
-            });
+            // Count queue pressure only after authorization. Reserve before
+            // copying so a stalled TAP cannot force allocations on every drop.
+            match port.frames.try_reserve() {
+                Ok(slot) => slot.send(AuthorizedPacket {
+                    authorization,
+                    mtu_budget: port.token.mtu_budget(),
+                    payload: OwnedFrame::from_borrowed(frame),
+                }),
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    self.queues.rx_full.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    self.queues.rx_closed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
     pub(super) fn update(&self, config: NetworkConfig) {
-        if let Some(port) = self.0.borrow().get(&config.id) {
+        if let Some(port) = self.bindings.borrow().get(&config.id) {
             update_configuration(port, Some(config));
         }
     }
@@ -470,7 +503,7 @@ impl PortRegistry {
         revision: impl Fn(u64) -> u64,
         config: impl Fn(u64) -> Option<NetworkConfig>,
     ) {
-        for (&network, port) in self.0.borrow().iter() {
+        for (&network, port) in self.bindings.borrow().iter() {
             let next = revision(network);
             if port.revision.get() != Some(next) {
                 let snapshot = (next != 0).then(|| config(network)).flatten();
@@ -483,14 +516,14 @@ impl PortRegistry {
     }
 
     pub(super) fn close(&self, network: u64) {
-        if let Some(port) = self.0.borrow_mut().remove(&network) {
+        if let Some(port) = self.bindings.borrow_mut().remove(&network) {
             port.token.retire();
             update_configuration(&port, None);
         }
     }
 
     pub(super) fn owns(&self, network: u64, token: &Arc<PortToken>) -> bool {
-        self.0
+        self.bindings
             .borrow()
             .get(&network)
             .is_some_and(|port| port.is_owned_by(token))
@@ -498,7 +531,7 @@ impl PortRegistry {
 
     pub(super) fn reap_closed(&self) -> Vec<u64> {
         let mut closed = Vec::new();
-        self.0.borrow_mut().retain(|&network, port| {
+        self.bindings.borrow_mut().retain(|&network, port| {
             let retired = port.frames.is_closed();
             if retired {
                 closed.push(network);
@@ -514,7 +547,7 @@ impl PortRegistry {
         config: Option<NetworkConfig>,
         retired_ports: Arc<Notify>,
     ) -> Result<PortChannels, RuntimeError> {
-        let mut ports = self.0.borrow_mut();
+        let mut ports = self.bindings.borrow_mut();
         // Closed ports are reaped before opening another, including their groups.
         if ports.contains_key(&network) {
             return Err(RuntimeError::PortInUse(network));
@@ -552,7 +585,7 @@ impl PortRegistry {
         authorization: Option<u64>,
         ip_packet_length: Option<usize>,
     ) -> Result<(), RuntimeError> {
-        let ports = self.0.borrow();
+        let ports = self.bindings.borrow();
         let Some(port) = ports.get(&network).filter(|port| port.is_owned_by(token)) else {
             return Err(RuntimeError::PortClosed(network));
         };

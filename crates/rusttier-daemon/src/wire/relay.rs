@@ -184,6 +184,9 @@ impl Relay {
         if self.settings.allowed
             && !self.forced()
             && length >= MIN_DATAGRAM
+            // enqueue() can carry IPv4 destinations only. Receiving unrelated
+            // IPv6 UDP must not suppress fallback on a broken IPv4 path.
+            && remote.is_ipv4()
             && is_global_underlay_address(remote)
         {
             self.activity
@@ -390,7 +393,7 @@ async fn receive(
         let Some((remote, data)) = decode(&record)? else {
             continue;
         };
-        if let Ok(slot) = incoming.packets.try_reserve() {
+        if let Some(slot) = incoming.traffic.relay_input.reserve(&incoming.packets)? {
             slot.send(Datagram::owned(id, remote, data.to_vec()));
         }
     }
@@ -514,6 +517,30 @@ mod tests {
             transport.send(datagram()).await.unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[test]
+    fn only_public_ipv4_activity_refreshes_the_ipv4_fallback_clock() {
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let mut initial = Activity::new(now - FALLBACK_AFTER, wall);
+        initial.last_resume = now - FALLBACK_AFTER;
+        let relay = Relay {
+            settings: RelaySettings::default(),
+            outgoing: mpsc::channel(1).0,
+            activity: watch::channel(initial).0,
+            active: watch::channel(None).1,
+            task: None,
+        };
+        let ipv6 = "[2606:4700::1]:9993".parse().unwrap();
+        let ipv4 = "192.0.0.1:9993".parse().unwrap();
+        assert!(is_global_underlay_address(ipv6));
+        relay.record_direct(ipv6, MIN_DATAGRAM);
+        relay.record_direct("10.0.0.1:9993".parse().unwrap(), MIN_DATAGRAM);
+        relay.record_direct(ipv4, MIN_DATAGRAM - 1);
+        assert!(relay.activity.borrow().ready(now, wall));
+        relay.record_direct(ipv4, MIN_DATAGRAM);
+        assert!(!relay.activity.borrow().ready(now, wall));
     }
 
     #[test]

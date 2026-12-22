@@ -17,6 +17,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -162,6 +163,7 @@ impl NodeRuntime {
         Ok(Self {
             handle: NodeHandle {
                 id: ready.id,
+                queues: ready.queues,
                 memberships: ready.memberships,
                 commands,
                 events: Arc::new(event_receiver),
@@ -198,13 +200,64 @@ impl NodeRuntime {
 /// A cloneable command and event interface for a running node.
 #[derive(Clone)]
 pub struct NodeHandle {
+    queues: Arc<RuntimeQueueStats>,
     id: NodeId,
     memberships: watch::Receiver<BTreeSet<u64>>,
     commands: mpsc::Sender<Command>,
     events: Arc<broadcast::Receiver<RuntimeEvent>>,
 }
 
+/// Per-node counters, retained across network and port changes. These measure
+/// local queue boundaries, not peer reception or end-to-end packet loss.
+#[derive(Default, Debug)]
+pub struct RuntimeQueueStats {
+    tx_full: AtomicU64,
+    tx_closed: AtomicU64,
+    rx_full: AtomicU64,
+    rx_closed: AtomicU64,
+    fragment_rejections: AtomicU64,
+    transmit_errors: AtomicU64,
+}
+
+impl RuntimeQueueStats {
+    /// Wire callbacks refused for lack of queue space.
+    pub fn tx_full(&self) -> u64 {
+        self.tx_full.load(Ordering::Relaxed)
+    }
+
+    /// Wire callbacks refused because the transmit queue was closed.
+    pub fn tx_closed(&self) -> u64 {
+        self.tx_closed.load(Ordering::Relaxed)
+    }
+
+    /// Authorized incoming Ethernet frames refused by a full port queue.
+    pub fn rx_full(&self) -> u64 {
+        self.rx_full.load(Ordering::Relaxed)
+    }
+
+    /// Authorized incoming Ethernet frames refused by a closed port queue.
+    pub fn rx_closed(&self) -> u64 {
+        self.rx_closed.load(Ordering::Relaxed)
+    }
+
+    /// Local fragmented packet groups discarded before transmission.
+    /// These can overlap with callback refusals, so do not add the two counts.
+    pub fn fragment_rejections(&self) -> u64 {
+        self.fragment_rejections.load(Ordering::Relaxed)
+    }
+
+    /// Asynchronous transport failures after admission to the wire queue.
+    pub fn transmit_errors(&self) -> u64 {
+        self.transmit_errors.load(Ordering::Relaxed)
+    }
+}
+
 impl NodeHandle {
+    /// Read counters without polling the node or adding work to its command queue.
+    pub fn queue_stats(&self) -> Arc<RuntimeQueueStats> {
+        self.queues.clone()
+    }
+
     /// Return the local node address captured during startup.
     pub fn id(&self) -> NodeId {
         self.id
@@ -788,6 +841,11 @@ impl NodeHandle {
 
     /// Add a Moon through its seed or install a trusted signed definition.
     /// A supplied display name is local. Pass an empty name to clear an existing one.
+    ///
+    /// The signed definition is installed first. A later orbit metadata error can
+    /// leave the signed definition active and persisted. The previous metadata
+    /// stays live until a successful update. A storage error can leave newer
+    /// metadata on disk. Read back the managed Moons and retry the local update.
     pub async fn configure_moon(
         &self,
         world: u64,
@@ -948,6 +1006,7 @@ impl NodeHandle {
 }
 
 struct RuntimeReady {
+    queues: Arc<RuntimeQueueStats>,
     id: NodeId,
     memberships: watch::Receiver<BTreeSet<u64>>,
 }

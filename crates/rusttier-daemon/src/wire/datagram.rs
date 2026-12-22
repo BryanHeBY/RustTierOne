@@ -172,25 +172,29 @@ pub(super) async fn read_socket(
         traffic
             .udp_received
             .fetch_add(length as u64, Ordering::Relaxed);
-        if let Ok(slot) = incoming.try_reserve() {
-            let spare = returned.try_recv().ok().or_else(|| {
-                (allocated < SPARES).then(|| {
-                    allocated += 1;
-                    vec![0; DATAGRAM_SIZE]
-                })
-            });
-            let datagram = match spare {
-                Some(spare) => Datagram {
-                    id,
-                    remote,
-                    length,
-                    data: std::mem::replace(&mut buffer, spare),
-                    recycle: Some(recycle.clone()),
-                },
-                // Bound the number of full-size buffers per socket when the queue backs up.
-                None => Datagram::owned(id, remote, buffer[..length].to_vec()),
-            };
-            slot.send(datagram);
+        match traffic.udp_input.reserve(&incoming) {
+            Err(_) => break,
+            Ok(None) => continue,
+            Ok(Some(slot)) => {
+                let spare = returned.try_recv().ok().or_else(|| {
+                    (allocated < SPARES).then(|| {
+                        allocated += 1;
+                        vec![0; DATAGRAM_SIZE]
+                    })
+                });
+                let datagram = match spare {
+                    Some(spare) => Datagram {
+                        id,
+                        remote,
+                        length,
+                        data: std::mem::replace(&mut buffer, spare),
+                        recycle: Some(recycle.clone()),
+                    },
+                    // Bound the number of full-size buffers per socket when the queue backs up.
+                    None => Datagram::owned(id, remote, buffer[..length].to_vec()),
+                };
+                slot.send(datagram);
+            }
         }
     }
 }

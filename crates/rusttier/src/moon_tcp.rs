@@ -20,6 +20,13 @@ use crate::{
     WirePacket, WireTransport,
 };
 
+#[cfg(feature = "speed-diagnostics")]
+mod diagnostics;
+#[cfg(feature = "speed-diagnostics")]
+pub use diagnostics::MoonTcpQueueStats;
+#[cfg(feature = "speed-diagnostics")]
+type Observations = Arc<std::sync::Mutex<diagnostics::Observations>>;
+
 pub(crate) const FIRST_STREAM_SOCKET: i64 = 1 << 62;
 const PREFACE: [u8; 4] = *b"RTM\x01";
 const MAX_STREAMS: usize = 256;
@@ -38,6 +45,8 @@ struct Connection {
     listener: Option<SocketAddr>,
     remote: SocketAddr,
     outgoing: mpsc::Sender<Vec<u8>>,
+    #[cfg(feature = "speed-diagnostics")]
+    observations: Observations,
     // Dropping the sender interrupts reads and writes before draining queued frames.
     _stop: oneshot::Sender<()>,
 }
@@ -126,7 +135,13 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
             .outgoing
             .try_send(packet.payload)
             .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                mpsc::error::TrySendError::Full(_) => {
+                    #[cfg(feature = "speed-diagnostics")]
+                    {
+                        session.observations.lock().unwrap().totals.ordinary_full += 1;
+                    }
+                    io::ErrorKind::WouldBlock.into()
+                }
                 mpsc::error::TrySendError::Closed(_) => io::ErrorKind::NotConnected.into(),
             })
     }
@@ -159,9 +174,23 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
                 .outgoing
                 .try_reserve()
                 .map_err(|error| match error {
-                    mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
+                    mpsc::error::TrySendError::Full(()) => {
+                        #[cfg(feature = "speed-diagnostics")]
+                        session
+                            .observations
+                            .lock()
+                            .unwrap()
+                            .direct_full(std::time::Instant::now());
+                        io::ErrorKind::WouldBlock
+                    }
                     mpsc::error::TrySendError::Closed(()) => io::ErrorKind::NotConnected,
                 })?;
+            #[cfg(feature = "speed-diagnostics")]
+            session
+                .observations
+                .lock()
+                .unwrap()
+                .admitted(std::time::Instant::now());
             slot.send(packet.payload.to_vec());
             Ok(())
         })())
@@ -254,6 +283,21 @@ impl MoonTcpStreams {
         self.0.connections.read().unwrap().contains_key(&socket)
     }
 
+    /// Read local pressure and write timings before detaching this stream.
+    /// Counters belong to the socket lifetime and are not carried across reconnects.
+    #[cfg(feature = "speed-diagnostics")]
+    pub fn queue_stats(&self, socket: i64) -> Option<MoonTcpQueueStats> {
+        let connections = self.0.connections.read().unwrap();
+        Some(
+            connections
+                .get(&socket)?
+                .observations
+                .lock()
+                .unwrap()
+                .totals,
+        )
+    }
+
     /// Subscribe to streams detached by socket I/O, for retiring their native paths.
     pub fn closed_streams(&self) -> broadcast::Receiver<i64> {
         self.0.closed.subscribe()
@@ -301,6 +345,8 @@ async fn attach(
     .await??;
     let socket = shared.ids.fetch_add(1, Ordering::Relaxed);
     let (outgoing, packets) = mpsc::channel(32);
+    #[cfg(feature = "speed-diagnostics")]
+    let observations = Observations::default();
     let (stop, stopped) = oneshot::channel();
     shared.connections.write().unwrap().insert(
         socket,
@@ -309,17 +355,25 @@ async fn attach(
             expected,
             listener,
             outgoing,
+            #[cfg(feature = "speed-diagnostics")]
+            observations: observations.clone(),
             _stop: stop,
         },
     );
     let (reader, writer) = stream.into_split();
     tokio::spawn(async move {
         let _permit = permit;
+        let writes = write_frames(
+            writer,
+            packets,
+            #[cfg(feature = "speed-diagnostics")]
+            observations,
+        );
         tokio::select! {
             biased;
             _ = stopped => {},
             _ = read_frames(reader, &shared.incoming, socket, remote) => {},
-            _ = write_frames(writer, packets) => {},
+            _ = writes => {},
         }
         if shared
             .connections
@@ -365,14 +419,27 @@ async fn read_frames(
 async fn write_frames(
     mut writer: OwnedWriteHalf,
     mut packets: mpsc::Receiver<Vec<u8>>,
+    #[cfg(feature = "speed-diagnostics")] observations: Observations,
 ) -> io::Result<()> {
     while let Some(data) = packets.recv().await {
+        #[cfg(feature = "speed-diagnostics")]
+        let started = {
+            let mut stats = observations.lock().unwrap();
+            let now = std::time::Instant::now();
+            stats.dequeued(now);
+            now
+        };
         let size = u16::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidData)?;
         tokio::time::timeout(PROBE_TIMEOUT, async {
             writer.write_u16(size).await?;
             writer.write_all(&data).await
         })
         .await??;
+        #[cfg(feature = "speed-diagnostics")]
+        observations
+            .lock()
+            .unwrap()
+            .written(size, started.elapsed());
     }
     Ok(())
 }
@@ -411,6 +478,8 @@ mod tests {
                     listener: None,
                     remote,
                     outgoing,
+                    #[cfg(feature = "speed-diagnostics")]
+                    observations: Observations::default(),
                     _stop,
                 },
             );
@@ -448,7 +517,14 @@ mod tests {
         queue(socket, address, 3).unwrap().unwrap();
         assert_eq!(backlogged.try_recv().unwrap(), vec![2; MIN_DATAGRAM]);
         assert_eq!(backlogged.try_recv().unwrap(), vec![3; MIN_DATAGRAM]);
+        #[cfg(feature = "speed-diagnostics")]
+        {
+            assert_eq!(streams.queue_stats(socket).unwrap().direct_full, 1);
+            assert_eq!(streams.queue_stats(socket + 1).unwrap().direct_full, 0);
+        }
         streams.close(socket);
+        #[cfg(feature = "speed-diagnostics")]
+        assert!(streams.queue_stats(socket).is_none());
         assert_eq!(
             queue(socket, address, 6).unwrap().unwrap_err().kind(),
             io::ErrorKind::NotConnected

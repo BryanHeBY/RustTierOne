@@ -303,6 +303,11 @@ pub(super) async fn run(
         metrics_path.clone(),
         metrics_options,
         transport_status.traffic.clone(),
+        metrics::QueueMetrics {
+            runtime: node.queue_stats(),
+            #[cfg(target_os = "linux")]
+            tap: taps.write_drops.clone(),
+        },
     );
     #[cfg(feature = "moon-endpoints")]
     let (moon_endpoints, moon_changes) = watch::channel(live.moon_endpoints);

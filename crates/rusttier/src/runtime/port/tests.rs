@@ -122,6 +122,7 @@ async fn guarded_frames_expire_even_if_authorization_is_restored_before_delivery
     let (_, events) = broadcast::channel(1);
     let (commands, _requests) = mpsc::channel(1);
     let node = NodeHandle {
+        queues: ports.queues.clone(),
         id: NodeId(0x123456789a),
         memberships,
         commands,
@@ -157,9 +158,22 @@ async fn guarded_frames_expire_even_if_authorization_is_restored_before_delivery
 
     ports.deliver_frame(network, frame(b"queued after grant"));
     let after = port.receive_guarded().await.unwrap();
-    let mut updated = config;
+    // Simulate a blocked TAP and a coalesced shrink/restore notification.
+    // Authorization alone stays valid, but the old large frame must expire.
+    let large = vec![0; config.mtu as usize];
+    ports.deliver_frame(network, frame(&large));
+    let held = port.receive_guarded().await.unwrap();
+    assert!(held.is_deliverable());
+    let mut updated = config.clone();
     updated.mtu -= 100;
     ports.update(updated.clone());
+    ports.update(config);
+    assert!(held.is_authorized());
+    assert!(!held.is_deliverable());
+    tokio::time::timeout(Duration::from_secs(1), held.invalidated())
+        .await
+        .unwrap();
+    assert!(after.is_deliverable());
     assert!(after.is_authorized());
     assert_eq!(after.frame().payload, b"queued after grant");
 
@@ -172,12 +186,12 @@ async fn guarded_frames_expire_even_if_authorization_is_restored_before_delivery
     }
     drop(port);
     // The native owner has not had a chance to reap the closed host port.
-    assert!(ports.0.borrow().contains_key(&network));
+    assert!(ports.bindings.borrow().contains_key(&network));
     assert!(!after.is_authorized());
     tokio::time::timeout(Duration::from_secs(1), &mut waiting)
         .await
         .unwrap();
-    ports.0.borrow_mut().clear();
+    ports.bindings.borrow_mut().clear();
     let mut replacement = ports
         .open(network, Some(updated), Arc::new(Notify::new()))
         .unwrap()
@@ -188,7 +202,7 @@ async fn guarded_frames_expire_even_if_authorization_is_restored_before_delivery
     assert!(!after.is_authorized());
 
     // Closing the runtime drops the configuration publisher.
-    ports.0.borrow_mut().clear();
+    ports.bindings.borrow_mut().clear();
     assert!(!current.is_authorized());
     assert!(replacement.receive_guarded().await.is_none());
 }
@@ -218,6 +232,7 @@ async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
         }
     });
     let node = NodeHandle {
+        queues: ports.queues.clone(),
         id: NodeId(0x123456789a),
         memberships,
         commands,
@@ -272,7 +287,7 @@ async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
     deliver(64);
     // These two frames have been decoded, while the caller has not read them.
     tokio::time::timeout(Duration::from_secs(1), async {
-        while ports.0.borrow()[&network].frames.capacity() != FRAME_QUEUE_CAPACITY {
+        while ports.bindings.borrow()[&network].frames.capacity() != FRAME_QUEUE_CAPACITY {
             tokio::task::yield_now().await;
         }
     })
@@ -333,7 +348,7 @@ async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
     // Dropping the IP port must invalidate the packet synchronously.
     // Its adapter still owns the frame receiver until it is polled again.
     drop(port);
-    assert!(!ports.0.borrow()[&network].frames.is_closed());
+    assert!(!ports.bindings.borrow()[&network].frames.is_closed());
     assert!(!fresh.is_deliverable());
     tokio::time::timeout(Duration::from_secs(1), fresh.invalidated())
         .await
@@ -362,6 +377,7 @@ async fn packet_queue_reports_saturation_revocation_and_closure_without_waiting(
     let (_, events) = broadcast::channel(1);
     let (commands, _requests) = mpsc::channel(COMMAND_CAPACITY);
     let node = NodeHandle {
+        queues: ports.queues.clone(),
         id: crate::NodeId(1),
         memberships,
         commands,
@@ -454,6 +470,7 @@ async fn host_owned_ip_port_only_answers_and_subscribes_for_installed_addresses(
         }
     });
     let node = NodeHandle {
+        queues: ports.queues.clone(),
         id: NodeId(0x123456789a),
         memberships,
         commands,
@@ -561,4 +578,34 @@ async fn host_owned_ip_port_only_answers_and_subscribes_for_installed_addresses(
     );
     port.shutdown().await.unwrap();
     responder.await.unwrap();
+}
+
+#[test]
+fn port_queue_counts_rejections_only_after_authorization() {
+    let network = 0x123456789a000007;
+    let ports = PortRegistry::default();
+    let mut config = network_config(network);
+    let mut channels = ports
+        .open(network, Some(config.clone()), Arc::new(Notify::new()))
+        .unwrap();
+    let frame = EthernetFrame {
+        source: [2, 0, 0, 0, 0, 2],
+        destination: config.mac,
+        ether_type: 0x800,
+        vlan_id: 0,
+        payload: b"frame",
+    };
+    for _ in 0..=FRAME_QUEUE_CAPACITY {
+        ports.deliver_frame(network, frame);
+    }
+    assert_eq!(ports.queues.rx_full(), 1);
+    // Closing the receiver and retiring the port are distinct: dropping
+    // FrameQueue also retires authorization and must not count as pressure.
+    channels.frames.receiver.close();
+    ports.deliver_frame(network, frame);
+    assert_eq!(ports.queues.rx_closed(), 1);
+    config.status = NetworkStatus::AccessDenied;
+    ports.update(config);
+    ports.deliver_frame(network, frame);
+    assert_eq!(ports.queues.rx_closed(), 1);
 }

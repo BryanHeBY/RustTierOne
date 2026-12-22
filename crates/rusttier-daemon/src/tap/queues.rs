@@ -18,7 +18,7 @@ const WRITE_CAPACITY: usize = 64;
 pub(super) struct TapQueues {
     workers: JoinSet<io::Result<()>>,
     outgoing: Vec<mpsc::Sender<ReceivedFrame>>,
-    mtu: Arc<AtomicU16>,
+    pub(super) mtu: Arc<AtomicU16>,
 }
 
 impl TapQueues {
@@ -29,19 +29,26 @@ impl TapQueues {
         mtu: u16,
         count: usize,
     ) -> io::Result<Self> {
-        let index = primary.if_index()?;
         let mut devices = Vec::with_capacity(count);
         devices.push(primary.clone());
-        for _ in 1..count {
-            devices.push(Arc::new(device::attach_queue(name, index)?));
+        if count > 1 {
+            let index = primary.if_index()?;
+            for _ in 1..count {
+                devices.push(Arc::new(device::attach_queue(name, index)?));
+            }
         }
         let mut workers = JoinSet::new();
         let mtu = Arc::new(AtomicU16::new(mtu));
         let mut outgoing = Vec::with_capacity(count);
         for device in devices {
-            let (frames, receive) = mpsc::channel(WRITE_CAPACITY);
-            outgoing.push(frames);
-            workers.spawn(serve_queue(device, sender.clone(), receive, mtu.clone()));
+            // Waiting for node admission must not stall kernel writes, and
+            // waiting for writable() must not stop reading TCP acknowledgments.
+            workers.spawn(read_queue(device.clone(), sender.clone(), mtu.clone()));
+            if count > 1 {
+                let (frames, receive) = mpsc::channel(WRITE_CAPACITY);
+                outgoing.push(frames);
+                workers.spawn(write_queue(device, receive, mtu.clone()));
+            }
         }
         Ok(Self {
             workers,
@@ -54,10 +61,17 @@ impl TapQueues {
         self.mtu.store(mtu, Ordering::Relaxed);
     }
 
-    pub(super) fn deliver(&self, frame: ReceivedFrame) {
+    pub(super) fn deliver(
+        &self,
+        frame: ReceivedFrame,
+        drops: &crate::metrics::QueueDrops,
+    ) -> io::Result<()> {
         let slot = (flow_hash(frame.frame()) % self.outgoing.len() as u64) as usize;
         // Backpressure on one kernel queue must not delay other flows or the control loop.
-        let _ = self.outgoing[slot].try_send(frame);
+        if let Some(permit) = drops.reserve(&self.outgoing[slot])? {
+            permit.send(frame);
+        }
+        Ok(())
     }
 
     pub(super) async fn stopped(&mut self) -> io::Error {
@@ -73,47 +87,54 @@ impl TapQueues {
     }
 }
 
-async fn serve_queue(
+async fn read_queue(
     device: Arc<AsyncDevice>,
     sender: FrameSender,
-    mut outgoing: mpsc::Receiver<ReceivedFrame>,
     mtu: Arc<AtomicU16>,
 ) -> io::Result<()> {
     let mut buffer = vec![0; 65_536];
     loop {
-        tokio::select! {
-            size = device.recv(&mut buffer) => {
-                let size = size?;
-                if size == 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                if size <= HEADER_LEN + usize::from(mtu.load(Ordering::Relaxed))
-                    && let Some(frame) = decode_frame(&buffer[..size])
-                {
-                    forward_frame(&sender, frame).await?;
-                }
-            }
-            frame = outgoing.recv() => {
-                let Some(frame) = frame else { return Ok(()) };
-                if frame.frame().payload.len() <= usize::from(mtu.load(Ordering::Relaxed)) {
-                    write_frame(&device, &frame).await?;
-                }
-            }
+        let size = device.recv(&mut buffer).await?;
+        if size == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if size <= HEADER_LEN + usize::from(mtu.load(Ordering::Relaxed))
+            && let Some(frame) = decode_frame(&buffer[..size])
+        {
+            forward_frame(&sender, frame).await?;
         }
     }
 }
 
-pub(super) async fn write_frame(device: &AsyncDevice, received: &ReceivedFrame) -> io::Result<()> {
+async fn write_queue(
+    device: Arc<AsyncDevice>,
+    mut outgoing: mpsc::Receiver<ReceivedFrame>,
+    mtu: Arc<AtomicU16>,
+) -> io::Result<()> {
+    while let Some(frame) = outgoing.recv().await {
+        write_frame(&device, &frame, &mtu).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn write_frame(
+    device: &AsyncDevice,
+    received: &ReceivedFrame,
+    mtu: &AtomicU16,
+) -> io::Result<()> {
     let frame = received.frame();
     let header = ethernet_header(frame);
     let buffers = [IoSlice::new(&header), IoSlice::new(&frame.payload)];
-    while received.is_authorized() {
+    // Both authorization and MTU may change while writable() is pending.
+    while received.is_deliverable()
+        && frame.payload.len() <= usize::from(mtu.load(Ordering::Relaxed))
+    {
         match device.try_send_vectored(&buffers) {
             Ok(written) if written == header.len() + frame.payload.len() => return Ok(()),
             Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 tokio::select! {
-                    () = received.authorization_lost() => return Ok(()),
+                    () = received.invalidated() => return Ok(()),
                     ready = device.writable() => ready?,
                 }
             }

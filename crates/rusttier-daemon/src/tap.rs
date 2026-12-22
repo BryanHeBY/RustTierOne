@@ -31,6 +31,7 @@ pub enum TapState {
 
 #[derive(Clone, Default)]
 pub struct TapStates {
+    pub(crate) write_drops: Arc<crate::metrics::QueueDrops>,
     states: Arc<RwLock<HashMap<u64, TapState>>>,
     interfaces: Arc<RwLock<HashMap<u32, Vec<IpNet>>>>,
     address_snapshot: Arc<Mutex<Option<(Instant, InterfaceAddressSnapshot)>>>,
@@ -146,7 +147,7 @@ async fn serve_network(
         }
         let result = match node.frame_port(network).await {
             Ok(mut port) => {
-                bridge::run_port(&node, &mut port, &states, &policies, network, queues).await
+                bridge::run_port(node.clone(), &mut port, &states, &policies, network, queues).await
             }
             Err(error) => Err(io::Error::other(error)),
         };

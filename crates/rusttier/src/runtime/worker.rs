@@ -9,6 +9,7 @@ use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
@@ -26,6 +27,16 @@ use super::{OwnedFrame, RuntimeError, RuntimeEvent, RuntimeReady};
 
 const DATAGRAM_BUFFER: usize = 65_536;
 const OUTGOING_PACKET_CAPACITY: usize = 256;
+
+// Constants.hpp caps a native packet at seven fragments per path.
+const MAX_PACKET_FRAGMENTS: usize = 7;
+
+// Allow a 32-datagram ordinary burst even when the last bulk message expands
+// to seven datagrams on one path. This is an admission threshold: fan-out,
+// retries and control messages can still consume slots. An idle queue still
+// fits a full 128-message unfragmented burst. Stream queues budget separately.
+#[cfg(feature = "peer-speed-test")]
+const ORDINARY_RESERVE: usize = 32 + MAX_PACKET_FRAGMENTS - 1;
 
 #[cfg(feature = "peer-speed-test")]
 const SPEED_CONTROL_RESERVE: usize = 8;
@@ -228,22 +239,145 @@ struct RuntimeHost<T> {
     speed: mpsc::Sender<SpeedMessage>,
 }
 
+fn owned_packet(packet: WirePacket<'_>) -> OutgoingPacket {
+    OutgoingPacket {
+        socket: packet.socket,
+        remote: packet.remote,
+        ttl: packet.ttl,
+        payload: packet.payload.to_vec(),
+    }
+}
+
+// Switch::_sendViaPaths emits all heads, then the corresponding continuations.
+// A successful head alone wastes a wire slot and cannot be reassembled. Stage
+// only locally submitted fragments, bounded by ZT_MAX_PEER_NETWORK_PATHS and
+// ZT_MAX_PACKET_FRAGMENTS. Never hold a relay packet waiting for a later call.
+#[derive(Default)]
+pub(super) struct LocalFragments {
+    active: bool,
+    groups: Vec<FragmentGroup>,
+}
+
+struct FragmentGroup {
+    head: OutgoingPacket,
+    // The common two-piece split needs no additional staging allocation.
+    middle: Vec<OutgoingPacket>,
+}
+
+type QueueError = mpsc::error::TrySendError<()>;
+
+impl LocalFragments {
+    fn finish(&mut self, stats: &super::RuntimeQueueStats) {
+        self.active = false;
+        if !self.groups.is_empty() {
+            // An interrupted fan-out (e.g. revoked authorization) must not
+            // leave a head for a different frame or generation to complete.
+            stats
+                .fragment_rejections
+                .fetch_add(self.groups.len() as u64, Ordering::Relaxed);
+            self.groups.clear();
+        }
+    }
+
+    fn enqueue(
+        &mut self,
+        packet: WirePacket<'_>,
+        queue: &mpsc::Sender<(OutgoingPacket, WireEgress)>,
+    ) -> Option<Result<(), QueueError>> {
+        // Packet.hpp: the first 13 bytes are packet ID + destination. At
+        // offset 13, 0xff is reserved for a continuation. Head flags are at
+        // offset 18, and the continuation carries total/index in byte 14.
+        let data = packet.payload;
+        if !self.active || data.len() < 16 {
+            return None;
+        }
+        if data[13] != 0xff {
+            if data.len() < 28 || data[18] & 0x40 == 0 {
+                return None;
+            }
+            // A cheap rejection before copying. Only the final reservation
+            // decides admission, since a different path may finish first.
+            if queue.is_closed() {
+                return Some(Err(QueueError::Closed(())));
+            }
+            if self.groups.len() >= 64 || queue.capacity() < 2 {
+                return Some(Err(QueueError::Full(())));
+            }
+            self.groups.push(FragmentGroup {
+                head: owned_packet(packet),
+                middle: Vec::new(),
+            });
+            return Some(Ok(()));
+        }
+
+        let total = usize::from(data[14] >> 4);
+        let index = usize::from(data[14] & 0xf);
+        let Some(position) = self.groups.iter().position(|group| {
+            let head = &group.head;
+            head.socket == packet.socket
+                && head.remote == packet.remote
+                && head.payload[..13] == data[..13]
+                && group.middle.len() + 1 == index
+        }) else {
+            // No locally staged head. Do not capture forwarded fragments.
+            return None;
+        };
+        if !(2..=MAX_PACKET_FRAGMENTS).contains(&total) || index >= total {
+            self.groups.swap_remove(position);
+            return Some(Err(QueueError::Full(())));
+        }
+        if index + 1 < total {
+            self.groups[position].middle.push(owned_packet(packet));
+            return Some(Ok(()));
+        }
+
+        let group = self.groups.swap_remove(position);
+        // No await or native call between the reservation and publication.
+        // This guarantees local queue admission, not transport delivery.
+        Some(queue.try_reserve_many(total).map(|slots| {
+            let parts = std::iter::once(group.head)
+                .chain(group.middle)
+                .chain(std::iter::once(owned_packet(packet)));
+            for (slot, part) in slots.zip(parts) {
+                slot.send((part, WireEgress::Ordinary));
+            }
+        }))
+    }
+}
+
 impl<T> RuntimeHost<T> {
     fn queue_wire(&self, packet: WirePacket<'_>, egress: WireEgress) -> io::Result<()> {
-        let slot = self.outgoing.try_reserve().map_err(|error| match error {
-            mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
-            mpsc::error::TrySendError::Closed(()) => io::ErrorKind::BrokenPipe,
-        })?;
-        slot.send((
-            OutgoingPacket {
-                socket: packet.socket,
-                remote: packet.remote,
-                ttl: packet.ttl,
-                payload: packet.payload.to_vec(),
-            },
-            egress,
-        ));
-        Ok(())
+        let stats = &self.ports.queues;
+        let grouped = matches!(egress, WireEgress::Ordinary)
+            .then(|| {
+                self.ports
+                    .fragments
+                    .borrow_mut()
+                    .enqueue(packet, &self.outgoing)
+            })
+            .flatten();
+        let result = match grouped {
+            Some(result) => {
+                if result.is_err() {
+                    stats.fragment_rejections.fetch_add(1, Ordering::Relaxed);
+                }
+                result
+            }
+            None => self
+                .outgoing
+                .try_reserve()
+                .map(|slot| slot.send((owned_packet(packet), egress))),
+        };
+        result.map_err(|error| match error {
+            QueueError::Full(()) => {
+                stats.tx_full.fetch_add(1, Ordering::Relaxed);
+                io::ErrorKind::WouldBlock.into()
+            }
+            QueueError::Closed(()) => {
+                stats.tx_closed.fetch_add(1, Ordering::Relaxed);
+                io::ErrorKind::BrokenPipe.into()
+            }
+        })
     }
 }
 
@@ -254,7 +388,7 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
 
     #[cfg(feature = "peer-speed-test")]
     fn speed_test_egress_ready(&self) -> bool {
-        self.outgoing.capacity() > 8
+        self.outgoing.capacity() > ORDINARY_RESERVE
     }
 
     fn send_direct_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()> {
@@ -382,9 +516,11 @@ pub(super) async fn run(
     node.restore_moon_orbits()?;
     let (memberships, current) = watch::channel(joined);
     let retired_ports = Arc::new(Notify::new());
+    let queues = ports.queues.clone();
     if ready
         .send(RuntimeReady {
             id: node.id(),
+            queues: queues.clone(),
             memberships: current,
         })
         .is_err()
@@ -400,7 +536,7 @@ pub(super) async fn run(
             #[cfg(feature = "peer-speed-test")]
             speed_respondent: options.peer_speed_test_responder,
         }) => result,
-        () = send_packets(transport.as_ref(), packets, events) => Ok(()),
+        () = send_packets(transport.as_ref(), packets, events, queues) => Ok(()),
         _ = stopped => Ok(()),
     }
 }
@@ -409,6 +545,7 @@ async fn send_packets(
     transport: &impl WireTransport,
     mut packets: mpsc::Receiver<(OutgoingPacket, WireEgress)>,
     events: broadcast::Sender<RuntimeEvent>,
+    queues: Arc<super::RuntimeQueueStats>,
 ) {
     while let Some((packet, egress)) = packets.recv().await {
         let remote = packet.remote;
@@ -417,6 +554,7 @@ async fn send_packets(
             WireEgress::Direct => transport.send_direct(packet).await,
         };
         if let Err(error) = result {
+            queues.transmit_errors.fetch_add(1, Ordering::Relaxed);
             let _ = events.send(RuntimeEvent::TransmitFailed {
                 remote,
                 kind: error.kind(),
@@ -904,8 +1042,12 @@ fn handle_command(
                         )
                         .into());
                     }
-                    node.send_frame(now, network, frame.as_borrowed(), deadline)
-                        .map_err(Into::into)
+                    // The node owns all callbacks synchronously. Keep the scope
+                    // narrower than the event loop so relay traffic is untouched.
+                    ports.fragments.borrow_mut().active = true;
+                    let result = node.send_frame(now, network, frame.as_borrowed(), deadline);
+                    ports.fragments.borrow_mut().finish(&ports.queues);
+                    result.map_err(Into::into)
                 });
             let _ = reply.send(result);
         }
@@ -1033,5 +1175,192 @@ mod speed_queue_tests {
             assert_eq!(rx.try_recv().unwrap().as_slice(), done);
         }
         assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod wire_queue_tests {
+    use super::*;
+
+    struct Disconnected;
+
+    impl WireTransport for Disconnected {
+        async fn receive(&self, _: &mut [u8]) -> io::Result<crate::IncomingPacket> {
+            std::future::pending().await
+        }
+
+        async fn send(&self, _: OutgoingPacket) -> io::Result<()> {
+            Err(io::ErrorKind::NotConnected.into())
+        }
+    }
+
+    fn host(
+        capacity: usize,
+    ) -> (
+        RuntimeHost<Disconnected>,
+        mpsc::Receiver<(OutgoingPacket, WireEgress)>,
+    ) {
+        let (outgoing, packets) = mpsc::channel(capacity);
+        (
+            RuntimeHost {
+                ports: PortRegistry::default(),
+                outgoing,
+                events: broadcast::channel(1).0,
+                transport: Arc::new(Disconnected),
+                #[cfg(feature = "peer-display-names")]
+                names: mpsc::channel(1).0,
+                #[cfg(feature = "peer-speed-test")]
+                speed: mpsc::channel(1).0,
+            },
+            packets,
+        )
+    }
+
+    fn packet(data: &[u8]) -> WirePacket<'_> {
+        WirePacket {
+            socket: 1,
+            remote: "192.0.2.1:9993".parse().unwrap(),
+            ttl: 0,
+            payload: data,
+        }
+    }
+
+    #[cfg(feature = "peer-speed-test")]
+    #[test]
+    fn bulk_yields_to_an_ordinary_burst_under_pressure() {
+        let (mut host, mut packets) = host(OUTGOING_PACKET_CAPACITY);
+        for _ in 0..128 {
+            assert!(host.speed_test_egress_ready());
+            host.send_wire(packet(b"bulk")).unwrap();
+        }
+        for _ in 128..220 {
+            host.send_wire(packet(b"queued")).unwrap();
+        }
+        assert!(!host.speed_test_egress_ready());
+        for _ in 0..32 {
+            host.send_wire(packet(b"ordinary")).unwrap();
+        }
+        assert_eq!(packets.len(), 252);
+        while packets.try_recv().is_ok() {}
+
+        for _ in 0..217 {
+            host.send_wire(packet(b"queued")).unwrap();
+        }
+        assert!(host.speed_test_egress_ready());
+        for _ in 0..MAX_PACKET_FRAGMENTS {
+            host.send_wire(packet(b"fragment")).unwrap();
+        }
+        assert!(!host.speed_test_egress_ready());
+        for _ in 0..32 {
+            host.send_wire(packet(b"ordinary")).unwrap();
+        }
+        assert_eq!(host.ports.queues.tx_full(), 0);
+        assert_eq!(
+            host.send_wire(packet(b"overflow")).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(host.ports.queues.tx_full(), 1);
+        while packets.try_recv().is_ok() {}
+        assert!(host.speed_test_egress_ready());
+    }
+
+    #[test]
+    fn local_fragment_groups_commit_together_or_release_every_slot() {
+        let mut head = [0; 28];
+        head[18] = 0x40;
+        let mut tail = [0; 17];
+        tail[13] = 0xff;
+        tail[14] = 0x31;
+        let (mut host, mut packets) = host(3);
+        host.ports.fragments.borrow_mut().active = true;
+        host.send_wire(packet(b"control")).unwrap();
+        host.send_wire(packet(&head)).unwrap();
+        host.send_wire(packet(&tail)).unwrap();
+        tail[14] = 0x32;
+        assert_eq!(
+            host.send_wire(packet(&tail)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(packets.try_recv().unwrap().0.payload, b"control");
+        assert_eq!(packets.len(), 0);
+        assert_eq!(host.ports.queues.fragment_rejections(), 1);
+        host.send_wire(packet(&head)).unwrap();
+        tail[14] = 0x31;
+        host.send_wire(packet(&tail)).unwrap();
+        assert_eq!(packets.len(), 0);
+        tail[14] = 0x32;
+        host.send_wire(packet(&tail)).unwrap();
+        assert_eq!(packets.try_recv().unwrap().0.payload, head);
+        assert_eq!(
+            host.send_wire(packet(&head)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(packets.try_recv().unwrap().0.payload[14], 0x31);
+        assert_eq!(packets.try_recv().unwrap().0.payload[14], 0x32);
+        assert_eq!(host.ports.queues.fragment_rejections(), 2);
+        host.send_wire(packet(&head)).unwrap();
+        host.ports.fragments.borrow_mut().finish(&host.ports.queues);
+        assert_eq!(host.ports.queues.fragment_rejections(), 3);
+        // Outside a local submission, even a fragmented head may be a relay.
+        host.send_wire(packet(&head)).unwrap();
+        assert_eq!(packets.try_recv().unwrap().0.payload, head);
+        drop(packets);
+        assert_eq!(
+            host.send_wire(packet(b"closed")).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(host.ports.queues.tx_closed(), 1);
+    }
+
+    #[test]
+    fn interleaved_paths_cannot_consume_each_others_fragments() {
+        let mut head = [0; 28];
+        head[18] = 0x40;
+        let mut tail = [0; 17];
+        tail[13] = 0xff;
+        tail[14] = 0x21;
+        // Same remote and packet ID, distinct physical sockets. Only one
+        // complete replica fits, even though both heads alone would fit.
+        let (mut host, mut packets) = host(3);
+        host.ports.fragments.borrow_mut().active = true;
+        host.send_wire(packet(&head)).unwrap();
+        host.send_wire(WirePacket {
+            socket: 2,
+            ..packet(&head)
+        })
+        .unwrap();
+        host.send_wire(WirePacket {
+            socket: 2,
+            ..packet(&tail)
+        })
+        .unwrap();
+        assert_eq!(
+            host.send_wire(packet(&tail)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(packets.len(), 2);
+        for expected in [&head[..], &tail[..]] {
+            let sent = packets.try_recv().unwrap().0;
+            assert_eq!(sent.socket, 2);
+            assert_eq!(sent.payload, expected);
+        }
+        assert_eq!(host.ports.queues.fragment_rejections(), 1);
+    }
+
+    #[tokio::test]
+    async fn transport_errors_are_distinct_from_queue_pressure() {
+        let (mut host, packets) = host(1);
+        host.send_wire(packet(b"accepted")).unwrap();
+        let stats = host.ports.queues.clone();
+        drop(host);
+        send_packets(
+            &Disconnected,
+            packets,
+            broadcast::channel(1).0,
+            stats.clone(),
+        )
+        .await;
+        assert_eq!(stats.transmit_errors(), 1);
+        assert_eq!(stats.tx_full(), 0);
     }
 }
