@@ -19,6 +19,7 @@ android {
         targetSdk = 36
         versionCode = 2
         versionName = "0.1.0"
+        ndk.abiFilters += rusttierAbi.get()
         buildConfigField("boolean", "RUSTTIER_SPEED_DIAGNOSTICS",
             (providers.gradleProperty("rusttierCaptureSpeedDiagnostics").orNull == "true").toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -28,7 +29,6 @@ android {
     productFlavors {
         create("standard") {
             dimension = "backend"
-            ndk.abiFilters += rusttierAbi.get()
             buildConfigField("boolean", "RUSTTIER_KSU_DAEMON", "false")
         }
         create("ksu") {
