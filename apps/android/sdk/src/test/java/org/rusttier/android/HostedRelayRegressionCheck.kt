@@ -1,6 +1,9 @@
 package org.rusttier.android
 
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.runBlocking
 import org.rusttier.android.HostedMoonTerminals.Action
 import org.rusttier.android.HostedMoonTerminals.Cancellation
@@ -74,9 +77,95 @@ private fun queueOwnership() = runBlocking {
     check(queue.next() == null && !queue.offer(bytes, 0))
 }
 
+private fun descriptorGateLifecycle() {
+    val retired = AtomicInteger()
+    val closed = AtomicInteger()
+    val order = mutableListOf<String>()
+    val gate = HostedDescriptorGate(
+        "fd-1",
+        onRetire = { retired.incrementAndGet(); synchronized(order) { order += "retire" } },
+        onClose = { closed.incrementAndGet(); synchronized(order) { order += "close" } },
+    )
+    val first = checkNotNull(gate.acquire())
+    val second = checkNotNull(gate.acquire())
+    check(first == "fd-1" && second == "fd-1")
+    gate.requestClose()
+    check(retired.get() == 1 && closed.get() == 0)
+    check(gate.acquire() == null)
+    check(gate.use { error("closed gate accepted a lease") } == null)
+    gate.release()
+    check(closed.get() == 0)
+    gate.release()
+    check(closed.get() == 1)
+    gate.requestClose()
+    check(retired.get() == 1 && closed.get() == 1)
+    check(synchronized(order) { order.toList() } == listOf("retire", "close"))
+
+    val idleOrder = mutableListOf<String>()
+    val idleGate = HostedDescriptorGate(
+        "fd-idle",
+        onRetire = { synchronized(idleOrder) { idleOrder += "retire" } },
+        onClose = { synchronized(idleOrder) { idleOrder += "close" } },
+    )
+    idleGate.requestClose()
+    idleGate.requestClose()
+    check(synchronized(idleOrder) { idleOrder.toList() } == listOf("retire", "close"))
+
+    val retireEntered = CountDownLatch(1)
+    val releaseRetire = CountDownLatch(1)
+    val raceClosed = AtomicInteger()
+    val raceOrder = mutableListOf<String>()
+    val raceFailure = AtomicReference<Throwable?>()
+    val raceGate = HostedDescriptorGate(
+        "fd-race",
+        onRetire = {
+            retireEntered.countDown()
+            check(releaseRetire.await(5, TimeUnit.SECONDS))
+            synchronized(raceOrder) { raceOrder += "retire-done" }
+        },
+        onClose = {
+            raceClosed.incrementAndGet()
+            synchronized(raceOrder) { raceOrder += "close" }
+        },
+    )
+    check(raceGate.acquire() == "fd-race")
+    val closer = Thread {
+        runCatching { raceGate.requestClose() }.onFailure { raceFailure.compareAndSet(null, it) }
+    }
+    closer.start()
+    check(retireEntered.await(5, TimeUnit.SECONDS))
+    raceGate.release()
+    check(raceClosed.get() == 0)
+    releaseRetire.countDown()
+    closer.join(5_000)
+    check(!closer.isAlive && raceFailure.get() == null)
+    check(raceClosed.get() == 1)
+    check(synchronized(raceOrder) { raceOrder.toList() } == listOf("retire-done", "close"))
+}
+
+private fun relayRangePortReservation() {
+    for (reserved in listOf(5037, 5554, 5555)) {
+        check(!relayRangeAvailable(reserved, 1, emptySet()))
+        check(!relayRangeAvailable(reserved - 1, 2, emptySet()))
+        check(!relayRangeAvailable(reserved - 2, 3, emptySet()))
+    }
+    check(!relayRangeAvailable(8080, 1, setOf(8080)))
+    check(!relayRangeAvailable(8079, 3, setOf(8080)))
+    check(!relayRangeAvailable(0, 1, emptySet()))
+    check(!relayRangeAvailable(-1, 1, emptySet()))
+    check(!relayRangeAvailable(1000, 0, emptySet()))
+    check(!relayRangeAvailable(65535, 2, emptySet()))
+    check(relayRangeAvailable(5036, 1, emptySet()))
+    check(relayRangeAvailable(5038, 1, emptySet()))
+    check(relayRangeAvailable(5556, 3, emptySet()))
+    check(relayRangeAvailable(65535, 1, emptySet()))
+}
+
 fun main() {
     repeatedRequests()
     idleDeadlines()
     queueOwnership()
-    println("PASS repeated Moon actions, relay idle deadlines, datagram queue ownership and limits")
+    descriptorGateLifecycle()
+    relayRangePortReservation()
+    println("PASS repeated Moon actions, relay idle deadlines, datagram queue ownership, descriptor gate, and debug port exclusions")
 }

@@ -32,16 +32,19 @@ internal class HostedPortRelay private constructor(
     private val connectUdp: (DatagramSocket, InetSocketAddress) -> Boolean,
 ) : Closeable {
     private class Listener(
-        val fd: FileDescriptor,
+        fd: FileDescriptor,
         val target: InetSocketAddress,
         val allowed: (InetAddress) -> Boolean,
         val protocol: MappedTransport,
         val registered: Boolean,
     ) {
-        private val closed = AtomicBoolean()
-        val port get() = (Os.getsockname(fd) as InetSocketAddress).port
+        private val gate = HostedDescriptorGate(fd, onClose = { Os.close(it) })
+        val port: Int = (Os.getsockname(fd) as InetSocketAddress).port
         val udp = HashMap<InetSocketAddress, UdpFlow>()
-        fun close() { if (closed.compareAndSet(false, true)) runCatching { Os.close(fd) } }
+        fun acquire(): FileDescriptor? = gate.acquire()
+        fun release() = gate.release()
+        inline fun <R> use(block: (FileDescriptor) -> R): R? = gate.use(block)
+        fun close() = gate.requestClose()
     }
 
     private abstract class Flow(udp: Boolean) : Closeable {
@@ -62,10 +65,15 @@ internal class HostedPortRelay private constructor(
         }
     }
 
-    private class TcpFlow(val incoming: FileDescriptor, val outgoing: Socket) : Flow(false) {
+    private class TcpFlow(incoming: FileDescriptor, val outgoing: Socket) : Flow(false) {
+        val incoming = HostedDescriptorGate(
+            incoming,
+            onRetire = { Os.shutdown(it, SHUT_RDWR) },
+            onClose = { Os.close(it) },
+        )
+
         override fun shutdown() {
-            runCatching { Os.shutdown(incoming, SHUT_RDWR) }
-            runCatching { Os.close(incoming) }
+            incoming.requestClose()
             runCatching(outgoing::close)
         }
     }
@@ -150,11 +158,17 @@ internal class HostedPortRelay private constructor(
     }
 
     private fun receive() {
-        val poll = listeners.map { listener -> StructPollfd().apply { fd = listener.fd; events = POLLIN.toShort() } }
-            .toTypedArray()
-        val buffer = ByteArray(65507)
-        var checked = System.nanoTime()
+        val leased = mutableListOf<Pair<Listener, FileDescriptor>>()
         try {
+            for (listener in listeners) {
+                val fd = listener.acquire() ?: return
+                leased += listener to fd
+            }
+            val poll = leased.map { (_, descriptor) ->
+                StructPollfd().apply { fd = descriptor; events = POLLIN.toShort() }
+            }.toTypedArray()
+            val buffer = ByteArray(65507)
+            var checked = System.nanoTime()
             while (permitted()) {
                 val ready = Os.poll(poll, 250)
                 val now = System.nanoTime()
@@ -172,9 +186,10 @@ internal class HostedPortRelay private constructor(
                 for ((index, descriptor) in poll.withIndex()) {
                     if (!permitted()) return
                     if (descriptor.revents.toInt() and POLLIN == 0) continue
-                    val listener = listeners[index]
+                    val (listener, fd) = leased[index]
                     try {
-                        if (listener.protocol == MappedTransport.TCP) accept(listener) else datagram(listener, buffer)
+                        if (listener.protocol == MappedTransport.TCP) accept(listener, fd)
+                        else datagram(listener, fd, buffer)
                     } catch (failure: ErrnoException) {
                         if (failure.errno !in setOf(EAGAIN, EINTR, ECONNABORTED)) throw failure
                     }
@@ -182,11 +197,13 @@ internal class HostedPortRelay private constructor(
             }
         } catch (_: Exception) {
             if (permitted()) retire()
+        } finally {
+            for ((listener, _) in leased) listener.release()
         }
     }
 
-    private fun accept(listener: Listener) {
-        val accepted = Os.accept(listener.fd, null)
+    private fun accept(listener: Listener, fd: FileDescriptor) {
+        val accepted = Os.accept(fd, null)
         val endpoint = runCatching { Os.getpeername(accepted) as InetSocketAddress }.getOrNull()
         if (endpoint?.address?.let(listener.allowed) != true) {
             Os.close(accepted)
@@ -208,41 +225,55 @@ internal class HostedPortRelay private constructor(
     private suspend fun tcpFlow(flow: TcpFlow, target: InetSocketAddress) {
         try {
             val tcp = flow.outgoing
-            if (!permitted() || !connectTcp(tcp, target) || tcp.remoteSocketAddress != target || !permitted()) return
+            if (!permitted() || flow.closed.get() || !connectTcp(tcp, target) ||
+                tcp.remoteSocketAddress != target || !permitted() || flow.closed.get()
+            ) return
             // Each half has its own bounded buffer. EOF shuts down only the matching output.
             coroutineScope {
                 launch {
                     try {
-                        val bytes = ByteArray(16 * 1024)
-                        val output = tcp.getOutputStream()
-                        while (permitted()) {
-                            val size = Os.read(flow.incoming, bytes, 0, bytes.size)
-                            if (size == 0) break
-                            if (permitted()) {
-                                output.write(bytes, 0, size)
-                                flow.activity.progress(fromPeer = true)
+                        flow.incoming.use { fd ->
+                            val bytes = ByteArray(16 * 1024)
+                            val output = tcp.getOutputStream()
+                            while (permitted()) {
+                                val size = Os.read(fd, bytes, 0, bytes.size)
+                                if (size == 0) break
+                                if (permitted()) {
+                                    output.write(bytes, 0, size)
+                                    flow.activity.progress(fromPeer = true)
+                                }
                             }
+                            if (permitted()) tcp.shutdownOutput()
                         }
-                        if (permitted()) tcp.shutdownOutput()
-                    } catch (_: Exception) { flow.close() }
+                    } catch (_: Exception) {
+                        flow.close()
+                    } finally {
+                        if (!permitted()) flow.close()
+                    }
                 }
                 launch {
                     try {
-                        val bytes = ByteArray(16 * 1024)
-                        val input = tcp.getInputStream()
-                        while (permitted()) {
-                            val size = input.read(bytes)
-                            if (size < 0) break
-                            var sent = 0
-                            while (sent < size && permitted()) {
-                                val count = Os.write(flow.incoming, bytes, sent, size - sent)
-                                if (count <= 0) throw IOException("No relay progress")
-                                sent += count
-                                flow.activity.progress(fromPeer = false)
+                        flow.incoming.use { fd ->
+                            val bytes = ByteArray(16 * 1024)
+                            val input = tcp.getInputStream()
+                            while (permitted()) {
+                                val size = input.read(bytes)
+                                if (size < 0) break
+                                var sent = 0
+                                while (sent < size && permitted()) {
+                                    val count = Os.write(fd, bytes, sent, size - sent)
+                                    if (count <= 0) throw IOException("No relay progress")
+                                    sent += count
+                                    flow.activity.progress(fromPeer = false)
+                                }
                             }
+                            if (permitted()) Os.shutdown(fd, SHUT_WR)
                         }
-                        if (permitted()) Os.shutdown(flow.incoming, SHUT_WR)
-                    } catch (_: Exception) { flow.close() }
+                    } catch (_: Exception) {
+                        flow.close()
+                    } finally {
+                        if (!permitted()) flow.close()
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -252,9 +283,9 @@ internal class HostedPortRelay private constructor(
         }
     }
 
-    private fun datagram(listener: Listener, bytes: ByteArray) {
+    private fun datagram(listener: Listener, fd: FileDescriptor, bytes: ByteArray) {
         val from = InetSocketAddress(0)
-        val size = Os.recvfrom(listener.fd, bytes, 0, bytes.size, 0, from)
+        val size = Os.recvfrom(fd, bytes, 0, bytes.size, 0, from)
         if (!listener.allowed(from.address) || !permitted()) return
         val sessions = listener.udp
         val flow = synchronized(sessions) { sessions[from]?.takeUnless { it.closed.get() } } ?: run {
@@ -308,7 +339,9 @@ internal class HostedPortRelay private constructor(
                         socket.receive(packet)
                         if (!permitted() || flow.closed.get()) break
                         try {
-                            Os.sendto(listener.fd, packet.data, 0, packet.length, 0, from)
+                            listener.use { fd ->
+                                Os.sendto(fd, packet.data, 0, packet.length, 0, from)
+                            } ?: break
                             flow.activity.progress(fromPeer = false)
                         } catch (failure: ErrnoException) {
                             udpReplyFailed.incrementAndGet()
@@ -363,9 +396,9 @@ internal class HostedPortRelay private constructor(
                 val first = listen(local, 0, targets.first(), allowed, protocol, registered = true)
                 pending += first
                 val base = first.port
-                if (base + targets.lastIndex > 65535 ||
-                    (base..base + targets.lastIndex).any(forbidden::contains)
-                ) throw IOException("Relay range overlaps a local target")
+                if (!relayRangeAvailable(base, targets.size, forbidden)) {
+                    throw IOException("Relay range overlaps a forbidden or reserved port")
+                }
                 targets.drop(1).forEachIndexed { offset, target ->
                     pending += listen(local, base + offset + 1, target, allowed, protocol, registered = true)
                 }
@@ -410,7 +443,9 @@ internal class HostedPortRelay private constructor(
                     val remote = relay.reserveRemote(local, targets, sources::permits, draft.transport, forbidden)
                     relay.listeners += remote
                     for (listener in remote) {
-                        relay.bindings += HostedServiceForwardingBinding(proto, listener.port, ParcelFileDescriptor.dup(listener.fd))
+                        val duplicated = listener.use { ParcelFileDescriptor.dup(it) }
+                            ?: throw IOException("Relay listener closed before registration")
+                        relay.bindings += HostedServiceForwardingBinding(proto, listener.port, duplicated)
                     }
                     relay.rules += NetworkPortBinding(proto, draft.entry.first, draft.entry.last, remote.first().port)
                 }

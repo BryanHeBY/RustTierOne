@@ -49,3 +49,79 @@ internal class HostedDatagramQueue {
 
     fun cancel() = channel.cancel()
 }
+
+/**
+ * Coordinates descriptor shutdown and close across concurrent callers.
+ * While closing, `onRetire` runs once before `onClose` can ever execute,
+ * and `onClose` only runs after every acquired lease has been released.
+ */
+internal class HostedDescriptorGate<T>(
+    private val descriptor: T,
+    private val onRetire: (T) -> Unit = {},
+    private val onClose: (T) -> Unit,
+) {
+    private val lock = Any()
+    private var inFlight = 0
+    private var closing = false
+    private var closed = false
+
+    fun acquire(): T? = synchronized(lock) {
+        if (closing || closed) return null
+        inFlight++
+        descriptor
+    }
+
+    fun release() {
+        var closeNow = false
+        synchronized(lock) {
+            check(inFlight > 0)
+            inFlight--
+            if (closing && inFlight == 0 && !closed) {
+                closed = true
+                closeNow = true
+            }
+        }
+        if (closeNow) runCatching { onClose(descriptor) }
+    }
+
+    inline fun <R> use(block: (T) -> R): R? {
+        val target = acquire() ?: return null
+        return try {
+            block(target)
+        } finally {
+            release()
+        }
+    }
+
+    fun requestClose() {
+        var retireNow = false
+        var closeNow = false
+        synchronized(lock) {
+            if (!closing) {
+                closing = true
+                retireNow = true
+                // Keep inFlight >= 1 while onRetire runs so a concurrent release()
+                // cannot execute onClose before or alongside onRetire.
+                inFlight++
+            } else if (inFlight == 0 && !closed) {
+                closed = true
+                closeNow = true
+            }
+        }
+        if (retireNow) {
+            try {
+                runCatching { onRetire(descriptor) }
+            } finally {
+                release()
+            }
+        } else if (closeNow) {
+            runCatching { onClose(descriptor) }
+        }
+    }
+}
+
+internal val hostedReservedDebugPorts = setOf(5037, 5554, 5555)
+
+internal fun relayRangeAvailable(base: Int, count: Int, forbidden: Set<Int>): Boolean =
+    base in 1..65535 && count > 0 && base + count - 1 <= 65535 &&
+        (base until base + count).none { it in forbidden || it in hostedReservedDebugPorts }
