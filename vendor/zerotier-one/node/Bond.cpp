@@ -596,7 +596,7 @@ SharedPtr<Path> Bond::getAppropriatePath(int64_t now, int32_t flowId, bool advan
 			return _paths[m_idx].p;
 		}
 		Mutex::Lock _l(_flows_m);
-		std::map<int16_t, SharedPtr<Flow> >::iterator it = _flows.find(flowId);
+		std::map<int32_t, SharedPtr<Flow> >::iterator it = _flows.find(flowId);
 		if (likely(it != _flows.end())) {
 			it->second->lastActivity = now;
 			return _paths[it->second->assignedPath].p;
@@ -844,12 +844,12 @@ SharedPtr<Bond::Flow> Bond::createFlow(int pathIdx, int32_t flowId, int64_t now)
 
 void Bond::forgetFlowsWhenNecessary(uint64_t age, bool oldest, int64_t now)
 {
-	std::map<int16_t, SharedPtr<Flow> >::iterator it = _flows.begin();
-	std::map<int16_t, SharedPtr<Flow> >::iterator oldestFlow = _flows.end();
+	std::map<int32_t, SharedPtr<Flow> >::iterator it = _flows.begin();
+	std::map<int32_t, SharedPtr<Flow> >::iterator oldestFlow = _flows.end();
 	SharedPtr<Flow> expiredFlow;
 	if (age) {	 // Remove by specific age
 		while (it != _flows.end()) {
-			if (it->second->age(now) > age) {
+			if (it->second->age(now) > static_cast<int64_t>(age)) {
 				debug("forget flow %04x (age %" PRId64 ") (%u / %zu)", it->first, it->second->age(now), _paths[it->second->assignedPath].assignedFlowCount, (_flows.size() - 1));
 				auto& count = _paths[it->second->assignedPath].assignedFlowCount;
 				if (count) {
@@ -863,10 +863,11 @@ void Bond::forgetFlowsWhenNecessary(uint64_t age, bool oldest, int64_t now)
 		}
 	}
 	else if (oldest) {	 // Remove single oldest by natural expiration
-		uint64_t maxAge = 0;
+		int64_t maxAge = -1;
 		while (it != _flows.end()) {
-			if (it->second->age(now) > maxAge) {
-				maxAge = (now - it->second->age(now));
+			const int64_t flowAge = it->second->age(now);
+			if (flowAge > maxAge) {
+				maxAge = flowAge;
 				oldestFlow = it;
 			}
 			++it;
@@ -1579,7 +1580,7 @@ void Bond::processBalanceTasks(int64_t now)
 	if ((now - _lastFlowExpirationCheck) > ZT_PEER_PATH_EXPIRATION) {
 		Mutex::Lock _l(_flows_m);
 		forgetFlowsWhenNecessary(ZT_PEER_PATH_EXPIRATION, false, now);
-		std::map<int16_t, SharedPtr<Flow> >::iterator it = _flows.begin();
+		std::map<int32_t, SharedPtr<Flow> >::iterator it = _flows.begin();
 		while (it != _flows.end()) {
 			it->second->resetByteCounts();
 			++it;
@@ -1591,7 +1592,7 @@ void Bond::processBalanceTasks(int64_t now)
 	 */
 	if (_policy == ZT_BOND_POLICY_BALANCE_XOR || _policy == ZT_BOND_POLICY_BALANCE_AWARE) {
 		Mutex::Lock _l(_flows_m);
-		std::map<int16_t, SharedPtr<Flow> >::iterator flow_it = _flows.begin();
+		std::map<int32_t, SharedPtr<Flow> >::iterator flow_it = _flows.begin();
 		while (flow_it != _flows.end()) {
 			auto& original = _paths[flow_it->second->assignedPath];
 			if (! original.p || ! original.bonded || ! original.eligible) {
@@ -1608,7 +1609,7 @@ void Bond::processBalanceTasks(int64_t now)
 	 */
 	if (_policy == ZT_BOND_POLICY_BALANCE_AWARE) {
 		Mutex::Lock _l(_flows_m);
-		std::map<int16_t, SharedPtr<Flow> >::iterator flow_it = _flows.begin();
+		std::map<int32_t, SharedPtr<Flow> >::iterator flow_it = _flows.begin();
 		while (flow_it != _flows.end()) {
 			auto& original = _paths[flow_it->second->assignedPath];
 			if (original.p && original.shouldAvoid && assignFlowToBondedPath(flow_it->second, now, true)) {
@@ -1707,7 +1708,7 @@ void Bond::processActiveBackupTasks(void* tPtr, int64_t now)
 		 * [Manual mode]
 		 * The user has specified links or failover rules that the bonding policy should adhere to.
 		 */
-		else if (userHasSpecifiedLinks()) {
+		else {
 			if (userHasSpecifiedPrimaryLink()) {
 				for (int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 					if (! _paths[i].p) {
@@ -1737,8 +1738,8 @@ void Bond::processActiveBackupTasks(void* tPtr, int64_t now)
 					}
 				}
 				if (! foundPreferredPath && foundPathOnPrimaryLink && (nonPreferredPathIdx != ZT_MAX_PEER_NETWORK_PATHS)) {
-					log("found non-preferred primary link (_abPathIdx=%d)", _abPathIdx);
 					_abPathIdx = nonPreferredPathIdx;
+					log("found non-preferred primary link (_abPathIdx=%d)", _abPathIdx);
 				}
 			}
 

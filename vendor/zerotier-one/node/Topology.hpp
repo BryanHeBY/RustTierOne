@@ -378,6 +378,26 @@ class Topology {
 		return getOutboundPathMtu(physicalAddress, linkMtu, unusedTrust);
 	}
 
+	inline void clampPathMtu(int64_t localSocket, const InetAddress& addr, uint16_t mtu)
+	{
+		Mutex::Lock _l(_paths_m);
+		if (localSocket >= 0) {
+			const SharedPtr<Path>* p = _paths.get(Path::HashKey(localSocket, addr));
+			if (p && *p) {
+				(*p)->clampMtu(mtu);
+			}
+			return;
+		}
+		Hashtable<Path::HashKey, SharedPtr<Path> >::Iterator i(_paths);
+		Path::HashKey* k = (Path::HashKey*)0;
+		SharedPtr<Path>* p = (SharedPtr<Path>*)0;
+		while (i.next(k, p)) {
+			if (*p && (*p)->address() == addr) {
+				(*p)->clampMtu(mtu);
+			}
+		}
+	}
+
 	/**
 	 * Get the outbound trusted path ID for a physical address, or 0 if none
 	 *

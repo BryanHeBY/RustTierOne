@@ -30,6 +30,15 @@ Switch::Switch(const RuntimeEnvironment* renv) : RR(renv), _lastBeaconResponse(0
 {
 }
 
+Switch::~Switch()
+{
+	Mutex::Lock _l(_aqm_m);
+	for (auto& entry : _netQueueControlBlock) {
+		delete entry.second;
+	}
+	_netQueueControlBlock.clear();
+}
+
 // Returns true if packet appears valid; pos and proto will be set
 static bool _ipv6GetPayload(const uint8_t* frameData, unsigned int frameLen, unsigned int& pos, unsigned int& proto)
 {
@@ -661,6 +670,7 @@ void Switch::aqm_enqueue(void* tPtr, const SharedPtr<Network>& network, Packet& 
 	// Don't apply QoS scheduling to ZT protocol traffic
 	if (packet.verb() != Packet::VERB_FRAME && packet.verb() != Packet::VERB_EXT_FRAME) {
 		send(tPtr, packet, encrypt, nwid, flowId);
+		return;
 	}
 
 	_aqm_m.lock();
@@ -694,6 +704,7 @@ void Switch::aqm_enqueue(void* tPtr, const SharedPtr<Network>& network, Packet& 
 		}
 	}
 	if (! selectedQueue) {
+		delete txEntry;
 		_aqm_m.unlock();
 		return;
 	}
@@ -751,6 +762,11 @@ Switch::dqr Switch::dodequeue(ManagedQueue* q, uint64_t now)
 {
 	dqr r;
 	r.ok_to_drop = false;
+	if (q->q.empty()) {
+		r.p = nullptr;
+		q->first_above_time = 0;
+		return r;
+	}
 	r.p = q->q.front();
 
 	if (r.p == NULL) {
@@ -775,7 +791,7 @@ Switch::dqr Switch::dodequeue(ManagedQueue* q, uint64_t now)
 	return r;
 }
 
-Switch::TXQueueEntry* Switch::CoDelDequeue(ManagedQueue* q, bool isNew, uint64_t now)
+Switch::TXQueueEntry* Switch::CoDelDequeue(ManagedQueue* q, bool isNew, uint64_t now, NetworkQoSControlBlock* nqcb)
 {
 	dqr r = dodequeue(q, now);
 
@@ -783,8 +799,16 @@ Switch::TXQueueEntry* Switch::CoDelDequeue(ManagedQueue* q, bool isNew, uint64_t
 		if (! r.ok_to_drop) {
 			q->dropping = false;
 		}
-		while (now >= q->drop_next && q->dropping) {
+		while (now >= q->drop_next && q->dropping && ! q->q.empty()) {
+			TXQueueEntry* dropped = q->q.front();
 			q->q.pop_front();	// drop
+			if (dropped) {
+				q->byteLength -= dropped->packet.payloadLength();
+				if (nqcb && nqcb->_currEnqueuedPackets > 0) {
+					nqcb->_currEnqueuedPackets--;
+				}
+				delete dropped;
+			}
 			r = dodequeue(q, now);
 			if (! r.ok_to_drop) {
 				// leave dropping state
@@ -797,8 +821,16 @@ Switch::TXQueueEntry* Switch::CoDelDequeue(ManagedQueue* q, bool isNew, uint64_t
 			}
 		}
 	}
-	else if (r.ok_to_drop) {
+	else if (r.ok_to_drop && ! q->q.empty()) {
+		TXQueueEntry* dropped = q->q.front();
 		q->q.pop_front();	// drop
+		if (dropped) {
+			q->byteLength -= dropped->packet.payloadLength();
+			if (nqcb && nqcb->_currEnqueuedPackets > 0) {
+				nqcb->_currEnqueuedPackets--;
+			}
+			delete dropped;
+		}
 		r = dodequeue(q, now);
 		q->dropping = true;
 		q->count = (q->count > 2 && now - q->drop_next < 8 * ZT_AQM_INTERVAL) ? q->count - 2 : 1;
@@ -812,7 +844,8 @@ void Switch::aqm_dequeue(void* tPtr)
 	// Cycle through network-specific QoS control blocks
 	for (std::map<uint64_t, NetworkQoSControlBlock*>::iterator nqcb(_netQueueControlBlock.begin()); nqcb != _netQueueControlBlock.end();) {
 		if (! (*nqcb).second->_currEnqueuedPackets) {
-			return;
+			++nqcb;
+			continue;
 		}
 
 		uint64_t now = RR->node->now();
@@ -835,7 +868,7 @@ void Switch::aqm_dequeue(void* tPtr)
 				currQueues->erase(currQueues->begin());
 			}
 			else {
-				entryToEmit = CoDelDequeue(queueAtFrontOfList, examiningNewQueues, now);
+				entryToEmit = CoDelDequeue(queueAtFrontOfList, examiningNewQueues, now, (*nqcb).second);
 				if (! entryToEmit) {
 					// Move to end of list of OLD queues
 					// DEBUG_INFO("moving q=%p from NEW to OLD list", queueAtFrontOfList);
@@ -870,7 +903,7 @@ void Switch::aqm_dequeue(void* tPtr)
 				currQueues->erase(currQueues->begin());
 			}
 			else {
-				entryToEmit = CoDelDequeue(queueAtFrontOfList, examiningNewQueues, now);
+				entryToEmit = CoDelDequeue(queueAtFrontOfList, examiningNewQueues, now, (*nqcb).second);
 				if (! entryToEmit) {
 					// DEBUG_INFO("moving q=%p from OLD to INACTIVE list", queueAtFrontOfList);
 					//  Move to inactive list of queues
@@ -1118,6 +1151,17 @@ bool Switch::_trySend(void* tPtr, Packet& packet, bool encrypt, const uint64_t n
 			}
 		}
 		viaPath = peer->getAppropriatePath(now, false, flowId);
+		if (viaPath && ! viaPath->alive(now)) {
+			// Avoid blackholing on a stale direct path for ZT_PEER_PATH_EXPIRATION (243s)
+			// when an alive upstream relay is available. Heartbeats keep probing the direct path.
+			const SharedPtr<Peer> relay(RR->topology->getUpstreamPeer(nwid));
+			if (relay) {
+				const SharedPtr<Path> relayPath(relay->getAppropriatePath(now, false, flowId));
+				if (relayPath && relayPath->alive(now)) {
+					viaPath = relayPath;
+				}
+			}
+		}
 		if (! viaPath) {
 			peer->tryMemorizedPath(tPtr, now);	 // periodically attempt memorized or statically defined paths, if any are known
 			const SharedPtr<Peer> relay(RR->topology->getUpstreamPeer(nwid));

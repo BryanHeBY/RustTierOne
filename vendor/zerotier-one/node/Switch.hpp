@@ -50,6 +50,7 @@ class Peer;
 class Switch {
 	friend class IncomingPacket;
 	struct ManagedQueue;
+	struct NetworkQoSControlBlock;
 	struct TXQueueEntry;
 
 	friend class SharedPtr<Peer>;
@@ -64,6 +65,7 @@ class Switch {
 	static int32_t flowIdForFrame(unsigned int etherType, const uint8_t* data, unsigned int size);
 
 	Switch(const RuntimeEnvironment* renv);
+	~Switch();
 
 	/**
 	 * Called when a packet is received from the real network
@@ -154,7 +156,7 @@ class Switch {
 	 * @param isNew Whether or not this queue is in the NEW list
 	 * @param now Current time
 	 */
-	Switch::TXQueueEntry* CoDelDequeue(ManagedQueue* q, bool isNew, uint64_t now);
+	Switch::TXQueueEntry* CoDelDequeue(ManagedQueue* q, bool isNew, uint64_t now, NetworkQoSControlBlock* nqcb);
 
 	/**
 	 * Removes QoS Queues and flow state variables for a specific network. These queues are created
@@ -358,8 +360,23 @@ class Switch {
 
 	// Queue with additional flow state variables
 	struct ManagedQueue {
-		ManagedQueue(int id) : id(id), byteCredit(ZT_AQM_QUANTUM), byteLength(0), dropping(false)
+		ManagedQueue(int id)
+			: id(id)
+			, byteCredit(ZT_AQM_QUANTUM)
+			, byteLength(0)
+			, first_above_time(0)
+			, count(0)
+			, drop_next(0)
+			, dropping(false)
+			, drop_next_time(0)
 		{
+		}
+		~ManagedQueue()
+		{
+			for (TXQueueEntry* entry : q) {
+				delete entry;
+			}
+			q.clear();
 		}
 		int id;
 		int byteCredit;
@@ -373,6 +390,21 @@ class Switch {
 	};
 	// To implement fq_codel we need to maintain a queue of queues
 	struct NetworkQoSControlBlock {
+		NetworkQoSControlBlock() : _currEnqueuedPackets(0)
+		{
+		}
+		~NetworkQoSControlBlock()
+		{
+			for (ManagedQueue* mq : newQueues) {
+				delete mq;
+			}
+			for (ManagedQueue* mq : oldQueues) {
+				delete mq;
+			}
+			for (ManagedQueue* mq : inactiveQueues) {
+				delete mq;
+			}
+		}
 		int _currEnqueuedPackets;
 		std::vector<ManagedQueue*> newQueues;
 		std::vector<ManagedQueue*> oldQueues;

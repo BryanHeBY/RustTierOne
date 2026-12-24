@@ -2059,6 +2059,8 @@ ZT_SDK_API int64_t ZT_RustTier_moonProbeLatency(ZT_Node* node, uint64_t packetId
 ZT_SDK_API int ZT_RustTier_sendMoonSpeedMessage(ZT_Node* node, uint64_t world, uint64_t peer, int64_t socket, const struct sockaddr_storage* address, const void* data, unsigned int length);
 /** Internal detailed result: 1 accepted, 0 declined, -1 exceeds the physical MTU. */
 ZT_SDK_API int ZT_RustTier_sendMoonSpeedMessageStatus(ZT_Node* node, uint64_t world, uint64_t peer, int64_t socket, const struct sockaddr_storage* address, const void* data, unsigned int length);
+/** Back off a path MTU estimate after the underlay reports EMSGSIZE for failedPacketSize. */
+ZT_SDK_API void ZT_RustTier_notePathMtuExceeded(ZT_Node* node, int64_t socket, const struct sockaddr_storage* address, unsigned int failedPacketSize);
 ZT_SDK_API void ZT_RustTier_refreshMoons(ZT_Node* node);
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_applyMoon(ZT_Node* node, uint64_t world, const void* data, size_t length);
 

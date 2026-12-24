@@ -87,6 +87,7 @@ class Path {
 
 	Path()
 		: _lastOut(0)
+		, _lastHeartbeatOut(0)
 		, _lastIn(0)
 		, _lastTrustEstablishedPacketReceived(0)
 		, _lastEchoRequestReceived(0)
@@ -111,6 +112,7 @@ class Path {
 
 	Path(const int64_t localSocket, const InetAddress& addr)
 		: _lastOut(0)
+		, _lastHeartbeatOut(0)
 		, _lastIn(0)
 		, _lastTrustEstablishedPacketReceived(0)
 		, _lastEchoRequestReceived(0)
@@ -171,6 +173,11 @@ class Path {
 	inline void sent(const int64_t t)
 	{
 		_lastOut = t;
+	}
+
+	inline void heartbeatSent(const int64_t t)
+	{
+		_lastHeartbeatOut = t;
 	}
 
 	/**
@@ -316,7 +323,8 @@ class Path {
 	 */
 	inline bool needsHeartbeat(const int64_t now) const
 	{
-		return ((now - _lastOut) >= ZT_PATH_HEARTBEAT_PERIOD);
+		return ((now - _lastOut) >= ZT_PATH_HEARTBEAT_PERIOD)
+			|| (((now - _lastIn) >= ZT_PATH_HEARTBEAT_PERIOD) && ((now - _lastHeartbeatOut) >= ZT_PATH_HEARTBEAT_PERIOD));
 	}
 
 	/**
@@ -436,6 +444,18 @@ class Path {
 		return _mtu.load(std::memory_order_relaxed);
 	}
 
+	inline void clampMtu(uint16_t mtu)
+	{
+		constexpr uint16_t minSafeMtu = 1232;
+		const uint16_t clamped = mtu < minSafeMtu ? minSafeMtu : mtu;
+		uint16_t current = _mtu.load(std::memory_order_relaxed);
+		while (current == 0 || current > clamped) {
+			if (_mtu.compare_exchange_weak(current, clamped, std::memory_order_relaxed, std::memory_order_relaxed)) {
+				break;
+			}
+		}
+	}
+
 	/**
 	 * @return Given link capacity as reported by the bonding layer
 	 */
@@ -464,6 +484,7 @@ class Path {
 	char _ifname[ZT_MAX_PHYSIFNAME] = {};
 
 	volatile int64_t _lastOut;
+	volatile int64_t _lastHeartbeatOut;
 	volatile int64_t _lastIn;
 	volatile int64_t _lastTrustEstablishedPacketReceived;
 

@@ -127,9 +127,9 @@ void Peer::received(
 						havePath = true;
 						break;
 					}
-					// If same address on same interface then don't learn unless existing path isn't alive (prevents learning loop)
+					// If same address on same interface then don't learn unless existing path isn't alive or has been quiet for 5s (allows prompt NAT port rebind)
 					if (_paths[i].p->address().ipsEqual(path->address()) && _paths[i].p->localSocket() == path->localSocket()) {
-						if (_paths[i].p->alive(now) && ! _bond && ! preferredMoonPath && ! RR->topology->isPreferredMoonPath(_id.address(), *_paths[i].p)) {
+						if (_paths[i].p->alive(now) && (now - _paths[i].lr) < 5000 && ! _bond && ! preferredMoonPath && ! RR->topology->isPreferredMoonPath(_id.address(), *_paths[i].p)) {
 							havePath = true;
 							break;
 						}
@@ -158,7 +158,7 @@ void Peer::received(
 						}
 						if (_paths[i].p->address().ipsEqual(path->address())) {
 							if (_paths[i].p->localSocket() == path->localSocket()) {
-								if (! _paths[i].p->alive(now)) {
+								if (! _paths[i].p->alive(now) || (now - _paths[i].lr) >= 5000) {
 									replacePath = i;
 									break;
 								}
@@ -713,6 +713,7 @@ unsigned int Peer::doPingAndKeepalive(void* tPtr, int64_t now)
 					if ((sendFullHello) || (_paths[i].p->needsHeartbeat(now))) {
 						attemptToContactAt(tPtr, _paths[i].p->localSocket(), _paths[i].p->address(), now, sendFullHello);
 						_paths[i].p->sent(now);
+						_paths[i].p->heartbeatSent(now);
 						if (! _paths[i].p->isStream()) {
 							sent |= (_paths[i].p->address().ss_family == AF_INET) ? 0x1 : 0x2;
 						}

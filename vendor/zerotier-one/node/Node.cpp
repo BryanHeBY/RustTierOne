@@ -1093,6 +1093,21 @@ int Node::sendMoonSpeedMessage(uint64_t world, uint64_t recipient, int64_t socke
 	return putDirectPacketStatus(nullptr, socket, address, packet.data(), packet.size());
 }
 
+void Node::notePathMtuExceeded(int64_t socket, const InetAddress& address, unsigned int failedPacketSize)
+{
+	if (failedPacketSize == 0 || ! address) {
+		return;
+	}
+	uint16_t nextMtu = 1232;
+	if (failedPacketSize > 1400) {
+		nextMtu = 1400;
+	}
+	else if (failedPacketSize > 1280) {
+		nextMtu = 1280;
+	}
+	RR->topology->clampPathMtu(socket, address, nextMtu);
+}
+
 int Node::putDirectPacketStatus(void* tPtr, int64_t socket, const InetAddress& address, const void* data, unsigned int length)
 {
 	int accepted = 0;
@@ -1693,6 +1708,17 @@ int ZT_RustTier_sendMoonSpeedMessageStatus(ZT_Node* node, uint64_t world, uint64
 int ZT_RustTier_sendMoonSpeedMessage(ZT_Node* node, uint64_t world, uint64_t peer, int64_t socket, const struct sockaddr_storage* address, const void* data, unsigned int length)
 {
 	return ZT_RustTier_sendMoonSpeedMessageStatus(node, world, peer, socket, address, data, length) == 1;
+}
+
+void ZT_RustTier_notePathMtuExceeded(ZT_Node* node, int64_t socket, const struct sockaddr_storage* address, unsigned int failedPacketSize)
+{
+	try {
+		if (node && address) {
+			reinterpret_cast<ZeroTier::Node*>(node)->notePathMtuExceeded(socket, ZeroTier::InetAddress(address), failedPacketSize);
+		}
+	}
+	catch (...) {
+	}
 }
 
 void ZT_RustTier_refreshMoons(ZT_Node* node)
