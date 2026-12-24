@@ -31,7 +31,12 @@ case "$target" in
     x86_64-*) export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$toolchain/${target}24-clang" ;;
 esac
 export CARGO_TARGET_DIR="$root/target"
-cargo build --release --locked -p rusttier-android --target "$target"
+case "${RUSTTIER_BUILD_SPEED_DIAGNOSTICS:-0}" in
+    0) set -- ;;
+    1) set -- --features speed-diagnostics ;;
+    *) printf '%s\n' 'RUSTTIER_BUILD_SPEED_DIAGNOSTICS must be 0 or 1.' >&2; exit 2 ;;
+esac
+cargo build --release --locked -p rusttier-android --target "$target" "$@"
 destination="$root/apps/android/app/build/rusttier/jniLibs/$abi"
 install -d "$destination"
 install -m 644 "$CARGO_TARGET_DIR/$target/release/libRustTierOneJNI.so" "$destination/"

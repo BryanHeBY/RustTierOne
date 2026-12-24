@@ -135,6 +135,7 @@ internal data class PeerSpeedState(
     val live: SpeedLive = SpeedLive(),
     val confirmedPartial: ConfirmedSpeedDirections? = null,
     val diagnostics: SpeedDiagnostics? = null,
+    val sequenceReady: Boolean = false,
 )
 
 internal fun PeerSpeedState.finish(value: JSONObject, testedAt: Long): PeerSpeedState {
@@ -150,21 +151,28 @@ internal fun PeerSpeedState.finish(value: JSONObject, testedAt: Long): PeerSpeed
         testedAt = testedAt,
         address = value.optString("address").takeIf { !value.isNull("address") },
     ) else null
-    val confirmed = if (error == "timeout") {
-        val download = nonnegative("confirmedDownloadMbps")
-        val upload = nonnegative("confirmedUploadMbps")
-        if (download != null || upload != null) ConfirmedSpeedDirections(download, upload,
-            nonnegative("confirmedJitterMs")) else null
-    } else null
+    val confirmed = when (error) {
+        "timeout" -> {
+            val download = nonnegative("confirmedDownloadMbps")
+            val upload = nonnegative("confirmedUploadMbps")
+            if (download != null || upload != null) ConfirmedSpeedDirections(download, upload,
+                nonnegative("confirmedJitterMs")) else null
+        }
+        "measurement-unconfirmed" -> nonnegative("confirmedDownloadMbps")?.let { download ->
+            ConfirmedSpeedDirections(download, uploadMbps = null, jitterMs = null)
+        }
+        else -> null
+    }
     return copy(running = false, measurement = measurement, error = error, confirmedPartial = confirmed,
-        diagnostics = diagnostics?.finish(value, SystemClock.elapsedRealtime()))
+        diagnostics = diagnostics?.finish(value, SystemClock.elapsedRealtime()),
+        sequenceReady = value.optBoolean("sequenceReady"))
 }
 
 internal object PeerSpeedTests {
     private val state = MutableStateFlow<PeerSpeedState?>(null)
     val view = state.asStateFlow()
 
-    fun start(target: String, peer: String, network: String, seconds: Int, moon: MoonSpeedPath?) {
+    fun start(context: android.content.Context, target: String, peer: String, network: String, seconds: Int, moon: MoonSpeedPath?) {
         if (state.value?.running == true) return
         if (!PeerSpeedCapabilities.canAttempt(SpeedSupportTarget(peer, network), moon != null)) return
         val transport = when {
@@ -180,6 +188,15 @@ internal object PeerSpeedTests {
         moon?.let {
             request.put("moon", JSONObject().put("world", it.world).put("endpoint", it.endpoint.url)
                 .put("observedAddress", it.observedAddress))
+        }
+        if (BuildConfig.RUSTTIER_SPEED_DIAGNOSTICS && moon != null) {
+            val directory = java.io.File(context.cacheDir, "speed-sequence")
+            if (directory.isDirectory || directory.mkdirs()) {
+                // Keep only the most recent completed traces, never one currently being written.
+                directory.listFiles()?.filter { it.isFile && it.name.matches(Regex("[a-f0-9-]{36}\\.tsv")) }
+                    ?.sortedByDescending { it.lastModified() }?.drop(2)?.forEach { it.delete() }
+                request.put("sequence_path", java.io.File(directory, "${next.token}.tsv").absolutePath)
+            }
         }
         if (!RustTierVpnService.testPeerSpeed(request.toString())) {
             state.update { current ->
@@ -250,6 +267,23 @@ internal fun SpeedTestDialogContent(
     val diagnosticsLabel = stringResource(R.string.peer_speed_export_diagnostics)
     val scope = rememberCoroutineScope()
     var pendingReport by rememberSaveable(target) { mutableStateOf<String?>(null) }
+    var pendingSequence by rememberSaveable(target) { mutableStateOf<String?>(null) }
+    val exportSequence = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/tab-separated-values")) { uri ->
+        val token = pendingSequence
+        pendingSequence = null
+        if (uri != null && token != null) scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    val source = java.io.File(context.cacheDir, "speed-sequence/$token.tsv")
+                    source.inputStream().use { input ->
+                        checkNotNull(context.contentResolver.openOutputStream(uri, "wt"))
+                            .use { output -> input.copyTo(output) }
+                    }
+                }.isSuccess
+            }
+            if (!saved) Toast.makeText(context, R.string.peer_speed_export_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         val report = pendingReport
         pendingReport = null
@@ -298,6 +332,17 @@ internal fun SpeedTestDialogContent(
                 Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(moon?.endpoint?.url ?: peerName ?: peerId, style = MaterialTheme.typography.titleSmall)
+                    if (BuildConfig.RUSTTIER_SPEED_DIAGNOSTICS && state?.sequenceReady == true) {
+                        TextButton(enabled = pendingSequence == null, onClick = {
+                            pendingSequence = state.token
+                            try {
+                                exportSequence.launch("rusttier-speed-sequence-${state.token.take(8)}.tsv")
+                            } catch (_: android.content.ActivityNotFoundException) {
+                                pendingSequence = null
+                                Toast.makeText(context, R.string.peer_speed_export_failed, Toast.LENGTH_SHORT).show()
+                            }
+                        }) { Text(stringResource(R.string.peer_speed_export_sequence)) }
+                    }
                     if (peerName != null || moon != null) Text(peerId, fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.labelMedium)
                     Text(stringResource(if (moon == null) R.string.peer_speed_current_path else R.string.moon_speed_exact_path),
@@ -363,7 +408,7 @@ internal fun SpeedTestDialogContent(
             }
         },
         confirmButton = {
-            Button(onClick = { selected?.profileId?.let { PeerSpeedTests.start(target, peerId, it, seconds, moon) } },
+            Button(onClick = { selected?.profileId?.let { PeerSpeedTests.start(context, target, peerId, it, seconds, moon) } },
                 enabled = support?.canAttempt(moon != null) == true && !anyRunning) {
                 Text(stringResource(R.string.moon_speed_start))
             }
@@ -376,10 +421,10 @@ internal fun SpeedTestDialogContent(
     )
 }
 
-internal fun SpeedLive.lastPhaseRate(phase: SpeedPhase, windowMs: Long): Double? =
+internal fun SpeedLive.lastPhaseRate(phase: SpeedPhase, windowMs: Long, nonzeroOnly: Boolean = false): Double? =
     // Late traffic stays in the chart, but the live numeric gauge reports only the selected
     // transfer window; a real zero measured at its deadline is still a valid gauge sample.
-    samples.lastOrNull { it.phase == phase && it.elapsedMs <= windowMs }?.mbps
+    samples.lastOrNull { it.phase == phase && it.elapsedMs <= windowMs && (!nonzeroOnly || it.mbps > 0) }?.mbps
 
 @Composable
 private fun speedRateText(mbps: Double): String =
@@ -392,6 +437,12 @@ private val speedPanelDetailGap = 4.dp
 private val speedGaugeEdgeInset = 4.dp
 private val speedChartHeight = 48.dp
 private val speedDirections = listOf(SpeedPhase.Download, SpeedPhase.Upload)
+
+internal fun speedGaugeValue(
+    finalRate: Double?,
+    liveRate: Double?,
+    terminalUnconfirmed: Boolean,
+): Double? = finalRate ?: liveRate.takeUnless { terminalUnconfirmed }
 
 @Composable
 internal fun LiveSpeedPanel(
@@ -420,7 +471,7 @@ internal fun LiveSpeedPanel(
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(speedPanelRowGap)) {
             SpeedMetric(stringResource(R.string.peer_speed_metric_latency), result?.latencyMs ?: live.latencyMs,
                 Modifier.weight(1f))
-            val jitterMs = if (result != null) result.jitterMs else confirmedPartial?.jitterMs ?: live.jitterMs
+            val jitterMs = result?.jitterMs ?: confirmedPartial?.jitterMs ?: live.jitterMs
             SpeedMetric(stringResource(R.string.peer_speed_metric_jitter), jitterMs, Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(speedPanelRowGap)) {
@@ -434,7 +485,8 @@ internal fun LiveSpeedPanel(
                 val lastRate = live.lastPhaseRate(phase, seconds.coerceAtLeast(1) * 1000L)
                 SpeedGauge(
                     stringResource(if (upload) R.string.peer_speed_upload else R.string.peer_speed_download),
-                    finalRate ?: lastRate,
+                    speedGaugeValue(finalRate, lastRate,
+                        terminalUnconfirmed = !running),
                     gaugeScale,
                     when {
                         done -> 1f
@@ -443,7 +495,8 @@ internal fun LiveSpeedPanel(
                     },
                     if (upload) colors.onSurfaceVariant else colors.primary,
                     Modifier.weight(1f),
-                    if (result != null) lastRate?.takeIf { it > 0 } else null, done && finalRate == null,
+                    if (finalRate != null) live.lastPhaseRate(phase, seconds.coerceAtLeast(1) * 1000L, nonzeroOnly = true) else null,
+                    done && finalRate == null,
                     if (active && lastRate != null) {
                         if (upload) R.string.peer_speed_local_sent else R.string.peer_speed_local_received
                     } else null,

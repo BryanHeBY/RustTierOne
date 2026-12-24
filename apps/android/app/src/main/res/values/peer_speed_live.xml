@@ -12,7 +12,7 @@
     <string name="peer_speed_ready">Ready to test</string>
     <string name="peer_speed_complete_confirmed">Complete · Confirmed average</string>
     <string name="peer_speed_finished_phase">Last active sample</string>
-    <string name="peer_speed_local_sent">Sent locally</string>
+    <string name="peer_speed_local_sent">Submitted locally</string>
     <string name="peer_speed_local_received">Received locally</string>
     <string name="peer_speed_recent_sample">Last nonzero: %1$s</string>
     <string name="peer_speed_complete">Test complete</string>

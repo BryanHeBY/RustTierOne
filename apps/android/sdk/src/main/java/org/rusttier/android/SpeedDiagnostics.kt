@@ -69,9 +69,16 @@ internal data class HostedMoonSpeedDiagnostics(
                 .put("rawOsError", error.rawOsError ?: JSONObject.NULL))
         }
         value.probeElapsedMs?.let { report.put("elapsedMs", it) }
-        value.upload?.let { report.put("uploadBytesReceived", it.receivedBytes).put("uploadDurationMs", it.durationMs) }
-        value.download?.let { report.put("downloadBytesReceived", it.receivedBytes).put("downloadDurationMs", it.durationMs) }
+        value.upload?.let {
+            report.put("uploadBytesReceived", it.receivedBytes).put("uploadDurationMs", it.durationMs)
+            it.submittedBytes?.let { count -> report.put("uploadBytesSent", count) }
+        }
+        value.download?.let {
+            report.put("downloadBytesReceived", it.receivedBytes).put("downloadDurationMs", it.durationMs)
+            it.submittedBytes?.let { count -> report.put("downloadBytesSent", count) }
+        }
         value.roundTripMs?.let { report.put("latencyMs", it) }
+        value.jitterMs?.let { report.put("jitterMs", it) }
         return copy(terminal = report)
     }
 

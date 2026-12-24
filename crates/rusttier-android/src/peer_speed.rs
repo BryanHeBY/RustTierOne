@@ -25,6 +25,8 @@ struct Request {
     network: String,
     seconds: u32,
     moon: Option<MoonRequest>,
+    #[cfg(feature = "speed-diagnostics")]
+    sequence_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -258,10 +260,13 @@ fn encode_measurement(
 
 fn encode_failure(token: &str, error: &str, confirmed: Option<&PeerMeasurementResult>) -> Value {
     let mut report = json!({"token": token, "error": error});
-    // Only the same request's confirmed throughput may survive a later timeout. A path,
-    // authorization or cancellation error must not carry old measurements across that boundary.
-    let Some(confirmed) = confirmed.filter(|confirmed| {
-        error == "timeout" && (confirmed.download.is_some() || confirmed.upload.is_some())
+    // This snapshot belongs to the same request's confirmed observer, never live samples.
+    // A later unconfirmed direction must not erase a completed download or expose an
+    // unconfirmed upload. Path, authorization and cancellation errors retain nothing.
+    let Some(confirmed) = confirmed.filter(|confirmed| match error {
+        "timeout" => confirmed.download.is_some() || confirmed.upload.is_some(),
+        "measurement-unconfirmed" => confirmed.download.is_some(),
+        _ => false,
     }) else {
         return report;
     };
@@ -270,6 +275,9 @@ fn encode_failure(token: &str, error: &str, confirmed: Option<&PeerMeasurementRe
         report["downloadBytesSent"] = json!(download.bytes_sent);
         report["downloadBytesReceived"] = json!(download.bytes_received);
         report["downloadDurationMs"] = json!(download.duration.as_secs_f64() * 1000.0);
+    }
+    if error == "measurement-unconfirmed" {
+        return report;
     }
     if let Some(upload) = confirmed.upload {
         report["confirmedUploadMbps"] = json!(upload.bits_per_second() / 1_000_000.0);
@@ -311,6 +319,22 @@ pub(super) async fn run(
     'request: loop {
         let request = serde_json::from_str::<Request>(&requests.borrow_and_update());
         if let Ok(request) = request {
+            #[cfg(feature = "speed-diagnostics")]
+            let sequence = request
+                .sequence_path
+                .clone()
+                .filter(|path| {
+                    request.moon.is_some()
+                        && path.file_stem().and_then(|name| name.to_str())
+                            == Some(request.token.as_str())
+                        && path.extension().and_then(|extension| extension.to_str()) == Some("tsv")
+                        && path
+                            .parent()
+                            .and_then(|parent| parent.file_name())
+                            .and_then(|name| name.to_str())
+                            == Some("speed-sequence")
+                })
+                .and_then(rusttier::arm_android_sequence);
             let binding = bindings.borrow_and_update().id();
             let (progress, mut samples) = mpsc::channel(16);
             let (confirmed, retained) = watch::channel(None);
@@ -369,6 +393,18 @@ pub(super) async fn run(
                 Ok((report, address)) => encode_measurement(&request.token, report, address),
                 Err(error) => encode_failure(&request.token, error, retained.borrow().as_ref()),
             };
+            #[cfg(feature = "speed-diagnostics")]
+            let encoded = {
+                let mut encoded = encoded;
+                if let Some(sequence) = sequence {
+                    encoded["sequenceReady"] = json!(
+                        tokio::task::spawn_blocking(move || sequence.finish())
+                            .await
+                            .unwrap_or(false)
+                    );
+                }
+                encoded
+            };
             let _ = host.publish_peer_speed(&encoded.to_string());
         }
         if requests.changed().await.is_err() {
@@ -386,6 +422,8 @@ mod tests {
     fn independent_speed_requests_validate_ids_and_leave_throughput_uncapped() {
         let mut request = Request {
             token: "test".to_owned(),
+            #[cfg(feature = "speed-diagnostics")]
+            sequence_path: None,
             peer: "aabbccddee".to_owned(),
             network: "aabbccddee000001".to_owned(),
             seconds: 4,
@@ -453,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn only_timeout_can_retain_completed_authenticated_directions() {
+    fn timeout_can_retain_all_completed_authenticated_directions() {
         let download = PeerSpeedTestDirection {
             bytes_sent: 198_750,
             bytes_received: 198_750,
@@ -494,6 +532,53 @@ mod tests {
             encode_failure("test", "timeout", Some(&confirmed)),
             fallback
         );
+    }
+
+    #[test]
+    fn unconfirmed_keeps_only_its_completed_download_and_never_guesswork() {
+        let download = PeerSpeedTestDirection {
+            bytes_sent: 198_750,
+            bytes_received: 198_750,
+            duration: Duration::from_secs(1),
+        };
+        let upload = PeerSpeedTestDirection {
+            bytes_sent: 7_000,
+            bytes_received: 7_000,
+            duration: Duration::from_secs(1),
+        };
+        let mut confirmed = PeerMeasurementResult {
+            peer_id: 1,
+            network_id: 2,
+            rtt: Duration::from_millis(15),
+            jitter: Some(Duration::from_micros(4200)),
+            upload: Some(upload),
+            download: Some(download),
+        };
+        let error = "measurement-unconfirmed";
+        assert_eq!(
+            encode_failure("active", error, Some(&confirmed)),
+            json!({
+                "token": "active", "error": error, "confirmedDownloadMbps": 1.59,
+                "downloadBytesSent": 198_750, "downloadBytesReceived": 198_750,
+                "downloadDurationMs": 1000.0,
+            })
+        );
+
+        confirmed.download.as_mut().unwrap().bytes_received = 0;
+        assert_eq!(
+            encode_failure("active", error, Some(&confirmed))["confirmedDownloadMbps"].as_f64(),
+            Some(0.0)
+        );
+        let empty = json!({"token": "active", "error": error});
+        confirmed.download = None;
+        assert_eq!(encode_failure("active", error, Some(&confirmed)), empty);
+        assert_eq!(encode_failure("active", error, None), empty);
+        for rejected in ["unauthorized", "network-changed", "cancelled"] {
+            assert_eq!(
+                encode_failure("active", rejected, Some(&confirmed)),
+                json!({"token": "active", "error": rejected})
+            );
+        }
     }
 
     #[test]

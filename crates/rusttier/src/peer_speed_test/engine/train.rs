@@ -115,6 +115,7 @@ pub(super) struct ReceiveTrain {
     unpaced: bool,
     pub(super) unique: u32,
     started: Instant,
+    duration: Duration,
     finished: Option<(TrainReport, Instant)>,
     local_window_end: Option<Instant>,
 }
@@ -134,6 +135,7 @@ impl ReceiveTrain {
             unpaced: options.is_unpaced(),
             unique: 0,
             started: now,
+            duration: options.duration(),
             finished: None,
             local_window_end: None,
         }
@@ -238,12 +240,23 @@ impl ReceiveTrain {
     }
 
     pub(super) fn settle_deadline(&self) -> Option<Instant> {
-        self.finished.map(|(_, deadline)| deadline)
+        self.finished.map(|(report, deadline)| {
+            // Done can overtake UDP payload. For a full-duration report
+            // with outstanding sequences, finish no earlier than the end
+            // of the receiver's own window. The first payload anchors that
+            // window once; neither late packets nor repeated Done extend it.
+            if report.duration() == self.duration && self.unique < report.sent {
+                self.local_window_end
+                    .map_or(deadline, |end| deadline.max(end))
+            } else {
+                deadline
+            }
+        })
     }
 
     pub(super) fn result(&self, now: Instant) -> Option<(TrainReport, u32)> {
-        let (report, settled) = self.finished?;
-        (now >= settled).then(|| {
+        let (report, _) = self.finished?;
+        (now >= self.settle_deadline()?).then(|| {
             (
                 report,
                 if self.unpaced {
@@ -290,6 +303,51 @@ mod tests {
             receiver.receive_measured(3, end + Duration::from_millis(1), duration);
             assert_eq!(receiver.unique, 2);
             assert_eq!(receiver.result(end + SETTLE).unwrap().1, 2);
+        }
+    }
+
+    #[test]
+    fn early_done_keeps_the_full_first_payload_receive_window() {
+        let options = PeerSpeedTestOptions::unpaced(1_000);
+        let start = Instant::now();
+        let mut receiver = ReceiveTrain::new(options, start);
+        let first = start + Duration::from_millis(400);
+        let done = start + Duration::from_millis(1_010);
+        let report = TrainReport {
+            sent: 3,
+            elapsed_us: 1_000_000,
+        };
+        receiver.receive_measured(0, first, options.duration());
+        receiver.finish(report, options, done);
+        let early = done + SETTLE;
+        assert!(receiver.result(early).is_none());
+        receiver.finish(report, options, early);
+        receiver.receive_measured(1, early + Duration::from_millis(10), options.duration());
+        receiver.receive_measured(1, early + Duration::from_millis(20), options.duration());
+        let end = first + options.duration();
+        assert_eq!(receiver.settle_deadline(), Some(end));
+        receiver.receive_measured(2, end, options.duration());
+        assert_eq!(receiver.result(end), Some((report, 2)));
+    }
+
+    #[test]
+    fn short_volume_and_fully_delivered_reports_keep_bounded_settlement() {
+        for (elapsed_us, received) in [(500_000, 1), (1_000_000, 2)] {
+            let options = PeerSpeedTestOptions::unpaced(1_000);
+            let start = Instant::now();
+            let mut receiver = ReceiveTrain::new(options, start);
+            let first = start + Duration::from_millis(400);
+            for sequence in 0..received {
+                receiver.receive_measured(sequence, first, options.duration());
+            }
+            let done = start + Duration::from_millis(1_010);
+            let report = TrainReport {
+                sent: 2,
+                elapsed_us,
+            };
+            receiver.finish(report, options, done);
+            assert_eq!(receiver.settle_deadline(), Some(done + SETTLE));
+            assert_eq!(receiver.result(done + SETTLE), Some((report, received)));
         }
     }
 

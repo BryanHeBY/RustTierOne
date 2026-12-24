@@ -54,6 +54,17 @@ class LiveSpeedPanelTest {
     }
 
     @Test
+    fun sequenceExportAvailableOnTimeoutOnlyAfterNativeWriterConfirmation() {
+        val initial = PeerSpeedState("moon", "run")
+        val timeout = JSONObject().put("error", "timeout")
+        assertTrue(!initial.finish(timeout, 123L).sequenceReady)
+        val captured = initial.finish(timeout.put("sequenceReady", true), 124L)
+        assertTrue(captured.sequenceReady)
+        assertEquals("timeout", captured.error)
+        assertTrue(!captured.running)
+    }
+
+    @Test
     fun diagnosticsBoundHistoryAndDoNotLoseTheOutcome() {
         var record = SpeedDiagnostics("moon-udp", 2000, 0)
         repeat(250) { record = record.observe(sample("upload", it.toLong(), 0.0)
@@ -116,6 +127,32 @@ class LiveSpeedPanelTest {
         for (error in listOf("network-changed", "unauthorized", "cancelled")) {
             assertNull(state.finish(timeout.put("error", error), 1L).confirmedPartial)
         }
+    }
+
+    @Test
+    fun measurementUnconfirmedKeepsConfirmedDownloadWithoutProvisionalGauges() {
+        val live = SpeedLive().update(sample("download", 100, 34.0)).update(sample("upload", 100, 56.0))
+        val state = PeerSpeedState("sample", "mock", live = live)
+        val terminal = JSONObject().put("error", "measurement-unconfirmed")
+        val partial = state.finish(terminal.put("confirmedDownloadMbps", 1.59)
+            .put("confirmedUploadMbps", 88.0).put("confirmedJitterMs", 4.2), 1L)
+        assertEquals("measurement-unconfirmed", partial.error)
+        assertTrue(!partial.running)
+        assertNull(partial.measurement)
+        assertEquals(ConfirmedSpeedDirections(1.59, null, null), partial.confirmedPartial)
+        assertEquals(1.59, speedGaugeValue(partial.confirmedPartial?.downloadMbps,
+            live.lastPhaseRate(SpeedPhase.Download, 2000), terminalUnconfirmed = true)!!, 0.0)
+        assertEquals(56.0, live.lastPhaseRate(SpeedPhase.Upload, 2000)!!, 0.0)
+        assertNull(speedGaugeValue(partial.confirmedPartial?.uploadMbps,
+            live.lastPhaseRate(SpeedPhase.Upload, 2000), terminalUnconfirmed = true))
+        val noProof = state.finish(JSONObject().put("error", "measurement-unconfirmed")
+            .put("downloadMbps", 77.0).put("confirmedUploadMbps", 88.0), 1L)
+        assertNull(noProof.confirmedPartial)
+        assertNull(speedGaugeValue(noProof.confirmedPartial?.downloadMbps,
+            live.lastPhaseRate(SpeedPhase.Download, 2000), terminalUnconfirmed = true))
+        assertEquals(0.0, state.finish(terminal.put("confirmedDownloadMbps", 0.0), 1L)
+            .confirmedPartial!!.downloadMbps!!, 0.0)
+        assertEquals(56.0, speedGaugeValue(null, 56.0, terminalUnconfirmed = false)!!, 0.0)
     }
 
     @Test

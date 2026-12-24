@@ -30,7 +30,11 @@ class HostedMoonTerminals @JvmOverloads constructor(
 
     data class ConnectError(val kind: String, val rawOsError: Int?)
 
-    data class Transfer(val receivedBytes: Long, val durationMs: Double) {
+    data class Transfer(
+        val receivedBytes: Long, val durationMs: Double,
+        /** Payload admitted to the sending engine; absent for a receiver-only window. */
+        val submittedBytes: Long? = null,
+    ) {
         val megabitsPerSecond: Double get() = receivedBytes.toDouble() * 0.008 / durationMs
     }
 
@@ -46,6 +50,7 @@ class HostedMoonTerminals @JvmOverloads constructor(
         val upload: Transfer? = null,
         val download: Transfer? = null,
         val roundTripMs: Double? = null,
+        val jitterMs: Double? = null,
     )
 
     private class Active(val request: Request) {
@@ -168,9 +173,19 @@ class HostedMoonTerminals @JvmOverloads constructor(
             leg == Leg.Probe -> "probe"
             else -> "unknown"
         }
+        // The native publisher attaches this receipt only after checking
+        // the current binding and authorization again. Do not derive partial
+        // results from live samples, cancellation, or retirement.
+        val partialDownload = reply.optJSONObject("confirmedDownload")?.takeIf {
+            leg == Leg.Measurement && request.action == Action.Both &&
+                outcome in setOf(Outcome.Timeout, Outcome.Unavailable, Outcome.MeasurementUnconfirmed) &&
+                receipt?.opt("version") == 1 && it.opt("version") == 1
+        }?.let { receiveDirection(it, allowUnknownZero = true) }
         return finish(request, Terminal(request.id, request.action, outcome, phase, connectError = connect,
-            probeElapsedMs = elapsed, upload = upload.takeIf { complete }, download = download.takeIf { complete },
-            roundTripMs = decimal(reply, "latencyMs").takeIf { complete }), nowMs)
+            probeElapsedMs = elapsed, upload = upload.takeIf { complete },
+            download = download.takeIf { complete } ?: partialDownload,
+            roundTripMs = decimal(reply, "latencyMs").takeIf { complete },
+            jitterMs = decimal(reply, "jitterMs").takeIf { complete }), nowMs)
     }
 
     /** Consume an RT-owner callback. This does not require any host proxy state or receipts. */
@@ -363,9 +378,18 @@ class HostedMoonTerminals @JvmOverloads constructor(
 
         fun received(value: JSONObject, name: String): Transfer? {
             val direction = value.optJSONObject(name) ?: return null
+            return receiveDirection(direction, allowUnknownZero = name == "download")
+        }
+
+        private fun receiveDirection(direction: JSONObject, allowUnknownZero: Boolean): Transfer? {
             val bytes = integer(direction, "bytesReceived") ?: return null
             val duration = decimal(direction, "durationMs")?.takeIf { it > 0 } ?: return null
-            return Transfer(bytes, duration).takeIf { it.megabitsPerSecond.isFinite() }
+            // The TCP receiver-owned download has no sender report and its
+            // native zero bytesSent is an unknown count, even on real zero.
+            val submitted = integer(direction, "bytesSent")?.takeIf {
+                it >= bytes && (!allowUnknownZero || it != 0L)
+            }
+            return Transfer(bytes, duration, submitted).takeIf { it.megabitsPerSecond.isFinite() }
         }
 
         fun decimal(value: JSONObject, name: String): Double? =

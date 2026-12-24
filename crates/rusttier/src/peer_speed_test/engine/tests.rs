@@ -1800,6 +1800,68 @@ fn local_completion_backpressure_retries_with_a_bounded_authorized_window() {
 }
 
 #[test]
+fn early_upload_done_waits_for_the_receiver_cutoff() {
+    let mut responder = Engine::default();
+    let mut link = TestLink::new(CLIENT);
+    let start = Instant::now();
+    let key = Key {
+        session: 1,
+        network: NETWORK,
+    };
+    let options = PeerSpeedTestOptions::unpaced(1_000);
+    let mut session = Session::new(
+        CLIENT,
+        key,
+        Route::Peer,
+        options,
+        Stage::ReceiveUpload(ReceiveTrain::new(options, start)),
+        start,
+    )
+    .unwrap();
+    session.operation = Some(Operation::Upload);
+    session.expiry = start + options.duration() + HANDSHAKE;
+    responder.session = Some(session);
+    let inject = |engine: &mut Engine, path: &mut TestLink, millis, message: Message| {
+        engine.receive_from(
+            path,
+            CLIENT,
+            Route::Peer,
+            &message.encode(key, &[0; PAYLOAD_BYTES]),
+            start + Duration::from_millis(millis),
+        );
+    };
+    inject(&mut responder, &mut link, 400, Message::Upload(0));
+    let done = Message::UploadDone(TrainReport {
+        sent: 3,
+        elapsed_us: 1_000_000,
+    });
+    inject(&mut responder, &mut link, 1_010, done);
+    responder.tick(&mut link, start + Duration::from_millis(1_161));
+    assert!(matches!(
+        responder.session.as_ref().unwrap().stage,
+        Stage::ReceiveUpload(_)
+    ));
+    inject(&mut responder, &mut link, 1_180, done);
+    inject(&mut responder, &mut link, 1_200, Message::Upload(1));
+    inject(&mut responder, &mut link, 1_300, Message::Upload(1));
+    inject(&mut responder, &mut link, 1_400, Message::Upload(2));
+    responder.tick(&mut link, start + Duration::from_millis(1_400));
+    assert!(matches!(
+        responder.session.as_ref().unwrap().stage,
+        Stage::WaitReverseComplete
+    ));
+    // The transition queues its terminal; the next owner tick sends it.
+    responder.tick(&mut link, start + Duration::from_millis(1_410));
+    assert_eq!(
+        link.outgoing
+            .iter()
+            .map(|packet| message(packet))
+            .collect::<Vec<_>>(),
+        [Message::UploadReport(2)]
+    );
+}
+
+#[test]
 fn accepted_upload_report_settles_even_if_next_tick_is_after_original_deadline() {
     let mut responder = Engine::default();
     let mut link = TestLink::new(CLIENT);

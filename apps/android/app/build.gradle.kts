@@ -20,10 +20,13 @@ android {
         versionCode = 2
         versionName = "0.1.0"
         ndk.abiFilters += rusttierAbi.get()
+        buildConfigField("boolean", "RUSTTIER_SPEED_DIAGNOSTICS",
+            (providers.gradleProperty("rusttierCaptureSpeedDiagnostics").orNull == "true").toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildFeatures.compose = true
+    buildFeatures.buildConfig = true
     androidResources {
         localeFilters += listOf("en", "zh-rCN")
         generateLocaleConfig = true
