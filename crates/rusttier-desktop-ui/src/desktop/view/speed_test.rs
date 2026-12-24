@@ -6,6 +6,7 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use rusttier_i18n::Language;
 use rusttier_management_client::peer_speed_test::{
     PeerMeasurementReply, PeerMeasurementReport, PeerSpeedTestPhase, PeerSpeedTestRequest,
     PeerSpeedTestSupport, PeerSpeedTestTransfer,
@@ -16,6 +17,7 @@ use crate::management::{
     Action, Network, Peer, PeerSpeedTestState, RateSample, SpeedSupportState, SpeedSupportTarget,
     SpeedTestDestination, SpeedTestRun, SpeedTrace,
 };
+use crate::strings::localized;
 
 const DURATIONS: [u32; 3] = [2, 5, 10];
 // Keep graph, legends, and gauges in the same two columns even for legacy upload-first peers.
@@ -239,12 +241,7 @@ impl DesktopView {
                 let empty_trace = SpeedTrace::default();
                 let trace = run.map_or(&empty_trace, |run| &run.trace);
                 let active = matches!(status, Some(PeerSpeedTestState::Running));
-                let timed_out = matches!(
-                    status,
-                    Some(PeerSpeedTestState::Complete(Ok(
-                        PeerMeasurementReply::TimedOut
-                    )))
-                );
+                let settled = terminal_unconfirmed(status);
                 let report = run.and_then(|run| run.confirmed_report());
                 let completed_report = run.and_then(|run| run.completed_report());
                 let rate_scale = display_rate_scale(
@@ -303,14 +300,11 @@ impl DesktopView {
                         report,
                         duration_ms,
                         rate_scale,
-                        SpeedPanelStage {
-                            settled: !active && status.is_some(),
-                            timed_out,
-                        },
+                        settled,
                         cx,
                     ))
                     .child(div().text_sm().child(
-                        test_message(view, status, busy, trace.phase).unwrap_or_else(|| {
+                        test_message(view, status, busy, trace.phase, report).unwrap_or_else(|| {
                             if active {
                                 match trace.phase {
                                     None => view.local("Connecting…", "正在连接…"),
@@ -672,53 +666,85 @@ fn encode_speed_diagnostics(
         .expect("speed diagnostics JSON contains only serializable values")
 }
 
-fn test_message(
-    view: &DesktopView,
+fn terminal_unconfirmed(status: Option<&PeerSpeedTestState>) -> bool {
+    matches!(status, Some(PeerSpeedTestState::Complete(_)))
+}
+
+fn timed_out_phase(
+    phase: Option<PeerSpeedTestPhase>,
+    report: Option<&PeerMeasurementReport>,
+) -> Option<PeerSpeedTestPhase> {
+    let download_done = report.is_some_and(|report| report.download.is_some());
+    let upload_done = report.is_some_and(|report| report.upload.is_some());
+    match (phase, download_done, upload_done) {
+        (_, true, true) => None,
+        (_, true, false) => Some(PeerSpeedTestPhase::Upload),
+        (Some(PeerSpeedTestPhase::Upload), false, true) => Some(PeerSpeedTestPhase::Download),
+        (Some(PeerSpeedTestPhase::Upload), _, false) => Some(PeerSpeedTestPhase::Upload),
+        (Some(PeerSpeedTestPhase::Download), false, _) => Some(PeerSpeedTestPhase::Download),
+        _ => None,
+    }
+}
+
+fn status_message(
+    language: Language,
     status: Option<&PeerSpeedTestState>,
     busy: bool,
     phase: Option<PeerSpeedTestPhase>,
+    report: Option<&PeerMeasurementReport>,
 ) -> Option<String> {
     use PeerMeasurementReply as Reply;
+    let local = |en, zh| localized(language, en, zh);
     let text = match status {
-        None if busy => view.local("Another speed test is running…", "另一项测速正在运行…"),
+        None if busy => local("Another speed test is running…", "另一项测速正在运行…"),
         None | Some(PeerSpeedTestState::Complete(Ok(Reply::Complete { .. }))) => return None,
         Some(PeerSpeedTestState::Running) => return None,
         Some(PeerSpeedTestState::Complete(Err(error)))
             if error.contains("the local service does not support client-controlled measurement") =>
         {
-            view.local(
+            local(
                 "Update the local RustTierOne service to use this speed test.",
                 "请升级本机 RustTierOne 服务以使用此测速功能。",
             )
         }
         Some(PeerSpeedTestState::Complete(Err(error))) => return Some(error.clone()),
         Some(PeerSpeedTestState::Complete(Ok(reply))) => match reply {
-            Reply::SharedNetworkRequired | Reply::Unauthorized => view.local(
+            Reply::SharedNetworkRequired | Reply::Unauthorized => local(
                 "A shared authorized network is required.",
                 "测速需要双方已获授权的共享网络。",
             ),
-            Reply::MeasurementUnconfirmed => view.local(
+            Reply::MeasurementUnconfirmed => local(
                 "Could not confirm that the peer supports independent measurements. Update the peer or retry.",
                 "未能确认对端支持独立测速。请升级对端或重试。",
             ),
-            Reply::Unavailable => view.local(
+            Reply::Unavailable => local(
                 "The peer's speed test responder is unavailable.",
                 "对端测速响应服务不可用。",
             ),
-            Reply::Busy => view.local("The speed test responder is busy.", "测速响应服务正忙。"),
-            Reply::TimedOut => match phase {
-                Some(PeerSpeedTestPhase::Upload) => view.local("Upload timed out.", "上传超时。"),
-                Some(PeerSpeedTestPhase::Download) => view.local("Download timed out.", "下载超时。"),
-                _ => view.local("The measurement timed out.", "测速超时。"),
+            Reply::Busy => local("The speed test responder is busy.", "测速响应服务正忙。"),
+            Reply::TimedOut => match timed_out_phase(phase, report) {
+                Some(PeerSpeedTestPhase::Upload) => local("Upload timed out.", "上传超时。"),
+                Some(PeerSpeedTestPhase::Download) => local("Download timed out.", "下载超时。"),
+                _ => local("The measurement timed out.", "测速超时。"),
             },
-            Reply::Cancelled => view.local("The measurement was cancelled.", "测速已取消。"),
+            Reply::Cancelled => local("The measurement was cancelled.", "测速已取消。"),
             Reply::InvalidOptions => {
-                view.local("The measurement limits are invalid.", "测速限制无效。")
+                local("The measurement limits are invalid.", "测速限制无效。")
             }
             Reply::Complete { .. } => return None,
         },
     };
     Some(text.to_owned())
+}
+
+fn test_message(
+    view: &DesktopView,
+    status: Option<&PeerSpeedTestState>,
+    busy: bool,
+    phase: Option<PeerSpeedTestPhase>,
+    report: Option<&PeerMeasurementReport>,
+) -> Option<String> {
+    status_message(view.language, status, busy, phase, report)
 }
 
 fn download_color(cx: &App) -> Hsla {
@@ -729,18 +755,13 @@ fn download_color(cx: &App) -> Hsla {
     }
 }
 
-struct SpeedPanelStage {
-    settled: bool,
-    timed_out: bool,
-}
-
 fn speed_metrics_panel(
     local: impl Fn(&'static str, &'static str) -> &'static str + Copy,
     trace: &SpeedTrace,
     report: Option<&PeerMeasurementReport>,
     duration_ms: u32,
     rate_scale: f64,
-    SpeedPanelStage { settled, timed_out }: SpeedPanelStage,
+    settled: bool,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
@@ -773,7 +794,7 @@ fn speed_metrics_panel(
                         transfer: report.and_then(|r| r.download.as_ref()),
                         samples: &trace.download,
                         duration_ms,
-                        timed_out,
+                        terminal_unconfirmed: settled,
                         historical: settled
                             || direction_samples_settled(
                                 trace,
@@ -800,7 +821,7 @@ fn speed_metrics_panel(
                         transfer: report.and_then(|r| r.upload.as_ref()),
                         samples: &trace.upload,
                         duration_ms,
-                        timed_out,
+                        terminal_unconfirmed: settled,
                         historical: settled
                             || direction_samples_settled(
                                 trace,
@@ -909,7 +930,7 @@ struct GaugeReading<'a> {
     samples: &'a VecDeque<RateSample>,
     duration_ms: u32,
     historical: bool,
-    timed_out: bool,
+    terminal_unconfirmed: bool,
     final_caption: &'static str,
     live_caption: &'static str,
     last_caption: &'static str,
@@ -922,13 +943,13 @@ fn gauge_rate(
     transfer: Option<&PeerSpeedTestTransfer>,
     samples: &VecDeque<RateSample>,
     duration_ms: u32,
-    timed_out: bool,
+    terminal_unconfirmed: bool,
 ) -> Option<f64> {
     if let Some(transfer) = transfer {
         // A measured zero in the final or confirmed partial response is authoritative.
         return Some(transfer.bits_per_second);
     }
-    if timed_out {
+    if terminal_unconfirmed {
         // The graph retains samples, but an unconfirmed direction has no final rate.
         return None;
     }
@@ -963,7 +984,7 @@ fn gauge(reading: GaugeReading<'_>, cx: &App) -> Div {
         samples,
         duration_ms,
         historical,
-        timed_out,
+        terminal_unconfirmed,
         final_caption,
         live_caption,
         last_caption,
@@ -973,7 +994,7 @@ fn gauge(reading: GaugeReading<'_>, cx: &App) -> Div {
     } = reading;
     let theme = cx.theme();
     let track = theme.border;
-    let rate = gauge_rate(transfer, samples, duration_ms, timed_out);
+    let rate = gauge_rate(transfer, samples, duration_ms, terminal_unconfirmed);
     let caption = if transfer.is_some() {
         final_caption
     } else if rate.is_none() {
@@ -1421,5 +1442,181 @@ mod tests {
             assert_eq!(direction_progress(&trace, second, 2_000, false), 0.25);
             assert_eq!(direction_progress(&trace, second, 2_000, true), 1.);
         }
+    }
+
+    #[test]
+    fn unconfirmed_terminal_states_never_promote_live_samples_to_gauges() {
+        use super::{
+            Language, PeerMeasurementReply, PeerMeasurementReport, PeerSpeedTestState,
+            status_message, terminal_unconfirmed,
+        };
+        assert!(!terminal_unconfirmed(None));
+        assert!(!terminal_unconfirmed(Some(&PeerSpeedTestState::Running)));
+        let samples = [RateSample {
+            elapsed_ms: 100.,
+            bits_per_second: 20_000_000.,
+        }]
+        .into();
+        let report = PeerMeasurementReport {
+            peer_id: "peer".into(),
+            network_id: "network".into(),
+            rtt_ms: 10.,
+            jitter_ms: Some(1.),
+            upload: None,
+            download: Some(PeerSpeedTestTransfer {
+                bytes_received: 0,
+                bytes_sent: 10,
+                duration_ms: 2_000.,
+                bits_per_second: 0.,
+            }),
+            moon_endpoint: None,
+        };
+        for state in [
+            PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::TimedOut)),
+            PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::MeasurementUnconfirmed)),
+            PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Cancelled)),
+            PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Unauthorized)),
+            PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Unavailable)),
+            PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Busy)),
+            PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Complete {
+                report: Box::new(report.clone()),
+            })),
+            PeerSpeedTestState::Complete(Err("stream closed".into())),
+        ] {
+            assert!(terminal_unconfirmed(Some(&state)));
+            assert_eq!(
+                gauge_rate(None, &samples, 2_000, terminal_unconfirmed(Some(&state))),
+                None
+            );
+            assert_eq!(
+                gauge_rate(
+                    report.download.as_ref(),
+                    &samples,
+                    2_000,
+                    terminal_unconfirmed(Some(&state)),
+                ),
+                Some(0.)
+            );
+        }
+        assert_eq!(
+            status_message(
+                Language::English,
+                Some(&PeerSpeedTestState::Complete(Ok(
+                    PeerMeasurementReply::Cancelled
+                ))),
+                false,
+                Some(PeerSpeedTestPhase::Download),
+                None,
+            )
+            .as_deref(),
+            Some("The measurement was cancelled.")
+        );
+    }
+
+    #[test]
+    fn timeout_message_attributes_post_download_timeout_to_upload() {
+        use super::{
+            Language, PeerMeasurementReply, PeerMeasurementReport, PeerSpeedTestState,
+            status_message,
+        };
+        use PeerSpeedTestPhase::{Download, Latency, Upload};
+        let timed_out = PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::TimedOut));
+        let transfer = PeerSpeedTestTransfer {
+            bytes_received: 1_000,
+            bytes_sent: 1_000,
+            duration_ms: 2_000.,
+            bits_per_second: 4_000.,
+        };
+        let download_only = PeerMeasurementReport {
+            peer_id: "peer".into(),
+            network_id: "network".into(),
+            rtt_ms: 10.,
+            jitter_ms: Some(1.),
+            download: Some(transfer.clone()),
+            upload: None,
+            moon_endpoint: None,
+        };
+        let upload_only = PeerMeasurementReport {
+            download: None,
+            upload: Some(transfer),
+            ..download_only.clone()
+        };
+        assert_eq!(
+            status_message(
+                Language::English,
+                Some(&timed_out),
+                false,
+                Some(Download),
+                Some(&download_only),
+            )
+            .as_deref(),
+            Some("Upload timed out.")
+        );
+        assert_eq!(
+            status_message(
+                Language::SimplifiedChinese,
+                Some(&timed_out),
+                false,
+                Some(Download),
+                Some(&download_only),
+            )
+            .as_deref(),
+            Some("上传超时。")
+        );
+        assert_eq!(
+            status_message(
+                Language::English,
+                Some(&timed_out),
+                false,
+                Some(Download),
+                None,
+            )
+            .as_deref(),
+            Some("Download timed out.")
+        );
+        assert_eq!(
+            status_message(
+                Language::SimplifiedChinese,
+                Some(&timed_out),
+                false,
+                Some(Download),
+                None,
+            )
+            .as_deref(),
+            Some("下载超时。")
+        );
+        assert_eq!(
+            status_message(
+                Language::English,
+                Some(&timed_out),
+                false,
+                Some(Upload),
+                Some(&upload_only),
+            )
+            .as_deref(),
+            Some("Download timed out.")
+        );
+        assert_eq!(
+            status_message(
+                Language::English,
+                Some(&timed_out),
+                false,
+                Some(Latency),
+                None,
+            )
+            .as_deref(),
+            Some("The measurement timed out.")
+        );
+        assert_eq!(
+            status_message(
+                Language::SimplifiedChinese,
+                Some(&timed_out),
+                false,
+                Some(Latency),
+                None,
+            )
+            .as_deref(),
+            Some("测速超时。")
+        );
     }
 }
