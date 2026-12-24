@@ -1,3 +1,4 @@
+import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 import org.w3c.dom.Element
 
@@ -36,6 +37,56 @@ android {
             applicationIdSuffix = ".ksu"
             versionNameSuffix = "-ksu"
             buildConfigField("boolean", "RUSTTIER_KSU_DAEMON", "true")
+        }
+    }
+
+    val keystorePath = providers.gradleProperty("rusttierKeystorePath")
+        .orElse(providers.environmentVariable("RUSTTIER_KEYSTORE_PATH"))
+        .orNull
+        ?.takeIf { it.isNotBlank() }
+    val keystorePassword = providers.gradleProperty("rusttierKeystorePassword")
+        .orElse(providers.environmentVariable("RUSTTIER_KEYSTORE_PASSWORD"))
+        .orNull
+        ?.takeIf { it.isNotBlank() }
+    val releaseKeyAlias = providers.gradleProperty("rusttierKeyAlias")
+        .orElse(providers.environmentVariable("RUSTTIER_KEY_ALIAS"))
+        .orNull
+        ?.takeIf { it.isNotBlank() }
+    val releaseKeyPassword = providers.gradleProperty("rusttierKeyPassword")
+        .orElse(providers.environmentVariable("RUSTTIER_KEY_PASSWORD"))
+        .orNull
+        ?.takeIf { it.isNotBlank() }
+    val signingValues = listOf(keystorePath, keystorePassword, releaseKeyAlias, releaseKeyPassword)
+    val releaseSigningConfigured = signingValues.any { it != null }
+    if (releaseSigningConfigured) {
+        check(signingValues.all { it != null }) {
+            "Release signing is partially configured; set all 4 of RUSTTIER_KEYSTORE_PATH, RUSTTIER_KEYSTORE_PASSWORD, RUSTTIER_KEY_ALIAS, and RUSTTIER_KEY_PASSWORD."
+        }
+        check(File(keystorePath!!).isFile) {
+            "Release keystore not found at $keystorePath"
+        }
+    }
+
+    signingConfigs {
+        if (releaseSigningConfigured) {
+            create("release") {
+                storeFile = file(keystorePath!!)
+                storePassword = keystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = false
+            if (releaseSigningConfigured) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
