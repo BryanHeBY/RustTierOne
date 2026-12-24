@@ -14,6 +14,8 @@ const HEADER: usize = 10;
 const MAX_NAME_BYTES: usize = 128;
 pub(crate) const MAX_MESSAGE: usize = HEADER + MAX_NAME_BYTES;
 const RETRY: Duration = Duration::from_secs(30);
+const UNANSWERED_RETRY_INITIAL: Duration = Duration::from_secs(3);
+const UNANSWERED_RETRY_SECOND: Duration = Duration::from_secs(10);
 const EXPIRE: Duration = Duration::from_secs(120);
 const MAX_QUERIES: usize = 16;
 const MAX_TRACKED: usize = 4096;
@@ -111,7 +113,19 @@ struct Query {
     requested: Instant,
     nonce: u64,
     answered: bool,
+    unanswered_attempts: u8,
     reported: Option<(Instant, String)>,
+}
+
+fn retry_delay(state: &Query) -> Duration {
+    if state.answered {
+        return RETRY;
+    }
+    match state.unanswered_attempts {
+        0 | 1 => UNANSWERED_RETRY_INITIAL,
+        2 => UNANSWERED_RETRY_SECOND,
+        _ => RETRY,
+    }
 }
 
 #[derive(Default)]
@@ -188,13 +202,19 @@ impl PeerNames {
             }
             self.last_nonce = self.last_nonce.wrapping_add(1);
             node.send_user_message(id, TYPE_ID, &header(QUERY, self.last_nonce))?;
-            let reported = self.queries.remove(&id).and_then(|state| state.reported);
+            let previous = self.queries.remove(&id);
+            let reported = previous.as_ref().and_then(|state| state.reported.clone());
+            let unanswered_attempts = match previous {
+                Some(prev) if !prev.answered => prev.unanswered_attempts.saturating_add(1),
+                _ => 1,
+            };
             self.queries.insert(
                 id,
                 Query {
                     requested: now,
                     nonce: self.last_nonce,
                     answered: false,
+                    unanswered_attempts,
                     reported,
                 },
             );
@@ -205,9 +225,12 @@ impl PeerNames {
 
     fn query_priority(&self, id: u64, now: Instant) -> Option<(Option<Instant>, u64)> {
         // Unqueried peers come first, followed by the least recently queried peers.
-        let last = self.queries.get(&id).map(|state| state.requested);
-        last.is_none_or(|last| now.duration_since(last) >= RETRY)
-            .then_some((last, id))
+        let state = self.queries.get(&id);
+        match state {
+            None => Some((None, id)),
+            Some(state) => (now.duration_since(state.requested) >= retry_delay(state))
+                .then_some((Some(state.requested), id)),
+        }
     }
 
     pub(crate) fn receive(
@@ -241,6 +264,7 @@ impl PeerNames {
                     && (name.is_empty() || valid(name)) =>
             {
                 query.answered = true;
+                query.unanswered_attempts = 0;
                 query.reported = (!name.is_empty()).then(|| (Instant::now(), name.to_owned()));
             }
             _ => {}
@@ -278,6 +302,7 @@ mod tests {
                         requested: now,
                         nonce: id,
                         answered: false,
+                        unanswered_attempts: 1,
                         reported: None,
                     },
                 );
@@ -285,5 +310,60 @@ mod tests {
         }
         assert_eq!(queried, (1..=34).collect());
         assert_eq!(names.queries[&34].requested, start + RETRY * 2);
+    }
+
+    #[test]
+    fn unanswered_queries_back_off_before_steady_refresh_interval() {
+        let start = Instant::now();
+        let mut names = PeerNames::default();
+        let id = 0x123456789a;
+
+        names.queries.insert(
+            id,
+            Query {
+                requested: start,
+                nonce: 1,
+                answered: false,
+                unanswered_attempts: 1,
+                reported: None,
+            },
+        );
+        assert!(names.query_priority(id, start + Duration::from_secs(2)).is_none());
+        assert!(names.query_priority(id, start + UNANSWERED_RETRY_INITIAL).is_some());
+
+        let second = start + UNANSWERED_RETRY_INITIAL;
+        names.queries.get_mut(&id).unwrap().requested = second;
+        names.queries.get_mut(&id).unwrap().unanswered_attempts = 2;
+        assert!(names.query_priority(id, second + Duration::from_secs(9)).is_none());
+        assert!(names.query_priority(id, second + UNANSWERED_RETRY_SECOND).is_some());
+
+        let third = second + UNANSWERED_RETRY_SECOND;
+        names.queries.get_mut(&id).unwrap().requested = third;
+        names.queries.get_mut(&id).unwrap().unanswered_attempts = 3;
+        assert!(names.query_priority(id, third + Duration::from_secs(29)).is_none());
+        assert!(names.query_priority(id, third + RETRY).is_some());
+    }
+
+    #[test]
+    fn answered_query_resets_attempts_and_waits_full_refresh_interval() {
+        let start = Instant::now();
+        let mut names = PeerNames::default();
+        let id = 0x123456789a;
+
+        names.queries.insert(
+            id,
+            Query {
+                requested: start,
+                nonce: 7,
+                answered: true,
+                unanswered_attempts: 0,
+                reported: Some((start, "router".into())),
+            },
+        );
+        assert!(names.query_priority(id, start + UNANSWERED_RETRY_INITIAL).is_none());
+        assert!(names.query_priority(id, start + UNANSWERED_RETRY_SECOND).is_none());
+        assert!(names.query_priority(id, start + Duration::from_secs(29)).is_none());
+        assert!(names.query_priority(id, start + RETRY).is_some());
+        assert_eq!(retry_delay(&names.queries[&id]), RETRY);
     }
 }
