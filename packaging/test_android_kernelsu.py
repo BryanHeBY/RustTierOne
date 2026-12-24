@@ -257,6 +257,9 @@ class AndroidKernelSuPackagingTests(TestCase):
                     self.assertIn(f"allow {domain} {domain} tun_socket {{", sepolicy)
                     self.assertIn(f"allow {domain} dnsproxyd_socket sock_file {{", sepolicy)
                     self.assertIn(f"allow {domain} fwmarkd_socket sock_file {{", sepolicy)
+                    self.assertIn(f"allow {domain} system_data_file dir {{", sepolicy)
+                    self.assertIn(f"allow {domain} system_data_file file {{", sepolicy)
+                    self.assertIn(f"allow {domain} packages_list_file file {{", sepolicy)
                 for line in sepolicy.splitlines():
                     stripped = line.strip()
                     if stripped.startswith("allow "):

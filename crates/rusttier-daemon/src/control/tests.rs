@@ -62,6 +62,8 @@ async fn control_authenticates_and_manages_native_membership() {
             mutations: Default::default(),
             #[cfg(feature = "moon-endpoints")]
             moon_probe: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            policy_rules: None,
         },
     );
 
@@ -116,7 +118,8 @@ async fn control_authenticates_and_manages_native_membership() {
                 "peerNetworkIps": cfg!(feature = "peer-network-ips"),
                 "networkProbe": cfg!(feature = "network-probe"),
                 "peerSpeedTest": cfg!(feature = "peer-speed-test"),
-                "linuxSplitDns": cfg!(all(target_os = "linux", feature = "linux-split-dns"))
+                "linuxSplitDns": cfg!(all(target_os = "linux", feature = "linux-split-dns")),
+                "perAppRouting": false
             }))
         )
     );
@@ -330,6 +333,8 @@ async fn control_serializes_settings_updates_and_reports_write_errors() {
             mutations: Default::default(),
             #[cfg(feature = "moon-endpoints")]
             moon_probe: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            policy_rules: None,
         },
     );
     let path = "/config/settings";
@@ -537,6 +542,8 @@ async fn moon_operations_report_pending_seed_requests() {
             mutations: Default::default(),
             #[cfg(feature = "moon-endpoints")]
             moon_probe: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            policy_rules: None,
         },
     );
     let path = "/moon/0123456789";
@@ -642,6 +649,73 @@ async fn moon_operations_report_pending_seed_requests() {
     assert_eq!(
         call(&app, "GET", path, "").await,
         (StatusCode::OK, Some(json!({})))
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn per_app_routing_endpoint_validates_inputs_and_requires_policy_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirectoryStateStore::open(dir.path()).unwrap();
+    let runtime = NodeRuntime::start(store, Detached, NodeOptions::default())
+        .await
+        .unwrap();
+    let app = router(
+        runtime.handle(),
+        TOKEN,
+        TapStates::default(),
+        NetworkPolicies::open(dir.path()).unwrap(),
+        TransportStatus::test_fixture(9993),
+        LocalManagement {
+            home_dir: dir.path().to_owned(),
+            config: Arc::default(),
+            bind_override: None,
+            sso: None,
+            mutations: Default::default(),
+            #[cfg(feature = "moon-endpoints")]
+            moon_probe: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            policy_rules: None,
+        },
+    );
+    let path = "/config/per-app-routing";
+    for method in ["GET", "PUT"] {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"mode":"all","packages":[]}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        call(&app, "GET", path, "").await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            path,
+            r#"{"mode":"allow","packages":["bad package name"]}"#
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            path,
+            r#"{"mode":"allow","packages":["com.example.app"]}"#
+        )
+        .await
+        .0,
+        StatusCode::NOT_IMPLEMENTED
     );
     runtime.shutdown().await.unwrap();
 }

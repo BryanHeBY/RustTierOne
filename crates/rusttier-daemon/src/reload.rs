@@ -28,6 +28,8 @@ pub struct LiveSettings {
     pub peer_display_names: rusttier::PeerDisplayNameConfig,
     #[cfg(feature = "moon-endpoints")]
     pub moon_endpoints: crate::moon_endpoints::Config,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub per_app_routing: rusttier_management_client::per_app_routing::PerAppRoutingConfig,
 }
 
 impl LiveSettings {
@@ -48,6 +50,8 @@ impl LiveSettings {
                 &config.settings.moon_endpoints,
                 &config.settings.moon_tcp_listen,
             )?,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            per_app_routing: config.settings.per_app_routing()?,
         })
     }
 }
@@ -65,6 +69,10 @@ pub struct Reload {
     pub management: Access,
     #[cfg(feature = "moon-endpoints")]
     pub moon_endpoints: watch::Sender<crate::moon_endpoints::Config>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub policy_rules: Option<crate::per_app::PolicyRuleController>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub per_app_routing: rusttier_management_client::per_app_routing::PerAppRoutingConfig,
 }
 
 impl Reload {
@@ -117,6 +125,10 @@ impl Reload {
         .map_err(io::Error::other)??;
         let Some(settings) = settings else {
             *observed = Some(version);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(controller) = &self.policy_rules {
+                controller.refresh_if_catalog_changed().await?;
+            }
             return Ok(());
         };
         let (source, next) = match settings {
@@ -181,6 +193,20 @@ impl Reload {
             *enabled = next.metrics;
             true
         });
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if next.per_app_routing != self.per_app_routing {
+            if let Some(controller) = &self.policy_rules {
+                controller
+                    .apply(next.per_app_routing.clone())
+                    .await
+                    .map_err(|boxed| boxed.0)?;
+            }
+            self.per_app_routing = next.per_app_routing;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(controller) = &self.policy_rules {
+            controller.refresh_if_catalog_changed().await?;
+        }
         if *current != source {
             *current = source;
         }

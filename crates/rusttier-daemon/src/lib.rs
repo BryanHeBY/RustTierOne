@@ -19,6 +19,8 @@ mod moon_preferences;
 #[cfg(feature = "moon-endpoints")]
 mod moon_probe;
 mod peer_cache;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod per_app;
 mod policy;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod privileges;

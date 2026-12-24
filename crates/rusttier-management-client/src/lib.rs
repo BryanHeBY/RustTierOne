@@ -8,6 +8,7 @@ pub mod migration;
 pub mod moon_probe;
 pub mod peer_names;
 pub mod peer_speed_test;
+pub mod per_app_routing;
 pub mod probe;
 pub mod service;
 mod state_dir;

@@ -23,6 +23,8 @@ pub struct Capabilities {
     pub peer_speed_test: bool,
     /// Controller-provided split DNS on Linux.
     pub linux_split_dns: bool,
+    /// Per-app UID policy routing managed by the daemon on Linux or Android.
+    pub per_app_routing: bool,
 }
 
 impl ManagementClient {

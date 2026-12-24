@@ -72,6 +72,8 @@ pub struct Settings {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[serde(deserialize_with = "deserialize_managed_route_rule_priority")]
     pub managed_route_rule_priority: Option<crate::routes::ManagedRulePriority>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    per_app_routing: Option<rusttier_management_client::per_app_routing::PerAppRoutingConfig>,
     #[serde(deserialize_with = "deserialize_config_bool")]
     pub enable_metrics: bool,
     #[serde(deserialize_with = "deserialize_config_bool")]
@@ -433,6 +435,17 @@ impl Settings {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn per_app_routing(
+        &self,
+    ) -> io::Result<rusttier_management_client::per_app_routing::PerAppRoutingConfig> {
+        self.per_app_routing
+            .clone()
+            .unwrap_or_default()
+            .normalized()
+            .map_err(invalid)
+    }
+
     pub fn node(&self) -> NodeOptions {
         NodeOptions {
             #[cfg(feature = "peer-speed-test")]
@@ -602,5 +615,43 @@ mod tests {
         let disabled: LocalConfig =
             serde_json::from_value(json!({ "settings": { "portMappingEnabled": false } })).unwrap();
         assert!(disabled.settings.ports().mapped.is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn parses_and_validates_per_app_routing_settings() {
+        let default_cfg: LocalConfig = serde_json::from_value(json!({})).unwrap();
+        let default_policy = default_cfg.settings.per_app_routing().unwrap();
+        assert_eq!(
+            default_policy.mode,
+            rusttier_management_client::per_app_routing::PerAppRoutingMode::All
+        );
+        assert!(!default_policy.include_root);
+        assert!(default_policy.all_users);
+
+        let cfg: LocalConfig = serde_json::from_value(json!({
+            "settings": {
+                "perAppRouting": {
+                    "mode": "allow",
+                    "packages": ["com.example.b", "com.example.a", "com.example.b"]
+                }
+            }
+        }))
+        .unwrap();
+        let policy = cfg.settings.per_app_routing().unwrap();
+        assert_eq!(policy.packages, vec!["com.example.a", "com.example.b"]);
+        assert!(!policy.include_root);
+        assert!(policy.all_users);
+
+        let invalid_cfg: LocalConfig = serde_json::from_value(json!({
+            "settings": {
+                "perAppRouting": {
+                    "mode": "exclude",
+                    "packages": ["bad/pkg"]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(invalid_cfg.settings.per_app_routing().is_err());
     }
 }

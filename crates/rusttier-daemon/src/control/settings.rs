@@ -14,6 +14,7 @@ use rusttier_management_client::capabilities::Capabilities;
 use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 #[cfg(feature = "peer-speed-test")]
 use rusttier_management_client::peer_speed_test::SpeedTestResponderSetting;
+use rusttier_management_client::per_app_routing::PerAppRoutingConfig;
 use serde_json::{Map, Value, json};
 
 use crate::config::LocalConfig;
@@ -39,10 +40,20 @@ pub(super) fn routes() -> Router<Control> {
         "/config/peer-speed-test-responder",
         get(speed_test_responder).patch(edit_speed_test_responder),
     );
-    routes
+    routes.route(
+        "/config/per-app-routing",
+        get(per_app_routing).put(update_per_app_routing),
+    )
 }
 
-async fn capabilities() -> Json<Capabilities> {
+async fn capabilities(State(control): State<Control>) -> Json<Capabilities> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let per_app_routing = control.policy_rules.is_some();
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let per_app_routing = {
+        let _ = &control;
+        false
+    };
     Json(Capabilities {
         moon_endpoints: cfg!(feature = "moon-endpoints"),
         peer_display_names: cfg!(feature = "peer-display-names"),
@@ -50,7 +61,49 @@ async fn capabilities() -> Json<Capabilities> {
         network_probe: cfg!(feature = "network-probe"),
         peer_speed_test: cfg!(feature = "peer-speed-test"),
         linux_split_dns: cfg!(all(target_os = "linux", feature = "linux-split-dns")),
+        per_app_routing,
     })
+}
+
+async fn per_app_routing(State(control): State<Control>) -> Result {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(controller) = &control.policy_rules {
+        let status = controller.status().await;
+        return Ok(Json(json!(status)));
+    }
+    let _ = &control;
+    Err(StatusCode::NOT_IMPLEMENTED.into())
+}
+
+async fn update_per_app_routing(
+    State(control): State<Control>,
+    Json(request): Json<PerAppRoutingConfig>,
+) -> Result {
+    let normalized = request.normalized().map_err(|_| StatusCode::BAD_REQUEST)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let Some(controller) = control.policy_rules.clone() else {
+            return Err(StatusCode::NOT_IMPLEMENTED.into());
+        };
+        let persisted = serde_json::to_value(&normalized).map_err(config_error)?;
+        let _ = write_settings(control, move |config| {
+            settings_mut(config)?.insert("perAppRouting".into(), persisted);
+            Ok(())
+        })
+        .await?;
+        match controller.apply(normalized).await {
+            Ok(status) => Ok(Json(json!(status))),
+            Err(boxed) => Err(super::ApiError::JsonStatus(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!(boxed.1),
+            )),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (&control, normalized);
+        Err(StatusCode::NOT_IMPLEMENTED.into())
+    }
 }
 
 async fn status(State(control): State<Control>) -> Result {

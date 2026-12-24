@@ -49,6 +49,8 @@ enum ApiError {
     },
     BondRotateFailed,
     BondMtuRejected(&'static str),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    JsonStatus(StatusCode, Value),
     #[cfg(feature = "moon-endpoints")]
     MoonProbe(String),
 }
@@ -81,6 +83,8 @@ impl IntoResponse for ApiError {
             Self::BondMtuRejected(message) => {
                 (StatusCode::BAD_REQUEST, Json(json!(message))).into_response()
             }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::JsonStatus(status, value) => (status, Json(value)).into_response(),
             #[cfg(feature = "moon-endpoints")]
             Self::MoonProbe(message) => {
                 (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response()
@@ -104,6 +108,8 @@ struct Control {
     sso: Option<Sso>,
     #[cfg(feature = "moon-endpoints")]
     moon_probe: Option<crate::moon_probe::MoonProbe>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    policy_rules: Option<crate::per_app::PolicyRuleController>,
 }
 
 pub struct LocalManagement {
@@ -114,6 +120,8 @@ pub struct LocalManagement {
     pub mutations: Mutations,
     #[cfg(feature = "moon-endpoints")]
     pub(crate) moon_probe: Option<crate::moon_probe::MoonProbe>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) policy_rules: Option<crate::per_app::PolicyRuleController>,
 }
 
 pub fn router(
@@ -155,6 +163,8 @@ pub fn router(
             sso: local.sso,
             #[cfg(feature = "moon-endpoints")]
             moon_probe: local.moon_probe,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            policy_rules: local.policy_rules,
         })
         .merge(browser)
 }

@@ -33,6 +33,9 @@ allow ksu ksu capability { net_admin net_raw net_bind_service chown fowner fseti
 allow ksu netd unix_stream_socket { connectto }
 allow ksu dnsproxyd_socket sock_file { write getattr }
 allow ksu fwmarkd_socket sock_file { write getattr }
+allow ksu system_data_file dir { search read open getattr }
+allow ksu system_data_file file { read open getattr }
+allow ksu packages_list_file file { read open getattr }
 
 # Legacy su domain compatibility
 allow untrusted_app su unix_stream_socket { connectto }
@@ -54,6 +57,9 @@ allow su su capability { net_admin net_raw net_bind_service chown fowner fsetid 
 allow su netd unix_stream_socket { connectto }
 allow su dnsproxyd_socket sock_file { write getattr }
 allow su fwmarkd_socket sock_file { write getattr }
+allow su system_data_file dir { search read open getattr }
+allow su system_data_file file { read open getattr }
+allow su packages_list_file file { read open getattr }
 
 # Magisk domain compatibility
 allow untrusted_app magisk unix_stream_socket { connectto }
@@ -75,3 +81,6 @@ allow magisk magisk capability { net_admin net_raw net_bind_service chown fowner
 allow magisk netd unix_stream_socket { connectto }
 allow magisk dnsproxyd_socket sock_file { write getattr }
 allow magisk fwmarkd_socket sock_file { write getattr }
+allow magisk system_data_file dir { search read open getattr }
+allow magisk system_data_file file { read open getattr }
+allow magisk packages_list_file file { read open getattr }

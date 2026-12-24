@@ -349,6 +349,23 @@ pub(super) async fn run(
     let (moon_endpoints, moon_changes) = watch::channel(live.moon_endpoints);
     #[cfg(feature = "moon-endpoints")]
     let moon_preferences = crate::moon_preferences::Preferences::open(home);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let policy_rules = if !options.headless
+        && !route_table.is_main()
+        && let Some(priority) = route_rule_priority
+    {
+        Some(
+            crate::per_app::PolicyRuleController::install(
+                route_table,
+                priority,
+                live.per_app_routing.clone(),
+                crate::per_app::PackageCatalogPaths::default(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let reload = reload::Reload {
         home: home.to_owned(),
         bind: options.bind,
@@ -362,6 +379,10 @@ pub(super) async fn run(
         management: management.clone(),
         #[cfg(feature = "moon-endpoints")]
         moon_endpoints,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        policy_rules: policy_rules.clone(),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        per_app_routing: live.per_app_routing,
     };
     let sso = sso::Sso::new(runtime.handle(), port, home)
         .inspect_err(|error| eprintln!("rusttier-one could not initialize OIDC: {error}"))
@@ -386,13 +407,21 @@ pub(super) async fn run(
                 moon_streams.clone(),
                 underlay.clone(),
             )),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            policy_rules: policy_rules.clone(),
         },
     )
     .merge(metrics::router(metrics_path, &token, &metrics_token));
     #[cfg(target_os = "linux")]
     let app = app.merge(web_app);
     // Publish discovery only after the node has accepted its initial configuration.
-    discovery.publish(port)?;
+    if let Err(error) = discovery.publish(port) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(rules) = policy_rules {
+            rules.remove().await;
+        }
+        return Err(error.into());
+    }
     let (stop_wire, wire_shutdown) = oneshot::channel();
     let (stop_reload, reload_shutdown) = oneshot::channel();
     let (stop_cache, cache_shutdown) = oneshot::channel();
@@ -412,15 +441,6 @@ pub(super) async fn run(
         wire_shutdown,
     ));
     let cache_task = tokio::spawn(lifecycle::maintain_peer_cache(peer_cache, cache_shutdown));
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let policy_rules = if !options.headless
-        && !route_table.is_main()
-        && let Some(priority) = route_rule_priority
-    {
-        Some(crate::routes::PolicyRules::install(route_table, priority).await?)
-    } else {
-        None
-    };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let tap_task = tap_workers.as_ref().map(|workers| {
         workers
