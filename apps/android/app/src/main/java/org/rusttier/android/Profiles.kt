@@ -54,6 +54,10 @@ internal class Profiles(context: Context) {
 
     fun find(id: String): Profile? = saved.value.firstOrNull { it.id == id }
 
+    fun reload() {
+        saved.value = load()
+    }
+
     fun save(profile: Profile) {
         require(Profile.validId(profile.id))
         val updated = saved.value.map { if (it.id == profile.id) profile else it }

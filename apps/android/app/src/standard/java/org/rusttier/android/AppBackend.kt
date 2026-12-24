@@ -16,7 +16,7 @@ internal object AppBackend {
     private var profilesStore: Profiles? = null
     private var responderState: MutableStateFlow<Boolean>? = null
 
-    fun init(context: Context) {
+    private fun ensureInitialized(context: Context) {
         val app = context.applicationContext
         if (profilesStore == null) {
             profilesStore = Profiles(app)
@@ -26,13 +26,28 @@ internal object AppBackend {
         }
     }
 
+    fun init(context: Context) {
+        val app = context.applicationContext
+        if (profilesStore == null) {
+            profilesStore = Profiles(app)
+        } else {
+            profilesStore?.reload()
+        }
+        val responder = PeerSpeedResponderPreference.load(app)
+        if (responderState == null) {
+            responderState = MutableStateFlow(responder)
+        } else {
+            responderState?.value = responder
+        }
+    }
+
     fun profilesFlow(context: Context): StateFlow<List<Profile>> {
-        init(context)
+        ensureInitialized(context)
         return checkNotNull(profilesStore).entries
     }
 
     fun responderFlow(context: Context): StateFlow<Boolean> {
-        init(context)
+        ensureInitialized(context)
         return checkNotNull(responderState).asStateFlow()
     }
 
@@ -40,7 +55,7 @@ internal object AppBackend {
         if (ids.isEmpty()) null else VpnService.prepare(context)
 
     fun onForegroundChanged(context: Context, visible: Boolean, observePeers: Boolean) {
-        init(context)
+        ensureInitialized(context)
         RustTierVpnService.observePeers(visible && observePeers)
     }
 
@@ -49,7 +64,7 @@ internal object AppBackend {
     }
 
     fun saveProfile(context: Context, profile: Profile, isActive: Boolean) {
-        init(context)
+        ensureInitialized(context)
         val store = checkNotNull(profilesStore)
         val previous = store.find(profile.id)
         store.save(profile)
@@ -59,7 +74,7 @@ internal object AppBackend {
     }
 
     fun removeProfile(context: Context, id: String, isActive: Boolean) {
-        init(context)
+        ensureInitialized(context)
         if (isActive) {
             RustTierVpnService.configure(context, connection.value.selectedProfiles - id)
         }
@@ -94,7 +109,7 @@ internal object AppBackend {
     }
 
     fun setPeerSpeedResponder(context: Context, enabled: Boolean) {
-        init(context)
+        ensureInitialized(context)
         PeerSpeedResponderPreference.save(context, enabled)
         responderState?.value = enabled
         RustTierVpnService.setPeerSpeedResponder(enabled)
