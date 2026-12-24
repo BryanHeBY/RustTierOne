@@ -95,7 +95,8 @@ private data class MoonEdit(
 }
 
 internal class MoonSettings private constructor(context: Context) {
-    private val preferences = context.getSharedPreferences("moon-orbits", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val preferences = appContext.getSharedPreferences("moon-orbits", Context.MODE_PRIVATE)
     private var applied = load("applied").mapNotNull(MoonEntry::parse)
     private var edits = load("edits").mapNotNull(MoonEdit::parse)
     private var choices = load("endpoint-preferences").mapNotNull { value ->
@@ -120,7 +121,7 @@ internal class MoonSettings private constructor(context: Context) {
 
     fun refresh() {
         if (refreshPending.value || activeProbe != null) return
-        refreshPending.value = RustTierVpnService.refreshPeers()
+        refreshPending.value = AppBackend.refreshPeers(appContext)
     }
 
     fun probe(id: String, endpoint: MoonEndpointRow? = null) {
@@ -132,7 +133,7 @@ internal class MoonSettings private constructor(context: Context) {
     private fun probeNext() {
         // The bridge carries one request at a time. Wait for its result before sending another.
         val request = queuedProbes.removeFirstOrNull() ?: return
-        val started = RustTierVpnService.probeMoon(request.json())
+        val started = AppBackend.probeMoon(appContext, request.id, request.endpoint, request.json())
         activeProbe = request.takeIf { started }
         val previous = probeState.value[request.id]
         probeState.value = probeState.value + (request.id to MoonProbeState(started, !started, previous?.rows.orEmpty(), previous?.testedAt.orEmpty()))
@@ -175,12 +176,20 @@ internal class MoonSettings private constructor(context: Context) {
 
     fun add(id: String, seed: String?, name: String, definition: String?) {
         val importedName = if (definition != null && name.isBlank()) null else name
-        replace(MoonEdit(UUID.randomUUID().toString(), id, seed, importedName, definition, false))
+        val edit = MoonEdit(UUID.randomUUID().toString(), id, seed, importedName, definition, false)
+        edits = edits.filterNot { it.id == id } + edit
+        persist()
+        state.value = entries()
+        AppBackend.addMoon(appContext, pendingJson(), id, seed, importedName, definition)
     }
 
     fun remove(id: String) {
         prefer(id, null)
-        replace(MoonEdit(UUID.randomUUID().toString(), id, null, "", null, true))
+        val edit = MoonEdit(UUID.randomUUID().toString(), id, null, "", null, true)
+        edits = edits.filterNot { it.id == id } + edit
+        persist()
+        state.value = entries()
+        AppBackend.removeMoon(appContext, pendingJson(), id)
     }
 
     fun prefer(id: String, endpoint: MoonEndpointRow?) {
@@ -188,7 +197,16 @@ internal class MoonSettings private constructor(context: Context) {
         choices = if (endpoint == null) choices - id else choices + (id to endpoint)
         preferences.edit().putString("endpoint-preferences", preferencesJson()).apply()
         state.value = entries()
-        RustTierVpnService.updateMoonPreferences(preferencesJson())
+        AppBackend.preferMoonEndpoint(appContext, preferencesJson(), id, endpoint)
+    }
+
+    fun applyDaemonSnapshot(nextApplied: List<MoonEntry>, nextChoices: Map<String, MoonEndpointRow>) {
+        applied = nextApplied
+        edits = emptyList()
+        failures = emptyMap()
+        choices = nextChoices
+        state.value = entries()
+        refreshPending.value = false
     }
 
     fun preferencesJson() = JSONArray(choices.map { (world, endpoint) ->
@@ -229,13 +247,6 @@ internal class MoonSettings private constructor(context: Context) {
     private fun load(key: String) = runCatching {
         JSONArray(preferences.getString(key, "[]")).objects()
     }.getOrDefault(emptyList())
-
-    private fun replace(edit: MoonEdit) {
-        edits = edits.filterNot { it.id == edit.id } + edit
-        persist()
-        state.value = entries()
-        RustTierVpnService.updateMoons(pendingJson())
-    }
 
     private fun persist() {
         preferences.edit().putString("applied", JSONArray(applied.map(MoonEntry::json)).toString())

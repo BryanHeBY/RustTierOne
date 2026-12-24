@@ -19,10 +19,24 @@ android {
         targetSdk = 36
         versionCode = 2
         versionName = "0.1.0"
-        ndk.abiFilters += rusttierAbi.get()
         buildConfigField("boolean", "RUSTTIER_SPEED_DIAGNOSTICS",
             (providers.gradleProperty("rusttierCaptureSpeedDiagnostics").orNull == "true").toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    flavorDimensions += "backend"
+    productFlavors {
+        create("standard") {
+            dimension = "backend"
+            ndk.abiFilters += rusttierAbi.get()
+            buildConfigField("boolean", "RUSTTIER_KSU_DAEMON", "false")
+        }
+        create("ksu") {
+            dimension = "backend"
+            applicationIdSuffix = ".ksu"
+            versionNameSuffix = "-ksu"
+            buildConfigField("boolean", "RUSTTIER_KSU_DAEMON", "true")
+        }
     }
 
     buildFeatures.compose = true
@@ -31,7 +45,7 @@ android {
         localeFilters += listOf("en", "zh-rCN")
         generateLocaleConfig = true
     }
-    sourceSets.named("main") {
+    sourceSets.named("standard") {
         jniLibs.srcDir(layout.buildDirectory.dir("rusttier/jniLibs"))
     }
 }
@@ -93,6 +107,8 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
 }

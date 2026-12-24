@@ -1,0 +1,119 @@
+// Standard APK backend backed by the in-app VpnService and JNI runtime.
+package org.rusttier.android
+
+import android.content.Context
+import android.content.Intent
+import android.net.VpnService
+import androidx.compose.runtime.Composable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+internal object AppBackend {
+    val requiresVpnConsent: Boolean = true
+    val connection: StateFlow<ConnectionState> = RustTierVpnService.connection
+
+    private var profilesStore: Profiles? = null
+    private var responderState: MutableStateFlow<Boolean>? = null
+
+    fun init(context: Context) {
+        val app = context.applicationContext
+        if (profilesStore == null) {
+            profilesStore = Profiles(app)
+        }
+        if (responderState == null) {
+            responderState = MutableStateFlow(PeerSpeedResponderPreference.load(app))
+        }
+    }
+
+    fun profilesFlow(context: Context): StateFlow<List<Profile>> {
+        init(context)
+        return checkNotNull(profilesStore).entries
+    }
+
+    fun responderFlow(context: Context): StateFlow<Boolean> {
+        init(context)
+        return checkNotNull(responderState).asStateFlow()
+    }
+
+    fun prepareConsent(context: Context, ids: Set<String>): Intent? =
+        if (ids.isEmpty()) null else VpnService.prepare(context)
+
+    fun onForegroundChanged(context: Context, visible: Boolean, observePeers: Boolean) {
+        init(context)
+        RustTierVpnService.observePeers(visible && observePeers)
+    }
+
+    fun configureNetworks(context: Context, ids: Set<String>) {
+        RustTierVpnService.configure(context, ids)
+    }
+
+    fun saveProfile(context: Context, profile: Profile, isActive: Boolean) {
+        init(context)
+        val store = checkNotNull(profilesStore)
+        val previous = store.find(profile.id)
+        store.save(profile)
+        if (isActive && previous != null && profile.flags != previous.flags) {
+            RustTierVpnService.configure(context, connection.value.selectedProfiles)
+        }
+    }
+
+    fun removeProfile(context: Context, id: String, isActive: Boolean) {
+        init(context)
+        if (isActive) {
+            RustTierVpnService.configure(context, connection.value.selectedProfiles - id)
+        }
+        checkNotNull(profilesStore).remove(id)
+    }
+
+    fun refreshPeers(context: Context): Boolean = RustTierVpnService.refreshPeers()
+
+    fun requestPeerIps(context: Context, peer: String, network: String) {
+        RustTierVpnService.requestPeerIps(peer, network)
+    }
+
+    fun addMoon(context: Context, editsJson: String, id: String, seed: String?, name: String?, definition: String?) {
+        RustTierVpnService.updateMoons(editsJson)
+    }
+
+    fun removeMoon(context: Context, editsJson: String, id: String) {
+        RustTierVpnService.updateMoons(editsJson)
+    }
+
+    fun preferMoonEndpoint(context: Context, choicesJson: String, id: String, endpoint: MoonEndpointRow?) {
+        RustTierVpnService.updateMoonPreferences(choicesJson)
+    }
+
+    fun probeMoon(context: Context, id: String, endpoint: MoonEndpointRow?, requestJson: String): Boolean =
+        RustTierVpnService.probeMoon(requestJson)
+
+    fun inspectMoonBytes(payload: ByteArray): String? = NativeVpn.inspectMoon(payload)
+
+    fun savePeerName(context: Context, peer: String?, name: String?, encodedSettings: String) {
+        RustTierVpnService.updatePeerNames(encodedSettings)
+    }
+
+    fun setPeerSpeedResponder(context: Context, enabled: Boolean) {
+        init(context)
+        PeerSpeedResponderPreference.save(context, enabled)
+        responderState?.value = enabled
+        RustTierVpnService.setPeerSpeedResponder(enabled)
+    }
+
+    fun checkPeerSpeedSupport(context: Context?, requestJson: String): Boolean =
+        RustTierVpnService.checkPeerSpeedSupport(requestJson)
+
+    fun cancelPeerSpeedSupport() {
+        RustTierVpnService.checkPeerSpeedSupport("")
+    }
+
+    fun startPeerSpeedTest(context: Context, requestJson: String): Boolean =
+        RustTierVpnService.testPeerSpeed(requestJson)
+
+    fun cancelPeerSpeedTest() {
+        RustTierVpnService.testPeerSpeed("")
+    }
+
+    @Composable
+    fun SettingsHeader(context: Context) = Unit
+}

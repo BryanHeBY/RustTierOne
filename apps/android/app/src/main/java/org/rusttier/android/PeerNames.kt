@@ -43,7 +43,8 @@ internal data class PeerNameSettings(
 }
 
 internal class PeerNames private constructor(context: Context) {
-    private val preferences = context.getSharedPreferences("peer-names", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val preferences = appContext.getSharedPreferences("peer-names", Context.MODE_PRIVATE)
     private val state = MutableStateFlow(runCatching {
         PeerNameSettings.decode(preferences.getString("settings", "{}") ?: "{}")
     }.getOrDefault(PeerNameSettings()))
@@ -62,7 +63,11 @@ internal class PeerNames private constructor(context: Context) {
         val encoded = next.encoded()
         preferences.edit().putString("settings", encoded).apply()
         state.value = next
-        RustTierVpnService.updatePeerNames(encoded)
+        AppBackend.savePeerName(appContext, peer, name, encoded)
+    }
+
+    fun applyDaemonSnapshot(settings: PeerNameSettings) {
+        state.value = settings
     }
 
     companion object {

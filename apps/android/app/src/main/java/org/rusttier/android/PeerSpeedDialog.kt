@@ -186,8 +186,8 @@ internal object PeerSpeedTests {
         val request = JSONObject().put("peer", peer).put("network", network)
             .put("token", next.token).put("seconds", seconds)
         moon?.let {
-            request.put("moon", JSONObject().put("world", it.world).put("endpoint", it.endpoint.url)
-                .put("observedAddress", it.observedAddress))
+            request.put("moon", JSONObject().put("world", it.world).put("root", it.endpoint.root)
+                .put("endpoint", it.endpoint.url).put("observedAddress", it.observedAddress))
         }
         if (BuildConfig.RUSTTIER_SPEED_DIAGNOSTICS && moon != null) {
             val directory = java.io.File(context.cacheDir, "speed-sequence")
@@ -198,7 +198,7 @@ internal object PeerSpeedTests {
                 request.put("sequence_path", java.io.File(directory, "${next.token}.tsv").absolutePath)
             }
         }
-        if (!RustTierVpnService.testPeerSpeed(request.toString())) {
+        if (!AppBackend.startPeerSpeedTest(context, request.toString())) {
             state.update { current ->
                 if (current?.token == next.token && current.running) {
                     current.finish(JSONObject().put("error", "service"), System.currentTimeMillis())
@@ -211,14 +211,14 @@ internal object PeerSpeedTests {
         val current = state.value?.takeIf { it.target == target && it.running } ?: return
         // Freeze the cancelled session before native callbacks can arrive.
         val cancelled = current.finish(JSONObject().put("error", "cancelled"), System.currentTimeMillis())
-        if (state.compareAndSet(current, cancelled)) RustTierVpnService.testPeerSpeed("")
+        if (state.compareAndSet(current, cancelled)) AppBackend.cancelPeerSpeedTest()
     }
 
     fun clear(target: String? = null) {
         val current = state.value ?: return
         if (target != null && current.target != target) return
         state.value = null
-        if (current.running) RustTierVpnService.testPeerSpeed("")
+        if (current.running) AppBackend.cancelPeerSpeedTest()
     }
 
     fun receive(encoded: String) {

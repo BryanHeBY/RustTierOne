@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RustTierOne KSU</string>
+    <string name="profile_vpn_connection">Daemon connection for %1$s</string>
+    <string name="connection_error">Daemon error</string>
+    <string name="vpn_dns_hint">Managed by the KernelSU daemon. Android system DNS is not rewritten automatically by this client.</string>
+    <string name="vpn_addresses">Virtual addresses</string>
+    <string name="moon_shared">Shared by the KernelSU daemon.</string>
+    <string name="moon_probe_requires_vpn">Connect to the daemon and enable a network to test Moon endpoints.</string>
+    <string name="moon_wait_vpn">Applies on the daemon</string>
+    <string name="daemon_connection">KernelSU daemon</string>
+    <string name="daemon_socket_path">Unix socket path</string>
+    <string name="daemon_expected_uid">Expected daemon UID</string>
+    <string name="daemon_allow_privileged">Allow root daemon (UID 0)</string>
+    <string name="daemon_app_uid">This app UID: %1$d</string>
+    <string name="daemon_copy_uid">Copy UID</string>
+    <string name="daemon_save_test">Save &amp; test</string>
+    <string name="daemon_connected">Connected · %1$s (peer UID %2$d)</string>
+    <string name="daemon_disconnected">Not connected</string>
+    <string name="daemon_ksu_hint">No root permission is required by this app. If connection is denied or after reinstalling, open KernelSU Manager and run the RustTierOne module action to refresh this app UID.</string>
+</resources>

@@ -74,7 +74,7 @@ internal fun SettingsScreen(
     val context = LocalContext.current
     val names = remember { PeerNames.get(context) }
     val nameSettings by names.view.collectAsState()
-    var speedResponder by remember { mutableStateOf(PeerSpeedResponderPreference.load(context)) }
+    val speedResponder by AppBackend.responderFlow(context).collectAsState()
     var editName by rememberSaveable { mutableStateOf(false) }
     LazyColumn(
         modifier.fillMaxSize().padding(horizontal = 16.dp),
@@ -82,6 +82,9 @@ internal fun SettingsScreen(
         contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 12.dp),
     ) {
         item { Text(stringResource(R.string.settings_title), style = MaterialTheme.typography.headlineSmall) }
+        if (BuildConfig.RUSTTIER_KSU_DAEMON) {
+            item { AppBackend.SettingsHeader(context) }
+        }
         item {
             Text(stringResource(R.string.appearance), style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -104,9 +107,7 @@ internal fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Switch(checked = speedResponder, onCheckedChange = { enabled ->
-                    PeerSpeedResponderPreference.save(context, enabled)
-                    speedResponder = enabled
-                    RustTierVpnService.setPeerSpeedResponder(enabled)
+                    AppBackend.setPeerSpeedResponder(context, enabled)
                 }, modifier = Modifier.semantics { contentDescription = label })
             }
         }
@@ -165,7 +166,7 @@ internal fun AddMoon(
                         }
                         if (used == 0 || used == bytes.size) return@use null
                         val payload = bytes.copyOf(used)
-                        NativeVpn.inspectMoon(payload)?.let { it to payload.toHex() }
+                        AppBackend.inspectMoonBytes(payload)?.let { it to payload.toHex() }
                     }
                 }.getOrNull()
             }

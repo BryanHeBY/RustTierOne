@@ -8,7 +8,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -90,6 +89,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppBackend.init(this)
         enableEdgeToEdge()
         setContent {
             var appearance by remember { mutableStateOf(Appearance.load(this)) }
@@ -107,7 +107,7 @@ class MainActivity : ComponentActivity() {
                     appearance = choice
                 }) { showPeers ->
                     peerPage = showPeers
-                    RustTierVpnService.observePeers(visible && peerPage)
+                    AppBackend.onForegroundChanged(this, visible, peerPage)
                 }
             }
         }
@@ -116,12 +116,12 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         visible = true
-        RustTierVpnService.observePeers(peerPage)
+        AppBackend.onForegroundChanged(this, true, peerPage)
     }
 
     override fun onStop() {
         visible = false
-        RustTierVpnService.observePeers(false)
+        AppBackend.onForegroundChanged(this, false, false)
         super.onStop()
     }
 }
@@ -129,9 +129,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -> Unit, onPeerPage: (Boolean) -> Unit) {
     val context = LocalContext.current
-    val profiles = remember { Profiles(context) }
-    val list by profiles.entries.collectAsState()
-    val connection by RustTierVpnService.connection.collectAsState()
+    val list by AppBackend.profilesFlow(context).collectAsState()
+    val connection by AppBackend.connection.collectAsState()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(tab) { onPeerPage(tab == 1 || tab == 2) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
@@ -139,8 +138,8 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
     var pendingConsent by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     val startVpn: (Set<String>) -> Unit = { ids ->
-        RustTierVpnService.configure(context, ids)
-        if (ids.isNotEmpty() && Build.VERSION.SDK_INT >= 33 &&
+        AppBackend.configureNetworks(context, ids)
+        if (AppBackend.requiresVpnConsent && ids.isNotEmpty() && Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             val prompts = context.getSharedPreferences("permissions", Context.MODE_PRIVATE)
@@ -158,7 +157,7 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
         }
     }
     val configure: (Set<String>) -> Unit = { ids ->
-        val request = if (ids.isEmpty()) null else VpnService.prepare(context)
+        val request = AppBackend.prepareConsent(context, ids)
         if (request == null) startVpn(ids)
         else {
             pendingConsent = ArrayList(ids)
@@ -168,7 +167,7 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
     val active = connection.selectedProfiles
     val canChangeVpn = pendingConsent == null && connection.status != "DISCONNECTING"
     val changeVpn: (String, Boolean) -> Unit = { id, checked ->
-        val current = RustTierVpnService.connection.value.selectedProfiles
+        val current = AppBackend.connection.value.selectedProfiles
         if (canChangeVpn && checked != (id in current)) {
             configure(if (checked) current + id else current - id)
         }
@@ -225,13 +224,9 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
                         vpnActive = profile.id in active,
                         canChangeVpn = canChangeVpn,
                         changeVpn = { changeVpn(profile.id, it) },
-                        update = {
-                            profiles.save(it)
-                            if (it.id in active && it.flags != profile.flags) configure(active)
-                        },
+                        update = { AppBackend.saveProfile(context, it, it.id in active) },
                         remove = {
-                            if (profile.id in active) configure(active - profile.id)
-                            profiles.remove(profile.id)
+                            AppBackend.removeProfile(context, profile.id, profile.id in active)
                             selected = null
                         },
                         modifier = Modifier.padding(inset),
@@ -298,7 +293,7 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
             existing = list.mapTo(HashSet(), Profile::id),
             dismiss = { showAdd = false },
             save = {
-                profiles.save(it)
+                AppBackend.saveProfile(context, it, isActive = false)
                 selected = it.id
                 showAdd = false
             },
@@ -540,7 +535,7 @@ private fun Peers(
         val active = connection.profiles.values.filter { it.status == "OK" }
         val single = active.singleOrNull()?.profileId
         LaunchedEffect(peer.id, single) {
-            if (peer.networkIps.isEmpty() && single != null) RustTierVpnService.requestPeerIps(peer.id, single)
+            if (peer.networkIps.isEmpty() && single != null) AppBackend.requestPeerIps(context, peer.id, single)
         }
         AlertDialog(
             onDismissRequest = { addressPeer = null },
@@ -560,7 +555,7 @@ private fun Peers(
                     active.forEach { network ->
                         network.profileId?.let { id ->
                             val name = network.networkName?.takeIf(String::isNotBlank) ?: id
-                            TextButton(onClick = { RustTierVpnService.requestPeerIps(peer.id, id) }) {
+                            TextButton(onClick = { AppBackend.requestPeerIps(context, peer.id, id) }) {
                                 Text(stringResource(R.string.peer_ips_lookup_on, name))
                             }
                         }

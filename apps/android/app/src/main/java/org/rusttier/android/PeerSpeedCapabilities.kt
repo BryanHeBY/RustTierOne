@@ -12,6 +12,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import java.util.UUID
@@ -41,14 +42,14 @@ internal object PeerSpeedCapabilities {
     fun canAttempt(target: SpeedSupportTarget, moon: Boolean): Boolean =
         state.value[target]?.canAttempt(moon) == true
 
-    fun check(target: SpeedSupportTarget, repeat: Boolean = false) {
+    fun check(target: SpeedSupportTarget, repeat: Boolean = false, context: android.content.Context? = null) {
         if (pending?.target == target || (!repeat && supports(target, moon = false))) return
         pending?.let { state.value = state.value - it.target }
         val probe = Probe(target, UUID.randomUUID().toString())
         pending = probe
         state.value = state.value + (target to SpeedSupport.Checking)
         val request = JSONObject().put("peer", target.peer).put("network", target.network).put("token", probe.token)
-        if (!RustTierVpnService.checkPeerSpeedSupport(request.toString())) {
+        if (!AppBackend.checkPeerSpeedSupport(context, request.toString())) {
             complete(probe, SpeedSupport.Unconfirmed)
         }
     }
@@ -57,7 +58,7 @@ internal object PeerSpeedCapabilities {
         if (pending?.target != target) return
         pending = null
         state.value = state.value - target
-        RustTierVpnService.checkPeerSpeedSupport("")
+        AppBackend.cancelPeerSpeedSupport()
     }
 
     fun receive(value: JSONObject) {
@@ -84,9 +85,10 @@ internal object PeerSpeedCapabilities {
 
 @Composable
 internal fun observeSpeedSupport(target: SpeedSupportTarget?): SpeedSupport? {
+    val context = LocalContext.current
     val support by PeerSpeedCapabilities.view.collectAsState()
     DisposableEffect(target) {
-        target?.let { PeerSpeedCapabilities.check(it) }
+        target?.let { PeerSpeedCapabilities.check(it, context = context) }
         onDispose { target?.let(PeerSpeedCapabilities::cancel) }
     }
     return target?.let(support::get)
@@ -97,6 +99,7 @@ internal fun SpeedSupportStatus(
     target: SpeedSupportTarget?, support: SpeedSupport?, moon: Boolean,
     missingNetwork: Int = R.string.peer_speed_no_authorization,
 ) {
+    val context = LocalContext.current
     val resource = when {
         target == null -> missingNetwork
         support == SpeedSupport.Unauthorized -> R.string.peer_speed_no_authorization
@@ -111,7 +114,7 @@ internal fun SpeedSupportStatus(
         Text(stringResource(resource), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (target != null && support != SpeedSupport.Checking) {
-            TextButton(onClick = { PeerSpeedCapabilities.check(target, repeat = true) }) {
+            TextButton(onClick = { PeerSpeedCapabilities.check(target, repeat = true, context = context) }) {
                 Text(stringResource(R.string.peer_speed_support_retry))
             }
         }

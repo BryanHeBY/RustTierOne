@@ -1,0 +1,446 @@
+// Coordinate polling and typed management requests to the KernelSU Unix daemon.
+package org.rusttier.android
+
+import android.content.Context
+import android.net.LocalSocket
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+
+internal data class DaemonLinkStatus(
+    val connected: Boolean = false,
+    val version: String? = null,
+    val nodeId: String? = null,
+    val peerUid: Int? = null,
+    val error: String? = null,
+    val testing: Boolean = false,
+)
+
+internal object DaemonController {
+    private val main = Handler(Looper.getMainLooper())
+    private val pollExecutor = Executors.newSingleThreadExecutor()
+    private val actionExecutor = Executors.newSingleThreadExecutor()
+    private val speedExecutor = Executors.newSingleThreadExecutor()
+    private val activeSpeedSocket = AtomicReference<LocalSocket?>(null)
+    private val activeSpeedToken = AtomicReference<String?>(null)
+    private val activeSupportToken = AtomicReference<String?>(null)
+
+    private var appContext: Context? = null
+    private var prefs: DaemonPrefs? = null
+    private var visible = false
+    private var observePeers = false
+    private var pollScheduled = false
+
+    private val connectionState = MutableStateFlow(ConnectionState())
+    val connection = connectionState.asStateFlow()
+
+    private val profilesState = MutableStateFlow<List<Profile>>(emptyList())
+    val profiles = profilesState.asStateFlow()
+
+    private val responderState = MutableStateFlow(true)
+    val responder = responderState.asStateFlow()
+
+    private val linkState = MutableStateFlow(DaemonLinkStatus())
+    val linkStatus = linkState.asStateFlow()
+
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            pollScheduled = false
+            if (!visible) return
+            pollOnce()
+            scheduleNextPoll()
+        }
+    }
+
+    fun init(context: Context) {
+        if (appContext == null) {
+            val app = context.applicationContext
+            appContext = app
+            prefs = DaemonPrefs(app)
+        }
+    }
+
+    fun config(context: Context): DaemonConnectionConfig {
+        init(context)
+        return checkNotNull(prefs).load()
+    }
+
+    fun saveAndTest(context: Context, config: DaemonConnectionConfig) {
+        init(context)
+        val checked = runCatching { config.validate() }.getOrElse { error ->
+            linkState.value = DaemonLinkStatus(error = error.message ?: error.javaClass.simpleName)
+            return
+        }
+        checkNotNull(prefs).save(checked)
+        linkState.value = linkState.value.copy(testing = true, error = null)
+        actionExecutor.execute {
+            val result = runCatching {
+                val response = UnixDaemonClient.request(checked, "GET", "/status")
+                check(response.statusCode == 200) { "HTTP ${response.statusCode}" }
+                val json = JSONObject(response.body)
+                DaemonLinkStatus(
+                    connected = true,
+                    version = json.optString("version").ifBlank { null },
+                    nodeId = json.optString("address").ifBlank { null },
+                    peerUid = response.peerUid,
+                )
+            }.getOrElse { error ->
+                DaemonLinkStatus(error = error.message ?: error.javaClass.simpleName)
+            }
+            main.post {
+                linkState.value = result
+                if (result.connected && visible) pollOnce()
+            }
+        }
+    }
+
+    fun onForegroundChanged(context: Context, isVisible: Boolean, shouldObservePeers: Boolean) {
+        init(context)
+        val wasVisible = visible
+        visible = isVisible
+        observePeers = shouldObservePeers
+        if (visible && !wasVisible) {
+            pollOnce()
+            scheduleNextPoll()
+        } else if (visible && observePeers) {
+            pollOnce()
+        } else if (!visible) {
+            main.removeCallbacks(pollRunnable)
+            pollScheduled = false
+        }
+    }
+
+    private fun scheduleNextPoll() {
+        if (visible && !pollScheduled) {
+            pollScheduled = true
+            main.postDelayed(pollRunnable, POLL_INTERVAL_MS)
+        }
+    }
+
+    fun pollOnce() {
+        val context = appContext ?: return
+        val store = prefs ?: return
+        val cfg = store.load()
+        val fetchPeers = observePeers
+        pollExecutor.execute {
+            try {
+                val statusResp = UnixDaemonClient.request(cfg, "GET", "/status")
+                check(statusResp.statusCode == 200) { "GET /status returned HTTP ${statusResp.statusCode}" }
+                val statusJson = JSONObject(statusResp.body)
+
+                val networksResp = UnixDaemonClient.request(cfg, "GET", "/network")
+                check(networksResp.statusCode == 200) { "GET /network returned HTTP ${networksResp.statusCode}" }
+                val networksJson = JSONArray(networksResp.body)
+
+                val peersJson = if (fetchPeers) {
+                    val peersResp = UnixDaemonClient.request(cfg, "GET", "/peer?names=true&ips=true")
+                    if (peersResp.statusCode == 200) JSONArray(peersResp.body) else null
+                } else null
+
+                val moonsJson = if (fetchPeers) {
+                    val moonsResp = UnixDaemonClient.request(cfg, "GET", "/moon/managed")
+                    if (moonsResp.statusCode == 200) JSONArray(moonsResp.body) else null
+                } else null
+
+                val namesJson = if (fetchPeers) {
+                    val namesResp = UnixDaemonClient.request(cfg, "GET", "/config/peer-names")
+                    if (namesResp.statusCode == 200) JSONObject(namesResp.body) else null
+                } else null
+
+                val responderResp = UnixDaemonClient.request(cfg, "GET", "/config/peer-speed-test-responder")
+                val responderEnabled = if (responderResp.statusCode == 200) {
+                    JSONObject(responderResp.body).optBoolean("enabled", true)
+                } else null
+
+                val labels = store.loadLabels()
+                main.post {
+                    val (mappedProfiles, mappedState) = DaemonMappers.mapSnapshot(
+                        statusJson, networksJson, peersJson, labels, connectionState.value,
+                    )
+                    profilesState.value = mappedProfiles
+                    connectionState.value = mappedState
+                    linkState.value = DaemonLinkStatus(
+                        connected = true,
+                        version = statusJson.optString("version").ifBlank { null },
+                        nodeId = statusJson.optString("address").ifBlank { null },
+                        peerUid = statusResp.peerUid,
+                    )
+                    if (responderEnabled != null) responderState.value = responderEnabled
+                    if (moonsJson != null) {
+                        val (moons, choices) = DaemonMappers.mapManagedMoons(moonsJson)
+                        MoonSettings.get(context).applyDaemonSnapshot(moons, choices)
+                    }
+                    if (namesJson != null) {
+                        PeerNames.get(context).applyDaemonSnapshot(DaemonMappers.mapPeerNames(namesJson))
+                    }
+                }
+            } catch (error: Exception) {
+                val message = error.message ?: error.javaClass.simpleName
+                main.post {
+                    linkState.value = DaemonLinkStatus(error = message)
+                    connectionState.value = connectionState.value.copy(error = message)
+                }
+            }
+        }
+    }
+
+    fun configureNetworks(context: Context, ids: Set<String>) {
+        init(context)
+        val cfg = checkNotNull(prefs).load()
+        val current = connectionState.value.selectedProfiles
+        val known = connectionState.value.profiles.keys
+        actionExecutor.execute {
+            runCatching {
+                for (id in (known + ids)) {
+                    val want = id in ids
+                    val have = id in current
+                    if (want && !have) {
+                        if (id in known) {
+                            UnixDaemonClient.request(cfg, "PUT", "/network/$id/enabled", JSONObject().put("enabled", true).toString())
+                        } else {
+                            UnixDaemonClient.request(cfg, "POST", "/network/$id", "{}")
+                        }
+                    } else if (!want && have) {
+                        UnixDaemonClient.request(cfg, "PUT", "/network/$id/enabled", JSONObject().put("enabled", false).toString())
+                    }
+                }
+            }.onFailure { reportError(it) }
+            pollOnce()
+        }
+    }
+
+    fun saveProfile(context: Context, profile: Profile) {
+        init(context)
+        val store = checkNotNull(prefs)
+        store.saveLabel(profile.id, profile.title)
+        val cfg = store.load()
+        val body = JSONObject()
+            .put("allowManaged", profile.managed)
+            .put("allowGlobal", profile.global)
+            .put("allowDefault", profile.defaultRoute)
+            .put("allowDNS", profile.dns)
+            .toString()
+        actionExecutor.execute {
+            runCatching {
+                val response = UnixDaemonClient.request(cfg, "POST", "/network/${profile.id}", body)
+                check(response.statusCode in 200..299) { "POST /network/${profile.id} returned HTTP ${response.statusCode}" }
+            }.onFailure { reportError(it) }
+            pollOnce()
+        }
+    }
+
+    fun removeProfile(context: Context, id: String) {
+        init(context)
+        val store = checkNotNull(prefs)
+        store.removeLabel(id)
+        val cfg = store.load()
+        actionExecutor.execute {
+            runCatching {
+                val response = UnixDaemonClient.request(cfg, "DELETE", "/network/$id")
+                check(response.statusCode in 200..299 || response.statusCode == 404) {
+                    "DELETE /network/$id returned HTTP ${response.statusCode}"
+                }
+            }.onFailure { reportError(it) }
+            pollOnce()
+        }
+    }
+
+    fun addMoon(context: Context, id: String, seed: String?, name: String?, definition: String?) {
+        init(context)
+        val cfg = checkNotNull(prefs).load()
+        val body = JSONObject().put("id", id)
+        if (seed != null) body.put("seed", seed)
+        if (!name.isNullOrBlank()) body.put("name", name)
+        if (definition != null) body.put("definition", definition)
+        actionExecutor.execute {
+            runCatching {
+                val response = UnixDaemonClient.request(cfg, "POST", "/moon/managed", body.toString())
+                check(response.statusCode in 200..299) { "POST /moon/managed returned HTTP ${response.statusCode}" }
+            }.onFailure { reportError(it) }
+            pollOnce()
+        }
+    }
+
+    fun removeMoon(context: Context, id: String) {
+        init(context)
+        val cfg = checkNotNull(prefs).load()
+        actionExecutor.execute {
+            runCatching {
+                val response = UnixDaemonClient.request(cfg, "DELETE", "/moon/$id")
+                check(response.statusCode in 200..299 || response.statusCode == 404) {
+                    "DELETE /moon/$id returned HTTP ${response.statusCode}"
+                }
+            }.onFailure { reportError(it) }
+            pollOnce()
+        }
+    }
+
+    fun preferMoonEndpoint(context: Context, id: String, endpoint: MoonEndpointRow?) {
+        init(context)
+        val cfg = checkNotNull(prefs).load()
+        actionExecutor.execute {
+            runCatching {
+                val response = if (endpoint == null) {
+                    UnixDaemonClient.request(cfg, "DELETE", "/moon/$id/preference")
+                } else {
+                    val body = JSONObject()
+                        .put("root", endpoint.root)
+                        .put("endpoint", endpoint.url)
+                        .toString()
+                    UnixDaemonClient.request(cfg, "PUT", "/moon/$id/preference", body)
+                }
+                check(response.statusCode in 200..299) { "Moon preference update returned HTTP ${response.statusCode}" }
+            }.onFailure { reportError(it) }
+            pollOnce()
+        }
+    }
+
+    fun probeMoon(context: Context, id: String, endpoint: MoonEndpointRow?): Boolean {
+        init(context)
+        val cfg = checkNotNull(prefs).load()
+        val revision = MoonSettings.get(context).view.value.find { it.id == id }?.revision
+        val body = JSONObject().apply {
+            if (endpoint != null) {
+                put("root", endpoint.root)
+                put("endpoint", endpoint.url)
+            }
+        }.toString()
+        actionExecutor.execute {
+            val mapped = runCatching {
+                val response = UnixDaemonClient.request(cfg, "POST", "/moon/$id/probe", body, timeoutMs = 15_000)
+                check(response.statusCode in 200..299) { "HTTP ${response.statusCode}" }
+                DaemonMappers.mapMoonProbeResponse(id, revision, JSONArray(response.body))
+            }.getOrElse {
+                JSONObject().put("id", id).put("revision", revision ?: JSONObject.NULL)
+                    .put("unavailable", true).put("results", JSONArray()).toString()
+            }
+            main.post { MoonSettings.get(context).receiveProbe(mapped) }
+        }
+        return true
+    }
+
+    fun savePeerName(context: Context, peer: String?, name: String?) {
+        init(context)
+        val cfg = checkNotNull(prefs).load()
+        val body = if (peer == null) {
+            JSONObject().put("kind", "displayName").put("name", name ?: JSONObject.NULL)
+        } else {
+            JSONObject().put("kind", "peerAlias").put("id", peer).put("name", name ?: JSONObject.NULL)
+        }.toString()
+        actionExecutor.execute {
+            runCatching {
+                val response = UnixDaemonClient.request(cfg, "PATCH", "/config/peer-names", body)
+                check(response.statusCode in 200..299) { "PATCH /config/peer-names returned HTTP ${response.statusCode}" }
+            }.onFailure { reportError(it) }
+            pollOnce()
+        }
+    }
+
+    fun setPeerSpeedResponder(context: Context, enabled: Boolean) {
+        init(context)
+        val cfg = checkNotNull(prefs).load()
+        responderState.value = enabled
+        actionExecutor.execute {
+            runCatching {
+                val body = JSONObject().put("enabled", enabled).toString()
+                val response = UnixDaemonClient.request(cfg, "PATCH", "/config/peer-speed-test-responder", body)
+                check(response.statusCode in 200..299) { "PATCH responder returned HTTP ${response.statusCode}" }
+            }.onFailure { reportError(it) }
+            pollOnce()
+        }
+    }
+
+    fun checkPeerSpeedSupport(context: Context?, requestJson: String): Boolean {
+        if (context != null) init(context)
+        val cfg = prefs?.load() ?: return false
+        val request = runCatching { JSONObject(requestJson) }.getOrNull() ?: return false
+        val peer = request.optString("peer")
+        val network = request.optString("network")
+        val token = request.optString("token")
+        if (peer.isBlank() || network.isBlank() || token.isBlank()) return false
+        activeSupportToken.set(token)
+        actionExecutor.execute {
+            val mapped = runCatching {
+                val body = JSONObject().put("networkId", network).toString()
+                val response = UnixDaemonClient.request(cfg, "POST", "/peer/$peer/speed-test/support", body, timeoutMs = 10_000)
+                check(response.statusCode in 200..299) { "HTTP ${response.statusCode}" }
+                DaemonMappers.mapSpeedSupport(token, JSONObject(response.body))
+            }.getOrElse {
+                JSONObject().put("kind", "support").put("token", token).put("supported", false).toString()
+            }
+            main.post {
+                if (activeSupportToken.get() == token) {
+                    activeSupportToken.set(null)
+                    PeerSpeedCapabilities.receive(JSONObject(mapped))
+                }
+            }
+        }
+        return true
+    }
+
+    fun cancelPeerSpeedSupport() {
+        activeSupportToken.set(null)
+    }
+
+    fun startPeerSpeedTest(context: Context, requestJson: String): Boolean {
+        init(context)
+        val cfg = checkNotNull(prefs).load()
+        val request = runCatching { JSONObject(requestJson) }.getOrNull() ?: return false
+        val token = request.optString("token").ifBlank { return false }
+        val (path, payload) = DaemonMappers.mapMeasurementRequest(request) ?: return false
+        cancelPeerSpeedTest()
+        activeSpeedToken.set(token)
+        speedExecutor.execute {
+            var sawResult = false
+            runCatching {
+                UnixDaemonClient.streamNdjson(
+                    config = cfg,
+                    path = path,
+                    body = payload.toString(),
+                    onSocketOpened = { socket -> activeSpeedSocket.set(socket) },
+                    onLine = { line ->
+                        if (activeSpeedToken.get() != token) return@streamNdjson false
+                        val mapped = DaemonMappers.mapMeasurementFrame(token, line) ?: return@streamNdjson true
+                        if (JSONObject(mapped).optString("kind") == "result") sawResult = true
+                        main.post { PeerSpeedTests.receive(mapped) }
+                        !sawResult
+                    },
+                )
+            }.onFailure {
+                if (activeSpeedToken.get() == token && !sawResult) {
+                    val failure = JSONObject().put("kind", "result").put("token", token).put("error", "service").toString()
+                    sawResult = true
+                    main.post { PeerSpeedTests.receive(failure) }
+                }
+            }
+            if (activeSpeedToken.get() == token && !sawResult) {
+                val failure = JSONObject().put("kind", "result").put("token", token).put("error", "service").toString()
+                main.post { PeerSpeedTests.receive(failure) }
+            }
+            activeSpeedSocket.set(null)
+            activeSpeedToken.compareAndSet(token, null)
+        }
+        return true
+    }
+
+    fun cancelPeerSpeedTest() {
+        activeSpeedToken.set(null)
+        activeSpeedSocket.getAndSet(null)?.let { socket ->
+            runCatching { socket.close() }
+        }
+    }
+
+    private fun reportError(error: Throwable) {
+        val message = error.message ?: error.javaClass.simpleName
+        main.post {
+            connectionState.value = connectionState.value.copy(error = message)
+        }
+    }
+
+    private const val POLL_INTERVAL_MS = 1_500L
+}

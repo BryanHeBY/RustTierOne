@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RustTierOne KSU</string>
+    <string name="profile_vpn_connection">%1$s 的守护进程连接</string>
+    <string name="connection_error">守护进程错误</string>
+    <string name="vpn_dns_hint">由 KernelSU 守护进程托管。本客户端不会自动改写 Android 系统 DNS。</string>
+    <string name="vpn_addresses">虚拟地址</string>
+    <string name="moon_shared">由 KernelSU 守护进程共用。</string>
+    <string name="moon_probe_requires_vpn">连接守护进程并启用网络后可探测 Moon 端点。</string>
+    <string name="moon_wait_vpn">将在守护进程生效</string>
+    <string name="daemon_connection">KernelSU 守护进程</string>
+    <string name="daemon_socket_path">Unix Socket 路径</string>
+    <string name="daemon_expected_uid">预期守护进程 UID</string>
+    <string name="daemon_allow_privileged">允许 root 守护进程（UID 0）</string>
+    <string name="daemon_app_uid">当前应用 UID：%1$d</string>
+    <string name="daemon_copy_uid">复制 UID</string>
+    <string name="daemon_save_test">保存并测试</string>
+    <string name="daemon_connected">已连接 · %1$s（对端 UID %2$d）</string>
+    <string name="daemon_disconnected">未连接</string>
+    <string name="daemon_ksu_hint">本应用不需要 root 权限。若连接被拒绝或重装过 APK，请打开 KernelSU 管理器并执行 RustTierOne 模块动作以刷新本应用 UID。</string>
+</resources>
