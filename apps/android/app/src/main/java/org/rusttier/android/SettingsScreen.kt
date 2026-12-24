@@ -36,7 +36,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -104,7 +103,7 @@ internal fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(stringResource(R.string.perapp_title), style = MaterialTheme.typography.titleMedium)
+                        Text(stringResource(org.rusttier.android.ui.R.string.rusttier_perapp_title), style = MaterialTheme.typography.titleMedium)
                         Text(
                             perAppSummarySubtitle(perAppSummary),
                             style = MaterialTheme.typography.bodySmall,
@@ -112,7 +111,7 @@ internal fun SettingsScreen(
                         )
                     }
                     Text(
-                        stringResource(R.string.perapp_open),
+                        stringResource(org.rusttier.android.ui.R.string.rusttier_perapp_open),
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -255,10 +254,3 @@ private fun ByteArray.toHex(): String = buildString(size * 2) {
         append(hex[value and 0xf])
     }
 }
-
-internal val darkRustTierColors
-    get() = androidx.compose.material3.darkColorScheme(
-        primary = Color(0xFFFFA08B), onPrimary = Color(0xFF321810),
-        background = Color(0xFF19191B), surface = Color(0xFF242427),
-        surfaceVariant = Color(0xFF302D2E), onSurfaceVariant = Color(0xFFBEB5AF),
-    )

@@ -47,8 +47,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -58,6 +56,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import org.rusttier.android.ui.RustTierTheme
 
 @Composable
 internal fun MoonPeerList(
@@ -103,11 +102,7 @@ internal fun MoonPeerList(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(stringResource(R.string.moon_orbits), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    val accent = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
-                        Color(0xFF8AC8FF)
-                    } else {
-                        Color(0xFF1B5D9B)
-                    }
+                    val accent = RustTierTheme.colors.moonAccent
                     val refreshEnabled = sessionActive && !busy
                     OutlinedButton(
                         onClick = settings::refresh,
@@ -127,7 +122,7 @@ internal fun MoonPeerList(
                 Card(
                     onClick = { navigate(MoonNavigation(moon.id)) },
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = moonDetailColor()),
+                    colors = CardDefaults.cardColors(containerColor = RustTierTheme.colors.moonDetailContainer),
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -220,13 +215,6 @@ private fun outcomeLabel(outcome: String) = when (outcome) {
     "timed-out" -> R.string.moon_probe_timeout
     "dns-failed" -> R.string.moon_probe_dns_failed
     else -> R.string.moon_probe_unavailable
-}
-
-@Composable
-private fun moonDetailColor(): Color = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
-    Color(0xFF332641)
-} else {
-    Color(0xFFF0E7F7)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -378,7 +366,7 @@ internal fun MoonDetail(
             }
             items(rows) { row ->
                 OutlinedCard(Modifier.fillMaxWidth(),
-                    colors = CardDefaults.outlinedCardColors(containerColor = moonDetailColor())) {
+                    colors = CardDefaults.outlinedCardColors(containerColor = RustTierTheme.colors.moonDetailContainer)) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         row.address?.let { Text(it, fontFamily = monospace) }
                         StatusBadge(stringResource(outcomeLabel(row.outcome)), probeTone(listOf(row), null))

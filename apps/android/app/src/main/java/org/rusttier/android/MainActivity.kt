@@ -55,7 +55,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -68,8 +67,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -82,6 +79,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
+import org.rusttier.android.ui.RustTierTheme
 
 class MainActivity : ComponentActivity() {
     private var visible = false
@@ -99,9 +97,7 @@ class MainActivity : ComponentActivity() {
                 else SystemBarStyle.light(android.graphics.Color.TRANSPARENT, 0x8019191B.toInt())
                 enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
             }
-            val colors = if (dark) darkRustTierColors
-            else lightColorScheme(primary = Color(0xFFA52D1D), onPrimary = Color(0xFFFFF9F6), background = Color(0xFFFBFAF8))
-            MaterialTheme(colorScheme = colors) {
+            RustTierTheme(darkTheme = dark) {
                 RustTierApp(appearance, { choice ->
                     choice.save(this)
                     appearance = choice
@@ -503,11 +499,7 @@ private fun Peers(
                                     }
                                 }
                             } else {
-                                val chipColor = if (colors.surface.luminance() < 0.5f) {
-                                    Color(0xFF233A50)
-                                } else {
-                                    Color(0xFFC9DDF1)
-                                }
+                                val chipColor = RustTierTheme.colors.peerIpChipContainer
                                 Surface(onClick = { addressPeer = peer.id },
                                     modifier = Modifier.semantics { contentDescription = "$readable · ${entry.address}" },
                                     shape = MaterialTheme.shapes.small, color = chipColor) {

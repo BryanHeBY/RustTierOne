@@ -103,6 +103,7 @@ kotlin.jvmToolchain(17)
 
 dependencies {
     implementation(project(":perapp"))
+    implementation(project(":ui"))
     implementation(platform("androidx.compose:compose-bom:2026.01.01"))
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.compose.foundation:foundation")

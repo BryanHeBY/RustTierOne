@@ -1,0 +1,42 @@
+<resources>
+    <string name="rusttier_perapp_title">Per-app proxy</string>
+    <string name="rusttier_perapp_open">Manage</string>
+    <string name="rusttier_perapp_back">Back to settings</string>
+    <string name="rusttier_perapp_save">Save</string>
+    <string name="rusttier_perapp_more_options">More options</string>
+    <string name="rusttier_perapp_mode_proxy">Proxy selected</string>
+    <string name="rusttier_perapp_mode_bypass">Bypass selected</string>
+    <string name="rusttier_perapp_disabled_hint">No apps selected. All apps use RustTier.</string>
+    <string name="rusttier_perapp_status">%1$s · %2$s</string>
+    <string name="rusttier_perapp_restart_required">Reconnect VPN to apply</string>
+    <string name="rusttier_perapp_live_apply">Applies immediately on daemon</string>
+    <string name="rusttier_perapp_search">Search apps or package names</string>
+    <string name="rusttier_perapp_select_all">Select all third-party</string>
+    <string name="rusttier_perapp_deselect_all">Deselect visible</string>
+    <string name="rusttier_perapp_invert_visible">Invert visible</string>
+    <string name="rusttier_perapp_show_system">Show system apps</string>
+    <string name="rusttier_perapp_hide_system">Hide system apps</string>
+    <string name="rusttier_perapp_export">Export list</string>
+    <string name="rusttier_perapp_import">Import from clipboard</string>
+    <string name="rusttier_perapp_imported">Imported %1$d apps (%2$d skipped)</string>
+    <string name="rusttier_perapp_import_invalid">Clipboard does not contain a valid app list</string>
+    <string name="rusttier_perapp_save_failed">Could not save per-app routing</string>
+    <string name="rusttier_perapp_unsupported">Per-app UID routing requires a custom route table and priority on the daemon.</string>
+    <string name="rusttier_perapp_include_root">Include root (UID 0)</string>
+    <string name="rusttier_perapp_include_root_desc">Allow root and adb shell processes to use RustTier in proxy mode.</string>
+    <string name="rusttier_perapp_shared_uid_warning">%1$d selected package(s) share a UID with other apps; all apps sharing that UID follow the same rule.</string>
+    <string name="rusttier_perapp_unresolved_warning">%1$d saved package(s) are not currently installed on the device.</string>
+    <string name="rusttier_perapp_summary_all">All apps</string>
+    <plurals name="rusttier_perapp_selected">
+        <item quantity="one">%d app selected</item>
+        <item quantity="other">%d apps selected</item>
+    </plurals>
+    <plurals name="rusttier_perapp_summary_proxy">
+        <item quantity="one">Proxy %d app</item>
+        <item quantity="other">Proxy %d apps</item>
+    </plurals>
+    <plurals name="rusttier_perapp_summary_bypass">
+        <item quantity="one">Bypass %d app</item>
+        <item quantity="other">Bypass %d apps</item>
+    </plurals>
+</resources>

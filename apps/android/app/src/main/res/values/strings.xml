@@ -174,43 +174,4 @@
     <string name="moon_endpoint_restore_description">Restore automatic selection for %1$s, root %2$s</string>
     <string name="moon_speed_start">Start speed test</string>
     <string name="peer_speed_export_sequence">Export sequence log</string>
-    <string name="perapp_title">Per-app proxy</string>
-    <string name="perapp_open">Manage</string>
-    <string name="perapp_back">Back to settings</string>
-    <string name="perapp_more_options">More options</string>
-    <string name="perapp_mode_proxy">Proxy selected</string>
-    <string name="perapp_mode_bypass">Bypass selected</string>
-    <string name="perapp_disabled_hint">No apps selected. All apps use RustTier.</string>
-    <string name="perapp_status">%1$s · %2$s</string>
-    <string name="perapp_restart_required">Reconnect VPN to apply</string>
-    <string name="perapp_live_apply">Applies immediately on daemon</string>
-    <string name="perapp_search">Search apps or package names</string>
-    <string name="perapp_select_all">Select all third-party</string>
-    <string name="perapp_deselect_all">Deselect visible</string>
-    <string name="perapp_invert_visible">Invert visible</string>
-    <string name="perapp_show_system">Show system apps</string>
-    <string name="perapp_hide_system">Hide system apps</string>
-    <string name="perapp_export">Export list</string>
-    <string name="perapp_import">Import from clipboard</string>
-    <string name="perapp_imported">Imported %1$d apps (%2$d skipped)</string>
-    <string name="perapp_import_invalid">Clipboard does not contain a valid app list</string>
-    <string name="perapp_save_failed">Could not save per-app routing</string>
-    <string name="perapp_unsupported">Per-app UID routing requires a custom route table and priority on the daemon.</string>
-    <string name="perapp_include_root">Include root (UID 0)</string>
-    <string name="perapp_include_root_desc">Allow root and adb shell processes to use RustTier in proxy mode.</string>
-    <string name="perapp_shared_uid_warning">%1$d selected package(s) share a UID with other apps; all apps sharing that UID follow the same rule.</string>
-    <string name="perapp_unresolved_warning">%1$d saved package(s) are not currently installed on the device.</string>
-    <string name="perapp_summary_all">All apps</string>
-    <plurals name="perapp_selected">
-        <item quantity="one">%d app selected</item>
-        <item quantity="other">%d apps selected</item>
-    </plurals>
-    <plurals name="perapp_summary_proxy">
-        <item quantity="one">Proxy %d app</item>
-        <item quantity="other">Proxy %d apps</item>
-    </plurals>
-    <plurals name="perapp_summary_bypass">
-        <item quantity="one">Bypass %d app</item>
-        <item quantity="other">Bypass %d apps</item>
-    </plurals>
 </resources>
