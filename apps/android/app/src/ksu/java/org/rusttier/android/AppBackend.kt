@@ -103,7 +103,7 @@ internal object AppBackend {
     }
 
     fun requestPeerIps(context: Context, peer: String, network: String) {
-        DaemonController.pollOnce()
+        DaemonController.requestPeerIps(context, peer, network)
     }
 
     fun addMoon(context: Context, editsJson: String, id: String, seed: String?, name: String?, definition: String?) {

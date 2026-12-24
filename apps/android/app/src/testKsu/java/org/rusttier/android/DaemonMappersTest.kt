@@ -43,6 +43,13 @@ class DaemonMappersTest {
                 .put("latency", 14)
                 .put("paths", JSONArray().put(JSONObject().put("active", true).put("preferred", true)))
                 .put("networkIps", JSONArray().put(JSONObject().put("networkId", "aabbccddee000001").put("address", "10.20.0.1")))
+                .put("speedTestNetworks", JSONArray().put("AABBCCDDEE000001"))
+        )
+        val peersWithoutSpeed = JSONArray().put(
+            JSONObject()
+                .put("address", "1122334456")
+                .put("role", "LEAF")
+                .put("paths", JSONArray())
         )
         val (profiles, state) = DaemonMappers.mapSnapshot(
             status, networks, peers, mapOf("aabbccddee000001" to "My Home"), ConnectionState(),
@@ -60,6 +67,8 @@ class DaemonMappersTest {
         assertTrue(state.peers[0].direct)
         assertEquals(14, state.peers[0].latency)
         assertEquals(listOf(PeerIp("aabbccddee000001", "10.20.0.1")), state.peers[0].networkIps)
+        assertEquals(listOf("aabbccddee000001"), state.peers[0].speedTestNetworks)
+        assertEquals(emptyList<String>(), DaemonMappers.mapPeers(peersWithoutSpeed)[0].speedTestNetworks)
     }
 
     @Test

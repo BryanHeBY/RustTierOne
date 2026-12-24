@@ -153,7 +153,11 @@ internal object DaemonController {
                 val networksJson = JSONArray(networksResp.body)
 
                 val peersJson = if (fetchPeers) {
-                    val peersResp = UnixDaemonClient.request(cfg, "GET", "/peer?names=true&ips=true")
+                    val peersResp = UnixDaemonClient.request(
+                        cfg,
+                        "GET",
+                        "/peer?names=true&ips=true&speedTestNetworks=true",
+                    )
                     if (peersResp.statusCode == 200) JSONArray(peersResp.body) else null
                 } else null
 
@@ -162,10 +166,8 @@ internal object DaemonController {
                     if (moonsResp.statusCode == 200) JSONArray(moonsResp.body) else null
                 } else null
 
-                val namesJson = if (fetchPeers) {
-                    val namesResp = UnixDaemonClient.request(cfg, "GET", "/config/peer-names")
-                    if (namesResp.statusCode == 200) JSONObject(namesResp.body) else null
-                } else null
+                val namesResp = UnixDaemonClient.request(cfg, "GET", "/config/peer-names")
+                val namesJson = if (namesResp.statusCode == 200) JSONObject(namesResp.body) else null
 
                 val responderResp = UnixDaemonClient.request(cfg, "GET", "/config/peer-speed-test-responder")
                 val responderEnabled = if (responderResp.statusCode == 200) {
@@ -364,6 +366,26 @@ internal object DaemonController {
             main.post { MoonSettings.get(context).receiveProbe(mapped) }
         }
         return true
+    }
+
+    fun requestPeerIps(context: Context, peer: String, network: String) {
+        init(context)
+        val peerId = nodeId(peer) ?: return
+        val networkId = network.trim().lowercase().takeIf(Profile::validId) ?: return
+        val cfg = checkNotNull(prefs).load()
+        actionExecutor.execute {
+            runCatching {
+                val body = JSONObject().put("networkId", networkId).toString()
+                val response = UnixDaemonClient.request(cfg, "POST", "/peer/$peerId/network-ips", body)
+                if (response.statusCode !in 200..299 && response.statusCode != 404 && response.statusCode != 405) {
+                    error("POST /peer/$peerId/network-ips returned HTTP ${response.statusCode}")
+                }
+            }.onFailure { reportError(it) }
+            pollOnce()
+            main.postDelayed({
+                if (visible && observePeers) pollOnce()
+            }, 400L)
+        }
     }
 
     fun savePeerName(context: Context, peer: String?, name: String?) {

@@ -115,7 +115,7 @@ internal object DaemonMappers {
                     direct = direct,
                     latency = latency,
                     networkIps = networkIps,
-                    speedTestNetworks = emptyList(),
+                    speedTestNetworks = item.optJSONArray("speedTestNetworks").strings().map(String::lowercase),
                 )
             )
         }
