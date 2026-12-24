@@ -36,4 +36,56 @@
     <plurals name="rusttier_perapp_summary_bypass">
         <item quantity="other">绕过 %d 个应用</item>
     </plurals>
+    <string name="rusttier_pf_title">端口映射</string>
+    <string name="rusttier_pf_back">返回设置</string>
+    <string name="rusttier_pf_enable">启用端口映射</string>
+    <string name="rusttier_pf_unsupported">请升级守护进程以使用仅限虚拟网卡的端口映射。</string>
+    <string name="rusttier_pf_summary_off">未启用</string>
+    <plurals name="rusttier_pf_summary_off_rules">
+        <item quantity="other">未启用 · %d 条规则</item>
+    </plurals>
+    <plurals name="rusttier_pf_summary_on">
+        <item quantity="other">%1$d 条规则 · %2$d 个监听中</item>
+    </plurals>
+    <plurals name="rusttier_pf_active_listeners">
+        <item quantity="other">已在 RustTier 网卡绑定 %d 个监听</item>
+    </plurals>
+    <string name="rusttier_pf_state_active">运行中</string>
+    <string name="rusttier_pf_state_waiting">等待网卡</string>
+    <string name="rusttier_pf_state_off">已关闭</string>
+    <string name="rusttier_pf_state_unavailable">不可用</string>
+    <string name="rusttier_pf_scope_title">仅监听所有活跃 RustTier 虚拟网卡</string>
+    <string name="rusttier_pf_scope_body_open">端口不会暴露在 Wi-Fi、蜂窝或公网接口上。允许转发至任意单播 TCP/UDP 目标；未配置来源网段时，已加入 RustTier 网络的任意对端均可访问映射端口。</string>
+    <string name="rusttier_pf_scope_body_restricted">端口不会暴露在 Wi-Fi、蜂窝或公网接口上。允许转发至任意单播 TCP/UDP 目标；当前已按来源 CIDR 限制可访问对端。</string>
+    <string name="rusttier_pf_bound_endpoints">已绑定虚拟网卡</string>
+    <string name="rusttier_pf_rules_header">映射规则</string>
+    <string name="rusttier_pf_empty">尚未配置端口映射规则。</string>
+    <string name="rusttier_pf_add_rule">添加规则</string>
+    <string name="rusttier_pf_edit_rule">编辑规则</string>
+    <string name="rusttier_pf_delete_title">删除映射规则？</string>
+    <string name="rusttier_pf_delete_confirm">删除</string>
+    <string name="rusttier_pf_listen_port">监听端口或范围</string>
+    <string name="rusttier_pf_target_address">目标 IP 地址（IPv4/IPv6）</string>
+    <string name="rusttier_pf_target_port">目标起始端口</string>
+    <string name="rusttier_pf_rule_label">备注（可选）</string>
+    <string name="rusttier_pf_warn_non_loopback">目标非本机回环（127.0.0.1 / ::1），流量将转发至指定局域网/桥接/远端地址。</string>
+    <string name="rusttier_pf_warn_debug_port">该规则涉及常见调试端口（5037/5554/5555），建议限制来源 CIDR。</string>
+    <string name="rusttier_pf_sources_header">来源 CIDR 限制</string>
+    <string name="rusttier_pf_sources_label">允许的来源 IPv4/IPv6 CIDR</string>
+    <string name="rusttier_pf_sources_hint">以逗号分隔；留空则允许已加入 RustTier 网络的任意对端。</string>
+    <string name="rusttier_pf_sources_clear">清空</string>
+    <string name="rusttier_pf_sources_save">应用来源限制</string>
+    <string name="rusttier_pf_save_failed">无法保存端口映射配置</string>
+    <string name="rusttier_pf_err_listen_port">请输入有效的监听端口（1–65535）或范围（如 31022-31024）。</string>
+    <string name="rusttier_pf_err_listen_range">结束端口不能小于起始端口。</string>
+    <string name="rusttier_pf_err_range_wide">单条规则最多支持 16 个连续端口。</string>
+    <string name="rusttier_pf_err_target_addr">请输入有效的单播 IPv4 或 IPv6 地址（拒绝 0.0.0.0、::、组播、广播及 fe80::）。</string>
+    <string name="rusttier_pf_err_target_port">请输入有效的目标端口（1–65535）。</string>
+    <string name="rusttier_pf_err_target_overflow">目标端口范围超过 65535。</string>
+    <string name="rusttier_pf_err_label">备注最多 64 个字符且不能包含控制字符。</string>
+    <string name="rusttier_pf_err_too_many_rules">最多支持 32 条映射规则。</string>
+    <string name="rusttier_pf_err_too_many_ports">映射端口总数最多支持 128 个。</string>
+    <string name="rusttier_pf_err_overlap">该规则与同协议的已有规则监听端口重叠。</string>
+    <string name="rusttier_pf_err_source_cidr">请输入以逗号分隔的有效 IPv4/IPv6 CIDR。</string>
+    <string name="rusttier_pf_err_too_many_sources">最多支持 32 条来源 CIDR。</string>
 </resources>

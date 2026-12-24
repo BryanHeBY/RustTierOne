@@ -21,7 +21,7 @@ enum class PerAppMode(val key: String) {
     }
 }
 
-/** Two-way UI selection mode matching meowz-android's Per-App Proxy UX. */
+/** Two-way UI selection mode for the per-app proxy picker. */
 enum class PerAppSelectionMode {
     Proxy,
     Bypass,

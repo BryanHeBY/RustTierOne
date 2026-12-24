@@ -1,0 +1,758 @@
+// Reusable, host-themeable RT-interface-scoped TCP/UDP port forwarding screen.
+package org.rusttier.android.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+
+@Composable
+fun portForwardingSummary(summary: PortForwardSummary): String {
+    if (!summary.supported) return stringResource(R.string.rusttier_pf_unsupported)
+    val count = summary.config.rules.size
+    if (!summary.config.enabled) {
+        return if (count == 0) stringResource(R.string.rusttier_pf_summary_off)
+        else pluralStringResource(R.plurals.rusttier_pf_summary_off_rules, count, count)
+    }
+    return pluralStringResource(
+        R.plurals.rusttier_pf_summary_on,
+        count,
+        count,
+        summary.active.activeListeners,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun PortForwardingScreen(
+    summary: PortForwardSummary,
+    loading: Boolean,
+    saving: Boolean,
+    onSaveConfig: (PortForwardConfig) -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    containerColor: Color = RustTierTheme.colorScheme.background,
+) {
+    val scheme = RustTierTheme.colorScheme
+    val extended = RustTierTheme.colors
+    val editing = !loading && !saving && summary.supported
+    val config = summary.config
+
+    var editingIndex by remember { mutableStateOf<Int?>(null) }
+    var dialogOpen by remember { mutableStateOf(false) }
+    var deleteIndex by remember { mutableStateOf<Int?>(null) }
+    var sourcesText by remember(config.allowedSources) {
+        mutableStateOf(config.allowedSources.joinToString(", "))
+    }
+    var sourcesError by remember { mutableStateOf<PortForwardValidationError?>(null) }
+
+    Scaffold(
+        modifier = modifier,
+        containerColor = containerColor,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                title = { Text(stringResource(R.string.rusttier_pf_title)) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_rusttier_back),
+                            contentDescription = stringResource(R.string.rusttier_pf_back),
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(
+                        enabled = editing && config.rules.size < PortForwardValidation.MAX_RULES,
+                        onClick = {
+                            editingIndex = null
+                            dialogOpen = true
+                        },
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_rusttier_add),
+                            contentDescription = stringResource(R.string.rusttier_pf_add_rule),
+                        )
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        if (loading) {
+            Box(
+                modifier = Modifier.fillMaxSize().padding(padding),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator()
+            }
+            return@Scaffold
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+            contentPadding = PaddingValues(
+                top = padding.calculateTopPadding() + 8.dp,
+                bottom = padding.calculateBottomPadding() + 24.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Scope and security notice banner.
+            item("notice") {
+                val warnBg = if (config.enabled) extended.warningContainer else scheme.surfaceVariant
+                val warnFg = if (config.enabled) extended.onWarningContainer else scheme.onSurfaceVariant
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = warnBg,
+                    contentColor = warnFg,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.rusttier_pf_scope_title),
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            text = stringResource(
+                                if (config.allowedSources.isEmpty()) R.string.rusttier_pf_scope_body_open
+                                else R.string.rusttier_pf_scope_body_restricted,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+
+            if (!summary.supported) {
+                item("unsupported") {
+                    Text(
+                        text = stringResource(R.string.rusttier_pf_unsupported),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.error,
+                    )
+                }
+            }
+
+            // Master switch + live status card.
+            item("master") {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainerLow),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = stringResource(R.string.rusttier_pf_enable),
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                Text(
+                                    text = pluralStringResource(
+                                        R.plurals.rusttier_pf_active_listeners,
+                                        summary.active.activeListeners,
+                                        summary.active.activeListeners,
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = scheme.onSurfaceVariant,
+                                )
+                            }
+                            StatusBadge(
+                                label = stringResource(
+                                    when {
+                                        !summary.supported -> R.string.rusttier_pf_state_unavailable
+                                        config.enabled && summary.active.activeListeners > 0 ->
+                                            R.string.rusttier_pf_state_active
+                                        config.enabled -> R.string.rusttier_pf_state_waiting
+                                        else -> R.string.rusttier_pf_state_off
+                                    },
+                                ),
+                                tone = when {
+                                    !summary.supported -> StatusTone.Negative
+                                    config.enabled && summary.active.activeListeners > 0 -> StatusTone.Positive
+                                    config.enabled -> StatusTone.Warning
+                                    else -> StatusTone.Neutral
+                                },
+                            )
+                            Switch(
+                                checked = config.enabled,
+                                enabled = editing,
+                                onCheckedChange = { enabled ->
+                                    onSaveConfig(config.copy(enabled = enabled))
+                                },
+                            )
+                        }
+
+                        if (summary.active.boundEndpoints.isNotEmpty()) {
+                            Text(
+                                text = stringResource(R.string.rusttier_pf_bound_endpoints),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.onSurfaceVariant,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                summary.active.boundEndpoints.forEach { ep ->
+                                    Surface(
+                                        shape = MaterialTheme.shapes.small,
+                                        color = extended.peerIpChipContainer,
+                                    ) {
+                                        Text(
+                                            text = "${ep.interfaceName} · ${ep.address}",
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        summary.active.warnings.forEach { warning ->
+                            Text(
+                                text = warning,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extended.onWarningContainer,
+                            )
+                        }
+                        summary.active.ruleErrors.forEach { error ->
+                            Text(
+                                text = error,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.error,
+                            )
+                        }
+                        (summary.active.lastError ?: summary.lastError)?.let { error ->
+                            Text(
+                                text = error,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.error,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Rules header.
+            item("rules_header") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.rusttier_pf_rules_header).uppercase(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        enabled = editing && config.rules.size < PortForwardValidation.MAX_RULES,
+                        onClick = {
+                            editingIndex = null
+                            dialogOpen = true
+                        },
+                    ) {
+                        Text(stringResource(R.string.rusttier_pf_add_rule))
+                    }
+                }
+            }
+
+            if (config.rules.isEmpty()) {
+                item("rules_empty") {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainerLow),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.rusttier_pf_empty),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                }
+            } else {
+                itemsIndexed(
+                    items = config.rules,
+                    key = { index, rule -> "${rule.protocol.key}:${rule.listenDisplay()}:$index" },
+                ) { index, rule ->
+                    PortForwardRuleCard(
+                        rule = rule,
+                        enabled = editing,
+                        onClick = {
+                            editingIndex = index
+                            dialogOpen = true
+                        },
+                        onToggle = { checked ->
+                            val updated = config.rules.toMutableList().apply {
+                                this[index] = rule.copy(enabled = checked)
+                            }
+                            onSaveConfig(config.copy(rules = updated))
+                        },
+                        onDelete = { deleteIndex = index },
+                    )
+                }
+            }
+
+            // Optional allowed source CIDR allowlist.
+            item("sources") {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.rusttier_pf_sources_header).uppercase(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.onSurfaceVariant,
+                    )
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainerLow),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = sourcesText,
+                                onValueChange = {
+                                    sourcesText = it
+                                    sourcesError = null
+                                },
+                                enabled = editing,
+                                isError = sourcesError != null,
+                                label = { Text(stringResource(R.string.rusttier_pf_sources_label)) },
+                                placeholder = { Text("10.244.4.0/24, fd18::/64") },
+                                supportingText = {
+                                    Text(
+                                        sourcesError?.let { validationMessage(it) }
+                                            ?: stringResource(R.string.rusttier_pf_sources_hint),
+                                    )
+                                },
+                                minLines = 1,
+                                maxLines = 3,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                OutlinedButton(
+                                    enabled = editing && (sourcesText.isNotEmpty() || config.allowedSources.isNotEmpty()),
+                                    onClick = {
+                                        sourcesText = ""
+                                        sourcesError = null
+                                        onSaveConfig(config.copy(allowedSources = emptyList()))
+                                    },
+                                ) {
+                                    Text(stringResource(R.string.rusttier_pf_sources_clear))
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Button(
+                                    enabled = editing,
+                                    onClick = {
+                                        val (parsed, error) = PortForwardValidation.parseAllowedSources(sourcesText)
+                                        if (error != null || parsed == null) {
+                                            sourcesError = error ?: PortForwardValidationError.InvalidSourceCidr
+                                        } else {
+                                            sourcesError = null
+                                            onSaveConfig(config.copy(allowedSources = parsed))
+                                        }
+                                    },
+                                ) {
+                                    Text(stringResource(R.string.rusttier_pf_sources_save))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (dialogOpen) {
+        val current = editingIndex?.let { config.rules.getOrNull(it) }
+        PortForwardRuleDialog(
+            initial = current,
+            existingRules = config.rules,
+            ignoreIndex = editingIndex,
+            onDismiss = { dialogOpen = false },
+            onConfirm = { rule ->
+                dialogOpen = false
+                val updated = config.rules.toMutableList()
+                val idx = editingIndex
+                if (idx != null && idx in updated.indices) {
+                    updated[idx] = rule
+                } else {
+                    updated.add(rule)
+                }
+                onSaveConfig(config.copy(rules = updated))
+            },
+        )
+    }
+
+    deleteIndex?.let { idx ->
+        val rule = config.rules.getOrNull(idx)
+        if (rule == null) {
+            deleteIndex = null
+        } else {
+            AlertDialog(
+                onDismissRequest = { deleteIndex = null },
+                title = { Text(stringResource(R.string.rusttier_pf_delete_title)) },
+                text = {
+                    Text(
+                        "${rule.protocol.key.uppercase()} ${rule.listenDisplay()} → ${rule.targetDisplay()}",
+                        fontFamily = FontFamily.Monospace,
+                    )
+                },
+                dismissButton = {
+                    TextButton(onClick = { deleteIndex = null }) {
+                        Text(stringResource(android.R.string.cancel))
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            deleteIndex = null
+                            val updated = config.rules.filterIndexed { i, _ -> i != idx }
+                            onSaveConfig(config.copy(rules = updated))
+                        },
+                    ) {
+                        Text(
+                            stringResource(R.string.rusttier_pf_delete_confirm),
+                            color = scheme.error,
+                        )
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun PortForwardRuleCard(
+    rule: PortForwardRule,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    onToggle: (Boolean) -> Unit,
+    onDelete: () -> Unit,
+) {
+    val scheme = RustTierTheme.colorScheme
+    val tone = when (rule.protocol) {
+        PortForwardProtocol.Tcp -> StatusTone.Planet
+        PortForwardProtocol.Udp -> StatusTone.Moon
+        PortForwardProtocol.Both -> StatusTone.Positive
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = onClick),
+        colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainerLow),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    StatusBadge(
+                        label = when (rule.protocol) {
+                            PortForwardProtocol.Tcp -> "TCP"
+                            PortForwardProtocol.Udp -> "UDP"
+                            PortForwardProtocol.Both -> "TCP+UDP"
+                        },
+                        tone = tone,
+                    )
+                    if (rule.label.isNotEmpty()) {
+                        Text(
+                            text = rule.label,
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Text(
+                    text = "${rule.listenDisplay()} → ${rule.targetDisplay()}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = scheme.onSurface,
+                )
+            }
+            Switch(
+                checked = rule.enabled,
+                enabled = enabled,
+                onCheckedChange = onToggle,
+            )
+            IconButton(enabled = enabled, onClick = onDelete) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_rusttier_delete),
+                    contentDescription = stringResource(R.string.rusttier_pf_delete_confirm),
+                    tint = scheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PortForwardRuleDialog(
+    initial: PortForwardRule?,
+    existingRules: List<PortForwardRule>,
+    ignoreIndex: Int?,
+    onDismiss: () -> Unit,
+    onConfirm: (PortForwardRule) -> Unit,
+) {
+    val scheme = RustTierTheme.colorScheme
+    val extended = RustTierTheme.colors
+    var protocol by remember { mutableStateOf(initial?.protocol ?: PortForwardProtocol.Tcp) }
+    var listenText by remember { mutableStateOf(initial?.listenDisplay().orEmpty()) }
+    var targetAddr by remember { mutableStateOf(initial?.targetAddress ?: PortForwardRule.DEFAULT_TARGET_ADDRESS) }
+    var targetPort by remember { mutableStateOf(initial?.targetPort?.toString().orEmpty()) }
+    var label by remember { mutableStateOf(initial?.label.orEmpty()) }
+    var validationError by remember { mutableStateOf<PortForwardValidationError?>(null) }
+
+    val previewTarget = targetAddr.trim().ifEmpty { PortForwardRule.DEFAULT_TARGET_ADDRESS }
+    val showNonLoopbackNotice = PortForwardValidation.isValidTargetAddress(previewTarget) &&
+        !PortForwardValidation.isLoopbackTarget(previewTarget)
+    val previewRange = PortForwardValidation.parsePortRange(listenText)
+    val previewTargetPort = targetPort.trim().toIntOrNull()
+    val showDebugPortWarning = previewRange != null && previewTargetPort != null &&
+        PortForwardValidation.touchesSensitiveDebugPort(
+            PortForwardRule(
+                protocol = protocol,
+                listenPort = previewRange.first,
+                listenPortEnd = previewRange.second,
+                targetAddress = previewTarget,
+                targetPort = previewTargetPort.coerceIn(1, 65535),
+            ),
+        )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                stringResource(
+                    if (initial == null) R.string.rusttier_pf_add_rule
+                    else R.string.rusttier_pf_edit_rule,
+                ),
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    val options = PortForwardProtocol.entries
+                    options.forEachIndexed { index, option ->
+                        SegmentedButton(
+                            selected = protocol == option,
+                            onClick = {
+                                protocol = option
+                                validationError = null
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index, options.size),
+                        ) {
+                            Text(
+                                when (option) {
+                                    PortForwardProtocol.Tcp -> "TCP"
+                                    PortForwardProtocol.Udp -> "UDP"
+                                    PortForwardProtocol.Both -> "TCP+UDP"
+                                },
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = listenText,
+                    onValueChange = {
+                        listenText = it.take(15)
+                        validationError = null
+                    },
+                    singleLine = true,
+                    label = { Text(stringResource(R.string.rusttier_pf_listen_port)) },
+                    placeholder = { Text("31022 / 31022-31024") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = targetAddr,
+                    onValueChange = {
+                        targetAddr = it.take(64)
+                        validationError = null
+                    },
+                    singleLine = true,
+                    label = { Text(stringResource(R.string.rusttier_pf_target_address)) },
+                    placeholder = { Text(PortForwardRule.DEFAULT_TARGET_ADDRESS) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = targetPort,
+                    onValueChange = {
+                        targetPort = it.filter(Char::isDigit).take(5)
+                        validationError = null
+                    },
+                    singleLine = true,
+                    label = { Text(stringResource(R.string.rusttier_pf_target_port)) },
+                    placeholder = { Text("30022") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = {
+                        label = it.take(PortForwardValidation.MAX_LABEL_LEN)
+                        validationError = null
+                    },
+                    singleLine = true,
+                    label = { Text(stringResource(R.string.rusttier_pf_rule_label)) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (showNonLoopbackNotice || showDebugPortWarning) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = extended.warningContainer,
+                        contentColor = extended.onWarningContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            if (showNonLoopbackNotice) {
+                                Text(
+                                    text = stringResource(R.string.rusttier_pf_warn_non_loopback),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            if (showDebugPortWarning) {
+                                Text(
+                                    text = stringResource(R.string.rusttier_pf_warn_debug_port),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+                    }
+                }
+                validationError?.let { error ->
+                    Text(
+                        text = validationMessage(error),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.error,
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(android.R.string.cancel))
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val (rule, error) = PortForwardValidation.validateRule(
+                        protocol = protocol,
+                        listenText = listenText,
+                        targetAddressText = targetAddr,
+                        targetPortText = targetPort,
+                        labelText = label,
+                        enabled = initial?.enabled ?: true,
+                        existingRules = existingRules,
+                        ignoreIndex = ignoreIndex,
+                    )
+                    if (error != null || rule == null) {
+                        validationError = error ?: PortForwardValidationError.InvalidListenPort
+                    } else {
+                        onConfirm(rule)
+                    }
+                },
+            ) {
+                Text(stringResource(R.string.rusttier_perapp_save))
+            }
+        },
+    )
+}
+
+@Composable
+private fun validationMessage(error: PortForwardValidationError): String = stringResource(
+    when (error) {
+        PortForwardValidationError.InvalidListenPort -> R.string.rusttier_pf_err_listen_port
+        PortForwardValidationError.InvalidListenRange -> R.string.rusttier_pf_err_listen_range
+        PortForwardValidationError.RangeTooWide -> R.string.rusttier_pf_err_range_wide
+        PortForwardValidationError.InvalidTargetAddress -> R.string.rusttier_pf_err_target_addr
+        PortForwardValidationError.InvalidTargetPort -> R.string.rusttier_pf_err_target_port
+        PortForwardValidationError.TargetRangeOverflow -> R.string.rusttier_pf_err_target_overflow
+        PortForwardValidationError.InvalidLabel -> R.string.rusttier_pf_err_label
+        PortForwardValidationError.TooManyRules -> R.string.rusttier_pf_err_too_many_rules
+        PortForwardValidationError.TooManyTotalPorts -> R.string.rusttier_pf_err_too_many_ports
+        PortForwardValidationError.OverlappingRule -> R.string.rusttier_pf_err_overlap
+        PortForwardValidationError.InvalidSourceCidr -> R.string.rusttier_pf_err_source_cidr
+        PortForwardValidationError.TooManySources -> R.string.rusttier_pf_err_too_many_sources
+    },
+)

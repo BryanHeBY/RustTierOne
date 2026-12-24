@@ -1,0 +1,85 @@
+package org.rusttier.android.ui
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PortForwardingModelsTest {
+    @Test
+    fun validatesRangesArbitraryTargetsAndOverlaps() {
+        val (tcpRule, tcpErr) = PortForwardValidation.validateRule(
+            protocol = PortForwardProtocol.Both,
+            listenText = "31022-31024",
+            targetAddressText = "10.10.4.20",
+            targetPortText = "22000",
+            labelText = "  ssh  ",
+            enabled = true,
+            existingRules = emptyList(),
+        )
+        assertNull(tcpErr)
+        assertNotNull(tcpRule)
+        assertEquals(31022, tcpRule!!.listenPort)
+        assertEquals(31024, tcpRule.listenPortEnd)
+        assertEquals(22002, tcpRule.targetPortEnd)
+        assertEquals("ssh", tcpRule.label)
+        assertFalse(PortForwardValidation.isLoopbackTarget(tcpRule.targetAddress))
+
+        val (overlapRule, overlapErr) = PortForwardValidation.validateRule(
+            protocol = PortForwardProtocol.Udp,
+            listenText = "31024",
+            targetAddressText = "127.0.0.1",
+            targetPortText = "5353",
+            labelText = "",
+            enabled = true,
+            existingRules = listOf(tcpRule),
+        )
+        assertNull(overlapRule)
+        assertEquals(PortForwardValidationError.OverlappingRule, overlapErr)
+
+        for (bad in listOf("0.0.0.0", "::", "224.0.0.1", "ff02::1", "255.255.255.255", "fe80::1")) {
+            val (_, err) = PortForwardValidation.validateRule(
+                protocol = PortForwardProtocol.Tcp,
+                listenText = "40000",
+                targetAddressText = bad,
+                targetPortText = "80",
+                labelText = "",
+                enabled = true,
+                existingRules = emptyList(),
+            )
+            assertEquals("expected invalid target for $bad", PortForwardValidationError.InvalidTargetAddress, err)
+        }
+
+        val (debugRule, debugErr) = PortForwardValidation.validateRule(
+            protocol = PortForwardProtocol.Tcp,
+            listenText = "31555",
+            targetAddressText = "::1",
+            targetPortText = "5555",
+            labelText = "",
+            enabled = true,
+            existingRules = emptyList(),
+        )
+        assertNull(debugErr)
+        assertTrue(PortForwardValidation.touchesSensitiveDebugPort(debugRule!!))
+        assertTrue(PortForwardValidation.isLoopbackTarget(debugRule.targetAddress))
+    }
+
+    @Test
+    fun canonicalizesAndRejectsBadAllowedSources() {
+        val (parsed, err) = PortForwardValidation.parseAllowedSources("10.244.4.99/24, 2001:db8:1::99/48, 10.244.4.0/24")
+        assertNull(err)
+        assertEquals(listOf("10.244.4.0/24", "2001:db8:1:0:0:0:0:0/48"), parsed)
+
+        assertEquals(emptyList<String>(), PortForwardValidation.parseAllowedSources("  ").first)
+        assertEquals(
+            PortForwardValidationError.InvalidSourceCidr,
+            PortForwardValidation.parseAllowedSources("10.244.4.0/33").second,
+        )
+        assertEquals(
+            PortForwardValidationError.InvalidSourceCidr,
+            PortForwardValidation.parseAllowedSources("not-a-cidr").second,
+        )
+    }
+}

@@ -4,6 +4,12 @@ package org.rusttier.android
 import org.json.JSONArray
 import org.json.JSONObject
 import org.rusttier.android.perapp.PerAppPolicy
+import org.rusttier.android.ui.PortForwardActiveStatus
+import org.rusttier.android.ui.PortForwardBoundEndpoint
+import org.rusttier.android.ui.PortForwardConfig
+import org.rusttier.android.ui.PortForwardProtocol
+import org.rusttier.android.ui.PortForwardRule
+import org.rusttier.android.ui.PortForwardSummary
 
 internal object DaemonMappers {
     fun mapSnapshot(
@@ -196,6 +202,79 @@ internal object DaemonMappers {
             ruleCount = active.optInt("ruleCount", 0),
             lastError = active.optionalString("lastError"),
         )
+    }
+
+    fun mapPortForwardingStatus(json: JSONObject, supported: Boolean = true): PortForwardSummary {
+        val rulesJson = json.optJSONArray("rules") ?: JSONArray()
+        val rules = ArrayList<PortForwardRule>(rulesJson.length())
+        for (index in 0 until rulesJson.length()) {
+            val item = rulesJson.optJSONObject(index) ?: continue
+            val proto = PortForwardProtocol.fromKey(item.optString("protocol")) ?: PortForwardProtocol.Tcp
+            val listenPort = item.optInt("listenPort", 0)
+            val listenEnd = if (item.has("listenPortEnd") && !item.isNull("listenPortEnd")) {
+                item.optInt("listenPortEnd").takeIf { it > 0 && it != listenPort }
+            } else null
+            val targetAddress = item.optString("targetAddress", PortForwardRule.DEFAULT_TARGET_ADDRESS)
+            val targetPort = item.optInt("targetPort", 0)
+            if (listenPort <= 0 || targetPort <= 0) continue
+            rules.add(
+                PortForwardRule(
+                    protocol = proto,
+                    listenPort = listenPort,
+                    listenPortEnd = listenEnd,
+                    targetAddress = targetAddress,
+                    targetPort = targetPort,
+                    enabled = item.optBoolean("enabled", true),
+                    label = item.optString("label", ""),
+                ),
+            )
+        }
+        val activeJson = json.optJSONObject("active") ?: JSONObject()
+        val endpoints = activeJson.optJSONArray("boundEndpoints").objects().mapNotNull { ep ->
+            val iface = ep.optString("interface").ifBlank { return@mapNotNull null }
+            val address = ep.optString("address").ifBlank { return@mapNotNull null }
+            PortForwardBoundEndpoint(iface, address)
+        }
+        return PortForwardSummary(
+            config = PortForwardConfig(
+                enabled = json.optBoolean("enabled", false),
+                allowedSources = json.optJSONArray("allowedSources").strings(),
+                rules = rules,
+            ),
+            supported = supported,
+            active = PortForwardActiveStatus(
+                active = activeJson.optBoolean("active", false),
+                activeListeners = activeJson.optInt("activeListeners", 0),
+                boundEndpoints = endpoints,
+                ruleErrors = activeJson.optJSONArray("ruleErrors").strings(),
+                warnings = activeJson.optJSONArray("warnings").strings(),
+                lastError = activeJson.optionalString("lastError"),
+            ),
+            lastError = activeJson.optionalString("lastError"),
+        )
+    }
+
+    fun encodePortForwardingConfig(config: PortForwardConfig): JSONObject {
+        val rules = JSONArray()
+        for (rule in config.rules) {
+            val clean = rule.normalized()
+            val item = JSONObject()
+                .put("protocol", clean.protocol.key)
+                .put("listenPort", clean.listenPort)
+                .put("targetAddress", clean.targetAddress)
+                .put("targetPort", clean.targetPort)
+                .put("enabled", clean.enabled)
+            clean.listenPortEnd?.let { item.put("listenPortEnd", it) }
+            if (clean.label.isNotEmpty()) item.put("label", clean.label)
+            rules.put(item)
+        }
+        val out = JSONObject()
+            .put("enabled", config.enabled)
+            .put("rules", rules)
+        if (config.allowedSources.isNotEmpty()) {
+            out.put("allowedSources", JSONArray(config.allowedSources))
+        }
+        return out
     }
 
     fun mapSpeedSupport(token: String, reply: JSONObject): String {

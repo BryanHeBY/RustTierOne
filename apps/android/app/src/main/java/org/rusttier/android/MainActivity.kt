@@ -132,6 +132,7 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var showAdd by rememberSaveable { mutableStateOf(false) }
     var showPerAppProxy by rememberSaveable { mutableStateOf(false) }
+    var showPortForwarding by rememberSaveable { mutableStateOf(false) }
     var pendingConsent by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     val startVpn: (Set<String>) -> Unit = { ids ->
@@ -188,10 +189,14 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
     val goBack: () -> Unit = {
         if (inMoonDetails) moonNavigation = moonNavigation.parent() else returnToNetworks()
     }
-    BackHandler(enabled = canReturnToNetworks && !(tab == 3 && showPerAppProxy), onBack = goBack)
+    BackHandler(enabled = canReturnToNetworks && !(tab == 3 && (showPerAppProxy || showPortForwarding)), onBack = goBack)
 
     if (tab == 3 && showPerAppProxy) {
         PerAppProxyScreen(onBack = { showPerAppProxy = false })
+        return
+    }
+    if (tab == 3 && showPortForwarding) {
+        PortForwardingHostScreen(onBack = { showPortForwarding = false })
         return
     }
 
@@ -211,7 +216,10 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
                 }
                 AppTabs(tab, { next ->
                     if (next != 1) moonNavigation = MoonNavigation()
-                    if (next != 3) showPerAppProxy = false
+                    if (next != 3) {
+                        showPerAppProxy = false
+                        showPortForwarding = false
+                    }
                     tab = next
                 }, backLabel, goBack.takeIf { canReturnToNetworks })
             }
@@ -293,6 +301,7 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
                 changeAppearance,
                 openMoons = { tab = 1 },
                 openPerAppProxy = { showPerAppProxy = true },
+                openPortForwarding = { showPortForwarding = true },
                 modifier = Modifier.padding(inset),
             )
         }

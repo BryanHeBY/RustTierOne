@@ -14,6 +14,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.rusttier.android.perapp.PerAppPolicy
+import org.rusttier.android.ui.PortForwardConfig
+import org.rusttier.android.ui.PortForwardSummary
 
 internal data class DaemonLinkStatus(
     val connected: Boolean = false,
@@ -55,6 +57,11 @@ internal object DaemonController {
         PerAppRuntimeSummary(supported = false, liveAppliesImmediately = true),
     )
     val perAppSummary = perAppSummaryState.asStateFlow()
+
+    private val portForwardingSummaryState = MutableStateFlow(
+        PortForwardSummary(supported = false),
+    )
+    val portForwardingSummary = portForwardingSummaryState.asStateFlow()
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -166,8 +173,8 @@ internal object DaemonController {
                 } else null
 
                 val capsResp = UnixDaemonClient.request(cfg, "GET", "/capabilities")
-                val perAppSupported = capsResp.statusCode == 200 &&
-                    JSONObject(capsResp.body).optBoolean("perAppRouting", false)
+                val capsJson = if (capsResp.statusCode == 200) JSONObject(capsResp.body) else JSONObject()
+                val perAppSupported = capsJson.optBoolean("perAppRouting", false)
                 val perAppSummaryUpdate = if (perAppSupported) {
                     val perAppResp = UnixDaemonClient.request(cfg, "GET", "/config/per-app-routing")
                     if (perAppResp.statusCode == 200) {
@@ -177,6 +184,17 @@ internal object DaemonController {
                     }
                 } else {
                     PerAppRuntimeSummary(supported = false, liveAppliesImmediately = true)
+                }
+                val portForwardSupported = capsJson.optBoolean("portForwarding", false)
+                val portForwardSummaryUpdate = if (portForwardSupported) {
+                    val pfResp = UnixDaemonClient.request(cfg, "GET", "/config/port-forwarding")
+                    if (pfResp.statusCode == 200) {
+                        DaemonMappers.mapPortForwardingStatus(JSONObject(pfResp.body), supported = true)
+                    } else {
+                        PortForwardSummary(supported = false)
+                    }
+                } else {
+                    PortForwardSummary(supported = false)
                 }
 
                 val labels = store.loadLabels()
@@ -194,6 +212,7 @@ internal object DaemonController {
                     )
                     if (responderEnabled != null) responderState.value = responderEnabled
                     perAppSummaryState.value = perAppSummaryUpdate
+                    portForwardingSummaryState.value = portForwardSummaryUpdate
                     if (moonsJson != null) {
                         val (moons, choices) = DaemonMappers.mapManagedMoons(moonsJson)
                         MoonSettings.get(context).applyDaemonSnapshot(moons, choices)
@@ -501,6 +520,55 @@ internal object DaemonController {
                 }
                 val mapped = DaemonMappers.mapPerAppStatus(JSONObject(response.body), supported = true)
                 main.post { perAppSummaryState.value = mapped }
+                mapped
+            }
+        }
+    }
+
+    suspend fun loadPortForwardingSummary(context: Context): PortForwardSummary {
+        init(context)
+        val cfg = checkNotNull(prefs).load()
+        return withContext(Dispatchers.IO) {
+            val response = runCatching {
+                UnixDaemonClient.request(cfg, "GET", "/config/port-forwarding")
+            }.getOrNull()
+            val mapped = when {
+                response == null -> PortForwardSummary(
+                    supported = false,
+                    lastError = "Daemon unavailable",
+                )
+                response.statusCode == 200 ->
+                    DaemonMappers.mapPortForwardingStatus(JSONObject(response.body), supported = true)
+                response.statusCode == 404 || response.statusCode == 501 ->
+                    PortForwardSummary(supported = false)
+                else -> PortForwardSummary(
+                    supported = false,
+                    lastError = "HTTP ${response.statusCode}",
+                )
+            }
+            main.post { portForwardingSummaryState.value = mapped }
+            mapped
+        }
+    }
+
+    suspend fun savePortForwardingConfig(
+        context: Context,
+        config: PortForwardConfig,
+    ): Result<PortForwardSummary> {
+        init(context)
+        val cfg = checkNotNull(prefs).load()
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = DaemonMappers.encodePortForwardingConfig(config).toString()
+                val response = UnixDaemonClient.request(cfg, "PUT", "/config/port-forwarding", payload)
+                if (response.statusCode !in 200..299) {
+                    val detail = runCatching { JSONObject(response.body).optString("error") }
+                        .getOrNull()
+                        ?.takeIf(String::isNotBlank)
+                    error(detail ?: "HTTP ${response.statusCode}")
+                }
+                val mapped = DaemonMappers.mapPortForwardingStatus(JSONObject(response.body), supported = true)
+                main.post { portForwardingSummaryState.value = mapped }
                 mapped
             }
         }

@@ -1,4 +1,4 @@
-// Export and parse plain-text per-app package lists (compatible with meowz, v2rayNG, SagerNet).
+// Export and parse plain-text per-app package lists.
 package org.rusttier.android.perapp
 
 /** Parsed plain-text import: [selectionMode] is null when the text had no mode header. */

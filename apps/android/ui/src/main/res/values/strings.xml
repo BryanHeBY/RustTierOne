@@ -39,4 +39,59 @@
         <item quantity="one">Bypass %d app</item>
         <item quantity="other">Bypass %d apps</item>
     </plurals>
+    <string name="rusttier_pf_title">Port forwarding</string>
+    <string name="rusttier_pf_back">Back to settings</string>
+    <string name="rusttier_pf_enable">Enable port forwarding</string>
+    <string name="rusttier_pf_unsupported">Update the daemon to manage RT-interface port forwarding.</string>
+    <string name="rusttier_pf_summary_off">Disabled</string>
+    <plurals name="rusttier_pf_summary_off_rules">
+        <item quantity="one">Disabled · %d rule</item>
+        <item quantity="other">Disabled · %d rules</item>
+    </plurals>
+    <plurals name="rusttier_pf_summary_on">
+        <item quantity="one">%1$d rule · %2$d active listeners</item>
+        <item quantity="other">%1$d rules · %2$d active listeners</item>
+    </plurals>
+    <plurals name="rusttier_pf_active_listeners">
+        <item quantity="one">%d listener bound on RustTier interfaces</item>
+        <item quantity="other">%d listeners bound on RustTier interfaces</item>
+    </plurals>
+    <string name="rusttier_pf_state_active">Active</string>
+    <string name="rusttier_pf_state_waiting">Waiting</string>
+    <string name="rusttier_pf_state_off">Off</string>
+    <string name="rusttier_pf_state_unavailable">Unavailable</string>
+    <string name="rusttier_pf_scope_title">RustTier virtual interfaces only</string>
+    <string name="rusttier_pf_scope_body_open">Listeners bind only to active RustTier virtual addresses (not Wi-Fi, cellular, or public interfaces). Arbitrary TCP/UDP targets are allowed. Any peer on joined RustTier networks can reach mapped ports until you restrict allowed source CIDRs below.</string>
+    <string name="rusttier_pf_scope_body_restricted">Listeners bind only to active RustTier virtual addresses (not Wi-Fi, cellular, or public interfaces). Arbitrary TCP/UDP targets are allowed. Access is restricted to the configured source CIDRs.</string>
+    <string name="rusttier_pf_bound_endpoints">Bound virtual interfaces</string>
+    <string name="rusttier_pf_rules_header">Forwarding rules</string>
+    <string name="rusttier_pf_empty">No port-forwarding rules configured yet.</string>
+    <string name="rusttier_pf_add_rule">Add rule</string>
+    <string name="rusttier_pf_edit_rule">Edit rule</string>
+    <string name="rusttier_pf_delete_title">Delete forwarding rule?</string>
+    <string name="rusttier_pf_delete_confirm">Delete</string>
+    <string name="rusttier_pf_listen_port">Listen port or range</string>
+    <string name="rusttier_pf_target_address">Target IP address (IPv4/IPv6)</string>
+    <string name="rusttier_pf_target_port">Target start port</string>
+    <string name="rusttier_pf_rule_label">Label (optional)</string>
+    <string name="rusttier_pf_warn_non_loopback">Target is not loopback (127.0.0.1 / ::1). Traffic will be forwarded to that remote/LAN/bridge IP.</string>
+    <string name="rusttier_pf_warn_debug_port">This rule touches a common debug port (5037/5554/5555). Restrict allowed sources carefully.</string>
+    <string name="rusttier_pf_sources_header">Allowed source CIDRs</string>
+    <string name="rusttier_pf_sources_label">Source IPv4/IPv6 CIDRs</string>
+    <string name="rusttier_pf_sources_hint">Comma-separated CIDRs. Leave empty to allow any peer on joined RustTier networks.</string>
+    <string name="rusttier_pf_sources_clear">Clear</string>
+    <string name="rusttier_pf_sources_save">Apply sources</string>
+    <string name="rusttier_pf_save_failed">Could not save port forwarding</string>
+    <string name="rusttier_pf_err_listen_port">Enter a valid listen port (1–65535) or range (e.g. 31022-31024).</string>
+    <string name="rusttier_pf_err_listen_range">End port must be greater than or equal to start port.</string>
+    <string name="rusttier_pf_err_range_wide">A single rule supports at most 16 consecutive ports.</string>
+    <string name="rusttier_pf_err_target_addr">Enter a valid unicast IPv4 or IPv6 address (0.0.0.0, ::, multicast, broadcast, and fe80:: are rejected).</string>
+    <string name="rusttier_pf_err_target_port">Enter a valid target port (1–65535).</string>
+    <string name="rusttier_pf_err_target_overflow">Target port range exceeds 65535.</string>
+    <string name="rusttier_pf_err_label">Label must be at most 64 characters without control characters.</string>
+    <string name="rusttier_pf_err_too_many_rules">At most 32 forwarding rules are supported.</string>
+    <string name="rusttier_pf_err_too_many_ports">At most 128 total forwarded ports are supported.</string>
+    <string name="rusttier_pf_err_overlap">This rule overlaps an existing rule with the same protocol.</string>
+    <string name="rusttier_pf_err_source_cidr">Enter valid IPv4/IPv6 CIDR prefixes separated by commas.</string>
+    <string name="rusttier_pf_err_too_many_sources">At most 32 source CIDR prefixes are supported.</string>
 </resources>

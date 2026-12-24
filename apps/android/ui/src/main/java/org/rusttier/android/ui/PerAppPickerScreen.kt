@@ -50,6 +50,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -130,6 +131,7 @@ fun PerAppPickerScreen(
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     onExport: ((String) -> Unit)? = null,
     readClipboardText: (() -> String?)? = null,
+    containerColor: Color = RustTierTheme.colorScheme.background,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -143,6 +145,7 @@ fun PerAppPickerScreen(
 
     Scaffold(
         modifier = modifier,
+        containerColor = containerColor,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(

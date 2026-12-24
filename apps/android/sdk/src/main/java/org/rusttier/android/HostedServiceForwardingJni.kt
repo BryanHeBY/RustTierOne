@@ -30,7 +30,7 @@ internal object RustTierServiceForwardingNative {
     external fun readback(session: Long, handle: Long, consumeTerminal: Boolean): Int
 }
 
-/** Production SDK provider. No MeowZ call to a raw C scope or caller-supplied UID occurs here. */
+/** Production SDK provider. No host app call to a raw C scope or caller-supplied UID occurs here. */
 internal class HostedServiceForwardingJni(
     private val session: Long,
     private val peerAddress: (Long) -> Long?,

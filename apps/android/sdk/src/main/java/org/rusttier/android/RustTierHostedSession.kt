@@ -537,7 +537,7 @@ internal class RustTierHostedSession private constructor(
         )
     }
 
-    /** Bind only the transport actually observed on the installed MeowZ VPN. */
+    /** Bind only the transport actually observed on the installed host VPN. */
     internal fun acknowledgeTransport(offer: HostedRouteOffer, local: java.net.Inet4Address, width: Int): Boolean {
         HostedFinalWrite.requireOutside()
         if (!owns(offer)) return false

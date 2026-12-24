@@ -32,6 +32,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.StateFlow
 import org.rusttier.android.perapp.PerAppPolicy
+import org.rusttier.android.ui.PortForwardConfig
+import org.rusttier.android.ui.PortForwardSummary
 
 internal object AppBackend {
     val requiresVpnConsent: Boolean = false
@@ -63,6 +65,19 @@ internal object AppBackend {
         context: Context,
         policy: PerAppPolicy,
     ): Result<PerAppRuntimeSummary> = DaemonController.savePerAppPolicy(context, policy)
+
+    fun portForwardingSummaryFlow(context: Context): StateFlow<PortForwardSummary> {
+        DaemonController.init(context)
+        return DaemonController.portForwardingSummary
+    }
+
+    suspend fun loadPortForwardingSummary(context: Context): PortForwardSummary =
+        DaemonController.loadPortForwardingSummary(context)
+
+    suspend fun savePortForwardingConfig(
+        context: Context,
+        config: PortForwardConfig,
+    ): Result<PortForwardSummary> = DaemonController.savePortForwardingConfig(context, config)
 
     fun prepareConsent(context: Context, ids: Set<String>): Intent? = null
 

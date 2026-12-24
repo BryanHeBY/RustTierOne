@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.rusttier.android.ui.portForwardingSummary
 
 internal enum class Appearance(val label: Int) {
     System(R.string.theme_system),
@@ -69,6 +70,7 @@ internal fun SettingsScreen(
     changeAppearance: (Appearance) -> Unit,
     openMoons: () -> Unit,
     openPerAppProxy: () -> Unit,
+    openPortForwarding: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -76,6 +78,7 @@ internal fun SettingsScreen(
     val nameSettings by names.view.collectAsState()
     val speedResponder by AppBackend.responderFlow(context).collectAsState()
     val perAppSummary by AppBackend.perAppSummaryFlow(context).collectAsState()
+    val portForwardSummary by AppBackend.portForwardingSummaryFlow(context).collectAsState()
     var editName by rememberSaveable { mutableStateOf(false) }
     LazyColumn(
         modifier.fillMaxSize().padding(horizontal = 16.dp),
@@ -115,6 +118,34 @@ internal fun SettingsScreen(
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
                     )
+                }
+            }
+        }
+        if (BuildConfig.RUSTTIER_KSU_DAEMON) {
+            item {
+                Card(onClick = openPortForwarding, modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                stringResource(org.rusttier.android.ui.R.string.rusttier_pf_title),
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Text(
+                                portForwardingSummary(portForwardSummary),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            stringResource(org.rusttier.android.ui.R.string.rusttier_perapp_open),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
             }
         }

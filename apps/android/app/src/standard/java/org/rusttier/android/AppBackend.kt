@@ -12,6 +12,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.rusttier.android.perapp.AtomicPerAppStore
 import org.rusttier.android.perapp.PerAppPolicy
+import org.rusttier.android.ui.PortForwardConfig
+import org.rusttier.android.ui.PortForwardSummary
 
 internal object AppBackend {
     val requiresVpnConsent: Boolean = true
@@ -21,6 +23,7 @@ internal object AppBackend {
     private var responderState: MutableStateFlow<Boolean>? = null
     private var perAppStore: AtomicPerAppStore? = null
     private var perAppSummaryState: MutableStateFlow<PerAppRuntimeSummary>? = null
+    private val portForwardingState = MutableStateFlow(PortForwardSummary(supported = false))
 
     private fun ensureInitialized(context: Context) {
         val app = context.applicationContext
@@ -93,6 +96,18 @@ internal object AppBackend {
             }
         }
     }
+
+    fun portForwardingSummaryFlow(context: Context): StateFlow<PortForwardSummary> =
+        portForwardingState.asStateFlow()
+
+    suspend fun loadPortForwardingSummary(context: Context): PortForwardSummary =
+        portForwardingState.value
+
+    suspend fun savePortForwardingConfig(
+        context: Context,
+        config: PortForwardConfig,
+    ): Result<PortForwardSummary> =
+        Result.failure(UnsupportedOperationException("RT-interface port forwarding requires the KSU daemon"))
 
     fun profilesFlow(context: Context): StateFlow<List<Profile>> {
         ensureInitialized(context)
