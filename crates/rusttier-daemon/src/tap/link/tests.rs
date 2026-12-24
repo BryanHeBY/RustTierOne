@@ -32,6 +32,86 @@ fn multicast_inputs_match_linux_port_semantics() {
     );
 }
 
+#[test]
+fn mac_reconciliation_falls_back_to_link_bounce_on_ebusy() {
+    use std::cell::{Cell, RefCell};
+
+    let expected = [2, 0, 1, 2, 3, 4];
+    let current = Cell::new([2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+    let events = RefCell::new(Vec::new());
+    let mut first_write = true;
+    let outcome = reconcile_mac_with(
+        expected,
+        || Ok(current.get()),
+        |mac| {
+            if first_write {
+                first_write = false;
+                events.borrow_mut().push("write-busy");
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
+            }
+            events.borrow_mut().push("write-ok");
+            current.set(mac);
+            Ok(())
+        },
+        |up| {
+            events.borrow_mut().push(if up { "up" } else { "down" });
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome, MacSync::Restored);
+    assert_eq!(*events.borrow(), ["write-busy", "down", "write-ok", "up"]);
+
+    let failed_events = RefCell::new(Vec::new());
+    let mut bounce_write = false;
+    let error = reconcile_mac_with(
+        expected,
+        || Ok([2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]),
+        |_| {
+            if !bounce_write {
+                bounce_write = true;
+                failed_events.borrow_mut().push("write-busy");
+                Err(io::Error::from_raw_os_error(libc::EBUSY))
+            } else {
+                failed_events.borrow_mut().push("write-fail");
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            }
+        },
+        |up| {
+            failed_events
+                .borrow_mut()
+                .push(if up { "up" } else { "down" });
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+    assert_eq!(
+        *failed_events.borrow(),
+        ["write-busy", "down", "write-fail", "up"]
+    );
+}
+
+#[test]
+fn mac_reconciliation_tolerates_transient_race_until_streak_limit() {
+    let mut streak = 0;
+    for _ in 1..MAX_CONSECUTIVE_MAC_DRIFT {
+        assert!(!track_mac_drift(&mut streak, MacSync::DriftPersisted).unwrap());
+    }
+    assert!(track_mac_drift(&mut streak, MacSync::Restored).unwrap());
+    assert_eq!(streak, 0);
+
+    assert!(!track_mac_drift(&mut streak, MacSync::DriftPersisted).unwrap());
+    assert!(!track_mac_drift(&mut streak, MacSync::Unchanged).unwrap());
+    assert_eq!(streak, 0);
+
+    for _ in 1..MAX_CONSECUTIVE_MAC_DRIFT {
+        assert!(!track_mac_drift(&mut streak, MacSync::DriftPersisted).unwrap());
+    }
+    let error = track_mac_drift(&mut streak, MacSync::DriftPersisted).unwrap_err();
+    assert!(error.to_string().contains("repeated reconciliation"));
+}
+
 fn prefix(ip: &str, prefix_len: u8) -> AddressPrefix {
     AddressPrefix {
         address: ip.parse().unwrap(),
@@ -103,10 +183,11 @@ async fn kernel_managed_mac_recovers_from_external_drift_without_new_config() {
         "02:aa:bb:cc:dd:ee",
     ]);
     assert_ne!(tap.device.mac_address().unwrap(), config.mac);
-    tap.reconcile_link().await.unwrap();
+    assert!(tap.reconcile_link().await.unwrap());
     assert_eq!(tap.device.mac_address().unwrap(), config.mac);
     assert_eq!(tap.device.if_index().unwrap(), index);
     assert_eq!(tap.device.addresses().unwrap(), addresses);
+    assert!(!tap.reconcile_link().await.unwrap());
 
     ip(&[
         "link",

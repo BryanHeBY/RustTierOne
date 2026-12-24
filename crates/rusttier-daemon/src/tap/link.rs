@@ -32,12 +32,72 @@ impl Drop for TapInterface {
     }
 }
 
+const MAX_CONSECUTIVE_MAC_DRIFT: u8 = 5;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MacSync {
+    Unchanged,
+    Restored,
+    DriftPersisted,
+}
+
+fn reconcile_mac_with(
+    expected_mac: [u8; 6],
+    mut read_mac: impl FnMut() -> io::Result<[u8; 6]>,
+    mut write_mac: impl FnMut([u8; 6]) -> io::Result<()>,
+    mut set_enabled: impl FnMut(bool) -> io::Result<()>,
+) -> io::Result<MacSync> {
+    if read_mac()? == expected_mac {
+        return Ok(MacSync::Unchanged);
+    }
+    match write_mac(expected_mac) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
+            set_enabled(false)?;
+            let set_result = write_mac(expected_mac);
+            let up_result = set_enabled(true);
+            set_result?;
+            up_result?;
+        }
+        Err(error) => return Err(error),
+    }
+    if read_mac()? == expected_mac {
+        Ok(MacSync::Restored)
+    } else {
+        Ok(MacSync::DriftPersisted)
+    }
+}
+
+fn track_mac_drift(streak: &mut u8, outcome: MacSync) -> io::Result<bool> {
+    match outcome {
+        MacSync::Unchanged => {
+            *streak = 0;
+            Ok(false)
+        }
+        MacSync::Restored => {
+            *streak = 0;
+            Ok(true)
+        }
+        MacSync::DriftPersisted => {
+            *streak = streak.saturating_add(1);
+            if *streak >= MAX_CONSECUTIVE_MAC_DRIFT {
+                Err(io::Error::other(
+                    "TAP MAC did not match after repeated reconciliation",
+                ))
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
 pub(super) struct Tap {
     #[cfg(feature = "linux-split-dns")]
     pub(super) dns: LinkDns,
     pub(super) device: Arc<AsyncDevice>,
     pub(super) name: String,
     expected_mac: [u8; 6],
+    mac_drift_streak: u8,
     pub(super) mtu: u16,
     addresses: ManagedAddresses,
     routes: Option<ManagedRoutes>,
@@ -83,6 +143,7 @@ impl Tap {
             device: Arc::new(device),
             name,
             expected_mac: config.mac,
+            mac_drift_streak: 0,
             mtu,
             addresses: ManagedAddresses::default(),
             routes: Some(routes),
@@ -105,7 +166,7 @@ impl Tap {
             self.device.set_mtu(mtu)?;
             self.mtu = mtu;
         }
-        self.reconcile_mac(config.mac)?;
+        self.sync_mac(config.mac)?;
         self.expected_mac = config.mac;
         self.addresses.set_desired(
             config
@@ -123,31 +184,41 @@ impl Tap {
         Ok(())
     }
 
-    fn reconcile_mac(&self, expected_mac: [u8; 6]) -> io::Result<bool> {
+    fn sync_mac(&mut self, expected_mac: [u8; 6]) -> io::Result<bool> {
         // The controller's MAC identifies this node on the virtual network.
         // Linux link managers can rewrite the host TAP after it was opened.
         // Read the kernel value, not the last configuration received.
-        if self.device.mac_address()? == expected_mac {
-            return Ok(false);
+        let outcome = reconcile_mac_with(
+            expected_mac,
+            || self.device.mac_address(),
+            |mac| self.device.set_mac_address(mac),
+            |up| self.device.enabled(up),
+        )?;
+        let restored = track_mac_drift(&mut self.mac_drift_streak, outcome)?;
+        if outcome == MacSync::DriftPersisted {
+            eprintln!(
+                "rusttier-one TAP {} MAC drifted during reconciliation; retrying",
+                self.name
+            );
         }
-        self.device.set_mac_address(expected_mac)?;
-        if self.device.mac_address()? != expected_mac {
-            return Err(io::Error::other(
-                "TAP MAC did not match after reconciliation",
-            ));
+        if restored {
+            self.interface.states.invalidate_address_snapshot();
+            self.interface.states.route_snapshots.invalidate();
         }
-        Ok(true)
+        Ok(restored)
     }
 
     pub(super) async fn reconcile_link(&mut self) -> io::Result<bool> {
-        if self.reconcile_mac(self.expected_mac)? {
+        let mac_restored = self.sync_mac(self.expected_mac)?;
+        if mac_restored {
             eprintln!("rusttier-one restored the managed MAC for {}", self.name);
         }
         let actual = self
             .interface
             .states
             .observed_addresses(self.interface.index, &self.name)?;
-        self.reconcile_observed(actual).await
+        let addresses_changed = self.reconcile_observed(actual).await?;
+        Ok(mac_restored || addresses_changed)
     }
 
     async fn reconcile_observed(&mut self, actual: Vec<IpNet>) -> io::Result<bool> {
