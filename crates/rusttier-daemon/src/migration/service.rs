@@ -119,9 +119,11 @@ mod readiness {
             let timeout = match last_reason {
                 None if remaining.is_zero() => attempt_timeout,
                 Some(reason) if remaining.is_zero() => {
-                    return Err(
-                        stage_error("wait for the destination management interface", reason).into(),
-                    );
+                    return Err(stage_error(
+                        "wait for the destination management interface",
+                        reason,
+                    )
+                    .into());
                 }
                 _ => attempt_timeout.min(remaining),
             };

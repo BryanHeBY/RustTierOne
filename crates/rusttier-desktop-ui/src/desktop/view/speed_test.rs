@@ -304,28 +304,30 @@ impl DesktopView {
                         cx,
                     ))
                     .child(div().text_sm().child(
-                        test_message(view, status, busy, trace.phase, report).unwrap_or_else(|| {
-                            if active {
-                                match trace.phase {
-                                    None => view.local("Connecting…", "正在连接…"),
-                                    Some(PeerSpeedTestPhase::Latency) => view.local(
-                                        "Measuring latency and jitter…",
-                                        "正在测量延迟和抖动…",
-                                    ),
-                                    Some(PeerSpeedTestPhase::Download) => {
-                                        view.local("Measuring download…", "正在测量下载…")
+                        test_message(view, status, busy, trace.phase, report).unwrap_or_else(
+                            || {
+                                if active {
+                                    match trace.phase {
+                                        None => view.local("Connecting…", "正在连接…"),
+                                        Some(PeerSpeedTestPhase::Latency) => view.local(
+                                            "Measuring latency and jitter…",
+                                            "正在测量延迟和抖动…",
+                                        ),
+                                        Some(PeerSpeedTestPhase::Download) => {
+                                            view.local("Measuring download…", "正在测量下载…")
+                                        }
+                                        Some(PeerSpeedTestPhase::Upload) => {
+                                            view.local("Measuring upload…", "正在测量上传…")
+                                        }
                                     }
-                                    Some(PeerSpeedTestPhase::Upload) => {
-                                        view.local("Measuring upload…", "正在测量上传…")
-                                    }
+                                } else if completed_report.is_some() {
+                                    view.local("Measurement complete", "测速完成")
+                                } else {
+                                    view.local("Ready to measure", "准备测速")
                                 }
-                            } else if completed_report.is_some() {
-                                view.local("Measurement complete", "测速完成")
-                            } else {
-                                view.local("Ready to measure", "准备测速")
-                            }
-                            .to_owned()
-                        }),
+                                .to_owned()
+                            },
+                        ),
                     ))
                     .when_some(trace.loaded_latency_ms, |dialog, ms| {
                         dialog.child(div().text_xs().text_color(theme.muted_foreground).child(
@@ -700,7 +702,8 @@ fn status_message(
         None | Some(PeerSpeedTestState::Complete(Ok(Reply::Complete { .. }))) => return None,
         Some(PeerSpeedTestState::Running) => return None,
         Some(PeerSpeedTestState::Complete(Err(error)))
-            if error.contains("the local service does not support client-controlled measurement") =>
+            if error
+                .contains("the local service does not support client-controlled measurement") =>
         {
             local(
                 "Update the local RustTierOne service to use this speed test.",
@@ -728,9 +731,7 @@ fn status_message(
                 _ => local("The measurement timed out.", "测速超时。"),
             },
             Reply::Cancelled => local("The measurement was cancelled.", "测速已取消。"),
-            Reply::InvalidOptions => {
-                local("The measurement limits are invalid.", "测速限制无效。")
-            }
+            Reply::InvalidOptions => local("The measurement limits are invalid.", "测速限制无效。"),
             Reply::Complete { .. } => return None,
         },
     };
