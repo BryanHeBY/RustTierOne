@@ -6194,9 +6194,21 @@ def test(directory, args, cleanup, nodes):
         (rust.home / "local.conf").write_text(json.dumps({"settings": {
             "multicoreEnabled": True, "concurrency": "2", "cpuPinningEnabled": True,
         }}), encoding="utf-8")
+    if args.underlay_reconnect:
+        # Exercise zero-interface startup before hot-plugging the physical underlay.
+        run(*rust.prefix, "ip", "link", "del", "node-rust")
     rust.start(cleanup, args.rusttier_one, cpus=cpus)
     info = {node: until(f"{node.home.name} management API", lambda: node.request("info"))
             for node in nodes}
+    if args.underlay_reconnect:
+        if info[rust]["config"]["settings"]["listeningOn"]:
+            raise RuntimeError(
+                f"expected zero listening endpoints on zero-interface startup: {info[rust]['config']['settings']['listeningOn']!r}"
+            )
+        rust_namespace.attach("underlay", rust_address)
+        until("underlay endpoint after hot-plugging initial interface",
+              lambda: rust.request("info")["config"]["settings"]["listeningOn"], seconds=5)
+        print("Zero-interface startup recovered cleanly when the initial interface appeared", flush=True)
     if any(status["version"] != UPSTREAM_VERSION for status in info.values()):
         raise RuntimeError(f"all protocol cores must report {UPSTREAM_VERSION}")
     if info[root]["address"] != moon_id:

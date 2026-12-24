@@ -1,7 +1,7 @@
 //! Manage the standalone node's UDP underlay, TCP fallback, and published transport state.
 
 mod datagram;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod interfaces;
 #[cfg(any(windows, target_os = "macos"))]
 #[path = "wire/poll_interfaces.rs"]
@@ -10,6 +10,8 @@ mod nat;
 mod ports;
 mod relay;
 mod status;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod topology;
 mod underlay;
 
 use std::collections::{BTreeSet, HashMap};
@@ -19,9 +21,8 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
+#[cfg(any(target_os = "macos", windows))]
 use route_manager::AsyncRouteManager;
-#[cfg(target_os = "linux")]
-use route_manager::RouteKind;
 use rusttier::{NodeHandle, NodeId};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -40,10 +41,26 @@ pub use underlay::{PeerPaths, UnderlayPolicy};
 
 const INCOMING_CAPACITY: usize = 256;
 const INTERFACE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const ROUTE_DEBOUNCE: Duration = Duration::from_millis(150);
 const RESUME_DELAY: Duration = Duration::from_secs(10);
 
+pub(super) fn is_transient_interface_error(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::AddrNotAvailable {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EADDRNOTAVAIL | libc::ENODEV | libc::ENETDOWN | libc::ENETUNREACH | libc::ENXIO)
+    ) {
+        return true;
+    }
+    false
+}
+
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-struct Binding {
+pub(crate) struct Binding {
     index: u32,
     name: String,
     address: IpAddr,
@@ -56,9 +73,26 @@ pub(crate) struct MoonTcpBinding(Option<Binding>);
 
 #[cfg(feature = "moon-endpoints")]
 impl MoonTcpBinding {
-    pub(crate) fn allowed(&self, underlay: &Underlay, remote: SocketAddr) -> bool {
-        underlay.allows_peer(None, remote.ip())
-            && underlay.policy().allows_relay(remote, self.0.as_ref())
+    pub(crate) fn is_usable(
+        &self,
+        underlay: &Underlay,
+        remote: SocketAddr,
+        current_bindings: Option<&BTreeSet<Binding>>,
+    ) -> bool {
+        if !underlay.allows_peer(None, remote.ip())
+            || !underlay.policy().allows_relay(remote, self.0.as_ref())
+        {
+            return false;
+        }
+        if let Some(binding) = &self.0 {
+            if current_bindings.is_some_and(|bindings| !bindings.contains(binding)) {
+                return false;
+            }
+            if !underlay.allows_active_tcp_binding(binding, remote) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -82,6 +116,8 @@ pub struct Interfaces {
     underlay: Underlay,
     relay: SharedRelay,
     monitor: Option<interfaces::Monitor>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    route_monitor: Option<interfaces::RouteMonitor>,
     options: TransportOptions,
     requested: watch::Receiver<TransportOptions>,
     published: watch::Sender<PublishedTransport>,
@@ -124,15 +160,21 @@ impl Interfaces {
                     eprintln!("rusttier-one could not monitor underlay changes: {error}")
                 })
                 .ok(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            route_monitor: interfaces::RouteMonitor::new()
+                .inspect_err(|error| {
+                    eprintln!("rusttier-one could not monitor routing changes: {error}")
+                })
+                .ok(),
             options,
             requested,
             published,
             traffic: traffic.clone(),
         };
         match interfaces.refresh(ports, options.relay.forced, false) {
-            // A configured address can arrive after startup, for example when
-            // DHCP or IPv6 duplicate address detection is still in progress.
-            Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => {}
+            // A configured address can arrive after startup (DHCP/DAD) or an
+            // interface can vanish mid-bind on mobile networks.
+            Err(error) if is_transient_interface_error(&error) => {}
             result => result?,
         }
         interfaces
@@ -172,11 +214,25 @@ impl Interfaces {
         let mut advertised_sockets = self.socket_ids(None);
         let mut previous_relay = None;
         let mut last_error = None;
+        #[cfg(any(target_os = "macos", windows))]
         let mut routes = None;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let mut route_refresh_at: Option<Instant> = None;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let mut topology_changed_once = {
+            let changed = self.refresh_topology().await;
+            if changed {
+                let _ = self.apply_requested();
+            }
+            changed
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let mut topology_changed_once = false;
         let mut mapping_expiry = None;
         let (mapper, mut mapping) = nat::Mapper::new(identity, mapping_journal);
         loop {
-            let mut policy_changed = false;
+            let mut policy_changed = std::mem::take(&mut topology_changed_once);
+            let mut refresh_topology_now = false;
             let change = tokio::select! {
                 _ = &mut stop => break,
                 result = mapping.changed() => { if result.is_err() { break; } None },
@@ -186,7 +242,10 @@ impl Interfaces {
                         None => pending().await,
                     }
                 } => None,
-                _ = poll.tick() => Some((interfaces::Changes::default(), true)),
+                _ = poll.tick() => {
+                    refresh_topology_now = true;
+                    Some((interfaces::Changes::default(), true))
+                },
                 Ok(()) = policy.changed() => {
                     policy_changed = true;
                     Some((interfaces::Changes::default(), false))
@@ -198,6 +257,10 @@ impl Interfaces {
                         None => pending().await,
                     }
                 } => {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if route_refresh_at.is_none() {
+                        route_refresh_at = Some(Instant::now() + ROUTE_DEBOUNCE);
+                    }
                     match event {
                         Ok(changes) => Some((changes, false)),
                         Err(error) => {
@@ -207,10 +270,78 @@ impl Interfaces {
                         }
                     }
                 }
+                event = async {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    {
+                        match self.route_monitor.as_mut() {
+                            Some(monitor) => monitor.changed().await,
+                            None => pending().await,
+                        }
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    {
+                        pending::<io::Result<()>>().await
+                    }
+                } => {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    match event {
+                        Ok(()) => {
+                            if route_refresh_at.is_none() {
+                                route_refresh_at = Some(Instant::now() + ROUTE_DEBOUNCE);
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("rusttier-one route monitor stopped: {error}");
+                            self.route_monitor = None;
+                        }
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    let _ = event;
+                    None
+                }
+                _ = async {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    {
+                        match route_refresh_at {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => pending().await,
+                        }
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    {
+                        pending::<()>().await
+                    }
+                } => {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    {
+                        route_refresh_at = None;
+                        refresh_topology_now = true;
+                    }
+                    None
+                }
             };
-            if let Some((change, periodic)) = change {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let topology_updated = if refresh_topology_now {
+                route_refresh_at = None;
+                self.refresh_topology().await
+            } else {
+                false
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let topology_updated = {
+                let _ = refresh_topology_now;
+                false
+            };
+            if topology_updated {
+                policy_changed = true;
+            }
+            let effective_change = change
+                .or_else(|| topology_updated.then_some((interfaces::Changes::default(), false)));
+            if let Some((change, periodic)) = effective_change {
                 self.invalidate(&change).await;
-                self.underlay.interfaces_changed();
+                if !topology_updated {
+                    self.underlay.interfaces_changed();
+                }
                 let was_automatic = self.options.automatic_secondary();
                 let mut result = self.apply_requested();
                 let automatic = self.options.automatic_secondary();
@@ -243,11 +374,16 @@ impl Interfaces {
                     last_error = error;
                 }
                 if self.ports.mapped.is_some() && !self.options.relay.forced {
-                    if routes.is_none() {
-                        routes = AsyncRouteManager::new().ok();
-                    }
-                    if let Some(routes) = &mut routes {
-                        mapper.set_target(self.mapping_target(routes).await);
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    mapper.set_target(self.mapping_target().await);
+                    #[cfg(any(target_os = "macos", windows))]
+                    {
+                        if routes.is_none() {
+                            routes = AsyncRouteManager::new().ok();
+                        }
+                        if let Some(routes) = &mut routes {
+                            mapper.set_target(self.mapping_target(routes).await);
+                        }
                     }
                 } else {
                     mapper.set_target(None);
@@ -345,6 +481,107 @@ impl Interfaces {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn refresh_topology(&self) -> bool {
+        let ignored_tables = self.underlay.ignored_route_tables();
+        let ignored_ifaces = self.underlay.ignored_route_ifaces();
+        match topology::read_routing_topology(&ignored_tables, &ignored_ifaces).await {
+            Ok(next) => self.underlay.update_topology(next),
+            Err(error) => {
+                eprintln!("rusttier-one could not inspect routing tables: {error}");
+                false
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn mapping_target(&self) -> Option<nat::Target> {
+        use netlink_packet_route::AddressFamily;
+        use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteType};
+
+        let port = self.ports.mapped?;
+        let routes = rusttier_linux::netlink::dump_routes().await.ok()?;
+        let bindings = self.bindings.read().unwrap();
+        routes
+            .iter()
+            .filter_map(|route| {
+                if route.header.address_family != AddressFamily::Inet
+                    || route.header.destination_prefix_length != 0
+                    || route.header.kind != RouteType::Unicast
+                {
+                    return None;
+                }
+                let table = route
+                    .attributes
+                    .iter()
+                    .find_map(|attr| match attr {
+                        RouteAttribute::Table(table) => Some(*table),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| u32::from(route.header.table));
+                if table != u32::from(libc::RT_TABLE_MAIN) {
+                    return None;
+                }
+                let gateway = route.attributes.iter().find_map(|attr| match attr {
+                    RouteAttribute::Gateway(RouteAddress::Inet(ip)) => Some(*ip),
+                    _ => None,
+                })?;
+                if !self.underlay.policy().allows_address(gateway.into()) {
+                    return None;
+                }
+                let index = route.attributes.iter().find_map(|attr| match attr {
+                    RouteAttribute::Oif(index) => Some(*index),
+                    _ => None,
+                })?;
+                let preferred = route.attributes.iter().find_map(|attr| match attr {
+                    RouteAttribute::PrefSource(RouteAddress::Inet(ip)) => Some(IpAddr::V4(*ip)),
+                    _ => None,
+                });
+                let (site, socket_id) = bindings
+                    .entries()
+                    .iter()
+                    .filter_map(|(binding, socket)| {
+                        let site = &binding.site;
+                        if binding.port == port && site.index == index && site.address.is_ipv4() {
+                            Some((site, socket.id))
+                        } else {
+                            None
+                        }
+                    })
+                    .max_by_key(|(site, _)| {
+                        let IpAddr::V4(address) = site.address else {
+                            unreachable!()
+                        };
+                        let matching_bits =
+                            (u32::from(address) ^ u32::from(gateway)).leading_zeros();
+                        (Some(site.address) == preferred, matching_bits, address)
+                    })?;
+                let IpAddr::V4(local) = site.address else {
+                    unreachable!()
+                };
+                let priority = route
+                    .attributes
+                    .iter()
+                    .find_map(|attr| match attr {
+                        RouteAttribute::Priority(metric) => Some(*metric),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                Some((
+                    (priority, index, gateway),
+                    nat::Target {
+                        gateway,
+                        local: SocketAddrV4::new(local, port),
+                        device: site.name.clone(),
+                        socket_id,
+                    },
+                ))
+            })
+            .min_by_key(|(priority, _)| *priority)
+            .map(|(_, target)| target)
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
     async fn mapping_target(&self, routes: &mut AsyncRouteManager) -> Option<nat::Target> {
         let port = self.ports.mapped?;
         let routes = routes.list().await.ok()?;
@@ -355,10 +592,6 @@ impl Interfaces {
                 if route.prefix() != 0 {
                     return None;
                 }
-                #[cfg(target_os = "linux")]
-                if route.table() != libc::RT_TABLE_MAIN || route.kind() != RouteKind::Unicast {
-                    return None;
-                }
                 let IpAddr::V4(gateway) = route.gateway()? else {
                     return None;
                 };
@@ -366,10 +599,7 @@ impl Interfaces {
                     return None;
                 }
                 let index = route.if_index()?;
-                #[cfg(target_os = "linux")]
-                let preferred = route.pref_source();
-                #[cfg(not(target_os = "linux"))]
-                let preferred = None;
+                let preferred: Option<IpAddr> = None;
                 let (site, socket_id) = bindings
                     .entries()
                     .iter()
@@ -401,9 +631,6 @@ impl Interfaces {
                     nat::Target {
                         gateway,
                         local: SocketAddrV4::new(local, port),
-                        #[cfg(target_os = "linux")]
-                        device: site.name.clone(),
-                        #[cfg(not(target_os = "linux"))]
                         index,
                         socket_id,
                     },
@@ -484,6 +711,7 @@ impl Interfaces {
                     Ok(socket) => {
                         staged.insert(binding, socket);
                     }
+                    Err(error) if !strict && is_transient_interface_error(&error) => {}
                     Err(error) => {
                         failures.insert(
                             binding.port,
@@ -540,5 +768,192 @@ impl Interfaces {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tap::TapStates;
+
+    #[test]
+    fn classifies_transient_interface_errors() {
+        assert!(is_transient_interface_error(
+            &io::ErrorKind::AddrNotAvailable.into()
+        ));
+        assert!(!is_transient_interface_error(
+            &io::ErrorKind::AddrInUse.into()
+        ));
+        assert!(!is_transient_interface_error(
+            &io::ErrorKind::PermissionDenied.into()
+        ));
+        #[cfg(unix)]
+        {
+            for raw in [
+                libc::EADDRNOTAVAIL,
+                libc::ENODEV,
+                libc::ENETDOWN,
+                libc::ENETUNREACH,
+                libc::ENXIO,
+            ] {
+                let error = io::Error::from_raw_os_error(raw);
+                assert!(is_transient_interface_error(&error), "raw={raw}");
+            }
+            for raw in [libc::EADDRINUSE, libc::EACCES, libc::EPERM, libc::EINVAL] {
+                let error = io::Error::from_raw_os_error(raw);
+                assert!(!is_transient_interface_error(&error), "raw={raw}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn binds_cleanly_with_zero_eligible_interfaces() {
+        let policy = UnderlayPolicy::new(
+            vec!["198.51.100.254".parse().unwrap()],
+            Vec::new(),
+            Vec::new(),
+            Default::default(),
+        );
+        let underlay = Underlay::new(policy, TapStates::default());
+        let (interfaces, _transport, status) = Interfaces::bind(
+            underlay,
+            0,
+            TransportOptions {
+                ports: PortOptions {
+                    secondary: None,
+                    mapped: None,
+                },
+                relay: RelaySettings {
+                    allowed: false,
+                    ..RelaySettings::default()
+                },
+                bonding_enabled: false,
+            },
+        )
+        .unwrap();
+        assert!(interfaces.endpoints().is_empty());
+        assert!(
+            status.config()["listeningOn"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(feature = "moon-endpoints")]
+    #[test]
+    fn moon_tcp_binding_rejects_vanished_and_superseded_bindings() {
+        let underlay = Underlay::new(UnderlayPolicy::default(), TapStates::default());
+        let wifi = Binding {
+            index: 10,
+            name: "wlan0".into(),
+            address: "198.51.100.2".parse().unwrap(),
+        };
+        let tcp = MoonTcpBinding(Some(wifi.clone()));
+        let remote: SocketAddr = "203.0.113.10:18443".parse().unwrap();
+
+        assert!(tcp.is_usable(&underlay, remote, Some(&BTreeSet::from([wifi.clone()]))));
+        assert!(!tcp.is_usable(&underlay, remote, Some(&BTreeSet::new())));
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use netlink_packet_route::AddressFamily;
+            use netlink_packet_route::route::{RouteAttribute, RouteMessage, RouteType};
+            use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
+
+            let mut route = RouteMessage::default();
+            route.header.address_family = AddressFamily::Inet;
+            route.header.kind = RouteType::Unicast;
+            route.header.destination_prefix_length = 0;
+            route.attributes.push(RouteAttribute::Table(1008));
+            route.attributes.push(RouteAttribute::Oif(12));
+            let mut rule = RuleMessage::default();
+            rule.header.family = AddressFamily::Inet;
+            rule.header.action = RuleAction::ToTable;
+            rule.attributes.push(RuleAttribute::Priority(22000));
+            rule.attributes.push(RuleAttribute::Table(1008));
+            let cell =
+                topology::analyze_routing(&[route], &[rule], &BTreeSet::new(), &BTreeSet::new());
+            assert!(underlay.update_topology(cell));
+            assert_eq!(
+                tcp.is_usable(&underlay, remote, Some(&BTreeSet::from([wifi]))),
+                !crate::config::mobile_underlay_enabled()
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    #[ignore = "requires CAP_NET_ADMIN in an isolated loopback namespace"]
+    async fn kernel_route_monitor_observes_policy_rule_default_switch() {
+        use netlink_packet_route::AddressFamily;
+        use netlink_packet_route::RouteNetlinkMessage;
+        use netlink_packet_route::route::{RouteAttribute, RouteMessage, RouteScope, RouteType};
+        use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
+        use rusttier_linux::netlink;
+
+        let mut monitor = interfaces::RouteMonitor::new().unwrap();
+        let lo = rusttier_linux::link::if_index("lo").unwrap();
+        let add_default = |table: u8| {
+            let mut msg = RouteMessage::default();
+            msg.header.address_family = AddressFamily::Inet;
+            msg.header.kind = RouteType::Unicast;
+            msg.header.scope = RouteScope::Link;
+            msg.header.table = table;
+            msg.header.destination_prefix_length = 0;
+            msg.attributes.push(RouteAttribute::Oif(lo));
+            msg
+        };
+        let rule_msg = |table: u8, priority: u32| {
+            let mut msg = RuleMessage::default();
+            msg.header.family = AddressFamily::Inet;
+            msg.header.action = RuleAction::ToTable;
+            msg.header.table = table;
+            msg.attributes.push(RuleAttribute::Priority(priority));
+            msg
+        };
+
+        netlink::change(RouteNetlinkMessage::NewRoute(add_default(201)), true)
+            .await
+            .unwrap();
+        netlink::change(RouteNetlinkMessage::NewRoute(add_default(202)), true)
+            .await
+            .unwrap();
+        netlink::change(RouteNetlinkMessage::NewRoute(add_default(250)), true)
+            .await
+            .unwrap();
+        netlink::change(RouteNetlinkMessage::NewRule(rule_msg(250, 9500)), true)
+            .await
+            .unwrap();
+        netlink::change(RouteNetlinkMessage::NewRule(rule_msg(201, 22000)), true)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), monitor.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let ignored = BTreeSet::from([250]);
+        let topo = topology::read_routing_topology(&ignored, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert!(topo.has_policy_default_table());
+        assert!(topo.is_preferred(topology::AddressFamilyKey::Ipv4, lo));
+
+        netlink::change(RouteNetlinkMessage::DelRule(rule_msg(201, 22000)), false)
+            .await
+            .unwrap();
+        netlink::change(RouteNetlinkMessage::NewRule(rule_msg(202, 22000)), true)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), monitor.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let switched = topology::read_routing_topology(&ignored, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert!(switched.has_policy_default_table());
+        assert!(switched.is_preferred(topology::AddressFamilyKey::Ipv4, lo));
     }
 }

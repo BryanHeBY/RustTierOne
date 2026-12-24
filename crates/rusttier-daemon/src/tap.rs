@@ -72,6 +72,14 @@ impl TapStates {
             .any(|prefix| prefix.contains(&address))
     }
 
+    pub fn interface_indices(&self) -> std::collections::BTreeSet<u32> {
+        self.interfaces.read().unwrap().keys().copied().collect()
+    }
+
+    pub fn route_table(&self) -> crate::routes::ManagedTable {
+        self.route_table
+    }
+
     fn observed_addresses(&self, index: u32, name: &str) -> io::Result<Vec<IpNet>> {
         let mut cached = self.address_snapshot.lock().unwrap();
         if cached

@@ -22,6 +22,7 @@ use crate::wire::{MoonTcpBinding, Underlay, connect_moon_tcp};
 
 const DNS_REFRESH: Duration = Duration::from_secs(15);
 const DNS_STALE: Duration = Duration::from_secs(60);
+const DNS_SWITCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const RETRY: Duration = Duration::from_secs(5);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
 const STAGGER: Duration = Duration::from_millis(250);
@@ -136,6 +137,7 @@ impl Config {
         self
     }
 
+    #[cfg(test)]
     async fn resolve(&self, previous: &mut LastAnswers) -> Plan {
         self.resolve_with(previous, |endpoint| async move { endpoint.resolve().await })
             .await
@@ -296,8 +298,9 @@ pub(super) async fn run(
     underlay: Underlay,
 ) {
     let (resolved, plans) = watch::channel(Arc::new(Plan::default()));
+    let interface_changes = underlay.subscribe_interfaces();
     tokio::select! {
-        _ = resolve(node.clone(), config, preferences, resolved) => {},
+        _ = resolve(node.clone(), config, preferences, interface_changes, resolved) => {},
         result = supervise(node, plans, streams, underlay) => {
             if let Err(error) = result {
                 eprintln!("rusttier-one Moon endpoint service stopped: {error}");
@@ -310,13 +313,37 @@ async fn resolve(
     node: NodeHandle,
     mut config: watch::Receiver<Config>,
     mut preferences: watch::Receiver<Choices>,
+    mut interface_changes: watch::Receiver<()>,
     resolved: watch::Sender<Arc<Plan>>,
 ) {
+    resolve_with(
+        node,
+        &mut config,
+        &mut preferences,
+        &mut interface_changes,
+        resolved,
+        |endpoint| async move { endpoint.resolve().await },
+    )
+    .await;
+}
+
+async fn resolve_with<F, Fut>(
+    node: NodeHandle,
+    config: &mut watch::Receiver<Config>,
+    preferences: &mut watch::Receiver<Choices>,
+    interface_changes: &mut watch::Receiver<()>,
+    resolved: watch::Sender<Arc<Plan>>,
+    lookup: F,
+) where
+    F: Fn(MoonEndpoint) -> Fut,
+    Fut: Future<Output = io::Result<Vec<SocketAddr>>>,
+{
     let mut answers = LastAnswers::new();
     let mut revision = 0;
     let mut moons = Vec::new();
     let mut active = None;
     let mut refresh = Instant::now();
+    let mut switch_refresh_at: Option<Instant> = None;
     let mut request_definitions = Instant::now();
     let mut tick = tokio::time::interval(PATH_REFRESH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -343,13 +370,19 @@ async fn resolve(
         }
         if active.as_ref() != Some(&desired) || Instant::now() >= refresh {
             let next = tokio::select! {
-                plan = desired.resolve(&mut answers) => plan,
+                plan = desired.resolve_with(&mut answers, &lookup) => plan,
                 update = config.changed() => {
                     if update.is_err() { return; }
                     continue;
                 }
                 update = preferences.changed() => {
                     if update.is_err() { return; }
+                    continue;
+                }
+                update = interface_changes.changed() => {
+                    if update.is_ok() {
+                        switch_refresh_at.get_or_insert_with(|| Instant::now() + DNS_SWITCH_DEBOUNCE);
+                    }
                     continue;
                 }
             };
@@ -371,6 +404,20 @@ async fn resolve(
             update = preferences.changed() => {
                 if update.is_err() { return; }
             }
+            update = interface_changes.changed() => {
+                if update.is_ok() {
+                    switch_refresh_at.get_or_insert_with(|| Instant::now() + DNS_SWITCH_DEBOUNCE);
+                }
+            }
+            _ = async {
+                match switch_refresh_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                switch_refresh_at = None;
+                refresh = Instant::now();
+            }
         }
     }
 }
@@ -383,6 +430,7 @@ async fn supervise(
 ) -> Result<(), RuntimeError> {
     let mut dial = JoinSet::<DialResult>::new();
     let mut closed = streams.closed_streams();
+    let mut interface_changes = underlay.subscribe_interfaces();
     let mut attempts = BTreeMap::<Candidate, Instant>::new();
     let mut connecting = BTreeSet::new();
     let mut sessions = BTreeMap::<Candidate, Stream>::new();
@@ -425,6 +473,7 @@ async fn supervise(
                 }
                 false
             }
+            Ok(()) = interface_changes.changed() => true,
             _ = tick.tick(), if enabled || !listeners.is_empty() || !sessions.is_empty() => true,
         };
         let plan = plans.borrow_and_update().clone();
@@ -524,6 +573,7 @@ async fn supervise(
                     .then_some((plan.stream_slot(*candidate), socket))
             })
             .collect();
+        let current_bindings = underlay.bindings().ok();
         let mut retired = Vec::new();
         sessions.retain(|candidate, session| {
             let socket = session.endpoint.stream_socket().unwrap();
@@ -531,7 +581,11 @@ async fn supervise(
             let connected = plan.endpoints.contains(candidate)
                 && approved.contains(&candidate.key())
                 && streams.is_connected(socket)
-                && session.binding.allowed(&underlay, candidate.address)
+                && session.binding.is_usable(
+                    &underlay,
+                    candidate.address,
+                    current_bindings.as_ref(),
+                )
                 && winners
                     .get(&plan.stream_slot(*candidate))
                     .is_none_or(|winner| *winner == socket)
@@ -841,5 +895,101 @@ mod tests {
             next_dial(candidates.iter(), &attempts, Instant::now()).as_ref(),
             candidates.first()
         );
+    }
+
+    #[tokio::test]
+    async fn interface_change_triggers_immediate_moon_dns_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let home = tempfile::tempdir().unwrap();
+        let store = rusttier::DirectoryStateStore::open(home.path()).unwrap();
+        let (transport, _) = rusttier::MoonTcpTransport::new(IdleTransport);
+        let runtime = rusttier::NodeRuntime::start(
+            store.try_clone().unwrap(),
+            transport,
+            rusttier::NodeOptions::default(),
+        )
+        .await
+        .unwrap();
+        let initial_config = Config::parse(
+            &BTreeMap::from([(
+                "0000000000000001".into(),
+                BTreeMap::from([("0000000002".into(), vec!["udp://moon.example:9993".into()])]),
+            )]),
+            &[],
+        )
+        .unwrap();
+        let (_config_tx, mut config_rx) = watch::channel(initial_config);
+        let (_prefs_tx, mut prefs_rx) = watch::channel(Choices::default());
+        let (iface_tx, mut iface_rx) = watch::channel(());
+        let (resolved_tx, mut resolved_rx) = watch::channel(Arc::new(Plan::default()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let task = tokio::spawn(async move {
+            resolve_with(
+                runtime.handle(),
+                &mut config_rx,
+                &mut prefs_rx,
+                &mut iface_rx,
+                resolved_tx,
+                move |_endpoint| {
+                    let call = calls_ref.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let ip: SocketAddr = if call == 0 {
+                            "192.0.2.10:9993"
+                        } else {
+                            "192.0.2.20:9993"
+                        }
+                        .parse()
+                        .unwrap();
+                        Ok(vec![ip])
+                    }
+                },
+            )
+            .await;
+            let _ = runtime.shutdown().await;
+            drop(store);
+        });
+
+        resolved_rx.changed().await.unwrap();
+        assert!(
+            resolved_rx
+                .borrow()
+                .endpoints
+                .iter()
+                .any(|c| c.address == "192.0.2.10:9993".parse().unwrap())
+        );
+
+        iface_tx.send_replace(());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                resolved_rx.changed().await.unwrap();
+                if resolved_rx
+                    .borrow()
+                    .endpoints
+                    .iter()
+                    .any(|c| c.address == "192.0.2.20:9993".parse().unwrap())
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        task.abort();
+        let _ = task.await;
+    }
+
+    struct IdleTransport;
+
+    impl rusttier::WireTransport for IdleTransport {
+        async fn receive(&self, _buffer: &mut [u8]) -> io::Result<rusttier::IncomingPacket> {
+            std::future::pending().await
+        }
+
+        async fn send(&self, _packet: rusttier::OutgoingPacket) -> io::Result<()> {
+            Ok(())
+        }
     }
 }

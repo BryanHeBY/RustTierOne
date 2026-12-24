@@ -19,6 +19,11 @@ pub(super) fn source_running(source: &Path) -> Result<bool, Box<dyn Error>> {
     Ok(systemd_running || crate::lifecycle::migration_source_in_use(source)?)
 }
 
+#[cfg(target_os = "android")]
+pub(super) fn source_running(source: &Path) -> Result<bool, Box<dyn Error>> {
+    Ok(crate::lifecycle::migration_source_in_use(source)?)
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn source_running(source: &Path) -> Result<bool, Box<dyn Error>> {
     let running = std::process::Command::new("/bin/launchctl")

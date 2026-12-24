@@ -14,7 +14,7 @@ const NAT_PMP_PORT: u16 = 5351;
 
 pub(super) async fn nat_pmp_socket(target: &Target) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     socket.bind_device(Some(target.device.as_bytes()))?;
     #[cfg(target_os = "macos")]
     socket.bind_device_by_index_v4(Some(

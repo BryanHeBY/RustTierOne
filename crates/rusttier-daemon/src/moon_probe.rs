@@ -197,10 +197,10 @@ impl MoonProbe {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tick.tick().await;
-                if binding
-                    .as_ref()
-                    .is_some_and(|binding| !binding.allowed(&self.underlay, address))
-                {
+                if binding.as_ref().is_some_and(|binding| {
+                    let current = self.underlay.bindings().ok();
+                    !binding.is_usable(&self.underlay, address, current.as_ref())
+                }) {
                     return Err(Error::Unavailable);
                 }
                 if !still_configured().await? {

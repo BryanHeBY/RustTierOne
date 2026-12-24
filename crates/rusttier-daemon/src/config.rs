@@ -63,13 +63,13 @@ pub struct Settings {
     pub moon_tcp_listen: Vec<SocketAddr>,
     #[serde(deserialize_with = "deserialize_optional_number")]
     pub primary_port: Option<u16>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[serde(deserialize_with = "deserialize_managed_route_protocol")]
     pub managed_route_protocol: crate::routes::ManagedProtocol,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[serde(deserialize_with = "deserialize_managed_route_table")]
     pub managed_route_table: crate::routes::ManagedTable,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[serde(deserialize_with = "deserialize_managed_route_rule_priority")]
     pub managed_route_rule_priority: Option<crate::routes::ManagedRulePriority>,
     #[serde(deserialize_with = "deserialize_config_bool")]
@@ -95,13 +95,13 @@ pub struct Settings {
     encrypted_hello_enabled: bool,
     #[serde(deserialize_with = "deserialize_config_bool")]
     low_bandwidth_mode: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[serde(deserialize_with = "deserialize_config_bool")]
     multicore_enabled: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[serde(deserialize_with = "deserialize_number")]
     concurrency: usize,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[serde(deserialize_with = "deserialize_config_bool")]
     cpu_pinning_enabled: bool,
     #[serde(deserialize_with = "deserialize_bind_addresses")]
@@ -120,7 +120,7 @@ enum ConfigNumber<T> {
     Boolean(bool),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn deserialize_managed_route_protocol<'de, D>(
     input: D,
 ) -> Result<crate::routes::ManagedProtocol, D::Error>
@@ -134,7 +134,7 @@ where
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn deserialize_managed_route_table<'de, D>(
     input: D,
 ) -> Result<crate::routes::ManagedTable, D::Error>
@@ -148,7 +148,7 @@ where
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn deserialize_managed_route_rule_priority<'de, D>(
     input: D,
 ) -> Result<Option<crate::routes::ManagedRulePriority>, D::Error>
@@ -347,6 +347,10 @@ impl LocalConfig {
     }
 }
 
+pub(crate) const fn mobile_underlay_enabled() -> bool {
+    cfg!(any(target_os = "android", feature = "android-ksu"))
+}
+
 fn legacy_trusted_paths(home: &Path) -> io::Result<BTreeMap<IpNet, PhysicalPathConfig>> {
     let file = match crate::credentials::read_config(&home.join("trustedpaths"), 1024 * 1024) {
         Ok(file) => String::from_utf8(file)
@@ -424,7 +428,7 @@ impl Settings {
                 .then_some(self.secondary_port),
             mapped: self
                 .port_mapping_enabled
-                .unwrap_or(true)
+                .unwrap_or(!mobile_underlay_enabled())
                 .then_some(self.tertiary_port),
         }
     }
@@ -438,7 +442,7 @@ impl Settings {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn tap(&self) -> crate::tap::WorkerOptions {
         crate::tap::WorkerOptions {
             enabled: self.multicore_enabled,
@@ -553,7 +557,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn validates_managed_route_table_and_rule_priority_settings() {
         let config: LocalConfig = serde_json::from_value(json!({
@@ -581,5 +585,22 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn port_mapping_defaults_to_disabled_under_mobile_profile() {
+        let default_cfg: LocalConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(
+            default_cfg.settings.ports().mapped.is_some(),
+            !mobile_underlay_enabled()
+        );
+
+        let enabled: LocalConfig =
+            serde_json::from_value(json!({ "settings": { "portMappingEnabled": true } })).unwrap();
+        assert!(enabled.settings.ports().mapped.is_some());
+
+        let disabled: LocalConfig =
+            serde_json::from_value(json!({ "settings": { "portMappingEnabled": false } })).unwrap();
+        assert!(disabled.settings.ports().mapped.is_none());
     }
 }

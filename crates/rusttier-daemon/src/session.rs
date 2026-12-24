@@ -218,13 +218,13 @@ pub(super) async fn run(
         }
         Some(tap::Backend::Wintun(dll))
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let tap_workers = (!options.headless)
         .then(|| tap::TapWorkers::start(settings.tap()))
         .transpose()?;
     let management = management::Access::new(live.management_sources);
     let bonding_enabled = live.bonding.is_enabled();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let route_table = match options.route_table {
         Some(number) => crate::routes::ManagedTable::custom(number).ok_or_else(|| {
             io::Error::new(
@@ -234,7 +234,7 @@ pub(super) async fn run(
         })?,
         None => settings.managed_route_table,
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let route_rule_priority = match options.route_rule_priority {
         Some(number) => Some(
             crate::routes::ManagedRulePriority::new(number).ok_or_else(|| {
@@ -246,7 +246,7 @@ pub(super) async fn run(
         ),
         None => settings.managed_route_rule_priority,
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if route_rule_priority.is_some() && route_table.is_main() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -254,7 +254,7 @@ pub(super) async fn run(
         )
         .into());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let taps = if options.headless {
         tap::TapStates::default()
     } else {
@@ -286,7 +286,7 @@ pub(super) async fn run(
             let policy = management::LocalSocketPolicy {
                 socket_group: options.management_socket_group,
                 allowed_peer_uids: options.management_allow_peer_uids.clone(),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 allowed_peer_selinux_context: options.management_allow_peer_selinux_context.clone(),
             };
             http.add_local(socket, policy)?;
@@ -341,7 +341,7 @@ pub(super) async fn run(
         transport_status.traffic.clone(),
         metrics::QueueMetrics {
             runtime: node.queue_stats(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             tap: taps.write_drops.clone(),
         },
     );
@@ -412,7 +412,7 @@ pub(super) async fn run(
         wire_shutdown,
     ));
     let cache_task = tokio::spawn(lifecycle::maintain_peer_cache(peer_cache, cache_shutdown));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let policy_rules = if !options.headless
         && !route_table.is_main()
         && let Some(priority) = route_rule_priority
@@ -421,7 +421,7 @@ pub(super) async fn run(
     } else {
         None
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let tap_task = tap_workers.as_ref().map(|workers| {
         workers
             .handle()
@@ -494,12 +494,12 @@ pub(super) async fn run(
     }
     // Release TAPs while the node still owns its frame ports, then stop the
     // underlay and let the node finish persisting its state.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let tap_shutdown = match tap_workers {
         Some(workers) => workers.shutdown().await,
         None => Ok(()),
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(rules) = policy_rules {
         rules.remove().await;
     }
@@ -516,7 +516,7 @@ pub(super) async fn run(
     #[cfg(feature = "trace")]
     let _ = trace_task.await;
     let discovery_cleanup = discovery.remove();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     tap_shutdown?;
     discovery_cleanup?;
     node_shutdown?;

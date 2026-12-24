@@ -94,7 +94,7 @@ fn canonical_name(network: u64, trial: u64) -> String {
 
 pub(super) fn attach_queue(name: &str, interface: u32) -> io::Result<AsyncDevice> {
     let queue = open_queue(name, true, false)?;
-    if queue.if_index()? != interface {
+    if rusttier_linux::link::if_index(name)? != interface {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "the ZeroTier TAP interface changed while attaching a queue",
@@ -119,8 +119,19 @@ fn open_queue(name: &str, multi_queue: bool, exclusive: bool) -> io::Result<Asyn
         flags |= libc::IFF_TUN_EXCL;
     }
     request.ifr_ifru.ifru_flags = flags as libc::c_short;
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "bionic and musl declare ioctl request codes as c_int"
+    )]
     // SAFETY: The descriptor is open and the kernel reads and writes this ifreq synchronously.
-    if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request) } < 0 {
+    if unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            libc::TUNSETIFF as libc::Ioctl,
+            &mut request,
+        )
+    } < 0
+    {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: The owned descriptor is configured as a TAP with IFF_NO_PI and no VNET header.

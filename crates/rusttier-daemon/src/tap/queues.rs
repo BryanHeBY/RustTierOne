@@ -32,7 +32,7 @@ impl TapQueues {
         let mut devices = Vec::with_capacity(count);
         devices.push(primary.clone());
         if count > 1 {
-            let index = primary.if_index()?;
+            let index = rusttier_linux::link::if_index(name)?;
             for _ in 1..count {
                 devices.push(Arc::new(device::attach_queue(name, index)?));
             }

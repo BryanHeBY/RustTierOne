@@ -14,11 +14,27 @@ use tokio::io::unix::AsyncFd;
 
 use super::Binding;
 
-#[cfg(test)]
+// ABI-frozen Linux rtnetlink multicast masks and group numbers (absent from libc's Android module).
+const RTMGRP_LINK: u32 = 1;
+const RTMGRP_IPV4_IFADDR: u32 = 0x10;
+const RTMGRP_IPV6_IFADDR: u32 = 0x100;
+const RTNLGRP_IPV4_ROUTE: u32 = 0x07;
+const RTNLGRP_IPV4_RULE: u32 = 0x08;
+const RTNLGRP_IPV6_ROUTE: u32 = 0x0b;
+const RTNLGRP_IPV6_RULE: u32 = 0x13;
+
+#[cfg(all(test, target_os = "linux"))]
 #[path = "route_observer.rs"]
 mod route_observer;
 
 pub(super) struct Monitor {
+    socket: AsyncFd<Socket>,
+    buffer: Vec<u8>,
+}
+
+/// Dedicated netlink socket observing kernel route and policy-rule transitions
+/// without tearing down healthy bound UDP sockets on route bursts or overruns.
+pub(super) struct RouteMonitor {
     socket: AsyncFd<Socket>,
     buffer: Vec<u8>,
 }
@@ -156,10 +172,10 @@ impl Monitor {
     pub fn new() -> io::Result<Self> {
         let mut socket = Socket::new(NETLINK_ROUTE)?;
         socket.set_non_blocking(true)?;
-        let groups = libc::RTMGRP_LINK | libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV6_IFADDR;
-        // Keep route/rule subscriptions out of this binding monitor until a
-        // dedicated route observer can rebaseline independently on loss.
-        socket.bind(&SocketAddr::new(0, groups as u32))?;
+        let groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
+        // Keep route/rule subscriptions out of this binding monitor so route
+        // bursts or overruns never retire healthy bound UDP sockets.
+        socket.bind(&SocketAddr::new(0, groups))?;
         // SAFETY: Socket owns this descriptor and exposes the same descriptor
         // until AsyncFd drops or returns it.
         let socket = unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) }?;
@@ -201,9 +217,74 @@ impl Monitor {
     }
 }
 
+impl RouteMonitor {
+    pub fn new() -> io::Result<Self> {
+        let mut socket = Socket::new(NETLINK_ROUTE)?;
+        socket.set_non_blocking(true)?;
+        socket.bind_auto()?;
+        for group in [
+            RTNLGRP_IPV4_ROUTE,
+            RTNLGRP_IPV4_RULE,
+            RTNLGRP_IPV6_ROUTE,
+            RTNLGRP_IPV6_RULE,
+        ] {
+            socket.add_membership(group)?;
+        }
+        // SAFETY: Socket owns this descriptor and exposes the same descriptor
+        // until AsyncFd drops or returns it.
+        let socket = unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) }?;
+        Ok(Self {
+            socket,
+            buffer: vec![0; 65536],
+        })
+    }
+
+    pub async fn changed(&mut self) -> io::Result<()> {
+        loop {
+            let mut readable = self.socket.readable().await?;
+            let mut notified = false;
+            for _ in 0..64 {
+                let result = readable.try_io(|socket| {
+                    socket
+                        .get_ref()
+                        .recv_from(&mut &mut self.buffer[..], libc::MSG_TRUNC)
+                });
+                match result {
+                    Ok(Ok((_, source))) => {
+                        if source.port_number() == 0 {
+                            notified = true;
+                        }
+                    }
+                    Ok(Err(error)) if error.raw_os_error() == Some(libc::ENOBUFS) => {
+                        notified = true;
+                    }
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => break,
+                }
+            }
+            if notified {
+                return Ok(());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uapi_multicast_constants_match_linux_libc() {
+        assert_eq!(RTMGRP_LINK, libc::RTMGRP_LINK as u32);
+        assert_eq!(RTMGRP_IPV4_IFADDR, libc::RTMGRP_IPV4_IFADDR as u32);
+        assert_eq!(RTMGRP_IPV6_IFADDR, libc::RTMGRP_IPV6_IFADDR as u32);
+        assert_eq!(RTNLGRP_IPV4_ROUTE, libc::RTNLGRP_IPV4_ROUTE);
+        assert_eq!(RTNLGRP_IPV4_RULE, libc::RTNLGRP_IPV4_RULE);
+        assert_eq!(RTNLGRP_IPV6_ROUTE, libc::RTNLGRP_IPV6_ROUTE);
+        assert_eq!(RTNLGRP_IPV6_RULE, libc::RTNLGRP_IPV6_RULE);
+    }
 
     pub(super) fn message(kind: u16, seq: u32, flags: u16, body: &[u8]) -> Vec<u8> {
         let length = (16 + body.len()) as u32;

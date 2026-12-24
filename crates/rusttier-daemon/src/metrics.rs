@@ -50,7 +50,7 @@ impl QueueDrops {
 
 pub(crate) struct QueueMetrics {
     pub runtime: Arc<RuntimeQueueStats>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub tap: Arc<QueueDrops>,
 }
 
@@ -75,7 +75,7 @@ impl QueueMetrics {
                 traffic.relay_input.full.load(Ordering::Relaxed),
                 traffic.relay_input.closed.load(Ordering::Relaxed),
             ),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             (
                 "tap_tx",
                 self.tap.full.load(Ordering::Relaxed),
@@ -265,7 +265,7 @@ mod tests {
         let traffic = Traffic::default();
         let queues = QueueMetrics {
             runtime: Arc::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             tap: Arc::default(),
         };
         let (sender, receiver) = mpsc::channel(1);

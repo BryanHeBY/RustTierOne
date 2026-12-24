@@ -171,7 +171,7 @@ async fn kernel_managed_mac_recovers_from_external_drift_without_new_config() {
         .await
         .unwrap();
     tap.apply(&config, &NetworkPolicy::default()).await.unwrap();
-    let index = tap.device.if_index().unwrap();
+    let index = rusttier_linux::link::if_index(&tap.name).unwrap();
     let addresses = tap.device.addresses().unwrap();
 
     ip(&[
@@ -182,10 +182,16 @@ async fn kernel_managed_mac_recovers_from_external_drift_without_new_config() {
         "address",
         "02:aa:bb:cc:dd:ee",
     ]);
-    assert_ne!(tap.device.mac_address().unwrap(), config.mac);
+    assert_ne!(
+        rusttier_linux::link::mac_address(&tap.name).unwrap(),
+        config.mac
+    );
     assert!(tap.reconcile_link().await.unwrap());
-    assert_eq!(tap.device.mac_address().unwrap(), config.mac);
-    assert_eq!(tap.device.if_index().unwrap(), index);
+    assert_eq!(
+        rusttier_linux::link::mac_address(&tap.name).unwrap(),
+        config.mac
+    );
+    assert_eq!(rusttier_linux::link::if_index(&tap.name).unwrap(), index);
     assert_eq!(tap.device.addresses().unwrap(), addresses);
     assert!(!tap.reconcile_link().await.unwrap());
 
@@ -198,7 +204,10 @@ async fn kernel_managed_mac_recovers_from_external_drift_without_new_config() {
         "02:aa:bb:cc:dd:ee",
     ]);
     tap.apply(&config, &NetworkPolicy::default()).await.unwrap();
-    assert_eq!(tap.device.mac_address().unwrap(), config.mac);
+    assert_eq!(
+        rusttier_linux::link::mac_address(&tap.name).unwrap(),
+        config.mac
+    );
 }
 
 #[tokio::test]
@@ -277,6 +286,7 @@ async fn ipv4_point_to_point_prefix_treats_the_other_endpoint_as_unicast() {
     assert!(!addresses.contains(" brd "));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires /dev/net/tun and CAP_NET_ADMIN in an isolated Linux network namespace"]
 async fn kernel_managed_routes_are_reconciled() {
@@ -728,4 +738,22 @@ async fn kernel_tap_follows_authorized_membership() {
     .unwrap();
     runtime.shutdown().await.unwrap();
     task.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires CAP_NET_ADMIN in an isolated loopback namespace"]
+async fn kernel_tap_link_ioctls_round_trip() {
+    let (name, _device) = device::create(0x123456789abcdef0, None, false).unwrap();
+    let index = rusttier_linux::link::if_index(&name).unwrap();
+    assert!(index > 0);
+
+    let expected_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+    rusttier_linux::link::set_mtu(&name, 1400).unwrap();
+    rusttier_linux::link::set_mac_address(&name, expected_mac).unwrap();
+    rusttier_linux::link::set_enabled(&name, true).unwrap();
+    assert_eq!(
+        rusttier_linux::link::mac_address(&name).unwrap(),
+        expected_mac
+    );
+    rusttier_linux::link::set_enabled(&name, false).unwrap();
 }

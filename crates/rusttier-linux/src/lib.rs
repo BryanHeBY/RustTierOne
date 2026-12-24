@@ -6,6 +6,7 @@
 #![warn(missing_docs)]
 
 mod addresses;
+pub mod link;
 pub mod netlink;
 
 pub use addresses::{InterfaceAddressSnapshot, ManagedAddresses, interface_addresses};

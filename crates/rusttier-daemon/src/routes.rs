@@ -12,7 +12,6 @@ use netlink_packet_route::route::{
 };
 use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
-use route_manager::Route;
 use rusttier::NetworkConfig;
 use rusttier_linux::netlink;
 use tokio::sync::{Mutex, watch};
@@ -158,12 +157,86 @@ fn rule_message(
     message
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ManagedRoute {
+    destination: IpAddr,
+    prefix: u8,
+    gateway: Option<IpAddr>,
+    if_index: u32,
+    table: u8,
+    pref_source: Option<IpAddr>,
+    metric: Option<u32>,
+}
+
+impl ManagedRoute {
+    fn new(destination: IpAddr, prefix: u8) -> Self {
+        Self {
+            destination,
+            prefix,
+            gateway: None,
+            if_index: 0,
+            table: libc::RT_TABLE_MAIN,
+            pref_source: None,
+            metric: None,
+        }
+    }
+
+    fn with_if_index(mut self, if_index: u32) -> Self {
+        self.if_index = if_index;
+        self
+    }
+
+    fn with_table(mut self, table: u8) -> Self {
+        self.table = table;
+        self
+    }
+
+    fn with_gateway(mut self, gateway: IpAddr) -> Self {
+        self.gateway = Some(gateway);
+        self
+    }
+
+    fn with_pref_source(mut self, source: IpAddr) -> Self {
+        self.pref_source = Some(source);
+        self
+    }
+
+    fn with_metric(mut self, metric: u32) -> Self {
+        self.metric = Some(metric);
+        self
+    }
+
+    fn destination(&self) -> IpAddr {
+        self.destination
+    }
+
+    fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    fn gateway(&self) -> Option<IpAddr> {
+        self.gateway
+    }
+
+    fn table(&self) -> u8 {
+        self.table
+    }
+
+    fn pref_source(&self) -> Option<IpAddr> {
+        self.pref_source
+    }
+
+    fn metric(&self) -> Option<u32> {
+        self.metric
+    }
+}
+
 pub struct ManagedRoutes {
     index: u32,
     protocol: ManagedProtocol,
     snapshots: RouteSnapshots,
-    installed: Vec<Route>,
-    unconfirmed: Vec<Route>,
+    installed: Vec<ManagedRoute>,
+    unconfirmed: Vec<ManagedRoute>,
     last_error: Option<String>,
 }
 
@@ -220,7 +293,7 @@ impl RouteSnapshots {
 #[derive(PartialEq)]
 pub(super) struct RoutePlan {
     network: u64,
-    wanted: Vec<(Route, bool)>,
+    wanted: Vec<(ManagedRoute, bool)>,
 }
 
 impl RoutePlan {
@@ -311,7 +384,7 @@ impl ManagedRoutes {
 
     async fn reconcile(
         &mut self,
-        wanted: &[(Route, bool)],
+        wanted: &[(ManagedRoute, bool)],
         current: impl Fn() -> bool,
     ) -> Option<String> {
         // An incomplete dump cannot prove a route is gone.
@@ -328,7 +401,7 @@ impl ManagedRoutes {
             .ok()
             .map(|routes| routes.get(&self.index).map_or(&[][..], Vec::as_slice));
         if let Some(actual) = actual {
-            let owned = |route: &Route| {
+            let owned = |route: &ManagedRoute| {
                 let expected = route_message(self.index, route, self.protocol);
                 actual.iter().any(|entry| {
                     entry.header.protocol == self.protocol.0 && same_route(entry, &expected)
@@ -386,7 +459,7 @@ impl ManagedRoutes {
     }
 }
 
-fn route_message(index: u32, route: &Route, protocol: ManagedProtocol) -> RouteMessage {
+fn route_message(index: u32, route: &ManagedRoute, protocol: ManagedProtocol) -> RouteMessage {
     let destination = route.destination();
     let mut message = RouteMessage::default();
     message.header.address_family = match destination {
@@ -423,7 +496,7 @@ fn route_message(index: u32, route: &Route, protocol: ManagedProtocol) -> RouteM
     message
 }
 
-fn prefix(route: &Route) -> String {
+fn prefix(route: &ManagedRoute) -> String {
     format!("{}/{}", route.destination(), route.prefix())
 }
 
@@ -475,7 +548,7 @@ fn desired_routes(
     index: u32,
     online: bool,
     table: ManagedTable,
-) -> Vec<(Route, bool)> {
+) -> Vec<(ManagedRoute, bool)> {
     let connected: HashSet<_> = managed.iter().map(IpNet::trunc).collect();
     let mut targets = HashSet::new();
     let mut routes = Vec::new();
@@ -488,7 +561,7 @@ fn desired_routes(
             if !policy.allows(target) || !targets.insert(target) {
                 continue;
             }
-            let mut result = Route::new(target.addr(), target.prefix_len())
+            let mut result = ManagedRoute::new(target.addr(), target.prefix_len())
                 .with_if_index(index)
                 .with_table(table.raw());
             if net.addr().is_ipv4() {
@@ -528,7 +601,7 @@ fn desired_routes(
             continue;
         }
         let build = |target: IpNet| {
-            let mut result = Route::new(target.addr(), target.prefix_len())
+            let mut result = ManagedRoute::new(target.addr(), target.prefix_len())
                 .with_if_index(index)
                 .with_table(table.raw());
             // IPv6 addresses are initially tentative on a TAP. Let the kernel
@@ -587,8 +660,8 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    fn route(ip: &str) -> Route {
-        Route::new(ip.parse().unwrap(), 32)
+    fn route(ip: &str) -> ManagedRoute {
+        ManagedRoute::new(ip.parse().unwrap(), 32)
             .with_if_index(1)
             .with_table(libc::RT_TABLE_MAIN)
     }

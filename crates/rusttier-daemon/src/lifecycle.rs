@@ -12,11 +12,11 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::credentials::{write_discovery, write_private};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use linux::discovery_owner;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux::{Startup, close_inherited_descriptors, detach, ignore_diagnostic_signals};
 #[cfg(target_os = "macos")]
 mod macos;

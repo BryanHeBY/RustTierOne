@@ -148,7 +148,7 @@ async fn connect(path: PathBinding, name: &str, destination: SocketAddr) -> io::
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn pin(socket: &Socket, name: &str, path: PathBinding) -> io::Result<()> {
     bind_by_index(socket, path).or_else(|error| {
         if error.raw_os_error() != Some(libc::ENOPROTOOPT) {
@@ -253,7 +253,7 @@ mod tests {
         assert!(!echo_reply(&ipv4[..20], &request, true));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     #[ignore = "requires CAP_NET_RAW in an isolated loopback namespace"]
     async fn kernel_bound_probes_use_the_selected_interface() {

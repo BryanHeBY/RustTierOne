@@ -121,7 +121,7 @@ pub(super) fn bind_socket(binding: &Binding, port: u16) -> io::Result<UdpSocket>
     UdpSocket::from_std(socket.into())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn bind_egress(socket: &Socket, binding: &Binding, index: NonZeroU32) -> io::Result<()> {
     let bound = if binding.address.is_ipv4() {
         socket.bind_device_by_index_v4(Some(index))

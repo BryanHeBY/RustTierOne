@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 use tokio::net::{UnixListener, UnixStream};
 
 const MAX_ALLOWED_PEER_UIDS: usize = 16;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const MAX_SELINUX_CONTEXT_BYTES: usize = 256;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LocalSocketPolicy {
     pub socket_group: Option<u32>,
     pub allowed_peer_uids: Vec<u32>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub allowed_peer_selinux_context: Option<String>,
 }
 
@@ -32,7 +32,7 @@ impl LocalSocketPolicy {
                 ),
             ));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let allowed_peer_selinux_context = match self.allowed_peer_selinux_context {
             Some(context) => {
                 if !valid_selinux_context(&context) {
@@ -48,7 +48,7 @@ impl LocalSocketPolicy {
         Ok(ValidatedPolicy {
             socket_group: self.socket_group,
             allowed_peer_uids,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             allowed_peer_selinux_context,
         })
     }
@@ -57,7 +57,7 @@ impl LocalSocketPolicy {
 struct ValidatedPolicy {
     socket_group: Option<u32>,
     allowed_peer_uids: BTreeSet<u32>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     allowed_peer_selinux_context: Option<String>,
 }
 
@@ -67,7 +67,7 @@ pub(super) struct LocalListener {
     device: u64,
     inode: u64,
     allowed_peer_uids: BTreeSet<u32>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     allowed_peer_selinux_context: Option<String>,
 }
 
@@ -123,7 +123,7 @@ impl LocalListener {
             device: metadata.dev(),
             inode: metadata.ino(),
             allowed_peer_uids: policy.allowed_peer_uids,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             allowed_peer_selinux_context: policy.allowed_peer_selinux_context,
         };
         // Restrict the newly created socket before granting group access.
@@ -163,7 +163,7 @@ impl LocalListener {
                 ));
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.allowed_peer_selinux_context.is_some() {
             check_peer_selinux_result(
                 peer_selinux_context(stream),
@@ -186,14 +186,20 @@ impl Drop for LocalListener {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    let mut credentials = libc::ucred {
+    #[repr(C)]
+    struct PeerCred {
+        pid: libc::pid_t,
+        uid: libc::uid_t,
+        gid: libc::gid_t,
+    }
+    let mut credentials = PeerCred {
         pid: 0,
         uid: 0,
         gid: 0,
     };
-    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let mut size = std::mem::size_of::<PeerCred>() as libc::socklen_t;
     // SAFETY: Both pointers refer to initialized objects of the advertised size
     // and the stream owns a live descriptor.
     let code = unsafe {
@@ -201,14 +207,14 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
             stream.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_PEERCRED,
-            (&mut credentials as *mut libc::ucred).cast(),
+            (&mut credentials as *mut PeerCred).cast(),
             &mut size,
         )
     };
     if code != 0 {
         return Err(io::Error::last_os_error());
     }
-    if size as usize != std::mem::size_of::<libc::ucred>() {
+    if size as usize != std::mem::size_of::<PeerCred>() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unexpected peer credentials length",
@@ -217,7 +223,7 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     Ok(credentials.uid)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     let mut euid: libc::uid_t = 0;
     let mut egid: libc::gid_t = 0;
@@ -230,7 +236,7 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     Ok(euid)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn valid_selinux_context(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= MAX_SELINUX_CONTEXT_BYTES
@@ -239,7 +245,7 @@ fn valid_selinux_context(text: &str) -> bool {
         })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn parse_peer_selinux_bytes(bytes: &[u8]) -> io::Result<&str> {
     let raw = bytes.strip_suffix(&[0]).unwrap_or(bytes);
     if raw.is_empty() || raw.len() > MAX_SELINUX_CONTEXT_BYTES || raw.contains(&0) {
@@ -263,7 +269,7 @@ fn parse_peer_selinux_bytes(bytes: &[u8]) -> io::Result<&str> {
     Ok(text)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn check_peer_selinux_result(
     observed: io::Result<String>,
     required: Option<&str>,
@@ -286,7 +292,7 @@ fn check_peer_selinux_result(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn peer_selinux_context(stream: &UnixStream) -> io::Result<String> {
     let mut buffer = [0u8; MAX_SELINUX_CONTEXT_BYTES + 1];
     let mut size = buffer.len() as libc::socklen_t;
@@ -416,7 +422,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn validates_and_compares_selinux_contexts() {
         let ctx = "u:r:untrusted_app:s0:c100,c256";

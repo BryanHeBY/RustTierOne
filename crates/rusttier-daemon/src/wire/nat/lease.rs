@@ -329,9 +329,9 @@ mod tests {
         let target = Target {
             gateway: Ipv4Addr::LOCALHOST,
             local: "10.0.0.2:9993".parse().unwrap(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             device: "lo".into(),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             index: 0,
             socket_id: 1,
         };

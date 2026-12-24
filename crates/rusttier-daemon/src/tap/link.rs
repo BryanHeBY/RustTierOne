@@ -10,7 +10,7 @@ use rusttier::NetworkConfig;
 use rusttier_linux::{IpNet, ManagedAddresses};
 use tun_rs::AsyncDevice;
 
-#[cfg(feature = "linux-split-dns")]
+#[cfg(all(target_os = "linux", feature = "linux-split-dns"))]
 use crate::dns::LinkDns;
 use crate::policy::NetworkPolicy;
 use crate::routes::{ManagedRoutes, RoutePlan, RouteWorker};
@@ -92,7 +92,7 @@ fn track_mac_drift(streak: &mut u8, outcome: MacSync) -> io::Result<bool> {
 }
 
 pub(super) struct Tap {
-    #[cfg(feature = "linux-split-dns")]
+    #[cfg(all(target_os = "linux", feature = "linux-split-dns"))]
     pub(super) dns: LinkDns,
     pub(super) device: Arc<AsyncDevice>,
     pub(super) name: String,
@@ -125,10 +125,10 @@ impl Tap {
             None
         };
         let (name, device) = device::create(config.id, legacy.as_deref(), multi_queue)?;
-        device.set_mtu(mtu)?;
-        device.set_mac_address(config.mac)?;
-        device.enabled(true)?;
-        let index = device.if_index()?;
+        rusttier_linux::link::set_mtu(&name, mtu)?;
+        rusttier_linux::link::set_mac_address(&name, config.mac)?;
+        rusttier_linux::link::set_enabled(&name, true)?;
+        let index = rusttier_linux::link::if_index(&name)?;
         // Preserve secondary addresses during a primary address change. Containers
         // may mount this read-only, so reconciliation also handles a kernel cascade.
         let _ = fs::write(
@@ -147,7 +147,7 @@ impl Tap {
             mtu,
             addresses: ManagedAddresses::default(),
             routes: Some(routes),
-            #[cfg(feature = "linux-split-dns")]
+            #[cfg(all(target_os = "linux", feature = "linux-split-dns"))]
             dns: LinkDns::start(index, config.id),
             interface: TapInterface {
                 index,
@@ -163,7 +163,7 @@ impl Tap {
     ) -> io::Result<()> {
         let mtu = validate_mtu(config.mtu)?;
         if mtu != self.mtu {
-            self.device.set_mtu(mtu)?;
+            rusttier_linux::link::set_mtu(&self.name, mtu)?;
             self.mtu = mtu;
         }
         self.sync_mac(config.mac)?;
@@ -190,9 +190,9 @@ impl Tap {
         // Read the kernel value, not the last configuration received.
         let outcome = reconcile_mac_with(
             expected_mac,
-            || self.device.mac_address(),
-            |mac| self.device.set_mac_address(mac),
-            |up| self.device.enabled(up),
+            || rusttier_linux::link::mac_address(&self.name),
+            |mac| rusttier_linux::link::set_mac_address(&self.name, mac),
+            |up| rusttier_linux::link::set_enabled(&self.name, up),
         )?;
         let restored = track_mac_drift(&mut self.mac_drift_streak, outcome)?;
         if outcome == MacSync::DriftPersisted {

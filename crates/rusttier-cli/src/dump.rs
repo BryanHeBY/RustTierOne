@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::io::{self, Write};
 use std::net::UdpSocket;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::ExitCode;
@@ -205,7 +205,7 @@ fn interfaces() -> io::Result<Vec<Value>> {
         .collect())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn interface_mtu(socket: &UdpSocket, name: &str) -> Option<u32> {
     if name.len() >= libc::IFNAMSIZ {
         return None;
@@ -218,7 +218,7 @@ fn interface_mtu(socket: &UdpSocket, name: &str) -> Option<u32> {
     // SAFETY: SIOCGIFMTU writes the MTU into this request for the live ioctl socket.
     #[allow(
         clippy::unnecessary_cast,
-        reason = "musl takes ioctl requests as c_int"
+        reason = "bionic and musl take ioctl requests as c_int"
     )]
     let result = unsafe {
         libc::ioctl(
@@ -234,7 +234,7 @@ fn interface_mtu(socket: &UdpSocket, name: &str) -> Option<u32> {
     unsafe { request.ifr_ifru.ifru_mtu.try_into().ok() }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn interface_mtu(_: &UdpSocket, _: &str) -> Option<u32> {
     None
 }

@@ -30,9 +30,9 @@ const RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) struct Target {
     pub gateway: Ipv4Addr,
     pub local: SocketAddrV4,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub device: String,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub index: u32,
     pub socket_id: i64,
 }

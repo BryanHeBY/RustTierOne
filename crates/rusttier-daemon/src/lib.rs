@@ -20,14 +20,14 @@ mod moon_preferences;
 mod moon_probe;
 mod peer_cache;
 mod policy;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod privileges;
 mod reload;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod routes;
 mod session;
 mod sso;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod tap;
 #[cfg(target_os = "macos")]
 #[path = "tap/macos.rs"]
@@ -103,33 +103,33 @@ struct Options {
     )]
     management_allow_peer_uids: Vec<u32>,
     /// Require management socket peers to match this Linux SELinux context.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[arg(long, value_name = "CONTEXT", requires = "management_socket")]
     management_allow_peer_selinux_context: Option<String>,
     /// Install managed ZeroTier routes into a custom Linux routing table (1-252).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[arg(long, value_name = "TABLE")]
     route_table: Option<u8>,
     /// Install IPv4/IPv6 policy rules targeting --route-table at this priority (1-32765).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[arg(long, value_name = "PRIORITY")]
     route_rule_priority: Option<u32>,
     /// Start as a non-root Linux account, keeping network capabilities held by the launcher.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[arg(long, value_name = "ACCOUNT")]
     user: Option<String>,
     /// Keep the launcher's user and group, as with ZeroTier One's -U.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[arg(short = 'U', long, conflicts_with = "user")]
     keep_user: bool,
     /// Start a background daemon and return when it is ready.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[arg(short = 'd', long)]
     daemonize: bool,
     /// Register a new identity in a state directory whose previous use is ambiguous.
     #[arg(long)]
     initialize_identity: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[arg(long, hide = true, conflicts_with = "daemonize")]
     background_child: bool,
     /// Start the node via Windows Service Control Manager.
@@ -160,7 +160,7 @@ impl Options {
 /// This entry point may close inherited descriptors and change the process credentials
 /// when starting a daemon. Call it only from a standalone executable.
 pub fn run_from_env() -> ExitCode {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     lifecycle::close_inherited_descriptors();
     let mut args = std::env::args_os();
     let program = args.next();
@@ -193,7 +193,7 @@ fn start(options: Options) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let home = options.state_directory();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     return start_linux(&options, &home);
     #[cfg(target_os = "macos")]
     return run_unix(&options, &home, &mut lifecycle::Startup);
@@ -211,7 +211,7 @@ fn process_runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn start_linux(options: &Options, home: &Path) -> Result<(), Box<dyn Error>> {
     lifecycle::ignore_diagnostic_signals()?;
     if options.daemonize {
@@ -258,7 +258,7 @@ async fn run(
     startup: &mut lifecycle::Startup,
     stop_signal: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn Error>> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if !options.headless {
         tap::open_tun()?;
     }
@@ -290,7 +290,7 @@ async fn run(
                 }
                 initialize = false;
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             startup.attach_log(home)?;
             let config = config::LocalConfig::load(home, None)
                 .map_err(|error| format!("could not read local.conf: {error}"))?;

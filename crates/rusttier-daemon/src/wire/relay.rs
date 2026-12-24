@@ -27,6 +27,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TCP_USER_TIMEOUT_MS: libc::c_uint = 15_000;
+const TCP_FALLBACK_STAGGER: Duration = Duration::from_millis(150);
 const RECORD_PREFIX: [u8; 3] = [0x17, 0x03, 0x03];
 const MIN_DATAGRAM: usize = 16;
 const IPV4_ADDRESS_LENGTH: usize = 7;
@@ -256,7 +259,7 @@ async fn run(
             let greeted = tokio::select! {
                 biased;
                 _ = policy.wait_for(excludes_relay) => continue,
-                _ = underlay.wait_for_binding_loss(binding.as_ref()) => continue,
+                _ = underlay.wait_for_tcp_binding_loss(binding.as_ref(), settings.address) => continue,
                 result = timeout(WRITE_TIMEOUT, write_counted(&mut stream, &greeting, &incoming.traffic.tcp_sent)) => result,
             };
             if let Ok(Ok(())) = greeted {
@@ -287,7 +290,7 @@ async fn run(
                 tokio::select! {
                     biased;
                     _ = policy.wait_for(excludes_relay) => {}
-                    _ = underlay.wait_for_binding_loss(binding.as_ref()) => {}
+                    _ = underlay.wait_for_tcp_binding_loss(binding.as_ref(), settings.address) => {}
                     _ = wait_for_activity(&mut activity, settings.forced,
                             |activity| activity.last_direct.elapsed() < FALLBACK_AFTER) => {}
                     _ = receive(read, &incoming, id) => {}
@@ -325,36 +328,45 @@ pub(super) async fn connect(
         }
         return Ok((TcpStream::connect(remote).await?, None));
     }
+    let candidates: Vec<_> = underlay
+        .bindings()?
+        .into_iter()
+        .filter(|binding| binding.address.is_ipv4() == remote.is_ipv4())
+        .collect();
+    let has_preferred = candidates
+        .iter()
+        .any(|binding| underlay.is_preferred_binding(binding));
     let mut attempts = JoinSet::new();
-    for binding in underlay.bindings()? {
-        if binding.address.is_ipv4() == remote.is_ipv4() {
-            attempts.spawn(async move {
-                let socket = if remote.is_ipv4() {
-                    TcpSocket::new_v4()?
-                } else {
-                    TcpSocket::new_v6()?
-                };
-                #[cfg(target_os = "linux")]
-                SockRef::from(&socket).bind_device(Some(binding.name.as_bytes()))?;
-                #[cfg(target_os = "macos")]
-                super::datagram::bind_egress(
-                    &SockRef::from(&socket),
-                    &binding,
-                    std::num::NonZeroU32::new(binding.index)
-                        .ok_or(io::ErrorKind::AddrNotAvailable)?,
-                )?;
-                #[cfg(windows)]
-                rusttier_windows::socket::bind_egress_interface(
-                    &socket,
-                    binding.address,
-                    std::num::NonZeroU32::new(binding.index)
-                        .ok_or(io::ErrorKind::AddrNotAvailable)?,
-                )?;
-                socket.bind((binding.address, 0).into())?;
-                let stream = socket.connect(remote).await?;
-                Ok((stream, Some(binding)))
-            });
-        }
+    for binding in candidates {
+        let preferred = underlay.is_preferred_binding(&binding);
+        attempts.spawn(async move {
+            if has_preferred && !preferred {
+                sleep(TCP_FALLBACK_STAGGER).await;
+            }
+            let socket = if remote.is_ipv4() {
+                TcpSocket::new_v4()?
+            } else {
+                TcpSocket::new_v6()?
+            };
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            SockRef::from(&socket).bind_device(Some(binding.name.as_bytes()))?;
+            #[cfg(target_os = "macos")]
+            super::datagram::bind_egress(
+                &SockRef::from(&socket),
+                &binding,
+                std::num::NonZeroU32::new(binding.index).ok_or(io::ErrorKind::AddrNotAvailable)?,
+            )?;
+            #[cfg(windows)]
+            rusttier_windows::socket::bind_egress_interface(
+                &socket,
+                binding.address,
+                std::num::NonZeroU32::new(binding.index).ok_or(io::ErrorKind::AddrNotAvailable)?,
+            )?;
+            configure_tcp_liveness(&socket);
+            socket.bind((binding.address, 0).into())?;
+            let stream = socket.connect(remote).await?;
+            Ok((stream, Some(binding)))
+        });
     }
     let mut last_error = io::ErrorKind::AddrNotAvailable.into();
     while let Some(attempt) = attempts.join_next().await {
@@ -365,6 +377,32 @@ pub(super) async fn connect(
     }
     Err(last_error)
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn configure_tcp_liveness(socket: &TcpSocket) {
+    use std::os::fd::AsRawFd;
+
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(20))
+        .with_interval(Duration::from_secs(5))
+        .with_retries(3);
+    let _ = SockRef::from(socket).set_tcp_keepalive(&keepalive);
+    let timeout_ms = TCP_USER_TIMEOUT_MS;
+    // SAFETY: `timeout_ms` is an initialized stack value matching the option size
+    // and `socket` owns a live TCP descriptor.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            (&timeout_ms as *const libc::c_uint).cast(),
+            std::mem::size_of_val(&timeout_ms) as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn configure_tcp_liveness(_socket: &TcpSocket) {}
 
 fn encode(packet: &RelayDatagram) -> Vec<u8> {
     let length = (IPV4_ADDRESS_LENGTH + packet.data.len()) as u16;
@@ -617,5 +655,29 @@ mod tests {
         let expected = (encode(&first).len() + encode(&second).len()) as u64;
         assert_eq!(sent.load(Ordering::Relaxed), expected);
         assert_eq!(received.load(Ordering::Relaxed), expected);
+    }
+
+    #[tokio::test]
+    async fn configure_tcp_liveness_applies_without_error() {
+        let socket = TcpSocket::new_v4().unwrap();
+        configure_tcp_liveness(&socket);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn tcp_binding_wait_wakes_immediately_when_binding_is_missing_or_superseded() {
+        let underlay = Underlay::new(UnderlayPolicy::default(), TapStates::default());
+        let vanished = Binding {
+            index: 99999,
+            name: "missing0".into(),
+            address: "198.51.100.99".parse().unwrap(),
+        };
+        timeout(
+            Duration::from_secs(1),
+            underlay
+                .wait_for_tcp_binding_loss(Some(&vanished), "203.0.113.10:443".parse().unwrap()),
+        )
+        .await
+        .unwrap();
     }
 }
