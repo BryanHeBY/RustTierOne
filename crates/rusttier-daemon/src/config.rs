@@ -74,6 +74,8 @@ pub struct Settings {
     pub managed_route_rule_priority: Option<crate::routes::ManagedRulePriority>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     per_app_routing: Option<rusttier_management_client::per_app_routing::PerAppRoutingConfig>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    port_forwarding: Option<rusttier_management_client::port_forwarding::PortForwardConfig>,
     #[serde(deserialize_with = "deserialize_config_bool")]
     pub enable_metrics: bool,
     #[serde(deserialize_with = "deserialize_config_bool")]
@@ -446,6 +448,17 @@ impl Settings {
             .map_err(invalid)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn port_forwarding(
+        &self,
+    ) -> io::Result<rusttier_management_client::port_forwarding::PortForwardConfig> {
+        self.port_forwarding
+            .clone()
+            .unwrap_or_default()
+            .normalized()
+            .map_err(invalid)
+    }
+
     pub fn node(&self) -> NodeOptions {
         NodeOptions {
             #[cfg(feature = "peer-speed-test")]
@@ -653,5 +666,33 @@ mod tests {
         }))
         .unwrap();
         assert!(invalid_cfg.settings.per_app_routing().is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn parses_port_forwarding_alongside_upnp_port_mapping() {
+        let cfg: LocalConfig = serde_json::from_value(json!({
+            "settings": {
+                "portMappingEnabled": false,
+                "portForwarding": {
+                    "enabled": true,
+                    "allowedSources": ["10.244.4.9/24"],
+                    "rules": [
+                        {
+                            "protocol": "both",
+                            "listenPort": 31022,
+                            "targetAddress": "127.0.0.1",
+                            "targetPort": 30022
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(cfg.settings.ports().mapped.is_none());
+        let fwd = cfg.settings.port_forwarding().unwrap();
+        assert!(fwd.enabled);
+        assert_eq!(fwd.allowed_sources, vec!["10.244.4.0/24"]);
+        assert_eq!(fwd.rules.len(), 1);
     }
 }

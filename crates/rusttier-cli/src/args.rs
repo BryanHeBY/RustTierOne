@@ -268,6 +268,106 @@ pub(super) enum Command {
         #[arg(value_parser = moon_id)]
         id: String,
     },
+    /// Manage optional TCP/UDP port forwarding bound only on RustTier virtual interfaces.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[command(subcommand)]
+    PortForward(PortForwardCommand),
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub(super) enum PortForwardProtoArg {
+    Tcp,
+    Udp,
+    Both,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl From<PortForwardProtoArg>
+    for rusttier_management_client::port_forwarding::PortForwardProtocol
+{
+    fn from(value: PortForwardProtoArg) -> Self {
+        match value {
+            PortForwardProtoArg::Tcp => Self::Tcp,
+            PortForwardProtoArg::Udp => Self::Udp,
+            PortForwardProtoArg::Both => Self::Both,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Subcommand)]
+pub(super) enum PortForwardCommand {
+    /// Show port-forwarding settings, bound virtual interfaces, and warnings.
+    #[command(visible_alias = "list")]
+    Show,
+    /// Enable port forwarding on all active RustTier virtual interfaces.
+    Enable,
+    /// Disable port forwarding and close all forwarding listeners.
+    Disable,
+    /// Add or replace a forwarding rule.
+    Add {
+        /// Transport protocol to forward (tcp, udp, or both).
+        #[arg(long, value_enum, default_value = "tcp")]
+        proto: PortForwardProtoArg,
+        /// Listen port or contiguous range (for example 31022 or 31022-31025).
+        #[arg(long, value_parser = parse_port_range)]
+        listen: (u16, Option<u16>),
+        /// Destination IP:PORT (IPv6 must use brackets, e.g. [::1]:30022).
+        #[arg(long)]
+        target: std::net::SocketAddr,
+        /// Optional label for the rule.
+        #[arg(long, default_value = "")]
+        label: String,
+        /// Save the rule as disabled.
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Remove a forwarding rule by protocol and listen port range.
+    Remove {
+        #[arg(long, value_enum)]
+        proto: PortForwardProtoArg,
+        #[arg(long, value_parser = parse_port_range)]
+        listen: (u16, Option<u16>),
+    },
+    /// Replace or clear the optional allowed source CIDR list.
+    Sources {
+        /// Source IPv4 or IPv6 CIDR prefixes allowed to reach mapped ports.
+        #[arg(conflicts_with = "clear")]
+        cidrs: Vec<String>,
+        /// Allow any source reaching a RustTier virtual interface.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Remove all forwarding rules and disable forwarding.
+    Clear,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn parse_port_range(raw: &str) -> Result<(u16, Option<u16>), String> {
+    let trimmed = raw.trim();
+    if let Some((start_s, end_s)) = trimmed.split_once('-') {
+        let start: u16 = start_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid port number in {raw:?}"))?;
+        let end: u16 = end_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid port number in {raw:?}"))?;
+        if start == 0 || end < start {
+            return Err(format!("invalid port range {raw:?}"));
+        }
+        Ok((start, (end != start).then_some(end)))
+    } else {
+        let port: u16 = trimmed
+            .parse()
+            .map_err(|_| format!("invalid port number {raw:?}"))?;
+        if port == 0 {
+            return Err("port must be between 1 and 65535".into());
+        }
+        Ok((port, None))
+    }
 }
 
 #[cfg(feature = "moon-endpoints")]
@@ -624,6 +724,81 @@ mod tests {
         ] {
             assert!(Options::try_parse_from(["rusttier-cli", path]).is_err());
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn parses_port_forward_subcommands_including_ipv6_and_ranges() {
+        let add_v4 = Options::try_parse_from([
+            "rusttier-cli",
+            "port-forward",
+            "add",
+            "--proto",
+            "both",
+            "--listen",
+            "31022-31024",
+            "--target",
+            "127.0.0.1:30022",
+            "--label",
+            "ssh",
+        ])
+        .unwrap();
+        assert!(matches!(
+            add_v4.command,
+            Some(Command::PortForward(PortForwardCommand::Add {
+                proto: PortForwardProtoArg::Both,
+                listen: (31022, Some(31024)),
+                target,
+                ref label,
+                disabled: false,
+            })) if target == "127.0.0.1:30022".parse().unwrap() && label == "ssh"
+        ));
+
+        let add_v6 = Options::try_parse_from([
+            "rusttier-cli",
+            "port-forward",
+            "add",
+            "--proto",
+            "tcp",
+            "--listen",
+            "31222",
+            "--target",
+            "[::1]:22",
+        ])
+        .unwrap();
+        assert!(matches!(
+            add_v6.command,
+            Some(Command::PortForward(PortForwardCommand::Add {
+                proto: PortForwardProtoArg::Tcp,
+                listen: (31222, None),
+                target,
+                ..
+            })) if target == "[::1]:22".parse().unwrap()
+        ));
+
+        let clear_src =
+            Options::try_parse_from(["rusttier-cli", "port-forward", "sources", "--clear"])
+                .unwrap();
+        assert!(matches!(
+            clear_src.command,
+            Some(Command::PortForward(PortForwardCommand::Sources {
+                clear: true,
+                ..
+            }))
+        ));
+
+        assert!(
+            Options::try_parse_from([
+                "rusttier-cli",
+                "port-forward",
+                "add",
+                "--listen",
+                "31025-31022",
+                "--target",
+                "127.0.0.1:22",
+            ])
+            .is_err()
+        );
     }
 }
 

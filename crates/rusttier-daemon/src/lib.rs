@@ -23,6 +23,8 @@ mod peer_cache;
 mod per_app;
 mod policy;
 #[cfg(any(target_os = "linux", target_os = "android"))]
+mod port_forward;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod privileges;
 mod reload;
 #[cfg(any(target_os = "linux", target_os = "android"))]

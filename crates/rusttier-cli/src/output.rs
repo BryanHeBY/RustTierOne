@@ -402,6 +402,8 @@ fn print_response(
         Command::Name { .. } | Command::PeerAlias { .. } => unreachable!(),
         #[cfg(feature = "moon-endpoints")]
         Command::ProbeMoon { .. } | Command::MoonPreference { .. } => unreachable!(),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Command::PortForward(_) => unreachable!(),
         #[cfg(feature = "network-probe")]
         Command::Probe { .. } => unreachable!(),
         #[cfg(feature = "peer-speed-test")]

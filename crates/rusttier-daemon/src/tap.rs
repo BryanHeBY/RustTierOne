@@ -30,17 +30,27 @@ pub enum TapState {
     Failed(i32),
 }
 
+type TapInterfaces = HashMap<u32, (String, Vec<IpNet>)>;
 type LocalGatewayRoutes = HashMap<u32, (String, BTreeSet<IpNet>)>;
+
+/// Active virtual interface address eligible for RustTier-only port forwarding listeners.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct TapListenEndpoint {
+    pub(crate) ifindex: u32,
+    pub(crate) iface: String,
+    pub(crate) address: IpAddr,
+}
 
 #[derive(Clone)]
 pub struct TapStates {
     pub(crate) write_drops: Arc<crate::metrics::QueueDrops>,
     states: Arc<RwLock<HashMap<u64, TapState>>>,
-    interfaces: Arc<RwLock<HashMap<u32, Vec<IpNet>>>>,
+    interfaces: Arc<RwLock<TapInterfaces>>,
     local_gateway_routes: Arc<RwLock<LocalGatewayRoutes>>,
     gateway_routes_tx: Arc<watch::Sender<u64>>,
     address_snapshot: Arc<Mutex<Option<(Instant, InterfaceAddressSnapshot)>>>,
     source_addresses: Arc<watch::Sender<BTreeSet<IpAddr>>>,
+    listen_endpoints_tx: Arc<watch::Sender<Vec<TapListenEndpoint>>>,
     route_snapshots: crate::routes::RouteSnapshots,
     route_protocol: crate::routes::ManagedProtocol,
     route_table: crate::routes::ManagedTable,
@@ -50,6 +60,7 @@ pub struct TapStates {
 impl Default for TapStates {
     fn default() -> Self {
         let (source_addresses, _) = watch::channel(BTreeSet::new());
+        let (listen_endpoints_tx, _) = watch::channel(Vec::new());
         let (gateway_routes_tx, _) = watch::channel(0u64);
         Self {
             write_drops: Arc::default(),
@@ -59,6 +70,7 @@ impl Default for TapStates {
             gateway_routes_tx: Arc::new(gateway_routes_tx),
             address_snapshot: Arc::default(),
             source_addresses: Arc::new(source_addresses),
+            listen_endpoints_tx: Arc::new(listen_endpoints_tx),
             route_snapshots: crate::routes::RouteSnapshots::default(),
             route_protocol: crate::routes::ManagedProtocol::default(),
             route_table: crate::routes::ManagedTable::default(),
@@ -106,7 +118,7 @@ impl TapStates {
             .read()
             .unwrap()
             .values()
-            .flatten()
+            .flat_map(|(_, addresses)| addresses)
             .any(|prefix| prefix.contains(&address))
     }
 
@@ -119,10 +131,51 @@ impl TapStates {
             .read()
             .unwrap()
             .values()
-            .flatten()
+            .flat_map(|(_, addresses)| addresses)
             .map(IpNet::addr)
             .filter(|&addr| is_return_route_source(addr))
             .collect()
+    }
+
+    pub(crate) fn listen_endpoints(&self) -> Vec<TapListenEndpoint> {
+        let endpoints: BTreeSet<TapListenEndpoint> = self
+            .interfaces
+            .read()
+            .unwrap()
+            .iter()
+            .flat_map(|(&ifindex, (iface, addresses))| {
+                addresses.iter().filter_map(move |prefix| {
+                    let address = prefix.addr();
+                    is_return_route_source(address).then(|| TapListenEndpoint {
+                        ifindex,
+                        iface: iface.clone(),
+                        address,
+                    })
+                })
+            })
+            .collect();
+        endpoints.into_iter().collect()
+    }
+
+    pub(crate) fn subscribe_listen_endpoints(&self) -> watch::Receiver<Vec<TapListenEndpoint>> {
+        self.listen_endpoints_tx.subscribe()
+    }
+
+    pub(crate) fn route_source_for(&self, target: IpAddr) -> Option<(u32, String, IpAddr)> {
+        self.interfaces
+            .read()
+            .unwrap()
+            .iter()
+            .flat_map(|(&ifindex, (iface, addresses))| {
+                addresses.iter().filter_map(move |prefix| {
+                    let source = prefix.addr();
+                    let same_family = prefix.addr().is_ipv4() == target.is_ipv4();
+                    (same_family && is_return_route_source(source) && prefix.contains(&target))
+                        .then(|| (prefix.prefix_len(), ifindex, iface.clone(), source))
+                })
+            })
+            .max_by_key(|(len, _, _, _)| *len)
+            .map(|(_, ifindex, iface, source)| (ifindex, iface, source))
     }
 
     pub fn subscribe_source_addresses(&self) -> watch::Receiver<BTreeSet<IpAddr>> {
@@ -136,6 +189,14 @@ impl TapStates {
                 return false;
             }
             *current = next;
+            true
+        });
+        let next_endpoints = self.listen_endpoints();
+        self.listen_endpoints_tx.send_if_modified(|current| {
+            if *current == next_endpoints {
+                return false;
+            }
+            *current = next_endpoints;
             true
         });
     }

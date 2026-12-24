@@ -139,7 +139,11 @@ impl Tap {
         );
         let routes =
             ManagedRoutes::new(index, states.route_protocol, states.route_snapshots.clone());
-        states.interfaces.write().unwrap().insert(index, Vec::new());
+        states
+            .interfaces
+            .write()
+            .unwrap()
+            .insert(index, (name.clone(), Vec::new()));
         states.invalidate_address_snapshot();
         Ok(Self {
             device: Arc::new(device),
@@ -233,12 +237,10 @@ impl Tap {
         if changed {
             self.interface.states.invalidate_address_snapshot();
             self.interface.states.route_snapshots.invalidate();
-            self.interface
-                .states
-                .interfaces
-                .write()
-                .unwrap()
-                .insert(self.interface.index, self.addresses.actual().to_vec());
+            self.interface.states.interfaces.write().unwrap().insert(
+                self.interface.index,
+                (self.name.clone(), self.addresses.actual().to_vec()),
+            );
             self.interface.states.publish_source_addresses();
         }
         Ok(changed)

@@ -64,6 +64,8 @@ async fn control_authenticates_and_manages_native_membership() {
             moon_probe: None,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             policy_rules: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            port_forward: None,
         },
     );
 
@@ -119,7 +121,8 @@ async fn control_authenticates_and_manages_native_membership() {
                 "networkProbe": cfg!(feature = "network-probe"),
                 "peerSpeedTest": cfg!(feature = "peer-speed-test"),
                 "linuxSplitDns": cfg!(all(target_os = "linux", feature = "linux-split-dns")),
-                "perAppRouting": false
+                "perAppRouting": false,
+                "portForwarding": false
             }))
         )
     );
@@ -335,6 +338,8 @@ async fn control_serializes_settings_updates_and_reports_write_errors() {
             moon_probe: None,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             policy_rules: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            port_forward: None,
         },
     );
     let path = "/config/settings";
@@ -544,6 +549,8 @@ async fn moon_operations_report_pending_seed_requests() {
             moon_probe: None,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             policy_rules: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            port_forward: None,
         },
     );
     let path = "/moon/0123456789";
@@ -676,6 +683,8 @@ async fn per_app_routing_endpoint_validates_inputs_and_requires_policy_rules() {
             moon_probe: None,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             policy_rules: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            port_forward: None,
         },
     );
     let path = "/config/per-app-routing";
@@ -717,5 +726,85 @@ async fn per_app_routing_endpoint_validates_inputs_and_requires_policy_rules() {
         .0,
         StatusCode::NOT_IMPLEMENTED
     );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn port_forwarding_endpoint_persists_validates_and_reports_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirectoryStateStore::open(dir.path()).unwrap();
+    let runtime = NodeRuntime::start(store, Detached, NodeOptions::default())
+        .await
+        .unwrap();
+    let taps = TapStates::default();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let controller = crate::port_forward::PortForwardController::new(taps.clone());
+    let app = router(
+        runtime.handle(),
+        TOKEN,
+        taps,
+        NetworkPolicies::open(dir.path()).unwrap(),
+        TransportStatus::test_fixture(9993),
+        LocalManagement {
+            home_dir: dir.path().to_owned(),
+            config: Arc::default(),
+            bind_override: None,
+            sso: None,
+            mutations: Default::default(),
+            #[cfg(feature = "moon-endpoints")]
+            moon_probe: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            policy_rules: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            port_forward: Some(controller.clone()),
+        },
+    );
+    let path = "/config/port-forwarding";
+    for method in ["GET", "PUT"] {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"enabled":false,"rules":[]}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let (status, bad_body) = call(
+            &app,
+            "PUT",
+            path,
+            r#"{"enabled":true,"rules":[{"protocol":"tcp","listenPort":31022,"targetAddress":"0.0.0.0","targetPort":22}]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(bad_body.unwrap().get("error").is_some());
+
+        let (status, saved) = call(
+            &app,
+            "PUT",
+            path,
+            r#"{"enabled":true,"allowedSources":["10.244.4.9/24"],"rules":[{"protocol":"both","listenPort":31022,"targetAddress":"127.0.0.1","targetPort":30022,"label":"ssh"}]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let saved = saved.unwrap();
+        assert_eq!(saved["enabled"], true);
+        assert_eq!(saved["allowedSources"], json!(["10.244.4.0/24"]));
+        assert_eq!(saved["active"]["active"], true);
+        assert_eq!(saved["active"]["activeListeners"], 0);
+
+        let (status, readback) = call(&app, "GET", path, "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(readback.unwrap(), saved);
+        let (cap_status, caps) = call(&app, "GET", "/capabilities", "").await;
+        assert_eq!(cap_status, StatusCode::OK);
+        assert_eq!(caps.unwrap()["portForwarding"], true);
+        controller.remove().await;
+    }
     runtime.shutdown().await.unwrap();
 }

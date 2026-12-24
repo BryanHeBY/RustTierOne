@@ -110,6 +110,8 @@ struct Control {
     moon_probe: Option<crate::moon_probe::MoonProbe>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     policy_rules: Option<crate::per_app::PolicyRuleController>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    port_forward: Option<crate::port_forward::PortForwardController>,
 }
 
 pub struct LocalManagement {
@@ -122,6 +124,8 @@ pub struct LocalManagement {
     pub(crate) moon_probe: Option<crate::moon_probe::MoonProbe>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) policy_rules: Option<crate::per_app::PolicyRuleController>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) port_forward: Option<crate::port_forward::PortForwardController>,
 }
 
 pub fn router(
@@ -165,6 +169,8 @@ pub fn router(
             moon_probe: local.moon_probe,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             policy_rules: local.policy_rules,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            port_forward: local.port_forward,
         })
         .merge(browser)
 }

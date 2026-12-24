@@ -1,0 +1,804 @@
+//! Optional TCP/UDP port forwarding bound exclusively on active RustTier virtual interfaces.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use rusttier_management_client::port_forwarding::{
+    PortForwardActive, PortForwardBoundEndpoint, PortForwardConfig, PortForwardProtocol,
+    PortForwardStatus, SourcePrefix,
+};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
+use tokio::sync::{Mutex, Semaphore, watch};
+use tokio::task::JoinHandle;
+
+use crate::tap::{TapListenEndpoint, TapStates};
+
+const MAX_TCP_FLOWS_PER_LISTENER: usize = 64;
+const MAX_UDP_SESSIONS_PER_LISTENER: usize = 128;
+const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const UDP_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UDP_BUFFER_SIZE: usize = 65_507;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum TransportProto {
+    Tcp,
+    Udp,
+}
+
+impl TransportProto {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+
+    const fn as_config_proto(self) -> PortForwardProtocol {
+        match self {
+            Self::Tcp => PortForwardProtocol::Tcp,
+            Self::Udp => PortForwardProtocol::Udp,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ListenerSpec {
+    protocol: TransportProto,
+    ifindex: u32,
+    iface: String,
+    listen_address: IpAddr,
+    listen_port: u16,
+    target: SocketAddr,
+    allowed_sources: Vec<SourcePrefix>,
+}
+
+struct RunningListener {
+    stop_tx: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl RunningListener {
+    async fn stop(self) {
+        let _ = self.stop_tx.send(true);
+        let _ = self.task.await;
+    }
+}
+
+#[derive(Default)]
+struct PortForwardState {
+    config: PortForwardConfig,
+    endpoints: Vec<TapListenEndpoint>,
+    listeners: BTreeMap<ListenerSpec, RunningListener>,
+    active: PortForwardActive,
+}
+
+/// Manages TCP/UDP forwarding listeners restricted to active RustTier virtual interfaces.
+#[derive(Clone)]
+pub(crate) struct PortForwardController {
+    taps: TapStates,
+    inner: Arc<Mutex<PortForwardState>>,
+}
+
+impl PortForwardController {
+    pub(crate) fn new(taps: TapStates) -> Self {
+        let endpoints = taps.listen_endpoints();
+        Self {
+            taps,
+            inner: Arc::new(Mutex::new(PortForwardState {
+                endpoints,
+                ..PortForwardState::default()
+            })),
+        }
+    }
+
+    pub(crate) async fn apply(
+        &self,
+        config: PortForwardConfig,
+    ) -> Result<PortForwardStatus, String> {
+        let normalized = config.normalized()?;
+        let mut state = self.inner.lock().await;
+        state.config = normalized;
+        self.reconcile_locked(&mut state).await;
+        Ok(PortForwardStatus {
+            config: state.config.clone(),
+            active: state.active.clone(),
+        })
+    }
+
+    pub(crate) async fn set_endpoints(&self, endpoints: Vec<TapListenEndpoint>) {
+        let mut state = self.inner.lock().await;
+        if state.endpoints == endpoints {
+            return;
+        }
+        state.endpoints = endpoints;
+        self.reconcile_locked(&mut state).await;
+    }
+
+    pub(crate) async fn status(&self) -> PortForwardStatus {
+        let state = self.inner.lock().await;
+        PortForwardStatus {
+            config: state.config.clone(),
+            active: state.active.clone(),
+        }
+    }
+
+    pub(crate) fn spawn_sync(
+        &self,
+        mut rx: watch::Receiver<Vec<TapListenEndpoint>>,
+    ) -> JoinHandle<()> {
+        let controller = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let endpoints = rx.borrow_and_update().clone();
+                controller.set_endpoints(endpoints).await;
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    pub(crate) async fn remove(&self) {
+        let mut state = self.inner.lock().await;
+        let running = std::mem::take(&mut state.listeners);
+        for (_, listener) in running {
+            listener.stop().await;
+        }
+        state.active = PortForwardActive::default();
+    }
+
+    async fn reconcile_locked(&self, state: &mut PortForwardState) {
+        let has_enabled_rules = state.config.rules.iter().any(|rule| rule.enabled);
+        if !state.config.enabled || !has_enabled_rules {
+            let running = std::mem::take(&mut state.listeners);
+            for (_, listener) in running {
+                listener.stop().await;
+            }
+            state.active = PortForwardActive::default();
+            return;
+        }
+
+        let allowed_sources = match state.config.parsed_sources() {
+            Ok(sources) => sources,
+            Err(error) => {
+                let running = std::mem::take(&mut state.listeners);
+                for (_, listener) in running {
+                    listener.stop().await;
+                }
+                state.active = PortForwardActive {
+                    active: true,
+                    last_error: Some(error),
+                    ..PortForwardActive::default()
+                };
+                return;
+            }
+        };
+
+        let mut warnings = Vec::new();
+        let mut rule_errors = Vec::new();
+        let desired = if state.endpoints.is_empty() {
+            warnings.push("No active RustTier virtual interface addresses available yet".into());
+            BTreeSet::new()
+        } else {
+            build_desired_specs(
+                &state.config,
+                &state.endpoints,
+                &allowed_sources,
+                &mut warnings,
+            )
+        };
+
+        // Stop listeners that are no longer desired before opening replacements.
+        let obsolete: Vec<ListenerSpec> = state
+            .listeners
+            .keys()
+            .filter(|spec| !desired.contains(*spec))
+            .cloned()
+            .collect();
+        for spec in obsolete {
+            if let Some(listener) = state.listeners.remove(&spec) {
+                listener.stop().await;
+            }
+        }
+
+        // Keep unchanged running listeners alive and bind only newly requested specs.
+        for spec in desired {
+            if state.listeners.contains_key(&spec) {
+                continue;
+            }
+            match spawn_listener(spec.clone(), self.taps.clone()) {
+                Ok(running) => {
+                    state.listeners.insert(spec, running);
+                }
+                Err(error) => {
+                    let message = format!(
+                        "{} {}:{} ({}) -> {}: {error}",
+                        spec.protocol.as_str(),
+                        spec.listen_address,
+                        spec.listen_port,
+                        spec.iface,
+                        spec.target
+                    );
+                    eprintln!("rusttier-one port forwarding bind failed: {message}");
+                    rule_errors.push(message);
+                }
+            }
+        }
+
+        let bound_endpoints: BTreeSet<PortForwardBoundEndpoint> = state
+            .listeners
+            .keys()
+            .map(|spec| PortForwardBoundEndpoint {
+                interface: spec.iface.clone(),
+                address: spec.listen_address,
+            })
+            .collect();
+        state.active = PortForwardActive {
+            active: true,
+            active_listeners: state.listeners.len(),
+            bound_endpoints: bound_endpoints.into_iter().collect(),
+            rule_errors,
+            warnings,
+            last_error: None,
+        };
+    }
+}
+
+fn build_desired_specs(
+    config: &PortForwardConfig,
+    endpoints: &[TapListenEndpoint],
+    allowed_sources: &[SourcePrefix],
+    warnings: &mut Vec<String>,
+) -> BTreeSet<ListenerSpec> {
+    let active_rt_ips: BTreeSet<IpAddr> = endpoints.iter().map(|ep| ep.address).collect();
+    let enabled_ranges: Vec<(PortForwardProtocol, u16, u16)> = config
+        .rules
+        .iter()
+        .filter(|rule| rule.enabled)
+        .map(|rule| (rule.protocol, rule.listen_port, rule.listen_end()))
+        .collect();
+    let mut skipped_loops = BTreeSet::new();
+    let mut desired = BTreeSet::new();
+
+    for rule in config.rules.iter().filter(|rule| rule.enabled) {
+        let span = rule.listen_end().saturating_sub(rule.listen_port);
+        for offset in 0..=span {
+            let listen_port = rule.listen_port + offset;
+            let target_port = rule.target_port + offset;
+            let target = SocketAddr::new(rule.target_address, target_port);
+            for proto in [TransportProto::Tcp, TransportProto::Udp] {
+                let included = match proto {
+                    TransportProto::Tcp => rule.protocol.includes_tcp(),
+                    TransportProto::Udp => rule.protocol.includes_udp(),
+                };
+                if !included {
+                    continue;
+                }
+                let hits_self_listener = active_rt_ips.contains(&rule.target_address)
+                    && enabled_ranges.iter().any(|&(other_proto, lo, hi)| {
+                        proto.as_config_proto().overlaps(other_proto)
+                            && (lo..=hi).contains(&target_port)
+                    });
+                if hits_self_listener {
+                    skipped_loops.insert((proto, listen_port, target));
+                    continue;
+                }
+                for endpoint in endpoints {
+                    desired.insert(ListenerSpec {
+                        protocol: proto,
+                        ifindex: endpoint.ifindex,
+                        iface: endpoint.iface.clone(),
+                        listen_address: endpoint.address,
+                        listen_port,
+                        target,
+                        allowed_sources: allowed_sources.to_vec(),
+                    });
+                }
+            }
+        }
+    }
+
+    for (proto, listen_port, target) in skipped_loops {
+        warnings.push(format!(
+            "skipped forwarding {} {} -> {} because it targets an active RustTier listener on this node",
+            proto.as_str(),
+            listen_port,
+            target
+        ));
+    }
+
+    desired
+}
+
+fn source_allowed(allowed: &[SourcePrefix], addr: IpAddr) -> bool {
+    allowed.is_empty() || allowed.iter().any(|prefix| prefix.contains(addr))
+}
+
+fn bind_socket(spec: &ListenerSpec, sock_type: Type, protocol: Protocol) -> io::Result<Socket> {
+    let domain = match spec.listen_address {
+        IpAddr::V4(_) => Domain::IPV4,
+        IpAddr::V6(_) => Domain::IPV6,
+    };
+    let socket = Socket::new(domain, sock_type, Some(protocol))?;
+    socket.set_reuse_address(true)?;
+    if spec.listen_address.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    if spec.ifindex > 0 && !spec.iface.is_empty() {
+        socket.bind_device(Some(spec.iface.as_bytes()))?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::new(spec.listen_address, spec.listen_port).into())?;
+    Ok(socket)
+}
+
+fn spawn_listener(spec: ListenerSpec, taps: TapStates) -> io::Result<RunningListener> {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let task = match spec.protocol {
+        TransportProto::Tcp => {
+            let socket = bind_socket(&spec, Type::STREAM, Protocol::TCP)?;
+            socket.listen(64)?;
+            let std_listener: std::net::TcpListener = socket.into();
+            let listener = TcpListener::from_std(std_listener)?;
+            tokio::spawn(run_tcp_listener(
+                listener,
+                spec.target,
+                spec.allowed_sources,
+                taps,
+                stop_rx,
+            ))
+        }
+        TransportProto::Udp => {
+            let socket = bind_socket(&spec, Type::DGRAM, Protocol::UDP)?;
+            let std_socket: std::net::UdpSocket = socket.into();
+            let listener = Arc::new(UdpSocket::from_std(std_socket)?);
+            tokio::spawn(run_udp_listener(
+                listener,
+                spec.target,
+                spec.allowed_sources,
+                taps,
+                stop_rx,
+            ))
+        }
+    };
+    Ok(RunningListener { stop_tx, task })
+}
+
+async fn connect_tcp_upstream(target: SocketAddr, taps: &TapStates) -> io::Result<TcpStream> {
+    let socket = match target {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    socket.set_nodelay(true)?;
+    if let Some((ifindex, iface, local_ip)) = taps.route_source_for(target.ip()) {
+        if ifindex > 0 && !iface.is_empty() {
+            SockRef::from(&socket).bind_device(Some(iface.as_bytes()))?;
+        }
+        socket.bind(SocketAddr::new(local_ip, 0))?;
+    }
+    tokio::time::timeout(TCP_CONNECT_TIMEOUT, socket.connect(target))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream TCP connect timed out"))?
+}
+
+async fn wait_stop(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&stopped| stopped).await;
+}
+
+async fn run_tcp_listener(
+    listener: TcpListener,
+    target: SocketAddr,
+    allowed_sources: Vec<SourcePrefix>,
+    taps: TapStates,
+    stop_rx: watch::Receiver<bool>,
+) {
+    let slots = Arc::new(Semaphore::new(MAX_TCP_FLOWS_PER_LISTENER));
+    let mut loop_stop = stop_rx.clone();
+    loop {
+        tokio::select! {
+            _ = wait_stop(&mut loop_stop) => return,
+            accepted = listener.accept() => {
+                let Ok((mut inbound, peer)) = accepted else {
+                    if *stop_rx.borrow() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                };
+                if !source_allowed(&allowed_sources, peer.ip()) {
+                    continue;
+                }
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let _ = inbound.set_nodelay(true);
+                let taps = taps.clone();
+                let mut flow_stop = stop_rx.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut outbound = tokio::select! {
+                        _ = wait_stop(&mut flow_stop) => return,
+                        connected = connect_tcp_upstream(target, &taps) => {
+                            match connected {
+                                Ok(stream) => stream,
+                                Err(_) => return,
+                            }
+                        }
+                    };
+                    let _ = outbound.set_nodelay(true);
+                    tokio::select! {
+                        _ = wait_stop(&mut flow_stop) => {}
+                        _ = copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    }
+                });
+            }
+        }
+    }
+}
+
+struct UdpSession {
+    upstream: Arc<UdpSocket>,
+    last_active_ms: Arc<AtomicU64>,
+    reply_task: JoinHandle<()>,
+}
+
+fn open_udp_upstream(target: SocketAddr, taps: &TapStates) -> io::Result<UdpSocket> {
+    let domain = match target {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_nonblocking(true)?;
+    if let Some((ifindex, iface, local_ip)) = taps.route_source_for(target.ip()) {
+        if ifindex > 0 && !iface.is_empty() {
+            socket.bind_device(Some(iface.as_bytes()))?;
+        }
+        socket.bind(&SocketAddr::new(local_ip, 0).into())?;
+    } else {
+        let bind_addr = match target {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+        socket.bind(&bind_addr.into())?;
+    }
+    let std_socket: std::net::UdpSocket = socket.into();
+    UdpSocket::from_std(std_socket)
+}
+
+async fn run_udp_listener(
+    listener: Arc<UdpSocket>,
+    target: SocketAddr,
+    allowed_sources: Vec<SourcePrefix>,
+    taps: TapStates,
+    stop_rx: watch::Receiver<bool>,
+) {
+    let started = Instant::now();
+    let now_ms = || started.elapsed().as_millis() as u64;
+    let idle_ms = UDP_SESSION_IDLE_TIMEOUT.as_millis() as u64;
+    let mut sessions: HashMap<SocketAddr, UdpSession> = HashMap::new();
+    let mut buf = vec![0u8; UDP_BUFFER_SIZE];
+    let mut sweep = tokio::time::interval(UDP_SWEEP_INTERVAL);
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut loop_stop = stop_rx.clone();
+
+    loop {
+        tokio::select! {
+            _ = wait_stop(&mut loop_stop) => {
+                for (_, session) in sessions.drain() {
+                    session.reply_task.abort();
+                }
+                return;
+            }
+            _ = sweep.tick() => {
+                let current = now_ms();
+                sessions.retain(|_, session| {
+                    let alive = !session.reply_task.is_finished()
+                        && current.saturating_sub(session.last_active_ms.load(Ordering::Relaxed))
+                            < idle_ms;
+                    if !alive {
+                        session.reply_task.abort();
+                    }
+                    alive
+                });
+            }
+            received = listener.recv_from(&mut buf) => {
+                let Ok((len, peer)) = received else {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                };
+                if !source_allowed(&allowed_sources, peer.ip()) {
+                    continue;
+                }
+                let stamp = now_ms();
+                if let Some(session) = sessions.get(&peer)
+                    && !session.reply_task.is_finished()
+                {
+                    session.last_active_ms.store(stamp, Ordering::Relaxed);
+                    let _ = session.upstream.send(&buf[..len]).await;
+                    continue;
+                }
+                sessions.remove(&peer);
+                if sessions.len() >= MAX_UDP_SESSIONS_PER_LISTENER {
+                    continue;
+                }
+                let Ok(upstream) = open_udp_upstream(target, &taps) else {
+                    continue;
+                };
+                if upstream.connect(target).await.is_err() {
+                    continue;
+                }
+                let upstream = Arc::new(upstream);
+                let last_active_ms = Arc::new(AtomicU64::new(stamp));
+                let reply_socket = upstream.clone();
+                let listener_tx = listener.clone();
+                let reply_active = last_active_ms.clone();
+                let mut reply_stop = stop_rx.clone();
+                let reply_task = tokio::spawn(async move {
+                    let mut reply_buf = vec![0u8; UDP_BUFFER_SIZE];
+                    loop {
+                        tokio::select! {
+                            _ = wait_stop(&mut reply_stop) => return,
+                            res = reply_socket.recv(&mut reply_buf) => {
+                                match res {
+                                    Ok(n) => {
+                                        reply_active.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                        let _ = listener_tx.send_to(&reply_buf[..n], peer).await;
+                                    }
+                                    Err(_) => return,
+                                }
+                            }
+                        }
+                    }
+                });
+                let _ = upstream.send(&buf[..len]).await;
+                sessions.insert(
+                    peer,
+                    UdpSession {
+                        upstream,
+                        last_active_ms,
+                        reply_task,
+                    },
+                );
+            }
+        }
+    }
+    for (_, session) in sessions.drain() {
+        session.reply_task.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusttier_management_client::port_forwarding::PortForwardRule;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn free_tcp_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn free_udp_port() -> u16 {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn loopback_endpoint() -> TapListenEndpoint {
+        TapListenEndpoint {
+            ifindex: 0,
+            iface: "lo".into(),
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        }
+    }
+
+    #[tokio::test]
+    async fn forwards_tcp_udp_both_ranges_and_enforces_sources_and_teardown() {
+        let tcp_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_target = tcp_echo.local_addr().unwrap().port();
+        let tcp_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = tcp_echo.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_target = udp_echo.local_addr().unwrap().port();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            loop {
+                let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await else {
+                    break;
+                };
+                let _ = udp_echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let tcp_listen = free_tcp_port();
+        let udp_listen = free_udp_port();
+        let both_listen = free_tcp_port();
+        let range_a = free_tcp_port();
+        let range_b = range_a.checked_add(1).unwrap_or(range_a - 1);
+        let range_base = range_a.min(range_b);
+
+        let controller = PortForwardController::new(TapStates::default());
+        // Enabled without RT addresses reports warning and binds zero listeners.
+        let status = controller
+            .apply(PortForwardConfig {
+                enabled: true,
+                allowed_sources: Vec::new(),
+                rules: vec![PortForwardRule {
+                    protocol: PortForwardProtocol::Tcp,
+                    listen_port: tcp_listen,
+                    target_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    target_port: tcp_target,
+                    enabled: true,
+                    ..Default::default()
+                }],
+            })
+            .await
+            .unwrap();
+        assert!(status.active.active);
+        assert_eq!(status.active.active_listeners, 0);
+        assert!(!status.active.warnings.is_empty());
+
+        controller.set_endpoints(vec![loopback_endpoint()]).await;
+        let status = controller
+            .apply(PortForwardConfig {
+                enabled: true,
+                allowed_sources: Vec::new(),
+                rules: vec![
+                    PortForwardRule {
+                        protocol: PortForwardProtocol::Tcp,
+                        listen_port: tcp_listen,
+                        target_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        target_port: tcp_target,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    PortForwardRule {
+                        protocol: PortForwardProtocol::Udp,
+                        listen_port: udp_listen,
+                        target_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        target_port: udp_target,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    PortForwardRule {
+                        protocol: PortForwardProtocol::Both,
+                        listen_port: both_listen,
+                        target_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        target_port: tcp_target,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    PortForwardRule {
+                        protocol: PortForwardProtocol::Tcp,
+                        listen_port: range_base,
+                        listen_port_end: Some(range_base + 1),
+                        target_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        target_port: tcp_target,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    // Self-loop targeting active loopback RT listener must be skipped with warning.
+                    PortForwardRule {
+                        protocol: PortForwardProtocol::Tcp,
+                        listen_port: free_tcp_port(),
+                        target_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        target_port: tcp_listen,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+        assert!(
+            status
+                .active
+                .warnings
+                .iter()
+                .any(|w| w.contains("targets an active RustTier listener")),
+            "expected self-loop warning, got {:?}",
+            status.active.warnings
+        );
+        assert!(
+            status
+                .active
+                .bound_endpoints
+                .iter()
+                .any(|ep| ep.interface == "lo")
+        );
+
+        // Verify TCP forwarding.
+        let mut client = TcpStream::connect(("127.0.0.1", tcp_listen)).await.unwrap();
+        client.write_all(b"tcp-ping").await.unwrap();
+        let mut reply = [0u8; 8];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"tcp-ping");
+
+        // Verify UDP forwarding.
+        let uclient = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        uclient
+            .send_to(b"udp-ping", ("127.0.0.1", udp_listen))
+            .await
+            .unwrap();
+        let mut ubuf = [0u8; 32];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), uclient.recv_from(&mut ubuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&ubuf[..n], b"udp-ping");
+
+        // Verify `both` forwards TCP as well.
+        let mut both_client = TcpStream::connect(("127.0.0.1", both_listen))
+            .await
+            .unwrap();
+        both_client.write_all(b"both-tcp").await.unwrap();
+        let mut breply = [0u8; 8];
+        both_client.read_exact(&mut breply).await.unwrap();
+        assert_eq!(&breply, b"both-tcp");
+
+        // Verify allowed_sources blocks non-matching peer (127.0.0.1 not in 10.244.0.0/16).
+        controller
+            .apply(PortForwardConfig {
+                enabled: true,
+                allowed_sources: vec!["10.244.0.0/16".into()],
+                rules: vec![PortForwardRule {
+                    protocol: PortForwardProtocol::Udp,
+                    listen_port: udp_listen,
+                    target_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    target_port: udp_target,
+                    enabled: true,
+                    ..Default::default()
+                }],
+            })
+            .await
+            .unwrap();
+        uclient
+            .send_to(b"blocked", ("127.0.0.1", udp_listen))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), uclient.recv_from(&mut ubuf))
+                .await
+                .is_err()
+        );
+
+        // Teardown removes all listeners cleanly.
+        controller.remove().await;
+        let after = controller.status().await;
+        assert!(!after.active.active);
+        assert_eq!(after.active.active_listeners, 0);
+        assert!(TcpStream::connect(("127.0.0.1", tcp_listen)).await.is_err());
+
+        tcp_task.abort();
+        udp_task.abort();
+    }
+}

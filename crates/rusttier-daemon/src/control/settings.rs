@@ -15,6 +15,7 @@ use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 #[cfg(feature = "peer-speed-test")]
 use rusttier_management_client::peer_speed_test::SpeedTestResponderSetting;
 use rusttier_management_client::per_app_routing::PerAppRoutingConfig;
+use rusttier_management_client::port_forwarding::PortForwardConfig;
 use serde_json::{Map, Value, json};
 
 use crate::config::LocalConfig;
@@ -40,19 +41,27 @@ pub(super) fn routes() -> Router<Control> {
         "/config/peer-speed-test-responder",
         get(speed_test_responder).patch(edit_speed_test_responder),
     );
-    routes.route(
-        "/config/per-app-routing",
-        get(per_app_routing).put(update_per_app_routing),
-    )
+    routes
+        .route(
+            "/config/per-app-routing",
+            get(per_app_routing).put(update_per_app_routing),
+        )
+        .route(
+            "/config/port-forwarding",
+            get(port_forwarding).put(update_port_forwarding),
+        )
 }
 
 async fn capabilities(State(control): State<Control>) -> Json<Capabilities> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    let per_app_routing = control.policy_rules.is_some();
+    let (per_app_routing, port_forwarding) = (
+        control.policy_rules.is_some(),
+        control.port_forward.is_some(),
+    );
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let per_app_routing = {
+    let (per_app_routing, port_forwarding) = {
         let _ = &control;
-        false
+        (false, false)
     };
     Json(Capabilities {
         moon_endpoints: cfg!(feature = "moon-endpoints"),
@@ -62,6 +71,7 @@ async fn capabilities(State(control): State<Control>) -> Json<Capabilities> {
         peer_speed_test: cfg!(feature = "peer-speed-test"),
         linux_split_dns: cfg!(all(target_os = "linux", feature = "linux-split-dns")),
         per_app_routing,
+        port_forwarding,
     })
 }
 
@@ -102,6 +112,49 @@ async fn update_per_app_routing(
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         let _ = (&control, normalized);
+        Err(StatusCode::NOT_IMPLEMENTED.into())
+    }
+}
+
+async fn port_forwarding(State(control): State<Control>) -> Result {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(controller) = &control.port_forward {
+        let status = controller.status().await;
+        return Ok(Json(json!(status)));
+    }
+    let _ = &control;
+    Err(StatusCode::NOT_IMPLEMENTED.into())
+}
+
+async fn update_port_forwarding(
+    State(control): State<Control>,
+    Json(request): Json<PortForwardConfig>,
+) -> Result {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let normalized = request.normalized().map_err(|message| {
+            super::ApiError::JsonStatus(StatusCode::BAD_REQUEST, json!({ "error": message }))
+        })?;
+        let Some(controller) = control.port_forward.clone() else {
+            return Err(StatusCode::NOT_IMPLEMENTED.into());
+        };
+        let persisted = serde_json::to_value(&normalized).map_err(config_error)?;
+        let _ = write_settings(control, move |config| {
+            settings_mut(config)?.insert("portForwarding".into(), persisted);
+            Ok(())
+        })
+        .await?;
+        match controller.apply(normalized).await {
+            Ok(status) => Ok(Json(json!(status))),
+            Err(message) => Err(super::ApiError::JsonStatus(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": message }),
+            )),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (&control, request);
         Err(StatusCode::NOT_IMPLEMENTED.into())
     }
 }

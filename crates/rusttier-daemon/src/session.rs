@@ -367,6 +367,15 @@ pub(super) async fn run(
     } else {
         None
     };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let port_forward =
+        (!options.headless).then(|| crate::port_forward::PortForwardController::new(taps.clone()));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(controller) = &port_forward
+        && let Err(error) = controller.apply(live.port_forwarding.clone()).await
+    {
+        eprintln!("rusttier-one could not initialize port forwarding: {error}");
+    }
     let reload = reload::Reload {
         home: home.to_owned(),
         bind: options.bind,
@@ -384,6 +393,10 @@ pub(super) async fn run(
         policy_rules: policy_rules.clone(),
         #[cfg(any(target_os = "linux", target_os = "android"))]
         per_app_routing: live.per_app_routing,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        port_forward: port_forward.clone(),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        port_forwarding: live.port_forwarding,
     };
     let sso = sso::Sso::new(runtime.handle(), port, home)
         .inspect_err(|error| eprintln!("rusttier-one could not initialize OIDC: {error}"))
@@ -410,6 +423,8 @@ pub(super) async fn run(
             )),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             policy_rules: policy_rules.clone(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            port_forward: port_forward.clone(),
         },
     )
     .merge(metrics::router(metrics_path, &token, &metrics_token));
@@ -421,6 +436,9 @@ pub(super) async fn run(
     if let Err(error) = discovery.publish(port) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
+            if let Some(controller) = port_forward {
+                controller.remove().await;
+            }
             subnet_forward.remove().await;
             if let Some(rules) = policy_rules {
                 rules.remove().await;
@@ -451,6 +469,10 @@ pub(super) async fn run(
     let policy_source_task = policy_rules
         .as_ref()
         .map(|controller| controller.spawn_source_sync(taps.subscribe_source_addresses()));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let port_forward_task = port_forward
+        .as_ref()
+        .map(|controller| controller.spawn_sync(taps.subscribe_listen_endpoints()));
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let subnet_forward_task =
         subnet_forward.spawn_sync(taps.clone(), taps.subscribe_local_gateway_routes());
@@ -534,6 +556,13 @@ pub(super) async fn run(
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
+        if let Some(task) = port_forward_task {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(controller) = port_forward {
+            controller.remove().await;
+        }
         subnet_forward_task.abort();
         let _ = subnet_forward_task.await;
         if let Some(task) = policy_source_task {

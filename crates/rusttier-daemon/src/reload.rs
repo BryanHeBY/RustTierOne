@@ -30,6 +30,8 @@ pub struct LiveSettings {
     pub moon_endpoints: crate::moon_endpoints::Config,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub per_app_routing: rusttier_management_client::per_app_routing::PerAppRoutingConfig,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub port_forwarding: rusttier_management_client::port_forwarding::PortForwardConfig,
 }
 
 impl LiveSettings {
@@ -52,6 +54,8 @@ impl LiveSettings {
             )?,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             per_app_routing: config.settings.per_app_routing()?,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            port_forwarding: config.settings.port_forwarding()?,
         })
     }
 }
@@ -73,6 +77,10 @@ pub struct Reload {
     pub policy_rules: Option<crate::per_app::PolicyRuleController>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub per_app_routing: rusttier_management_client::per_app_routing::PerAppRoutingConfig,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub port_forward: Option<crate::port_forward::PortForwardController>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub port_forwarding: rusttier_management_client::port_forwarding::PortForwardConfig,
 }
 
 impl Reload {
@@ -206,6 +214,16 @@ impl Reload {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(controller) = &self.policy_rules {
             controller.refresh_if_catalog_changed().await?;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if next.port_forwarding != self.port_forwarding {
+            if let Some(controller) = &self.port_forward {
+                controller
+                    .apply(next.port_forwarding.clone())
+                    .await
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            }
+            self.port_forwarding = next.port_forwarding;
         }
         if *current != source {
             *current = source;

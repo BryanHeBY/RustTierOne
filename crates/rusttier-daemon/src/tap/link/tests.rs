@@ -2305,3 +2305,519 @@ async fn kernel_tap_subnet_forwarding_and_nat_exemption() {
         !v4_rules.contains("9499:") && !v4_rules.contains("9500:") && !v4_rules.contains("9501:")
     );
 }
+
+#[allow(clippy::too_many_arguments)]
+async fn tap_tcpv4_echo(
+    device: &AsyncDevice,
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+) {
+    device
+        .send(&tcpv4_frame(
+            dst_mac, src_mac, src_ip, dst_ip, sport, dport, 5000, 0, 0x02, b"",
+        ))
+        .await
+        .unwrap();
+    let syn_ack = recv_matching_frame(device, Duration::from_secs(2), |f| {
+        f.len() >= 54
+            && f[12..14] == [0x08, 0x00]
+            && f[23] == 6
+            && u16::from_be_bytes([f[34], f[35]]) == dport
+            && u16::from_be_bytes([f[36], f[37]]) == sport
+            && (f[47] & 0x12) == 0x12
+    })
+    .await;
+    let srv_seq = u32::from_be_bytes(syn_ack[38..42].try_into().unwrap());
+    device
+        .send(&tcpv4_frame(
+            dst_mac,
+            src_mac,
+            src_ip,
+            dst_ip,
+            sport,
+            dport,
+            5001,
+            srv_seq.wrapping_add(1),
+            0x10,
+            b"",
+        ))
+        .await
+        .unwrap();
+    device
+        .send(&tcpv4_frame(
+            dst_mac,
+            src_mac,
+            src_ip,
+            dst_ip,
+            sport,
+            dport,
+            5001,
+            srv_seq.wrapping_add(1),
+            0x18,
+            payload,
+        ))
+        .await
+        .unwrap();
+    let reply = recv_matching_frame(device, Duration::from_secs(2), |f| {
+        if f.len() < 54 || f[12..14] != [0x08, 0x00] || f[23] != 6 {
+            return false;
+        }
+        let ihl = ((f[14] & 0x0f) as usize) * 4;
+        let tcp_off = 14 + ihl;
+        if f.len() < tcp_off + 20 {
+            return false;
+        }
+        let data_off = ((f[tcp_off + 12] >> 4) as usize) * 4;
+        f.len() >= tcp_off + data_off
+            && u16::from_be_bytes([f[tcp_off], f[tcp_off + 1]]) == dport
+            && u16::from_be_bytes([f[tcp_off + 2], f[tcp_off + 3]]) == sport
+            && &f[tcp_off + data_off..] == payload
+    })
+    .await;
+    assert_eq!(&reply[26..30], &dst_ip);
+    assert_eq!(&reply[30..34], &src_ip);
+}
+
+#[tokio::test]
+#[ignore = "requires ip, /dev/net/tun, and CAP_NET_ADMIN in an isolated Linux network namespace"]
+async fn kernel_tap_port_forwarding_rt_interfaces_only_and_arbitrary_targets() {
+    use crate::routes::{ManagedProtocol, ManagedRulePriority, ManagedTable};
+    use rusttier_management_client::per_app_routing::{PerAppRoutingConfig, PerAppRoutingMode};
+    use rusttier_management_client::port_forwarding::{
+        PortForwardConfig, PortForwardProtocol, PortForwardRule,
+    };
+    use std::path::Path;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let table = ManagedTable::custom(249).unwrap();
+    let priority = ManagedRulePriority::new(9501).unwrap();
+    let states = TapStates::new(Path::new("/tmp"), ManagedProtocol::default(), table);
+
+    let pid = std::process::id();
+    let vp_name = format!("vpp{pid}");
+    let br_name = format!("brp{pid}");
+    ip(&["link", "add", &vp_name, "type", "dummy"]);
+    let _vp = DummyLinkGuard(vp_name.clone());
+    ip(&["link", "set", &vp_name, "up"]);
+    ip(&["address", "add", "172.19.0.1/30", "dev", &vp_name]);
+    ip(&["route", "add", "default", "dev", &vp_name, "table", "1009"]);
+    let _rule_vp = IpRuleGuard::add(&[
+        "rule", "add", "prio", "11000", "from", "all", "lookup", "1009",
+    ]);
+
+    ip(&["link", "add", &br_name, "type", "dummy"]);
+    let _br = DummyLinkGuard(br_name.clone());
+    ip(&["link", "set", &br_name, "up"]);
+    ip(&["address", "add", "10.10.4.1/24", "dev", &br_name]);
+    ip(&[
+        "route",
+        "add",
+        "10.10.4.0/24",
+        "dev",
+        &br_name,
+        "table",
+        "1008",
+    ]);
+    let _rule_br = IpRuleGuard::add(&[
+        "rule",
+        "add",
+        "prio",
+        "10500",
+        "to",
+        "10.10.4.0/24",
+        "lookup",
+        "1008",
+    ]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let packages_list = dir.path().join("packages.list");
+    let users_dir = dir.path().join("user");
+    fs::create_dir_all(users_dir.join("0")).unwrap();
+    fs::write(&packages_list, "").unwrap();
+    let policy_rules = crate::per_app::PolicyRuleController::install(
+        table,
+        priority,
+        PerAppRoutingConfig {
+            mode: PerAppRoutingMode::Allow,
+            packages: vec!["com.missing.app".into()],
+            include_root: false,
+            all_users: true,
+        },
+        states.return_route_sources(),
+        crate::per_app::PackageCatalogPaths {
+            packages_list,
+            users_dir,
+        },
+    )
+    .await
+    .unwrap();
+    let source_sync = policy_rules.spawn_source_sync(states.subscribe_source_addresses());
+
+    let mut cfg0 = route_fixture();
+    cfg0.id = 0x3001;
+    cfg0.mac = [0x02, 0x30, 0x01, 0x00, 0x00, 0x55];
+    cfg0.assigned_addresses = vec![prefix("10.244.4.55", 16), prefix("fd18:1234::55", 64)];
+    cfg0.routes.clear();
+    let mut rt0 = Tap::open(&cfg0, &states, false).await.unwrap();
+    let _ = fs::write(
+        format!("/proc/sys/net/ipv6/conf/{}/accept_dad", rt0.name),
+        "0\n",
+    );
+    let _ = fs::write(
+        format!("/proc/sys/net/ipv6/conf/{}/dad_transmits", rt0.name),
+        "0\n",
+    );
+    let _ = fs::write("/proc/sys/net/ipv4/conf/all/rp_filter", "1\n");
+    let _ = fs::write(
+        format!("/proc/sys/net/ipv4/conf/{}/rp_filter", rt0.name),
+        "1\n",
+    );
+    rt0.apply(&cfg0, &NetworkPolicy::default()).await.unwrap();
+    rt0.apply_routes(&cfg0, &NetworkPolicy::default(), false)
+        .await;
+
+    let mut cfg1 = route_fixture();
+    cfg1.id = 0x3002;
+    cfg1.mac = [0x02, 0x30, 0x02, 0x00, 0x00, 0x55];
+    cfg1.assigned_addresses = vec![prefix("172.28.0.55", 24)];
+    cfg1.routes.clear();
+    let mut rt1 = Tap::open(&cfg1, &states, false).await.unwrap();
+    let _ = fs::write(
+        format!("/proc/sys/net/ipv4/conf/{}/rp_filter", rt1.name),
+        "1\n",
+    );
+    rt1.apply(&cfg1, &NetworkPolicy::default()).await.unwrap();
+    rt1.apply_routes(&cfg1, &NetworkPolicy::default(), false)
+        .await;
+
+    let peer_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x30];
+    let peer2_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x31];
+    ip(&[
+        "neigh",
+        "replace",
+        "10.244.4.10",
+        "lladdr",
+        "02:aa:bb:cc:dd:30",
+        "dev",
+        &rt0.name,
+        "nud",
+        "permanent",
+    ]);
+    ip(&[
+        "neigh",
+        "replace",
+        "10.244.4.11",
+        "lladdr",
+        "02:aa:bb:cc:dd:31",
+        "dev",
+        &rt0.name,
+        "nud",
+        "permanent",
+    ]);
+    ip(&[
+        "neigh",
+        "replace",
+        "172.28.0.10",
+        "lladdr",
+        "02:aa:bb:cc:dd:30",
+        "dev",
+        &rt1.name,
+        "nud",
+        "permanent",
+    ]);
+
+    // Host loopback echo servers and local bridge echo servers (matching TCP+UDP port for `both`).
+    let host_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host_tcp_port = host_tcp.local_addr().unwrap().port();
+    let host_udp = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let host_udp_port = host_udp.local_addr().unwrap().port();
+
+    let mut br_pair = None;
+    for _ in 0..8 {
+        let tcp = tokio::net::TcpListener::bind("10.10.4.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if let Ok(udp) = tokio::net::UdpSocket::bind(("10.10.4.1", port)).await {
+            br_pair = Some((tcp, std::sync::Arc::new(udp), port));
+            break;
+        }
+    }
+    let (br_tcp, br_udp, br_port) = br_pair.expect("bind matching TCP+UDP port on 10.10.4.1");
+
+    let mut echo_tasks = Vec::new();
+    for listener in [host_tcp, br_tcp] {
+        echo_tasks.push(tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = stream.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = stream.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        }));
+    }
+    for sock in [host_udp, br_udp] {
+        echo_tasks.push(tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let _ = sock.send_to(&buf[..n], peer).await;
+            }
+        }));
+    }
+
+    let rt0_ip4: IpAddr = "10.244.4.55".parse().unwrap();
+    let rt0_ip6: IpAddr = "fd18:1234::55".parse().unwrap();
+    let rt1_ip4: IpAddr = "172.28.0.55".parse().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let srcs = policy_rules.status().await.active.return_route_sources;
+            if srcs.contains(&rt0_ip4) && srcs.contains(&rt0_ip6) && srcs.contains(&rt1_ip4) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let fwd = crate::port_forward::PortForwardController::new(states.clone());
+    let fwd_sync = fwd.spawn_sync(states.subscribe_listen_endpoints());
+    let base_config = PortForwardConfig {
+        enabled: true,
+        allowed_sources: Vec::new(),
+        rules: vec![
+            PortForwardRule {
+                protocol: PortForwardProtocol::Tcp,
+                listen_port: 31022,
+                target_address: "127.0.0.1".parse().unwrap(),
+                target_port: host_tcp_port,
+                enabled: true,
+                label: "host-tcp".into(),
+                ..Default::default()
+            },
+            PortForwardRule {
+                protocol: PortForwardProtocol::Udp,
+                listen_port: 31053,
+                target_address: "127.0.0.1".parse().unwrap(),
+                target_port: host_udp_port,
+                enabled: true,
+                label: "host-udp".into(),
+                ..Default::default()
+            },
+            PortForwardRule {
+                protocol: PortForwardProtocol::Both,
+                listen_port: 31222,
+                target_address: "10.10.4.1".parse().unwrap(),
+                target_port: br_port,
+                enabled: true,
+                label: "bridge-both".into(),
+                ..Default::default()
+            },
+        ],
+    };
+    let status = fwd.apply(base_config.clone()).await.unwrap();
+    assert!(status.active.active);
+    assert!(
+        status.active.rule_errors.is_empty(),
+        "unexpected bind errors: {:?}",
+        status.active.rule_errors
+    );
+    let bound_ips: std::collections::BTreeSet<IpAddr> = status
+        .active
+        .bound_endpoints
+        .iter()
+        .map(|ep| ep.address)
+        .collect();
+    assert!(bound_ips.contains(&rt0_ip4));
+    assert!(bound_ips.contains(&rt0_ip6));
+    assert!(bound_ips.contains(&rt1_ip4));
+    assert!(!bound_ips.contains(&"172.19.0.1".parse::<IpAddr>().unwrap()));
+    assert!(!bound_ips.contains(&"10.10.4.1".parse::<IpAddr>().unwrap()));
+    println!(
+        "=== port forward bound endpoints ===\n{:?}",
+        status.active.bound_endpoints
+    );
+
+    // Non-RT interface must refuse forwarded ports.
+    let non_rt = tokio::net::TcpStream::connect(("172.19.0.1", 31022)).await;
+    assert_eq!(
+        non_rt.unwrap_err().kind(),
+        io::ErrorKind::ConnectionRefused,
+        "non-RT interface must not listen on forwarded port"
+    );
+
+    // RT0 TCP -> host 127.0.0.1 (includeRoot = false)
+    tap_tcpv4_echo(
+        &rt0.device,
+        cfg0.mac,
+        peer_mac,
+        [10, 244, 4, 10],
+        [10, 244, 4, 55],
+        45101,
+        31022,
+        b"rt0-tcp-ok",
+    )
+    .await;
+    // RT0 UDP -> host 127.0.0.1
+    rt0.device
+        .send(&udpv4_frame(
+            cfg0.mac,
+            peer_mac,
+            [10, 244, 4, 10],
+            [10, 244, 4, 55],
+            45102,
+            31053,
+            b"rt0-udp-ok",
+        ))
+        .await
+        .unwrap();
+    recv_matching_frame(&rt0.device, Duration::from_secs(2), |f| {
+        f.len() >= 52
+            && f[12..14] == [0x08, 0x00]
+            && f[23] == 17
+            && u16::from_be_bytes([f[34], f[35]]) == 31053
+            && &f[42..52] == b"rt0-udp-ok"
+    })
+    .await;
+    // RT0 Both (TCP + UDP) -> local bridge 10.10.4.1
+    tap_tcpv4_echo(
+        &rt0.device,
+        cfg0.mac,
+        peer_mac,
+        [10, 244, 4, 10],
+        [10, 244, 4, 55],
+        45103,
+        31222,
+        b"br-tcp-ok",
+    )
+    .await;
+    rt0.device
+        .send(&udpv4_frame(
+            cfg0.mac,
+            peer_mac,
+            [10, 244, 4, 10],
+            [10, 244, 4, 55],
+            45104,
+            31222,
+            b"br-udp-ok",
+        ))
+        .await
+        .unwrap();
+    recv_matching_frame(&rt0.device, Duration::from_secs(2), |f| {
+        f.len() >= 51
+            && f[12..14] == [0x08, 0x00]
+            && f[23] == 17
+            && u16::from_be_bytes([f[34], f[35]]) == 31222
+            && &f[42..51] == b"br-udp-ok"
+    })
+    .await;
+    // RT1 TCP -> host 127.0.0.1 (all active RT interfaces)
+    tap_tcpv4_echo(
+        &rt1.device,
+        cfg1.mac,
+        peer_mac,
+        [172, 28, 0, 10],
+        [172, 28, 0, 55],
+        45105,
+        31022,
+        b"rt1-tcp-ok",
+    )
+    .await;
+
+    // Source CIDR restriction allows 10.244.4.10 and blocks 10.244.4.11.
+    let mut restricted = base_config;
+    restricted.allowed_sources = vec!["10.244.4.10/32".into()];
+    fwd.apply(restricted).await.unwrap();
+    rt0.device
+        .send(&udpv4_frame(
+            cfg0.mac,
+            peer_mac,
+            [10, 244, 4, 10],
+            [10, 244, 4, 55],
+            45106,
+            31053,
+            b"allow-ok",
+        ))
+        .await
+        .unwrap();
+    recv_matching_frame(&rt0.device, Duration::from_secs(2), |f| {
+        f.len() >= 50
+            && f[12..14] == [0x08, 0x00]
+            && f[23] == 17
+            && u16::from_be_bytes([f[34], f[35]]) == 31053
+            && &f[42..50] == b"allow-ok"
+    })
+    .await;
+    rt0.device
+        .send(&udpv4_frame(
+            cfg0.mac,
+            peer2_mac,
+            [10, 244, 4, 11],
+            [10, 244, 4, 55],
+            45107,
+            31053,
+            b"deny-me",
+        ))
+        .await
+        .unwrap();
+    let mut tmp = vec![0u8; 2048];
+    let leaked = tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            let n = rt0.device.recv(&mut tmp).await.unwrap();
+            let f = &tmp[..n];
+            if f.len() >= 49 && f[12..14] == [0x08, 0x00] && f[23] == 17 && &f[42..49] == b"deny-me"
+            {
+                break true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(!leaked, "disallowed source bypassed allowedSources");
+
+    // Dropping rt1 unbinds only 172.28.0.55 while keeping rt0 active.
+    drop(rt1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let eps = fwd.status().await.active.bound_endpoints;
+            if eps.iter().all(|ep| ep.address != rt1_ip4)
+                && eps.iter().any(|ep| ep.address == rt0_ip4)
+                && eps.iter().any(|ep| ep.address == rt0_ip6)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    fwd_sync.abort();
+    let _ = fwd_sync.await;
+    fwd.remove().await;
+    assert_eq!(fwd.status().await.active.active_listeners, 0);
+    drop(rt0);
+    source_sync.abort();
+    let _ = source_sync.await;
+    policy_rules.remove().await;
+    for task in echo_tasks {
+        task.abort();
+    }
+    let v4_rules = ip(&["-4", "rule", "show"]);
+    assert!(
+        !v4_rules.contains("9499:") && !v4_rules.contains("9500:") && !v4_rules.contains("9501:")
+    );
+}

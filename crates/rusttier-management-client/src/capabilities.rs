@@ -25,6 +25,8 @@ pub struct Capabilities {
     pub linux_split_dns: bool,
     /// Per-app UID policy routing managed by the daemon on Linux or Android.
     pub per_app_routing: bool,
+    /// Optional TCP/UDP port forwarding bound only on active RustTier virtual interfaces.
+    pub port_forwarding: bool,
 }
 
 impl ManagementClient {

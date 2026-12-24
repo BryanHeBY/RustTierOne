@@ -327,6 +327,12 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Command::PortForward(command) = command {
+        port_forward_command(&client, command, options.json || options.upstream_json).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let names = command.requests_peer_names()
         && (!options.upstream_json || options.json || command.forces_name_column());
     let ips = cfg!(feature = "peer-network-ips")
@@ -360,6 +366,165 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         &response,
     )?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn port_forward_command(
+    client: &ManagementClient,
+    command: args::PortForwardCommand,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    use args::PortForwardCommand;
+    use rusttier_management_client::port_forwarding::{
+        PortForwardConfig, PortForwardProtocol, PortForwardRule, PortForwardStatus,
+    };
+
+    let current = client
+        .port_forwarding()
+        .await?
+        .ok_or("This daemon does not support RT-interface port forwarding; update the daemon")?;
+    let status: PortForwardStatus = match command {
+        PortForwardCommand::Show => current,
+        PortForwardCommand::Enable => {
+            let mut next = current.config;
+            next.enabled = true;
+            client.set_port_forwarding(&next).await?
+        }
+        PortForwardCommand::Disable => {
+            let mut next = current.config;
+            next.enabled = false;
+            client.set_port_forwarding(&next).await?
+        }
+        PortForwardCommand::Add {
+            proto,
+            listen: (listen_port, listen_port_end),
+            target,
+            label,
+            disabled,
+        } => {
+            let mut next = current.config;
+            let rule = PortForwardRule {
+                protocol: proto.into(),
+                listen_port,
+                listen_port_end,
+                target_address: target.ip(),
+                target_port: target.port(),
+                enabled: !disabled,
+                label,
+            }
+            .normalized()?;
+            next.rules.retain(|existing| {
+                !(existing.protocol == rule.protocol
+                    && existing.listen_port == rule.listen_port
+                    && existing.listen_end() == rule.listen_end())
+            });
+            next.rules.push(rule);
+            let next = next.normalized()?;
+            client.set_port_forwarding(&next).await?
+        }
+        PortForwardCommand::Remove {
+            proto,
+            listen: (listen_port, listen_port_end),
+        } => {
+            let mut next = current.config;
+            let proto: PortForwardProtocol = proto.into();
+            let listen_end = listen_port_end.unwrap_or(listen_port);
+            let before = next.rules.len();
+            next.rules.retain(|existing| {
+                !(existing.protocol == proto
+                    && existing.listen_port == listen_port
+                    && existing.listen_end() == listen_end)
+            });
+            if next.rules.len() == before {
+                return Err("no matching forwarding rule found".into());
+            }
+            client.set_port_forwarding(&next).await?
+        }
+        PortForwardCommand::Sources { cidrs, clear } => {
+            let mut next = current.config;
+            next.allowed_sources = if clear { Vec::new() } else { cidrs };
+            let next = next.normalized()?;
+            client.set_port_forwarding(&next).await?
+        }
+        PortForwardCommand::Clear => {
+            client
+                .set_port_forwarding(&PortForwardConfig::default())
+                .await?
+        }
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+        return Ok(());
+    }
+    println!("Scope: listeners bind only on active RustTier virtual interfaces.");
+    println!(
+        "Status: {} ({} active listeners)",
+        if status.config.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        status.active.active_listeners
+    );
+    if !status.active.bound_endpoints.is_empty() {
+        let eps: Vec<String> = status
+            .active
+            .bound_endpoints
+            .iter()
+            .map(|ep| format!("{} {}", ep.interface, ep.address))
+            .collect();
+        println!("Bound interfaces: {}", eps.join(", "));
+    }
+    if status.config.allowed_sources.is_empty() {
+        println!("Allowed sources: any peer on joined RustTier networks");
+    } else {
+        println!(
+            "Allowed sources: {}",
+            status.config.allowed_sources.join(", ")
+        );
+    }
+    if status.config.rules.is_empty() {
+        println!("Rules: (none)");
+    } else {
+        println!("Rules:");
+        for rule in &status.config.rules {
+            let proto = match rule.protocol {
+                PortForwardProtocol::Tcp => "tcp",
+                PortForwardProtocol::Udp => "udp",
+                PortForwardProtocol::Both => "both",
+            };
+            let listen = match rule.listen_port_end {
+                Some(end) => format!("{}-{end}", rule.listen_port),
+                None => rule.listen_port.to_string(),
+            };
+            let target = match rule.target_end() {
+                Some(end) if end != rule.target_port => {
+                    format!("{}:{}-{end}", rule.target_address, rule.target_port)
+                }
+                _ => format!("{}:{}", rule.target_address, rule.target_port),
+            };
+            let state = if rule.enabled { "on" } else { "off" };
+            if rule.label.is_empty() {
+                println!("  [{state}] {proto:<4} {listen} -> {target}");
+            } else {
+                println!(
+                    "  [{state}] {proto:<4} {listen} -> {target} ({})",
+                    rule.label
+                );
+            }
+        }
+    }
+    for warning in &status.active.warnings {
+        println!("Warning: {warning}");
+    }
+    for error in &status.active.rule_errors {
+        println!("Error: {error}");
+    }
+    if let Some(error) = &status.active.last_error {
+        println!("Last error: {error}");
+    }
+    Ok(())
 }
 
 #[cfg(feature = "peer-display-names")]
@@ -445,6 +610,8 @@ fn management_request(
         Command::Name { .. } | Command::PeerAlias { .. } => unreachable!(),
         #[cfg(feature = "moon-endpoints")]
         Command::ProbeMoon { .. } | Command::MoonPreference { .. } => unreachable!(),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Command::PortForward(_) => unreachable!(),
         #[cfg(feature = "network-probe")]
         Command::Probe { .. } => unreachable!(),
         #[cfg(feature = "peer-speed-test")]
