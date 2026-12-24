@@ -257,6 +257,75 @@ class VpnLifecycleTest {
     }
 
     @Test
+    fun nativeVpnStartsTwoFixturesAndStopsWithoutAccessibilityClicks() = runBlocking<Unit> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val profiles = Profiles(context)
+        val first = Profile("ff5f645f65000000", "JNI fixture one")
+        val second = Profile("ff5f665f67000000", "JNI fixture two")
+        profiles.save(first)
+        profiles.save(second)
+        val activity = instrumentation.startActivitySync(
+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        try {
+            val automation = instrumentation.uiAutomation
+            automation.executeShellCommand("appops set ${context.packageName} ACTIVATE_VPN allow").let {
+                ParcelFileDescriptor.AutoCloseInputStream(it).use { output -> output.readBytes() }
+            }
+            assertNull(VpnService.prepare(context))
+            if (Build.VERSION.SDK_INT >= 33) {
+                automation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+            }
+            fun configure(ids: Set<String>) {
+                instrumentation.runOnMainSync { RustTierVpnService.configure(context, ids) }
+            }
+            suspend fun awaitNetwork(ids: Set<String>): ConnectionState {
+                val state = withTimeout(25000) {
+                    RustTierVpnService.connection.first { snapshot ->
+                        snapshot.status == "ERROR" || (snapshot.selectedProfiles == ids &&
+                            ids.all { snapshot.profiles[it]?.interfaceReady == true })
+                    }
+                }
+                assertTrue("Native VPN startup result: ${state.error}", state.status != "ERROR")
+                return state
+            }
+            val one = setOf(first.id)
+            val two = setOf(first.id, second.id)
+            configure(one)
+            val initial = awaitNetwork(one)
+            assertNotNull(initial.nodeId)
+            assertTrue(initial.addresses.isNotEmpty())
+            val session = checkNotNull(RustTierVpnService.nativeSessionIdForTest)
+            configure(two)
+            val shared = awaitNetwork(two)
+            assertEquals(initial.nodeId, shared.nodeId)
+            assertEquals(session, RustTierVpnService.nativeSessionIdForTest)
+            assertTrue(shared.addresses.containsAll(initial.addresses))
+            assertTrue(shared.addresses.any { it !in initial.addresses })
+            val connectivity = context.getSystemService(ConnectivityManager::class.java)
+            connectivity.waitForVpnAddresses(shared.addresses)
+            configure(emptySet())
+            withTimeout(15000) {
+                RustTierVpnService.connection.first { it.status == "DISCONNECTED" }
+            }
+            connectivity.waitForVpnAddresses(emptyList())
+            assertNull(RustTierVpnService.nativeSessionIdForTest)
+            configure(one)
+            val restarted = awaitNetwork(one)
+            assertEquals(initial.nodeId, restarted.nodeId)
+            assertTrue(session != RustTierVpnService.nativeSessionIdForTest)
+        } finally {
+            instrumentation.runOnMainSync {
+                RustTierVpnService.configure(context, emptySet())
+                profiles.remove(first.id)
+                profiles.remove(second.id)
+                activity.finish()
+            }
+        }
+    }
+
+    @Test
     fun sharesOneVpnAcrossProfilesAndStopsCleanly() = runBlocking {
         // A validated fallback outranks both captive Wi-Fi and unvalidated Wi-Fi.
         val validatedCellular = underlayRank(1, validated = true, captive = false)

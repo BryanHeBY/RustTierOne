@@ -97,6 +97,46 @@ pub trait StateStore {
     }
 }
 
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+fn try_lock_with_flock(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    loop {
+        // SAFETY: the borrowed File keeps the descriptor open during flock.
+        // The lock follows its open file description, including try_clone.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn android_flock_stays_exclusive_through_retained_file_and_releases_on_last_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".rusttier.lock");
+    let owner = open_lock(&path, true).unwrap();
+    try_lock_with_flock(&owner).unwrap();
+    let retained = owner.try_clone().unwrap();
+    let competitor = open_lock(&path, false).unwrap();
+
+    assert_eq!(
+        try_lock_with_flock(&competitor).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+    );
+    drop(owner);
+    assert_eq!(
+        try_lock_with_flock(&competitor).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+    );
+    drop(retained);
+    try_lock_with_flock(&competitor).unwrap();
+}
+
 /// On-disk storage using the ZeroTier One client's state file names.
 /// Reading an existing private identity restricts any group or other access to it.
 pub struct DirectoryStateStore {
@@ -133,6 +173,11 @@ impl DirectoryStateStore {
                 "the node lock must be a regular file",
             ));
         }
+        // Android's Rust standard library can report Unsupported here even
+        // though Bionic provides advisory flock on app-private directories.
+        #[cfg(target_os = "android")]
+        try_lock_with_flock(&lock)?;
+        #[cfg(not(target_os = "android"))]
         lock.try_lock()?;
         Ok((
             Self {
@@ -458,4 +503,21 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+#[cfg(all(test, target_os = "android"))]
+#[test]
+fn isolated_android_state_directory_exclusive_open() {
+    let dir = tempfile::tempdir().expect("create private ephemeral test directory");
+    let owner = DirectoryStateStore::open(dir.path())
+        .expect("actual Android node state directory must open");
+    let retained = owner.retain_lock().expect("retain owned lock");
+    drop(owner);
+    assert_eq!(
+        DirectoryStateStore::open(dir.path()).err().unwrap().kind(),
+        io::ErrorKind::WouldBlock,
+        "second state writer must be rejected while retained ownership is alive"
+    );
+    drop(retained);
+    DirectoryStateStore::open(dir.path()).expect("last close must release ownership");
 }
