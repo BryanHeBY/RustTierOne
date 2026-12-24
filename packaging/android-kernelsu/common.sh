@@ -2,7 +2,8 @@
 # Shared POSIX helpers for the RustTierOne KernelSU module.
 
 MODDIR=${MODDIR:-/data/adb/modules/rusttier-one}
-STATE_DIR=${STATE_DIR:-/data/adb/rusttier-one}
+STATE_DIR=${STATE_DIR:-/data/local/rusttier-one}
+LEGACY_STATE_DIR=${LEGACY_STATE_DIR:-/data/adb/rusttier-one}
 CONF_FILE=${CONF_FILE:-$STATE_DIR/ksu.conf}
 PACKAGES_LIST=${PACKAGES_LIST:-/data/system/packages.list}
 DAEMON_BIN=${DAEMON_BIN:-$MODDIR/bin/rusttier-one}
@@ -16,6 +17,26 @@ SOCKET_PATH=/dev/rusttier-one/rusttier.sock
 SELINUX_SOCK_CTX=${SELINUX_SOCK_CTX:-u:object_r:rusttier_sock_file:s0}
 ROUTE_TABLE=250
 ROUTE_RULE_PRIORITY=9500
+
+migrate_legacy_state_dir() {
+    if [ -L "$STATE_DIR" ] || [ -L "$LEGACY_STATE_DIR" ]; then
+        printf 'rusttier-one: refusing symlink state directory (%s -> %s)\n' "$LEGACY_STATE_DIR" "$STATE_DIR" >&2
+        return 1
+    fi
+    if [ "$STATE_DIR" = "$LEGACY_STATE_DIR" ] || [ ! -d "$LEGACY_STATE_DIR" ] || [ -e "$STATE_DIR" ]; then
+        return 0
+    fi
+    parent_dir=$(dirname "$STATE_DIR")
+    mkdir -p "$parent_dir"
+    mv "$LEGACY_STATE_DIR" "$STATE_DIR"
+    if [ "$(id -u)" = "0" ]; then
+        chown 0:0 "$STATE_DIR"
+    fi
+    chmod 0700 "$STATE_DIR"
+    if [ -f "$STATE_DIR/ksu.conf" ]; then
+        chmod 0600 "$STATE_DIR/ksu.conf"
+    fi
+}
 
 load_config() {
     [ -f "$CONF_FILE" ] || return 0

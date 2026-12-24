@@ -1,6 +1,6 @@
 # RustTierOne KernelSU Daemon Module
 
-Runs the static `aarch64-unknown-linux-musl` `rusttier-one` daemon under KernelSU so the
+Runs the Android Bionic (`aarch64-linux-android`) `rusttier-one` daemon under KernelSU so the
 separate `RustTierOne KSU` APK (`org.rusttier.android.ksu`) can control it over a
 peer-authenticated Unix domain socket with **zero root permissions**.
 
@@ -17,8 +17,8 @@ Output: `target/android-kernelsu/rusttier-one-v0.1.0-android-arm64-kernelsu.zip`
 
 ## Runtime layout
 
-- State directory: `/data/adb/rusttier-one` (`0700 root:root`, preserved on uninstall)
-- Module config: `/data/adb/rusttier-one/ksu.conf` (`0600 root:root`)
+- State directory: `/data/local/rusttier-one` (`0700 root:root`, preserved on uninstall; automatically migrated from legacy `/data/adb/rusttier-one` when absent)
+- Module config: `/data/local/rusttier-one/ksu.conf` (`0600 root:root`)
 - Socket directory: `/dev/rusttier-one` (`0750 root:<app_uid>`, SELinux `rusttier_sock_file`)
 - Socket path: `/dev/rusttier-one/rusttier.sock` (`0660 root:<app_uid>`, `SO_PEERCRED` allowlist)
 - Policy routing: custom table `250`, IPv4/IPv6 `ip rule` priority `9500`

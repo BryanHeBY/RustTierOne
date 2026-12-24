@@ -36,6 +36,8 @@ allow ksu fwmarkd_socket sock_file { write getattr }
 allow ksu system_data_file dir { search read open getattr }
 allow ksu system_data_file file { read open getattr }
 allow ksu packages_list_file file { read open getattr }
+allow ksu shell_data_file dir { create setattr getattr read write open search add_name remove_name rmdir }
+allow ksu shell_data_file file { create setattr getattr read write open unlink rename append lock }
 
 # Legacy su domain compatibility
 allow untrusted_app su unix_stream_socket { connectto }
@@ -60,6 +62,8 @@ allow su fwmarkd_socket sock_file { write getattr }
 allow su system_data_file dir { search read open getattr }
 allow su system_data_file file { read open getattr }
 allow su packages_list_file file { read open getattr }
+allow su shell_data_file dir { create setattr getattr read write open search add_name remove_name rmdir }
+allow su shell_data_file file { create setattr getattr read write open unlink rename append lock }
 
 # Magisk domain compatibility
 allow untrusted_app magisk unix_stream_socket { connectto }
@@ -84,3 +88,5 @@ allow magisk fwmarkd_socket sock_file { write getattr }
 allow magisk system_data_file dir { search read open getattr }
 allow magisk system_data_file file { read open getattr }
 allow magisk packages_list_file file { read open getattr }
+allow magisk shell_data_file dir { create setattr getattr read write open search add_name remove_name rmdir }
+allow magisk shell_data_file file { create setattr getattr read write open unlink rename append lock }

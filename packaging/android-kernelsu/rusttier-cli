@@ -1,2 +1,2 @@
 #!/bin/sh
-exec /data/adb/modules/rusttier-one/bin/rusttier-one -q -D /data/adb/rusttier-one "$@"
+exec /data/adb/modules/rusttier-one/bin/rusttier-one -q -D "${RUSTTIER_STATE_DIR:-/data/local/rusttier-one}" "$@"

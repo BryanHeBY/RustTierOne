@@ -136,12 +136,15 @@ class AndroidKernelSuPackagingTests(TestCase):
                 f'CONF_FILE="{conf}"\n'
                 f'PACKAGES_LIST="{packages}"\n'
                 "load_config\n"
-                'printf "%s|%s|%s|%s\\n" "$APP_PACKAGE" "$ROUTE_TABLE" "$ROUTE_RULE_PRIORITY" "$SOCKET_PATH"\n'
+                'printf "%s|%s|%s|%s|%s\\n" "$STATE_DIR" "$APP_PACKAGE" "$ROUTE_TABLE" "$ROUTE_RULE_PRIORITY" "$SOCKET_PATH"\n'
                 "resolve_app_uid\n"
             )
             output = subprocess.check_output(["sh", "-eu", "-c", script], text=True)
             lines = output.strip().splitlines()
-            self.assertEqual(lines[0], "org.rusttier.android.ksu|242|9100|/dev/rt/custom.sock")
+            self.assertEqual(
+                lines[0],
+                "/data/local/rusttier-one|org.rusttier.android.ksu|242|9100|/dev/rt/custom.sock",
+            )
             self.assertEqual(lines[1], "10345")
 
             # Invalid numeric overrides stay on safe defaults.
@@ -205,6 +208,65 @@ class AndroidKernelSuPackagingTests(TestCase):
                 ],
             )
 
+    def test_common_migrates_legacy_state_dir_safely(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "legacy"
+            target = root / "local" / "rusttier-one"
+            legacy.mkdir(mode=0o755)
+            (legacy / "identity.secret").write_text("secret", encoding="utf-8")
+            (legacy / "ksu.conf").write_text("ROUTE_TABLE=250\n", encoding="utf-8")
+            (legacy / "ksu.conf").chmod(0o644)
+
+            migrate_cmd = (
+                f'STATE_DIR="{target}" LEGACY_STATE_DIR="{legacy}" '
+                f'sh -eu -c \'. "{MODULE_DIR / "common.sh"}" && migrate_legacy_state_dir\''
+            )
+            subprocess.run(["sh", "-eu", "-c", migrate_cmd], check=True)
+            self.assertFalse(legacy.exists())
+            self.assertTrue(target.is_dir())
+            self.assertEqual((target / "identity.secret").read_text(encoding="utf-8"), "secret")
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((target / "ksu.conf").stat().st_mode), 0o600)
+
+            # Never overwrite an existing target state directory.
+            legacy.mkdir()
+            (legacy / "identity.secret").write_text("old-secret", encoding="utf-8")
+            subprocess.run(["sh", "-eu", "-c", migrate_cmd], check=True)
+            self.assertEqual((target / "identity.secret").read_text(encoding="utf-8"), "secret")
+            self.assertTrue((legacy / "identity.secret").is_file())
+
+            # Refuse symlink at legacy or target path.
+            symlink_legacy = root / "legacy-link"
+            symlink_legacy.symlink_to(target)
+            res = subprocess.run(
+                [
+                    "sh",
+                    "-eu",
+                    "-c",
+                    f'STATE_DIR="{root / "other-target"}" LEGACY_STATE_DIR="{symlink_legacy}" '
+                    f'sh -eu -c \'. "{MODULE_DIR / "common.sh"}" && migrate_legacy_state_dir\'',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+
+            symlink_target = root / "target-link"
+            symlink_target.symlink_to(target)
+            res = subprocess.run(
+                [
+                    "sh",
+                    "-eu",
+                    "-c",
+                    f'STATE_DIR="{symlink_target}" LEGACY_STATE_DIR="{legacy}" '
+                    f'sh -eu -c \'. "{MODULE_DIR / "common.sh"}" && migrate_legacy_state_dir\'',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+
     def test_build_script_creates_expected_module_zip(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -260,6 +322,11 @@ class AndroidKernelSuPackagingTests(TestCase):
                     self.assertIn(f"allow {domain} system_data_file dir {{", sepolicy)
                     self.assertIn(f"allow {domain} system_data_file file {{", sepolicy)
                     self.assertIn(f"allow {domain} packages_list_file file {{", sepolicy)
+                    self.assertIn(f"allow {domain} shell_data_file dir {{", sepolicy)
+                    self.assertIn(f"allow {domain} shell_data_file file {{", sepolicy)
+                cli = archive.read("system/bin/rusttier-cli").decode("utf-8")
+                self.assertIn("/data/local/rusttier-one", cli)
+                self.assertNotIn("/data/adb/rusttier-one", cli)
                 for line in sepolicy.splitlines():
                     stripped = line.strip()
                     if stripped.startswith("allow "):
