@@ -216,33 +216,17 @@ impl Observer {
                     "short rtnetlink request",
                 ));
             }
-            for _ in 0..MAX_SNAPSHOT_READS {
-                if Instant::now() >= deadline {
-                    return Ok(Observation::NotReady(Incomplete::Deadline));
-                }
-                match snapshots.recv_from(&mut &mut self.buffer[..], libc::MSG_TRUNC) {
-                    Ok((length, source)) => {
-                        self.barrier
-                            .receive(SocketRole::Dump, source, self.buffer.get(..length));
-                        if self.barrier.next.is_none() {
-                            return Ok(Observation::NotReady(Incomplete::InvalidSnapshot));
-                        }
-                        if self.barrier.outstanding.is_none() {
-                            break;
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                        return Ok(Observation::NotReady(Incomplete::SocketLoss));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            if self.barrier.next != Some(index + 1) || self.barrier.outstanding.is_some() {
-                return Ok(Observation::NotReady(Incomplete::SnapshotReadBound));
+            if let Some(reason) = read_snapshot_dump(
+                &mut self.barrier,
+                &mut self.buffer,
+                index + 1,
+                deadline,
+                MAX_SNAPSHOT_READS,
+                Instant::now,
+                |buffer| snapshots.recv_from(&mut &mut buffer[..], libc::MSG_TRUNC),
+                std::thread::sleep,
+            )? {
+                return Ok(Observation::NotReady(reason));
             }
         }
 
@@ -257,7 +241,8 @@ impl Observer {
     }
 
     fn drain_notifications(&mut self, deadline: Instant) -> io::Result<Option<Incomplete>> {
-        for _ in 0..MAX_NOTIFICATION_READS {
+        let mut reads = 0;
+        while reads < MAX_NOTIFICATION_READS {
             if Instant::now() >= deadline {
                 return Ok(Some(Incomplete::Deadline));
             }
@@ -266,6 +251,7 @@ impl Observer {
                 .recv_from(&mut &mut self.buffer[..], libc::MSG_TRUNC)
             {
                 Ok((length, source)) => {
+                    reads += 1;
                     self.barrier
                         .receive(SocketRole::Multicast, source, self.buffer.get(..length));
                 }
@@ -279,6 +265,51 @@ impl Observer {
         }
         Ok(Some(Incomplete::NotificationReadBound))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_snapshot_dump(
+    barrier: &mut Barrier,
+    buffer: &mut [u8],
+    expected_next: usize,
+    deadline: Instant,
+    max_reads: usize,
+    mut now: impl FnMut() -> Instant,
+    mut recv: impl FnMut(&mut [u8]) -> io::Result<(usize, SocketAddr)>,
+    mut wait: impl FnMut(Duration),
+) -> io::Result<Option<Incomplete>> {
+    let mut reads = 0;
+    while reads < max_reads {
+        let current = now();
+        if current >= deadline {
+            return Ok(Some(Incomplete::Deadline));
+        }
+        match recv(buffer) {
+            Ok((length, source)) => {
+                reads += 1;
+                barrier.receive(SocketRole::Dump, source, buffer.get(..length));
+                if barrier.next.is_none() {
+                    return Ok(Some(Incomplete::InvalidSnapshot));
+                }
+                if barrier.outstanding.is_none() {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(current);
+                wait(Duration::from_millis(2).min(remaining));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
+                return Ok(Some(Incomplete::SocketLoss));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if barrier.next != Some(expected_next) || barrier.outstanding.is_some() {
+        return Ok(Some(Incomplete::SnapshotReadBound));
+    }
+    Ok(None)
 }
 
 fn local_socket() -> io::Result<(Socket, SocketAddr)> {

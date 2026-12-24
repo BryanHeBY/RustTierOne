@@ -216,6 +216,105 @@ fn route_notification_loss_cancels_even_an_already_completed_dump_set() {
 }
 
 #[test]
+fn would_block_waits_do_not_consume_snapshot_read_bound() {
+    use std::cell::Cell;
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    let mut barrier = Barrier::default();
+    barrier.start();
+    assert!(barrier.request(1));
+    let mut payload = row(0, 1);
+    payload.extend(done(1, 0));
+    let mut buffer = vec![0; 128];
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(2);
+    let clock = Cell::new(start);
+    let mut waits = 0;
+    let outcome = super::read_snapshot_dump(
+        &mut barrier,
+        &mut buffer,
+        1,
+        deadline,
+        super::MAX_SNAPSHOT_READS,
+        || clock.get(),
+        |buf| {
+            if waits < 300 {
+                waits += 1;
+                Err(io::ErrorKind::WouldBlock.into())
+            } else {
+                buf[..payload.len()].copy_from_slice(&payload);
+                Ok((payload.len(), SocketAddr::new(0, 0)))
+            }
+        },
+        |delay| clock.set(clock.get() + delay),
+    )
+    .unwrap();
+    assert_eq!(outcome, None);
+    assert_eq!(waits, 300);
+    assert_eq!(barrier.next, Some(1));
+    assert!(clock.get() < deadline);
+}
+
+#[test]
+fn snapshot_read_bound_still_enforces_actual_datagram_limit() {
+    use std::time::{Duration, Instant};
+
+    let mut barrier = Barrier::default();
+    barrier.start();
+    assert!(barrier.request(1));
+    let payload = row(0, 1);
+    let mut buffer = vec![0; 128];
+    let start = Instant::now();
+    let mut reads = 0;
+    let outcome = super::read_snapshot_dump(
+        &mut barrier,
+        &mut buffer,
+        1,
+        start + Duration::from_secs(2),
+        super::MAX_SNAPSHOT_READS,
+        || start,
+        |buf| {
+            reads += 1;
+            buf[..payload.len()].copy_from_slice(&payload);
+            Ok((payload.len(), SocketAddr::new(0, 0)))
+        },
+        |_| panic!("row datagrams should not wait"),
+    )
+    .unwrap();
+    assert_eq!(outcome, Some(Incomplete::SnapshotReadBound));
+    assert_eq!(reads, super::MAX_SNAPSHOT_READS);
+}
+
+#[test]
+fn snapshot_would_block_stops_at_deadline() {
+    use std::cell::Cell;
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    let mut barrier = Barrier::default();
+    barrier.start();
+    assert!(barrier.request(1));
+    let mut buffer = vec![0; 128];
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(5);
+    let clock = Cell::new(start);
+    let outcome = super::read_snapshot_dump(
+        &mut barrier,
+        &mut buffer,
+        1,
+        deadline,
+        super::MAX_SNAPSHOT_READS,
+        || clock.get(),
+        |_| Err(io::ErrorKind::WouldBlock.into()),
+        |delay| clock.set(clock.get() + delay),
+    )
+    .unwrap();
+    assert_eq!(outcome, Some(Incomplete::Deadline));
+    assert_eq!(clock.get(), deadline);
+}
+
+#[test]
 #[ignore = "opt-in Linux integration: uses two local, read-only netlink sockets"]
 fn real_linux_explicit_observer_with_fresh_serial_snapshot() -> std::io::Result<()> {
     let mut observer = Observer::new()?;
