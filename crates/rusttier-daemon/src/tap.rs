@@ -1,6 +1,6 @@
 //! Supervise the Linux TAP worker assigned to each joined network and publish interface state.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use rusttier::NodeHandle;
 use rusttier_linux::{InterfaceAddressSnapshot, IpNet};
+use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::policy::NetworkPolicies;
@@ -29,16 +30,46 @@ pub enum TapState {
     Failed(i32),
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TapStates {
     pub(crate) write_drops: Arc<crate::metrics::QueueDrops>,
     states: Arc<RwLock<HashMap<u64, TapState>>>,
     interfaces: Arc<RwLock<HashMap<u32, Vec<IpNet>>>>,
     address_snapshot: Arc<Mutex<Option<(Instant, InterfaceAddressSnapshot)>>>,
+    source_addresses: Arc<watch::Sender<BTreeSet<IpAddr>>>,
     route_snapshots: crate::routes::RouteSnapshots,
     route_protocol: crate::routes::ManagedProtocol,
     route_table: crate::routes::ManagedTable,
     devicemap: Option<Arc<PathBuf>>,
+}
+
+impl Default for TapStates {
+    fn default() -> Self {
+        let (source_addresses, _) = watch::channel(BTreeSet::new());
+        Self {
+            write_drops: Arc::default(),
+            states: Arc::default(),
+            interfaces: Arc::default(),
+            address_snapshot: Arc::default(),
+            source_addresses: Arc::new(source_addresses),
+            route_snapshots: crate::routes::RouteSnapshots::default(),
+            route_protocol: crate::routes::ManagedProtocol::default(),
+            route_table: crate::routes::ManagedTable::default(),
+            devicemap: None,
+        }
+    }
+}
+
+pub(crate) fn is_return_route_source(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast(),
+        IpAddr::V6(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_multicast()
+                && !ip.is_unicast_link_local()
+        }
+    }
 }
 
 impl TapStates {
@@ -72,8 +103,34 @@ impl TapStates {
             .any(|prefix| prefix.contains(&address))
     }
 
-    pub fn interface_indices(&self) -> std::collections::BTreeSet<u32> {
+    pub fn interface_indices(&self) -> BTreeSet<u32> {
         self.interfaces.read().unwrap().keys().copied().collect()
+    }
+
+    pub fn return_route_sources(&self) -> BTreeSet<IpAddr> {
+        self.interfaces
+            .read()
+            .unwrap()
+            .values()
+            .flatten()
+            .map(IpNet::addr)
+            .filter(|&addr| is_return_route_source(addr))
+            .collect()
+    }
+
+    pub fn subscribe_source_addresses(&self) -> watch::Receiver<BTreeSet<IpAddr>> {
+        self.source_addresses.subscribe()
+    }
+
+    pub(crate) fn publish_source_addresses(&self) {
+        let next = self.return_route_sources();
+        self.source_addresses.send_if_modified(|current| {
+            if *current == next {
+                return false;
+            }
+            *current = next;
+            true
+        });
     }
 
     pub fn route_table(&self) -> crate::routes::ManagedTable {

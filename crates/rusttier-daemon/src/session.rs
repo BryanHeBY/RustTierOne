@@ -359,6 +359,7 @@ pub(super) async fn run(
                 route_table,
                 priority,
                 live.per_app_routing.clone(),
+                taps.return_route_sources(),
                 crate::per_app::PackageCatalogPaths::default(),
             )
             .await?,
@@ -442,6 +443,10 @@ pub(super) async fn run(
     ));
     let cache_task = tokio::spawn(lifecycle::maintain_peer_cache(peer_cache, cache_shutdown));
     #[cfg(any(target_os = "linux", target_os = "android"))]
+    let policy_source_task = policy_rules
+        .as_ref()
+        .map(|controller| controller.spawn_source_sync(taps.subscribe_source_addresses()));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let tap_task = tap_workers.as_ref().map(|workers| {
         workers
             .handle()
@@ -519,6 +524,11 @@ pub(super) async fn run(
         Some(workers) => workers.shutdown().await,
         None => Ok(()),
     };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(task) = policy_source_task {
+        task.abort();
+        let _ = task.await;
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(rules) = policy_rules {
         rules.remove().await;

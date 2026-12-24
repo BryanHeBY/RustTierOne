@@ -4,14 +4,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rusttier_management_client::per_app_routing::{
     PerAppRoutingActive, PerAppRoutingConfig, PerAppRoutingMode, PerAppRoutingStatus,
     PerAppUidRange,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
 
 use crate::credentials::FileVersion;
 use crate::routes::{ManagedRulePriority, ManagedTable, PolicyRuleTarget, PolicyRules};
@@ -255,11 +258,15 @@ pub fn resolve_policy(
 struct PolicyControllerState {
     rules: Option<PolicyRules>,
     paths: PackageCatalogPaths,
+    current_target: PolicyRuleTarget,
+    source_addresses: BTreeSet<IpAddr>,
+    source_sync_dirty: bool,
     status: PerAppRoutingStatus,
     catalog_version: Option<FileVersion>,
 }
 
-/// Synchronizes daemon-owned policy rules with configuration updates and package installs.
+/// Synchronizes daemon-owned policy rules with configuration updates, package installs,
+/// and live local TAP addresses used for inbound return routing.
 #[derive(Clone)]
 pub(crate) struct PolicyRuleController {
     inner: Arc<Mutex<PolicyControllerState>>,
@@ -270,6 +277,7 @@ impl PolicyRuleController {
         table: ManagedTable,
         priority: ManagedRulePriority,
         initial_config: PerAppRoutingConfig,
+        initial_sources: BTreeSet<IpAddr>,
         paths: PackageCatalogPaths,
     ) -> io::Result<Self> {
         let config = initial_config
@@ -288,6 +296,7 @@ impl PolicyRuleController {
                     shared_uid_packages: resolved.shared_uid_packages,
                     uid_ranges: resolved.uid_ranges,
                     rule_count: 0,
+                    return_route_sources: initial_sources.iter().copied().collect(),
                     last_error: None,
                 },
             ),
@@ -300,19 +309,25 @@ impl PolicyRuleController {
                         enforced: true,
                         table: Some(table.raw()),
                         priority: Some(priority.raw()),
+                        return_route_sources: initial_sources.iter().copied().collect(),
                         last_error: Some(error.to_string()),
                         ..Default::default()
                     },
                 )
             }
         };
-        let (rules, rule_count) = PolicyRules::install_with_target(table, priority, target).await?;
+        let (rules, rule_count) =
+            PolicyRules::install_with_target(table, priority, target.clone(), &initial_sources)
+                .await?;
         let mut active = active;
         active.rule_count = rule_count;
         Ok(Self {
             inner: Arc::new(Mutex::new(PolicyControllerState {
                 rules: Some(rules),
                 paths,
+                current_target: target,
+                source_addresses: initial_sources,
+                source_sync_dirty: false,
                 status: PerAppRoutingStatus { config, active },
                 catalog_version,
             })),
@@ -349,15 +364,21 @@ impl PolicyRuleController {
                 return Err(Box::new((error, state.status.clone())));
             }
         };
+        let sources = state.source_addresses.clone();
         let Some(rules) = state.rules.as_mut() else {
             let error = io::Error::other("policy rule controller is closed");
             return Err(Box::new((error, state.status.clone())));
         };
         let table = rules.table().raw();
         let priority = rules.priority().raw();
-        match rules.reconcile(resolved.target).await {
+        match rules
+            .reconcile_with_sources(&resolved.target, &sources)
+            .await
+        {
             Ok(rule_count) => {
                 state.catalog_version = catalog_version;
+                state.current_target = resolved.target;
+                state.source_sync_dirty = false;
                 state.status = PerAppRoutingStatus {
                     config: normalized,
                     active: PerAppRoutingActive {
@@ -369,6 +390,7 @@ impl PolicyRuleController {
                         shared_uid_packages: resolved.shared_uid_packages,
                         uid_ranges: resolved.uid_ranges,
                         rule_count,
+                        return_route_sources: sources.into_iter().collect(),
                         last_error: None,
                     },
                 };
@@ -379,6 +401,75 @@ impl PolicyRuleController {
                 Err(Box::new((error, state.status.clone())))
             }
         }
+    }
+
+    pub(crate) async fn set_source_addresses(&self, sources: BTreeSet<IpAddr>) -> io::Result<()> {
+        let mut state = self.inner.lock().await;
+        if state.rules.is_none() {
+            return Ok(());
+        }
+        if !state.source_sync_dirty && state.source_addresses == sources {
+            return Ok(());
+        }
+        let target = state.current_target.clone();
+        let rules = state.rules.as_mut().unwrap();
+        match rules.reconcile_with_sources(&target, &sources).await {
+            Ok(rule_count) => {
+                let was_dirty = state.source_sync_dirty;
+                state.source_addresses = sources;
+                state.source_sync_dirty = false;
+                state.status.active.rule_count = rule_count;
+                state.status.active.return_route_sources =
+                    state.source_addresses.iter().copied().collect();
+                if was_dirty {
+                    state.status.active.last_error = None;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                state.source_sync_dirty = true;
+                state.status.active.last_error = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn spawn_source_sync(
+        &self,
+        mut rx: watch::Receiver<BTreeSet<IpAddr>>,
+    ) -> JoinHandle<()> {
+        let controller = self.clone();
+        tokio::spawn(async move {
+            let mut retry = tokio::time::interval(Duration::from_secs(5));
+            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut dirty;
+            let mut last_error: Option<String> = None;
+            loop {
+                let current = rx.borrow_and_update().clone();
+                match controller.set_source_addresses(current).await {
+                    Ok(()) => {
+                        dirty = false;
+                        last_error = None;
+                    }
+                    Err(error) => {
+                        dirty = true;
+                        let message = error.to_string();
+                        if last_error.as_deref() != Some(message.as_str()) {
+                            eprintln!("rusttier-one could not sync return-route rules: {message}");
+                            last_error = Some(message);
+                        }
+                    }
+                }
+                tokio::select! {
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    _ = retry.tick(), if dirty => {}
+                }
+            }
+        })
     }
 
     pub(crate) async fn refresh_if_catalog_changed(&self) -> io::Result<()> {
@@ -409,6 +500,9 @@ impl PolicyRuleController {
             let mut state = self.inner.lock().await;
             state.status.active.enforced = false;
             state.status.active.rule_count = 0;
+            state.status.active.return_route_sources.clear();
+            state.source_addresses.clear();
+            state.source_sync_dirty = false;
             state.rules.take()
         };
         if let Some(rules) = rules {

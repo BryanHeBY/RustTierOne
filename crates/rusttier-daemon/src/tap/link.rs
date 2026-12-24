@@ -29,6 +29,7 @@ impl Drop for TapInterface {
     fn drop(&mut self) {
         self.states.interfaces.write().unwrap().remove(&self.index);
         self.states.invalidate_address_snapshot();
+        self.states.publish_source_addresses();
     }
 }
 
@@ -237,6 +238,7 @@ impl Tap {
                 .write()
                 .unwrap()
                 .insert(self.interface.index, self.addresses.actual().to_vec());
+            self.interface.states.publish_source_addresses();
         }
         Ok(changed)
     }

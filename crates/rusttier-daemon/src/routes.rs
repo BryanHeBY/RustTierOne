@@ -75,6 +75,12 @@ impl ManagedRulePriority {
     pub fn raw(self) -> u32 {
         self.0
     }
+
+    /// Companion priority for local-host source-based return rules, kept distinct from
+    /// per-app `from all` rules so Linux `fib_rules` never cross-matches them.
+    pub fn return_priority(self) -> u32 {
+        if self.0 > 1 { self.0 - 1 } else { 2 }
+    }
 }
 
 /// Target UID scope for daemon-owned policy rules.
@@ -100,9 +106,16 @@ impl RuleFamily {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum RuleSelector {
+    All,
+    UidRange(u32, u32),
+    Source(IpAddr),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct InstalledRule {
     family: RuleFamily,
-    uid_range: Option<(u32, u32)>,
+    selector: RuleSelector,
 }
 
 /// Owns the policy rules newly installed by this daemon session.
@@ -114,20 +127,11 @@ pub(crate) struct PolicyRules {
 }
 
 impl PolicyRules {
-    #[cfg(test)]
-    pub async fn install(
-        table: ManagedTable,
-        priority: ManagedRulePriority,
-    ) -> std::io::Result<Self> {
-        Self::install_with_target(table, priority, PolicyRuleTarget::All)
-            .await
-            .map(|(rules, _)| rules)
-    }
-
     pub async fn install_with_target(
         table: ManagedTable,
         priority: ManagedRulePriority,
         target: PolicyRuleTarget,
+        sources: &BTreeSet<IpAddr>,
     ) -> std::io::Result<(Self, usize)> {
         if table.is_main() {
             return Err(std::io::Error::new(
@@ -141,8 +145,18 @@ impl PolicyRules {
             installed: BTreeSet::new(),
             ipv6_supported: true,
         };
-        let count = rules.reconcile(target).await?;
+        let count = rules.reconcile_with_sources(&target, sources).await?;
         Ok((rules, count))
+    }
+
+    #[cfg(test)]
+    pub async fn install(
+        table: ManagedTable,
+        priority: ManagedRulePriority,
+    ) -> std::io::Result<Self> {
+        Self::install_with_target(table, priority, PolicyRuleTarget::All, &BTreeSet::new())
+            .await
+            .map(|(rules, _)| rules)
     }
 
     pub fn table(&self) -> ManagedTable {
@@ -153,8 +167,48 @@ impl PolicyRules {
         self.priority
     }
 
+    #[cfg(test)]
     pub async fn reconcile(&mut self, target: PolicyRuleTarget) -> std::io::Result<usize> {
-        let desired = desired_rules(&target, self.ipv6_supported);
+        self.reconcile_with_sources(&target, &BTreeSet::new()).await
+    }
+
+    pub async fn reconcile_with_sources(
+        &mut self,
+        target: &PolicyRuleTarget,
+        sources: &BTreeSet<IpAddr>,
+    ) -> std::io::Result<usize> {
+        let desired = desired_rules(target, sources, self.ipv6_supported);
+        // Linux fib_nl_delrule() treats `from all` as a wildcard matching uidrange rules
+        // at the same priority, so remove obsolete `All` rules before adding replacements.
+        let obsolete_all: Vec<InstalledRule> = self
+            .installed
+            .difference(&desired)
+            .copied()
+            .filter(|rule| matches!(rule.selector, RuleSelector::All))
+            .collect();
+        for rule in obsolete_all.into_iter().rev() {
+            let message = rule_message(
+                rule.family.as_address_family(),
+                self.table,
+                self.priority,
+                rule.selector,
+            );
+            match netlink::change(RouteNetlinkMessage::DelRule(message), false).await {
+                Ok(()) => {
+                    self.installed.remove(&rule);
+                }
+                Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                    self.installed.remove(&rule);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "rusttier-one could not remove policy rule for table {} (priority {}): {error}",
+                        self.table.raw(),
+                        self.priority.raw()
+                    );
+                }
+            }
+        }
         let to_add: Vec<InstalledRule> = desired.difference(&self.installed).copied().collect();
         let mut newly_added = Vec::new();
         for rule in to_add {
@@ -165,7 +219,7 @@ impl PolicyRules {
                 rule.family.as_address_family(),
                 self.table,
                 self.priority,
-                rule.uid_range,
+                rule.selector,
             );
             match netlink::change(RouteNetlinkMessage::NewRule(message), true).await {
                 Ok(()) => {
@@ -188,7 +242,7 @@ impl PolicyRules {
                             added.family.as_address_family(),
                             self.table,
                             self.priority,
-                            added.uid_range,
+                            added.selector,
                         );
                         let _ =
                             netlink::change(RouteNetlinkMessage::DelRule(rollback), false).await;
@@ -198,7 +252,7 @@ impl PolicyRules {
                 }
             }
         }
-        let final_desired = desired_rules(&target, self.ipv6_supported);
+        let final_desired = desired_rules(target, sources, self.ipv6_supported);
         let to_remove: Vec<InstalledRule> =
             self.installed.difference(&final_desired).copied().collect();
         for rule in to_remove.into_iter().rev() {
@@ -206,7 +260,7 @@ impl PolicyRules {
                 rule.family.as_address_family(),
                 self.table,
                 self.priority,
-                rule.uid_range,
+                rule.selector,
             );
             match netlink::change(RouteNetlinkMessage::DelRule(message), false).await {
                 Ok(()) => {
@@ -234,7 +288,7 @@ impl PolicyRules {
                 rule.family.as_address_family(),
                 self.table,
                 self.priority,
-                rule.uid_range,
+                rule.selector,
             );
             if let Err(error) = netlink::change(RouteNetlinkMessage::DelRule(message), false).await
                 && !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
@@ -250,7 +304,11 @@ impl PolicyRules {
     }
 }
 
-fn desired_rules(target: &PolicyRuleTarget, ipv6_supported: bool) -> BTreeSet<InstalledRule> {
+fn desired_rules(
+    target: &PolicyRuleTarget,
+    sources: &BTreeSet<IpAddr>,
+    ipv6_supported: bool,
+) -> BTreeSet<InstalledRule> {
     let mut rules = BTreeSet::new();
     let families: &[RuleFamily] = if ipv6_supported {
         &[RuleFamily::V4, RuleFamily::V6]
@@ -262,17 +320,34 @@ fn desired_rules(target: &PolicyRuleTarget, ipv6_supported: bool) -> BTreeSet<In
             PolicyRuleTarget::All => {
                 rules.insert(InstalledRule {
                     family,
-                    uid_range: None,
+                    selector: RuleSelector::All,
                 });
             }
             PolicyRuleTarget::UidRanges(ranges) => {
                 for &(start, end) in ranges {
                     rules.insert(InstalledRule {
                         family,
-                        uid_range: Some((start, end)),
+                        selector: RuleSelector::UidRange(start, end),
                     });
                 }
             }
+        }
+    }
+    for &addr in sources {
+        match addr {
+            IpAddr::V4(_) => {
+                rules.insert(InstalledRule {
+                    family: RuleFamily::V4,
+                    selector: RuleSelector::Source(addr),
+                });
+            }
+            IpAddr::V6(_) if ipv6_supported => {
+                rules.insert(InstalledRule {
+                    family: RuleFamily::V6,
+                    selector: RuleSelector::Source(addr),
+                });
+            }
+            IpAddr::V6(_) => {}
         }
     }
     rules
@@ -282,19 +357,30 @@ fn rule_message(
     family: AddressFamily,
     table: ManagedTable,
     priority: ManagedRulePriority,
-    uid_range: Option<(u32, u32)>,
+    selector: RuleSelector,
 ) -> RuleMessage {
     let mut message = RuleMessage::default();
     message.header.family = family;
     message.header.table = table.raw();
     message.header.action = RuleAction::ToTable;
+    let effective_priority = match selector {
+        RuleSelector::All | RuleSelector::UidRange(_, _) => priority.raw(),
+        RuleSelector::Source(_) => priority.return_priority(),
+    };
     message
         .attributes
-        .push(RuleAttribute::Priority(priority.raw()));
-    if let Some((start, end)) = uid_range {
-        message
-            .attributes
-            .push(RuleAttribute::UidRange(RuleUidRange { start, end }));
+        .push(RuleAttribute::Priority(effective_priority));
+    match selector {
+        RuleSelector::All => {}
+        RuleSelector::UidRange(start, end) => {
+            message
+                .attributes
+                .push(RuleAttribute::UidRange(RuleUidRange { start, end }));
+        }
+        RuleSelector::Source(addr) => {
+            message.header.src_len = if addr.is_ipv4() { 32 } else { 128 };
+            message.attributes.push(RuleAttribute::Source(addr));
+        }
     }
     message
 }
@@ -978,13 +1064,20 @@ mod tests {
         assert!(ManagedRulePriority::new(32_766).is_none());
         let table = ManagedTable::custom(250).unwrap();
         let priority = ManagedRulePriority::new(9500).unwrap();
-        let msg = rule_message(AddressFamily::Inet, table, priority, None);
+        let msg = rule_message(AddressFamily::Inet, table, priority, RuleSelector::All);
         assert_eq!(msg.header.family, AddressFamily::Inet);
         assert_eq!(msg.header.table, 250);
+        assert_eq!(msg.header.src_len, 0);
         assert_eq!(msg.header.action, RuleAction::ToTable);
         assert_eq!(msg.attributes, vec![RuleAttribute::Priority(9500)]);
 
-        let scoped = rule_message(AddressFamily::Inet6, table, priority, Some((10200, 10202)));
+        let scoped = rule_message(
+            AddressFamily::Inet6,
+            table,
+            priority,
+            RuleSelector::UidRange(10200, 10202),
+        );
+        assert_eq!(scoped.header.src_len, 0);
         assert_eq!(
             scoped.attributes,
             vec![
@@ -994,6 +1087,32 @@ mod tests {
                     end: 10202,
                 }),
             ]
+        );
+
+        let v4_src: IpAddr = "10.244.4.55".parse().unwrap();
+        let v4_rule = rule_message(
+            AddressFamily::Inet,
+            table,
+            priority,
+            RuleSelector::Source(v4_src),
+        );
+        assert_eq!(v4_rule.header.src_len, 32);
+        assert_eq!(
+            v4_rule.attributes,
+            vec![RuleAttribute::Priority(9499), RuleAttribute::Source(v4_src),]
+        );
+
+        let v6_src: IpAddr = "fd18:1234::55".parse().unwrap();
+        let v6_rule = rule_message(
+            AddressFamily::Inet6,
+            table,
+            priority,
+            RuleSelector::Source(v6_src),
+        );
+        assert_eq!(v6_rule.header.src_len, 128);
+        assert_eq!(
+            v6_rule.attributes,
+            vec![RuleAttribute::Priority(9499), RuleAttribute::Source(v6_src),]
         );
     }
 
@@ -1121,5 +1240,152 @@ mod tests {
 
         rules.remove().await;
         assert!(read_ranges().await.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CAP_NET_ADMIN in an isolated Linux network namespace"]
+    async fn kernel_policy_rules_reconcile_source_return_routes() {
+        let table = ManagedTable::custom(249).unwrap();
+        let priority = ManagedRulePriority::new(9501).unwrap();
+        let read_rules = || async {
+            let mut entries: Vec<(u32, u8, u8, Option<IpAddr>, Option<(u32, u32)>)> =
+                netlink::dump_rules()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|rule| {
+                        rule.header.table == 249
+                            && (rule.attributes.contains(&RuleAttribute::Priority(9501))
+                                || rule.attributes.contains(&RuleAttribute::Priority(9500)))
+                    })
+                    .map(|rule| {
+                        let prio = rule
+                            .attributes
+                            .iter()
+                            .find_map(|attr| match attr {
+                                RuleAttribute::Priority(p) => Some(*p),
+                                _ => None,
+                            })
+                            .unwrap();
+                        let src = rule.attributes.iter().find_map(|attr| match attr {
+                            RuleAttribute::Source(ip) => Some(*ip),
+                            _ => None,
+                        });
+                        let uid = rule.attributes.iter().find_map(|attr| match attr {
+                            RuleAttribute::UidRange(range) => Some((range.start, range.end)),
+                            _ => None,
+                        });
+                        (
+                            prio,
+                            u8::from(rule.header.family),
+                            rule.header.src_len,
+                            src,
+                            uid,
+                        )
+                    })
+                    .collect();
+            entries.sort();
+            entries
+        };
+
+        let v4_a: IpAddr = "10.244.4.55".parse().unwrap();
+        let v6_a: IpAddr = "fd18:1234::55".parse().unwrap();
+        let v4_b: IpAddr = "172.28.0.55".parse().unwrap();
+        let v4_c: IpAddr = "172.28.0.88".parse().unwrap();
+
+        let initial_sources = BTreeSet::from([v4_a, v6_a]);
+        let (mut rules, count) = PolicyRules::install_with_target(
+            table,
+            priority,
+            PolicyRuleTarget::UidRanges(Vec::new()),
+            &initial_sources,
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            read_rules().await,
+            vec![
+                (9500, u8::from(AddressFamily::Inet), 32, Some(v4_a), None),
+                (9500, u8::from(AddressFamily::Inet6), 128, Some(v6_a), None),
+            ]
+        );
+
+        let two_net = BTreeSet::from([v4_a, v6_a, v4_b]);
+        assert_eq!(
+            rules
+                .reconcile_with_sources(&PolicyRuleTarget::UidRanges(Vec::new()), &two_net)
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            read_rules().await,
+            vec![
+                (9500, u8::from(AddressFamily::Inet), 32, Some(v4_a), None),
+                (9500, u8::from(AddressFamily::Inet), 32, Some(v4_b), None),
+                (9500, u8::from(AddressFamily::Inet6), 128, Some(v6_a), None),
+            ]
+        );
+
+        let replaced = BTreeSet::from([v4_a, v6_a, v4_c]);
+        assert_eq!(
+            rules
+                .reconcile_with_sources(&PolicyRuleTarget::UidRanges(vec![(0, 0)]), &replaced)
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            read_rules().await,
+            vec![
+                (9500, u8::from(AddressFamily::Inet), 32, Some(v4_a), None),
+                (9500, u8::from(AddressFamily::Inet), 32, Some(v4_c), None),
+                (9500, u8::from(AddressFamily::Inet6), 128, Some(v6_a), None),
+                (9501, u8::from(AddressFamily::Inet), 0, None, Some((0, 0))),
+                (9501, u8::from(AddressFamily::Inet6), 0, None, Some((0, 0))),
+            ]
+        );
+
+        assert_eq!(
+            rules
+                .reconcile_with_sources(&PolicyRuleTarget::All, &initial_sources)
+                .await
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            read_rules().await,
+            vec![
+                (9500, u8::from(AddressFamily::Inet), 32, Some(v4_a), None),
+                (9500, u8::from(AddressFamily::Inet6), 128, Some(v6_a), None),
+                (9501, u8::from(AddressFamily::Inet), 0, None, None),
+                (9501, u8::from(AddressFamily::Inet6), 0, None, None),
+            ]
+        );
+
+        // Switching All -> UidRanges must not cross-delete the companion Source rules.
+        assert_eq!(
+            rules
+                .reconcile_with_sources(
+                    &PolicyRuleTarget::UidRanges(vec![(0, 0)]),
+                    &initial_sources,
+                )
+                .await
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            read_rules().await,
+            vec![
+                (9500, u8::from(AddressFamily::Inet), 32, Some(v4_a), None),
+                (9500, u8::from(AddressFamily::Inet6), 128, Some(v6_a), None),
+                (9501, u8::from(AddressFamily::Inet), 0, None, Some((0, 0))),
+                (9501, u8::from(AddressFamily::Inet6), 0, None, Some((0, 0))),
+            ]
+        );
+
+        rules.remove().await;
+        assert!(read_rules().await.is_empty());
     }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::net::IpAddr;
 
 use hyper::body::Bytes;
 use hyper::{Method, StatusCode};
@@ -128,6 +129,9 @@ pub struct PerAppRoutingActive {
     pub uid_ranges: Vec<PerAppUidRange>,
     /// Number of active policy rules targeting the custom table.
     pub rule_count: usize,
+    /// Local TAP addresses with source-based return-route rules targeting the custom table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_route_sources: Vec<IpAddr>,
     /// Last policy-resolution or netlink reconciliation error, if any.
     pub last_error: Option<String>,
 }
@@ -210,8 +214,27 @@ mod tests {
         assert_eq!(encoded["active"]["table"], 250);
         assert_eq!(encoded["active"]["priority"], 9500);
         assert_eq!(encoded["active"]["ruleCount"], 2);
+        assert!(encoded["active"].get("returnRouteSources").is_none());
         let decoded: PerAppRoutingStatus = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, status);
+
+        let with_sources = PerAppRoutingStatus {
+            config: parsed.normalized().unwrap(),
+            active: PerAppRoutingActive {
+                return_route_sources: vec![
+                    "10.244.4.55".parse().unwrap(),
+                    "fd18:1234::55".parse().unwrap(),
+                ],
+                ..status.active
+            },
+        };
+        let encoded = serde_json::to_value(&with_sources).unwrap();
+        assert_eq!(
+            encoded["active"]["returnRouteSources"],
+            serde_json::json!(["10.244.4.55", "fd18:1234::55"])
+        );
+        let decoded: PerAppRoutingStatus = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, with_sources);
     }
 
     #[test]
