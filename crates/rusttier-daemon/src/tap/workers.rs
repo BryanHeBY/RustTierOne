@@ -98,6 +98,10 @@ impl Drop for TapWorkers {
 
 fn available_cpus() -> io::Result<(usize, Vec<usize>)> {
     let bits = usize::BITS as usize;
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "bionic defines CPU_SETSIZE as usize while glibc and musl define it as c_int"
+    )]
     let mut mask = vec![0_usize; libc::CPU_SETSIZE as usize / bits];
     loop {
         // SAFETY: The kernel writes at most the given number of bytes into this aligned mask.
