@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
 use netlink_packet_route::route::{
-    RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
+    RouteAttribute, RouteMessage, RouteMetric, RouteProtocol, RouteScope, RouteType,
 };
 use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage, RuleUidRange};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
@@ -123,6 +123,9 @@ enum RuleSelector {
     },
     ForwardFromLocal {
         iif_local: String,
+        src_subnet: IpNet,
+    },
+    ForwardLocalOrigin {
         src_subnet: IpNet,
     },
 }
@@ -399,6 +402,12 @@ fn desired_rules(
                 src_subnet: grant.subnet.trunc(),
             },
         });
+        rules.insert(InstalledRule {
+            family,
+            selector: RuleSelector::ForwardLocalOrigin {
+                src_subnet: grant.subnet.trunc(),
+            },
+        });
     }
     rules
 }
@@ -416,9 +425,9 @@ fn rule_message(
     let effective_priority = match selector {
         RuleSelector::All | RuleSelector::UidRange(_, _) => priority.raw(),
         RuleSelector::Source(_) => priority.return_priority(),
-        RuleSelector::ForwardToLocal { .. } | RuleSelector::ForwardFromLocal { .. } => {
-            priority.forward_priority()
-        }
+        RuleSelector::ForwardToLocal { .. }
+        | RuleSelector::ForwardFromLocal { .. }
+        | RuleSelector::ForwardLocalOrigin { .. } => priority.forward_priority(),
     };
     message
         .attributes
@@ -470,6 +479,14 @@ fn rule_message(
                 .attributes
                 .push(RuleAttribute::Iifname(iif_local.clone()));
         }
+        RuleSelector::ForwardLocalOrigin { src_subnet } => {
+            let truncated = src_subnet.trunc();
+            message.header.src_len = truncated.prefix_len();
+            message
+                .attributes
+                .push(RuleAttribute::Source(truncated.network()));
+            message.attributes.push(RuleAttribute::Iifname("lo".into()));
+        }
     }
     message
 }
@@ -483,6 +500,7 @@ struct ManagedRoute {
     table: u8,
     pref_source: Option<IpAddr>,
     metric: Option<u32>,
+    advmss: Option<u32>,
 }
 
 impl ManagedRoute {
@@ -495,6 +513,7 @@ impl ManagedRoute {
             table: libc::RT_TABLE_MAIN,
             pref_source: None,
             metric: None,
+            advmss: None,
         }
     }
 
@@ -523,6 +542,11 @@ impl ManagedRoute {
         self
     }
 
+    fn with_advmss(mut self, advmss: u32) -> Self {
+        self.advmss = Some(advmss);
+        self
+    }
+
     fn destination(&self) -> IpAddr {
         self.destination
     }
@@ -545,6 +569,10 @@ impl ManagedRoute {
 
     fn metric(&self) -> Option<u32> {
         self.metric
+    }
+
+    fn advmss(&self) -> Option<u32> {
+        self.advmss
     }
 }
 
@@ -810,6 +838,11 @@ fn route_message(index: u32, route: &ManagedRoute, protocol: ManagedProtocol) ->
     if let Some(metric) = route.metric() {
         message.attributes.push(RouteAttribute::Priority(metric));
     }
+    if let Some(mss) = route.advmss() {
+        message
+            .attributes
+            .push(RouteAttribute::Metrics(vec![RouteMetric::Advmss(mss)]));
+    }
     message
 }
 
@@ -837,6 +870,7 @@ fn same_route(actual: &RouteMessage, expected: &RouteMessage) -> bool {
                 | RouteAttribute::Priority(_)
                 | RouteAttribute::PrefSource(_)
                 | RouteAttribute::Source(_)
+                | RouteAttribute::Metrics(_)
         )
     };
     actual.header.address_family == expected.header.address_family
@@ -880,10 +914,10 @@ fn desired_routes(
             }
             let mut result = ManagedRoute::new(target.addr(), target.prefix_len())
                 .with_if_index(index)
-                .with_table(table.raw());
-            if net.addr().is_ipv4() {
-                result = result.with_pref_source(net.addr());
-            } else {
+                .with_table(table.raw())
+                .with_pref_source(net.addr())
+                .with_advmss(custom_table_advmss(net.addr().is_ipv4(), config.mtu));
+            if net.addr().is_ipv6() {
                 result = result.with_metric(IPV6_DEFAULT_METRIC);
             }
             routes.push((result, true));
@@ -921,9 +955,14 @@ fn desired_routes(
             let mut result = ManagedRoute::new(target.addr(), target.prefix_len())
                 .with_if_index(index)
                 .with_table(table.raw());
-            // IPv6 addresses are initially tentative on a TAP. Let the kernel
-            // select a usable source after duplicate address detection.
-            if source.is_ipv4() {
+            if !table.is_main() {
+                // Custom policy tables bypass main and use Nodad on IPv6 TAP addresses,
+                // so set explicit PrefSource and conservative ADVMSS for both families.
+                result = result
+                    .with_pref_source(source)
+                    .with_advmss(custom_table_advmss(source.is_ipv4(), config.mtu));
+            } else if source.is_ipv4() {
+                // On the main table, IPv6 addresses may still be tentative while DAD runs.
                 result = result.with_pref_source(source);
             }
             if let Some(via) = via {
@@ -999,6 +1038,14 @@ pub(crate) fn local_gateway_subnets(
         }
     }
     subnets
+}
+
+fn custom_table_advmss(is_ipv4: bool, mtu: u32) -> u32 {
+    if is_ipv4 {
+        1340.min(mtu.saturating_sub(40)).max(536)
+    } else {
+        mtu.saturating_sub(60).clamp(536, 1220)
+    }
 }
 
 fn matching_bits(a: IpAddr, b: IpAddr) -> u32 {
@@ -1168,17 +1215,44 @@ mod tests {
                 && route.prefix() == 24
                 && route.gateway().is_none()
                 && route.pref_source() == Some("10.20.0.2".parse().unwrap())
+                && route.advmss() == Some(1340)
         }));
         assert!(android.iter().any(|(route, _)| {
             route.destination() == "fd10::".parse::<IpAddr>().unwrap()
                 && route.prefix() == 64
                 && route.gateway().is_none()
+                && route.pref_source() == Some("fd10::2".parse().unwrap())
+                && route.advmss() == Some(1220)
                 && route.metric() == Some(IPV6_DEFAULT_METRIC)
         }));
         assert!(android.iter().any(|(route, _)| {
             route.destination() == "10.30.0.0".parse::<IpAddr>().unwrap()
                 && route.gateway() == Some("10.20.0.1".parse().unwrap())
+                && route.advmss() == Some(1340)
         }));
+        assert_eq!(main[0].0.advmss(), None);
+        let with_mss = route_message(
+            7,
+            &android
+                .iter()
+                .find(|(r, _)| r.advmss() == Some(1340))
+                .unwrap()
+                .0,
+            ManagedProtocol::default(),
+        );
+        let without_mss = route_message(
+            7,
+            &android
+                .iter()
+                .find(|(r, _)| r.advmss() == Some(1340))
+                .unwrap()
+                .0
+                .clone()
+                .with_advmss(1280),
+            ManagedProtocol::default(),
+        );
+        assert!(same_route(&with_mss, &with_mss));
+        assert!(!same_route(&with_mss, &without_mss));
     }
 
     #[test]
@@ -1281,6 +1355,25 @@ mod tests {
                 RuleAttribute::Priority(9498),
                 RuleAttribute::Source("10.10.4.0".parse().unwrap()),
                 RuleAttribute::Iifname("lxcbr0".into()),
+            ]
+        );
+
+        let fwd_local = rule_message(
+            AddressFamily::Inet,
+            table,
+            priority,
+            &RuleSelector::ForwardLocalOrigin {
+                src_subnet: fwd_subnet,
+            },
+        );
+        assert_eq!(fwd_local.header.table, 250);
+        assert_eq!(fwd_local.header.src_len, 24);
+        assert_eq!(
+            fwd_local.attributes,
+            vec![
+                RuleAttribute::Priority(9498),
+                RuleAttribute::Source("10.10.4.0".parse().unwrap()),
+                RuleAttribute::Iifname("lo".into()),
             ]
         );
     }

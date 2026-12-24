@@ -12,7 +12,7 @@ use rusttier_management_client::port_forwarding::{
     PortForwardStatus, SourcePrefix,
 };
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
-use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -24,6 +24,7 @@ const MAX_UDP_SESSIONS_PER_LISTENER: usize = 128;
 const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const UDP_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_BUFFER_SIZE: usize = 65_507;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -56,10 +57,12 @@ struct ListenerSpec {
     listen_address: IpAddr,
     listen_port: u16,
     target: SocketAddr,
-    allowed_sources: Vec<SourcePrefix>,
 }
 
+type SharedAllowedSources = Arc<std::sync::RwLock<Vec<SourcePrefix>>>;
+
 struct RunningListener {
+    allowed_sources: SharedAllowedSources,
     stop_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
@@ -187,12 +190,7 @@ impl PortForwardController {
             warnings.push("No active RustTier virtual interface addresses available yet".into());
             BTreeSet::new()
         } else {
-            build_desired_specs(
-                &state.config,
-                &state.endpoints,
-                &allowed_sources,
-                &mut warnings,
-            )
+            build_desired_specs(&state.config, &state.endpoints, &mut warnings)
         };
 
         // Stop listeners that are no longer desired before opening replacements.
@@ -208,12 +206,14 @@ impl PortForwardController {
             }
         }
 
-        // Keep unchanged running listeners alive and bind only newly requested specs.
+        // Keep running listeners and active TCP flows alive when only allowed_sources changes.
         for spec in desired {
-            if state.listeners.contains_key(&spec) {
+            if let Some(running) = state.listeners.get(&spec) {
+                *running.allowed_sources.write().unwrap() = allowed_sources.clone();
                 continue;
             }
-            match spawn_listener(spec.clone(), self.taps.clone()) {
+            let shared_sources = Arc::new(std::sync::RwLock::new(allowed_sources.clone()));
+            match spawn_listener(spec.clone(), shared_sources, self.taps.clone()) {
                 Ok(running) => {
                     state.listeners.insert(spec, running);
                 }
@@ -254,7 +254,6 @@ impl PortForwardController {
 fn build_desired_specs(
     config: &PortForwardConfig,
     endpoints: &[TapListenEndpoint],
-    allowed_sources: &[SourcePrefix],
     warnings: &mut Vec<String>,
 ) -> BTreeSet<ListenerSpec> {
     let active_rt_ips: BTreeSet<IpAddr> = endpoints.iter().map(|ep| ep.address).collect();
@@ -298,7 +297,6 @@ fn build_desired_specs(
                         listen_address: endpoint.address,
                         listen_port,
                         target,
-                        allowed_sources: allowed_sources.to_vec(),
                     });
                 }
             }
@@ -339,7 +337,11 @@ fn bind_socket(spec: &ListenerSpec, sock_type: Type, protocol: Protocol) -> io::
     Ok(socket)
 }
 
-fn spawn_listener(spec: ListenerSpec, taps: TapStates) -> io::Result<RunningListener> {
+fn spawn_listener(
+    spec: ListenerSpec,
+    allowed_sources: SharedAllowedSources,
+    taps: TapStates,
+) -> io::Result<RunningListener> {
     let (stop_tx, stop_rx) = watch::channel(false);
     let task = match spec.protocol {
         TransportProto::Tcp => {
@@ -350,7 +352,7 @@ fn spawn_listener(spec: ListenerSpec, taps: TapStates) -> io::Result<RunningList
             tokio::spawn(run_tcp_listener(
                 listener,
                 spec.target,
-                spec.allowed_sources,
+                allowed_sources.clone(),
                 taps,
                 stop_rx,
             ))
@@ -362,13 +364,17 @@ fn spawn_listener(spec: ListenerSpec, taps: TapStates) -> io::Result<RunningList
             tokio::spawn(run_udp_listener(
                 listener,
                 spec.target,
-                spec.allowed_sources,
+                allowed_sources.clone(),
                 taps,
                 stop_rx,
             ))
         }
     };
-    Ok(RunningListener { stop_tx, task })
+    Ok(RunningListener {
+        allowed_sources,
+        stop_tx,
+        task,
+    })
 }
 
 async fn connect_tcp_upstream(target: SocketAddr, taps: &TapStates) -> io::Result<TcpStream> {
@@ -413,10 +419,47 @@ fn configure_tcp_keepalive(stream: &TcpStream) {
     }
 }
 
+async fn relay_tcp_flow(
+    mut inbound: TcpStream,
+    mut outbound: TcpStream,
+    half_close_timeout: Duration,
+) -> io::Result<(u64, u64)> {
+    let (mut in_rx, mut in_tx) = inbound.split();
+    let (mut out_rx, mut out_tx) = outbound.split();
+    let a_to_b = async {
+        let copied = copy(&mut in_rx, &mut out_tx).await?;
+        let _ = out_tx.shutdown().await;
+        Ok::<u64, io::Error>(copied)
+    };
+    let b_to_a = async {
+        let copied = copy(&mut out_rx, &mut in_tx).await?;
+        let _ = in_tx.shutdown().await;
+        Ok::<u64, io::Error>(copied)
+    };
+    tokio::pin!(a_to_b);
+    tokio::pin!(b_to_a);
+    tokio::select! {
+        ab = &mut a_to_b => {
+            let ab = ab?;
+            let ba = tokio::time::timeout(half_close_timeout, &mut b_to_a)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP half-close timed out"))??;
+            Ok((ab, ba))
+        }
+        ba = &mut b_to_a => {
+            let ba = ba?;
+            let ab = tokio::time::timeout(half_close_timeout, &mut a_to_b)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP half-close timed out"))??;
+            Ok((ab, ba))
+        }
+    }
+}
+
 async fn run_tcp_listener(
     listener: TcpListener,
     target: SocketAddr,
-    allowed_sources: Vec<SourcePrefix>,
+    allowed_sources: SharedAllowedSources,
     taps: TapStates,
     stop_rx: watch::Receiver<bool>,
 ) {
@@ -426,14 +469,14 @@ async fn run_tcp_listener(
         tokio::select! {
             _ = wait_stop(&mut loop_stop) => return,
             accepted = listener.accept() => {
-                let Ok((mut inbound, peer)) = accepted else {
+                let Ok((inbound, peer)) = accepted else {
                     if *stop_rx.borrow() {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                     continue;
                 };
-                if !source_allowed(&allowed_sources, peer.ip()) {
+                if !source_allowed(&allowed_sources.read().unwrap(), peer.ip()) {
                     continue;
                 }
                 let Ok(permit) = slots.clone().try_acquire_owned() else {
@@ -445,7 +488,7 @@ async fn run_tcp_listener(
                 let mut flow_stop = stop_rx.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let mut outbound = tokio::select! {
+                    let outbound = tokio::select! {
                         _ = wait_stop(&mut flow_stop) => return,
                         connected = connect_tcp_upstream(target, &taps) => {
                             match connected {
@@ -458,7 +501,7 @@ async fn run_tcp_listener(
                     configure_tcp_keepalive(&outbound);
                     tokio::select! {
                         _ = wait_stop(&mut flow_stop) => {}
-                        _ = copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        _ = relay_tcp_flow(inbound, outbound, TCP_HALF_CLOSE_TIMEOUT) => {}
                     }
                 });
             }
@@ -498,7 +541,7 @@ fn open_udp_upstream(target: SocketAddr, taps: &TapStates) -> io::Result<UdpSock
 async fn run_udp_listener(
     listener: Arc<UdpSocket>,
     target: SocketAddr,
-    allowed_sources: Vec<SourcePrefix>,
+    allowed_sources: SharedAllowedSources,
     taps: TapStates,
     stop_rx: watch::Receiver<bool>,
 ) {
@@ -539,7 +582,7 @@ async fn run_udp_listener(
                     tokio::time::sleep(Duration::from_millis(25)).await;
                     continue;
                 };
-                if !source_allowed(&allowed_sources, peer.ip()) {
+                if !source_allowed(&allowed_sources.read().unwrap(), peer.ip()) {
                     continue;
                 }
                 let stamp = now_ms();
@@ -823,5 +866,117 @@ mod tests {
 
         tcp_task.abort();
         udp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_tcp_flow_times_out_half_closed_peer() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let (mut client, (inbound, _)) =
+            tokio::try_join!(TcpStream::connect(proxy_addr), proxy_listener.accept()).unwrap();
+        let (outbound, (mut server, _)) = tokio::try_join!(
+            TcpStream::connect(upstream_addr),
+            upstream_listener.accept()
+        )
+        .unwrap();
+        let relay = tokio::spawn(relay_tcp_flow(inbound, outbound, Duration::from_millis(80)));
+        client.write_all(b"hi").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut received = [0u8; 2];
+        server.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"hi");
+        // Server intentionally stays open without sending EOF.
+        let outcome = tokio::time::timeout(Duration::from_secs(1), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn updating_allowed_sources_keeps_existing_tcp_flow_and_blocks_new_accepts() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 32];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let listen_port = free_tcp_port();
+        let controller = PortForwardController::new(TapStates::default());
+        controller.set_endpoints(vec![loopback_endpoint()]).await;
+        let rule = PortForwardRule {
+            protocol: PortForwardProtocol::Tcp,
+            listen_port,
+            target_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            target_port,
+            enabled: true,
+            ..Default::default()
+        };
+        controller
+            .apply(PortForwardConfig {
+                enabled: true,
+                allowed_sources: Vec::new(),
+                rules: vec![rule.clone()],
+            })
+            .await
+            .unwrap();
+        let mut existing = TcpStream::connect(("127.0.0.1", listen_port))
+            .await
+            .unwrap();
+        existing.write_all(b"open").await.unwrap();
+        let mut buf = [0u8; 4];
+        existing.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"open");
+
+        // Tighten allowed_sources without removing the rule.
+        controller
+            .apply(PortForwardConfig {
+                enabled: true,
+                allowed_sources: vec!["10.244.0.0/16".into()],
+                rules: vec![rule],
+            })
+            .await
+            .unwrap();
+
+        // Existing TCP connection must stay alive.
+        existing.write_all(b"live").await.unwrap();
+        existing.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"live");
+
+        // Newly accepted TCP connection from 127.0.0.1 must be rejected immediately.
+        let mut blocked = TcpStream::connect(("127.0.0.1", listen_port))
+            .await
+            .unwrap();
+        let mut probe = [0u8; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), blocked.read(&mut probe))
+                .await
+                .unwrap()
+                .unwrap_or(0),
+            0
+        );
+
+        controller.remove().await;
+        echo_task.abort();
     }
 }

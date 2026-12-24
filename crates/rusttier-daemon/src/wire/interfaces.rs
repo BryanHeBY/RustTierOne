@@ -107,6 +107,96 @@ impl Changes {
         self.route_transitions = self.route_transitions.saturating_add(1);
     }
 
+    fn add_fallback_message(&mut self, header: &NetlinkBuffer<&[u8]>) -> bool {
+        const RTM_NEWLINK: u16 = 16;
+        const RTM_DELLINK: u16 = 17;
+        const RTM_NEWADDR: u16 = 20;
+        const RTM_DELADDR: u16 = 21;
+        const RTM_NEWROUTE: u16 = 24;
+        const RTM_DELROUTE: u16 = 25;
+        const RTM_NEWRULE: u16 = 32;
+        const RTM_DELRULE: u16 = 33;
+        const IFA_ADDRESS: u16 = 1;
+        const IFA_LOCAL: u16 = 2;
+
+        let payload = header.payload();
+        match header.message_type() {
+            RTM_NEWLINK | RTM_DELLINK => {
+                let Some(attrs) = payload.get(16..) else {
+                    return false;
+                };
+                if NlasIterator::new(attrs).any(|attribute| attribute.is_err()) {
+                    return false;
+                }
+                let index = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
+                let flags = u32::from_ne_bytes(payload[8..12].try_into().unwrap());
+                self.route_transition();
+                if header.message_type() == RTM_DELLINK || flags & (libc::IFF_UP as u32) == 0 {
+                    self.links.insert(index);
+                }
+                true
+            }
+            RTM_NEWADDR | RTM_DELADDR => {
+                let Some(attrs) = payload.get(8..) else {
+                    return false;
+                };
+                let family = payload[0];
+                let index = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
+                let mut local = None;
+                let mut address_attr = None;
+                for attribute in NlasIterator::new(attrs) {
+                    let Ok(nla) = attribute else {
+                        return false;
+                    };
+                    if header.message_type() == RTM_DELADDR {
+                        let ip = match (family as i32, nla.value()) {
+                            (libc::AF_INET, bytes) if bytes.len() == 4 => {
+                                Some(IpAddr::from(<[u8; 4]>::try_from(bytes).unwrap()))
+                            }
+                            (libc::AF_INET6, bytes) if bytes.len() == 16 => {
+                                Some(IpAddr::from(<[u8; 16]>::try_from(bytes).unwrap()))
+                            }
+                            _ => None,
+                        };
+                        match nla.kind() {
+                            IFA_LOCAL => {
+                                if let Some(ip) = ip {
+                                    local = Some(ip);
+                                }
+                            }
+                            IFA_ADDRESS => {
+                                if let Some(ip) = ip {
+                                    address_attr = Some(ip);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.route_transition();
+                if header.message_type() == RTM_DELADDR {
+                    if let Some(ip) = local.or(address_attr) {
+                        self.addresses.insert((index, ip));
+                    } else {
+                        self.links.insert(index);
+                    }
+                }
+                true
+            }
+            RTM_NEWROUTE | RTM_DELROUTE | RTM_NEWRULE | RTM_DELRULE => {
+                let Some(attrs) = payload.get(12..) else {
+                    return false;
+                };
+                if NlasIterator::new(attrs).any(|attribute| attribute.is_err()) {
+                    return false;
+                }
+                self.route_transition();
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn add(&mut self, mut datagram: &[u8]) {
         while !datagram.is_empty() {
             let Some((header, rest)) = next_message(datagram) else {
@@ -144,8 +234,12 @@ impl Changes {
             let Ok(message) =
                 NetlinkMessage::<RouteNetlinkMessage>::deserialize(&datagram[..length])
             else {
-                self.lost = true;
-                return;
+                if !self.add_fallback_message(&header) {
+                    self.lost = true;
+                    return;
+                }
+                datagram = rest;
+                continue;
             };
             match message.payload {
                 NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(link)) => {
@@ -397,5 +491,73 @@ mod tests {
             assert_eq!(changes.route_transitions, 0);
             assert!(changes.invalidates(&binding()));
         }
+    }
+
+    #[test]
+    fn tolerates_unknown_vendor_attributes_while_failing_closed_on_malformed_nlas() {
+        let mut link = vec![0u8; 16];
+        link[4..8].copy_from_slice(&7_u32.to_ne_bytes());
+        link[8..12].copy_from_slice(&(libc::IFF_UP as u32).to_ne_bytes());
+        // Append an unknown vendor attribute (kind 0x7fff, length 8).
+        link.extend(8_u16.to_ne_bytes());
+        link.extend(0x7fff_u16.to_ne_bytes());
+        link.extend([0xde, 0xad, 0xbe, 0xef]);
+
+        let mut del_addr = vec![0u8; 8];
+        del_addr[0] = libc::AF_INET as u8;
+        del_addr[4..8].copy_from_slice(&7_u32.to_ne_bytes());
+        // IFA_LOCAL = 192.0.2.1 (len 8, kind 2)
+        del_addr.extend(8_u16.to_ne_bytes());
+        del_addr.extend(2_u16.to_ne_bytes());
+        del_addr.extend([192, 0, 2, 1]);
+        // Unknown vendor attribute (kind 0x7ffe, len 8)
+        del_addr.extend(8_u16.to_ne_bytes());
+        del_addr.extend(0x7ffe_u16.to_ne_bytes());
+        del_addr.extend([1, 2, 3, 4]);
+
+        let mut route = vec![0u8; 12];
+        route[0] = libc::AF_INET as u8;
+        route.extend(8_u16.to_ne_bytes());
+        route.extend(0x7ffd_u16.to_ne_bytes());
+        route.extend([5, 6, 7, 8]);
+
+        let mut changes = Changes::default();
+        let link_msg = message(libc::RTM_NEWLINK, 0, 0, &link);
+        let addr_msg = message(libc::RTM_DELADDR, 0, 0, &del_addr);
+        let route_msg = message(libc::RTM_NEWROUTE, 0, 0, &route);
+        let rule_msg = message(libc::RTM_NEWRULE, 0, 0, &route);
+        assert!(
+            changes.add_fallback_message(&NetlinkBuffer::new_checked(link_msg.as_slice()).unwrap())
+        );
+        assert!(!changes.lost);
+        assert!(!changes.invalidates(&binding()));
+        assert!(
+            changes.add_fallback_message(&NetlinkBuffer::new_checked(addr_msg.as_slice()).unwrap())
+        );
+        assert!(!changes.lost);
+        assert!(changes.invalidates(&binding()));
+        let mut route_changes = Changes::default();
+        assert!(
+            route_changes
+                .add_fallback_message(&NetlinkBuffer::new_checked(route_msg.as_slice()).unwrap())
+        );
+        assert!(
+            route_changes
+                .add_fallback_message(&NetlinkBuffer::new_checked(rule_msg.as_slice()).unwrap())
+        );
+        assert_eq!(route_changes.route_transitions, 2);
+        assert!(!route_changes.invalidates(&binding()));
+
+        // Truncated NLA inside fallback must fail closed.
+        let mut bad_link = vec![0u8; 16];
+        bad_link.extend(12_u16.to_ne_bytes());
+        bad_link.extend(0x7fff_u16.to_ne_bytes());
+        bad_link.extend([1, 2, 3, 4]);
+        let bad_msg = message(libc::RTM_NEWLINK, 0, 0, &bad_link);
+        let mut bad_changes = Changes::default();
+        assert!(
+            !bad_changes
+                .add_fallback_message(&NetlinkBuffer::new_checked(bad_msg.as_slice()).unwrap())
+        );
     }
 }

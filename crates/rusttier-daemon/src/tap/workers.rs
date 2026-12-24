@@ -1,5 +1,7 @@
 //! Configure the TAP worker runtime, queue count, and optional CPU affinity.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::io;
 use std::mem::size_of_val;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,7 +51,7 @@ impl TapWorkers {
         });
         let (ready, startup) = mpsc::channel();
         if options.pin_cpus {
-            let cpus = cpus[..queues].to_vec();
+            let cpus = select_pin_cpus(&cpus, queues);
             let next_cpu = AtomicUsize::new(0);
             builder.on_thread_start(move || {
                 // Startup launches the scheduler workers before any tasks can create a blocking thread.
@@ -126,6 +128,42 @@ fn available_cpus() -> io::Result<(usize, Vec<usize>)> {
     }
 }
 
+fn rank_cpus(cpus: &[usize], capacities: &BTreeMap<usize, u64>) -> Vec<usize> {
+    let mut ranked = cpus.to_vec();
+    ranked.sort_by(|a, b| {
+        let cap_a = capacities.get(a).copied().unwrap_or(0);
+        let cap_b = capacities.get(b).copied().unwrap_or(0);
+        cap_b.cmp(&cap_a).then_with(|| a.cmp(b))
+    });
+    ranked
+}
+
+fn read_cpu_capacity(cpu: usize) -> Option<u64> {
+    for path in [
+        format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity"),
+        format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq"),
+    ] {
+        if let Ok(raw) = fs::read_to_string(path)
+            && let Ok(value) = raw.trim().parse::<u64>()
+            && value > 0
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn select_pin_cpus(cpus: &[usize], queues: usize) -> Vec<usize> {
+    let capacities: BTreeMap<usize, u64> = cpus
+        .iter()
+        .copied()
+        .filter_map(|cpu| read_cpu_capacity(cpu).map(|cap| (cpu, cap)))
+        .collect();
+    let mut ranked = rank_cpus(cpus, &capacities);
+    ranked.truncate(queues);
+    ranked
+}
+
 fn pin_current_thread(words: usize, cpu: usize) -> io::Result<()> {
     let bits = usize::BITS as usize;
     let mut mask = vec![0_usize; words];
@@ -135,4 +173,28 @@ fn pin_current_thread(words: usize, cpu: usize) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rank_cpus_prefers_higher_capacity_with_ascending_tie_break() {
+        let cpus = [0, 1, 2, 3, 4, 5, 6, 7];
+        let capacities = BTreeMap::from([
+            (0, 320),
+            (1, 320),
+            (2, 320),
+            (3, 320),
+            (4, 780),
+            (5, 780),
+            (6, 780),
+            (7, 1024),
+        ]);
+        assert_eq!(rank_cpus(&cpus, &capacities), vec![7, 4, 5, 6, 0, 1, 2, 3]);
+
+        // Homogeneous or missing capacity data keeps ascending CPU ID order.
+        assert_eq!(rank_cpus(&[3, 1, 2, 0], &BTreeMap::new()), vec![0, 1, 2, 3]);
+    }
 }

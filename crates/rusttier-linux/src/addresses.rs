@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io;
 
 use ipnet::IpNet;
-use netlink_packet_route::address::{AddressAttribute, AddressMessage};
+use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 
 use crate::netlink;
@@ -245,14 +245,23 @@ async fn change(index: u32, net: IpNet, add: bool) -> Result<(), netlink::Change
     address
         .attributes
         .push(AddressAttribute::Address(net.addr()));
-    if let IpNet::V4(v4) = net {
-        address.attributes.push(AddressAttribute::Local(net.addr()));
-        // /31 has two usable hosts and /32 is a host address.
-        if add && v4.prefix_len() < 31 {
+    match net {
+        IpNet::V4(v4) => {
+            address.attributes.push(AddressAttribute::Local(net.addr()));
+            // /31 has two usable hosts and /32 is a host address.
+            if add && v4.prefix_len() < 31 {
+                address
+                    .attributes
+                    .push(AddressAttribute::Broadcast(v4.broadcast()));
+            }
+        }
+        IpNet::V6(_) if add => {
+            // Avoid DAD tentative delays on point-to-point/virtual overlay TAP links.
             address
                 .attributes
-                .push(AddressAttribute::Broadcast(v4.broadcast()));
+                .push(AddressAttribute::Flags(AddressFlags::Nodad));
         }
+        IpNet::V6(_) => {}
     }
 
     let message = if add {

@@ -14,7 +14,7 @@ mod status;
 mod topology;
 mod underlay;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::pending;
 use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
@@ -685,55 +685,72 @@ impl Interfaces {
 
     fn refresh(&mut self, ports: Ports, forced: bool, strict: bool) -> io::Result<()> {
         if forced {
-            self.bindings.write().unwrap().edit(HashMap::clear);
+            let retired: Vec<BoundSocket> = self
+                .bindings
+                .write()
+                .unwrap()
+                .edit(|bindings| bindings.drain().map(|(_, socket)| socket).collect());
+            drop(retired);
             return Ok(());
         }
         let candidates = match self.underlay.bindings() {
             Ok(candidates) => candidates,
             Err(error) => {
                 let policy = self.underlay.policy();
-                self.bindings.write().unwrap().edit(|bindings| {
-                    bindings.retain(|binding, _| policy.retains_binding(&binding.site));
+                let retired: Vec<BoundSocket> = self.bindings.write().unwrap().edit(|bindings| {
+                    bindings
+                        .extract_if(|binding, _| !policy.retains_binding(&binding.site))
+                        .map(|(_, socket)| socket)
+                        .collect()
                 });
+                drop(retired);
                 return Err(error);
             }
         };
-        self.bindings.write().unwrap().edit(|bindings| {
-            bindings.retain(|binding, socket| {
-                !socket.reader.is_finished() && candidates.contains(&binding.site)
+        let (existing, mut retired): (HashSet<SocketBinding>, Vec<BoundSocket>) =
+            self.bindings.write().unwrap().edit(|bindings| {
+                let retired = bindings
+                    .extract_if(|binding, socket| {
+                        socket.reader.is_finished() || !candidates.contains(&binding.site)
+                    })
+                    .map(|(_, socket)| socket)
+                    .collect();
+                let existing = bindings.keys().cloned().collect();
+                (existing, retired)
             });
-            // Keep allowed sockets on the old ports if replacements cannot bind.
-            let mut staged = HashMap::new();
-            let mut failures = HashMap::new();
-            for binding in candidates.iter().flat_map(|site| {
-                ports.all().map(move |port| SocketBinding {
-                    site: site.clone(),
-                    port,
-                })
-            }) {
-                if bindings.contains_key(&binding) || staged.contains_key(&binding) {
-                    continue;
+        // Bind new sockets outside the bindings lock so concurrent TX/RX lookups never stall.
+        let mut staged = HashMap::new();
+        let mut failures = HashMap::new();
+        for binding in candidates.iter().flat_map(|site| {
+            ports.all().map(move |port| SocketBinding {
+                site: site.clone(),
+                port,
+            })
+        }) {
+            if existing.contains(&binding) || staged.contains_key(&binding) {
+                continue;
+            }
+            match bind_socket(&binding.site, binding.port) {
+                Ok(socket) => {
+                    staged.insert(binding, socket);
                 }
-                match bind_socket(&binding.site, binding.port) {
-                    Ok(socket) => {
-                        staged.insert(binding, socket);
-                    }
-                    Err(error) if !strict && is_transient_interface_error(&error) => {}
-                    Err(error) => {
-                        failures.insert(
-                            binding.port,
-                            crate::session::port_error_context(
-                                format!(
-                                    "could not bind {} on {}",
-                                    SocketAddr::new(binding.site.address, binding.port),
-                                    binding.site.name,
-                                ),
-                                error,
+                Err(error) if !strict && is_transient_interface_error(&error) => {}
+                Err(error) => {
+                    failures.insert(
+                        binding.port,
+                        crate::session::port_error_context(
+                            format!(
+                                "could not bind {} on {}",
+                                SocketAddr::new(binding.site.address, binding.port),
+                                binding.site.name,
                             ),
-                        );
-                    }
+                            error,
+                        ),
+                    );
                 }
             }
+        }
+        let result = self.bindings.write().unwrap().edit(|bindings| {
             let would_listen = |port| {
                 staged
                     .keys()
@@ -749,9 +766,15 @@ impl Interfaces {
                 .flatten()
                 .and_then(|port| failures.remove(&port));
             let active_ports = if failed.is_some() { self.ports } else { ports };
-            bindings.retain(|binding, _| active_ports.all().any(|port| port == binding.port));
+            retired.extend(
+                bindings
+                    .extract_if(|binding, _| !active_ports.all().any(|port| port == binding.port))
+                    .map(|(_, socket)| socket),
+            );
             for (binding, socket) in staged {
-                if !active_ports.all().any(|port| port == binding.port) {
+                if !active_ports.all().any(|port| port == binding.port)
+                    || bindings.contains_key(&binding)
+                {
                     continue;
                 }
                 let socket = Arc::new(socket);
@@ -774,7 +797,9 @@ impl Interfaces {
                 return Err(error);
             }
             Ok(())
-        })
+        });
+        drop(retired);
+        result
     }
 }
 

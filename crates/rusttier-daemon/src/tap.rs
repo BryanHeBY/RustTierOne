@@ -259,16 +259,18 @@ impl TapStates {
         self.route_table
     }
 
-    fn observed_addresses(&self, index: u32, name: &str) -> io::Result<Vec<IpNet>> {
-        let mut cached = self.address_snapshot.lock().unwrap();
-        if cached
-            .as_ref()
-            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
+    async fn observed_addresses_async(&self, index: u32, name: &str) -> io::Result<Vec<IpNet>> {
+        if let Some((at, snapshot)) = self.address_snapshot.lock().unwrap().as_ref()
+            && at.elapsed() < Duration::from_secs(1)
         {
-            *cached = Some((Instant::now(), InterfaceAddressSnapshot::read()?));
+            return Ok(snapshot.addresses(index, name));
         }
-        let (_, snapshot) = cached.as_ref().unwrap();
-        Ok(snapshot.addresses(index, name))
+        let snapshot = tokio::task::spawn_blocking(InterfaceAddressSnapshot::read)
+            .await
+            .map_err(io::Error::other)??;
+        let addresses = snapshot.addresses(index, name);
+        *self.address_snapshot.lock().unwrap() = Some((Instant::now(), snapshot));
+        Ok(addresses)
     }
 
     fn invalidate_address_snapshot(&self) {

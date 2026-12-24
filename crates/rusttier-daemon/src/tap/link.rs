@@ -137,6 +137,14 @@ impl Tap {
             format!("/proc/sys/net/ipv4/conf/{name}/promote_secondaries"),
             "1\n",
         );
+        // Relax strict reverse-path filtering on the TAP so policy-routed return
+        // packets are not dropped by the kernel. Best-effort for read-only /proc.
+        let rp_filter_path = format!("/proc/sys/net/ipv4/conf/{name}/rp_filter");
+        if let Ok(current) = fs::read_to_string(&rp_filter_path)
+            && current.trim() == "1"
+        {
+            let _ = fs::write(&rp_filter_path, "2\n");
+        }
         let routes =
             ManagedRoutes::new(index, states.route_protocol, states.route_snapshots.clone());
         states
@@ -185,21 +193,13 @@ impl Tap {
         let actual = self
             .interface
             .states
-            .observed_addresses(self.interface.index, &self.name)?;
+            .observed_addresses_async(self.interface.index, &self.name)
+            .await?;
         self.reconcile_observed(actual).await?;
         Ok(())
     }
 
-    fn sync_mac(&mut self, expected_mac: [u8; 6]) -> io::Result<bool> {
-        // The controller's MAC identifies this node on the virtual network.
-        // Linux link managers can rewrite the host TAP after it was opened.
-        // Read the kernel value, not the last configuration received.
-        let outcome = reconcile_mac_with(
-            expected_mac,
-            || rusttier_linux::link::mac_address(&self.name),
-            |mac| rusttier_linux::link::set_mac_address(&self.name, mac),
-            |up| rusttier_linux::link::set_enabled(&self.name, up),
-        )?;
+    fn finish_mac_sync(&mut self, outcome: MacSync) -> io::Result<bool> {
         let restored = track_mac_drift(&mut self.mac_drift_streak, outcome)?;
         if outcome == MacSync::DriftPersisted {
             eprintln!(
@@ -214,15 +214,41 @@ impl Tap {
         Ok(restored)
     }
 
+    fn sync_mac(&mut self, expected_mac: [u8; 6]) -> io::Result<bool> {
+        // The controller's MAC identifies this node on the virtual network.
+        // Linux link managers can rewrite the host TAP after it was opened.
+        // Read the kernel value, not the last configuration received.
+        let outcome = reconcile_mac_with(
+            expected_mac,
+            || rusttier_linux::link::mac_address(&self.name),
+            |mac| rusttier_linux::link::set_mac_address(&self.name, mac),
+            |up| rusttier_linux::link::set_enabled(&self.name, up),
+        )?;
+        self.finish_mac_sync(outcome)
+    }
+
     pub(super) async fn reconcile_link(&mut self) -> io::Result<bool> {
-        let mac_restored = self.sync_mac(self.expected_mac)?;
+        let name = self.name.clone();
+        let expected_mac = self.expected_mac;
+        let outcome = tokio::task::spawn_blocking(move || {
+            reconcile_mac_with(
+                expected_mac,
+                || rusttier_linux::link::mac_address(&name),
+                |mac| rusttier_linux::link::set_mac_address(&name, mac),
+                |up| rusttier_linux::link::set_enabled(&name, up),
+            )
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let mac_restored = self.finish_mac_sync(outcome)?;
         if mac_restored {
             eprintln!("rusttier-one restored the managed MAC for {}", self.name);
         }
         let actual = self
             .interface
             .states
-            .observed_addresses(self.interface.index, &self.name)?;
+            .observed_addresses_async(self.interface.index, &self.name)
+            .await?;
         let addresses_changed = self.reconcile_observed(actual).await?;
         Ok(mac_restored || addresses_changed)
     }
@@ -298,15 +324,21 @@ impl Tap {
         )
     }
 
-    pub(super) fn groups(&self) -> BTreeSet<MulticastGroup> {
+    pub(super) async fn groups_async(&self) -> BTreeSet<MulticastGroup> {
         let mut groups: BTreeSet<_> = self
             .addresses
             .actual()
             .iter()
             .map(|net| resolution_group(net.addr()))
             .collect();
-        if let Ok(entries) = fs::read_to_string("/proc/net/dev_mcast") {
-            groups.extend(device_groups(&entries, &self.name));
+        let name = self.name.clone();
+        if let Ok(Ok(extra)) = tokio::task::spawn_blocking(move || {
+            fs::read_to_string("/proc/net/dev_mcast")
+                .map(|entries| device_groups(&entries, &name).collect::<Vec<_>>())
+        })
+        .await
+        {
+            groups.extend(extra);
         }
         groups
     }

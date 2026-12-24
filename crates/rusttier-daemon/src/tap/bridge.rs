@@ -121,7 +121,7 @@ async fn bridge(
             ));
             #[cfg(all(target_os = "linux", feature = "linux-split-dns"))]
             tap.dns.configure(&config.dns, policy.dns);
-            sync_groups(port, subscriptions, tap.groups()).await?;
+            sync_groups(port, subscriptions, tap.groups_async().await).await?;
             states.set(network, TapState::Ready(tap.name.clone()));
 
             loop {
@@ -155,12 +155,12 @@ async fn bridge(
                     _ = scan.tick() => {
                         if tap.reconcile_link().await? {
                             routes.submit(tap.route_plan(&config, &policy, default_route_available(node.clone(), &config, &policy).await?));
-                            sync_groups(port, subscriptions, tap.groups()).await?;
+                            sync_groups(port, subscriptions, tap.groups_async().await).await?;
                         }
                     }
                     _ = route_retry.tick() => {
                         routes.submit(tap.route_plan(&config, &policy, default_route_available(node.clone(), &config, &policy).await?));
-                        sync_groups(port, subscriptions, tap.groups()).await?;
+                        sync_groups(port, subscriptions, tap.groups_async().await).await?;
                     }
                 }
             }

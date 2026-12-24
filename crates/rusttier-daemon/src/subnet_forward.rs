@@ -60,10 +60,10 @@ impl FirewallFamily {
         }
     }
 
-    fn sysctl_dir(self) -> &'static str {
+    fn sysctl_family_dir(self) -> &'static str {
         match self {
-            Self::V4 => "/proc/sys/net/ipv4/conf",
-            Self::V6 => "/proc/sys/net/ipv6/conf",
+            Self::V4 => "ipv4/conf",
+            Self::V6 => "ipv6/conf",
         }
     }
 }
@@ -283,6 +283,63 @@ pub(crate) fn iptables_apply_commands(
     cmds
 }
 
+/// Build best-effort `iptables` / `ip6tables` TCPMSS clamp rules inserted ahead of `ACCEPT`.
+pub(crate) fn iptables_tcpmss_commands(
+    grants: &BTreeSet<ForwardingGrant>,
+    family: FirewallFamily,
+) -> Vec<Vec<String>> {
+    let mut cmds = Vec::new();
+    for grant in grants
+        .iter()
+        .filter(|grant| FirewallFamily::from_net(grant.subnet) == family)
+    {
+        let subnet = grant.subnet.trunc().to_string();
+        cmds.push(vec![
+            "-w".into(),
+            "5".into(),
+            "-I".into(),
+            IPTABLES_FILTER_CHAIN.into(),
+            "1".into(),
+            "-i".into(),
+            grant.tap_iface.clone(),
+            "-o".into(),
+            grant.local_iface.clone(),
+            "-d".into(),
+            subnet.clone(),
+            "-p".into(),
+            "tcp".into(),
+            "--tcp-flags".into(),
+            "SYN,RST".into(),
+            "SYN".into(),
+            "-j".into(),
+            "TCPMSS".into(),
+            "--clamp-mss-to-pmtu".into(),
+        ]);
+        cmds.push(vec![
+            "-w".into(),
+            "5".into(),
+            "-I".into(),
+            IPTABLES_FILTER_CHAIN.into(),
+            "1".into(),
+            "-i".into(),
+            grant.local_iface.clone(),
+            "-o".into(),
+            grant.tap_iface.clone(),
+            "-s".into(),
+            subnet,
+            "-p".into(),
+            "tcp".into(),
+            "--tcp-flags".into(),
+            "SYN,RST".into(),
+            "SYN".into(),
+            "-j".into(),
+            "TCPMSS".into(),
+            "--clamp-mss-to-pmtu".into(),
+        ]);
+    }
+    cmds
+}
+
 /// Build teardown arguments removing jump references, flushing, and deleting owned chains.
 pub(crate) fn iptables_cleanup_commands(family: FirewallFamily) -> Vec<Vec<String>> {
     let _ = family;
@@ -342,7 +399,16 @@ pub(crate) fn iptables_cleanup_commands(family: FirewallFamily) -> Vec<Vec<Strin
 /// `priority srcnat - 10` preserves the exact source address and marks the conntrack entry
 /// so later `masquerade` rules (such as `lxc-net`) skip RT subnet traffic while keeping
 /// unrelated NAT traffic untouched.
+#[cfg(test)]
 pub(crate) fn nft_apply_script(grants: &BTreeSet<ForwardingGrant>) -> Option<String> {
+    nft_apply_script_with_mss(grants, true)
+}
+
+/// Render an atomic `nft -f -` script with optional TCP MSS clamping ahead of `accept`.
+pub(crate) fn nft_apply_script_with_mss(
+    grants: &BTreeSet<ForwardingGrant>,
+    include_mss: bool,
+) -> Option<String> {
     if grants.is_empty() {
         return None;
     }
@@ -352,6 +418,16 @@ pub(crate) fn nft_apply_script(grants: &BTreeSet<ForwardingGrant>) -> Option<Str
         let subnet = grant.subnet.trunc();
         match subnet {
             IpNet::V4(_) => {
+                if include_mss {
+                    forward_rules.push_str(&format!(
+                        "        iifname \"{}\" oifname \"{}\" ip daddr {} tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n",
+                        grant.tap_iface, grant.local_iface, subnet
+                    ));
+                    forward_rules.push_str(&format!(
+                        "        iifname \"{}\" oifname \"{}\" ip saddr {} tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n",
+                        grant.local_iface, grant.tap_iface, subnet
+                    ));
+                }
                 forward_rules.push_str(&format!(
                     "        iifname \"{}\" oifname \"{}\" ip daddr {} accept\n",
                     grant.tap_iface, grant.local_iface, subnet
@@ -370,6 +446,16 @@ pub(crate) fn nft_apply_script(grants: &BTreeSet<ForwardingGrant>) -> Option<Str
                 ));
             }
             IpNet::V6(_) => {
+                if include_mss {
+                    forward_rules.push_str(&format!(
+                        "        iifname \"{}\" oifname \"{}\" ip6 daddr {} tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n",
+                        grant.tap_iface, grant.local_iface, subnet
+                    ));
+                    forward_rules.push_str(&format!(
+                        "        iifname \"{}\" oifname \"{}\" ip6 saddr {} tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n",
+                        grant.local_iface, grant.tap_iface, subnet
+                    ));
+                }
                 forward_rules.push_str(&format!(
                     "        iifname \"{}\" oifname \"{}\" ip6 daddr {} accept\n",
                     grant.tap_iface, grant.local_iface, subnet
@@ -405,20 +491,43 @@ table inet {NFT_TABLE_NAME} {{\n\
 
 #[derive(Default)]
 struct SysctlForwarding {
+    root: Option<PathBuf>,
     saved: BTreeSet<(FirewallFamily, String)>,
+    rp_filter_relaxed: BTreeSet<String>,
 }
 
 impl SysctlForwarding {
+    #[cfg(test)]
+    fn with_root(root: PathBuf) -> Self {
+        Self {
+            root: Some(root),
+            saved: BTreeSet::new(),
+            rp_filter_relaxed: BTreeSet::new(),
+        }
+    }
+
+    fn base_dir(&self) -> &Path {
+        self.root
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/proc/sys/net"))
+    }
+
     fn reconcile(&mut self, grants: &BTreeSet<ForwardingGrant>) {
         let mut needed = BTreeSet::new();
+        let mut needed_v4 = BTreeSet::new();
         for grant in grants {
             let family = FirewallFamily::from_net(grant.subnet);
             needed.insert((family, grant.tap_iface.clone()));
             needed.insert((family, grant.local_iface.clone()));
+            if family == FirewallFamily::V4 {
+                needed_v4.insert(grant.tap_iface.clone());
+                needed_v4.insert(grant.local_iface.clone());
+            }
         }
+        let base = self.base_dir().to_path_buf();
         let to_restore: Vec<_> = self.saved.difference(&needed).cloned().collect();
         for key in to_restore {
-            let path = sysctl_path(key.0, &key.1);
+            let path = sysctl_path(&base, key.0, &key.1, "forwarding");
             let _ = fs::write(&path, "0\n");
             self.saved.remove(&key);
         }
@@ -426,7 +535,7 @@ impl SysctlForwarding {
             if self.saved.contains(&key) {
                 continue;
             }
-            let path = sysctl_path(key.0, &key.1);
+            let path = sysctl_path(&base, key.0, &key.1, "forwarding");
             if let Ok(current) = fs::read_to_string(&path)
                 && current.trim() == "0"
                 && fs::write(&path, "1\n").is_ok()
@@ -434,20 +543,49 @@ impl SysctlForwarding {
                 self.saved.insert(key);
             }
         }
+        let rp_to_restore: Vec<_> = self
+            .rp_filter_relaxed
+            .difference(&needed_v4)
+            .cloned()
+            .collect();
+        for iface in rp_to_restore {
+            let path = sysctl_path(&base, FirewallFamily::V4, &iface, "rp_filter");
+            let _ = fs::write(&path, "1\n");
+            self.rp_filter_relaxed.remove(&iface);
+        }
+        for iface in needed_v4 {
+            if self.rp_filter_relaxed.contains(&iface) {
+                continue;
+            }
+            let path = sysctl_path(&base, FirewallFamily::V4, &iface, "rp_filter");
+            if let Ok(current) = fs::read_to_string(&path)
+                && current.trim() == "1"
+                && fs::write(&path, "2\n").is_ok()
+            {
+                self.rp_filter_relaxed.insert(iface);
+            }
+        }
     }
 
     fn restore_all(&mut self) {
+        let base = self.base_dir().to_path_buf();
         let keys: Vec<_> = self.saved.iter().cloned().collect();
         for key in keys {
-            let path = sysctl_path(key.0, &key.1);
+            let path = sysctl_path(&base, key.0, &key.1, "forwarding");
             let _ = fs::write(&path, "0\n");
             self.saved.remove(&key);
+        }
+        let rp_keys: Vec<_> = self.rp_filter_relaxed.iter().cloned().collect();
+        for iface in rp_keys {
+            let path = sysctl_path(&base, FirewallFamily::V4, &iface, "rp_filter");
+            let _ = fs::write(&path, "1\n");
+            self.rp_filter_relaxed.remove(&iface);
         }
     }
 }
 
-fn sysctl_path(family: FirewallFamily, iface: &str) -> PathBuf {
-    PathBuf::from(format!("{}/{iface}/forwarding", family.sysctl_dir()))
+fn sysctl_path(root: &Path, family: FirewallFamily, iface: &str, key: &str) -> PathBuf {
+    root.join(family.sysctl_family_dir()).join(iface).join(key)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -640,6 +778,10 @@ impl FirewallExecutor for SystemFirewallExecutor {
                 Self::run_iptables(bin, cmd)?;
             }
         }
+        // Best-effort TCPMSS clamping ahead of ACCEPT; skip silently if xt_TCPMSS is absent.
+        for cmd in iptables_tcpmss_commands(grants, family) {
+            let _ = Self::run_iptables(bin, &cmd);
+        }
         Self::ensure_jump(bin, None, "FORWARD", IPTABLES_FILTER_CHAIN)?;
         Self::ensure_jump(bin, Some("nat"), "POSTROUTING", IPTABLES_NAT_CHAIN)?;
         Ok(())
@@ -783,9 +925,16 @@ fn apply_firewall_grants(
     }
 
     if executor.has_nft()
-        && let Some(script) = nft_apply_script(grants)
+        && let Some(script) = nft_apply_script_with_mss(grants, true)
     {
-        match executor.apply_nft(&script) {
+        let nft_result = match executor.apply_nft(&script) {
+            Ok(()) => Ok(()),
+            Err(mss_error) => match nft_apply_script_with_mss(grants, false) {
+                Some(fallback) => executor.apply_nft(&fallback).map_err(|_| mss_error),
+                None => Err(mss_error),
+            },
+        };
+        match nft_result {
             Ok(()) => {
                 state.nft_applied = true;
                 if has_v4 {
@@ -1239,5 +1388,173 @@ mod tests {
         assert!(fw.active_nft.is_none());
         assert!(fw.events.contains(&"cleanup-ipt-V4".into()));
         assert!(fw.events.contains(&"cleanup-nft".into()));
+    }
+
+    #[test]
+    fn tcpmss_commands_and_nft_fallback_without_mss() {
+        let grant_v4 = ForwardingGrant {
+            tap_iface: "zt0".into(),
+            local_iface: "lxcbr0".into(),
+            subnet: "10.10.4.0/24".parse().unwrap(),
+            local_table: 1008,
+        };
+        let grants = BTreeSet::from([grant_v4]);
+        let mss_cmds = iptables_tcpmss_commands(&grants, FirewallFamily::V4);
+        assert_eq!(mss_cmds.len(), 2);
+        assert!(mss_cmds.iter().all(
+            |cmd| cmd.contains(&"TCPMSS".into()) && cmd.contains(&"--clamp-mss-to-pmtu".into())
+        ));
+        let with_mss = nft_apply_script_with_mss(&grants, true).unwrap();
+        assert!(with_mss.contains("tcp option maxseg size set rt mtu"));
+        let without_mss = nft_apply_script_with_mss(&grants, false).unwrap();
+        assert!(!without_mss.contains("maxseg"));
+        assert!(without_mss.contains("ip daddr 10.10.4.0/24 accept"));
+
+        struct RejectMssNft {
+            attempts: Vec<String>,
+        }
+        impl FirewallExecutor for RejectMssNft {
+            fn has_iptables(&self, _: FirewallFamily) -> bool {
+                false
+            }
+            fn has_nft(&self) -> bool {
+                true
+            }
+            fn apply_iptables(
+                &mut self,
+                _: FirewallFamily,
+                _: &BTreeSet<ForwardingGrant>,
+            ) -> io::Result<()> {
+                unreachable!()
+            }
+            fn cleanup_iptables(&mut self, _: FirewallFamily) -> io::Result<()> {
+                Ok(())
+            }
+            fn apply_nft(&mut self, script: &str) -> io::Result<()> {
+                self.attempts.push(script.to_owned());
+                if script.contains("maxseg") {
+                    Err(io::Error::other("unsupported maxseg"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn cleanup_nft(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut state = SubnetForwardState::default();
+        let mut fw = RejectMssNft {
+            attempts: Vec::new(),
+        };
+        apply_firewall_grants(&mut state, &mut fw, &grants).unwrap();
+        assert!(state.nft_applied);
+        assert_eq!(fw.attempts.len(), 2);
+        assert!(fw.attempts[0].contains("maxseg"));
+        assert!(!fw.attempts[1].contains("maxseg"));
+    }
+
+    #[test]
+    fn sysctl_forwarding_relaxes_and_restores_rp_filter_only_when_owned() {
+        let dir = tempfile::tempdir().unwrap();
+        for (iface, forwarding, rp) in [
+            ("zt0", "0\n", "1\n"),
+            ("lxcbr0", "1\n", "2\n"),
+            ("lxcbr1", "0\n", "1\n"),
+        ] {
+            let iface_dir = dir.path().join("ipv4/conf").join(iface);
+            fs::create_dir_all(&iface_dir).unwrap();
+            fs::write(iface_dir.join("forwarding"), forwarding).unwrap();
+            fs::write(iface_dir.join("rp_filter"), rp).unwrap();
+        }
+        let mut sysctls = SysctlForwarding::with_root(dir.path().to_path_buf());
+        let g1 = ForwardingGrant {
+            tap_iface: "zt0".into(),
+            local_iface: "lxcbr0".into(),
+            subnet: "10.10.4.0/24".parse().unwrap(),
+            local_table: 1008,
+        };
+        let g2 = ForwardingGrant {
+            local_iface: "lxcbr1".into(),
+            ..g1.clone()
+        };
+        sysctls.reconcile(&BTreeSet::from([g1]));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ipv4/conf/zt0/forwarding"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ipv4/conf/zt0/rp_filter"))
+                .unwrap()
+                .trim(),
+            "2"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ipv4/conf/lxcbr0/rp_filter"))
+                .unwrap()
+                .trim(),
+            "2"
+        );
+
+        // Switch grant from lxcbr0 -> lxcbr1: lxcbr0 wasn't owned so stays untouched.
+        sysctls.reconcile(&BTreeSet::from([g2]));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ipv4/conf/lxcbr0/forwarding"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ipv4/conf/lxcbr0/rp_filter"))
+                .unwrap()
+                .trim(),
+            "2"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ipv4/conf/lxcbr1/forwarding"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ipv4/conf/lxcbr1/rp_filter"))
+                .unwrap()
+                .trim(),
+            "2"
+        );
+
+        // Restore all reverts only the values we changed.
+        sysctls.restore_all();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ipv4/conf/zt0/forwarding"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ipv4/conf/zt0/rp_filter"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ipv4/conf/lxcbr1/forwarding"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ipv4/conf/lxcbr1/rp_filter"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ipv4/conf/lxcbr0/rp_filter"))
+                .unwrap()
+                .trim(),
+            "2"
+        );
     }
 }
