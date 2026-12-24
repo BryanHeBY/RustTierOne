@@ -9,7 +9,6 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::time::Duration;
 
 use clap::Parser;
 use hyper::Method;
@@ -27,18 +26,14 @@ use windows_sys::Win32::System::Services::{ChangeServiceConfigW, SERVICE_NO_CHAN
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
 use super::super::{destination_path, ensure_dir, transaction};
+use super::readiness::{
+    VERIFY_ATTEMPT_TIMEOUT, VERIFY_DEADLINE, VERIFY_RETRY_DELAY, stage_error, wait_for_identity,
+};
 use crate::credentials::{open_nofollow, write_private};
 
 const SOURCE: &str = "ZeroTierOneService";
 const DESTINATION: &str = rusttier_management_client::service::WINDOWS_SERVICE_NAME;
 const JOURNAL: &str = ".zerotier-service-import";
-const VERIFY_ATTEMPTS: usize = 8;
-const VERIFY_RETRY_DELAY: Duration = Duration::from_millis(250);
-const VERIFY_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
-
-fn stage_error(stage: &str, error: impl std::fmt::Display) -> io::Error {
-    io::Error::other(format!("{stage}: {error}"))
-}
 
 pub(crate) fn source_running(source: &Path) -> Result<bool, Box<dyn Error>> {
     if let Some(service) = open(SOURCE, ServiceAccess::QUERY_STATUS)?
@@ -318,40 +313,27 @@ impl Switch {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        runtime.block_on(async {
-            // SCM can report Running before the management endpoint responds.
-            // Retry readiness only; an actual identity mismatch is definitive.
-            for attempt in 1..=VERIFY_ATTEMPTS {
-                let attempt_result = tokio::time::timeout(VERIFY_ATTEMPT_TIMEOUT, async {
-                    let client = ManagementClient::from_credentials(
-                        Ipv4Addr::LOCALHOST.into(),
-                        destination,
-                        None,
-                        None,
-                    )?;
-                    let reply = client
-                        .request_success(client.request(Method::GET, "/status", None)?)
-                        .await?;
-                    Ok::<Value, Box<dyn Error>>(serde_json::from_slice(&reply)?)
-                })
-                .await;
-                let reason = match attempt_result {
-                    Ok(Ok(status)) => {
-                        if status["address"].as_str() == Some(address) {
-                            return Ok(());
-                        }
-                        return Err("verify the imported identity: the RustTierOne service returned a different node identity".into());
-                    }
-                    Ok(Err(error)) => error.to_string(),
-                    Err(error) => error.to_string(),
-                };
-                if attempt == VERIFY_ATTEMPTS {
-                    return Err(stage_error("wait for the destination management interface", reason).into());
-                }
-                tokio::time::sleep(VERIFY_RETRY_DELAY).await;
-            }
-            unreachable!("at least one verification attempt is configured")
-        })
+        runtime.block_on(wait_for_identity(
+            address,
+            VERIFY_DEADLINE,
+            VERIFY_RETRY_DELAY,
+            VERIFY_ATTEMPT_TIMEOUT,
+            || async {
+                // SCM can report Running before the management endpoint responds.
+                // Retry readiness only; an actual identity mismatch is definitive.
+                let client = ManagementClient::from_credentials(
+                    Ipv4Addr::LOCALHOST.into(),
+                    destination,
+                    None,
+                    None,
+                )?;
+                let reply = client
+                    .request_success(client.request(Method::GET, "/status", None)?)
+                    .await?;
+                let status: Value = serde_json::from_slice(&reply)?;
+                Ok(status["address"].as_str().map(str::to_owned))
+            },
+        ))
     }
 
     pub(crate) fn stop_destination(&self) -> Result<(), Box<dyn Error>> {
