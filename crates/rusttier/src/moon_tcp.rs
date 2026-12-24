@@ -36,12 +36,16 @@ const READ_TIMEOUT: Duration = Duration::from_secs(120);
 const MIN_DATAGRAM: usize = 16;
 const INCOMING_CAPACITY: usize = 256;
 const STREAM_OUTGOING_CAPACITY: usize = 64;
+const STREAM_CONTROL_RESERVE: usize = 4;
+const STREAM_BULK_THRESHOLD: usize = 512;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const TCP_USER_TIMEOUT_MS: libc::c_uint = 15_000;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const TCP_NOTSENT_LOWAT_BYTES: libc::c_int = 65_536;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const TCP_NOTSENT_LOWAT_OPT: libc::c_int = 25;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TCP_CONGESTION_OPT: libc::c_int = 13;
 
 struct Datagram {
     socket: i64,
@@ -221,6 +225,17 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
                 .get(&packet.socket)
                 .filter(|session| session.remote == packet.remote)
                 .ok_or(io::ErrorKind::NotConnected)?;
+            if packet.payload.len() >= STREAM_BULK_THRESHOLD
+                && session.outgoing.capacity() <= STREAM_CONTROL_RESERVE
+            {
+                #[cfg(feature = "speed-diagnostics")]
+                session
+                    .observations
+                    .lock()
+                    .unwrap()
+                    .direct_full(std::time::Instant::now());
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             let slot = session
                 .outgoing
                 .try_reserve()
@@ -488,6 +503,17 @@ fn configure_stream_socket(stream: &TcpStream) -> bool {
             libc::TCP_USER_TIMEOUT,
             (&timeout_ms as *const libc::c_uint).cast(),
             std::mem::size_of_val(&timeout_ms) as libc::socklen_t,
+        );
+    }
+    const BBR: &[u8] = b"bbr\0";
+    // SAFETY: `fd` is owned by `stream` and `BBR` is a NUL-terminated congestion control name.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_CONGESTION_OPT,
+            BBR.as_ptr().cast(),
+            BBR.len() as libc::socklen_t,
         );
     }
     let lowat = TCP_NOTSENT_LOWAT_BYTES;
@@ -923,5 +949,91 @@ mod tests {
         }
         root.shutdown().await.unwrap();
         client.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_tcp_bulk_frames_reserve_slots_for_control_and_probes() {
+        let (wire, streams) = MoonTcpTransport::new(NoUdp);
+        let address = "192.0.2.31:8443".parse().unwrap();
+        let (outgoing, mut packets) = mpsc::channel(STREAM_OUTGOING_CAPACITY);
+        let (_stop, _) = oneshot::channel();
+        let socket = FIRST_STREAM_SOCKET;
+        streams.0.connections.write().unwrap().insert(
+            socket,
+            Connection {
+                expected: None,
+                listener: None,
+                remote: address,
+                outgoing,
+                #[cfg(feature = "speed-diagnostics")]
+                observations: Observations::default(),
+                _stop,
+            },
+        );
+        let bulk = vec![0xaa; STREAM_BULK_THRESHOLD];
+        let control = vec![0x55; 64];
+        let usable_bulk = STREAM_OUTGOING_CAPACITY - STREAM_CONTROL_RESERVE;
+        for _ in 0..usable_bulk {
+            wire.try_enqueue_direct(WirePacket {
+                socket,
+                remote: address,
+                ttl: 0,
+                payload: &bulk,
+            })
+            .unwrap()
+            .unwrap();
+        }
+        assert_eq!(
+            wire.try_enqueue_direct(WirePacket {
+                socket,
+                remote: address,
+                ttl: 0,
+                payload: &bulk,
+            })
+            .unwrap()
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        for _ in 0..STREAM_CONTROL_RESERVE {
+            wire.try_enqueue_direct(WirePacket {
+                socket,
+                remote: address,
+                ttl: 0,
+                payload: &control,
+            })
+            .unwrap()
+            .unwrap();
+        }
+        assert_eq!(
+            wire.try_enqueue_direct(WirePacket {
+                socket,
+                remote: address,
+                ttl: 0,
+                payload: &control,
+            })
+            .unwrap()
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        for _ in 0..usable_bulk {
+            assert_eq!(packets.try_recv().unwrap().len(), STREAM_BULK_THRESHOLD);
+        }
+        for _ in 0..STREAM_CONTROL_RESERVE {
+            assert_eq!(packets.try_recv().unwrap().len(), 64);
+        }
+        assert!(packets.try_recv().is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn configure_stream_socket_applies_lowat_and_tolerates_optional_bbr() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        assert!(configure_stream_socket(&client));
+        assert!(configure_stream_socket(&server.0));
     }
 }

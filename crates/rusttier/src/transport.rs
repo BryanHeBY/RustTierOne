@@ -113,7 +113,9 @@ pub fn configure_udp_socket(socket: &SockRef<'_>, is_ipv6: bool, dual_stack: boo
             break;
         }
     }
-    for size in [1_048_576, 524_288, 262_144, 131_072] {
+    // Keep TX buffering tighter than RX to avoid multi-megabyte SKB buildup
+    // and coarse write-space wakeups on mobile Wi-Fi under unpaced bursts.
+    for size in [262_144, 131_072] {
         if socket.set_send_buffer_size(size).is_ok() {
             break;
         }
@@ -472,5 +474,22 @@ mod tests {
             assert_eq!(transmitted_ttl(300).await, 255, "{remote}");
             assert_eq!(transmitted_ttl(0).await, default_ttl, "{remote}");
         }
+    }
+
+    #[tokio::test]
+    async fn configure_udp_socket_keeps_large_rcvbuf_and_caps_sndbuf() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_ref = SockRef::from(&socket);
+        configure_udp_socket(&sock_ref, false, false);
+        let rcvbuf = sock_ref.recv_buffer_size().unwrap();
+        let sndbuf = sock_ref.send_buffer_size().unwrap();
+        assert!(rcvbuf >= 131_072, "unexpected SO_RCVBUF={rcvbuf}");
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(
+            sndbuf <= 524_288,
+            "Linux doubled SO_SNDBUF should stay capped at 512 KiB, got {sndbuf}"
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        assert!(sndbuf > 0, "unexpected SO_SNDBUF={sndbuf}");
     }
 }

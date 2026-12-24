@@ -933,7 +933,7 @@ impl ProgressTap {
             self.phase = phase;
             self.started = Some(now);
             self.last = Some((now, packets));
-            self.probe_at.get_or_insert(now + FIRST_LATENCY_SAMPLE);
+            self.probe_at = Some(now + FIRST_LATENCY_SAMPLE);
             self.pending_probe = None;
             self.loaded_rtt = None;
             let _ = self.sender.try_send(PeerSpeedTestProgress {
@@ -974,6 +974,11 @@ impl ProgressTap {
         let nonce = nonce().ok()?;
         self.pending_probe = Some((nonce, now, self.phase));
         Some(nonce)
+    }
+
+    fn defer_probe(&mut self, now: Instant) {
+        self.pending_probe = None;
+        self.probe_at = Some(now);
     }
 
     fn lookup_reply(&mut self, reply: u64, rtt: Duration, now: Instant) {
@@ -1935,7 +1940,7 @@ impl Session {
             && !matches!(self.send(link, Message::LatencyProbe(probe)), Ok(true))
             && let Some(progress) = &mut self.progress
         {
-            progress.pending_probe = None;
+            progress.defer_probe(now);
         }
         if let Some((stage, message)) = transition {
             self.check(link, now)?;

@@ -1462,3 +1462,608 @@ fn fragmented_frames_reassemble_past_32_and_data_preserves_hello_reply() {
         "OK(HELLO) must not be evicted by VERB_FRAME burst (before={before_lr}, after={after_lr}, reply_time={reply_time})"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn emsgsize_hint_clamps_path_mtu_and_fragments_subsequent_frames() {
+    let network = 0xabcde12345000011;
+    let sender_address: SocketAddr = "10.22.1.1:9993".parse().unwrap();
+    let receiver_address: SocketAddr = "10.22.1.2:9993".parse().unwrap();
+    let sender_id = Identity::generate(None).unwrap();
+    let receiver_id = Identity::generate(None).unwrap();
+    let sender_dir = tempfile::tempdir().unwrap();
+    let receiver_dir = tempfile::tempdir().unwrap();
+    let mut sender_state = DirectoryStateStore::open(sender_dir.path()).unwrap();
+    let mut receiver_state = DirectoryStateStore::open(receiver_dir.path()).unwrap();
+    for (state, identity) in [
+        (&mut sender_state, &sender_id),
+        (&mut receiver_state, &receiver_id),
+    ] {
+        state
+            .save(
+                StateKey::IdentitySecret,
+                Some(identity.secret_string().unwrap().as_bytes()),
+            )
+            .unwrap();
+    }
+    let now = unix_ms().unwrap();
+    let signer = WorldSigningKey::generate().unwrap();
+    let world = receiver_id.address().as_u64();
+    let moon = sign_world(
+        WorldType::Moon,
+        world,
+        now as u64,
+        &signer,
+        signer.public_key(),
+        &[MoonRoot {
+            public_identity: receiver_id.public_string().unwrap(),
+            stable_endpoints: vec![receiver_address],
+        }],
+    )
+    .unwrap();
+    sender_state
+        .save(StateKey::Moon(world), Some(&moon))
+        .unwrap();
+    for (state, identity) in [
+        (&mut sender_state, &sender_id),
+        (&mut receiver_state, &receiver_id),
+    ] {
+        let cached = format!(
+            "v=7\nnwid={network:x}\nid={}\nr=1\nts={now:x}\nt=1\nf=2\nml=40\nR=\x01\\0\n",
+            identity.address()
+        );
+        state
+            .save(StateKey::Network(network), Some(cached.as_bytes()))
+            .unwrap();
+    }
+
+    let (to_runtime_tx, to_runtime_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (from_runtime_tx, mut from_runtime_rx) = mpsc::channel::<Vec<u8>>(128);
+    let reject_oversize = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    struct MtuTestWire {
+        peer: SocketAddr,
+        inbound: Mutex<mpsc::Receiver<Vec<u8>>>,
+        outbound: mpsc::Sender<Vec<u8>>,
+        reject_oversize: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl WireTransport for MtuTestWire {
+        async fn receive(&self, buffer: &mut [u8]) -> io::Result<IncomingPacket> {
+            let Some(bytes) = self.inbound.lock().await.recv().await else {
+                return std::future::pending().await;
+            };
+            buffer[..bytes.len()].copy_from_slice(&bytes);
+            Ok(IncomingPacket {
+                socket: 0,
+                remote: self.peer,
+                length: bytes.len(),
+            })
+        }
+
+        async fn send(&self, packet: OutgoingPacket) -> io::Result<()> {
+            if packet.payload.len() > 1400
+                && self
+                    .reject_oversize
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                let _ = self.outbound.send(packet.payload).await;
+                return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
+            }
+            let _ = self.outbound.send(packet.payload).await;
+            Ok(())
+        }
+    }
+
+    struct CaptureHost(std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>);
+    impl crate::Host for CaptureHost {
+        fn send_wire(&mut self, packet: crate::WirePacket<'_>) -> io::Result<()> {
+            self.0.borrow_mut().push(packet.payload.to_vec());
+            Ok(())
+        }
+        fn deliver_frame(&mut self, _network: u64, _frame: crate::EthernetFrame<'_>) {}
+        fn configure_port(
+            &mut self,
+            _operation: crate::PortOperation,
+            _config: crate::NetworkConfig,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let runtime = NodeRuntime::start(
+        sender_state,
+        MtuTestWire {
+            peer: receiver_address,
+            inbound: Mutex::new(to_runtime_rx),
+            outbound: from_runtime_tx,
+            reject_oversize: reject_oversize.clone(),
+        },
+        NodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let handle = runtime.handle();
+    let receiver_out = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut receiver = crate::Node::with_host(
+        receiver_state,
+        CaptureHost(receiver_out.clone()),
+        NodeOptions::default(),
+        now,
+    )
+    .unwrap();
+    assert!(receiver.restore_network(network).unwrap());
+    let mut deadline = now;
+    let receiver_mac = receiver.network(network).unwrap().mac;
+    let sender_mac = handle.network(network).await.unwrap().unwrap().mac;
+
+    handle.orbit(world, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            while let Ok(pkt) = from_runtime_rx.try_recv() {
+                receiver
+                    .receive_wire(unix_ms().unwrap(), 0, sender_address, &pkt, &mut deadline)
+                    .unwrap();
+            }
+            let queued = std::mem::take(&mut *receiver_out.borrow_mut());
+            for pkt in queued {
+                let _ = to_runtime_tx.send(pkt).await;
+            }
+            if handle.peer(world).await.unwrap().is_some_and(|peer| {
+                peer.paths
+                    .iter()
+                    .any(|path| !path.expired && path.last_receive > 0)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let port = handle.frame_port(network).await.unwrap();
+    while from_runtime_rx.try_recv().is_ok() {}
+    port.send(OwnedFrame {
+        source: sender_mac,
+        destination: receiver_mac,
+        ether_type: 0x88b5,
+        vlan_id: 0,
+        payload: vec![0x33; 2000],
+    })
+    .await
+    .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let pkt = from_runtime_rx.recv().await.unwrap();
+            if pkt.len() > 1400 {
+                return pkt;
+            }
+        }
+    })
+    .await
+    .expect("expected initial head packet > 1400 bytes");
+    assert!(first.len() > 1400);
+    while from_runtime_rx.try_recv().is_ok() {}
+    // Allow drive() to process the EMSGSIZE hint from send_packets().
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    reject_oversize.store(false, std::sync::atomic::Ordering::Release);
+
+    port.send(OwnedFrame {
+        source: sender_mac,
+        destination: receiver_mac,
+        ether_type: 0x88b5,
+        vlan_id: 0,
+        payload: vec![0x44; 2000],
+    })
+    .await
+    .unwrap();
+    let mut second_packets = Vec::new();
+    let deadline_at = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < deadline_at {
+        match tokio::time::timeout(Duration::from_millis(80), from_runtime_rx.recv()).await {
+            Ok(Some(pkt)) if pkt.len() > 200 => second_packets.push(pkt),
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        second_packets.len() >= 2,
+        "expected fragmented packets after MTU clamp"
+    );
+    assert!(
+        second_packets.iter().all(|pkt| pkt.len() <= 1400),
+        "expected all packets <= 1400 after EMSGSIZE backoff, got {:?}",
+        second_packets.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tx_gate_applies_backpressure_and_resumes_on_drain() {
+    let gate = Arc::new(worker::TxGate::default());
+    assert!(!gate.is_congested());
+    for _ in 0..192 {
+        gate.add(1);
+    }
+    assert!(gate.is_congested());
+    let waiter = {
+        let gate = gate.clone();
+        tokio::spawn(async move {
+            gate.wait_ready().await;
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiter.is_finished(), "wait_ready must block at high water");
+    gate.remove(1);
+    tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!gate.is_congested());
+}
+
+#[test]
+fn dead_direct_path_fails_over_to_alive_relay_and_nat_rebind_replaces_after_5s() {
+    type CapturedPackets = std::rc::Rc<std::cell::RefCell<Vec<(SocketAddr, Vec<u8>)>>>;
+    struct CaptureHost(CapturedPackets);
+    impl crate::Host for CaptureHost {
+        fn send_wire(&mut self, packet: crate::WirePacket<'_>) -> io::Result<()> {
+            self.0
+                .borrow_mut()
+                .push((packet.remote, packet.payload.to_vec()));
+            Ok(())
+        }
+        fn deliver_frame(&mut self, _network: u64, _frame: crate::EthernetFrame<'_>) {}
+        fn configure_port(
+            &mut self,
+            _operation: crate::PortOperation,
+            _config: crate::NetworkConfig,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let network = 0xabcde12345000012;
+    let sender_address: SocketAddr = "192.0.2.1:9993".parse().unwrap();
+    let peer_address: SocketAddr = "198.51.100.2:9993".parse().unwrap();
+    let peer_rebound: SocketAddr = "198.51.100.2:19993".parse().unwrap();
+    let relay_address: SocketAddr = "203.0.113.9:9993".parse().unwrap();
+    let sender_id = Identity::generate(None).unwrap();
+    let peer_id = Identity::generate(None).unwrap();
+    let relay_id = Identity::generate(None).unwrap();
+    let sender_dir = tempfile::tempdir().unwrap();
+    let peer_dir = tempfile::tempdir().unwrap();
+    let relay_dir = tempfile::tempdir().unwrap();
+    let mut sender_state = DirectoryStateStore::open(sender_dir.path()).unwrap();
+    let mut peer_state = DirectoryStateStore::open(peer_dir.path()).unwrap();
+    let mut relay_state = DirectoryStateStore::open(relay_dir.path()).unwrap();
+    for (state, identity) in [
+        (&mut sender_state, &sender_id),
+        (&mut peer_state, &peer_id),
+        (&mut relay_state, &relay_id),
+    ] {
+        state
+            .save(
+                StateKey::IdentitySecret,
+                Some(identity.secret_string().unwrap().as_bytes()),
+            )
+            .unwrap();
+    }
+    let now = unix_ms().unwrap();
+    let signer = WorldSigningKey::generate().unwrap();
+    let world = relay_id.address().as_u64();
+    let moon = sign_world(
+        WorldType::Moon,
+        world,
+        now as u64,
+        &signer,
+        signer.public_key(),
+        &[MoonRoot {
+            public_identity: relay_id.public_string().unwrap(),
+            stable_endpoints: vec![relay_address],
+        }],
+    )
+    .unwrap();
+    sender_state
+        .save(StateKey::Moon(world), Some(&moon))
+        .unwrap();
+    peer_state.save(StateKey::Moon(world), Some(&moon)).unwrap();
+    relay_state
+        .save(StateKey::Moon(world), Some(&moon))
+        .unwrap();
+    for (state, identity) in [(&mut sender_state, &sender_id), (&mut peer_state, &peer_id)] {
+        let cached = format!(
+            "v=7\nnwid={network:x}\nid={}\nr=1\nts={now:x}\nt=1\nf=2\nml=40\nR=\x01\\0\n",
+            identity.address()
+        );
+        state
+            .save(StateKey::Network(network), Some(cached.as_bytes()))
+            .unwrap();
+    }
+
+    let sender_out = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let peer_out = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let relay_out = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut sender = crate::Node::with_host(
+        sender_state,
+        CaptureHost(sender_out.clone()),
+        NodeOptions::default(),
+        now,
+    )
+    .unwrap();
+    let mut peer = crate::Node::with_host(
+        peer_state,
+        CaptureHost(peer_out.clone()),
+        NodeOptions::default(),
+        now,
+    )
+    .unwrap();
+    let mut relay = crate::Node::with_host(
+        relay_state,
+        CaptureHost(relay_out.clone()),
+        NodeOptions::default(),
+        now,
+    )
+    .unwrap();
+    sender.orbit(world, None).unwrap();
+    peer.orbit(world, None).unwrap();
+    relay.orbit(world, None).unwrap();
+    assert!(sender.restore_network(network).unwrap());
+    assert!(peer.restore_network(network).unwrap());
+    let mut deadline = now;
+
+    // Bring up sender <-> relay and peer <-> relay paths (spaced past identity rate gate).
+    sender.background_tasks(now).unwrap();
+    for (dst, pkt) in std::mem::take(&mut *sender_out.borrow_mut()) {
+        if dst == relay_address {
+            relay
+                .receive_wire(now, 0, sender_address, &pkt, &mut deadline)
+                .unwrap();
+        }
+    }
+    let peer_join = now + 2_000;
+    peer.background_tasks(peer_join).unwrap();
+    for (dst, pkt) in std::mem::take(&mut *peer_out.borrow_mut()) {
+        if dst == relay_address {
+            relay
+                .receive_wire(peer_join, 0, peer_address, &pkt, &mut deadline)
+                .unwrap();
+        }
+    }
+    for (dst, pkt) in std::mem::take(&mut *relay_out.borrow_mut()) {
+        if dst == sender_address {
+            sender
+                .receive_wire(peer_join, 0, relay_address, &pkt, &mut deadline)
+                .unwrap();
+        } else if dst == peer_address {
+            peer.receive_wire(peer_join, 0, relay_address, &pkt, &mut deadline)
+                .unwrap();
+        }
+    }
+    let now = peer_join;
+
+    // Exchange peer identities via relay and establish a direct path at peer_address.
+    let sender_mac = sender.network(network).unwrap().mac;
+    let peer_mac = peer.network(network).unwrap().mac;
+    peer.send_frame(
+        now,
+        network,
+        crate::EthernetFrame {
+            source: peer_mac,
+            destination: sender_mac,
+            ether_type: 0x88b5,
+            vlan_id: 0,
+            payload: b"hello-direct",
+        },
+        &mut deadline,
+    )
+    .unwrap();
+    for _ in 0..16 {
+        for (dst, pkt) in std::mem::take(&mut *peer_out.borrow_mut()) {
+            if dst == relay_address {
+                relay
+                    .receive_wire(now, 0, peer_address, &pkt, &mut deadline)
+                    .unwrap();
+            } else {
+                sender
+                    .receive_wire(now, 0, peer_address, &pkt, &mut deadline)
+                    .unwrap();
+            }
+        }
+        for (dst, pkt) in std::mem::take(&mut *sender_out.borrow_mut()) {
+            if dst == relay_address {
+                relay
+                    .receive_wire(now, 0, sender_address, &pkt, &mut deadline)
+                    .unwrap();
+            } else {
+                peer.receive_wire(now, 0, sender_address, &pkt, &mut deadline)
+                    .unwrap();
+            }
+        }
+        for (dst, pkt) in std::mem::take(&mut *relay_out.borrow_mut()) {
+            if dst == sender_address {
+                sender
+                    .receive_wire(now, 0, relay_address, &pkt, &mut deadline)
+                    .unwrap();
+            } else if dst == peer_address {
+                peer.receive_wire(now, 0, relay_address, &pkt, &mut deadline)
+                    .unwrap();
+            }
+        }
+    }
+    // Also send a direct frame from peer at peer_address so sender confirms peer's direct path.
+    if !sender
+        .peer(peer_id.address().as_u64())
+        .unwrap()
+        .is_some_and(|p| p.paths.iter().any(|path| path.remote == peer_address))
+    {
+        peer.send_frame(
+            now + 100,
+            network,
+            crate::EthernetFrame {
+                source: peer_mac,
+                destination: sender_mac,
+                ether_type: 0x88b5,
+                vlan_id: 0,
+                payload: b"hello-direct-2",
+            },
+            &mut deadline,
+        )
+        .unwrap();
+        for _ in 0..4 {
+            for (_, pkt) in std::mem::take(&mut *peer_out.borrow_mut()) {
+                sender
+                    .receive_wire(now + 100, 0, peer_address, &pkt, &mut deadline)
+                    .unwrap();
+            }
+            for (dst, pkt) in std::mem::take(&mut *sender_out.borrow_mut()) {
+                if dst == peer_address {
+                    peer.receive_wire(now + 100, 0, sender_address, &pkt, &mut deadline)
+                        .unwrap();
+                }
+            }
+        }
+    }
+    assert!(
+        sender
+            .peer(peer_id.address().as_u64())
+            .unwrap()
+            .is_some_and(|p| p
+                .paths
+                .iter()
+                .any(|path| path.remote == peer_address && !path.expired)),
+        "expected direct path to peer at {peer_address}"
+    );
+
+    // After 6s silence (< 19s alive timeout), an authenticated OK(HELLO) from the same IP on a new port must rebind.
+    let rebind_time = now + 6_000;
+    sender_out.borrow_mut().clear();
+    sender.background_tasks(rebind_time).unwrap();
+    let rebind_probe: Vec<_> = std::mem::take(&mut *sender_out.borrow_mut())
+        .into_iter()
+        .filter(|(dst, _)| *dst == peer_address)
+        .collect();
+    if rebind_probe.is_empty() {
+        // Trigger a fresh HELLO/ECHO from peer at the new port so sender answers and peer replies OK.
+        peer.send_frame(
+            rebind_time,
+            network,
+            crate::EthernetFrame {
+                source: peer_mac,
+                destination: sender_mac,
+                ether_type: 0x88b5,
+                vlan_id: 0,
+                payload: b"rebind",
+            },
+            &mut deadline,
+        )
+        .unwrap();
+        for _ in 0..4 {
+            for (_, pkt) in std::mem::take(&mut *peer_out.borrow_mut()) {
+                sender
+                    .receive_wire(rebind_time, 0, peer_rebound, &pkt, &mut deadline)
+                    .unwrap();
+            }
+            for (dst, pkt) in std::mem::take(&mut *sender_out.borrow_mut()) {
+                if dst == peer_rebound || dst == peer_address {
+                    peer.receive_wire(rebind_time, 0, sender_address, &pkt, &mut deadline)
+                        .unwrap();
+                }
+            }
+        }
+    } else {
+        for (_, pkt) in rebind_probe {
+            peer.receive_wire(rebind_time, 0, sender_address, &pkt, &mut deadline)
+                .unwrap();
+        }
+        for (_, pkt) in std::mem::take(&mut *peer_out.borrow_mut()) {
+            sender
+                .receive_wire(rebind_time, 0, peer_rebound, &pkt, &mut deadline)
+                .unwrap();
+        }
+    }
+    assert!(
+        sender
+            .peer(peer_id.address().as_u64())
+            .unwrap()
+            .unwrap()
+            .paths
+            .iter()
+            .any(|p| p.remote == peer_rebound),
+        "expected same-IP NAT rebind to {peer_rebound} after 6s silence"
+    );
+    assert!(
+        sender
+            .peer(peer_id.address().as_u64())
+            .unwrap()
+            .unwrap()
+            .paths
+            .iter()
+            .all(|p| p.remote != peer_address),
+        "expected old path {peer_address} to be replaced in-place by {peer_rebound}"
+    );
+
+    // Keep outbound traffic flowing to peer while peer sends nothing back; heartbeat must still fire after 14s.
+    let quiet_start = rebind_time;
+    for step in [5_000_i64, 10_000, 14_500] {
+        sender
+            .send_frame(
+                quiet_start + step,
+                network,
+                crate::EthernetFrame {
+                    source: sender_mac,
+                    destination: peer_mac,
+                    ether_type: 0x88b5,
+                    vlan_id: 0,
+                    payload: b"keep-tx-busy",
+                },
+                &mut deadline,
+            )
+            .unwrap();
+    }
+    sender_out.borrow_mut().clear();
+    sender.background_tasks(quiet_start + 15_000).unwrap();
+    let hb_out = std::mem::take(&mut *sender_out.borrow_mut());
+    assert!(
+        hb_out.iter().any(|(dst, _)| *dst == peer_rebound),
+        "expected heartbeat probe to {peer_rebound} despite continuous outbound traffic"
+    );
+
+    // Keep relay alive at +15s while peer stays silent until +20s (> 19s alive threshold, << 243s expiration).
+    let failover_time = quiet_start + 20_000;
+    relay_out.borrow_mut().clear();
+    for (dst, pkt) in hb_out {
+        if dst == relay_address {
+            relay
+                .receive_wire(quiet_start + 15_000, 0, sender_address, &pkt, &mut deadline)
+                .unwrap();
+        }
+    }
+    for (_, pkt) in std::mem::take(&mut *relay_out.borrow_mut()) {
+        sender
+            .receive_wire(quiet_start + 15_000, 0, relay_address, &pkt, &mut deadline)
+            .unwrap();
+    }
+    sender_out.borrow_mut().clear();
+    sender
+        .send_frame(
+            failover_time,
+            network,
+            crate::EthernetFrame {
+                source: sender_mac,
+                destination: peer_mac,
+                ether_type: 0x88b5,
+                vlan_id: 0,
+                payload: b"must-failover-to-relay",
+            },
+            &mut deadline,
+        )
+        .unwrap();
+    let failover_out = std::mem::take(&mut *sender_out.borrow_mut());
+    assert!(
+        failover_out.iter().any(|(dst, _)| *dst == relay_address),
+        "expected dead direct path (>19s silent) to fail over to alive relay {relay_address}, got {:?}",
+        failover_out.iter().map(|(dst, _)| dst).collect::<Vec<_>>()
+    );
+}

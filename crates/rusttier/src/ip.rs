@@ -203,6 +203,25 @@ impl ReceivedIpPacket {
     }
 }
 
+/// A reserved slot in an [`IpPort`]'s outgoing queue for cancel-safe backpressure.
+pub struct IpSendPermit<'a> {
+    permit: mpsc::Permit<'a, Command>,
+    token: &'a Arc<PortToken>,
+}
+
+impl IpSendPermit<'_> {
+    /// Submit a packet into the reserved outgoing slot without blocking.
+    pub fn send(self, packet: Vec<u8>, gateway: Option<IpAddr>) {
+        self.permit.send(Command::Send(Packet {
+            packet,
+            via: gateway,
+            authorization: self.token.authorization(),
+            mtu_budget: self.token.mtu_budget(),
+            reply: None,
+        }));
+    }
+}
+
 /// A cloneable handle for sending packets and configuring their IP port.
 #[derive(Clone)]
 pub struct IpSender {
@@ -246,6 +265,20 @@ impl IpSender {
     /// cannot be resolved are dropped. Use `send` or `send_via` for feedback.
     pub fn enqueue(&self, packet: Vec<u8>, gateway: Option<IpAddr>) -> io::Result<()> {
         self.enqueue_with_authorization(packet, gateway, self.token.authorization())
+    }
+
+    /// Reserve a slot in the outgoing queue so a caller can await backpressure
+    /// inside `tokio::select!` without losing the packet on cancellation.
+    pub async fn reserve_enqueue(&self) -> io::Result<IpSendPermit<'_>> {
+        let permit = self
+            .outgoing
+            .reserve()
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        Ok(IpSendPermit {
+            permit,
+            token: &self.token,
+        })
     }
 
     /// Offer a packet without waiting, rejecting a port that is already closed

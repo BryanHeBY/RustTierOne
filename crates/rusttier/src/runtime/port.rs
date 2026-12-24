@@ -147,6 +147,17 @@ impl FramePort {
             .await
     }
 
+    pub(crate) async fn enqueue_ip_frame(
+        &self,
+        frame: OwnedFrame,
+        authorization: Option<u64>,
+        mtu_budget: Option<IpMtu>,
+    ) -> Result<(), RuntimeError> {
+        self.sender
+            .enqueue_authorized(frame, authorization, true, mtu_budget)
+            .await
+    }
+
     /// Create an independent send handle for this port's existing binding.
     pub fn sender(&self) -> FrameSender {
         self.sender.clone()
@@ -301,6 +312,9 @@ impl FrameSender {
         limit_to_mtu: bool,
         mtu_budget: Option<IpMtu>,
     ) -> Result<(), RuntimeError> {
+        if !(limit_to_mtu && mtu_budget.is_none()) {
+            self.node.wait_tx_ready(self.network, &self.token).await?;
+        }
         self.node
             .request(|reply| Command::Frame {
                 network: self.network,
@@ -309,9 +323,32 @@ impl FrameSender {
                 frame,
                 limit_to_mtu,
                 mtu_budget,
-                reply,
+                reply: Some(reply),
             })
             .await
+    }
+
+    async fn enqueue_authorized(
+        &self,
+        frame: OwnedFrame,
+        authorization: Option<u64>,
+        limit_to_mtu: bool,
+        mtu_budget: Option<IpMtu>,
+    ) -> Result<(), RuntimeError> {
+        self.node.wait_tx_ready(self.network, &self.token).await?;
+        self.node
+            .commands
+            .send(Command::Frame {
+                network: self.network,
+                token: self.token.clone(),
+                authorization,
+                frame,
+                limit_to_mtu,
+                mtu_budget,
+                reply: None,
+            })
+            .await
+            .map_err(|_| RuntimeError::Closed)
     }
 }
 
@@ -320,7 +357,7 @@ pub(crate) struct PortToken {
     // grant produces a new token value for every queued packet to check.
     generation: AtomicU64,
     mtu: RwLock<MtuLimits>,
-    retired: Notify,
+    pub(crate) retired: Notify,
 }
 
 impl PortToken {

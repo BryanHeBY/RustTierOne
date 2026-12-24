@@ -164,6 +164,7 @@ impl NodeRuntime {
             handle: NodeHandle {
                 id: ready.id,
                 queues: ready.queues,
+                tx_gate: ready.tx_gate,
                 memberships: ready.memberships,
                 commands,
                 events: Arc::new(event_receiver),
@@ -201,6 +202,7 @@ impl NodeRuntime {
 #[derive(Clone)]
 pub struct NodeHandle {
     queues: Arc<RuntimeQueueStats>,
+    tx_gate: Arc<worker::TxGate>,
     id: NodeId,
     memberships: watch::Receiver<BTreeSet<u64>>,
     commands: mpsc::Sender<Command>,
@@ -995,6 +997,25 @@ impl NodeHandle {
             .await
     }
 
+    pub(crate) async fn wait_tx_ready(
+        &self,
+        network: u64,
+        token: &PortToken,
+    ) -> Result<(), RuntimeError> {
+        if token.is_retired() {
+            return Err(RuntimeError::PortClosed(network));
+        }
+        if !self.tx_gate.is_congested() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            () = token.retired.notified() => Err(RuntimeError::PortClosed(network)),
+            () = self.wait_for_stop() => Err(RuntimeError::Closed),
+            () = self.tx_gate.wait_ready() => Ok(()),
+        }
+    }
+
     async fn request<T>(&self, make: impl FnOnce(Reply<T>) -> Command) -> Result<T, RuntimeError> {
         let (reply, result) = oneshot::channel();
         self.commands
@@ -1007,6 +1028,7 @@ impl NodeHandle {
 
 struct RuntimeReady {
     queues: Arc<RuntimeQueueStats>,
+    tx_gate: Arc<worker::TxGate>,
     id: NodeId,
     memberships: watch::Receiver<BTreeSet<u64>>,
 }

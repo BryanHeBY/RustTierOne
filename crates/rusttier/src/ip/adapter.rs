@@ -563,15 +563,16 @@ impl Adapter {
 
 async fn send_data(port: &FramePort, source: Mac, destination: Mac, protocol: u16, packet: Packet) {
     if !packet.canceled() {
-        let result = port
-            .send_ip_frame(
-                frame(source, destination, protocol, packet.packet),
-                packet.authorization,
-                Some(packet.mtu_budget),
-            )
-            .await;
+        let frame = frame(source, destination, protocol, packet.packet);
         if let Some(reply) = packet.reply {
+            let result = port
+                .send_ip_frame(frame, packet.authorization, Some(packet.mtu_budget))
+                .await;
             let _ = reply.send(result.map_err(runtime_io));
+        } else {
+            let _ = port
+                .enqueue_ip_frame(frame, packet.authorization, Some(packet.mtu_budget))
+                .await;
         }
     }
 }

@@ -60,7 +60,7 @@ pub use host::{
     RemoteTrace, UserMessage, WirePacket,
 };
 pub use identity::Identity;
-pub use ip::{IpPort, IpSender, ReceivedIpPacket};
+pub use ip::{IpPort, IpSendPermit, IpSender, ReceivedIpPacket};
 #[doc(hidden)]
 pub use managed_ip::ManagedIpSchedule;
 pub use managed_ip::{ManagedIpPlan, ManagedIpRoute};

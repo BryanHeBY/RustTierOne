@@ -9,7 +9,7 @@ use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
@@ -27,6 +27,56 @@ use super::{OwnedFrame, RuntimeError, RuntimeEvent, RuntimeReady};
 
 const DATAGRAM_BUFFER: usize = 65_536;
 const OUTGOING_PACKET_CAPACITY: usize = 256;
+const TX_HIGH_WATER: usize = 192;
+const TX_LOW_WATER: usize = 128;
+const MTU_HINT_CAPACITY: usize = 32;
+
+/// Coordinates host frame backpressure with the decoupled egress queue.
+#[derive(Default)]
+pub(super) struct TxGate {
+    queued: AtomicUsize,
+    notify: Notify,
+}
+
+impl TxGate {
+    pub(super) fn add(&self, count: usize) {
+        if count > 0 {
+            self.queued.fetch_add(count, Ordering::Release);
+        }
+    }
+
+    pub(super) fn remove(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let prev = self.queued.fetch_sub(count, Ordering::AcqRel);
+        let next = prev.saturating_sub(count);
+        if (prev >= TX_HIGH_WATER && next < TX_HIGH_WATER)
+            || (prev > TX_LOW_WATER && next <= TX_LOW_WATER)
+            || next == 0
+        {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(super) fn is_congested(&self) -> bool {
+        self.queued.load(Ordering::Acquire) >= TX_HIGH_WATER
+    }
+
+    pub(super) async fn wait_ready(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_congested() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+type MtuHint = (i64, SocketAddr, usize);
 
 // Constants.hpp caps a native packet at seven fragments per path.
 const MAX_PACKET_FRAGMENTS: usize = 7;
@@ -191,7 +241,7 @@ pub(super) enum Command {
         frame: OwnedFrame,
         limit_to_mtu: bool,
         mtu_budget: Option<super::port::IpMtu>,
-        reply: Reply<()>,
+        reply: Option<Reply<()>>,
     },
 }
 
@@ -233,6 +283,7 @@ type QueuedPacket = (OutgoingPacket, WireEgress, u8);
 struct RuntimeHost<T> {
     ports: PortRegistry,
     outgoing: mpsc::Sender<QueuedPacket>,
+    tx_gate: Arc<TxGate>,
     events: broadcast::Sender<RuntimeEvent>,
     transport: Arc<T>,
     #[cfg(feature = "peer-display-names")]
@@ -285,6 +336,7 @@ impl LocalFragments {
         &mut self,
         packet: WirePacket<'_>,
         queue: &mpsc::Sender<QueuedPacket>,
+        tx_gate: &TxGate,
     ) -> Option<Result<(), QueueError>> {
         // Packet.hpp: the first 13 bytes are packet ID + destination. At
         // offset 13, 0xff is reserved for a continuation. Head flags are at
@@ -337,6 +389,7 @@ impl LocalFragments {
         // No await or native call between the reservation and publication.
         // This guarantees local queue admission, not transport delivery.
         Some(queue.try_reserve_many(total).map(|slots| {
+            tx_gate.add(total);
             let parts = std::iter::once(group.head)
                 .chain(group.middle)
                 .chain(std::iter::once(owned_packet(packet)));
@@ -356,7 +409,7 @@ impl<T> RuntimeHost<T> {
                 self.ports
                     .fragments
                     .borrow_mut()
-                    .enqueue(packet, &self.outgoing)
+                    .enqueue(packet, &self.outgoing, &self.tx_gate)
             })
             .flatten();
         let result = match grouped {
@@ -366,10 +419,10 @@ impl<T> RuntimeHost<T> {
                 }
                 result
             }
-            None => self
-                .outgoing
-                .try_reserve()
-                .map(|slot| slot.send((owned_packet(packet), egress, 1))),
+            None => self.outgoing.try_reserve().map(|slot| {
+                self.tx_gate.add(1);
+                slot.send((owned_packet(packet), egress, 1));
+            }),
         };
         result.map_err(|error| match error {
             QueueError::Full(()) => {
@@ -489,6 +542,8 @@ pub(super) async fn run(
     let ports = PortRegistry::default();
     let transport = Arc::new(transport);
     let (outgoing, packets) = mpsc::channel(OUTGOING_PACKET_CAPACITY);
+    let tx_gate = Arc::new(TxGate::default());
+    let (mtu_hint_tx, mtu_hints) = mpsc::channel(MTU_HINT_CAPACITY);
     #[cfg(feature = "peer-display-names")]
     let (names, name_messages) = mpsc::channel(64);
     #[cfg(feature = "peer-speed-test")]
@@ -496,6 +551,7 @@ pub(super) async fn run(
     let host = RuntimeHost {
         ports: ports.clone(),
         outgoing,
+        tx_gate: tx_gate.clone(),
         events: events.clone(),
         transport: transport.clone(),
         #[cfg(feature = "peer-display-names")]
@@ -524,6 +580,7 @@ pub(super) async fn run(
         .send(RuntimeReady {
             id: node.id(),
             queues: queues.clone(),
+            tx_gate: tx_gate.clone(),
             memberships: current,
         })
         .is_err()
@@ -534,10 +591,18 @@ pub(super) async fn run(
     // TX command loop exhausting Tokio's cooperative budget cannot starve egress.
     let transport_tx = transport.clone();
     let sender = tokio::spawn(async move {
-        send_packets(transport_tx.as_ref(), packets, events, queues).await;
+        send_packets(
+            transport_tx.as_ref(),
+            packets,
+            tx_gate,
+            mtu_hint_tx,
+            events,
+            queues,
+        )
+        .await;
     });
     let result = tokio::select! {
-        result = drive(node, transport.as_ref(), requests, ports, memberships, retired_ports, PrivateMessages {
+        result = drive(node, transport.as_ref(), requests, mtu_hints, ports, memberships, retired_ports, PrivateMessages {
             #[cfg(feature = "peer-display-names")]
             names: name_messages,
             #[cfg(feature = "peer-speed-test")]
@@ -554,28 +619,42 @@ pub(super) async fn run(
 async fn send_packets(
     transport: &impl WireTransport,
     mut packets: mpsc::Receiver<QueuedPacket>,
+    tx_gate: Arc<TxGate>,
+    mtu_hints: mpsc::Sender<MtuHint>,
     events: broadcast::Sender<RuntimeEvent>,
     queues: Arc<super::RuntimeQueueStats>,
 ) {
     while let Some((packet, egress, group_size)) = packets.recv().await {
         let remote = packet.remote;
-        let result = if group_size > 1 && matches!(egress, WireEgress::Ordinary) {
+        let socket = packet.socket;
+        let mut max_len = packet.payload.len();
+        let (count, result) = if group_size > 1 && matches!(egress, WireEgress::Ordinary) {
             let mut group = Vec::with_capacity(usize::from(group_size));
             group.push(packet);
             while group.len() < usize::from(group_size) {
                 let Some((next, _, _)) = packets.recv().await else {
                     break;
                 };
+                max_len = max_len.max(next.payload.len());
                 group.push(next);
             }
-            transport.send_group(group).await
+            let count = group.len();
+            (count, transport.send_group(group).await)
         } else {
-            match egress {
+            let result = match egress {
                 WireEgress::Ordinary => transport.send(packet).await,
                 WireEgress::Direct => transport.send_direct(packet).await,
-            }
+            };
+            (1, result)
         };
+        tx_gate.remove(count);
         if let Err(error) = result {
+            #[cfg(unix)]
+            if error.raw_os_error() == Some(libc::EMSGSIZE) {
+                let _ = mtu_hints.try_send((socket, remote, max_len));
+            }
+            #[cfg(not(unix))]
+            let _ = (&mtu_hints, socket, max_len);
             queues.transmit_errors.fetch_add(1, Ordering::Relaxed);
             let _ = events.send(RuntimeEvent::TransmitFailed {
                 remote,
@@ -585,10 +664,12 @@ async fn send_packets(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive(
     mut node: Node<impl StateStore>,
     transport: &impl WireTransport,
     mut requests: mpsc::Receiver<Command>,
+    mut mtu_hints: mpsc::Receiver<MtuHint>,
     ports: PortRegistry,
     memberships: watch::Sender<BTreeSet<u64>>,
     retired_ports: Arc<Notify>,
@@ -655,6 +736,9 @@ async fn drive(
                 let Some(request) = request else { return Ok(()) };
                 let now = clock.now()?;
                 handle_command(request, &mut node, &ports, &memberships, &mut state, &retired_ports, (now, clock.realtime, &mut deadline))?;
+            }
+            Some((socket, remote, length)) = mtu_hints.recv() => {
+                node.note_path_mtu_exceeded(socket, remote, length);
             }
             packet = transport.receive(&mut buffer) => {
                 let packet = packet?;
@@ -1071,7 +1155,9 @@ fn handle_command(
                     ports.fragments.borrow_mut().finish(&ports.queues);
                     result.map_err(Into::into)
                 });
-            let _ = reply.send(result);
+            if let Some(reply) = reply {
+                let _ = reply.send(result);
+            }
         }
     }
     if node.halted() {
@@ -1222,6 +1308,7 @@ mod wire_queue_tests {
             RuntimeHost {
                 ports: PortRegistry::default(),
                 outgoing,
+                tx_gate: Arc::new(TxGate::default()),
                 events: broadcast::channel(1).0,
                 transport: Arc::new(Disconnected),
                 #[cfg(feature = "peer-display-names")]
@@ -1369,15 +1456,20 @@ mod wire_queue_tests {
         let (mut host, packets) = host(1);
         host.send_wire(packet(b"accepted")).unwrap();
         let stats = host.ports.queues.clone();
+        let tx_gate = host.tx_gate.clone();
+        let (mtu_hint_tx, _mtu_hints) = mpsc::channel(MTU_HINT_CAPACITY);
         drop(host);
         send_packets(
             &Disconnected,
             packets,
+            tx_gate.clone(),
+            mtu_hint_tx,
             broadcast::channel(1).0,
             stats.clone(),
         )
         .await;
         assert_eq!(stats.transmit_errors(), 1);
         assert_eq!(stats.tx_full(), 0);
+        assert_eq!(tx_gate.queued.load(Ordering::Acquire), 0);
     }
 }

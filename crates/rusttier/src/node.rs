@@ -569,6 +569,26 @@ impl<S: StateStore> Node<S> {
         })
     }
 
+    /// Back off a path's MTU estimate after the underlay reports `EMSGSIZE`.
+    pub(crate) fn note_path_mtu_exceeded(
+        &mut self,
+        socket: i64,
+        remote: SocketAddr,
+        failed_packet_size: usize,
+    ) {
+        if self.callbacks.halted {
+            return;
+        }
+        let Ok(length) = u32::try_from(failed_packet_size) else {
+            return;
+        };
+        let address = net::to_native(remote);
+        // SAFETY: The node is exclusively owned and `address` lives for this call.
+        unsafe {
+            ffi::ZT_RustTier_notePathMtuExceeded(self.raw.as_ptr(), socket, &address, length);
+        }
+    }
+
     fn call(
         &mut self,
         operation: impl FnOnce(*mut ffi::ZT_Node) -> ffi::ZT_ResultCode,

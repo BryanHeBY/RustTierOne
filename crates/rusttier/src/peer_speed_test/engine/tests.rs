@@ -2769,3 +2769,108 @@ fn disconnected_moon_tcp_upload_fails_immediately_preserving_confirmed_download(
     ));
     assert_eq!(confirmed_rx.borrow().unwrap().download, Some(download));
 }
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn moon_tcp_upload_resets_probe_schedule_and_reports_loaded_latency_when_bulk_blocked() {
+    struct ControlReservedLink {
+        block_bulk: bool,
+        block_probe: bool,
+        probes: Vec<u64>,
+    }
+
+    impl Link for ControlReservedLink {
+        fn authorize(&mut self, _peer: u64, _network: u64) -> Result<bool, RuntimeError> {
+            Ok(true)
+        }
+
+        fn send(
+            &mut self,
+            _peer: u64,
+            _route: Route,
+            payload: &[u8],
+        ) -> Result<bool, RuntimeError> {
+            match message(payload) {
+                Message::Upload(_) if self.block_bulk => Ok(false),
+                Message::LatencyProbe(nonce) => {
+                    if self.block_probe {
+                        Ok(false)
+                    } else {
+                        self.probes.push(nonce);
+                        Ok(true)
+                    }
+                }
+                _ => Ok(true),
+            }
+        }
+    }
+
+    let start = Instant::now();
+    let opts = PeerSpeedTestOptions::unpaced(5_000);
+    let address = "192.0.2.11:9993".parse().unwrap();
+    let endpoint = crate::ResolvedMoonEndpoint::stream(
+        13,
+        SERVER,
+        address,
+        crate::moon_tcp::FIRST_STREAM_SOCKET,
+    )
+    .unwrap();
+    let mut session = sending_session(0, opts, start);
+    session.route = Route::moon(endpoint);
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(16);
+    let mut tap = ProgressTap::new(progress_tx);
+    tap.sample(
+        PeerSpeedTestPhase::Download,
+        0,
+        Duration::from_millis(20),
+        start,
+    );
+    let stale_probe_at = tap.probe_at.unwrap();
+    let upload_start = start + Duration::from_millis(100);
+    tap.sample(
+        PeerSpeedTestPhase::Upload,
+        0,
+        Duration::from_millis(20),
+        upload_start,
+    );
+    assert_eq!(tap.probe_at, Some(upload_start + FIRST_LATENCY_SAMPLE));
+    assert_ne!(tap.probe_at, Some(stale_probe_at));
+
+    session.stage = Stage::SendUpload(SendTrain::new(upload_start));
+    session.progress = Some(tap);
+    let mut link = ControlReservedLink {
+        block_bulk: true,
+        block_probe: true,
+        probes: Vec::new(),
+    };
+    let probe_time = upload_start + FIRST_LATENCY_SAMPLE;
+    session.tick(&mut link, probe_time, None).unwrap();
+    assert!(link.probes.is_empty());
+    // Blocked probe must retry immediately rather than sleeping a full LATENCY_INTERVAL.
+    assert_eq!(
+        session.progress.as_ref().unwrap().probe_at,
+        Some(probe_time)
+    );
+
+    link.block_probe = false;
+    let retry_time = probe_time + Duration::from_millis(10);
+    session.tick(&mut link, retry_time, None).unwrap();
+    assert_eq!(link.probes.len(), 1);
+    let reply_nonce = link.probes[0];
+    let reply_time = retry_time + Duration::from_millis(45);
+    session
+        .receive(&mut link, Message::LatencyReply(reply_nonce), reply_time)
+        .unwrap();
+    let mut saw_loaded = false;
+    while let Ok(sample) = progress_rx.try_recv() {
+        if sample.phase == PeerSpeedTestPhase::Upload
+            && sample.loaded_rtt == Some(Duration::from_millis(45))
+        {
+            saw_loaded = true;
+        }
+    }
+    assert!(
+        saw_loaded,
+        "expected loaded RTT sample during blocked bulk upload"
+    );
+}

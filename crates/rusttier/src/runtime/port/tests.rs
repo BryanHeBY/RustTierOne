@@ -123,6 +123,7 @@ async fn guarded_frames_expire_even_if_authorization_is_restored_before_delivery
     let (commands, _requests) = mpsc::channel(1);
     let node = NodeHandle {
         queues: ports.queues.clone(),
+        tx_gate: Arc::new(crate::runtime::worker::TxGate::default()),
         id: NodeId(0x123456789a),
         memberships,
         commands,
@@ -233,6 +234,7 @@ async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
     });
     let node = NodeHandle {
         queues: ports.queues.clone(),
+        tx_gate: Arc::new(crate::runtime::worker::TxGate::default()),
         id: NodeId(0x123456789a),
         memberships,
         commands,
@@ -378,6 +380,7 @@ async fn packet_queue_reports_saturation_revocation_and_closure_without_waiting(
     let (commands, _requests) = mpsc::channel(COMMAND_CAPACITY);
     let node = NodeHandle {
         queues: ports.queues.clone(),
+        tx_gate: Arc::new(crate::runtime::worker::TxGate::default()),
         id: crate::NodeId(1),
         memberships,
         commands,
@@ -463,7 +466,9 @@ async fn host_owned_ip_port_only_answers_and_subscribes_for_installed_addresses(
                 }
                 Command::Frame { frame, reply, .. } => {
                     answers.send(frame).unwrap();
-                    let _ = reply.send(Ok(()));
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(()));
+                    }
                 }
                 _ => panic!("unexpected request from the IP port"),
             }
@@ -471,6 +476,7 @@ async fn host_owned_ip_port_only_answers_and_subscribes_for_installed_addresses(
     });
     let node = NodeHandle {
         queues: ports.queues.clone(),
+        tx_gate: Arc::new(crate::runtime::worker::TxGate::default()),
         id: NodeId(0x123456789a),
         memberships,
         commands,
