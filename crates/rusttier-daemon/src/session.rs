@@ -415,11 +415,16 @@ pub(super) async fn run(
     .merge(metrics::router(metrics_path, &token, &metrics_token));
     #[cfg(target_os = "linux")]
     let app = app.merge(web_app);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let subnet_forward = crate::subnet_forward::SubnetForwardController::new(policy_rules.clone());
     // Publish discovery only after the node has accepted its initial configuration.
     if let Err(error) = discovery.publish(port) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let Some(rules) = policy_rules {
-            rules.remove().await;
+        {
+            subnet_forward.remove().await;
+            if let Some(rules) = policy_rules {
+                rules.remove().await;
+            }
         }
         return Err(error.into());
     }
@@ -446,6 +451,9 @@ pub(super) async fn run(
     let policy_source_task = policy_rules
         .as_ref()
         .map(|controller| controller.spawn_source_sync(taps.subscribe_source_addresses()));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let subnet_forward_task =
+        subnet_forward.spawn_sync(taps.clone(), taps.subscribe_local_gateway_routes());
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let tap_task = tap_workers.as_ref().map(|workers| {
         workers
@@ -525,13 +533,17 @@ pub(super) async fn run(
         None => Ok(()),
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Some(task) = policy_source_task {
-        task.abort();
-        let _ = task.await;
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Some(rules) = policy_rules {
-        rules.remove().await;
+    {
+        subnet_forward_task.abort();
+        let _ = subnet_forward_task.await;
+        if let Some(task) = policy_source_task {
+            task.abort();
+            let _ = task.await;
+        }
+        subnet_forward.remove().await;
+        if let Some(rules) = policy_rules {
+            rules.remove().await;
+        }
     }
     #[cfg(windows)]
     if let (Some(stop), Some(task)) = (stop_adapters, tap_task) {

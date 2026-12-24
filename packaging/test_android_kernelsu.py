@@ -324,6 +324,12 @@ class AndroidKernelSuPackagingTests(TestCase):
                     self.assertIn(f"allow {domain} packages_list_file file {{", sepolicy)
                     self.assertIn(f"allow {domain} shell_data_file dir {{", sepolicy)
                     self.assertIn(f"allow {domain} shell_data_file file {{", sepolicy)
+                    self.assertIn(
+                        f"allow {domain} {domain} netlink_netfilter_socket {{", sepolicy
+                    )
+                    self.assertIn(f"allow {domain} {domain} rawip_socket {{", sepolicy)
+                    self.assertIn(f"allow {domain} proc_net file {{", sepolicy)
+                    self.assertIn(f"allow {domain} system_file file {{", sepolicy)
                 cli = archive.read("system/bin/rusttier-cli").decode("utf-8")
                 self.assertIn("/data/local/rusttier-one", cli)
                 self.assertNotIn("/data/adb/rusttier-one", cli)

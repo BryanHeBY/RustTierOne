@@ -30,6 +30,7 @@ impl Drop for TapInterface {
         self.states.interfaces.write().unwrap().remove(&self.index);
         self.states.invalidate_address_snapshot();
         self.states.publish_source_addresses();
+        self.states.remove_local_gateway_routes(self.index);
     }
 }
 
@@ -277,6 +278,13 @@ impl Tap {
             .filter(|net| self.addresses.desired().contains(net))
             .copied()
             .collect();
+        let local_subnets =
+            crate::routes::local_gateway_subnets(config, policy, &connected, &addresses);
+        self.interface.states.set_local_gateway_routes(
+            self.interface.index,
+            self.name.clone(),
+            local_subnets,
+        );
         RoutePlan::new(
             config,
             policy,

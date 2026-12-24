@@ -30,6 +30,8 @@ mod routes;
 mod session;
 mod sso;
 #[cfg(any(target_os = "linux", target_os = "android"))]
+mod subnet_forward;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod tap;
 #[cfg(target_os = "macos")]
 #[path = "tap/macos.rs"]

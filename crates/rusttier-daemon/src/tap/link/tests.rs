@@ -767,13 +767,42 @@ impl Drop for DummyLinkGuard {
     }
 }
 
+struct IpRuleGuard(Vec<String>);
+
+impl IpRuleGuard {
+    fn add(args: &[&str]) -> Self {
+        ip(args);
+        let mut del = Vec::with_capacity(args.len());
+        let mut replaced = false;
+        for &arg in args {
+            if !replaced && arg == "add" {
+                del.push("del".to_string());
+                replaced = true;
+            } else {
+                del.push(arg.to_string());
+            }
+        }
+        assert!(
+            replaced,
+            "IpRuleGuard::add expects an 'add' argument: {args:?}"
+        );
+        Self(del)
+    }
+}
+
+impl Drop for IpRuleGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("ip").args(&self.0).output();
+    }
+}
+
 fn internet_checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(2);
-    for chunk in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for chunk in chunks {
+        sum += u32::from(u16::from_be_bytes(*chunk));
     }
-    if let Some(&byte) = chunks.remainder().first() {
+    if let Some(&byte) = remainder.first() {
         sum += u32::from(u16::from_be_bytes([byte, 0]));
     }
     while (sum >> 16) != 0 {
@@ -956,6 +985,7 @@ fn tcp_segment(sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &
     seg
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tcpv4_frame(
     dst_mac: [u8; 6],
     src_mac: [u8; 6],
@@ -979,6 +1009,7 @@ fn tcpv4_frame(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tcpv6_frame(
     dst_mac: [u8; 6],
     src_mac: [u8; 6],
@@ -1178,39 +1209,39 @@ async fn kernel_tap_inbound_return_routing_and_per_app_isolation() {
     let priority = ManagedRulePriority::new(9501).unwrap();
     let states = TapStates::new(Path::new("/tmp"), ManagedProtocol::default(), table);
 
-    // Simulated Android + MZ (table 1009, prio 11000) and LXC (table 1008, prio 10500) layout.
-    let mz_name = format!("mz{}", std::process::id());
-    let lxc_name = format!("lx{}", std::process::id());
-    ip(&["link", "add", &mz_name, "type", "dummy"]);
-    let _mz = DummyLinkGuard(mz_name.clone());
-    ip(&["link", "set", &mz_name, "up"]);
-    ip(&["address", "add", "172.19.0.1/30", "dev", &mz_name]);
-    ip(&["-6", "address", "add", "fd19::1/64", "dev", &mz_name]);
-    ip(&["route", "add", "default", "dev", &mz_name, "table", "1009"]);
+    // Simulated Android VPN (table 1009, prio 11000) and local bridge (table 1008, prio 10500) layout.
+    let vp_name = format!("vp{}", std::process::id());
+    let br_name = format!("br{}", std::process::id());
+    ip(&["link", "add", &vp_name, "type", "dummy"]);
+    let _vp = DummyLinkGuard(vp_name.clone());
+    ip(&["link", "set", &vp_name, "up"]);
+    ip(&["address", "add", "172.19.0.1/30", "dev", &vp_name]);
+    ip(&["-6", "address", "add", "fd19::1/64", "dev", &vp_name]);
+    ip(&["route", "add", "default", "dev", &vp_name, "table", "1009"]);
     ip(&[
-        "-6", "route", "add", "default", "dev", &mz_name, "table", "1009",
+        "-6", "route", "add", "default", "dev", &vp_name, "table", "1009",
     ]);
-    ip(&[
+    let _rule_vp4 = IpRuleGuard::add(&[
         "rule", "add", "prio", "11000", "from", "all", "lookup", "1009",
     ]);
-    ip(&[
+    let _rule_vp6 = IpRuleGuard::add(&[
         "-6", "rule", "add", "prio", "11000", "from", "all", "lookup", "1009",
     ]);
 
-    ip(&["link", "add", &lxc_name, "type", "dummy"]);
-    let _lxc = DummyLinkGuard(lxc_name.clone());
-    ip(&["link", "set", &lxc_name, "up"]);
-    ip(&["address", "add", "10.0.3.1/24", "dev", &lxc_name]);
+    ip(&["link", "add", &br_name, "type", "dummy"]);
+    let _br = DummyLinkGuard(br_name.clone());
+    ip(&["link", "set", &br_name, "up"]);
+    ip(&["address", "add", "10.0.3.1/24", "dev", &br_name]);
     ip(&[
         "route",
         "add",
         "10.0.3.0/24",
         "dev",
-        &lxc_name,
+        &br_name,
         "table",
         "1008",
     ]);
-    ip(&[
+    let _rule_br = IpRuleGuard::add(&[
         "rule",
         "add",
         "prio",
@@ -1352,7 +1383,7 @@ async fn kernel_tap_inbound_return_routing_and_per_app_isolation() {
     assert_eq!(&icmp6_reply[38..54], &peer_ip6);
     println!("CAPTURED ICMPv6 Echo Reply: fd18:1234::55 -> fd18:1234::10");
 
-    // 3. TCPv4 to wildcard 0.0.0.0 listener (CPH2747 sshd repro with includeRoot=false)
+    // 3. TCPv4 to wildcard 0.0.0.0 listener (host sshd repro with includeRoot=false)
     let tcp4_listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let tcp4_port = tcp4_listener.local_addr().unwrap().port();
     let server4 = tokio::spawn(async move {
@@ -1599,10 +1630,10 @@ async fn kernel_tap_inbound_return_routing_and_per_app_isolation() {
     println!("CAPTURED UDPv6 bound reply: [fd18:1234::55]:{udp6_bound_port} -> udp6-ok");
 
     // 6. Outbound isolation & coexistence assertions (includeRoot = false)
-    assert!(ip(&["-4", "route", "get", "10.244.4.10"]).contains(&format!("dev {mz_name}")));
-    assert!(ip(&["-6", "route", "get", "fd18:1234::10"]).contains(&format!("dev {mz_name}")));
-    assert!(ip(&["-4", "route", "get", "1.1.1.1"]).contains(&format!("dev {mz_name}")));
-    assert!(ip(&["-4", "route", "get", "10.0.3.20"]).contains(&format!("dev {lxc_name}")));
+    assert!(ip(&["-4", "route", "get", "10.244.4.10"]).contains(&format!("dev {vp_name}")));
+    assert!(ip(&["-6", "route", "get", "fd18:1234::10"]).contains(&format!("dev {vp_name}")));
+    assert!(ip(&["-4", "route", "get", "1.1.1.1"]).contains(&format!("dev {vp_name}")));
+    assert!(ip(&["-4", "route", "get", "10.0.3.20"]).contains(&format!("dev {br_name}")));
     assert!(
         ip(&["-4", "route", "get", "10.244.4.10", "from", "10.244.4.55"])
             .contains(&format!("dev {}", rt0.name))
@@ -1635,8 +1666,8 @@ async fn kernel_tap_inbound_return_routing_and_per_app_isolation() {
             && root_rt_route.contains(&format!("src {}", Ipv4Addr::from(host_ip4))),
         "unexpected route with includeRoot=true: {root_rt_route}"
     );
-    assert!(ip(&["-4", "route", "get", "1.1.1.1"]).contains(&format!("dev {mz_name}")));
-    assert!(ip(&["-4", "route", "get", "10.0.3.20"]).contains(&format!("dev {lxc_name}")));
+    assert!(ip(&["-4", "route", "get", "1.1.1.1"]).contains(&format!("dev {vp_name}")));
+    assert!(ip(&["-4", "route", "get", "10.0.3.20"]).contains(&format!("dev {br_name}")));
 
     // 8. Multi-network add, address change, remove, and shutdown cleanup
     let mut cfg1 = route_fixture();
@@ -1695,4 +1726,582 @@ async fn kernel_tap_inbound_return_routing_and_per_app_isolation() {
     let v6_after = ip(&["-6", "rule", "show"]);
     assert!(!v4_after.contains("9501:") && !v4_after.contains("9500:"));
     assert!(!v6_after.contains("9501:") && !v6_after.contains("9500:"));
+}
+
+fn run_cmd(program: &str, args: &[&str]) -> String {
+    let result = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{program} {args:?}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).unwrap()
+}
+
+fn open_raw_packet_socket(iface: &str, rx: bool) -> std::os::fd::OwnedFd {
+    use std::os::fd::FromRawFd;
+
+    let protocol = if rx {
+        (0x0800u16).to_be() as libc::c_int
+    } else {
+        0
+    };
+    // SAFETY: Creating an AF_PACKET raw socket with a valid interface index.
+    let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, protocol) };
+    assert!(fd >= 0, "socket(AF_PACKET) failed");
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let index = rusttier_linux::link::if_index(iface).unwrap();
+    let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    addr.sll_family = libc::AF_PACKET as u16;
+    addr.sll_protocol = (0x0800u16).to_be();
+    addr.sll_ifindex = index as libc::c_int;
+    let rc = unsafe {
+        libc::bind(
+            fd,
+            (&raw const addr).cast(),
+            std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "bind(AF_PACKET, {iface}) failed");
+    if rx {
+        let tv = libc::timeval {
+            tv_sec: 1,
+            tv_usec: 0,
+        };
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&raw const tv).cast(),
+                std::mem::size_of_val(&tv) as libc::socklen_t,
+            );
+        }
+    }
+    owned
+}
+
+fn recv_raw_ipv4(fd: std::os::fd::RawFd, mut pred: impl FnMut(&[u8]) -> bool) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; 2048];
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        // SAFETY: Valid raw socket fd and writable buffer.
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n > 0 {
+            let frame = &buf[..n as usize];
+            if pred(frame) {
+                return Some(frame.to_vec());
+            }
+        } else if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return None;
+            }
+            if err.raw_os_error() != Some(libc::EINTR) {
+                panic!("raw recv failed: {err}");
+            }
+        }
+    }
+    None
+}
+
+fn send_raw_frame(fd: std::os::fd::RawFd, frame: &[u8]) {
+    // SAFETY: Valid raw socket fd and readable frame buffer.
+    let sent = unsafe { libc::send(fd, frame.as_ptr().cast(), frame.len(), 0) };
+    assert_eq!(sent as usize, frame.len(), "raw send failed");
+}
+
+#[tokio::test]
+#[ignore = "requires ip, iptables-nft, nft, /dev/net/tun, and CAP_NET_ADMIN in an isolated Linux network namespace"]
+async fn kernel_tap_subnet_forwarding_and_nat_exemption() {
+    use rusttier_management_client::per_app_routing::{PerAppRoutingConfig, PerAppRoutingMode};
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
+
+    use crate::routes::{ManagedProtocol, ManagedRulePriority, ManagedTable};
+
+    let table = ManagedTable::custom(249).unwrap();
+    let priority = ManagedRulePriority::new(9501).unwrap();
+    let states = TapStates::new(Path::new("/tmp"), ManagedProtocol::default(), table);
+
+    let pid = std::process::id();
+    let vp = format!("vpf{pid}");
+    let br_a = format!("bra{pid}");
+    let br_ap = format!("brp{pid}");
+    let br_b = format!("brb{pid}");
+    let br_bp = format!("brq{pid}");
+    let wan = format!("wna{pid}");
+    let wan_p = format!("wnp{pid}");
+
+    ip(&["link", "add", &vp, "type", "dummy"]);
+    let _vp = DummyLinkGuard(vp.clone());
+    ip(&["link", "set", &vp, "up"]);
+    ip(&["address", "add", "172.19.0.1/30", "dev", &vp]);
+    ip(&["route", "add", "default", "dev", &vp, "table", "1009"]);
+    let _rule_vp4 = IpRuleGuard::add(&[
+        "rule", "add", "prio", "11000", "from", "all", "lookup", "1009",
+    ]);
+
+    ip(&["link", "add", &br_a, "type", "veth", "peer", "name", &br_ap]);
+    let _br_a = DummyLinkGuard(br_a.clone());
+    ip(&["link", "set", &br_a, "up"]);
+    ip(&["link", "set", &br_ap, "up"]);
+    ip(&["address", "add", "10.10.4.1/24", "dev", &br_a]);
+    let br_peer_mac = [0x02, 0x20, 0x01, 0x00, 0x00, 0x20];
+    ip(&[
+        "neigh",
+        "replace",
+        "10.10.4.20",
+        "lladdr",
+        "02:20:01:00:00:20",
+        "dev",
+        &br_a,
+        "nud",
+        "permanent",
+    ]);
+
+    ip(&["link", "add", &br_b, "type", "veth", "peer", "name", &br_bp]);
+    let _br_b = DummyLinkGuard(br_b.clone());
+    ip(&["link", "set", &br_b, "up"]);
+    ip(&["link", "set", &br_bp, "up"]);
+
+    ip(&["link", "add", &wan, "type", "veth", "peer", "name", &wan_p]);
+    let _wan = DummyLinkGuard(wan.clone());
+    ip(&["link", "set", &wan, "up"]);
+    ip(&["link", "set", &wan_p, "up"]);
+    ip(&["address", "add", "192.0.2.1/24", "dev", &wan]);
+    ip(&[
+        "neigh",
+        "replace",
+        "192.0.2.10",
+        "lladdr",
+        "02:30:01:00:00:10",
+        "dev",
+        &wan,
+        "nud",
+        "permanent",
+    ]);
+
+    struct TestFirewallGuard {
+        bridge_iface: String,
+        wan_iface: String,
+    }
+
+    impl Drop for TestFirewallGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("/usr/bin/iptables-nft")
+                .args([
+                    "-w",
+                    "5",
+                    "-D",
+                    "FORWARD",
+                    "-i",
+                    &self.bridge_iface,
+                    "-o",
+                    &self.wan_iface,
+                    "-j",
+                    "ACCEPT",
+                ])
+                .output();
+            let _ = std::process::Command::new("/usr/bin/iptables-nft")
+                .args(["-w", "5", "-D", "FORWARD", "-j", "tetherctrl_FORWARD"])
+                .output();
+            let _ = std::process::Command::new("/usr/bin/iptables-nft")
+                .args(["-w", "5", "-F", "tetherctrl_FORWARD"])
+                .output();
+            let _ = std::process::Command::new("/usr/bin/iptables-nft")
+                .args(["-w", "5", "-X", "tetherctrl_FORWARD"])
+                .output();
+            let _ = std::process::Command::new("/usr/bin/nft")
+                .args(["delete", "table", "inet", "local_bridge_nat"])
+                .output();
+            // SAFETY: Running sequentially with --test-threads=1 in an isolated namespace test binary.
+            unsafe {
+                std::env::remove_var("RUSTTIER_IPTABLES");
+                std::env::remove_var("RUSTTIER_NFT");
+            }
+        }
+    }
+
+    let _fw_guard = TestFirewallGuard {
+        bridge_iface: br_a.clone(),
+        wan_iface: wan.clone(),
+    };
+
+    // Simulated Android tetherctrl_FORWARD DROP and local bridge masquerade rules.
+    let _ = std::process::Command::new("/usr/bin/iptables-nft")
+        .args(["-w", "5", "-N", "tetherctrl_FORWARD"])
+        .output();
+    run_cmd(
+        "/usr/bin/iptables-nft",
+        &["-w", "5", "-F", "tetherctrl_FORWARD"],
+    );
+    run_cmd(
+        "/usr/bin/iptables-nft",
+        &["-w", "5", "-A", "tetherctrl_FORWARD", "-j", "DROP"],
+    );
+    // Scoped local bridge -> WAN accept rule ahead of tetherctrl_FORWARD DROP.
+    run_cmd(
+        "/usr/bin/iptables-nft",
+        &[
+            "-w", "5", "-A", "FORWARD", "-i", &br_a, "-o", &wan, "-j", "ACCEPT",
+        ],
+    );
+    run_cmd(
+        "/usr/bin/iptables-nft",
+        &["-w", "5", "-A", "FORWARD", "-j", "tetherctrl_FORWARD"],
+    );
+    let mut nft_child = std::process::Command::new("/usr/bin/nft")
+        .args(["-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(
+        nft_child.stdin.as_mut().unwrap(),
+        b"table inet local_bridge_nat {\n\
+    chain postrouting {\n\
+        type nat hook postrouting priority srcnat; policy accept;\n\
+        ip saddr 10.10.4.0/24 ip daddr != 10.10.4.0/24 masquerade\n\
+    }\n\
+}\n",
+    )
+    .unwrap();
+    assert!(nft_child.wait().unwrap().success());
+
+    // SAFETY: Running sequentially with --test-threads=1 in an isolated namespace test binary.
+    unsafe {
+        std::env::set_var("RUSTTIER_IPTABLES", "/usr/bin/iptables-nft");
+        std::env::set_var("RUSTTIER_NFT", "/usr/bin/nft");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let packages_list = dir.path().join("packages.list");
+    let users_dir = dir.path().join("user");
+    fs::create_dir_all(users_dir.join("0")).unwrap();
+    fs::write(&packages_list, "").unwrap();
+    let policy_rules = crate::per_app::PolicyRuleController::install(
+        table,
+        priority,
+        PerAppRoutingConfig {
+            mode: PerAppRoutingMode::Allow,
+            packages: vec!["com.missing.app".into()],
+            include_root: false,
+            all_users: true,
+        },
+        states.return_route_sources(),
+        crate::per_app::PackageCatalogPaths {
+            packages_list,
+            users_dir,
+        },
+    )
+    .await
+    .unwrap();
+    let fwd = crate::subnet_forward::SubnetForwardController::new(Some(policy_rules.clone()));
+
+    let mut cfg = route_fixture();
+    cfg.id = 0x2001;
+    cfg.mac = [0x02, 0x20, 0x02, 0x00, 0x00, 0x01];
+    cfg.assigned_addresses = vec![prefix("10.244.4.1", 16)];
+    cfg.routes = vec![rusttier::ManagedRoute {
+        target: prefix("10.10.4.0", 24),
+        via: Some("10.244.4.1".parse().unwrap()),
+        metric: 0,
+        flags: 0,
+    }];
+    let mut rt0 = Tap::open(&cfg, &states, false).await.unwrap();
+    let rt_fwd_path = format!("/proc/sys/net/ipv4/conf/{}/forwarding", rt0.name);
+    let br_fwd_path = format!("/proc/sys/net/ipv4/conf/{br_a}/forwarding");
+    let br_b_fwd_path = format!("/proc/sys/net/ipv4/conf/{br_b}/forwarding");
+    let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "0\n");
+    let _ = fs::write(&rt_fwd_path, "0\n");
+    let _ = fs::write(&br_fwd_path, "0\n");
+    let _ = fs::write(&br_b_fwd_path, "0\n");
+    rt0.apply(&cfg, &NetworkPolicy::default()).await.unwrap();
+    rt0.apply_routes(&cfg, &NetworkPolicy::default(), false)
+        .await;
+    assert!(
+        !ip(&["-4", "route", "show", "table", "249"]).contains("10.10.4.0/24"),
+        "local-gateway subnet must not be installed recursively into RT table"
+    );
+    policy_rules
+        .set_source_addresses(states.return_route_sources())
+        .await
+        .unwrap();
+    ip(&[
+        "neigh",
+        "replace",
+        "10.244.4.10",
+        "lladdr",
+        "02:aa:bb:cc:dd:10",
+        "dev",
+        &rt0.name,
+        "nud",
+        "permanent",
+    ]);
+
+    let entries = states.local_gateway_entries();
+    let indices = states.interface_indices();
+    let grants = fwd
+        .resolve_and_reconcile(&entries, table, &indices)
+        .await
+        .unwrap();
+    assert_eq!(grants.len(), 1);
+    let grant = grants.iter().next().unwrap();
+    assert_eq!(grant.tap_iface, rt0.name);
+    assert_eq!(grant.local_iface, br_a);
+    assert_eq!(grant.subnet, "10.10.4.0/24".parse().unwrap());
+    // Idempotent reapply creates no duplicate rules.
+    fwd.resolve_and_reconcile(&entries, table, &indices)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_cmd("/usr/bin/iptables-nft", &["-w", "5", "-S", "FORWARD"])
+            .lines()
+            .filter(|line| line.contains(crate::subnet_forward::IPTABLES_FILTER_CHAIN))
+            .count(),
+        1
+    );
+
+    let br_rx = open_raw_packet_socket(&br_ap, true);
+    let br_tx = open_raw_packet_socket(&br_ap, false);
+    let wan_rx = open_raw_packet_socket(&wan_p, true);
+    let br_a_mac = rusttier_linux::link::mac_address(&br_a).unwrap();
+    let peer_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x10];
+
+    // Verify forwarding stays intact across all per-app + includeRoot combinations.
+    for (idx, cfg_mode) in [
+        PerAppRoutingConfig {
+            mode: PerAppRoutingMode::Allow,
+            packages: vec!["com.missing.app".into()],
+            include_root: false,
+            all_users: true,
+        },
+        PerAppRoutingConfig {
+            mode: PerAppRoutingMode::Allow,
+            packages: vec!["com.missing.app".into()],
+            include_root: true,
+            all_users: true,
+        },
+        PerAppRoutingConfig {
+            mode: PerAppRoutingMode::Exclude,
+            packages: vec!["com.missing.app".into()],
+            include_root: false,
+            all_users: true,
+        },
+        PerAppRoutingConfig {
+            mode: PerAppRoutingMode::All,
+            packages: Vec::new(),
+            include_root: false,
+            all_users: true,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        policy_rules.apply(cfg_mode).await.unwrap();
+        let req_tag = format!("fwd-rt-{idx}");
+        rt0.device
+            .send(&udpv4_frame(
+                cfg.mac,
+                peer_mac,
+                [10, 244, 4, 10],
+                [10, 10, 4, 20],
+                44000 + idx as u16,
+                55000,
+                req_tag.as_bytes(),
+            ))
+            .await
+            .unwrap();
+        let to_bridge = recv_raw_ipv4(br_rx.as_raw_fd(), |f| {
+            f.len() >= 42 + req_tag.len()
+                && f[12..14] == [0x08, 0x00]
+                && f[23] == 17
+                && &f[42..42 + req_tag.len()] == req_tag.as_bytes()
+        })
+        .expect("RT -> local bridge packet was blocked by tetherctrl_FORWARD");
+        assert_eq!(&to_bridge[26..30], &[10, 244, 4, 10]);
+        assert_eq!(&to_bridge[30..34], &[10, 10, 4, 20]);
+
+        let ret_tag = format!("fwd-br-{idx}");
+        send_raw_frame(
+            br_tx.as_raw_fd(),
+            &udpv4_frame(
+                br_a_mac,
+                br_peer_mac,
+                [10, 10, 4, 20],
+                [10, 244, 4, 10],
+                55000,
+                44000 + idx as u16,
+                ret_tag.as_bytes(),
+            ),
+        );
+        let to_rt = recv_matching_frame(&rt0.device, Duration::from_secs(2), |f| {
+            f.len() >= 42 + ret_tag.len()
+                && f[12..14] == [0x08, 0x00]
+                && f[23] == 17
+                && &f[42..42 + ret_tag.len()] == ret_tag.as_bytes()
+        })
+        .await;
+        assert_eq!(&to_rt[26..30], &[10, 10, 4, 20]);
+        assert_eq!(&to_rt[30..34], &[10, 244, 4, 10]);
+    }
+
+    // Local bridge -> WAN traffic must continue to be masqueraded by local_bridge_nat.
+    let _rule_wan = IpRuleGuard::add(&[
+        "rule",
+        "add",
+        "prio",
+        "10500",
+        "to",
+        "192.0.2.0/24",
+        "lookup",
+        "main",
+    ]);
+    let _ = fs::write(format!("/proc/sys/net/ipv4/conf/{wan}/forwarding"), "1\n");
+    send_raw_frame(
+        br_tx.as_raw_fd(),
+        &udpv4_frame(
+            br_a_mac,
+            br_peer_mac,
+            [10, 10, 4, 20],
+            [192, 0, 2, 10],
+            45001,
+            55001,
+            b"lan-wan",
+        ),
+    );
+    let to_wan = recv_raw_ipv4(wan_rx.as_raw_fd(), |f| {
+        f.len() >= 49 && f[12..14] == [0x08, 0x00] && f[23] == 17 && &f[42..49] == b"lan-wan"
+    })
+    .expect("local bridge -> WAN packet dropped");
+    assert_eq!(&to_wan[26..30], &[192, 0, 2, 1]);
+
+    // Unauthorized subnet must stay blocked by tetherctrl_FORWARD DROP.
+    send_raw_frame(
+        br_tx.as_raw_fd(),
+        &udpv4_frame(
+            br_a_mac,
+            br_peer_mac,
+            [10, 99, 99, 20],
+            [10, 244, 4, 10],
+            45002,
+            55002,
+            b"blocked",
+        ),
+    );
+    let mut leaked = false;
+    let mut tmp = vec![0u8; 2048];
+    if let Ok(Ok(n)) =
+        tokio::time::timeout(Duration::from_millis(250), rt0.device.recv(&mut tmp)).await
+    {
+        leaked = n >= 49 && tmp[12..14] == [0x08, 0x00] && &tmp[42..49] == b"blocked";
+    }
+    assert!(!leaked, "unauthorized subnet bypassed tetherctrl_FORWARD");
+
+    println!(
+        "=== IPv4 rules (subnet fwd) ===\n{}\n=== table 249 (subnet fwd) ===\n{}\n=== FORWARD iptables ===\n{}\n=== nft rusttier_subnet_fwd ===\n{}",
+        ip(&["-4", "rule", "show"]),
+        ip(&["-4", "route", "show", "table", "249"]),
+        run_cmd("/usr/bin/iptables-nft", &["-w", "5", "-S", "rt_subnet_fwd"]),
+        run_cmd(
+            "/usr/bin/nft",
+            &["list", "table", "inet", "rusttier_subnet_fwd"]
+        )
+    );
+
+    // Interface switch: move 10.10.4.0/24 from br_a to br_b and confirm old rules are replaced.
+    ip(&["address", "del", "10.10.4.1/24", "dev", &br_a]);
+    ip(&["address", "add", "10.10.4.1/24", "dev", &br_b]);
+    let switched = fwd
+        .resolve_and_reconcile(&entries, table, &indices)
+        .await
+        .unwrap();
+    assert_eq!(switched.iter().next().unwrap().local_iface, br_b);
+    let fwd_dump = run_cmd("/usr/bin/iptables-nft", &["-w", "5", "-S", "rt_subnet_fwd"]);
+    assert!(fwd_dump.contains(&br_b) && !fwd_dump.contains(&br_a));
+
+    // Route removal cleans up forwarding rules/tables/policy rules; re-add restores them.
+    let saved_routes = cfg.routes.clone();
+    cfg.routes.clear();
+    rt0.apply_routes(&cfg, &NetworkPolicy::default(), false)
+        .await;
+    let removed = fwd
+        .resolve_and_reconcile(
+            &states.local_gateway_entries(),
+            table,
+            &states.interface_indices(),
+        )
+        .await
+        .unwrap();
+    assert!(removed.is_empty());
+    assert!(
+        !run_cmd("/usr/bin/iptables-nft", &["-w", "5", "-S", "FORWARD"])
+            .contains(crate::subnet_forward::IPTABLES_FILTER_CHAIN)
+    );
+    assert!(
+        !std::process::Command::new("/usr/bin/nft")
+            .args([
+                "list",
+                "table",
+                "inet",
+                crate::subnet_forward::NFT_TABLE_NAME
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!ip(&["-4", "rule", "show"]).contains("9499:"));
+
+    cfg.routes = saved_routes;
+    rt0.apply_routes(&cfg, &NetworkPolicy::default(), false)
+        .await;
+    let readded = fwd
+        .resolve_and_reconcile(
+            &states.local_gateway_entries(),
+            table,
+            &states.interface_indices(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(readded.len(), 1);
+    assert_eq!(readded.iter().next().unwrap().local_iface, br_b);
+
+    // Teardown restores sysctls and removes all owned rules/chains/tables.
+    fwd.remove().await;
+    policy_rules.remove().await;
+    assert_eq!(fs::read_to_string(&rt_fwd_path).unwrap().trim(), "0");
+    assert_eq!(fs::read_to_string(&br_fwd_path).unwrap().trim(), "0");
+    assert_eq!(fs::read_to_string(&br_b_fwd_path).unwrap().trim(), "0");
+    assert!(
+        !run_cmd("/usr/bin/iptables-nft", &["-w", "5", "-S", "FORWARD"])
+            .contains(crate::subnet_forward::IPTABLES_FILTER_CHAIN)
+    );
+    assert!(
+        !run_cmd(
+            "/usr/bin/iptables-nft",
+            &["-w", "5", "-t", "nat", "-S", "POSTROUTING"],
+        )
+        .contains(crate::subnet_forward::IPTABLES_NAT_CHAIN)
+    );
+    assert!(
+        !std::process::Command::new("/usr/bin/nft")
+            .args([
+                "list",
+                "table",
+                "inet",
+                crate::subnet_forward::NFT_TABLE_NAME
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let v4_rules = ip(&["-4", "rule", "show"]);
+    assert!(
+        !v4_rules.contains("9499:") && !v4_rules.contains("9500:") && !v4_rules.contains("9501:")
+    );
 }

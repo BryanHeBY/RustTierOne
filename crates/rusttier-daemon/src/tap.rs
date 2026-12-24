@@ -30,11 +30,15 @@ pub enum TapState {
     Failed(i32),
 }
 
+type LocalGatewayRoutes = HashMap<u32, (String, BTreeSet<IpNet>)>;
+
 #[derive(Clone)]
 pub struct TapStates {
     pub(crate) write_drops: Arc<crate::metrics::QueueDrops>,
     states: Arc<RwLock<HashMap<u64, TapState>>>,
     interfaces: Arc<RwLock<HashMap<u32, Vec<IpNet>>>>,
+    local_gateway_routes: Arc<RwLock<LocalGatewayRoutes>>,
+    gateway_routes_tx: Arc<watch::Sender<u64>>,
     address_snapshot: Arc<Mutex<Option<(Instant, InterfaceAddressSnapshot)>>>,
     source_addresses: Arc<watch::Sender<BTreeSet<IpAddr>>>,
     route_snapshots: crate::routes::RouteSnapshots,
@@ -46,10 +50,13 @@ pub struct TapStates {
 impl Default for TapStates {
     fn default() -> Self {
         let (source_addresses, _) = watch::channel(BTreeSet::new());
+        let (gateway_routes_tx, _) = watch::channel(0u64);
         Self {
             write_drops: Arc::default(),
             states: Arc::default(),
             interfaces: Arc::default(),
+            local_gateway_routes: Arc::default(),
+            gateway_routes_tx: Arc::new(gateway_routes_tx),
             address_snapshot: Arc::default(),
             source_addresses: Arc::new(source_addresses),
             route_snapshots: crate::routes::RouteSnapshots::default(),
@@ -131,6 +138,60 @@ impl TapStates {
             *current = next;
             true
         });
+    }
+
+    pub(crate) fn set_local_gateway_routes(
+        &self,
+        index: u32,
+        name: String,
+        subnets: BTreeSet<IpNet>,
+    ) {
+        let changed = {
+            let mut guard = self.local_gateway_routes.write().unwrap();
+            if subnets.is_empty() {
+                guard.remove(&index).is_some()
+            } else {
+                let next = (name, subnets);
+                if guard.get(&index) == Some(&next) {
+                    false
+                } else {
+                    guard.insert(index, next);
+                    true
+                }
+            }
+        };
+        if changed {
+            self.gateway_routes_tx.send_modify(|revision| {
+                *revision = revision.wrapping_add(1);
+            });
+        }
+    }
+
+    pub(crate) fn remove_local_gateway_routes(&self, index: u32) {
+        let removed = self
+            .local_gateway_routes
+            .write()
+            .unwrap()
+            .remove(&index)
+            .is_some();
+        if removed {
+            self.gateway_routes_tx.send_modify(|revision| {
+                *revision = revision.wrapping_add(1);
+            });
+        }
+    }
+
+    pub(crate) fn local_gateway_entries(&self) -> Vec<(u32, String, BTreeSet<IpNet>)> {
+        self.local_gateway_routes
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(&index, (name, subnets))| (index, name.clone(), subnets.clone()))
+            .collect()
+    }
+
+    pub(crate) fn subscribe_local_gateway_routes(&self) -> watch::Receiver<u64> {
+        self.gateway_routes_tx.subscribe()
     }
 
     pub fn route_table(&self) -> crate::routes::ManagedTable {

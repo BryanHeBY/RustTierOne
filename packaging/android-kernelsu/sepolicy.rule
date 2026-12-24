@@ -38,6 +38,10 @@ allow ksu system_data_file file { read open getattr }
 allow ksu packages_list_file file { read open getattr }
 allow ksu shell_data_file dir { create setattr getattr read write open search add_name remove_name rmdir }
 allow ksu shell_data_file file { create setattr getattr read write open unlink rename append lock }
+allow ksu ksu netlink_netfilter_socket { create bind connect getattr setopt getopt read write }
+allow ksu ksu rawip_socket { create getopt setopt getattr read write }
+allow ksu proc_net file { read write open getattr }
+allow ksu system_file file { execute execute_no_trans read open getattr }
 
 # Legacy su domain compatibility
 allow untrusted_app su unix_stream_socket { connectto }
@@ -64,6 +68,10 @@ allow su system_data_file file { read open getattr }
 allow su packages_list_file file { read open getattr }
 allow su shell_data_file dir { create setattr getattr read write open search add_name remove_name rmdir }
 allow su shell_data_file file { create setattr getattr read write open unlink rename append lock }
+allow su su netlink_netfilter_socket { create bind connect getattr setopt getopt read write }
+allow su su rawip_socket { create getopt setopt getattr read write }
+allow su proc_net file { read write open getattr }
+allow su system_file file { execute execute_no_trans read open getattr }
 
 # Magisk domain compatibility
 allow untrusted_app magisk unix_stream_socket { connectto }
@@ -90,3 +98,7 @@ allow magisk system_data_file file { read open getattr }
 allow magisk packages_list_file file { read open getattr }
 allow magisk shell_data_file dir { create setattr getattr read write open search add_name remove_name rmdir }
 allow magisk shell_data_file file { create setattr getattr read write open unlink rename append lock }
+allow magisk magisk netlink_netfilter_socket { create bind connect getattr setopt getopt read write }
+allow magisk magisk rawip_socket { create getopt setopt getattr read write }
+allow magisk proc_net file { read write open getattr }
+allow magisk system_file file { execute execute_no_trans read open getattr }

@@ -81,6 +81,12 @@ impl ManagedRulePriority {
     pub fn return_priority(self) -> u32 {
         if self.0 > 1 { self.0 - 1 } else { 2 }
     }
+
+    /// Companion priority for scoped TAP subnet forwarding rules, evaluated before
+    /// both return rules and per-app rules.
+    pub fn forward_priority(self) -> u32 {
+        if self.0 > 2 { self.0 - 2 } else { self.0 + 2 }
+    }
 }
 
 /// Target UID scope for daemon-owned policy rules.
@@ -105,14 +111,23 @@ impl RuleFamily {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum RuleSelector {
     All,
     UidRange(u32, u32),
     Source(IpAddr),
+    ForwardToLocal {
+        iif_tap: String,
+        dst_subnet: IpNet,
+        target_table: u32,
+    },
+    ForwardFromLocal {
+        iif_local: String,
+        src_subnet: IpNet,
+    },
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct InstalledRule {
     family: RuleFamily,
     selector: RuleSelector,
@@ -145,7 +160,9 @@ impl PolicyRules {
             installed: BTreeSet::new(),
             ipv6_supported: true,
         };
-        let count = rules.reconcile_with_sources(&target, sources).await?;
+        let count = rules
+            .reconcile_all(&target, sources, &BTreeSet::new())
+            .await?;
         Ok((rules, count))
     }
 
@@ -172,26 +189,36 @@ impl PolicyRules {
         self.reconcile_with_sources(&target, &BTreeSet::new()).await
     }
 
+    #[cfg(test)]
     pub async fn reconcile_with_sources(
         &mut self,
         target: &PolicyRuleTarget,
         sources: &BTreeSet<IpAddr>,
     ) -> std::io::Result<usize> {
-        let desired = desired_rules(target, sources, self.ipv6_supported);
+        self.reconcile_all(target, sources, &BTreeSet::new()).await
+    }
+
+    pub async fn reconcile_all(
+        &mut self,
+        target: &PolicyRuleTarget,
+        sources: &BTreeSet<IpAddr>,
+        forwards: &BTreeSet<crate::subnet_forward::ForwardingGrant>,
+    ) -> std::io::Result<usize> {
+        let desired = desired_rules(target, sources, forwards, self.ipv6_supported);
         // Linux fib_nl_delrule() treats `from all` as a wildcard matching uidrange rules
         // at the same priority, so remove obsolete `All` rules before adding replacements.
         let obsolete_all: Vec<InstalledRule> = self
             .installed
             .difference(&desired)
-            .copied()
             .filter(|rule| matches!(rule.selector, RuleSelector::All))
+            .cloned()
             .collect();
         for rule in obsolete_all.into_iter().rev() {
             let message = rule_message(
                 rule.family.as_address_family(),
                 self.table,
                 self.priority,
-                rule.selector,
+                &rule.selector,
             );
             match netlink::change(RouteNetlinkMessage::DelRule(message), false).await {
                 Ok(()) => {
@@ -209,7 +236,7 @@ impl PolicyRules {
                 }
             }
         }
-        let to_add: Vec<InstalledRule> = desired.difference(&self.installed).copied().collect();
+        let to_add: Vec<InstalledRule> = desired.difference(&self.installed).cloned().collect();
         let mut newly_added = Vec::new();
         for rule in to_add {
             if rule.family == RuleFamily::V6 && !self.ipv6_supported {
@@ -219,11 +246,11 @@ impl PolicyRules {
                 rule.family.as_address_family(),
                 self.table,
                 self.priority,
-                rule.selector,
+                &rule.selector,
             );
             match netlink::change(RouteNetlinkMessage::NewRule(message), true).await {
                 Ok(()) => {
-                    self.installed.insert(rule);
+                    self.installed.insert(rule.clone());
                     newly_added.push(rule);
                 }
                 Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {}
@@ -242,7 +269,7 @@ impl PolicyRules {
                             added.family.as_address_family(),
                             self.table,
                             self.priority,
-                            added.selector,
+                            &added.selector,
                         );
                         let _ =
                             netlink::change(RouteNetlinkMessage::DelRule(rollback), false).await;
@@ -252,15 +279,15 @@ impl PolicyRules {
                 }
             }
         }
-        let final_desired = desired_rules(target, sources, self.ipv6_supported);
+        let final_desired = desired_rules(target, sources, forwards, self.ipv6_supported);
         let to_remove: Vec<InstalledRule> =
-            self.installed.difference(&final_desired).copied().collect();
+            self.installed.difference(&final_desired).cloned().collect();
         for rule in to_remove.into_iter().rev() {
             let message = rule_message(
                 rule.family.as_address_family(),
                 self.table,
                 self.priority,
-                rule.selector,
+                &rule.selector,
             );
             match netlink::change(RouteNetlinkMessage::DelRule(message), false).await {
                 Ok(()) => {
@@ -282,13 +309,13 @@ impl PolicyRules {
     }
 
     pub async fn remove(mut self) {
-        let owned: Vec<InstalledRule> = self.installed.iter().copied().collect();
+        let owned: Vec<InstalledRule> = self.installed.iter().cloned().collect();
         for rule in owned.into_iter().rev() {
             let message = rule_message(
                 rule.family.as_address_family(),
                 self.table,
                 self.priority,
-                rule.selector,
+                &rule.selector,
             );
             if let Err(error) = netlink::change(RouteNetlinkMessage::DelRule(message), false).await
                 && !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
@@ -307,6 +334,7 @@ impl PolicyRules {
 fn desired_rules(
     target: &PolicyRuleTarget,
     sources: &BTreeSet<IpAddr>,
+    forwards: &BTreeSet<crate::subnet_forward::ForwardingGrant>,
     ipv6_supported: bool,
 ) -> BTreeSet<InstalledRule> {
     let mut rules = BTreeSet::new();
@@ -350,6 +378,28 @@ fn desired_rules(
             IpAddr::V6(_) => {}
         }
     }
+    for grant in forwards {
+        let family = match grant.subnet {
+            IpNet::V4(_) => RuleFamily::V4,
+            IpNet::V6(_) if ipv6_supported => RuleFamily::V6,
+            IpNet::V6(_) => continue,
+        };
+        rules.insert(InstalledRule {
+            family,
+            selector: RuleSelector::ForwardToLocal {
+                iif_tap: grant.tap_iface.clone(),
+                dst_subnet: grant.subnet.trunc(),
+                target_table: grant.local_table,
+            },
+        });
+        rules.insert(InstalledRule {
+            family,
+            selector: RuleSelector::ForwardFromLocal {
+                iif_local: grant.local_iface.clone(),
+                src_subnet: grant.subnet.trunc(),
+            },
+        });
+    }
     rules
 }
 
@@ -357,7 +407,7 @@ fn rule_message(
     family: AddressFamily,
     table: ManagedTable,
     priority: ManagedRulePriority,
-    selector: RuleSelector,
+    selector: &RuleSelector,
 ) -> RuleMessage {
     let mut message = RuleMessage::default();
     message.header.family = family;
@@ -366,6 +416,9 @@ fn rule_message(
     let effective_priority = match selector {
         RuleSelector::All | RuleSelector::UidRange(_, _) => priority.raw(),
         RuleSelector::Source(_) => priority.return_priority(),
+        RuleSelector::ForwardToLocal { .. } | RuleSelector::ForwardFromLocal { .. } => {
+            priority.forward_priority()
+        }
     };
     message
         .attributes
@@ -375,11 +428,47 @@ fn rule_message(
         RuleSelector::UidRange(start, end) => {
             message
                 .attributes
-                .push(RuleAttribute::UidRange(RuleUidRange { start, end }));
+                .push(RuleAttribute::UidRange(RuleUidRange {
+                    start: *start,
+                    end: *end,
+                }));
         }
         RuleSelector::Source(addr) => {
             message.header.src_len = if addr.is_ipv4() { 32 } else { 128 };
-            message.attributes.push(RuleAttribute::Source(addr));
+            message.attributes.push(RuleAttribute::Source(*addr));
+        }
+        RuleSelector::ForwardToLocal {
+            iif_tap,
+            dst_subnet,
+            target_table,
+        } => {
+            let truncated = dst_subnet.trunc();
+            message.header.dst_len = truncated.prefix_len();
+            if *target_table <= 255 {
+                message.header.table = *target_table as u8;
+            } else {
+                message.header.table = 0;
+                message.attributes.push(RuleAttribute::Table(*target_table));
+            }
+            message
+                .attributes
+                .push(RuleAttribute::Destination(truncated.network()));
+            message
+                .attributes
+                .push(RuleAttribute::Iifname(iif_tap.clone()));
+        }
+        RuleSelector::ForwardFromLocal {
+            iif_local,
+            src_subnet,
+        } => {
+            let truncated = src_subnet.trunc();
+            message.header.src_len = truncated.prefix_len();
+            message
+                .attributes
+                .push(RuleAttribute::Source(truncated.network()));
+            message
+                .attributes
+                .push(RuleAttribute::Iifname(iif_local.clone()));
         }
     }
     message
@@ -875,6 +964,43 @@ fn desired_routes(
     routes
 }
 
+/// Extract controller-advertised non-default subnets whose next hop is this host.
+///
+/// [`desired_routes`] intentionally skips these routes to prevent recursive routing
+/// loops inside the overlay table; [`crate::subnet_forward`] uses them to authorize
+/// scoped bidirectional forwarding between the TAP and the matching local interface.
+pub(crate) fn local_gateway_subnets(
+    config: &NetworkConfig,
+    policy: &NetworkPolicy,
+    managed: &BTreeSet<IpNet>,
+    addresses: &[IpAddr],
+) -> BTreeSet<IpNet> {
+    let connected: HashSet<_> = managed.iter().map(IpNet::trunc).collect();
+    let mut subnets = BTreeSet::new();
+    for route in &config.routes {
+        let Ok(target) =
+            IpNet::new(route.target.address, route.target.prefix_len).map(|net| net.trunc())
+        else {
+            continue;
+        };
+        if target.prefix_len() == 0 || !policy.allows(target) || connected.contains(&target) {
+            continue;
+        }
+        let Some(via) = route.via.filter(|ip| !ip.is_unspecified()) else {
+            continue;
+        };
+        if via.is_ipv4() != target.addr().is_ipv4() {
+            continue;
+        }
+        let is_local_gateway =
+            addresses.contains(&via) || config.assigned_addresses.iter().any(|p| p.address == via);
+        if is_local_gateway {
+            subnets.insert(target);
+        }
+    }
+    subnets
+}
+
 fn matching_bits(a: IpAddr, b: IpAddr) -> u32 {
     match (a, b) {
         (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros(),
@@ -1064,7 +1190,7 @@ mod tests {
         assert!(ManagedRulePriority::new(32_766).is_none());
         let table = ManagedTable::custom(250).unwrap();
         let priority = ManagedRulePriority::new(9500).unwrap();
-        let msg = rule_message(AddressFamily::Inet, table, priority, RuleSelector::All);
+        let msg = rule_message(AddressFamily::Inet, table, priority, &RuleSelector::All);
         assert_eq!(msg.header.family, AddressFamily::Inet);
         assert_eq!(msg.header.table, 250);
         assert_eq!(msg.header.src_len, 0);
@@ -1075,7 +1201,7 @@ mod tests {
             AddressFamily::Inet6,
             table,
             priority,
-            RuleSelector::UidRange(10200, 10202),
+            &RuleSelector::UidRange(10200, 10202),
         );
         assert_eq!(scoped.header.src_len, 0);
         assert_eq!(
@@ -1094,7 +1220,7 @@ mod tests {
             AddressFamily::Inet,
             table,
             priority,
-            RuleSelector::Source(v4_src),
+            &RuleSelector::Source(v4_src),
         );
         assert_eq!(v4_rule.header.src_len, 32);
         assert_eq!(
@@ -1107,12 +1233,131 @@ mod tests {
             AddressFamily::Inet6,
             table,
             priority,
-            RuleSelector::Source(v6_src),
+            &RuleSelector::Source(v6_src),
         );
         assert_eq!(v6_rule.header.src_len, 128);
         assert_eq!(
             v6_rule.attributes,
             vec![RuleAttribute::Priority(9499), RuleAttribute::Source(v6_src),]
+        );
+
+        let fwd_subnet: IpNet = "10.10.4.0/24".parse().unwrap();
+        let fwd_to = rule_message(
+            AddressFamily::Inet,
+            table,
+            priority,
+            &RuleSelector::ForwardToLocal {
+                iif_tap: "zt0".into(),
+                dst_subnet: fwd_subnet,
+                target_table: 1008,
+            },
+        );
+        assert_eq!(fwd_to.header.table, 0);
+        assert_eq!(fwd_to.header.dst_len, 24);
+        assert_eq!(
+            fwd_to.attributes,
+            vec![
+                RuleAttribute::Priority(9498),
+                RuleAttribute::Table(1008),
+                RuleAttribute::Destination("10.10.4.0".parse().unwrap()),
+                RuleAttribute::Iifname("zt0".into()),
+            ]
+        );
+
+        let fwd_from = rule_message(
+            AddressFamily::Inet,
+            table,
+            priority,
+            &RuleSelector::ForwardFromLocal {
+                iif_local: "lxcbr0".into(),
+                src_subnet: fwd_subnet,
+            },
+        );
+        assert_eq!(fwd_from.header.table, 250);
+        assert_eq!(fwd_from.header.src_len, 24);
+        assert_eq!(
+            fwd_from.attributes,
+            vec![
+                RuleAttribute::Priority(9498),
+                RuleAttribute::Source("10.10.4.0".parse().unwrap()),
+                RuleAttribute::Iifname("lxcbr0".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn separates_local_gateway_subnets_without_creating_recursive_routes() {
+        use rusttier::{AddressPrefix, ManagedRoute as ControllerRoute};
+
+        let mut config = network_config_fixture();
+        config.assigned_addresses = vec![AddressPrefix {
+            address: "10.244.4.0".parse().unwrap(),
+            prefix_len: 16,
+        }];
+        config.routes = vec![
+            ControllerRoute {
+                target: AddressPrefix {
+                    address: "10.10.4.0".parse().unwrap(),
+                    prefix_len: 24,
+                },
+                via: Some("10.244.4.0".parse().unwrap()),
+                metric: 0,
+                flags: 0,
+            },
+            ControllerRoute {
+                target: AddressPrefix {
+                    address: "192.168.50.0".parse().unwrap(),
+                    prefix_len: 24,
+                },
+                via: Some("10.244.4.1".parse().unwrap()),
+                metric: 0,
+                flags: 0,
+            },
+            ControllerRoute {
+                target: AddressPrefix {
+                    address: "0.0.0.0".parse().unwrap(),
+                    prefix_len: 0,
+                },
+                via: Some("10.244.4.0".parse().unwrap()),
+                metric: 0,
+                flags: 0,
+            },
+            ControllerRoute {
+                target: AddressPrefix {
+                    address: "10.244.0.0".parse().unwrap(),
+                    prefix_len: 16,
+                },
+                via: Some("10.244.4.0".parse().unwrap()),
+                metric: 0,
+                flags: 0,
+            },
+        ];
+        let managed: BTreeSet<IpNet> = ["10.244.4.0/16".parse().unwrap()].into_iter().collect();
+        let addresses = ["10.244.4.0".parse().unwrap()];
+        let policy = NetworkPolicy::default();
+        let table = ManagedTable::custom(250).unwrap();
+
+        let local_subnets = local_gateway_subnets(&config, &policy, &managed, &addresses);
+        assert_eq!(
+            local_subnets,
+            ["10.10.4.0/24".parse().unwrap()].into_iter().collect()
+        );
+
+        let installed = desired_routes(&config, &policy, &managed, &addresses, 7, true, table);
+        assert!(
+            installed
+                .iter()
+                .any(|(r, _)| r.destination() == "192.168.50.0".parse::<IpAddr>().unwrap())
+        );
+        assert!(
+            !installed
+                .iter()
+                .any(|(r, _)| r.destination() == "10.10.4.0".parse::<IpAddr>().unwrap())
+        );
+        assert!(
+            !installed
+                .iter()
+                .any(|(r, _)| r.destination() == "0.0.0.0".parse::<IpAddr>().unwrap())
         );
     }
 
@@ -1247,43 +1492,43 @@ mod tests {
     async fn kernel_policy_rules_reconcile_source_return_routes() {
         let table = ManagedTable::custom(249).unwrap();
         let priority = ManagedRulePriority::new(9501).unwrap();
+        type ObservedRule = (u32, u8, u8, Option<IpAddr>, Option<(u32, u32)>);
         let read_rules = || async {
-            let mut entries: Vec<(u32, u8, u8, Option<IpAddr>, Option<(u32, u32)>)> =
-                netlink::dump_rules()
-                    .await
-                    .unwrap()
-                    .into_iter()
-                    .filter(|rule| {
-                        rule.header.table == 249
-                            && (rule.attributes.contains(&RuleAttribute::Priority(9501))
-                                || rule.attributes.contains(&RuleAttribute::Priority(9500)))
-                    })
-                    .map(|rule| {
-                        let prio = rule
-                            .attributes
-                            .iter()
-                            .find_map(|attr| match attr {
-                                RuleAttribute::Priority(p) => Some(*p),
-                                _ => None,
-                            })
-                            .unwrap();
-                        let src = rule.attributes.iter().find_map(|attr| match attr {
-                            RuleAttribute::Source(ip) => Some(*ip),
+            let mut entries: Vec<ObservedRule> = netlink::dump_rules()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|rule| {
+                    rule.header.table == 249
+                        && (rule.attributes.contains(&RuleAttribute::Priority(9501))
+                            || rule.attributes.contains(&RuleAttribute::Priority(9500)))
+                })
+                .map(|rule| {
+                    let prio = rule
+                        .attributes
+                        .iter()
+                        .find_map(|attr| match attr {
+                            RuleAttribute::Priority(p) => Some(*p),
                             _ => None,
-                        });
-                        let uid = rule.attributes.iter().find_map(|attr| match attr {
-                            RuleAttribute::UidRange(range) => Some((range.start, range.end)),
-                            _ => None,
-                        });
-                        (
-                            prio,
-                            u8::from(rule.header.family),
-                            rule.header.src_len,
-                            src,
-                            uid,
-                        )
-                    })
-                    .collect();
+                        })
+                        .unwrap();
+                    let src = rule.attributes.iter().find_map(|attr| match attr {
+                        RuleAttribute::Source(ip) => Some(*ip),
+                        _ => None,
+                    });
+                    let uid = rule.attributes.iter().find_map(|attr| match attr {
+                        RuleAttribute::UidRange(range) => Some((range.start, range.end)),
+                        _ => None,
+                    });
+                    (
+                        prio,
+                        u8::from(rule.header.family),
+                        rule.header.src_len,
+                        src,
+                        uid,
+                    )
+                })
+                .collect();
             entries.sort();
             entries
         };

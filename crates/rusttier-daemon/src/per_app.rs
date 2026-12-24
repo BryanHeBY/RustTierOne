@@ -260,6 +260,7 @@ struct PolicyControllerState {
     paths: PackageCatalogPaths,
     current_target: PolicyRuleTarget,
     source_addresses: BTreeSet<IpAddr>,
+    forwarding_grants: BTreeSet<crate::subnet_forward::ForwardingGrant>,
     source_sync_dirty: bool,
     status: PerAppRoutingStatus,
     catalog_version: Option<FileVersion>,
@@ -327,6 +328,7 @@ impl PolicyRuleController {
                 paths,
                 current_target: target,
                 source_addresses: initial_sources,
+                forwarding_grants: BTreeSet::new(),
                 source_sync_dirty: false,
                 status: PerAppRoutingStatus { config, active },
                 catalog_version,
@@ -365,6 +367,7 @@ impl PolicyRuleController {
             }
         };
         let sources = state.source_addresses.clone();
+        let forwards = state.forwarding_grants.clone();
         let Some(rules) = state.rules.as_mut() else {
             let error = io::Error::other("policy rule controller is closed");
             return Err(Box::new((error, state.status.clone())));
@@ -372,7 +375,7 @@ impl PolicyRuleController {
         let table = rules.table().raw();
         let priority = rules.priority().raw();
         match rules
-            .reconcile_with_sources(&resolved.target, &sources)
+            .reconcile_all(&resolved.target, &sources, &forwards)
             .await
         {
             Ok(rule_count) => {
@@ -412,8 +415,9 @@ impl PolicyRuleController {
             return Ok(());
         }
         let target = state.current_target.clone();
+        let forwards = state.forwarding_grants.clone();
         let rules = state.rules.as_mut().unwrap();
-        match rules.reconcile_with_sources(&target, &sources).await {
+        match rules.reconcile_all(&target, &sources, &forwards).await {
             Ok(rule_count) => {
                 let was_dirty = state.source_sync_dirty;
                 state.source_addresses = sources;
@@ -432,6 +436,23 @@ impl PolicyRuleController {
                 Err(error)
             }
         }
+    }
+
+    pub(crate) async fn set_forwarding_grants(
+        &self,
+        grants: BTreeSet<crate::subnet_forward::ForwardingGrant>,
+    ) -> io::Result<()> {
+        let mut state = self.inner.lock().await;
+        if state.rules.is_none() || state.forwarding_grants == grants {
+            return Ok(());
+        }
+        let target = state.current_target.clone();
+        let sources = state.source_addresses.clone();
+        let rules = state.rules.as_mut().unwrap();
+        let rule_count = rules.reconcile_all(&target, &sources, &grants).await?;
+        state.forwarding_grants = grants;
+        state.status.active.rule_count = rule_count;
+        Ok(())
     }
 
     pub(crate) fn spawn_source_sync(
@@ -502,6 +523,7 @@ impl PolicyRuleController {
             state.status.active.rule_count = 0;
             state.status.active.return_route_sources.clear();
             state.source_addresses.clear();
+            state.forwarding_grants.clear();
             state.source_sync_dirty = false;
             state.rules.take()
         };

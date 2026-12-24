@@ -1,0 +1,1243 @@
+//! Scoped, NAT-exempt bidirectional IP forwarding between RustTier TAPs and local subnets.
+//!
+//! Controller routes whose next hop is this host (for example `10.10.4.0/24 via 10.244.4.0`)
+//! are kept out of the overlay routing table to avoid recursion. Instead, this module resolves
+//! the matching non-default local interface and installs tightly scoped policy rules,
+//! per-interface forwarding sysctls, and firewall exemptions for both `iptables`/`ip6tables`
+//! (ahead of Android `tetherctrl_FORWARD` DROP) and `nftables` (preserving real source IPs
+//! ahead of `lxc-net` masquerade rules).
+
+use std::collections::{BTreeSet, HashMap};
+use std::env;
+use std::ffi::CStr;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ipnet::IpNet;
+use netlink_packet_route::AddressFamily;
+use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteType};
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
+
+use crate::routes::ManagedTable;
+
+pub const IPTABLES_FILTER_CHAIN: &str = "rt_subnet_fwd";
+pub const IPTABLES_NAT_CHAIN: &str = "rt_subnet_nat";
+pub const NFT_TABLE_NAME: &str = "rusttier_subnet_fwd";
+
+/// Authorized bidirectional forwarding pair between a RustTier TAP and a local interface.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ForwardingGrant {
+    pub tap_iface: String,
+    pub local_iface: String,
+    pub subnet: IpNet,
+    pub local_table: u32,
+}
+
+/// Local non-TAP interface and route table serving a forwarded subnet.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedLocalTarget {
+    pub oif_index: u32,
+    pub oif_name: String,
+    pub table: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum FirewallFamily {
+    V4,
+    V6,
+}
+
+impl FirewallFamily {
+    fn from_net(net: IpNet) -> Self {
+        match net {
+            IpNet::V4(_) => Self::V4,
+            IpNet::V6(_) => Self::V6,
+        }
+    }
+
+    fn sysctl_dir(self) -> &'static str {
+        match self {
+            Self::V4 => "/proc/sys/net/ipv4/conf",
+            Self::V6 => "/proc/sys/net/ipv6/conf",
+        }
+    }
+}
+
+/// Validate a Linux network interface name for safe use in firewall scripts and argv.
+pub(crate) fn valid_iface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < libc::IFNAMSIZ
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Resolve the best non-default, non-TAP local route covering `subnet`.
+pub(crate) fn resolve_local_subnet_target(
+    subnet: IpNet,
+    routes: &[RouteMessage],
+    tap_indices: &BTreeSet<u32>,
+    rt_table: ManagedTable,
+    link_names: &HashMap<u32, String>,
+) -> Option<ResolvedLocalTarget> {
+    let subnet = subnet.trunc();
+    if subnet.prefix_len() == 0 {
+        return None;
+    }
+    let expected_family = match subnet {
+        IpNet::V4(_) => AddressFamily::Inet,
+        IpNet::V6(_) => AddressFamily::Inet6,
+    };
+    type RouteRank = (u8, bool, bool, u32, u32);
+    let mut best: Option<(RouteRank, ResolvedLocalTarget)> = None;
+    for route in routes {
+        if route.header.address_family != expected_family
+            || route.header.kind != RouteType::Unicast
+            || route.header.destination_prefix_length == 0
+        {
+            continue;
+        }
+        let table = route
+            .attributes
+            .iter()
+            .find_map(|attr| match attr {
+                RouteAttribute::Table(table) => Some(*table),
+                _ => None,
+            })
+            .unwrap_or(u32::from(route.header.table));
+        if table == u32::from(rt_table.raw()) || table == u32::from(libc::RT_TABLE_LOCAL) {
+            continue;
+        }
+        let Some(oif_index) = route.attributes.iter().find_map(|attr| match attr {
+            RouteAttribute::Oif(index) => Some(*index),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if tap_indices.contains(&oif_index) {
+            continue;
+        }
+        let Some(oif_name) = link_names.get(&oif_index) else {
+            continue;
+        };
+        if oif_name == "lo" || !valid_iface_name(oif_name) {
+            continue;
+        }
+        let Some(dst) = route.attributes.iter().find_map(|attr| match attr {
+            RouteAttribute::Destination(RouteAddress::Inet(ip)) => Some(IpAddr::V4(*ip)),
+            RouteAttribute::Destination(RouteAddress::Inet6(ip)) => Some(IpAddr::V6(*ip)),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let Ok(route_net) =
+            IpNet::new(dst, route.header.destination_prefix_length).map(|net| net.trunc())
+        else {
+            continue;
+        };
+        if route_net.prefix_len() > subnet.prefix_len() || !route_net.contains(&subnet.network()) {
+            continue;
+        }
+        let is_direct = !route
+            .attributes
+            .iter()
+            .any(|attr| matches!(attr, RouteAttribute::Gateway(_)));
+        let is_main = table == u32::from(libc::RT_TABLE_MAIN);
+        let metric = route
+            .attributes
+            .iter()
+            .find_map(|attr| match attr {
+                RouteAttribute::Priority(priority) => Some(*priority),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let rank = (
+            route_net.prefix_len(),
+            is_direct,
+            is_main,
+            u32::MAX - metric,
+            u32::MAX - oif_index,
+        );
+        if best.as_ref().is_none_or(|(current, _)| rank > *current) {
+            best = Some((
+                rank,
+                ResolvedLocalTarget {
+                    oif_index,
+                    oif_name: oif_name.clone(),
+                    table,
+                },
+            ));
+        }
+    }
+    best.map(|(_, target)| target)
+}
+
+use std::net::IpAddr;
+
+/// Build idempotent `iptables` or `ip6tables` arguments for scoped forwarding and NAT exemption.
+pub(crate) fn iptables_apply_commands(
+    grants: &BTreeSet<ForwardingGrant>,
+    family: FirewallFamily,
+) -> Vec<Vec<String>> {
+    let matching: Vec<&ForwardingGrant> = grants
+        .iter()
+        .filter(|grant| FirewallFamily::from_net(grant.subnet) == family)
+        .collect();
+    if matching.is_empty() {
+        return iptables_cleanup_commands(family);
+    }
+    let mut cmds = vec![
+        vec![
+            "-w".into(),
+            "5".into(),
+            "-N".into(),
+            IPTABLES_FILTER_CHAIN.into(),
+        ],
+        vec![
+            "-w".into(),
+            "5".into(),
+            "-F".into(),
+            IPTABLES_FILTER_CHAIN.into(),
+        ],
+        vec![
+            "-w".into(),
+            "5".into(),
+            "-t".into(),
+            "nat".into(),
+            "-N".into(),
+            IPTABLES_NAT_CHAIN.into(),
+        ],
+        vec![
+            "-w".into(),
+            "5".into(),
+            "-t".into(),
+            "nat".into(),
+            "-F".into(),
+            IPTABLES_NAT_CHAIN.into(),
+        ],
+    ];
+    for grant in matching {
+        let subnet = grant.subnet.trunc().to_string();
+        cmds.push(vec![
+            "-w".into(),
+            "5".into(),
+            "-A".into(),
+            IPTABLES_FILTER_CHAIN.into(),
+            "-i".into(),
+            grant.tap_iface.clone(),
+            "-o".into(),
+            grant.local_iface.clone(),
+            "-d".into(),
+            subnet.clone(),
+            "-j".into(),
+            "ACCEPT".into(),
+        ]);
+        cmds.push(vec![
+            "-w".into(),
+            "5".into(),
+            "-A".into(),
+            IPTABLES_FILTER_CHAIN.into(),
+            "-i".into(),
+            grant.local_iface.clone(),
+            "-o".into(),
+            grant.tap_iface.clone(),
+            "-s".into(),
+            subnet.clone(),
+            "-j".into(),
+            "ACCEPT".into(),
+        ]);
+        cmds.push(vec![
+            "-w".into(),
+            "5".into(),
+            "-t".into(),
+            "nat".into(),
+            "-A".into(),
+            IPTABLES_NAT_CHAIN.into(),
+            "-o".into(),
+            grant.tap_iface.clone(),
+            "-s".into(),
+            subnet.clone(),
+            "-j".into(),
+            "ACCEPT".into(),
+        ]);
+        cmds.push(vec![
+            "-w".into(),
+            "5".into(),
+            "-t".into(),
+            "nat".into(),
+            "-A".into(),
+            IPTABLES_NAT_CHAIN.into(),
+            "-o".into(),
+            grant.local_iface.clone(),
+            "-d".into(),
+            subnet,
+            "-j".into(),
+            "ACCEPT".into(),
+        ]);
+    }
+    cmds
+}
+
+/// Build teardown arguments removing jump references, flushing, and deleting owned chains.
+pub(crate) fn iptables_cleanup_commands(family: FirewallFamily) -> Vec<Vec<String>> {
+    let _ = family;
+    vec![
+        vec![
+            "-w".into(),
+            "5".into(),
+            "-D".into(),
+            "FORWARD".into(),
+            "-j".into(),
+            IPTABLES_FILTER_CHAIN.into(),
+        ],
+        vec![
+            "-w".into(),
+            "5".into(),
+            "-F".into(),
+            IPTABLES_FILTER_CHAIN.into(),
+        ],
+        vec![
+            "-w".into(),
+            "5".into(),
+            "-X".into(),
+            IPTABLES_FILTER_CHAIN.into(),
+        ],
+        vec![
+            "-w".into(),
+            "5".into(),
+            "-t".into(),
+            "nat".into(),
+            "-D".into(),
+            "POSTROUTING".into(),
+            "-j".into(),
+            IPTABLES_NAT_CHAIN.into(),
+        ],
+        vec![
+            "-w".into(),
+            "5".into(),
+            "-t".into(),
+            "nat".into(),
+            "-F".into(),
+            IPTABLES_NAT_CHAIN.into(),
+        ],
+        vec![
+            "-w".into(),
+            "5".into(),
+            "-t".into(),
+            "nat".into(),
+            "-X".into(),
+            IPTABLES_NAT_CHAIN.into(),
+        ],
+    ]
+}
+
+/// Render an atomic `nft -f -` script for scoped forwarding and identity SNAT exemption.
+///
+/// `snat ip to ip saddr` (and `snat ip6 to ip6 saddr` when IPv6 grants exist) at
+/// `priority srcnat - 10` preserves the exact source address and marks the conntrack entry
+/// so later `masquerade` rules (such as `lxc-net`) skip RT subnet traffic while keeping
+/// unrelated NAT traffic untouched.
+pub(crate) fn nft_apply_script(grants: &BTreeSet<ForwardingGrant>) -> Option<String> {
+    if grants.is_empty() {
+        return None;
+    }
+    let mut forward_rules = String::new();
+    let mut nat_rules = String::new();
+    for grant in grants {
+        let subnet = grant.subnet.trunc();
+        match subnet {
+            IpNet::V4(_) => {
+                forward_rules.push_str(&format!(
+                    "        iifname \"{}\" oifname \"{}\" ip daddr {} accept\n",
+                    grant.tap_iface, grant.local_iface, subnet
+                ));
+                forward_rules.push_str(&format!(
+                    "        iifname \"{}\" oifname \"{}\" ip saddr {} accept\n",
+                    grant.local_iface, grant.tap_iface, subnet
+                ));
+                nat_rules.push_str(&format!(
+                    "        oifname \"{}\" ip saddr {} snat ip to ip saddr\n",
+                    grant.tap_iface, subnet
+                ));
+                nat_rules.push_str(&format!(
+                    "        oifname \"{}\" ip daddr {} snat ip to ip saddr\n",
+                    grant.local_iface, subnet
+                ));
+            }
+            IpNet::V6(_) => {
+                forward_rules.push_str(&format!(
+                    "        iifname \"{}\" oifname \"{}\" ip6 daddr {} accept\n",
+                    grant.tap_iface, grant.local_iface, subnet
+                ));
+                forward_rules.push_str(&format!(
+                    "        iifname \"{}\" oifname \"{}\" ip6 saddr {} accept\n",
+                    grant.local_iface, grant.tap_iface, subnet
+                ));
+                nat_rules.push_str(&format!(
+                    "        oifname \"{}\" ip6 saddr {} snat ip6 to ip6 saddr\n",
+                    grant.tap_iface, subnet
+                ));
+                nat_rules.push_str(&format!(
+                    "        oifname \"{}\" ip6 daddr {} snat ip6 to ip6 saddr\n",
+                    grant.local_iface, subnet
+                ));
+            }
+        }
+    }
+    Some(format!(
+        "table inet {NFT_TABLE_NAME}\n\
+flush table inet {NFT_TABLE_NAME}\n\
+table inet {NFT_TABLE_NAME} {{\n\
+    chain forward {{\n\
+        type filter hook forward priority filter; policy accept;\n\
+{forward_rules}    }}\n\
+    chain postrouting {{\n\
+        type nat hook postrouting priority srcnat - 10; policy accept;\n\
+{nat_rules}    }}\n\
+}}\n"
+    ))
+}
+
+#[derive(Default)]
+struct SysctlForwarding {
+    saved: BTreeSet<(FirewallFamily, String)>,
+}
+
+impl SysctlForwarding {
+    fn reconcile(&mut self, grants: &BTreeSet<ForwardingGrant>) {
+        let mut needed = BTreeSet::new();
+        for grant in grants {
+            let family = FirewallFamily::from_net(grant.subnet);
+            needed.insert((family, grant.tap_iface.clone()));
+            needed.insert((family, grant.local_iface.clone()));
+        }
+        let to_restore: Vec<_> = self.saved.difference(&needed).cloned().collect();
+        for key in to_restore {
+            let path = sysctl_path(key.0, &key.1);
+            let _ = fs::write(&path, "0\n");
+            self.saved.remove(&key);
+        }
+        for key in needed {
+            if self.saved.contains(&key) {
+                continue;
+            }
+            let path = sysctl_path(key.0, &key.1);
+            if let Ok(current) = fs::read_to_string(&path)
+                && current.trim() == "0"
+                && fs::write(&path, "1\n").is_ok()
+            {
+                self.saved.insert(key);
+            }
+        }
+    }
+
+    fn restore_all(&mut self) {
+        let keys: Vec<_> = self.saved.iter().cloned().collect();
+        for key in keys {
+            let path = sysctl_path(key.0, &key.1);
+            let _ = fs::write(&path, "0\n");
+            self.saved.remove(&key);
+        }
+    }
+}
+
+fn sysctl_path(family: FirewallFamily, iface: &str) -> PathBuf {
+    PathBuf::from(format!("{}/{iface}/forwarding", family.sysctl_dir()))
+}
+
+#[derive(Clone, Debug, Default)]
+struct FirewallBackends {
+    iptables: Option<PathBuf>,
+    ip6tables: Option<PathBuf>,
+    nft: Option<PathBuf>,
+}
+
+impl FirewallBackends {
+    fn discover() -> Self {
+        Self {
+            iptables: find_binary(
+                "RUSTTIER_IPTABLES",
+                &[
+                    "iptables-legacy",
+                    "iptables",
+                    "/system/bin/iptables",
+                    "/system/bin/iptables-legacy",
+                ],
+            ),
+            ip6tables: find_binary(
+                "RUSTTIER_IP6TABLES",
+                &[
+                    "ip6tables-legacy",
+                    "ip6tables",
+                    "/system/bin/ip6tables",
+                    "/system/bin/ip6tables-legacy",
+                ],
+            ),
+            nft: find_binary(
+                "RUSTTIER_NFT",
+                &[
+                    "nft",
+                    "/system/bin/nft",
+                    "/vendor/bin/nft",
+                    "/data/adb/ksu/bin/nft",
+                    "/usr/sbin/nft",
+                    "/sbin/nft",
+                ],
+            ),
+        }
+    }
+}
+
+fn find_binary(env_key: &str, candidates: &[&str]) -> Option<PathBuf> {
+    if let Some(configured) = env::var_os(env_key).filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(configured);
+        if path.is_absolute() {
+            return path.is_file().then_some(path);
+        }
+        return find_in_path(&path.to_string_lossy());
+    }
+    for candidate in candidates {
+        let path = Path::new(candidate);
+        if path.is_absolute() {
+            if path.is_file() {
+                return Some(path.to_path_buf());
+            }
+        } else if let Some(found) = find_in_path(candidate) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+trait FirewallExecutor: Send {
+    fn has_iptables(&self, family: FirewallFamily) -> bool;
+    fn has_nft(&self) -> bool;
+    fn apply_iptables(
+        &mut self,
+        family: FirewallFamily,
+        grants: &BTreeSet<ForwardingGrant>,
+    ) -> io::Result<()>;
+    fn cleanup_iptables(&mut self, family: FirewallFamily) -> io::Result<()>;
+    fn apply_nft(&mut self, script: &str) -> io::Result<()>;
+    fn cleanup_nft(&mut self) -> io::Result<()>;
+}
+
+struct SystemFirewallExecutor {
+    backends: FirewallBackends,
+}
+
+impl SystemFirewallExecutor {
+    fn iptables_bin(&self, family: FirewallFamily) -> Option<&Path> {
+        match family {
+            FirewallFamily::V4 => self.backends.iptables.as_deref(),
+            FirewallFamily::V6 => self.backends.ip6tables.as_deref(),
+        }
+    }
+
+    fn run_iptables(bin: &Path, args: &[String]) -> io::Result<()> {
+        let output = Command::new(bin).args(args).output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(io::Error::other(format!(
+            "{} {} failed: {}",
+            bin.display(),
+            args.join(" "),
+            stderr.trim()
+        )))
+    }
+
+    fn ensure_jump(bin: &Path, table: Option<&str>, parent: &str, chain: &str) -> io::Result<()> {
+        let mut check: Vec<String> = vec!["-w".into(), "5".into()];
+        let mut insert: Vec<String> = vec!["-w".into(), "5".into()];
+        if let Some(table) = table {
+            check.extend(["-t".into(), table.into()]);
+            insert.extend(["-t".into(), table.into()]);
+        }
+        check.extend(["-C".into(), parent.into(), "-j".into(), chain.into()]);
+        if Command::new(bin)
+            .args(&check)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return Ok(());
+        }
+        insert.extend([
+            "-I".into(),
+            parent.into(),
+            "1".into(),
+            "-j".into(),
+            chain.into(),
+        ]);
+        Self::run_iptables(bin, &insert)
+    }
+
+    fn remove_jumps(bin: &Path, table: Option<&str>, parent: &str, chain: &str) {
+        for _ in 0..8 {
+            let mut args: Vec<String> = vec!["-w".into(), "5".into()];
+            if let Some(table) = table {
+                args.extend(["-t".into(), table.into()]);
+            }
+            args.extend(["-D".into(), parent.into(), "-j".into(), chain.into()]);
+            let ok = Command::new(bin)
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if !ok {
+                break;
+            }
+        }
+    }
+}
+
+impl FirewallExecutor for SystemFirewallExecutor {
+    fn has_iptables(&self, family: FirewallFamily) -> bool {
+        self.iptables_bin(family).is_some()
+    }
+
+    fn has_nft(&self) -> bool {
+        self.backends.nft.is_some()
+    }
+
+    fn apply_iptables(
+        &mut self,
+        family: FirewallFamily,
+        grants: &BTreeSet<ForwardingGrant>,
+    ) -> io::Result<()> {
+        let Some(bin) = self.iptables_bin(family) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "iptables binary unavailable",
+            ));
+        };
+        let cmds = iptables_apply_commands(grants, family);
+        for cmd in &cmds {
+            let is_create = cmd.iter().any(|arg| arg == "-N");
+            if is_create {
+                let _ = Self::run_iptables(bin, cmd);
+            } else {
+                Self::run_iptables(bin, cmd)?;
+            }
+        }
+        Self::ensure_jump(bin, None, "FORWARD", IPTABLES_FILTER_CHAIN)?;
+        Self::ensure_jump(bin, Some("nat"), "POSTROUTING", IPTABLES_NAT_CHAIN)?;
+        Ok(())
+    }
+
+    fn cleanup_iptables(&mut self, family: FirewallFamily) -> io::Result<()> {
+        let Some(bin) = self.iptables_bin(family) else {
+            return Ok(());
+        };
+        Self::remove_jumps(bin, None, "FORWARD", IPTABLES_FILTER_CHAIN);
+        Self::remove_jumps(bin, Some("nat"), "POSTROUTING", IPTABLES_NAT_CHAIN);
+        for cmd in iptables_cleanup_commands(family) {
+            if cmd.iter().any(|arg| arg == "-D") {
+                continue;
+            }
+            let _ = Command::new(bin)
+                .args(&cmd)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        Ok(())
+    }
+
+    fn apply_nft(&mut self, script: &str) -> io::Result<()> {
+        let Some(bin) = self.backends.nft.as_deref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "nft binary unavailable",
+            ));
+        };
+        let mut child = Command::new(bin)
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(script.as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "{} -f - failed: {}",
+            bin.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+
+    fn cleanup_nft(&mut self) -> io::Result<()> {
+        let Some(bin) = self.backends.nft.as_deref() else {
+            return Ok(());
+        };
+        let _ = Command::new(bin)
+            .args(["delete", "table", "inet", NFT_TABLE_NAME])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct SubnetForwardState {
+    applied_grants: BTreeSet<ForwardingGrant>,
+    iptables_v4_applied: bool,
+    iptables_v6_applied: bool,
+    nft_applied: bool,
+    sysctls: SysctlForwarding,
+    dirty: bool,
+}
+
+fn apply_firewall_grants(
+    state: &mut SubnetForwardState,
+    executor: &mut dyn FirewallExecutor,
+    grants: &BTreeSet<ForwardingGrant>,
+) -> io::Result<()> {
+    let has_v4 = grants
+        .iter()
+        .any(|grant| FirewallFamily::from_net(grant.subnet) == FirewallFamily::V4);
+    let has_v6 = grants
+        .iter()
+        .any(|grant| FirewallFamily::from_net(grant.subnet) == FirewallFamily::V6);
+
+    if grants.is_empty() {
+        if state.iptables_v4_applied {
+            executor.cleanup_iptables(FirewallFamily::V4)?;
+            state.iptables_v4_applied = false;
+        }
+        if state.iptables_v6_applied {
+            executor.cleanup_iptables(FirewallFamily::V6)?;
+            state.iptables_v6_applied = false;
+        }
+        if state.nft_applied {
+            executor.cleanup_nft()?;
+            state.nft_applied = false;
+        }
+        state.applied_grants.clear();
+        state.dirty = false;
+        return Ok(());
+    }
+
+    let mut applied_any_v4 = !has_v4;
+    let mut applied_any_v6 = !has_v6;
+    let mut first_error: Option<io::Error> = None;
+
+    if has_v4 {
+        if executor.has_iptables(FirewallFamily::V4) {
+            match executor.apply_iptables(FirewallFamily::V4, grants) {
+                Ok(()) => {
+                    state.iptables_v4_applied = true;
+                    applied_any_v4 = true;
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+    } else if state.iptables_v4_applied {
+        let _ = executor.cleanup_iptables(FirewallFamily::V4);
+        state.iptables_v4_applied = false;
+    }
+
+    if has_v6 {
+        if executor.has_iptables(FirewallFamily::V6) {
+            match executor.apply_iptables(FirewallFamily::V6, grants) {
+                Ok(()) => {
+                    state.iptables_v6_applied = true;
+                    applied_any_v6 = true;
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+    } else if state.iptables_v6_applied {
+        let _ = executor.cleanup_iptables(FirewallFamily::V6);
+        state.iptables_v6_applied = false;
+    }
+
+    if executor.has_nft()
+        && let Some(script) = nft_apply_script(grants)
+    {
+        match executor.apply_nft(&script) {
+            Ok(()) => {
+                state.nft_applied = true;
+                if has_v4 {
+                    applied_any_v4 = true;
+                }
+                if has_v6 {
+                    applied_any_v6 = true;
+                }
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+
+    if applied_any_v4 && applied_any_v6 {
+        state.applied_grants = grants.clone();
+        state.dirty = false;
+        Ok(())
+    } else {
+        state.dirty = true;
+        Err(first_error.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "no iptables or nftables backend available for subnet forwarding",
+            )
+        }))
+    }
+}
+
+/// Coordinates policy rules, per-interface forwarding sysctls, and firewall exemptions
+/// for controller-advertised local-gateway subnets.
+#[derive(Clone)]
+pub(crate) struct SubnetForwardController {
+    policy_rules: Option<crate::per_app::PolicyRuleController>,
+    inner: Arc<Mutex<SubnetForwardState>>,
+}
+
+impl SubnetForwardController {
+    pub(crate) fn new(policy_rules: Option<crate::per_app::PolicyRuleController>) -> Self {
+        Self {
+            policy_rules,
+            inner: Arc::new(Mutex::new(SubnetForwardState::default())),
+        }
+    }
+
+    pub(crate) async fn resolve_and_reconcile(
+        &self,
+        tap_entries: &[(u32, String, BTreeSet<IpNet>)],
+        rt_table: ManagedTable,
+        tap_indices: &BTreeSet<u32>,
+    ) -> io::Result<BTreeSet<ForwardingGrant>> {
+        let has_requested = tap_entries
+            .iter()
+            .any(|(_, _, subnets)| !subnets.is_empty());
+        {
+            let state = self.inner.lock().await;
+            if !has_requested
+                && state.applied_grants.is_empty()
+                && !state.iptables_v4_applied
+                && !state.iptables_v6_applied
+                && !state.nft_applied
+                && !state.dirty
+            {
+                return Ok(BTreeSet::new());
+            }
+        }
+        let grants = if has_requested {
+            let routes = rusttier_linux::netlink::dump_routes().await?;
+            let link_names = collect_link_names(&routes);
+            let mut grants = BTreeSet::new();
+            for (_, tap_name, subnets) in tap_entries {
+                if !valid_iface_name(tap_name) {
+                    continue;
+                }
+                for &subnet in subnets {
+                    if let Some(target) = resolve_local_subnet_target(
+                        subnet,
+                        &routes,
+                        tap_indices,
+                        rt_table,
+                        &link_names,
+                    ) {
+                        grants.insert(ForwardingGrant {
+                            tap_iface: tap_name.clone(),
+                            local_iface: target.oif_name,
+                            subnet: subnet.trunc(),
+                            local_table: target.table,
+                        });
+                    }
+                }
+            }
+            grants
+        } else {
+            BTreeSet::new()
+        };
+
+        let mut executor = SystemFirewallExecutor {
+            backends: FirewallBackends::discover(),
+        };
+        let mut state = self.inner.lock().await;
+        if !state.dirty && state.applied_grants == grants {
+            return Ok(grants);
+        }
+        if let Some(policy_rules) = &self.policy_rules {
+            policy_rules.set_forwarding_grants(grants.clone()).await?;
+        }
+        state.sysctls.reconcile(&grants);
+        apply_firewall_grants(&mut state, &mut executor, &grants)?;
+        Ok(grants)
+    }
+
+    pub(crate) fn spawn_sync(
+        &self,
+        taps: crate::tap::TapStates,
+        mut rx: watch::Receiver<u64>,
+    ) -> JoinHandle<()> {
+        let controller = self.clone();
+        tokio::spawn(async move {
+            let mut poll = tokio::time::interval(Duration::from_secs(5));
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_error: Option<String> = None;
+            loop {
+                let _ = rx.borrow_and_update();
+                let entries = taps.local_gateway_entries();
+                let has_entries = entries.iter().any(|(_, _, subnets)| !subnets.is_empty());
+                let indices = taps.interface_indices();
+                match controller
+                    .resolve_and_reconcile(&entries, taps.route_table(), &indices)
+                    .await
+                {
+                    Ok(_) => last_error = None,
+                    Err(error) => {
+                        let message = error.to_string();
+                        if last_error.as_deref() != Some(message.as_str()) {
+                            eprintln!(
+                                "rusttier-one could not sync subnet forwarding rules: {message}"
+                            );
+                            last_error = Some(message);
+                        }
+                    }
+                }
+                tokio::select! {
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    _ = poll.tick(), if has_entries => {}
+                }
+            }
+        })
+    }
+
+    pub(crate) async fn remove(&self) {
+        let mut executor = SystemFirewallExecutor {
+            backends: FirewallBackends::discover(),
+        };
+        let mut state = self.inner.lock().await;
+        if state.iptables_v4_applied {
+            let _ = executor.cleanup_iptables(FirewallFamily::V4);
+            state.iptables_v4_applied = false;
+        }
+        if state.iptables_v6_applied {
+            let _ = executor.cleanup_iptables(FirewallFamily::V6);
+            state.iptables_v6_applied = false;
+        }
+        if state.nft_applied {
+            let _ = executor.cleanup_nft();
+            state.nft_applied = false;
+        }
+        state.sysctls.restore_all();
+        state.applied_grants.clear();
+        state.dirty = false;
+        drop(state);
+        if let Some(policy_rules) = &self.policy_rules {
+            let _ = policy_rules.set_forwarding_grants(BTreeSet::new()).await;
+        }
+    }
+}
+
+fn collect_link_names(routes: &[RouteMessage]) -> HashMap<u32, String> {
+    let mut names = HashMap::new();
+    for route in routes {
+        let Some(index) = route.attributes.iter().find_map(|attr| match attr {
+            RouteAttribute::Oif(index) => Some(*index),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if names.contains_key(&index) {
+            continue;
+        }
+        let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
+        // SAFETY: `buf` is a writable IFNAMSIZ buffer; `if_indextoname` NUL-terminates on non-null.
+        let ptr = unsafe { libc::if_indextoname(index, buf.as_mut_ptr()) };
+        if !ptr.is_null() {
+            // SAFETY: Non-null return guarantees a valid NUL-terminated interface name in `buf`.
+            if let Ok(name) = unsafe { CStr::from_ptr(ptr) }.to_str() {
+                names.insert(index, name.to_owned());
+            }
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netlink_packet_route::route::RouteScope;
+
+    fn make_route(
+        dst: &str,
+        prefix: u8,
+        oif: u32,
+        table: u32,
+        gateway: Option<&str>,
+        metric: u32,
+    ) -> RouteMessage {
+        let dst_ip: IpAddr = dst.parse().unwrap();
+        let mut msg = RouteMessage::default();
+        msg.header.address_family = match dst_ip {
+            IpAddr::V4(_) => AddressFamily::Inet,
+            IpAddr::V6(_) => AddressFamily::Inet6,
+        };
+        msg.header.kind = RouteType::Unicast;
+        msg.header.scope = RouteScope::Link;
+        msg.header.destination_prefix_length = prefix;
+        if table <= 255 {
+            msg.header.table = table as u8;
+        } else {
+            msg.attributes.push(RouteAttribute::Table(table));
+        }
+        msg.attributes
+            .push(RouteAttribute::Destination(dst_ip.into()));
+        msg.attributes.push(RouteAttribute::Oif(oif));
+        if let Some(gw) = gateway {
+            msg.attributes.push(RouteAttribute::Gateway(
+                gw.parse::<IpAddr>().unwrap().into(),
+            ));
+        }
+        if metric > 0 {
+            msg.attributes.push(RouteAttribute::Priority(metric));
+        }
+        msg
+    }
+
+    struct FakeFirewall {
+        iptables_v4: bool,
+        iptables_v6: bool,
+        nft: bool,
+        events: Vec<String>,
+        active_nft: Option<String>,
+    }
+
+    impl FirewallExecutor for FakeFirewall {
+        fn has_iptables(&self, family: FirewallFamily) -> bool {
+            match family {
+                FirewallFamily::V4 => self.iptables_v4,
+                FirewallFamily::V6 => self.iptables_v6,
+            }
+        }
+
+        fn has_nft(&self) -> bool {
+            self.nft
+        }
+
+        fn apply_iptables(
+            &mut self,
+            family: FirewallFamily,
+            grants: &BTreeSet<ForwardingGrant>,
+        ) -> io::Result<()> {
+            self.events
+                .push(format!("apply-ipt-{family:?}:{}", grants.len()));
+            Ok(())
+        }
+
+        fn cleanup_iptables(&mut self, family: FirewallFamily) -> io::Result<()> {
+            self.events.push(format!("cleanup-ipt-{family:?}"));
+            Ok(())
+        }
+
+        fn apply_nft(&mut self, script: &str) -> io::Result<()> {
+            self.events.push("apply-nft".into());
+            self.active_nft = Some(script.to_owned());
+            Ok(())
+        }
+
+        fn cleanup_nft(&mut self) -> io::Result<()> {
+            self.events.push("cleanup-nft".into());
+            self.active_nft = None;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn resolves_specific_local_route_and_ignores_default_tap_and_rt_table() {
+        let rt_table = ManagedTable::custom(250).unwrap();
+        let tap_indices = BTreeSet::from([5]);
+        let links = HashMap::from([
+            (1, "lo".into()),
+            (2, "wlan0".into()),
+            (5, "zt0".into()),
+            (7, "lxcbr0".into()),
+            (8, "lxcbr1".into()),
+        ]);
+        let routes = vec![
+            make_route("0.0.0.0", 0, 2, 254, Some("192.168.1.1"), 100),
+            make_route("10.10.4.0", 24, 5, 250, None, 0),
+            make_route("10.10.4.0", 24, 1, 254, None, 0),
+            make_route("10.10.0.0", 16, 8, 254, None, 10),
+            make_route("10.10.4.0", 24, 7, 1008, None, 50),
+        ];
+
+        let target = resolve_local_subnet_target(
+            "10.10.4.0/24".parse().unwrap(),
+            &routes,
+            &tap_indices,
+            rt_table,
+            &links,
+        )
+        .unwrap();
+        assert_eq!(target.oif_name, "lxcbr0");
+        assert_eq!(target.table, 1008);
+
+        // Unmatched subnet never falls back to the Wi-Fi default route.
+        assert!(
+            resolve_local_subnet_target(
+                "10.99.0.0/24".parse().unwrap(),
+                &routes,
+                &tap_indices,
+                rt_table,
+                &links,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn generates_scoped_iptables_and_nft_rules_without_nat_or_global_accept() {
+        let grant_v4 = ForwardingGrant {
+            tap_iface: "zt0".into(),
+            local_iface: "lxcbr0".into(),
+            subnet: "10.10.4.0/24".parse().unwrap(),
+            local_table: 1008,
+        };
+        let grants = BTreeSet::from([grant_v4.clone()]);
+        let ipt = iptables_apply_commands(&grants, FirewallFamily::V4);
+        assert!(ipt.iter().any(|cmd| {
+            cmd == &vec![
+                "-w",
+                "5",
+                "-A",
+                IPTABLES_FILTER_CHAIN,
+                "-i",
+                "zt0",
+                "-o",
+                "lxcbr0",
+                "-d",
+                "10.10.4.0/24",
+                "-j",
+                "ACCEPT",
+            ]
+        }));
+        assert!(ipt.iter().any(|cmd| {
+            cmd == &vec![
+                "-w",
+                "5",
+                "-A",
+                IPTABLES_FILTER_CHAIN,
+                "-i",
+                "lxcbr0",
+                "-o",
+                "zt0",
+                "-s",
+                "10.10.4.0/24",
+                "-j",
+                "ACCEPT",
+            ]
+        }));
+        assert!(ipt.iter().any(|cmd| {
+            cmd == &vec![
+                "-w",
+                "5",
+                "-t",
+                "nat",
+                "-A",
+                IPTABLES_NAT_CHAIN,
+                "-o",
+                "zt0",
+                "-s",
+                "10.10.4.0/24",
+                "-j",
+                "ACCEPT",
+            ]
+        }));
+        assert!(
+            !ipt.iter()
+                .any(|cmd| cmd.iter().any(|arg| arg == "MASQUERADE"))
+        );
+
+        let nft_v4 = nft_apply_script(&grants).unwrap();
+        assert!(nft_v4.contains("iifname \"zt0\" oifname \"lxcbr0\" ip daddr 10.10.4.0/24 accept"));
+        assert!(nft_v4.contains("oifname \"zt0\" ip saddr 10.10.4.0/24 snat ip to ip saddr"));
+        assert!(!nft_v4.contains("ip6"));
+        assert!(!nft_v4.contains("masquerade"));
+
+        let grant_v6 = ForwardingGrant {
+            tap_iface: "zt0".into(),
+            local_iface: "lxcbr0".into(),
+            subnet: "fd10:4::/64".parse().unwrap(),
+            local_table: 1008,
+        };
+        let nft_dual = nft_apply_script(&BTreeSet::from([grant_v4, grant_v6])).unwrap();
+        assert!(nft_dual.contains("ip6 daddr fd10:4::/64 accept"));
+        assert!(nft_dual.contains("snat ip6 to ip6 saddr"));
+    }
+
+    #[test]
+    fn firewall_controller_reapplies_switches_interfaces_and_cleans_up() {
+        let mut state = SubnetForwardState::default();
+        let mut fw = FakeFirewall {
+            iptables_v4: true,
+            iptables_v6: false,
+            nft: true,
+            events: Vec::new(),
+            active_nft: None,
+        };
+        let g1 = ForwardingGrant {
+            tap_iface: "zt0".into(),
+            local_iface: "lxcbr0".into(),
+            subnet: "10.10.4.0/24".parse().unwrap(),
+            local_table: 1008,
+        };
+        let g2 = ForwardingGrant {
+            local_iface: "lxcbr1".into(),
+            ..g1.clone()
+        };
+
+        apply_firewall_grants(&mut state, &mut fw, &BTreeSet::from([g1])).unwrap();
+        assert!(state.iptables_v4_applied && state.nft_applied);
+        assert!(fw.active_nft.as_deref().unwrap().contains("lxcbr0"));
+
+        apply_firewall_grants(&mut state, &mut fw, &BTreeSet::from([g2])).unwrap();
+        let script = fw.active_nft.as_deref().unwrap();
+        assert!(script.contains("lxcbr1"));
+        assert!(!script.contains("lxcbr0"));
+
+        apply_firewall_grants(&mut state, &mut fw, &BTreeSet::new()).unwrap();
+        assert!(!state.iptables_v4_applied && !state.nft_applied);
+        assert!(fw.active_nft.is_none());
+        assert!(fw.events.contains(&"cleanup-ipt-V4".into()));
+        assert!(fw.events.contains(&"cleanup-nft".into()));
+    }
+}
