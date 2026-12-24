@@ -8,6 +8,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 enum class StatusTone { Neutral, Positive, Warning, Negative, Planet, Moon }
@@ -38,6 +39,28 @@ fun StatusBadge(
             text = label,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
             style = MaterialTheme.typography.labelSmall,
+        )
+    }
+}
+
+@Composable
+fun PeerNameBadge(
+    name: String,
+    modifier: Modifier = Modifier,
+) {
+    val extended = RustTierTheme.colors
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(6.dp),
+        color = extended.peerNameChipContainer,
+        contentColor = extended.onPeerNameChipContainer,
+    ) {
+        Text(
+            text = name,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

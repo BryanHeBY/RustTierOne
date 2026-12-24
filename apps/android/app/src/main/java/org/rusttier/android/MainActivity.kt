@@ -467,17 +467,22 @@ private fun Peers(
                     verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             peer.name?.let { name ->
-                                Text(name, Modifier.weight(1f, fill = false),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                org.rusttier.android.ui.PeerNameBadge(
+                                    name = name,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
                             }
-                            Text(peer.id, fontFamily = FontFamily.Monospace,
-                                style = if (peer.name == null) MaterialTheme.typography.titleSmall
-                                    else MaterialTheme.typography.labelSmall,
-                                color = if (peer.name == null) colors.onSurface else colors.onSurfaceVariant)
+                            Text(
+                                text = peer.id,
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                         StatusBadge(peer.role, roleTone)
                     }

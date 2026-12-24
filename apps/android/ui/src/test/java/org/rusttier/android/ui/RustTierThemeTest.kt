@@ -35,10 +35,22 @@ class RustTierThemeTest {
         assertNotEquals(light.moonDetailContainer, dark.moonDetailContainer)
         assertNotEquals(light.moonAccent, dark.moonAccent)
         assertNotEquals(light.peerIpChipContainer, dark.peerIpChipContainer)
+        assertEquals(Color(0xFFDDEBFA), light.peerNameChipContainer)
+        assertEquals(Color(0xFF173751), light.onPeerNameChipContainer)
+        assertEquals(Color(0xFF294359), dark.peerNameChipContainer)
+        assertEquals(Color(0xFFD8E9FF), dark.onPeerNameChipContainer)
+        assertNotEquals(light.peerNameChipContainer, dark.peerNameChipContainer)
+        assertNotEquals(light.onPeerNameChipContainer, dark.onPeerNameChipContainer)
 
         val customAccent = Color(0xFF00AAFF)
-        val overridden = light.copy(moonAccent = customAccent)
+        val overridden = light.copy(
+            moonAccent = customAccent,
+            peerNameChipContainer = customAccent,
+            onPeerNameChipContainer = Color.Black,
+        )
         assertEquals(customAccent, overridden.moonAccent)
+        assertEquals(customAccent, overridden.peerNameChipContainer)
+        assertEquals(Color.Black, overridden.onPeerNameChipContainer)
         assertEquals(light.peerIpChipContainer, overridden.peerIpChipContainer)
     }
 }

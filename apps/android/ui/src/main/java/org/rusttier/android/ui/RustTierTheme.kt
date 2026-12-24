@@ -30,6 +30,8 @@ data class RustTierExtendedColors(
     val moonDetailContainer: Color,
     val moonAccent: Color,
     val peerIpChipContainer: Color,
+    val peerNameChipContainer: Color,
+    val onPeerNameChipContainer: Color,
 )
 
 object RustTierThemeDefaults {
@@ -63,6 +65,8 @@ object RustTierThemeDefaults {
         moonDetailContainer = Color(0xFFF0E7F7),
         moonAccent = Color(0xFF1B5D9B),
         peerIpChipContainer = Color(0xFFC9DDF1),
+        peerNameChipContainer = Color(0xFFDDEBFA),
+        onPeerNameChipContainer = Color(0xFF173751),
     )
 
     fun darkExtendedColors(): RustTierExtendedColors = RustTierExtendedColors(
@@ -77,6 +81,8 @@ object RustTierThemeDefaults {
         moonDetailContainer = Color(0xFF332641),
         moonAccent = Color(0xFF8AC8FF),
         peerIpChipContainer = Color(0xFF233A50),
+        peerNameChipContainer = Color(0xFF294359),
+        onPeerNameChipContainer = Color(0xFFD8E9FF),
     )
 
     fun extendedColors(darkTheme: Boolean): RustTierExtendedColors =
