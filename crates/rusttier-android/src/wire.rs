@@ -3,7 +3,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rusttier::{
     AddressScope, IncomingPacket, NodeId, OutgoingPacket, WireTransport, address_scope, receive_udp,
@@ -12,9 +12,15 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
+enum BindingSocket {
+    Unbound(std::net::UdpSocket),
+    Bound(Arc<UdpSocket>),
+    Failed,
+}
+
 pub(super) struct Binding {
     id: i64,
-    socket: UdpSocket,
+    socket: Mutex<BindingSocket>,
     endpoints: Vec<SocketAddr>,
 }
 
@@ -29,8 +35,9 @@ impl Binding {
         let addresses = protect(socket.as_raw_fd())?;
         socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0).into())?;
         socket.set_nonblocking(true)?;
-        let socket = UdpSocket::from_std(socket.into())?;
-        let port = socket.local_addr()?.port();
+        // Keep the socket unbound to any Tokio reactor until rusttier-node's runtime polls it.
+        let std_socket: std::net::UdpSocket = socket.into();
+        let port = std_socket.local_addr()?.port();
         let mut endpoints: Vec<_> = addresses
             .into_iter()
             .filter(|address| {
@@ -48,9 +55,27 @@ impl Binding {
         endpoints.dedup();
         Ok(Arc::new(Self {
             id,
-            socket,
+            socket: Mutex::new(BindingSocket::Unbound(std_socket)),
             endpoints,
         }))
+    }
+
+    fn async_socket(&self) -> io::Result<Arc<UdpSocket>> {
+        let mut state = self.socket.lock().unwrap();
+        match &*state {
+            BindingSocket::Bound(socket) => Ok(socket.clone()),
+            BindingSocket::Unbound(_) => {
+                let BindingSocket::Unbound(std_socket) =
+                    std::mem::replace(&mut *state, BindingSocket::Failed)
+                else {
+                    unreachable!();
+                };
+                let socket = Arc::new(UdpSocket::from_std(std_socket)?);
+                *state = BindingSocket::Bound(socket.clone());
+                Ok(socket)
+            }
+            BindingSocket::Failed => Err(io::ErrorKind::BrokenPipe.into()),
+        }
     }
 
     pub(super) fn id(&self) -> i64 {
@@ -69,12 +94,13 @@ impl WireTransport for Underlay {
         let mut bindings = self.0.clone();
         loop {
             let binding = bindings.borrow_and_update().clone();
+            let socket = binding.async_socket()?;
             tokio::select! {
                 biased;
                 changed = bindings.changed() => {
                     changed.map_err(|_| io::ErrorKind::BrokenPipe)?;
                 }
-                result = receive_udp(&binding.socket, buffer) => {
+                result = receive_udp(&socket, buffer) => {
                     let (length, remote) = result?;
                     let remote = match remote {
                         SocketAddr::V6(address) => address.ip().to_ipv4_mapped()
@@ -99,7 +125,8 @@ impl WireTransport for Underlay {
         if let IpAddr::V4(address) = packet.remote.ip() {
             packet.remote = SocketAddr::new(address.to_ipv6_mapped().into(), packet.remote.port());
         }
-        packet.send_udp(&binding.socket).await
+        let socket = binding.async_socket()?;
+        packet.send_udp(&socket).await
     }
 
     async fn send_direct(&self, packet: OutgoingPacket) -> io::Result<()> {

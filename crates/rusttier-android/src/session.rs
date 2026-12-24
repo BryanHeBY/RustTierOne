@@ -37,7 +37,7 @@ impl Policy {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct TunnelPlan {
     ip: ManagedIpPlan,
     dns: Option<rusttier::ManagedDns>,
@@ -88,7 +88,7 @@ impl TunnelPlan {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct SharedTunnel(BTreeMap<u64, TunnelPlan>);
 
 impl SharedTunnel {
@@ -485,170 +485,261 @@ async fn apply_addresses(
 }
 
 async fn tunnel(
-    host: &Host,
+    host: &Arc<Host>,
     node: &NodeHandle,
     mut profiles: watch::Receiver<String>,
     mut peers: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error>> {
+    #[derive(Clone)]
+    struct StatusContext {
+        selection_generation: i64,
+        configs: BTreeMap<u64, Option<NetworkConfig>>,
+        installed: Option<SharedTunnel>,
+        conflicts: BTreeSet<u64>,
+        interface_error: Option<String>,
+        include_peers: bool,
+        refresh_generation: u64,
+    }
+    struct StatusTask(tokio::task::JoinHandle<io::Result<()>>);
+    impl Drop for StatusTask {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
     let mut overlays = BTreeMap::<u64, Overlay>::new();
     let mut policies = BTreeMap::new();
     let (packet_tx, mut packets) = mpsc::channel(64);
     let (change_tx, mut changes) = mpsc::channel(1);
     let mut device: Option<(AsyncDevice, SharedTunnel)> = None;
     let mut pending_rx: Option<(u64, rusttier::ReceivedIpPacket)> = None;
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pending_tx: Option<(u64, Vec<u8>, Option<IpAddr>)> = None;
     let mut buffer = vec![0; u16::MAX as usize];
-    let mut previous = Value::Null;
-    let mut refresh_peer_ips = true;
-    loop {
-        let (selection_generation, desired) = selections(&profiles.borrow_and_update())?;
-        if policies != desired {
-            reconcile(node, &mut overlays, &desired, &packet_tx, &change_tx).await?;
-            policies = desired;
-        }
-        let configs: BTreeMap<_, _> = overlays
-            .iter_mut()
-            .map(|(&id, overlay)| (id, overlay.config.borrow_and_update().clone()))
-            .collect();
-        let (plan, conflicts) = SharedTunnel::select(
-            configs
-                .iter()
-                .filter_map(|(&id, config)| Some((id, config.as_ref()?, policies[&id]))),
-        );
-        let desired = (!plan.0.is_empty()).then_some(plan);
-        let mut interface_error = None;
-        if device.as_ref().map(|(_, plan)| plan) != desired.as_ref() {
-            if let Some((_, installed)) = &device
-                && !desired
-                    .as_ref()
-                    .is_some_and(|next| installed.remains_authorized_by(next))
-            {
-                device = None;
-                pending_rx = None;
-                apply_addresses(&overlays, None).await?;
-            }
-            if let Some(plan) = desired {
-                match host.establish(&plan.json().to_string()) {
-                    Ok(fd) => {
-                        // Android already switched away from the previous TUN.
-                        device = None;
-                        pending_rx = None;
-                        // SAFETY: VpnService detached and transferred this nonblocking descriptor.
-                        let tun = unsafe { AsyncDevice::from_fd(fd) };
-                        if profiles.has_changed()? || configs_changed(&overlays) {
-                            apply_addresses(&overlays, None).await?;
-                            continue;
-                        }
-                        match tun {
-                            Ok(tun) => {
-                                apply_addresses(&overlays, Some(&plan)).await?;
-                                device = Some((tun, plan));
-                            }
-                            Err(error) => {
-                                apply_addresses(&overlays, None).await?;
-                                interface_error = Some(error.to_string());
-                            }
-                        }
-                    }
-                    Err(error) => interface_error = Some(error.to_string()),
-                }
-            }
-        }
-        let include_peers = *peers.borrow_and_update();
-        let refresh_addresses = include_peers && std::mem::take(&mut refresh_peer_ips);
-        let mut status = session_view(
-            node,
-            &configs,
-            device.as_ref().map(|(_, plan)| plan),
-            &conflicts,
-            interface_error.as_deref(),
-            include_peers,
-            refresh_addresses,
-        )
-        .await?;
-        // The same set of IDs can be selected again. Echo the exact request
-        // that produced this view even if the policies and installed TUN match.
-        status["selectionGeneration"] = json!(selection_generation);
-        if status != previous {
-            host.publish(&status.to_string())?;
-            previous = status;
-        }
+    let mut refresh_generation = 1u64;
+    let mut status_tx: Option<watch::Sender<StatusContext>> = None;
+    let mut status_task: Option<StatusTask> = None;
+    let result = async {
         loop {
-            tokio::select! {
-                changed = profiles.changed() => { changed?; break; }
-                _ = changes.recv() => break,
-                changed = peers.changed() => {
-                    if changed.is_err() { return Ok(()); }
-                    refresh_peer_ips = true;
-                    break;
-                }
-                _ = tick.tick() => break,
-                received = async {
-                    match device.as_ref() {
-                        Some((tun, _)) => tun.recv(&mut buffer).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    if profiles.has_changed()? || configs_changed(&overlays) { break; }
-                    let (_, plan) = device.as_ref().expect("read requires an installed TUN");
-                    let packet = &buffer[..received?];
-                    if let Some((id, gateway)) = plan.route(packet) {
-                        match overlays[&id].sender.enqueue(packet.to_vec(), gateway) {
-                            Ok(()) => {}
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                }
-                Some((id, packet)) = packets.recv(), if pending_rx.is_none() => {
-                    if profiles.has_changed()? || configs_changed(&overlays) { break; }
-                    if let Some((tun, plan)) = &device
-                        && packet.is_deliverable()
-                        && packet_endpoints(packet.packet())
-                            .is_some_and(|(_, destination)| plan.accepts_local_address(id, destination))
-                    {
-                        match tun.try_send(packet.packet()) {
-                            Ok(size) if size == packet.packet().len() => {}
-                            Ok(_) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
-                            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
-                                pending_rx = Some((id, packet));
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                }
-                write = async {
-                    let (tun, plan) = device.as_ref().expect("pending write requires TUN");
-                    let (id, packet) = pending_rx.as_ref().expect("pending write present");
-                    let valid = packet.is_deliverable()
-                        && packet_endpoints(packet.packet())
-                            .is_some_and(|(_, destination)| plan.accepts_local_address(*id, destination));
-                    if !valid {
-                        return Ok::<(), io::Error>(());
-                    }
-                    loop {
-                        tokio::select! {
-                            () = packet.invalidated() => return Ok(()),
-                            ready = tun.writable() => ready?,
-                        }
-                        if !packet.is_deliverable() {
-                            return Ok(());
-                        }
-                        match tun.try_send(packet.packet()) {
-                            Ok(size) if size == packet.packet().len() => return Ok(()),
-                            Ok(_) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-                            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => continue,
-                            Err(error) => return Err(error),
-                        }
-                    }
-                }, if pending_rx.is_some() && device.is_some() => {
-                    write?;
+            let (selection_generation, desired) = selections(&profiles.borrow_and_update())?;
+            if policies != desired {
+                pending_tx = None;
+                reconcile(node, &mut overlays, &desired, &packet_tx, &change_tx).await?;
+                policies = desired;
+            }
+            let configs: BTreeMap<_, _> = overlays
+                .iter_mut()
+                .map(|(&id, overlay)| (id, overlay.config.borrow_and_update().clone()))
+                .collect();
+            let (plan, conflicts) = SharedTunnel::select(
+                configs
+                    .iter()
+                    .filter_map(|(&id, config)| Some((id, config.as_ref()?, policies[&id]))),
+            );
+            let desired = (!plan.0.is_empty()).then_some(plan);
+            let mut interface_error = None;
+            if device.as_ref().map(|(_, plan)| plan) != desired.as_ref() {
+                if let Some((_, installed)) = &device
+                    && !desired
+                        .as_ref()
+                        .is_some_and(|next| installed.remains_authorized_by(next))
+                {
+                    device = None;
                     pending_rx = None;
+                    pending_tx = None;
+                    apply_addresses(&overlays, None).await?;
+                }
+                if let Some(plan) = desired {
+                    match host.establish(&plan.json().to_string()) {
+                        Ok(fd) => {
+                            // Android already switched away from the previous TUN.
+                            device = None;
+                            pending_rx = None;
+                            pending_tx = None;
+                            // SAFETY: VpnService detached and transferred this nonblocking descriptor.
+                            let tun = unsafe { AsyncDevice::from_fd(fd) };
+                            if profiles.has_changed()? || configs_changed(&overlays) {
+                                apply_addresses(&overlays, None).await?;
+                                continue;
+                            }
+                            match tun {
+                                Ok(tun) => {
+                                    apply_addresses(&overlays, Some(&plan)).await?;
+                                    device = Some((tun, plan));
+                                }
+                                Err(error) => {
+                                    apply_addresses(&overlays, None).await?;
+                                    interface_error = Some(error.to_string());
+                                }
+                            }
+                        }
+                        Err(error) => interface_error = Some(error.to_string()),
+                    }
+                }
+            }
+            let include_peers = *peers.borrow_and_update();
+            let ctx = StatusContext {
+                selection_generation,
+                configs,
+                installed: device.as_ref().map(|(_, plan)| plan.clone()),
+                conflicts,
+                interface_error,
+                include_peers,
+                refresh_generation,
+            };
+            if let Some(tx) = &status_tx {
+                let _ = tx.send(ctx);
+            } else {
+                let (tx, mut rx) = watch::channel(ctx);
+                let status_host = host.clone();
+                let status_node = node.clone();
+                status_task = Some(StatusTask(tokio::spawn(async move {
+                    let mut previous = Value::Null;
+                    let mut last_refresh = 0u64;
+                    let mut tick = tokio::time::interval_at(
+                        tokio::time::Instant::now() + Duration::from_secs(2),
+                        Duration::from_secs(2),
+                    );
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        let ctx = rx.borrow_and_update().clone();
+                        let refresh_addresses =
+                            ctx.include_peers && ctx.refresh_generation != last_refresh;
+                        if refresh_addresses {
+                            last_refresh = ctx.refresh_generation;
+                        }
+                        let mut status = session_view(
+                            &status_node,
+                            &ctx.configs,
+                            ctx.installed.as_ref(),
+                            &ctx.conflicts,
+                            ctx.interface_error.as_deref(),
+                            ctx.include_peers,
+                            refresh_addresses,
+                        )
+                        .await
+                        .map_err(|error| io::Error::other(error.to_string()))?;
+                        // The same set of IDs can be selected again. Echo the exact request
+                        // that produced this view even if the policies and installed TUN match.
+                        status["selectionGeneration"] = json!(ctx.selection_generation);
+                        if status != previous {
+                            let encoded = status.to_string();
+                            let publish_host = status_host.clone();
+                            tokio::task::spawn_blocking(move || publish_host.publish(&encoded))
+                                .await
+                                .map_err(io::Error::other)??;
+                            previous = status;
+                        }
+                        tokio::select! {
+                            changed = rx.changed() => {
+                                if changed.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            _ = tick.tick() => {}
+                        }
+                    }
+                })));
+                status_tx = Some(tx);
+            }
+            loop {
+                tokio::select! {
+                    changed = profiles.changed() => { changed?; break; }
+                    _ = changes.recv() => break,
+                    changed = peers.changed() => {
+                        if changed.is_err() { return Ok(()); }
+                        refresh_generation = refresh_generation.wrapping_add(1);
+                        break;
+                    }
+                    received = async {
+                        match device.as_ref() {
+                            Some((tun, _)) => tun.recv(&mut buffer).await,
+                            None => std::future::pending().await,
+                        }
+                    }, if pending_tx.is_none() => {
+                        if profiles.has_changed()? || configs_changed(&overlays) {
+                            pending_tx = None;
+                            break;
+                        }
+                        let (_, plan) = device.as_ref().expect("read requires an installed TUN");
+                        let packet = &buffer[..received?];
+                        if let Some((id, gateway)) = plan.route(packet) {
+                            match overlays[&id].sender.enqueue(packet.to_vec(), gateway) {
+                                Ok(()) => {}
+                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                    pending_tx = Some((id, packet.to_vec(), gateway));
+                                }
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                    }
+                    permit = async {
+                        let (id, _, _) = pending_tx.as_ref().expect("pending tx present");
+                        overlays[id].sender.reserve_enqueue().await
+                    }, if pending_tx.is_some() => {
+                        if profiles.has_changed()? || configs_changed(&overlays) {
+                            pending_tx = None;
+                            break;
+                        }
+                        let permit = permit?;
+                        let (_, packet, gateway) = pending_tx.take().expect("pending tx present");
+                        permit.send(packet, gateway);
+                    }
+                    Some((id, packet)) = packets.recv(), if pending_rx.is_none() => {
+                        if profiles.has_changed()? || configs_changed(&overlays) { break; }
+                        if let Some((tun, plan)) = &device
+                            && packet.is_deliverable()
+                            && packet_endpoints(packet.packet())
+                                .is_some_and(|(_, destination)| plan.accepts_local_address(id, destination))
+                        {
+                            match tun.try_send(packet.packet()) {
+                                Ok(size) if size == packet.packet().len() => {}
+                                Ok(_) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                                    pending_rx = Some((id, packet));
+                                }
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                    }
+                    write = async {
+                        let (tun, plan) = device.as_ref().expect("pending write requires TUN");
+                        let (id, packet) = pending_rx.as_ref().expect("pending write present");
+                        let valid = packet.is_deliverable()
+                            && packet_endpoints(packet.packet())
+                                .is_some_and(|(_, destination)| plan.accepts_local_address(*id, destination));
+                        if !valid {
+                            return Ok::<(), io::Error>(());
+                        }
+                        loop {
+                            tokio::select! {
+                                () = packet.invalidated() => return Ok(()),
+                                ready = tun.writable() => ready?,
+                            }
+                            if !packet.is_deliverable() {
+                                return Ok(());
+                            }
+                            match tun.try_send(packet.packet()) {
+                                Ok(size) if size == packet.packet().len() => return Ok(()),
+                                Ok(_) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => continue,
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }, if pending_rx.is_some() && device.is_some() => {
+                        write?;
+                        pending_rx = None;
+                    }
                 }
             }
         }
     }
+    .await;
+    drop(status_tx);
+    if let Some(mut task) = status_task {
+        task.0.abort();
+        let _ = (&mut task.0).await;
+    }
+    result
 }
 
 fn configs_changed(overlays: &BTreeMap<u64, Overlay>) -> bool {

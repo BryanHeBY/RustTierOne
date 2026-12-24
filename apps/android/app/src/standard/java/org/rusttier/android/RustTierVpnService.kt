@@ -27,6 +27,7 @@ class RustTierVpnService : VpnService() {
     private val worker = Executors.newSingleThreadExecutor()
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val available = LinkedHashMap<Network, Int>()
+    private val linkFingerprints = HashMap<Network, LinkPropertiesFingerprint>()
     private var observerRegistered = false
     private var pending: SelectionRequest? = null
     private var lastStartId = 0
@@ -75,7 +76,12 @@ class RustTierVpnService : VpnService() {
 
         override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) {
             main.post {
-                if (!destroyed && (underlying == network || underlays.firstOrNull() == network)) {
+                val next = properties.toFingerprint()
+                val previous = linkFingerprints.put(network, next)
+                if (!destroyed &&
+                    (underlying == network || underlays.firstOrNull() == network) &&
+                    shouldRefreshForLinkProperties(previous, next)
+                ) {
                     running?.let { NativeVpn.refresh(it.id) }
                 }
             }
@@ -84,6 +90,7 @@ class RustTierVpnService : VpnService() {
         override fun onLost(network: Network) {
             main.post {
                 available.remove(network)
+                linkFingerprints.remove(network)
                 if (!destroyed) selectUnderlay()
             }
         }
@@ -148,6 +155,7 @@ class RustTierVpnService : VpnService() {
             }
         }
         running = null
+        linkFingerprints.clear()
         peerSession = null
         PeerSpeedTests.clear()
         PeerSpeedCapabilities.reset()
@@ -179,6 +187,9 @@ class RustTierVpnService : VpnService() {
             // The same Network object may be reused after stopping a session.
             val session = running
             if (!destroyed && session?.host === owner && !session.stopping && underlying == network) {
+                network?.let(connectivity::getLinkProperties)?.let { properties ->
+                    linkFingerprints[network] = properties.toFingerprint()
+                }
                 setUnderlyingNetworks(network?.let { arrayOf(it) })
             }
         }
@@ -283,6 +294,7 @@ class RustTierVpnService : VpnService() {
         current.host.revoke()
         underlying = null
         running = null
+        linkFingerprints.clear()
         peerSession = null
         PeerSpeedTests.clear()
         PeerSpeedCapabilities.reset()
