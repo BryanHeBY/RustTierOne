@@ -3,6 +3,8 @@
 use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "peer-network-ips")]
+use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -13,7 +15,7 @@ use serde_json::{Value, json};
 use super::{ApiError, Control, Result, hex_id, node_error};
 
 pub(super) fn routes() -> Router<Control> {
-    Router::new()
+    let routes = Router::new()
         .route("/peer", get(peers))
         .route("/peer/{id}", get(peer))
         .route("/bond/show/{id}", get(bond_show))
@@ -21,7 +23,42 @@ pub(super) fn routes() -> Router<Control> {
         .route(
             "/bond/setmtu/{mtu}/{interface}/{address}",
             post(bond_set_mtu).put(bond_set_mtu),
-        )
+        );
+    #[cfg(feature = "peer-network-ips")]
+    let routes = routes.route(
+        "/peer/{id}/network-ips",
+        post(request_network_ips).layer(DefaultBodyLimit::max(4096)),
+    );
+    routes
+}
+
+#[cfg(feature = "peer-network-ips")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PeerNetworkIpRequest {
+    network_id: String,
+}
+
+#[cfg(feature = "peer-network-ips")]
+async fn request_network_ips(
+    State(control): State<Control>,
+    Path(id): Path<String>,
+    Json(request): Json<PeerNetworkIpRequest>,
+) -> Result {
+    let peer_id = hex_id(&id, 10)?;
+    if peer_id == 0 {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
+    let network_id = hex_id(&request.network_id, 16)
+        .ok()
+        .filter(|&id| id != 0)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let requested = control
+        .node
+        .request_peer_network_credentials(peer_id, network_id)
+        .await
+        .map_err(node_error)?;
+    Ok(Json(json!({ "requested": requested })))
 }
 
 #[derive(serde::Deserialize)]
@@ -32,6 +69,9 @@ struct PeerQuery {
     #[cfg(feature = "peer-network-ips")]
     #[serde(default)]
     ips: bool,
+    #[cfg(feature = "peer-speed-test")]
+    #[serde(default, rename = "speedTestNetworks")]
+    speed_test_networks: bool,
 }
 
 async fn peers(State(control): State<Control>, Query(query): Query<PeerQuery>) -> Result {
@@ -57,7 +97,11 @@ async fn peer_views(
     control: &Control,
     peers: Vec<PeerInfo>,
     #[cfg_attr(
-        not(any(feature = "peer-display-names", feature = "peer-network-ips")),
+        not(any(
+            feature = "peer-display-names",
+            feature = "peer-network-ips",
+            feature = "peer-speed-test"
+        )),
         allow(unused_variables)
     )]
     query: PeerQuery,
@@ -83,14 +127,54 @@ async fn peer_views(
     } else {
         Default::default()
     };
+    #[cfg(feature = "peer-speed-test")]
+    let speed_networks = {
+        #[cfg(feature = "peer-network-ips")]
+        let needed = query.speed_test_networks || query.ips;
+        #[cfg(not(feature = "peer-network-ips"))]
+        let needed = query.speed_test_networks;
+        if needed && !peers.is_empty() {
+            control
+                .node
+                .peer_speed_test_networks(peers.iter().map(|peer| peer.id.as_u64()).collect())
+                .await
+                .map_err(node_error)?
+        } else {
+            Default::default()
+        }
+    };
+    #[cfg(all(feature = "peer-network-ips", feature = "peer-speed-test"))]
+    if query.ips {
+        let missing = speed_networks.iter().filter_map(|(&peer, networks)| {
+            let known = addresses.get(&peer);
+            let network = networks.iter().find(|&&network| {
+                !known.is_some_and(|ips| ips.iter().any(|entry| entry.network_id == network))
+            })?;
+            Some((peer, *network))
+        });
+        for (peer, network) in missing.take(8) {
+            let _ = control
+                .node
+                .request_peer_network_credentials(peer, network)
+                .await;
+        }
+    }
 
     Ok(peers
         .into_iter()
         .map(|peer| {
-            #[cfg(any(feature = "peer-display-names", feature = "peer-network-ips"))]
+            #[cfg(any(
+                feature = "peer-display-names",
+                feature = "peer-network-ips",
+                feature = "peer-speed-test"
+            ))]
             let id = peer.id.as_u64();
             #[cfg_attr(
-                not(any(feature = "peer-display-names", feature = "peer-network-ips")),
+                not(any(
+                    feature = "peer-display-names",
+                    feature = "peer-network-ips",
+                    feature = "peer-speed-test"
+                )),
                 allow(unused_mut)
             )]
             let mut value = peer_json(peer, tunneled);
@@ -107,6 +191,17 @@ async fn peer_views(
                 value["networkIps"] = json!(addresses.get(&id).into_iter().flatten().map(|entry| {
                 json!({"networkId": format!("{:016x}", entry.network_id), "address": entry.address})
             }).collect::<Vec<_>>());
+            }
+            #[cfg(feature = "peer-speed-test")]
+            if query.speed_test_networks {
+                value["speedTestNetworks"] = json!(
+                    speed_networks
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .map(|network| format!("{network:016x}"))
+                        .collect::<Vec<_>>()
+                );
             }
             value
         })

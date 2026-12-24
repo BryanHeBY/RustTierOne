@@ -101,6 +101,90 @@ async fn control_authenticates_and_manages_native_membership() {
         call(&app, "GET", "/peer?names=true&ips=true", "").await.0,
         StatusCode::OK
     );
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            "/peer?names=true&ips=true&speedTestNetworks=true",
+            ""
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    {
+        let path = "/peer/123456789a/network-ips";
+        if cfg!(feature = "peer-network-ips") {
+            let unauthed = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"networkId":"123456789a000001"}"#))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(unauthed).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                call(&app, "POST", path, "{").await.0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                call(
+                    &app,
+                    "POST",
+                    path,
+                    r#"{"networkId":"123456789a000001","extra":true}"#
+                )
+                .await
+                .0,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            assert_eq!(
+                call(&app, "POST", path, r#"{"networkId":"bad"}"#).await.0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                call(&app, "POST", path, r#"{"networkId":"0000000000000000"}"#)
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                call(
+                    &app,
+                    "POST",
+                    "/peer/0000000000/network-ips",
+                    r#"{"networkId":"123456789a000001"}"#
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                call(
+                    &app,
+                    "POST",
+                    "/peer/bad/network-ips",
+                    r#"{"networkId":"123456789a000001"}"#
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                call(&app, "POST", path, r#"{"networkId":"123456789a000001"}"#).await,
+                (StatusCode::OK, Some(json!({"requested": false})))
+            );
+        } else {
+            assert_eq!(
+                call(&app, "POST", path, r#"{"networkId":"123456789a000001"}"#)
+                    .await
+                    .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
     assert_eq!(call(&app, "GET", "/moon", "").await.0, StatusCode::OK);
     let unauthed = Request::builder()
         .uri("/capabilities")
@@ -322,8 +406,9 @@ async fn control_serializes_settings_updates_and_reports_write_errors() {
     let runtime = NodeRuntime::start(store, Detached, NodeOptions::default())
         .await
         .unwrap();
+    let node = runtime.handle();
     let app = router(
-        runtime.handle(),
+        node.clone(),
         TOKEN,
         TapStates::default(),
         NetworkPolicies::open(dir.path()).unwrap(),
@@ -412,6 +497,16 @@ async fn control_serializes_settings_updates_and_reports_write_errors() {
                 "displayName": "Desk", "peerAliases": {"abcdef1234": "Desk", "abcdef1235": "Desk"}
             }))
         );
+        let live_names = node.peer_name_settings().await.unwrap();
+        assert_eq!(live_names.display_name(), Some("Desk"));
+        assert_eq!(
+            live_names.aliases().get(&0xabcdef1234).map(String::as_str),
+            Some("Desk")
+        );
+        assert_eq!(
+            live_names.aliases().get(&0xabcdef1235).map(String::as_str),
+            Some("Desk")
+        );
         assert_eq!(
             call(&app, "PATCH", names, r#"{"kind":"displayName"}"#)
                 .await
@@ -449,6 +544,13 @@ async fn control_serializes_settings_updates_and_reports_write_errors() {
         assert_eq!(
             disk["settings"]["peerAliases"],
             json!({"abcdef1235": "Desk"})
+        );
+        let live_names = node.peer_name_settings().await.unwrap();
+        assert_eq!(live_names.display_name(), Some("Desk"));
+        assert!(!live_names.aliases().contains_key(&0xabcdef1234));
+        assert_eq!(
+            live_names.aliases().get(&0xabcdef1235).map(String::as_str),
+            Some("Desk")
         );
     }
     #[cfg(feature = "peer-speed-test")]

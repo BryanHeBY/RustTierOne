@@ -350,7 +350,7 @@ async fn persist_settings(
     edit: impl FnOnce(&mut Map<String, Value>) -> std::result::Result<(), StatusCode> + Send + 'static,
 ) -> Result {
     let mut current = control.local_config.clone().lock_owned().await;
-    #[cfg(feature = "peer-speed-test")]
+    #[cfg(any(feature = "peer-speed-test", feature = "peer-display-names"))]
     let node = control.node.clone();
     let (current, parsed, directory_sync) = tokio::task::spawn_blocking(move || {
         let path = control.home_dir.join("local.conf");
@@ -394,6 +394,12 @@ async fn persist_settings(
     .map_err(config_error)??;
     // Keep the same source lock as the reload loop. A concurrent reload cannot
     // apply an older value after the authenticated settings edit has returned.
+    #[cfg(feature = "peer-display-names")]
+    if let Ok(names) = parsed.settings.peer_display_names()
+        && let Err(error) = node.configure_peer_display_names(names).await
+    {
+        eprintln!("rusttier-one could not immediately apply peer display names: {error}");
+    }
     #[cfg(feature = "peer-speed-test")]
     let responder = node
         .set_peer_speed_test_responder(parsed.settings.peer_speed_test_responder())
@@ -401,6 +407,7 @@ async fn persist_settings(
         .map_err(node_error);
     #[cfg(not(feature = "peer-speed-test"))]
     let responder = {
+        #[cfg(not(feature = "peer-display-names"))]
         let _ = parsed;
         Ok(())
     };
