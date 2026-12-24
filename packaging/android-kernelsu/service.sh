@@ -1,5 +1,5 @@
 #!/bin/sh
-# Boot-time supervisor for the RustTierOne static daemon under KernelSU.
+# Boot-time supervisor for the RustTierOne Android Bionic daemon under KernelSU.
 
 MODDIR=${0%/*}
 . "$MODDIR/common.sh"
@@ -21,7 +21,7 @@ while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
     app_uid=$(resolve_app_uid || true)
     prepare_socket_dir "$app_uid"
     if [ -n "$app_uid" ]; then
-        set -- --management-socket-group "$app_uid" --management-allow-peer-uid "$app_uid"
+        set -- --management-socket-group "$app_uid" --management-allow-peer-uid 0 --management-allow-peer-uid "$app_uid"
     else
         set -- --management-allow-peer-uid 0
     fi
@@ -34,6 +34,8 @@ while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
         >>"$DAEMON_LOG" 2>&1 &
     daemon_pid=$!
     printf '%s\n' "$daemon_pid" > "$DAEMON_PID_FILE"
+    wait_and_label_socket "$daemon_pid" >>"$DAEMON_LOG" 2>&1 || true
+    log_selinux_status >>"$DAEMON_LOG" 2>&1 || true
     started_at=$(date +%s)
     wait "$daemon_pid"
     status=$?

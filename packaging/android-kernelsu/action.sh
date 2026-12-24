@@ -24,6 +24,7 @@ if [ -r "$SUPERVISOR_PID_FILE" ]; then
             dpid=$(tr -d ' \t\r\n' < "$DAEMON_PID_FILE")
             if kill -0 "$dpid" >/dev/null 2>&1; then
                 echo "rusttier-one running (PID $dpid) at $SOCKET_PATH"
+                log_selinux_status
                 exit 0
             fi
         fi
@@ -34,6 +35,7 @@ sh "$MODDIR/service.sh" >/dev/null 2>&1 &
 sleep 2
 if [ -r "$DAEMON_PID_FILE" ] && kill -0 "$(tr -d ' \t\r\n' < "$DAEMON_PID_FILE")" >/dev/null 2>&1; then
     echo "rusttier-one started at $SOCKET_PATH"
+    log_selinux_status
 else
     echo "Failed to confirm rusttier-one startup; check $DAEMON_LOG"
     exit 1

@@ -13,6 +13,7 @@ DAEMON_LOG=${DAEMON_LOG:-$STATE_DIR/ksu-daemon.log}
 APP_PACKAGE=org.rusttier.android.ksu
 SOCKET_DIR=/dev/rusttier-one
 SOCKET_PATH=/dev/rusttier-one/rusttier.sock
+SELINUX_SOCK_CTX=${SELINUX_SOCK_CTX:-u:object_r:rusttier_sock_file:s0}
 ROUTE_TABLE=250
 ROUTE_RULE_PRIORITY=9500
 
@@ -75,8 +76,25 @@ resolve_app_uid() {
     printf '%s\n' "$uid"
 }
 
+apply_selinux_label() {
+    target=$1
+    command -v chcon >/dev/null 2>&1 || return 0
+    rc=0
+    chcon "$SELINUX_SOCK_CTX" "$target" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf unknown)
+        printf '%s rusttier-one: chcon %s %s failed (exit %s)\n' "$ts" "$SELINUX_SOCK_CTX" "$target" "$rc" >&2
+        return "$rc"
+    fi
+    return 0
+}
+
 prepare_socket_dir() {
     app_uid=$1
+    if [ -L "$SOCKET_DIR" ]; then
+        printf 'rusttier-one: refusing symlink socket directory %s\n' "$SOCKET_DIR" >&2
+        return 1
+    fi
     mkdir -p "$SOCKET_DIR"
     if [ -n "$app_uid" ]; then
         chown "0:$app_uid" "$SOCKET_DIR"
@@ -85,9 +103,52 @@ prepare_socket_dir() {
         chown 0:0 "$SOCKET_DIR"
         chmod 0700 "$SOCKET_DIR"
     fi
-    if command -v chcon >/dev/null 2>&1; then
-        chcon u:object_r:rusttier_sock_file:s0 "$SOCKET_DIR" >/dev/null 2>&1 || true
+    apply_selinux_label "$SOCKET_DIR" || true
+}
+
+wait_and_label_socket() {
+    daemon_pid=$1
+    tries=0
+    while [ "$tries" -lt 50 ]; do
+        kill -0 "$daemon_pid" >/dev/null 2>&1 || return 1
+        if [ -S "$SOCKET_PATH" ]; then
+            apply_selinux_label "$SOCKET_PATH" || true
+            return 0
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
+        tries=$((tries + 1))
+    done
+    ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf unknown)
+    printf '%s rusttier-one: socket %s not observed for PID %s within timeout\n' "$ts" "$SOCKET_PATH" "$daemon_pid" >&2
+    return 0
+}
+
+selinux_path_label() {
+    path=$1
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        printf 'missing'
+        return 0
     fi
+    if [ -d "$path" ]; then
+        label=$(ls -Zd "$path" 2>/dev/null | awk '{ print $1; exit }')
+    else
+        label=$(ls -Z "$path" 2>/dev/null | awk '{ print $1; exit }')
+    fi
+    if [ -n "$label" ]; then
+        printf '%s' "$label"
+    else
+        printf 'unknown'
+    fi
+}
+
+log_selinux_status() {
+    ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf unknown)
+    mode=$(getenforce 2>/dev/null || printf unknown)
+    domain=$(id -Z 2>/dev/null || printf unknown)
+    dir_ctx=$(selinux_path_label "$SOCKET_DIR")
+    sock_ctx=$(selinux_path_label "$SOCKET_PATH")
+    printf '%s rusttier-one selinux: mode=%s domain=%s dir=%s sock=%s\n' \
+        "$ts" "$mode" "$domain" "$dir_ctx" "$sock_ctx"
 }
 
 stop_pid_file() {

@@ -158,6 +158,53 @@ class AndroidKernelSuPackagingTests(TestCase):
             )
             self.assertEqual(output.strip(), "250|9500")
 
+    def test_common_selinux_helpers_warn_and_report_status(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            chcon_log = root / "chcon.log"
+            chcon_script = fake_bin / "chcon"
+            chcon_script.write_text(
+                f'#!/bin/sh\nprintf "%s|%s\\n" "$1" "$2" >> "{chcon_log}"\n'
+                'if [ "${CHCON_FAIL:-0}" = "1" ]; then exit 13; fi\n',
+                encoding="utf-8",
+            )
+            chcon_script.chmod(0o755)
+            getenforce_script = fake_bin / "getenforce"
+            getenforce_script.write_text("#!/bin/sh\nprintf 'Enforcing\\n'\n", encoding="utf-8")
+            getenforce_script.chmod(0o755)
+            sock_dir = root / "sockdir"
+            sock_dir.mkdir()
+            sock_path = sock_dir / "missing.sock"
+
+            script = (
+                f'PATH="{fake_bin}:$PATH"\n'
+                f'. "{MODULE_DIR / "common.sh"}"\n'
+                f'SOCKET_DIR="{sock_dir}"\n'
+                f'SOCKET_PATH="{sock_path}"\n'
+                'apply_selinux_label "$SOCKET_DIR"\n'
+                "status_line=$(log_selinux_status)\n"
+                'printf "%s\\n" "$status_line"\n'
+                'CHCON_FAIL=1 apply_selinux_label "$SOCKET_DIR" && exit 99 || true\n'
+            )
+            result = subprocess.run(
+                ["sh", "-eu", "-c", script],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("rusttier-one selinux: mode=Enforcing domain=", result.stdout)
+            self.assertIn("sock=missing", result.stdout)
+            self.assertIn("failed (exit 13)", result.stderr)
+            self.assertEqual(
+                chcon_log.read_text(encoding="utf-8").splitlines(),
+                [
+                    f"u:object_r:rusttier_sock_file:s0|{sock_dir}",
+                    f"u:object_r:rusttier_sock_file:s0|{sock_dir}",
+                ],
+            )
+
     def test_build_script_creates_expected_module_zip(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -196,13 +243,44 @@ class AndroidKernelSuPackagingTests(TestCase):
                 bin_mode = stat.S_IMODE(archive.getinfo("bin/rusttier-one").external_attr >> 16)
                 self.assertEqual(bin_mode, 0o755)
                 self.assertEqual(archive.read("bin/rusttier-one"), elf)
-                sepolicy = archive.read("sepolicy.rule")
-                self.assertIn(b"mlstrustedobject", sepolicy)
-                self.assertIn(b"dnsproxyd_socket", sepolicy)
+                sepolicy = archive.read("sepolicy.rule").decode("utf-8")
+                self.assertIn("mlstrustedobject", sepolicy)
+                self.assertIn("allow rusttier_sock_file tmpfs filesystem { associate }", sepolicy)
+                for domain in ("ksu", "su", "magisk"):
+                    self.assertIn(
+                        f"allow untrusted_app_all {domain} unix_stream_socket {{ connectto }}",
+                        sepolicy,
+                    )
+                    self.assertIn(f"allow {domain} rusttier_sock_file dir {{", sepolicy)
+                    self.assertIn(f"allow {domain} rusttier_sock_file sock_file {{", sepolicy)
+                    self.assertIn(f"allow {domain} tun_device chr_file {{", sepolicy)
+                    self.assertIn(f"allow {domain} {domain} tun_socket {{", sepolicy)
+                    self.assertIn(f"allow {domain} dnsproxyd_socket sock_file {{", sepolicy)
+                    self.assertIn(f"allow {domain} fwmarkd_socket sock_file {{", sepolicy)
+                for line in sepolicy.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("allow "):
+                        tokens = stripped.split("{", 1)[0].split()
+                        self.assertGreaterEqual(len(tokens), 4, f"Malformed allow rule: {line}")
+                        self.assertFalse(
+                            stripped.startswith("allow {") or " { ksu" in stripped.split(" { ")[0],
+                            f"Combined domain brace found in rule: {line}",
+                        )
+                self.assertNotRegex(sepolicy, r"allow\s+\{[^}]*\bksu\b")
+                self.assertNotRegex(sepolicy, r"allow\s+\S+\s+\{[^}]*\bksu\b")
+                service = archive.read("service.sh").decode("utf-8")
                 self.assertIn(
-                    b"SSL_CERT_DIR=/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts",
-                    archive.read("service.sh"),
+                    "SSL_CERT_DIR=/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts",
+                    service,
                 )
+                self.assertIn("wait_and_label_socket", service)
+                self.assertIn("log_selinux_status", service)
+                self.assertIn(
+                    '--management-allow-peer-uid 0 --management-allow-peer-uid "$app_uid"',
+                    service,
+                )
+                action = archive.read("action.sh").decode("utf-8")
+                self.assertIn("log_selinux_status", action)
 
     def test_build_script_rejects_non_bionic_or_misaligned_binaries(self):
         cases = (
