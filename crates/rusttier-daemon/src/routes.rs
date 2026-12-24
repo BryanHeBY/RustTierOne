@@ -10,6 +10,7 @@ use ipnet::IpNet;
 use netlink_packet_route::route::{
     RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
 };
+use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use route_manager::Route;
 use rusttier::NetworkConfig;
@@ -37,6 +38,124 @@ impl ManagedProtocol {
             .contains(&number)
             .then_some(Self(RouteProtocol::Other(number)))
     }
+}
+
+/// Routing table managed by this daemon for ZeroTier interface routes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManagedTable(u8);
+
+impl Default for ManagedTable {
+    fn default() -> Self {
+        Self(libc::RT_TABLE_MAIN)
+    }
+}
+
+impl ManagedTable {
+    pub fn custom(number: u8) -> Option<Self> {
+        (1..=252).contains(&number).then_some(Self(number))
+    }
+
+    pub fn is_main(self) -> bool {
+        self.0 == libc::RT_TABLE_MAIN
+    }
+
+    pub fn raw(self) -> u8 {
+        self.0
+    }
+}
+
+/// Priority of Linux `ip rule` entries directing lookups to a custom route table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManagedRulePriority(u32);
+
+impl ManagedRulePriority {
+    pub fn new(number: u32) -> Option<Self> {
+        (1..=32_765).contains(&number).then_some(Self(number))
+    }
+
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// Owns the policy rules newly installed by this daemon session.
+pub(crate) struct PolicyRules {
+    table: ManagedTable,
+    priority: ManagedRulePriority,
+    installed: Vec<AddressFamily>,
+}
+
+impl PolicyRules {
+    pub async fn install(
+        table: ManagedTable,
+        priority: ManagedRulePriority,
+    ) -> std::io::Result<Self> {
+        if table.is_main() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "policy rules require a custom route table (1-252)",
+            ));
+        }
+        let mut installed = Vec::new();
+        for family in [AddressFamily::Inet, AddressFamily::Inet6] {
+            let message = rule_message(family, table, priority);
+            match netlink::change(RouteNetlinkMessage::NewRule(message), true).await {
+                Ok(()) => installed.push(family),
+                Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {}
+                Err(error)
+                    if family == AddressFamily::Inet6
+                        && matches!(
+                            error.raw_os_error(),
+                            Some(libc::EAFNOSUPPORT | libc::EOPNOTSUPP)
+                        ) => {}
+                Err(error) => {
+                    for added in installed.into_iter().rev() {
+                        let _ = netlink::change(
+                            RouteNetlinkMessage::DelRule(rule_message(added, table, priority)),
+                            false,
+                        )
+                        .await;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(Self {
+            table,
+            priority,
+            installed,
+        })
+    }
+
+    pub async fn remove(self) {
+        for family in self.installed.into_iter().rev() {
+            let message = rule_message(family, self.table, self.priority);
+            if let Err(error) = netlink::change(RouteNetlinkMessage::DelRule(message), false).await
+                && !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
+            {
+                eprintln!(
+                    "rusttier-one could not remove policy rule for table {} (priority {}): {error}",
+                    self.table.raw(),
+                    self.priority.raw()
+                );
+            }
+        }
+    }
+}
+
+fn rule_message(
+    family: AddressFamily,
+    table: ManagedTable,
+    priority: ManagedRulePriority,
+) -> RuleMessage {
+    let mut message = RuleMessage::default();
+    message.header.family = family;
+    message.header.table = table.raw();
+    message.header.action = RuleAction::ToTable;
+    message
+        .attributes
+        .push(RuleAttribute::Priority(priority.raw()));
+    message
 }
 
 pub struct ManagedRoutes {
@@ -112,10 +231,11 @@ impl RoutePlan {
         addresses: &[IpAddr],
         index: u32,
         online: bool,
+        table: ManagedTable,
     ) -> Self {
         Self {
             network: config.id,
-            wanted: desired_routes(config, policy, managed, addresses, index, online),
+            wanted: desired_routes(config, policy, managed, addresses, index, online, table),
         }
     }
 }
@@ -354,11 +474,31 @@ fn desired_routes(
     addresses: &[IpAddr],
     index: u32,
     online: bool,
+    table: ManagedTable,
 ) -> Vec<(Route, bool)> {
     let connected: HashSet<_> = managed.iter().map(IpNet::trunc).collect();
     let mut targets = HashSet::new();
     let mut routes = Vec::new();
     let mut defaults = Vec::new();
+    if !table.is_main() {
+        // Android netd rules bypass RT_TABLE_MAIN, so custom tables need the
+        // direct on-link routes for assigned addresses in addition to managed routes.
+        for &net in managed {
+            let target = net.trunc();
+            if !policy.allows(target) || !targets.insert(target) {
+                continue;
+            }
+            let mut result = Route::new(target.addr(), target.prefix_len())
+                .with_if_index(index)
+                .with_table(table.raw());
+            if net.addr().is_ipv4() {
+                result = result.with_pref_source(net.addr());
+            } else {
+                result = result.with_metric(IPV6_DEFAULT_METRIC);
+            }
+            routes.push((result, true));
+        }
+    }
     for route in &config.routes {
         let Ok(target) =
             IpNet::new(route.target.address, route.target.prefix_len).map(|net| net.trunc())
@@ -390,7 +530,7 @@ fn desired_routes(
         let build = |target: IpNet| {
             let mut result = Route::new(target.addr(), target.prefix_len())
                 .with_if_index(index)
-                .with_table(libc::RT_TABLE_MAIN);
+                .with_table(table.raw());
             // IPv6 addresses are initially tentative on a TAP. Let the kernel
             // select a usable source after duplicate address detection.
             if source.is_ipv4() {
@@ -504,5 +644,129 @@ mod tests {
                 &route_message(1, &expected, ManagedProtocol::default())
             )));
         }
+    }
+
+    fn network_config_fixture() -> NetworkConfig {
+        use rusttier::{AddressPrefix, ManagedDns, ManagedRoute, NetworkStatus};
+        NetworkConfig {
+            id: 1,
+            mac: [2, 0, 1, 2, 3, 4],
+            name: "table test".into(),
+            status: NetworkStatus::Ok,
+            public: false,
+            mtu: 1500,
+            dhcp: false,
+            bridge: false,
+            broadcast_enabled: true,
+            port_error: 0,
+            revision: 1,
+            assigned_addresses: vec![
+                AddressPrefix {
+                    address: "10.20.0.2".parse().unwrap(),
+                    prefix_len: 24,
+                },
+                AddressPrefix {
+                    address: "fd10::2".parse().unwrap(),
+                    prefix_len: 64,
+                },
+            ],
+            routes: vec![
+                ManagedRoute {
+                    target: AddressPrefix {
+                        address: "10.20.0.0".parse().unwrap(),
+                        prefix_len: 24,
+                    },
+                    via: None,
+                    metric: 0,
+                    flags: 0,
+                },
+                ManagedRoute {
+                    target: AddressPrefix {
+                        address: "10.30.0.0".parse().unwrap(),
+                        prefix_len: 16,
+                    },
+                    via: Some("10.20.0.1".parse().unwrap()),
+                    metric: 0,
+                    flags: 0,
+                },
+            ],
+            multicast_subscriptions: Vec::new(),
+            dns: ManagedDns {
+                domain: String::new(),
+                servers: Vec::new(),
+            },
+            authentication_url: String::new(),
+            sso: None,
+        }
+    }
+
+    #[test]
+    fn custom_route_table_includes_connected_prefixes_while_main_skips_them() {
+        let config = network_config_fixture();
+        let policy = NetworkPolicy::default();
+        let managed: BTreeSet<IpNet> = [
+            "10.20.0.2/24".parse().unwrap(),
+            "fd10::2/64".parse().unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        let addresses = ["10.20.0.2".parse().unwrap(), "fd10::2".parse().unwrap()];
+
+        let main = desired_routes(
+            &config,
+            &policy,
+            &managed,
+            &addresses,
+            7,
+            true,
+            ManagedTable::default(),
+        );
+        assert_eq!(main.len(), 1);
+        assert_eq!(main[0].0.table(), libc::RT_TABLE_MAIN);
+        assert_eq!(
+            main[0].0.destination(),
+            "10.30.0.0".parse::<IpAddr>().unwrap()
+        );
+
+        let custom = ManagedTable::custom(250).unwrap();
+        let android = desired_routes(&config, &policy, &managed, &addresses, 7, true, custom);
+        assert_eq!(android.len(), 3);
+        assert!(
+            android
+                .iter()
+                .all(|(route, install)| route.table() == 250 && *install)
+        );
+        assert!(android.iter().any(|(route, _)| {
+            route.destination() == "10.20.0.0".parse::<IpAddr>().unwrap()
+                && route.prefix() == 24
+                && route.gateway().is_none()
+                && route.pref_source() == Some("10.20.0.2".parse().unwrap())
+        }));
+        assert!(android.iter().any(|(route, _)| {
+            route.destination() == "fd10::".parse::<IpAddr>().unwrap()
+                && route.prefix() == 64
+                && route.gateway().is_none()
+                && route.metric() == Some(IPV6_DEFAULT_METRIC)
+        }));
+        assert!(android.iter().any(|(route, _)| {
+            route.destination() == "10.30.0.0".parse::<IpAddr>().unwrap()
+                && route.gateway() == Some("10.20.0.1".parse().unwrap())
+        }));
+    }
+
+    #[test]
+    fn validates_custom_tables_and_builds_policy_rule_message() {
+        assert!(ManagedTable::custom(0).is_none());
+        assert!(ManagedTable::custom(253).is_none());
+        assert!(ManagedTable::custom(254).is_none());
+        assert!(ManagedRulePriority::new(0).is_none());
+        assert!(ManagedRulePriority::new(32_766).is_none());
+        let table = ManagedTable::custom(250).unwrap();
+        let priority = ManagedRulePriority::new(9500).unwrap();
+        let msg = rule_message(AddressFamily::Inet, table, priority);
+        assert_eq!(msg.header.family, AddressFamily::Inet);
+        assert_eq!(msg.header.table, 250);
+        assert_eq!(msg.header.action, RuleAction::ToTable);
+        assert_eq!(msg.attributes, vec![RuleAttribute::Priority(9500)]);
     }
 }

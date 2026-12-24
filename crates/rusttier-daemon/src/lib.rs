@@ -90,6 +90,30 @@ struct Options {
     #[cfg(unix)]
     #[arg(long, value_name = "ABSOLUTE_PATH")]
     management_socket: Option<PathBuf>,
+    /// Group ID that owns the management socket directory and socket file.
+    #[cfg(unix)]
+    #[arg(long, value_name = "GID", requires = "management_socket")]
+    management_socket_group: Option<u32>,
+    /// Restrict management socket connections to the listed peer UIDs (repeatable).
+    #[cfg(unix)]
+    #[arg(
+        long = "management-allow-peer-uid",
+        value_name = "UID",
+        requires = "management_socket"
+    )]
+    management_allow_peer_uids: Vec<u32>,
+    /// Require management socket peers to match this Linux SELinux context.
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "CONTEXT", requires = "management_socket")]
+    management_allow_peer_selinux_context: Option<String>,
+    /// Install managed ZeroTier routes into a custom Linux routing table (1-252).
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "TABLE")]
+    route_table: Option<u8>,
+    /// Install IPv4/IPv6 policy rules targeting --route-table at this priority (1-32765).
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "PRIORITY")]
+    route_rule_priority: Option<u32>,
     /// Start as a non-root Linux account, keeping network capabilities held by the launcher.
     #[cfg(target_os = "linux")]
     #[arg(long, value_name = "ACCOUNT")]

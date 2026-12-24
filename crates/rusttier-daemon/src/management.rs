@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 mod local;
+#[cfg(unix)]
+pub(crate) use local::LocalSocketPolicy;
 
 use std::future::pending;
 use std::io;
@@ -110,8 +112,12 @@ impl Listeners {
     }
 
     #[cfg(unix)]
-    pub fn add_local(&mut self, path: &std::path::Path) -> io::Result<()> {
-        self.local = Some(local::LocalListener::bind(path)?);
+    pub fn add_local(
+        &mut self,
+        path: &std::path::Path,
+        policy: LocalSocketPolicy,
+    ) -> io::Result<()> {
+        self.local = Some(local::LocalListener::bind(path, policy)?);
         Ok(())
     }
 

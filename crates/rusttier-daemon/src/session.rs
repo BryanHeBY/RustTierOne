@@ -225,10 +225,40 @@ pub(super) async fn run(
     let management = management::Access::new(live.management_sources);
     let bonding_enabled = live.bonding.is_enabled();
     #[cfg(target_os = "linux")]
+    let route_table = match options.route_table {
+        Some(number) => crate::routes::ManagedTable::custom(number).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--route-table must be between 1 and 252",
+            )
+        })?,
+        None => settings.managed_route_table,
+    };
+    #[cfg(target_os = "linux")]
+    let route_rule_priority = match options.route_rule_priority {
+        Some(number) => Some(
+            crate::routes::ManagedRulePriority::new(number).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--route-rule-priority must be between 1 and 32765",
+                )
+            })?,
+        ),
+        None => settings.managed_route_rule_priority,
+    };
+    #[cfg(target_os = "linux")]
+    if route_rule_priority.is_some() && route_table.is_main() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "route rule priority requires a custom route table (1-252)",
+        )
+        .into());
+    }
+    #[cfg(target_os = "linux")]
     let taps = if options.headless {
         tap::TapStates::default()
     } else {
-        tap::TapStates::new(home, settings.managed_route_protocol)
+        tap::TapStates::new(home, settings.managed_route_protocol, route_table)
     };
     #[cfg(any(windows, target_os = "macos"))]
     let taps = tap::TapStates::default();
@@ -253,7 +283,13 @@ pub(super) async fn run(
     let http = {
         let mut http = http;
         if let Some(socket) = &options.management_socket {
-            http.add_local(socket)?;
+            let policy = management::LocalSocketPolicy {
+                socket_group: options.management_socket_group,
+                allowed_peer_uids: options.management_allow_peer_uids.clone(),
+                #[cfg(target_os = "linux")]
+                allowed_peer_selinux_context: options.management_allow_peer_selinux_context.clone(),
+            };
+            http.add_local(socket, policy)?;
         }
         http
     };
@@ -377,6 +413,15 @@ pub(super) async fn run(
     ));
     let cache_task = tokio::spawn(lifecycle::maintain_peer_cache(peer_cache, cache_shutdown));
     #[cfg(target_os = "linux")]
+    let policy_rules = if !options.headless
+        && !route_table.is_main()
+        && let Some(priority) = route_rule_priority
+    {
+        Some(crate::routes::PolicyRules::install(route_table, priority).await?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
     let tap_task = tap_workers.as_ref().map(|workers| {
         workers
             .handle()
@@ -454,6 +499,10 @@ pub(super) async fn run(
         Some(workers) => workers.shutdown().await,
         None => Ok(()),
     };
+    #[cfg(target_os = "linux")]
+    if let Some(rules) = policy_rules {
+        rules.remove().await;
+    }
     #[cfg(windows)]
     if let (Some(stop), Some(task)) = (stop_adapters, tap_task) {
         let _ = stop.send(());

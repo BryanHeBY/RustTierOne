@@ -66,6 +66,12 @@ pub struct Settings {
     #[cfg(target_os = "linux")]
     #[serde(deserialize_with = "deserialize_managed_route_protocol")]
     pub managed_route_protocol: crate::routes::ManagedProtocol,
+    #[cfg(target_os = "linux")]
+    #[serde(deserialize_with = "deserialize_managed_route_table")]
+    pub managed_route_table: crate::routes::ManagedTable,
+    #[cfg(target_os = "linux")]
+    #[serde(deserialize_with = "deserialize_managed_route_rule_priority")]
+    pub managed_route_rule_priority: Option<crate::routes::ManagedRulePriority>,
     #[serde(deserialize_with = "deserialize_config_bool")]
     pub enable_metrics: bool,
     #[serde(deserialize_with = "deserialize_config_bool")]
@@ -125,6 +131,37 @@ where
         Some(number) => crate::routes::ManagedProtocol::local(number)
             .ok_or_else(|| de::Error::custom("managedRouteProtocol must be between 200 and 252")),
         None => Ok(crate::routes::ManagedProtocol::default()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn deserialize_managed_route_table<'de, D>(
+    input: D,
+) -> Result<crate::routes::ManagedTable, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match deserialize_optional_number(input)? {
+        Some(number) => crate::routes::ManagedTable::custom(number)
+            .ok_or_else(|| de::Error::custom("managedRouteTable must be between 1 and 252")),
+        None => Ok(crate::routes::ManagedTable::default()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn deserialize_managed_route_rule_priority<'de, D>(
+    input: D,
+) -> Result<Option<crate::routes::ManagedRulePriority>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match deserialize_optional_number(input)? {
+        Some(number) => crate::routes::ManagedRulePriority::new(number)
+            .map(Some)
+            .ok_or_else(|| {
+                de::Error::custom("managedRouteRulePriority must be between 1 and 32765")
+            }),
+        None => Ok(None),
     }
 }
 
@@ -513,6 +550,36 @@ mod tests {
                     trusted_path_id: u64::MAX
                 }
             )
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn validates_managed_route_table_and_rule_priority_settings() {
+        let config: LocalConfig = serde_json::from_value(json!({
+            "settings": {
+                "managedRouteTable": 250,
+                "managedRouteRulePriority": 9500
+            }
+        }))
+        .unwrap();
+        assert_eq!(config.settings.managed_route_table.raw(), 250);
+        assert_eq!(
+            config.settings.managed_route_rule_priority.unwrap().raw(),
+            9500
+        );
+
+        assert!(
+            serde_json::from_value::<LocalConfig>(json!({
+                "settings": { "managedRouteTable": 254 }
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<LocalConfig>(json!({
+                "settings": { "managedRouteRulePriority": 0 }
+            }))
+            .is_err()
         );
     }
 }

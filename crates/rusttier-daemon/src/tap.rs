@@ -37,14 +37,20 @@ pub struct TapStates {
     address_snapshot: Arc<Mutex<Option<(Instant, InterfaceAddressSnapshot)>>>,
     route_snapshots: crate::routes::RouteSnapshots,
     route_protocol: crate::routes::ManagedProtocol,
+    route_table: crate::routes::ManagedTable,
     devicemap: Option<Arc<PathBuf>>,
 }
 
 impl TapStates {
-    pub fn new(home: &Path, route_protocol: crate::routes::ManagedProtocol) -> Self {
+    pub fn new(
+        home: &Path,
+        route_protocol: crate::routes::ManagedProtocol,
+        route_table: crate::routes::ManagedTable,
+    ) -> Self {
         Self {
             devicemap: Some(Arc::new(home.join("devicemap"))),
             route_protocol,
+            route_table,
             ..Self::default()
         }
     }

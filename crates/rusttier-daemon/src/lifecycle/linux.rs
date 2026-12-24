@@ -107,6 +107,29 @@ pub fn detach(options: &Options, home: &Path) -> io::Result<()> {
     if let Some(socket) = &options.management_socket {
         command.arg("--management-socket").arg(socket);
     }
+    if let Some(group) = options.management_socket_group {
+        command
+            .arg("--management-socket-group")
+            .arg(group.to_string());
+    }
+    for uid in &options.management_allow_peer_uids {
+        command
+            .arg("--management-allow-peer-uid")
+            .arg(uid.to_string());
+    }
+    if let Some(context) = &options.management_allow_peer_selinux_context {
+        command
+            .arg("--management-allow-peer-selinux-context")
+            .arg(context);
+    }
+    if let Some(table) = options.route_table {
+        command.arg("--route-table").arg(table.to_string());
+    }
+    if let Some(priority) = options.route_rule_priority {
+        command
+            .arg("--route-rule-priority")
+            .arg(priority.to_string());
+    }
     if options.initialize_identity {
         command.arg("--initialize-identity");
     }

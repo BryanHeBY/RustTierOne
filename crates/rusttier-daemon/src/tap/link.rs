@@ -282,6 +282,7 @@ impl Tap {
             &addresses,
             self.interface.index,
             online,
+            self.interface.states.route_table,
         )
     }
 
