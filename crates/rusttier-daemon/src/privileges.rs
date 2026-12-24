@@ -4,7 +4,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::{fs, io};
 
-use nix::sys::prctl::{set_dumpable, set_keepcaps, set_no_new_privs};
 use nix::unistd::{User, geteuid, getuid, setgroups, setresgid, setresuid};
 use rustix::thread::{CapabilitySet, CapabilitySets, capabilities, set_capabilities};
 
@@ -105,4 +104,48 @@ fn switch_user(account: &User) -> io::Result<()> {
     set_keepcaps(false)?;
     set_dumpable(false)?;
     Ok(())
+}
+
+fn set_prctl(option: libc::c_int, value: libc::c_ulong) -> io::Result<()> {
+    // SAFETY: The prctl options used here accept a scalar integer value and
+    // require trailing variadic arguments to be zeroed on 64-bit targets.
+    let result = unsafe {
+        libc::prctl(
+            option,
+            value,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn set_no_new_privs() -> io::Result<()> {
+    set_prctl(libc::PR_SET_NO_NEW_PRIVS, 1)
+}
+
+fn set_dumpable(dumpable: bool) -> io::Result<()> {
+    set_prctl(libc::PR_SET_DUMPABLE, libc::c_ulong::from(dumpable))
+}
+
+fn set_keepcaps(keepcaps: bool) -> io::Result<()> {
+    set_prctl(libc::PR_SET_KEEPCAPS, libc::c_ulong::from(keepcaps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prctl_reports_kernel_error_for_invalid_option() {
+        assert_eq!(
+            set_prctl(-1, 0).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+    }
 }

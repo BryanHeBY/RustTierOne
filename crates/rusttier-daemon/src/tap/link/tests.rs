@@ -163,6 +163,15 @@ fn route_fixture() -> NetworkConfig {
     }
 }
 
+fn tap_addresses(tap: &Tap) -> BTreeSet<IpAddr> {
+    let index = rusttier_linux::link::if_index(&tap.name).unwrap();
+    rusttier_linux::interface_addresses(index, &tap.name)
+        .unwrap()
+        .into_iter()
+        .map(|net| net.addr())
+        .collect()
+}
+
 #[tokio::test]
 #[ignore = "requires ip, /dev/net/tun, and CAP_NET_ADMIN in an isolated Linux network namespace"]
 async fn kernel_managed_mac_recovers_from_external_drift_without_new_config() {
@@ -172,7 +181,7 @@ async fn kernel_managed_mac_recovers_from_external_drift_without_new_config() {
         .unwrap();
     tap.apply(&config, &NetworkPolicy::default()).await.unwrap();
     let index = rusttier_linux::link::if_index(&tap.name).unwrap();
-    let addresses = tap.device.addresses().unwrap();
+    let addresses = tap_addresses(&tap);
 
     ip(&[
         "link",
@@ -192,7 +201,7 @@ async fn kernel_managed_mac_recovers_from_external_drift_without_new_config() {
         config.mac
     );
     assert_eq!(rusttier_linux::link::if_index(&tap.name).unwrap(), index);
-    assert_eq!(tap.device.addresses().unwrap(), addresses);
+    assert_eq!(tap_addresses(&tap), addresses);
     assert!(!tap.reconcile_link().await.unwrap());
 
     ip(&[
@@ -228,24 +237,14 @@ async fn kernel_managed_addresses_survive_primary_removal() {
 
     config.assigned_addresses.remove(0);
     tap.apply(&config, &policy).await.unwrap();
-    let assigned = tap.device.addresses().unwrap();
+    let assigned = tap_addresses(&tap);
     assert!(!assigned.contains(&"10.219.2.1".parse().unwrap()));
     assert!(assigned.contains(&"10.219.2.2".parse().unwrap()));
 
     ip(&["address", "del", "fd18:1234::12/64", "dev", &tap.name]);
-    assert!(
-        !tap.device
-            .addresses()
-            .unwrap()
-            .contains(&"fd18:1234::12".parse().unwrap())
-    );
+    assert!(!tap_addresses(&tap).contains(&"fd18:1234::12".parse().unwrap()));
     tap.reconcile_link().await.unwrap();
-    assert!(
-        tap.device
-            .addresses()
-            .unwrap()
-            .contains(&"fd18:1234::12".parse().unwrap())
-    );
+    assert!(tap_addresses(&tap).contains(&"fd18:1234::12".parse().unwrap()));
 
     fs::write(&promotion, "1\n").unwrap();
     ip(&["address", "add", "10.219.2.3/24", "dev", &tap.name]);
