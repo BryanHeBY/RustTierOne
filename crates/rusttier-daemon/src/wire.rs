@@ -46,17 +46,24 @@ const ROUTE_DEBOUNCE: Duration = Duration::from_millis(150);
 const RESUME_DELAY: Duration = Duration::from_secs(10);
 
 pub(super) fn is_transient_interface_error(error: &io::Error) -> bool {
-    if error.kind() == io::ErrorKind::AddrNotAvailable {
-        return true;
-    }
     #[cfg(unix)]
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::EADDRNOTAVAIL | libc::ENODEV | libc::ENETDOWN | libc::ENETUNREACH | libc::ENXIO)
-    ) {
-        return true;
+    {
+        error.kind() == io::ErrorKind::AddrNotAvailable
+            || matches!(
+                error.raw_os_error(),
+                Some(
+                    libc::EADDRNOTAVAIL
+                        | libc::ENODEV
+                        | libc::ENETDOWN
+                        | libc::ENETUNREACH
+                        | libc::ENXIO
+                )
+            )
     }
-    false
+    #[cfg(not(unix))]
+    {
+        error.kind() == io::ErrorKind::AddrNotAvailable
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

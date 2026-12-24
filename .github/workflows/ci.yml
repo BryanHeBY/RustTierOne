@@ -577,9 +577,13 @@ jobs:
           rustup default stable
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" < <(yes)
           ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          ndk_bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          target_var="${RUST_TARGET//-/_}"
           echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
-          linker_env="CARGO_TARGET_${RUST_TARGET^^}_LINKER"
-          echo "${linker_env//-/_}=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/${RUST_TARGET}24-clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_${target_var^^}_LINKER=$ndk_bin/${RUST_TARGET}24-clang" >> "$GITHUB_ENV"
+          echo "CC_${target_var}=$ndk_bin/${RUST_TARGET}24-clang" >> "$GITHUB_ENV"
+          echo "CXX_${target_var}=$ndk_bin/${RUST_TARGET}24-clang++" >> "$GITHUB_ENV"
+          echo "AR_${target_var}=$ndk_bin/llvm-ar" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: android-ndk-28.2-${{ matrix.arch }}

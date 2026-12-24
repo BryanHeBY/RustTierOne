@@ -32,6 +32,10 @@ pub fn mac_address(name: &str) -> io::Result<[u8; 6]> {
     // SAFETY: A successful SIOCGIFHWADDR initializes `ifru_hwaddr`.
     let hwaddr = unsafe { request.ifr_ifru.ifru_hwaddr };
     let mut mac = [0u8; 6];
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "c_char is i8 on x86_64 and u8 on aarch64"
+    )]
     for (dst, &src) in mac.iter_mut().zip(&hwaddr.sa_data[..6]) {
         *dst = src as u8;
     }
@@ -45,8 +49,12 @@ pub fn set_mac_address(name: &str, mac: [u8; 6]) -> io::Result<()> {
     // SAFETY: Zeroing initializes the sockaddr layout before populating family and address bytes.
     let mut hwaddr: libc::sockaddr = unsafe { std::mem::zeroed() };
     hwaddr.sa_family = libc::ARPHRD_ETHER as libc::sa_family_t;
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "c_char is i8 on x86_64 and u8 on aarch64"
+    )]
     for (dst, &src) in hwaddr.sa_data[..6].iter_mut().zip(&mac) {
-        *dst = src as _;
+        *dst = src as libc::c_char;
     }
     request.ifr_ifru.ifru_hwaddr = hwaddr;
     // SAFETY: `socket` is a live AF_INET datagram descriptor and `request` is initialized.
