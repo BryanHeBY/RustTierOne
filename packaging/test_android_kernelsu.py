@@ -2,8 +2,8 @@
 
 from pathlib import Path
 import stat
+import struct
 import subprocess
-import tarfile
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 from zipfile import ZipFile
@@ -12,28 +12,86 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULE_DIR = ROOT / "packaging/android-kernelsu"
 
 
-def make_minimal_aarch64_static_elf() -> bytes:
-    """Construct a minimal ELF64 AArch64 header accepted by readelf -h/-lW/-dW."""
-    header = bytearray(64)
-    header[0:4] = b"\x7fELF"
-    header[4] = 2  # ELFCLASS64
-    header[5] = 1  # ELFDATA2LSB
-    header[6] = 1  # EV_CURRENT
-    header[16:18] = (2).to_bytes(2, "little")  # ET_EXEC
-    header[18:20] = (183).to_bytes(2, "little")  # EM_AARCH64
-    header[20:24] = (1).to_bytes(4, "little")  # EV_CURRENT
-    header[52:54] = (64).to_bytes(2, "little")  # e_ehsize
-    header[54:56] = (56).to_bytes(2, "little")  # e_phentsize
-    header[56:58] = (1).to_bytes(2, "little")  # e_phnum
+def make_arm64_bionic_elf(
+    *,
+    interp: bytes | None = b"/system/bin/linker64\x00",
+    needed: tuple[bytes, ...] = (b"libc.so\x00", b"libdl.so\x00", b"libm.so\x00"),
+    align: int = 16384,
+) -> bytes:
+    """Construct a minimal ELF64 AArch64 ET_DYN binary accepted or rejected by readelf."""
+    phdrs = []
+    # Build PT_INTERP, PT_DYNAMIC, and PT_LOAD payload after headers.
+    strtab = bytearray(b"\x00")
+    dyn_entries = []
+    for lib in needed:
+        offset = len(strtab)
+        strtab.extend(lib)
+        dyn_entries.append((1, offset))  # DT_NEEDED
+    strtab_len = len(strtab)
+    dyn_entries.extend([
+        (5, 0),  # DT_STRTAB (filled below)
+        (10, strtab_len),  # DT_STRSZ
+        (0, 0),  # DT_NULL
+    ])
 
-    phdr = bytearray(56)
-    phdr[0:4] = (1).to_bytes(4, "little")  # PT_LOAD
-    phdr[4:8] = (5).to_bytes(4, "little")  # PF_R | PF_X
-    phdr[32:40] = (64 + 56).to_bytes(8, "little")
-    phdr[40:48] = (64 + 56).to_bytes(8, "little")
-    phdr[48:56] = (0x10000).to_bytes(8, "little")
-    header[32:40] = (64).to_bytes(8, "little")  # e_phoff
-    return bytes(header + phdr)
+    num_phdrs = 1 + (1 if interp is not None else 0) + (1 if needed else 0)
+    ehdr_size = 64
+    phdr_size = 56
+    data_off = ehdr_size + num_phdrs * phdr_size
+    blob = bytearray()
+
+    interp_off = interp_len = 0
+    if interp is not None:
+        interp_off = data_off + len(blob)
+        interp_len = len(interp)
+        blob.extend(interp)
+
+    dyn_off = dyn_len = 0
+    if needed:
+        while (data_off + len(blob)) % 8:
+            blob.append(0)
+        strtab_off = data_off + len(blob)
+        blob.extend(strtab)
+        while (data_off + len(blob)) % 8:
+            blob.append(0)
+        dyn_off = data_off + len(blob)
+        for tag, val in dyn_entries:
+            if tag == 5:  # DT_STRTAB
+                val = strtab_off
+            blob.extend(struct.pack("<qQ", tag, val))
+        dyn_len = len(dyn_entries) * 16
+
+    file_size = data_off + len(blob)
+
+    # PT_LOAD (align configurable to test 16 KiB check)
+    phdrs.append(struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, file_size, file_size, align))
+    if interp is not None:
+        phdrs.append(
+            struct.pack("<IIQQQQQQ", 3, 4, interp_off, interp_off, interp_off, interp_len, interp_len, 1)
+        )
+    if needed:
+        phdrs.append(
+            struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, dyn_len, dyn_len, 8)
+        )
+
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        3,  # ET_DYN
+        183,  # EM_AARCH64
+        1,  # EV_CURRENT
+        0,  # e_entry
+        ehdr_size,  # e_phoff
+        0,  # e_shoff
+        0,  # e_flags
+        ehdr_size,
+        phdr_size,
+        len(phdrs),
+        0,
+        0,
+        0,
+    )
+    return ehdr + b"".join(phdrs) + bytes(blob)
 
 
 class AndroidKernelSuPackagingTests(TestCase):
@@ -103,20 +161,13 @@ class AndroidKernelSuPackagingTests(TestCase):
     def test_build_script_creates_expected_module_zip(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            tarball = root / "rusttier-one-v0.1.0-linux-aarch64-musl.tar.gz"
-            elf = make_minimal_aarch64_static_elf()
+            elf = make_arm64_bionic_elf()
             bin_path = root / "rusttier-one"
             bin_path.write_bytes(elf)
-            with tarfile.open(tarball, "w:gz") as archive:
-                info = tarfile.TarInfo("rusttier-one-v0.1.0-linux-aarch64-musl/bin/rusttier-one")
-                info.mode = 0o755
-                info.size = len(elf)
-                with bin_path.open("rb") as stream:
-                    archive.addfile(info, stream)
 
             out_dir = root / "out"
             subprocess.run(
-                ["bash", str(MODULE_DIR / "build.sh"), "0.1.0", str(tarball), str(out_dir)],
+                ["bash", str(MODULE_DIR / "build.sh"), "0.1.0", str(bin_path), str(out_dir)],
                 check=True,
                 stdout=subprocess.DEVNULL,
             )
@@ -145,7 +196,41 @@ class AndroidKernelSuPackagingTests(TestCase):
                 bin_mode = stat.S_IMODE(archive.getinfo("bin/rusttier-one").external_attr >> 16)
                 self.assertEqual(bin_mode, 0o755)
                 self.assertEqual(archive.read("bin/rusttier-one"), elf)
-                self.assertIn(b"mlstrustedobject", archive.read("sepolicy.rule"))
+                sepolicy = archive.read("sepolicy.rule")
+                self.assertIn(b"mlstrustedobject", sepolicy)
+                self.assertIn(b"dnsproxyd_socket", sepolicy)
+                self.assertIn(
+                    b"SSL_CERT_DIR=/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts",
+                    archive.read("service.sh"),
+                )
+
+    def test_build_script_rejects_non_bionic_or_misaligned_binaries(self):
+        cases = (
+            ("static-musl", make_arm64_bionic_elf(interp=None, needed=())),
+            (
+                "unbundled-cxx",
+                make_arm64_bionic_elf(needed=(b"libc.so\x00", b"libc++_shared.so\x00")),
+            ),
+            ("unaligned-4k", make_arm64_bionic_elf(align=4096)),
+        )
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for label, payload in cases:
+                with self.subTest(case=label):
+                    bin_path = root / label
+                    bin_path.write_bytes(payload)
+                    result = subprocess.run(
+                        [
+                            "bash",
+                            str(MODULE_DIR / "build.sh"),
+                            "0.1.0",
+                            str(bin_path),
+                            str(root / f"out-{label}"),
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
 
 
 if __name__ == "__main__":

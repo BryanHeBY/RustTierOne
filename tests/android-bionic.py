@@ -26,6 +26,7 @@ def main():
     parser.add_argument("--runner", help="optional QEMU user-mode executable for the target")
     parser.add_argument("--c-sdk", type=Path, help="staged or unpacked C SDK to test with the same runtime")
     parser.add_argument("--sdk-host", type=Path, help="build output of the ARM64 JNI loading example")
+    parser.add_argument("--daemon", action="store_true", help="also run rusttier-linux and android-ksu daemon unit tests")
     args = parser.parse_args()
     runtime = args.runtime.resolve()
     suffix = TARGET_SUFFIX[args.target]
@@ -58,6 +59,30 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rusttier-bionic-") as work:
         library_path = str(libraries)
         tests = [(exe, ["--include-ignored", "--test-threads=1"]) for exe in executables]
+        if args.daemon:
+            for crate, extra in (
+                ("rusttier-linux", []),
+                ("rusttier-daemon", ["--no-default-features", "--features", "android-ksu"]),
+            ):
+                daemon_build = subprocess.run(
+                    ["cargo", "test", "--locked", "-p", crate, "--lib", "--no-run",
+                     "--target", args.target, *extra, "--message-format=json-render-diagnostics"],
+                    cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True,
+                )
+                if daemon_build.returncode:
+                    return daemon_build.returncode
+                expected = crate.replace("-", "_")
+                daemon_exes = [
+                    Path(message["executable"]).resolve()
+                    for message in map(json.loads, daemon_build.stdout.splitlines())
+                    if message.get("reason") == "compiler-artifact"
+                    and message.get("executable")
+                    and message["target"]["name"] == expected
+                    and message["profile"]["test"]
+                ]
+                if len(daemon_exes) != 1:
+                    parser.error(f"expected one {crate} test executable, found {len(daemon_exes)}")
+                tests.append((daemon_exes[0], ["--test-threads=1"]))
         if args.c_sdk:
             sdk = args.c_sdk.resolve()
             sdk_libraries = sdk / "lib"

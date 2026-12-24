@@ -25,7 +25,7 @@ while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
     else
         set -- --management-allow-peer-uid 0
     fi
-    SSL_CERT_DIR=/system/etc/security/cacerts \
+    SSL_CERT_DIR=/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts \
         "$DAEMON_BIN" -U -D "$STATE_DIR" \
         --management-socket "$SOCKET_PATH" \
         "$@" \

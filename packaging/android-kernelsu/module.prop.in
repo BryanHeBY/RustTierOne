@@ -3,4 +3,4 @@ name=RustTierOne Daemon
 version=v@VERSION@
 versionCode=@VERSION_CODE@
 author=RustTierOne
-description=Static RustTierOne daemon exposing a peer-authenticated Unix management socket for the unprivileged RustTierOne KSU app.
+description=Native Android Bionic RustTierOne daemon exposing a peer-authenticated Unix management socket for the unprivileged RustTierOne KSU app.

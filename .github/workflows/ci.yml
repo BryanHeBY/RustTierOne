@@ -95,6 +95,7 @@ jobs:
             rusttier-daemon/peer-network-ips
             rusttier-daemon/network-probe
             rusttier-daemon/peer-speed-test
+            rusttier-daemon/android-ksu
             rusttier-daemon/linux-split-dns
             'rusttier-daemon/moon-endpoints,rusttier-daemon/peer-display-names'
             'rusttier-daemon/peer-display-names,rusttier-daemon/peer-network-ips'
@@ -376,36 +377,6 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  android-kernelsu:
-    name: Android KernelSU module
-    needs: linux-musl
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: rusttier-one-linux-aarch64-musl-tar
-          path: incoming
-      - name: Package and verify the KernelSU module
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y binutils
-          python3 -B -m unittest discover -s packaging -p test_android_kernelsu.py
-          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
-          bash packaging/android-kernelsu/build.sh "$version" \
-            "incoming/rusttier-one-v$version-linux-aarch64-musl.tar.gz" \
-            target/android-kernelsu
-      - name: Upload the Android KernelSU module
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rusttier-one-android-arm64-kernelsu-module
-          path: target/android-kernelsu/*.zip
-          compression-level: 0
-          if-no-files-found: error
-
   macos:
     name: macOS ARM64
     runs-on: macos-15
@@ -613,8 +584,11 @@ jobs:
         with:
           key: android-ndk-28.2-${{ matrix.arch }}
           save-if: ${{ github.event_name == 'push' }}
-      - name: Lint the Android SDK
-        run: cargo clippy --locked -p rusttier-sys -p rusttier -p rusttier-android -p rusttier-ffi --lib --tests --all-features --target "$RUST_TARGET" -- -D warnings
+      - name: Lint the Android SDK and Bionic daemon
+        run: |
+          cargo clippy --locked -p rusttier-sys -p rusttier -p rusttier-android -p rusttier-ffi --lib --tests --all-features --target "$RUST_TARGET" -- -D warnings
+          cargo clippy --locked -p rusttier-linux -p rusttier-cli -p rusttier-management-client --lib --bins --tests --target "$RUST_TARGET" -- -D warnings
+          cargo clippy --locked -p rusttier-daemon --lib --bins --tests --no-default-features --features android-ksu --target "$RUST_TARGET" -- -D warnings
       - name: Run SDK tests with Android Bionic
         env:
           RUNTIME_ARCH: ${{ matrix.arch }}
@@ -637,7 +611,7 @@ jobs:
             sh examples/android-sdk-host/build.sh "$sdk" target/android-sdk-host
             sdk_host=(--sdk-host target/android-sdk-host)
           fi
-          args=("$runtime" --target "$RUST_TARGET" --c-sdk "$sdk" "${sdk_host[@]}")
+          args=("$runtime" --target "$RUST_TARGET" --c-sdk "$sdk" --daemon "${sdk_host[@]}")
           if [[ -n "$QEMU" ]]; then
             args+=(--runner "$QEMU")
           fi
@@ -649,6 +623,24 @@ jobs:
             ~/.gradle/caches/modules-2
             ~/.gradle/wrapper/dists
           key: android-gradle-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('apps/android/**/*.gradle.kts', 'apps/android/gradle.properties', 'apps/android/gradle/wrapper/gradle-wrapper.properties') }}
+      - name: Package and verify the Android Bionic KernelSU module
+        if: matrix.arch == 'arm64'
+        run: |
+          cargo build --locked --release -p rusttier-daemon --bin rusttier-one --no-default-features --features android-ksu --target aarch64-linux-android
+          python3 tests/android-elf.py --executable target/aarch64-linux-android/release/rusttier-one
+          python3 -B -m unittest discover -s packaging -p test_android_kernelsu.py
+          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+          bash packaging/android-kernelsu/build.sh "$version" \
+            target/aarch64-linux-android/release/rusttier-one \
+            target/android-kernelsu
+      - name: Upload the Android KernelSU module
+        if: matrix.arch == 'arm64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusttier-one-android-arm64-kernelsu-module
+          path: target/android-kernelsu/*.zip
+          compression-level: 0
+          if-no-files-found: error
       - name: Build the Android app
         env:
           APP_ABI: ${{ matrix.arch == 'arm64' && 'arm64-v8a' || 'x86_64' }}

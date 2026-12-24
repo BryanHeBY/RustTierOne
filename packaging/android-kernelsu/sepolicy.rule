@@ -17,3 +17,5 @@ allow untrusted_app_all magisk unix_stream_socket { connectto }
 
 allow su tun_device chr_file { open read write ioctl getattr }
 allow su su netlink_route_socket { create bind connect getattr setopt getopt read write nlmsg_read nlmsg_write }
+allow su netd unix_stream_socket { connectto }
+allow su dnsproxyd_socket sock_file { write getattr }

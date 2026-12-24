@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Package a static aarch64-musl rusttier-one binary into a deterministic KernelSU module ZIP.
+# Package an Android ARM64 Bionic rusttier-one binary into a deterministic KernelSU module ZIP.
 set -euo pipefail
 export LC_ALL=C
 
 if (( $# != 3 )); then
-    echo "Usage: $0 VERSION AARCH64_MUSL_TARBALL OUTPUT_DIR" >&2
+    echo "Usage: $0 VERSION ANDROID_ARM64_BIN OUTPUT_DIR" >&2
     exit 2
 fi
 
 version=$1
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version: $version" >&2; exit 2; }
-archive=$(realpath "$2")
+binary_src=$(realpath "$2")
 mkdir -p "$3"
 output=$(realpath "$3")
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -19,15 +19,8 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
 binary="$scratch/rusttier-one"
-tar -xOzf "$archive" "rusttier-one-v$version-linux-aarch64-musl/bin/rusttier-one" > "$binary"
-header=$(readelf -h "$binary")
-program_headers=$(readelf -lW "$binary")
-dynamic=$(readelf -dW "$binary")
-if [[ $header != *ELF64* || $header != *AArch64* ||
-      $program_headers == *INTERP* || $dynamic == *NEEDED* ]]; then
-    echo "$archive must contain a static aarch64 daemon" >&2
-    exit 1
-fi
+cp "$binary_src" "$binary"
+python3 "$project/tests/android-elf.py" --executable "$binary"
 
 IFS=. read -r major minor patch <<< "$version"
 version_code=$(( major * 10000 + minor * 100 + patch ))
