@@ -1090,15 +1090,20 @@ int Node::sendMoonSpeedMessage(uint64_t world, uint64_t recipient, int64_t socke
 	if (packet.size() > mtu) {
 		return -1;
 	}
-	return putDirectPacket(nullptr, socket, address, packet.data(), packet.size());
+	return putDirectPacketStatus(nullptr, socket, address, packet.data(), packet.size());
 }
 
-bool Node::putDirectPacket(void* tPtr, int64_t socket, const InetAddress& address, const void* data, unsigned int length)
+int Node::putDirectPacketStatus(void* tPtr, int64_t socket, const InetAddress& address, const void* data, unsigned int length)
 {
 	int accepted = 0;
 	const ZT_RustTier_DirectDatagram event { socket, address, data, length, &accepted };
 	postEvent(tPtr, ZT_EVENT_RUSTTIER_DIRECT_DATAGRAM, &event);
-	return accepted != 0;
+	return accepted;
+}
+
+bool Node::putDirectPacket(void* tPtr, int64_t socket, const InetAddress& address, const void* data, unsigned int length)
+{
+	return putDirectPacketStatus(tPtr, socket, address, data, length) > 0;
 }
 
 World Node::planet() const

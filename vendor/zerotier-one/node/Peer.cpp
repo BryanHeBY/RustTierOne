@@ -706,7 +706,6 @@ unsigned int Peer::doPingAndKeepalive(void* tPtr, int64_t now)
 			}
 		}
 
-		bool deletionOccurred = false;
 		for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS; ++i) {
 			if (_paths[i].p) {
 				// Clean expired and reduced priority paths
@@ -721,18 +720,17 @@ unsigned int Peer::doPingAndKeepalive(void* tPtr, int64_t now)
 				}
 				else {
 					_paths[i] = _PeerPath();
-					deletionOccurred = true;
 				}
 			}
-			if (! _paths[i].p || deletionOccurred) {
-				for (unsigned int j = i; j < ZT_MAX_PEER_NETWORK_PATHS; ++j) {
-					if (_paths[j].p && i != j) {
-						_paths[i] = _paths[j];
-						_paths[j] = _PeerPath();
-						break;
-					}
+		}
+		unsigned int writeIdx = 0;
+		for (unsigned int readIdx = 0; readIdx < ZT_MAX_PEER_NETWORK_PATHS; ++readIdx) {
+			if (_paths[readIdx].p) {
+				if (writeIdx != readIdx) {
+					_paths[writeIdx] = _paths[readIdx];
+					_paths[readIdx] = _PeerPath();
 				}
-				deletionOccurred = false;
+				++writeIdx;
 			}
 		}
 #ifndef ZT_NO_PEER_METRICS

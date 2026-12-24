@@ -270,11 +270,20 @@ class Switch {
 	inline RXQueueEntry* _findRXQueueEntry(uint64_t packetId)
 	{
 		const unsigned int current = static_cast<unsigned int>(_rxQueuePtr.load());
+		RXQueueEntry* freeSlot = nullptr;
 		for (unsigned int k = 1; k <= ZT_RX_QUEUE_SIZE; ++k) {
 			RXQueueEntry* rq = &(_rxQueue[(current - k) % ZT_RX_QUEUE_SIZE]);
-			if ((rq->packetId == packetId) && (rq->timestamp)) {
-				return rq;
+			if (rq->timestamp) {
+				if (rq->packetId == packetId) {
+					return rq;
+				}
 			}
+			else if (! freeSlot) {
+				freeSlot = rq;
+			}
+		}
+		if (freeSlot) {
+			return freeSlot;
 		}
 		++_rxQueuePtr;
 		return &(_rxQueue[static_cast<unsigned int>(current) % ZT_RX_QUEUE_SIZE]);

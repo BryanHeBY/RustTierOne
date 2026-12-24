@@ -249,17 +249,13 @@ ifeq ($(CC_MACH),arm64)
 	ZT_ARCHITECTURE=4
 	ZT_SSO_SUPPORTED=1
 	ZT_USE_X64_ASM_ED25519=0
-	ifneq ($(ZT_CORE_ANDROID),1)
-		override DEFS+=-DZT_NO_TYPE_PUNNING -DZT_ARCH_ARM_HAS_NEON -march=armv8-a+crypto -mtune=generic -mstrict-align
-	endif
+	override DEFS+=-DZT_NO_TYPE_PUNNING -DZT_ARCH_ARM_HAS_NEON -march=armv8-a+crypto -mtune=generic -mstrict-align
 endif
 ifeq ($(CC_MACH),aarch64)
 	ZT_ARCHITECTURE=4
 	ZT_SSO_SUPPORTED=1
 	ZT_USE_X64_ASM_ED25519=0
-	ifneq ($(ZT_CORE_ANDROID),1)
-		override DEFS+=-DZT_NO_TYPE_PUNNING -DZT_ARCH_ARM_HAS_NEON -march=armv8-a+crypto -mtune=generic -mstrict-align
-	endif
+	override DEFS+=-DZT_NO_TYPE_PUNNING -DZT_ARCH_ARM_HAS_NEON -march=armv8-a+crypto -mtune=generic -mstrict-align
 	ifeq ($(ZT_CONTROLLER),1)
 		EXT_ARCH=arm64
 	endif

@@ -116,6 +116,7 @@ class Node : public NetworkController::Sender {
 		return (_cb.wirePacketSendFunction(reinterpret_cast<ZT_Node*>(this), _uPtr, tPtr, localSocket, reinterpret_cast<const struct sockaddr_storage*>(&addr), data, len, ttl) == 0);
 	}
 	bool putDirectPacket(void* tPtr, int64_t socket, const InetAddress& address, const void* data, unsigned int length);
+	int putDirectPacketStatus(void* tPtr, int64_t socket, const InetAddress& address, const void* data, unsigned int length);
 
 	inline void putFrame(void* tPtr, uint64_t nwid, void** nuptr, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len)
 	{

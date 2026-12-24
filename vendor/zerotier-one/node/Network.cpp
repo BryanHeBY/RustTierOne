@@ -467,8 +467,10 @@ static _doZtFilterResult _doZtFilter(
 				cf |= ownershipVerificationMask;
 				if ((etherType == ZT_ETHERTYPE_IPV4) && (frameLen >= 20) && (frameData[9] == 0x06)) {
 					const unsigned int headerLen = 4 * (frameData[0] & 0xf);
-					cf |= (uint64_t)frameData[headerLen + 13];
-					cf |= (((uint64_t)(frameData[headerLen + 12] & 0x0f)) << 8);
+					if ((headerLen >= 20) && (frameLen >= headerLen + 14)) {
+						cf |= (uint64_t)frameData[headerLen + 13];
+						cf |= (((uint64_t)(frameData[headerLen + 12] & 0x0f)) << 8);
+					}
 				}
 				else if (etherType == ZT_ETHERTYPE_IPV6) {
 					unsigned int pos = 0, proto = 0;

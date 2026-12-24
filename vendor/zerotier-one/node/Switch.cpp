@@ -152,7 +152,7 @@ void Switch::onRemotePacket(void* tPtr, const int64_t localSocket, const InetAdd
 					const unsigned int fragmentNumber = fragment.fragmentNumber();
 					const unsigned int totalFragments = fragment.totalFragments();
 
-					if ((totalFragments <= ZT_MAX_PACKET_FRAGMENTS) && (fragmentNumber < ZT_MAX_PACKET_FRAGMENTS) && (fragmentNumber > 0) && (totalFragments > 1)) {
+					if ((totalFragments <= ZT_MAX_PACKET_FRAGMENTS) && (fragmentNumber < ZT_MAX_PACKET_FRAGMENTS) && (fragmentNumber > 0) && (totalFragments > 1) && (fragmentNumber < totalFragments)) {
 						// Fragment appears basically sane. Its fragment number must be
 						// 1 or more, since a Packet with fragmented bit set is fragment 0.
 						// Total fragments must be more than 1, otherwise why are we
@@ -160,7 +160,7 @@ void Switch::onRemotePacket(void* tPtr, const int64_t localSocket, const InetAdd
 
 						RXQueueEntry* const rq = _findRXQueueEntry(fragmentPacketId);
 						Mutex::Lock rql(rq->lock);
-						if (rq->packetId != fragmentPacketId) {
+						if ((! rq->timestamp) || (rq->packetId != fragmentPacketId)) {
 							// No packet found, so we received a fragment without its head.
 
 							rq->flowId = flowId;
@@ -179,16 +179,30 @@ void Switch::onRemotePacket(void* tPtr, const int64_t localSocket, const InetAdd
 
 							if (Utils::countBits(rq->haveFragments |= (1 << fragmentNumber)) == totalFragments) {
 								// We have all fragments -- assemble and process full Packet
-
+								unsigned int totalLen = rq->frag0.size();
+								bool fits = true;
 								for (unsigned int f = 1; f < totalFragments; ++f) {
-									rq->frag0.append(rq->frags[f - 1].payload(), rq->frags[f - 1].payloadLength());
+									const unsigned int partLen = rq->frags[f - 1].payloadLength();
+									if (partLen > rq->frag0.capacity() || totalLen > rq->frag0.capacity() - partLen) {
+										fits = false;
+										break;
+									}
+									totalLen += partLen;
 								}
-
-								if (rq->frag0.tryDecode(RR, tPtr, flowId)) {
-									rq->timestamp = 0;	 // packet decoded, free entry
+								if (! fits) {
+									rq->timestamp = 0;
 								}
 								else {
-									rq->complete = true;   // set complete flag but leave entry since it probably needs WHOIS or something
+									for (unsigned int f = 1; f < totalFragments; ++f) {
+										rq->frag0.append(rq->frags[f - 1].payload(), rq->frags[f - 1].payloadLength());
+									}
+
+									if (rq->frag0.tryDecode(RR, tPtr, flowId)) {
+										rq->timestamp = 0;	 // packet decoded, free entry
+									}
+									else {
+										rq->complete = true;   // set complete flag but leave entry since it probably needs WHOIS or something
+									}
 								}
 							}
 						}	// else this is a duplicate fragment, ignore
@@ -250,7 +264,7 @@ void Switch::onRemotePacket(void* tPtr, const int64_t localSocket, const InetAdd
 
 					RXQueueEntry* const rq = _findRXQueueEntry(packetId);
 					Mutex::Lock rql(rq->lock);
-					if (rq->packetId != packetId) {
+					if ((! rq->timestamp) || (rq->packetId != packetId)) {
 						// If we have no other fragments yet, create an entry and save the head
 
 						rq->flowId = flowId;
@@ -268,15 +282,30 @@ void Switch::onRemotePacket(void* tPtr, const int64_t localSocket, const InetAdd
 							// We have all fragments -- assemble and process full Packet
 
 							rq->frag0.init(data, len, path, now);
+							unsigned int totalLen = rq->frag0.size();
+							bool fits = true;
 							for (unsigned int f = 1; f < rq->totalFragments; ++f) {
-								rq->frag0.append(rq->frags[f - 1].payload(), rq->frags[f - 1].payloadLength());
+								const unsigned int partLen = rq->frags[f - 1].payloadLength();
+								if (partLen > rq->frag0.capacity() || totalLen > rq->frag0.capacity() - partLen) {
+									fits = false;
+									break;
+								}
+								totalLen += partLen;
 							}
-
-							if (rq->frag0.tryDecode(RR, tPtr, flowId)) {
-								rq->timestamp = 0;	 // packet decoded, free entry
+							if (! fits) {
+								rq->timestamp = 0;
 							}
 							else {
-								rq->complete = true;   // set complete flag but leave entry since it probably needs WHOIS or something
+								for (unsigned int f = 1; f < rq->totalFragments; ++f) {
+									rq->frag0.append(rq->frags[f - 1].payload(), rq->frags[f - 1].payloadLength());
+								}
+
+								if (rq->frag0.tryDecode(RR, tPtr, flowId)) {
+									rq->timestamp = 0;	 // packet decoded, free entry
+								}
+								else {
+									rq->complete = true;   // set complete flag but leave entry since it probably needs WHOIS or something
+								}
 							}
 						}
 						else {
@@ -517,7 +546,6 @@ void Switch::onLocalEthernet(
 		// Destination is another ZeroTier peer on the same network
 
 		Address toZT(to.toAddress(network->id()));	 // since in-network MACs are derived from addresses and network IDs, we can reverse this
-		SharedPtr<Peer> toPeer(RR->topology->getPeer(tPtr, toZT));
 
 		if (! network->filterOutgoingPacket(tPtr, false, RR->identity.address(), toZT, from, to, (const uint8_t*)data, len, etherType, vlanId, qosBucket, authorization)) {
 			RR->t->outgoingNetworkFrameDropped(tPtr, network, from, to, etherType, vlanId, len, "filter blocked");
@@ -990,15 +1018,20 @@ unsigned long Switch::doTimerTasks(void* tPtr, int64_t now)
 	for (unsigned int ptr = 0; ptr < ZT_RX_QUEUE_SIZE; ++ptr) {
 		RXQueueEntry* const rq = &(_rxQueue[ptr]);
 		Mutex::Lock rql(rq->lock);
-		if ((rq->timestamp) && (rq->complete)) {
-			if ((rq->frag0.tryDecode(RR, tPtr, rq->flowId)) || ((now - rq->timestamp) > ZT_RECEIVE_QUEUE_TIMEOUT)) {
-				rq->timestamp = 0;
-			}
-			else {
-				const Address src(rq->frag0.source());
-				if (! RR->topology->getPeer(tPtr, src)) {
-					requestWhois(tPtr, now, src);
+		if (rq->timestamp) {
+			if (rq->complete) {
+				if ((rq->frag0.tryDecode(RR, tPtr, rq->flowId)) || ((now - rq->timestamp) > ZT_RECEIVE_QUEUE_TIMEOUT)) {
+					rq->timestamp = 0;
 				}
+				else {
+					const Address src(rq->frag0.source());
+					if (! RR->topology->getPeer(tPtr, src)) {
+						requestWhois(tPtr, now, src);
+					}
+				}
+			}
+			else if ((now - rq->timestamp) > ZT_FRAGMENT_REASSEMBLY_TIMEOUT) {
+				rq->timestamp = 0;
 			}
 		}
 	}
@@ -1163,7 +1196,20 @@ void Switch::_sendViaPaths(
 			packet.armor(peer->key(), encrypt, false, peer->aesKeysIfSupported(), peer->identity());
 		}
 		if (expectReply) {
-			RR->node->expectReplyTo(packet.packetId());
+			switch (verb) {
+				case Packet::VERB_FRAME:
+				case Packet::VERB_EXT_FRAME:
+				case Packet::VERB_USER_MESSAGE:
+				case Packet::VERB_OK:
+				case Packet::VERB_ERROR:
+				case Packet::VERB_ACK:
+				case Packet::VERB_PUSH_DIRECT_PATHS:
+				case Packet::VERB_QOS_MEASUREMENT:
+					break;
+				default:
+					RR->node->expectReplyTo(packet.packetId());
+					break;
+			}
 		}
 	}
 

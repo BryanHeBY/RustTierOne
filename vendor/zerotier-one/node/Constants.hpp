@@ -297,7 +297,12 @@
 /**
  * Size of RX queue
  */
-#define ZT_RX_QUEUE_SIZE 32
+#define ZT_RX_QUEUE_SIZE 64
+
+/**
+ * Maximum lifetime (in ms) of an incomplete fragment reassembly entry
+ */
+#define ZT_FRAGMENT_REASSEMBLY_TIMEOUT 2000
 
 /**
  * Size of TX queue
