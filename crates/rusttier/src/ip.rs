@@ -16,7 +16,7 @@ use crate::runtime::{AuthorizedPacket, IpMtu, PacketDelivery, PortToken, ip_mtu_
 use crate::{AddressPrefix, FramePort, NetworkConfig, RuntimeError};
 use neighbor::link_local;
 
-const QUEUE_CAPACITY: usize = 64;
+const QUEUE_CAPACITY: usize = 256;
 type Reply = oneshot::Sender<io::Result<()>>;
 
 /// An IP packet endpoint for a caller-owned TUN or userspace IP stack.

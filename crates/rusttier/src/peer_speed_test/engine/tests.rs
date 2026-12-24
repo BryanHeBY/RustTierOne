@@ -2681,3 +2681,91 @@ fn an_independent_stream_cannot_spend_another_senders_shared_turn() {
     }
     assert_eq!(link.counts, [8 * (UNPACED_BATCH / 3), 2, 2, 0, 0]);
 }
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn responder_stops_moon_tcp_download_immediately_on_complete() {
+    let start = Instant::now();
+    let opts = PeerSpeedTestOptions::unpaced(5_000);
+    let mut session = sending_session(0, opts, start);
+    session.reply = None;
+    session.operation = Some(Operation::Download);
+    session.stage = Stage::SendDownload(SendTrain::new(start));
+    let mut wire = TestLink::new(CLIENT);
+    let outcome = session
+        .receive(
+            &mut wire,
+            Message::Complete,
+            start + Duration::from_millis(50),
+        )
+        .unwrap();
+    assert!(matches!(outcome, Outcome::RemoteCompleted));
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn disconnected_moon_tcp_upload_fails_immediately_preserving_confirmed_download() {
+    struct DisconnectedLink;
+    impl Link for DisconnectedLink {
+        fn authorize(&mut self, _peer: u64, _network: u64) -> Result<bool, RuntimeError> {
+            Ok(true)
+        }
+        fn send(
+            &mut self,
+            _peer: u64,
+            _route: Route,
+            _payload: &[u8],
+        ) -> Result<bool, RuntimeError> {
+            Err(io::Error::from(io::ErrorKind::NotConnected).into())
+        }
+    }
+
+    let start = Instant::now();
+    let opts = PeerSpeedTestOptions::unpaced(5_000);
+    let address = "192.0.2.10:9993".parse().unwrap();
+    let endpoint = crate::ResolvedMoonEndpoint::stream(
+        13,
+        SERVER,
+        address,
+        crate::moon_tcp::FIRST_STREAM_SOCKET,
+    )
+    .unwrap();
+    let mut session = sending_session(0, opts, start);
+    session.route = Route::moon(endpoint);
+    session.operation = Some(Operation::Upload);
+    session.stage = Stage::SendUpload(SendTrain::new(start));
+    let (confirmed_tx, confirmed_rx) = tokio::sync::watch::channel(None);
+    let download = PeerSpeedTestDirection {
+        bytes_sent: 0,
+        bytes_received: 4096,
+        duration: Duration::from_secs(5),
+    };
+    let partial = PeerMeasurementResult {
+        peer_id: SERVER,
+        network_id: NETWORK,
+        rtt: Duration::from_millis(10),
+        jitter: None,
+        upload: None,
+        download: Some(download),
+    };
+    confirmed_tx.send_replace(Some(partial));
+    let (reply, mut result_rx) = tokio::sync::oneshot::channel();
+    session.reply = Some(Reply::MoonMeasurement(reply));
+    session.plan = Some(ClientPlan {
+        mode: PeerMeasurementMode::Both,
+        result: partial,
+        confirmed: Some(confirmed_tx),
+    });
+    let mut engine = Engine {
+        session: Some(session),
+        ..Engine::default()
+    };
+    let mut link = DisconnectedLink;
+    engine.tick(&mut link, start + Duration::from_millis(10));
+    assert!(!engine.active());
+    assert!(matches!(
+        result_rx.try_recv().unwrap(),
+        Err(PeerSpeedTestError::Timeout)
+    ));
+    assert_eq!(confirmed_rx.borrow().unwrap().download, Some(download));
+}

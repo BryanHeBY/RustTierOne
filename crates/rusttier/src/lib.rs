@@ -101,7 +101,9 @@ pub use state::directory_watch::{StateDirectoryWatch, is_state_alias};
 #[doc(hidden)]
 pub use state::files as state_files;
 pub use state::{DirectoryStateStore, StateKey, StateStore};
-pub use transport::{IncomingPacket, OutgoingPacket, UdpTransport, WireTransport, receive_udp};
+pub use transport::{
+    IncomingPacket, OutgoingPacket, UdpTransport, WireTransport, configure_udp_socket, receive_udp,
+};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use transport::{is_overlay_interface, udp_endpoint_candidates, watch_udp_endpoints};
 

@@ -1149,3 +1149,316 @@ async fn delivers_native_rule_diagnostics_and_remote_traces() {
     sender_runtime.shutdown().await.unwrap();
     receiver_runtime.shutdown().await.unwrap();
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn configure_udp_socket_disables_pmtu_discovery_and_dontfrag() {
+    use std::os::fd::AsRawFd;
+
+    const IP_MTU_DISCOVER: libc::c_int = 10;
+    const IPV6_MTU_DISCOVER: libc::c_int = 23;
+    const IPV6_DONTFRAG: libc::c_int = 62;
+
+    fn getsockopt_i32(fd: std::os::fd::RawFd, level: libc::c_int, opt: libc::c_int) -> i32 {
+        let mut val: libc::c_int = -1;
+        let mut len = std::mem::size_of_val(&val) as libc::socklen_t;
+        // SAFETY: `fd` is live and `val` matches `c_int` storage.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                level,
+                opt,
+                (&mut val as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt({level}, {opt}) failed");
+        val
+    }
+
+    let v4 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    crate::configure_udp_socket(&socket2::SockRef::from(&v4), false, false);
+    assert_eq!(
+        getsockopt_i32(v4.as_raw_fd(), libc::IPPROTO_IP, IP_MTU_DISCOVER),
+        0
+    );
+
+    let v6 = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .unwrap();
+    v6.set_only_v6(false).unwrap();
+    crate::configure_udp_socket(&socket2::SockRef::from(&v6), true, true);
+    assert_eq!(
+        getsockopt_i32(v6.as_raw_fd(), libc::IPPROTO_IP, IP_MTU_DISCOVER),
+        0
+    );
+    assert_eq!(
+        getsockopt_i32(v6.as_raw_fd(), libc::IPPROTO_IPV6, IPV6_MTU_DISCOVER),
+        0
+    );
+    assert_eq!(
+        getsockopt_i32(v6.as_raw_fd(), libc::IPPROTO_IPV6, IPV6_DONTFRAG),
+        0
+    );
+}
+
+#[test]
+fn fragmented_frames_reassemble_past_32_and_data_preserves_hello_reply() {
+    struct CaptureHost {
+        out: Vec<(SocketAddr, Vec<u8>)>,
+        frames: Vec<Vec<u8>>,
+    }
+
+    impl crate::Host for CaptureHost {
+        fn send_wire(&mut self, packet: crate::WirePacket<'_>) -> io::Result<()> {
+            self.out.push((packet.remote, packet.payload.to_vec()));
+            Ok(())
+        }
+
+        fn deliver_frame(&mut self, _network: u64, frame: crate::EthernetFrame<'_>) {
+            self.frames.push(frame.payload.to_vec());
+        }
+
+        fn configure_port(
+            &mut self,
+            _operation: crate::PortOperation,
+            _config: crate::NetworkConfig,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let network = 0xabcde12345000007;
+    let sender_address: SocketAddr = "10.21.1.1:9993".parse().unwrap();
+    let receiver_address: SocketAddr = "10.21.1.2:9993".parse().unwrap();
+    let sender_id = Identity::generate(None).unwrap();
+    let receiver_id = Identity::generate(None).unwrap();
+    let sender_dir = tempfile::tempdir().unwrap();
+    let receiver_dir = tempfile::tempdir().unwrap();
+    let mut sender_state = DirectoryStateStore::open(sender_dir.path()).unwrap();
+    let mut receiver_state = DirectoryStateStore::open(receiver_dir.path()).unwrap();
+    for (state, identity) in [
+        (&mut sender_state, &sender_id),
+        (&mut receiver_state, &receiver_id),
+    ] {
+        state
+            .save(
+                StateKey::IdentitySecret,
+                Some(identity.secret_string().unwrap().as_bytes()),
+            )
+            .unwrap();
+    }
+    let now = unix_ms().unwrap();
+    let signer = WorldSigningKey::generate().unwrap();
+    let world = receiver_id.address().as_u64();
+    let moon = sign_world(
+        WorldType::Moon,
+        world,
+        now as u64,
+        &signer,
+        signer.public_key(),
+        &[MoonRoot {
+            public_identity: receiver_id.public_string().unwrap(),
+            stable_endpoints: vec![receiver_address],
+        }],
+    )
+    .unwrap();
+    sender_state
+        .save(StateKey::Moon(world), Some(&moon))
+        .unwrap();
+    for (state, identity) in [
+        (&mut sender_state, &sender_id),
+        (&mut receiver_state, &receiver_id),
+    ] {
+        // Cached public network with default 2800-byte MTU and accept-all rule.
+        let cached = format!(
+            "v=7\nnwid={network:x}\nid={}\nr=1\nts={now:x}\nt=1\nf=2\nml=40\nR=\x01\\0\n",
+            identity.address()
+        );
+        state
+            .save(StateKey::Network(network), Some(cached.as_bytes()))
+            .unwrap();
+    }
+
+    let sender_host = std::rc::Rc::new(std::cell::RefCell::new(CaptureHost {
+        out: Vec::new(),
+        frames: Vec::new(),
+    }));
+    let receiver_host = std::rc::Rc::new(std::cell::RefCell::new(CaptureHost {
+        out: Vec::new(),
+        frames: Vec::new(),
+    }));
+
+    struct SharedHost(std::rc::Rc<std::cell::RefCell<CaptureHost>>);
+    impl crate::Host for SharedHost {
+        fn send_wire(&mut self, packet: crate::WirePacket<'_>) -> io::Result<()> {
+            self.0.borrow_mut().send_wire(packet)
+        }
+        fn deliver_frame(&mut self, network: u64, frame: crate::EthernetFrame<'_>) {
+            self.0.borrow_mut().deliver_frame(network, frame);
+        }
+        fn configure_port(
+            &mut self,
+            operation: crate::PortOperation,
+            config: crate::NetworkConfig,
+        ) -> io::Result<()> {
+            self.0.borrow_mut().configure_port(operation, config)
+        }
+    }
+
+    let mut sender = crate::Node::with_host(
+        sender_state,
+        SharedHost(sender_host.clone()),
+        NodeOptions::default(),
+        now,
+    )
+    .unwrap();
+    let mut receiver = crate::Node::with_host(
+        receiver_state,
+        SharedHost(receiver_host.clone()),
+        NodeOptions::default(),
+        now,
+    )
+    .unwrap();
+    sender.orbit(world, None).unwrap();
+    assert!(sender.restore_network(network).unwrap());
+    assert!(receiver.restore_network(network).unwrap());
+
+    let mut deadline = now;
+    let pump = |t: i64,
+                sender: &mut crate::Node<DirectoryStateStore>,
+                receiver: &mut crate::Node<DirectoryStateStore>,
+                deadline: &mut i64| {
+        for _ in 0..8 {
+            let s_pkts = std::mem::take(&mut sender_host.borrow_mut().out);
+            let r_pkts = std::mem::take(&mut receiver_host.borrow_mut().out);
+            if s_pkts.is_empty() && r_pkts.is_empty() {
+                break;
+            }
+            for (_, pkt) in s_pkts {
+                receiver
+                    .receive_wire(t, 0, sender_address, &pkt, deadline)
+                    .unwrap();
+            }
+            for (_, pkt) in r_pkts {
+                sender
+                    .receive_wire(t, 0, receiver_address, &pkt, deadline)
+                    .unwrap();
+            }
+        }
+    };
+    sender.background_tasks(now).unwrap();
+    receiver.background_tasks(now).unwrap();
+    pump(now, &mut sender, &mut receiver, &mut deadline);
+
+    let sender_mac = sender.network(network).unwrap().mac;
+    let receiver_mac = receiver.network(network).unwrap().mac;
+    sender_host.borrow_mut().out.clear();
+    receiver_host.borrow_mut().frames.clear();
+
+    // Send 40 fragmented 2800-byte frames, delivering all 40 heads before all 40 tails.
+    const FRAMES: usize = 40;
+    for i in 0..FRAMES {
+        let mut payload = vec![0x42; 2800];
+        payload[0] = i as u8;
+        sender
+            .send_frame(
+                now,
+                network,
+                crate::EthernetFrame {
+                    source: sender_mac,
+                    destination: receiver_mac,
+                    ether_type: 0x88b5,
+                    vlan_id: 0,
+                    payload: &payload,
+                },
+                &mut deadline,
+            )
+            .unwrap();
+    }
+    let packets = std::mem::take(&mut sender_host.borrow_mut().out);
+    let (tails, heads): (Vec<_>, Vec<_>) = packets
+        .into_iter()
+        .partition(|(_, pkt)| pkt.len() >= 14 && pkt[13] == 0xff);
+    assert_eq!(heads.len(), FRAMES, "expected 40 fragmented heads");
+    assert_eq!(tails.len(), FRAMES, "expected 40 fragmented tails");
+    for (_, pkt) in heads {
+        receiver
+            .receive_wire(now, 0, sender_address, &pkt, &mut deadline)
+            .unwrap();
+    }
+    for (_, pkt) in tails {
+        receiver
+            .receive_wire(now, 0, sender_address, &pkt, &mut deadline)
+            .unwrap();
+    }
+    assert_eq!(
+        receiver_host.borrow().frames.len(),
+        FRAMES,
+        "all 40 out-of-order fragmented frames must reassemble"
+    );
+
+    // Hold a HELLO reply across 9,000 VERB_FRAMEs (> 8,192 _expectingRepliesTo slots).
+    let hello_time = now + 61_000;
+    sender_host.borrow_mut().out.clear();
+    receiver_host.borrow_mut().out.clear();
+    sender.background_tasks(hello_time).unwrap();
+    let hello_pkts = std::mem::take(&mut sender_host.borrow_mut().out);
+    assert!(!hello_pkts.is_empty(), "expected periodic HELLO");
+    for (_, pkt) in hello_pkts {
+        receiver
+            .receive_wire(hello_time, 0, sender_address, &pkt, &mut deadline)
+            .unwrap();
+    }
+    let held_ok = std::mem::take(&mut receiver_host.borrow_mut().out);
+    assert!(!held_ok.is_empty(), "expected OK(HELLO) reply");
+
+    let before_lr = sender
+        .peer(receiver_id.address().as_u64())
+        .unwrap()
+        .unwrap()
+        .paths
+        .iter()
+        .map(|p| p.last_receive)
+        .max()
+        .unwrap_or(0);
+    for _ in 0..9_000 {
+        sender
+            .send_frame(
+                hello_time,
+                network,
+                crate::EthernetFrame {
+                    source: sender_mac,
+                    destination: receiver_mac,
+                    ether_type: 0x88b5,
+                    vlan_id: 0,
+                    payload: &[0x11; 64],
+                },
+                &mut deadline,
+            )
+            .unwrap();
+    }
+    sender_host.borrow_mut().out.clear();
+    let reply_time = hello_time + 500;
+    for (_, pkt) in held_ok {
+        sender
+            .receive_wire(reply_time, 0, receiver_address, &pkt, &mut deadline)
+            .unwrap();
+    }
+    let after_lr = sender
+        .peer(receiver_id.address().as_u64())
+        .unwrap()
+        .unwrap()
+        .paths
+        .iter()
+        .map(|p| p.last_receive)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        after_lr >= reply_time as u64 && after_lr > before_lr,
+        "OK(HELLO) must not be evicted by VERB_FRAME burst (before={before_lr}, after={after_lr}, reply_time={reply_time})"
+    );
+}

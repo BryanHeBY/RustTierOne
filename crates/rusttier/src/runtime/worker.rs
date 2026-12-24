@@ -228,9 +228,11 @@ enum WireEgress {
     Direct,
 }
 
+type QueuedPacket = (OutgoingPacket, WireEgress, u8);
+
 struct RuntimeHost<T> {
     ports: PortRegistry,
-    outgoing: mpsc::Sender<(OutgoingPacket, WireEgress)>,
+    outgoing: mpsc::Sender<QueuedPacket>,
     events: broadcast::Sender<RuntimeEvent>,
     transport: Arc<T>,
     #[cfg(feature = "peer-display-names")]
@@ -282,7 +284,7 @@ impl LocalFragments {
     fn enqueue(
         &mut self,
         packet: WirePacket<'_>,
-        queue: &mpsc::Sender<(OutgoingPacket, WireEgress)>,
+        queue: &mpsc::Sender<QueuedPacket>,
     ) -> Option<Result<(), QueueError>> {
         // Packet.hpp: the first 13 bytes are packet ID + destination. At
         // offset 13, 0xff is reserved for a continuation. Head flags are at
@@ -338,8 +340,9 @@ impl LocalFragments {
             let parts = std::iter::once(group.head)
                 .chain(group.middle)
                 .chain(std::iter::once(owned_packet(packet)));
-            for (slot, part) in slots.zip(parts) {
-                slot.send((part, WireEgress::Ordinary));
+            for (index, (slot, part)) in slots.zip(parts).enumerate() {
+                let group_size = if index == 0 { total as u8 } else { 0 };
+                slot.send((part, WireEgress::Ordinary, group_size));
             }
         }))
     }
@@ -366,7 +369,7 @@ impl<T> RuntimeHost<T> {
             None => self
                 .outgoing
                 .try_reserve()
-                .map(|slot| slot.send((owned_packet(packet), egress))),
+                .map(|slot| slot.send((owned_packet(packet), egress, 1))),
         };
         result.map_err(|error| match error {
             QueueError::Full(()) => {
@@ -527,7 +530,13 @@ pub(super) async fn run(
     {
         return Ok(());
     }
-    tokio::select! {
+    // Decouple transport writes from drive()'s tokio::select! task so a saturated
+    // TX command loop exhausting Tokio's cooperative budget cannot starve egress.
+    let transport_tx = transport.clone();
+    let sender = tokio::spawn(async move {
+        send_packets(transport_tx.as_ref(), packets, events, queues).await;
+    });
+    let result = tokio::select! {
         result = drive(node, transport.as_ref(), requests, ports, memberships, retired_ports, PrivateMessages {
             #[cfg(feature = "peer-display-names")]
             names: name_messages,
@@ -536,22 +545,35 @@ pub(super) async fn run(
             #[cfg(feature = "peer-speed-test")]
             speed_respondent: options.peer_speed_test_responder,
         }) => result,
-        () = send_packets(transport.as_ref(), packets, events, queues) => Ok(()),
         _ = stopped => Ok(()),
-    }
+    };
+    sender.abort();
+    result
 }
 
 async fn send_packets(
     transport: &impl WireTransport,
-    mut packets: mpsc::Receiver<(OutgoingPacket, WireEgress)>,
+    mut packets: mpsc::Receiver<QueuedPacket>,
     events: broadcast::Sender<RuntimeEvent>,
     queues: Arc<super::RuntimeQueueStats>,
 ) {
-    while let Some((packet, egress)) = packets.recv().await {
+    while let Some((packet, egress, group_size)) = packets.recv().await {
         let remote = packet.remote;
-        let result = match egress {
-            WireEgress::Ordinary => transport.send(packet).await,
-            WireEgress::Direct => transport.send_direct(packet).await,
+        let result = if group_size > 1 && matches!(egress, WireEgress::Ordinary) {
+            let mut group = Vec::with_capacity(usize::from(group_size));
+            group.push(packet);
+            while group.len() < usize::from(group_size) {
+                let Some((next, _, _)) = packets.recv().await else {
+                    break;
+                };
+                group.push(next);
+            }
+            transport.send_group(group).await
+        } else {
+            match egress {
+                WireEgress::Ordinary => transport.send(packet).await,
+                WireEgress::Direct => transport.send_direct(packet).await,
+            }
         };
         if let Err(error) = result {
             queues.transmit_errors.fetch_add(1, Ordering::Relaxed);
@@ -1194,12 +1216,7 @@ mod wire_queue_tests {
         }
     }
 
-    fn host(
-        capacity: usize,
-    ) -> (
-        RuntimeHost<Disconnected>,
-        mpsc::Receiver<(OutgoingPacket, WireEgress)>,
-    ) {
+    fn host(capacity: usize) -> (RuntimeHost<Disconnected>, mpsc::Receiver<QueuedPacket>) {
         let (outgoing, packets) = mpsc::channel(capacity);
         (
             RuntimeHost {

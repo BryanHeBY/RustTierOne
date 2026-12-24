@@ -492,12 +492,40 @@ impl Adapter {
             }
             return Ok(());
         }
+        let owns_destination = link.owns(header.destination);
+        self.refresh_neighbor(
+            owns_destination,
+            packet.destination,
+            local,
+            header.source,
+            packet.source,
+            Instant::now(),
+        );
         let _ = received.try_send(AuthorizedPacket {
             authorization,
             mtu_budget,
             payload: packet.payload,
         });
         Ok(())
+    }
+
+    fn refresh_neighbor(
+        &mut self,
+        owns_destination: bool,
+        destination_mac: Mac,
+        local_mac: Mac,
+        source_ip: IpAddr,
+        source_mac: Mac,
+        now: Instant,
+    ) {
+        if owns_destination
+            && destination_mac == local_mac
+            && let Some((mac, expiry)) = self.neighbors.get_mut(&source_ip)
+            && *mac == source_mac
+            && *expiry > now
+        {
+            *expiry = now + NEIGHBOR_LIFETIME;
+        }
     }
 
     fn invalidate_changed_neighbor(&mut self, address: IpAddr, announced: Mac) {
@@ -576,5 +604,40 @@ fn fail(reply: Option<Reply>, error: impl Into<io::Error>) {
 fn fail_pending(pending: Pending, kind: io::ErrorKind) {
     for (packet, _) in pending.packets {
         fail(packet.reply, kind);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incoming_unicast_ip_refreshes_matching_live_neighbor_only() {
+        let mut adapter = Adapter::default();
+        let local_mac = [2, 0, 0, 0, 0, 1];
+        let peer_mac = [2, 0, 0, 0, 0, 2];
+        let other_mac = [2, 0, 0, 0, 0, 3];
+        let peer_ip: IpAddr = "10.23.0.2".parse().unwrap();
+        let now = Instant::now();
+        let soon = now + Duration::from_secs(5);
+        adapter.neighbors.insert(peer_ip, (peer_mac, soon));
+
+        // Mismatched source MAC, non-local destination MAC, and non-owned destination IP must not refresh.
+        adapter.refresh_neighbor(true, local_mac, local_mac, peer_ip, other_mac, now);
+        assert_eq!(adapter.neighbors[&peer_ip].1, soon);
+        adapter.refresh_neighbor(true, other_mac, local_mac, peer_ip, peer_mac, now);
+        assert_eq!(adapter.neighbors[&peer_ip].1, soon);
+        adapter.refresh_neighbor(false, local_mac, local_mac, peer_ip, peer_mac, now);
+        assert_eq!(adapter.neighbors[&peer_ip].1, soon);
+
+        // Matching live entry extends by NEIGHBOR_LIFETIME.
+        adapter.refresh_neighbor(true, local_mac, local_mac, peer_ip, peer_mac, now);
+        assert_eq!(adapter.neighbors[&peer_ip].1, now + NEIGHBOR_LIFETIME);
+
+        // Expired entry must not be resurrected by unicast IP traffic.
+        let past = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+        adapter.neighbors.insert(peer_ip, (peer_mac, past));
+        adapter.refresh_neighbor(true, local_mac, local_mac, peer_ip, peer_mac, now);
+        assert_eq!(adapter.neighbors[&peer_ip].1, past);
     }
 }

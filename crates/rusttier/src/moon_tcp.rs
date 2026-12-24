@@ -31,8 +31,17 @@ pub(crate) const FIRST_STREAM_SOCKET: i64 = 1 << 62;
 const PREFACE: [u8; 4] = *b"RTM\x01";
 const MAX_STREAMS: usize = 256;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 const MIN_DATAGRAM: usize = 16;
+const INCOMING_CAPACITY: usize = 256;
+const STREAM_OUTGOING_CAPACITY: usize = 64;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TCP_USER_TIMEOUT_MS: libc::c_uint = 15_000;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TCP_NOTSENT_LOWAT_BYTES: libc::c_int = 65_536;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TCP_NOTSENT_LOWAT_OPT: libc::c_int = 25;
 
 struct Datagram {
     socket: i64,
@@ -73,7 +82,7 @@ pub struct MoonTcpStreams(Arc<Shared>);
 impl<T> MoonTcpTransport<T> {
     /// Wrap the existing underlay without changing how its normal packets are sent.
     pub fn new(underlay: T) -> (Self, MoonTcpStreams) {
-        let (sender, receiver) = mpsc::channel(64);
+        let (sender, receiver) = mpsc::channel(INCOMING_CAPACITY);
         let (closed, _) = broadcast::channel(MAX_STREAMS);
         let shared = Arc::new(Shared {
             ids: AtomicI64::new(FIRST_STREAM_SOCKET),
@@ -152,6 +161,48 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
         } else {
             self.send(packet).await
         }
+    }
+
+    async fn send_group(&self, packets: Vec<OutgoingPacket>) -> io::Result<()> {
+        let Some(first) = packets.first() else {
+            return Ok(());
+        };
+        if first.socket < FIRST_STREAM_SOCKET {
+            return self.underlay.send_group(packets).await;
+        }
+        let socket = first.socket;
+        let remote = first.remote;
+        if packets
+            .iter()
+            .any(|packet| !self.allow_path(None, packet.socket, packet.remote))
+        {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let connections = self.shared.connections.read().unwrap();
+        let session = connections
+            .get(&socket)
+            .filter(|session| session.remote == remote)
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let slots =
+            session
+                .outgoing
+                .try_reserve_many(packets.len())
+                .map_err(|error| match error {
+                    mpsc::error::TrySendError::Full(()) => {
+                        #[cfg(feature = "speed-diagnostics")]
+                        {
+                            session.observations.lock().unwrap().totals.ordinary_full += 1;
+                        }
+                        io::Error::from(io::ErrorKind::WouldBlock)
+                    }
+                    mpsc::error::TrySendError::Closed(()) => {
+                        io::Error::from(io::ErrorKind::NotConnected)
+                    }
+                })?;
+        for (slot, packet) in slots.zip(packets) {
+            slot.send(packet.payload);
+        }
+        Ok(())
     }
 
     fn try_enqueue_direct(&self, packet: WirePacket<'_>) -> Option<io::Result<()>> {
@@ -333,6 +384,7 @@ async fn attach(
     permit: OwnedSemaphorePermit,
 ) -> io::Result<i64> {
     stream.set_nodelay(true)?;
+    let lowat_enabled = configure_stream_socket(&stream);
     tokio::time::timeout(PROBE_TIMEOUT, async {
         stream.write_all(&PREFACE).await?;
         let mut preface = [0; 4];
@@ -344,7 +396,7 @@ async fn attach(
     })
     .await??;
     let socket = shared.ids.fetch_add(1, Ordering::Relaxed);
-    let (outgoing, packets) = mpsc::channel(32);
+    let (outgoing, packets) = mpsc::channel(STREAM_OUTGOING_CAPACITY);
     #[cfg(feature = "speed-diagnostics")]
     let observations = Observations::default();
     let (stop, stopped) = oneshot::channel();
@@ -366,6 +418,7 @@ async fn attach(
         let writes = write_frames(
             writer,
             packets,
+            lowat_enabled,
             #[cfg(feature = "speed-diagnostics")]
             observations,
         );
@@ -416,11 +469,76 @@ async fn read_frames(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn configure_stream_socket(stream: &TcpStream) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(20))
+        .with_interval(Duration::from_secs(5))
+        .with_retries(3);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
+    let fd = stream.as_raw_fd();
+    let timeout_ms = TCP_USER_TIMEOUT_MS;
+    // SAFETY: `fd` is owned by `stream` and `timeout_ms` matches `c_uint` storage.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            (&timeout_ms as *const libc::c_uint).cast(),
+            std::mem::size_of_val(&timeout_ms) as libc::socklen_t,
+        );
+    }
+    let lowat = TCP_NOTSENT_LOWAT_BYTES;
+    // SAFETY: `fd` is owned by `stream` and `lowat` matches `c_int` storage.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_NOTSENT_LOWAT_OPT,
+            (&lowat as *const libc::c_int).cast(),
+            std::mem::size_of_val(&lowat) as libc::socklen_t,
+        ) == 0
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn configure_stream_socket(_stream: &TcpStream) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn poll_notsent_writable(fd: std::os::fd::RawFd) -> io::Result<()> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` points to one initialized `pollfd`, and timeout 0 never blocks.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if rc == 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        return Ok(());
+    }
+}
+
 async fn write_frames(
     mut writer: OwnedWriteHalf,
     mut packets: mpsc::Receiver<Vec<u8>>,
+    lowat_enabled: bool,
     #[cfg(feature = "speed-diagnostics")] observations: Observations,
 ) -> io::Result<()> {
+    let mut frame = Vec::new();
     while let Some(data) = packets.recv().await {
         #[cfg(feature = "speed-diagnostics")]
         let started = {
@@ -430,9 +548,23 @@ async fn write_frames(
             now
         };
         let size = u16::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidData)?;
-        tokio::time::timeout(PROBE_TIMEOUT, async {
-            writer.write_u16(size).await?;
-            writer.write_all(&data).await
+        frame.clear();
+        frame.reserve(2 + data.len());
+        frame.extend_from_slice(&size.to_be_bytes());
+        frame.extend_from_slice(&data);
+        tokio::time::timeout(WRITE_TIMEOUT, async {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if lowat_enabled {
+                use std::os::fd::AsRawFd;
+                let fd = writer.as_ref().as_raw_fd();
+                writer
+                    .as_ref()
+                    .async_io(tokio::io::Interest::WRITABLE, || poll_notsent_writable(fd))
+                    .await?;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let _ = lowat_enabled;
+            writer.write_all(&frame).await
         })
         .await??;
         #[cfg(feature = "speed-diagnostics")]
@@ -529,6 +661,95 @@ mod tests {
             queue(socket, address, 6).unwrap().unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
+    }
+
+    #[tokio::test]
+    async fn send_group_admits_fragments_atomically_on_moon_tcp() {
+        let (wire, streams) = MoonTcpTransport::new(NoUdp);
+        let address = "192.0.2.30:8443".parse().unwrap();
+        let (outgoing, mut packets) = mpsc::channel(2);
+        let (_stop, _) = oneshot::channel();
+        let socket = FIRST_STREAM_SOCKET;
+        streams.0.connections.write().unwrap().insert(
+            socket,
+            Connection {
+                expected: None,
+                listener: None,
+                remote: address,
+                outgoing,
+                #[cfg(feature = "speed-diagnostics")]
+                observations: Observations::default(),
+                _stop,
+            },
+        );
+        let pkt = |value| OutgoingPacket {
+            socket,
+            remote: address,
+            ttl: 0,
+            payload: vec![value; MIN_DATAGRAM],
+        };
+        wire.send(pkt(1)).await.unwrap();
+        assert_eq!(
+            wire.send_group(vec![pkt(2), pkt(3)])
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(packets.try_recv().unwrap(), vec![1; MIN_DATAGRAM]);
+        assert!(packets.try_recv().is_err());
+        wire.send_group(vec![pkt(2), pkt(3)]).await.unwrap();
+        assert_eq!(packets.try_recv().unwrap(), vec![2; MIN_DATAGRAM]);
+        assert_eq!(packets.try_recv().unwrap(), vec![3; MIN_DATAGRAM]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn write_frames_respects_notsent_lowat_and_resumes_cleanly() {
+        assert!(WRITE_TIMEOUT > PROBE_TIMEOUT);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        client.set_nodelay(true).unwrap();
+        let lowat_enabled = configure_stream_socket(&client);
+        let (tx, rx) = mpsc::channel(STREAM_OUTGOING_CAPACITY);
+        let (_read, writer) = client.into_split();
+        let task = tokio::spawn(write_frames(
+            writer,
+            rx,
+            lowat_enabled,
+            #[cfg(feature = "speed-diagnostics")]
+            Observations::default(),
+        ));
+        let frame_count = 64usize;
+        let payload = vec![0x5a; 8192];
+        for _ in 0..frame_count {
+            tx.send(payload.clone()).await.unwrap();
+        }
+        drop(tx);
+        // Pause briefly so the kernel send queue saturates while peer isn't reading,
+        // then resume reading and confirm every coalesced frame arrives intact.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for _ in 0..frame_count {
+            let len = tokio::time::timeout(Duration::from_secs(5), server.read_u16())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(usize::from(len), payload.len());
+            let mut got = vec![0; payload.len()];
+            tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, payload);
+        }
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

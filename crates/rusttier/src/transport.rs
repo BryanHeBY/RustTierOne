@@ -10,6 +10,9 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 
+#[cfg(unix)]
+use std::time::Duration;
+
 #[cfg(all(unix, not(target_vendor = "apple")))]
 use std::io::IoSlice;
 #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -19,6 +22,7 @@ use std::os::fd::AsRawFd;
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
 use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrStorage, sendmsg};
+use socket2::SockRef;
 #[cfg(all(unix, not(target_vendor = "apple")))]
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
@@ -61,28 +65,106 @@ impl OutgoingPacket {
     /// With an IPv4-mapped destination on Darwin, the socket default is used if
     /// Darwin rejects IPv4 TTL options on the dual-stack socket.
     pub async fn send_udp(&self, socket: &UdpSocket) -> io::Result<()> {
-        #[cfg(target_vendor = "apple")]
-        let size = apple::send(socket, self.remote, &self.payload, self.ttl.min(255) as u8).await?;
-        #[cfg(not(target_vendor = "apple"))]
-        let size = if self.ttl == 0 {
-            socket.send_to(&self.payload, self.remote).await?
-        } else {
-            let ttl = self.ttl.min(255) as i32;
-            #[cfg(unix)]
-            let result = send_with_ttl(socket, self.remote, &self.payload, ttl).await;
-            #[cfg(windows)]
-            let result = windows::send_with_ttl(socket, self.remote, &self.payload, ttl).await;
-            match result {
-                Err(error) if ttl_is_unsupported(&error) => {
-                    socket.send_to(&self.payload, self.remote).await?
+        #[cfg(unix)]
+        let mut backoff = [250_u64, 500, 1_000].into_iter();
+        let size = loop {
+            #[cfg(target_vendor = "apple")]
+            let attempt =
+                apple::send(socket, self.remote, &self.payload, self.ttl.min(255) as u8).await;
+            #[cfg(not(target_vendor = "apple"))]
+            let attempt = if self.ttl == 0 {
+                socket.send_to(&self.payload, self.remote).await
+            } else {
+                let ttl = self.ttl.min(255) as i32;
+                #[cfg(unix)]
+                let result = send_with_ttl(socket, self.remote, &self.payload, ttl).await;
+                #[cfg(windows)]
+                let result = windows::send_with_ttl(socket, self.remote, &self.payload, ttl).await;
+                match result {
+                    Err(error) if ttl_is_unsupported(&error) => {
+                        socket.send_to(&self.payload, self.remote).await
+                    }
+                    result => result,
                 }
-                result => result?,
+            };
+            match attempt {
+                #[cfg(unix)]
+                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
+                    let Some(delay_us) = backoff.next() else {
+                        return Err(error);
+                    };
+                    tokio::time::sleep(Duration::from_micros(delay_us)).await;
+                }
+                result => break result?,
             }
         };
         if size != self.payload.len() {
             return Err(io::ErrorKind::WriteZero.into());
         }
         Ok(())
+    }
+}
+
+/// Apply ZeroTier-recommended UDP socket buffers and disable PMTU/DF blackholes.
+/// All options are best-effort so restricted environments keep running.
+pub fn configure_udp_socket(socket: &SockRef<'_>, is_ipv6: bool, dual_stack: bool) {
+    for size in [1_048_576, 524_288, 262_144, 131_072] {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [1_048_576, 524_288, 262_144, 131_072] {
+        if socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // Linux UAPI constants are ABI-frozen and match Bionic/musl/glibc.
+        const IP_MTU_DISCOVER: libc::c_int = 10;
+        const IP_PMTUDISC_DONT: libc::c_int = 0;
+        const IPV6_MTU_DISCOVER: libc::c_int = 23;
+        const IPV6_PMTUDISC_DONT: libc::c_int = 0;
+        const IPV6_DONTFRAG: libc::c_int = 62;
+        let fd = socket.as_raw_fd();
+        if !is_ipv6 || dual_stack {
+            let dont = IP_PMTUDISC_DONT;
+            // SAFETY: `fd` is live and `dont` matches `c_int` option storage.
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IP,
+                    IP_MTU_DISCOVER,
+                    (&dont as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&dont) as libc::socklen_t,
+                );
+            }
+        }
+        if is_ipv6 {
+            let dont = IPV6_PMTUDISC_DONT;
+            let zero: libc::c_int = 0;
+            // SAFETY: `fd` is live and both values match `c_int` option storage.
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    IPV6_MTU_DISCOVER,
+                    (&dont as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&dont) as libc::socklen_t,
+                );
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    IPV6_DONTFRAG,
+                    (&zero as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&zero) as libc::socklen_t,
+                );
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (is_ipv6, dual_stack);
     }
 }
 
@@ -140,6 +222,23 @@ pub trait WireTransport: Send + Sync + 'static {
         std::future::ready(Err(io::ErrorKind::Unsupported.into()))
     }
 
+    /// Send all fragments belonging to one local frame. Stream or relay transports
+    /// should override this to admit the group atomically and avoid orphan heads.
+    fn send_group(
+        &self,
+        packets: Vec<OutgoingPacket>,
+    ) -> impl Future<Output = io::Result<()>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            for packet in packets {
+                self.send(packet).await?;
+            }
+            Ok(())
+        }
+    }
+
     /// Optionally admit a direct datagram to its physical transport synchronously.
     ///
     /// Return None to use the runtime's asynchronous egress queue. A transport
@@ -177,15 +276,44 @@ pub trait WireTransport: Send + Sync + 'static {
 /// node runtime.
 pub struct UdpTransport(pub UdpSocket);
 
-/// Receive a UDP datagram, retrying interrupted reads and asynchronous ICMP port errors.
+/// Receive a UDP datagram, retrying interrupted reads and transient ICMP or buffer errors.
 pub async fn receive_udp(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
     loop {
         match socket.recv_from(buffer).await {
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionRefused
-                ) || (cfg!(windows) && error.kind() == io::ErrorKind::ConnectionReset) => {}
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::ConnectionRefused
+                ) || (cfg!(unix)
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::HostUnreachable
+                            | io::ErrorKind::NetworkUnreachable
+                    ))
+                    || {
+                        #[cfg(unix)]
+                        {
+                            matches!(
+                                error.raw_os_error(),
+                                Some(
+                                    libc::EMSGSIZE
+                                        | libc::ENOBUFS
+                                        | libc::ENOMEM
+                                        | libc::EHOSTUNREACH
+                                        | libc::ENETUNREACH
+                                        | libc::ECONNRESET
+                                )
+                            )
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            false
+                        }
+                    }
+                    || (cfg!(windows) && error.kind() == io::ErrorKind::ConnectionReset) => {}
             result => return result,
         }
     }

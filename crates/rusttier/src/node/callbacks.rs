@@ -348,16 +348,26 @@ unsafe extern "C" fn report_event<S: StateStore>(
             if !event.accepted.is_null()
                 && let Some(remote) = net::from_native(&event.address)
             {
-                let accepted = callbacks
-                    .host
-                    .send_direct_wire(WirePacket {
-                        socket: event.socket,
-                        remote,
-                        ttl: 0,
-                        payload: unsafe { payload(event.data, event.length) },
-                    })
-                    .is_ok();
-                unsafe { *event.accepted = i32::from(accepted) };
+                let accepted = match callbacks.host.send_direct_wire(WirePacket {
+                    socket: event.socket,
+                    remote,
+                    ttl: 0,
+                    payload: unsafe { payload(event.data, event.length) },
+                }) {
+                    Ok(()) => 1,
+                    #[cfg(feature = "moon-endpoints")]
+                    Err(error)
+                        if event.socket >= crate::moon_tcp::FIRST_STREAM_SOCKET
+                            && matches!(
+                                error.kind(),
+                                io::ErrorKind::NotConnected | io::ErrorKind::BrokenPipe
+                            ) =>
+                    {
+                        -2
+                    }
+                    Err(_) => 0,
+                };
+                unsafe { *event.accepted = accepted };
             }
         }
         ffi::ZT_EVENT_USER_MESSAGE if !metadata.is_null() => {

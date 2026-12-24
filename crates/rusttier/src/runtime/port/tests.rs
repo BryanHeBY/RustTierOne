@@ -386,7 +386,7 @@ async fn packet_queue_reports_saturation_revocation_and_closure_without_waiting(
     let mut port = crate::IpPort::from_frame_port(channels.bind(node, network));
     let sender = port.sender();
     // This executor cannot drain the queue until the test next yields.
-    for _ in 0..64 {
+    for _ in 0..256 {
         sender.try_enqueue_authorized(vec![0x45; 20], None).unwrap();
     }
     assert_eq!(

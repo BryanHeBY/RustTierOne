@@ -1124,7 +1124,9 @@ impl Session {
         if matches!(self.stage, Stage::Opening) && self.accepts_challenge(message) {
             self.route.bind(source);
         }
-        let outcome = self.receive(link, message, now);
+        let outcome = self
+            .receive(link, message, now)
+            .map_err(|error| self.map_error(error));
         if matches!(&outcome, Err(error) if !matches!(error, PeerSpeedTestError::Cancelled)) {
             self.cancel(link);
         }
@@ -1137,11 +1139,31 @@ impl Session {
         now: Instant,
         quantum: Option<usize>,
     ) -> Result<Outcome, PeerSpeedTestError> {
-        let outcome = self.tick(link, now, quantum);
+        let outcome = self
+            .tick(link, now, quantum)
+            .map_err(|error| self.map_error(error));
         if outcome.is_err() || matches!(outcome, Ok(Outcome::Dropped)) {
             self.cancel(link);
         }
         outcome
+    }
+
+    fn map_error(&self, error: PeerSpeedTestError) -> PeerSpeedTestError {
+        if self.route.is_moon_tcp()
+            && matches!(
+                &error,
+                PeerSpeedTestError::Runtime(RuntimeError::Io(io))
+                    if matches!(io.kind(), io::ErrorKind::NotConnected | io::ErrorKind::BrokenPipe)
+            )
+        {
+            if matches!(self.stage, Stage::Opening | Stage::Confirming) {
+                PeerSpeedTestError::MeasurementUnconfirmed
+            } else {
+                PeerSpeedTestError::Timeout
+            }
+        } else {
+            error
+        }
     }
 
     #[cfg(feature = "speed-diagnostics")]
@@ -1542,6 +1564,11 @@ impl Session {
                 Stage::WaitComplete | Stage::WaitReverseComplete | Stage::WaitPingComplete,
                 Message::Complete,
             ) => {
+                return Ok(Outcome::RemoteCompleted);
+            }
+            (Stage::SendDownload(_), Message::Complete)
+                if self.reply.is_none() && self.operation == Some(Operation::Download) =>
+            {
                 return Ok(Outcome::RemoteCompleted);
             }
             _ => {}

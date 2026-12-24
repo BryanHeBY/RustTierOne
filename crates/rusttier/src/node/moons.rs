@@ -380,6 +380,9 @@ impl<S: StateStore> Node<S> {
                 io::Error::new(io::ErrorKind::InvalidData, super::MoonPathMtuExceeded).into(),
             );
         }
+        if status == -2 {
+            return Err(io::Error::from(io::ErrorKind::NotConnected).into());
+        }
         Ok(status == 1)
     }
 
