@@ -39,8 +39,8 @@ adb shell wm density 420
 adb shell wm size
 adb shell wm density
 adb shell input keyevent 82
-adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
-adb install -r apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb install -r apps/android/app/build/outputs/apk/standard/debug/app-standard-debug.apk
+adb install -r apps/android/app/build/outputs/apk/androidTest/standard/debug/app-standard-debug-androidTest.apk
 result=$(adb shell am instrument -w org.rusttier.android.test/androidx.test.runner.AndroidJUnitRunner)
 printf '%s\n' "$result"
 # JUnit uses the singular for one test and the plural as the suite grows.

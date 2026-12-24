@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /data/adb/modules/rusttier-one/bin/rusttier-one -q -D /data/adb/rusttier-one "$@"

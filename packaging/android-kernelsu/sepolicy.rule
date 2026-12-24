@@ -1,0 +1,19 @@
+type rusttier_sock_file file_type
+typeattribute rusttier_sock_file mlstrustedobject
+
+allow untrusted_app rusttier_sock_file dir { search getattr }
+allow untrusted_app rusttier_sock_file sock_file { write getattr }
+allow untrusted_app_32 rusttier_sock_file dir { search getattr }
+allow untrusted_app_32 rusttier_sock_file sock_file { write getattr }
+allow untrusted_app_all rusttier_sock_file dir { search getattr }
+allow untrusted_app_all rusttier_sock_file sock_file { write getattr }
+
+allow untrusted_app su unix_stream_socket { connectto }
+allow untrusted_app_32 su unix_stream_socket { connectto }
+allow untrusted_app_all su unix_stream_socket { connectto }
+allow untrusted_app magisk unix_stream_socket { connectto }
+allow untrusted_app_32 magisk unix_stream_socket { connectto }
+allow untrusted_app_all magisk unix_stream_socket { connectto }
+
+allow su tun_device chr_file { open read write ioctl getattr }
+allow su su netlink_route_socket { create bind connect getattr setopt getopt read write nlmsg_read nlmsg_write }
