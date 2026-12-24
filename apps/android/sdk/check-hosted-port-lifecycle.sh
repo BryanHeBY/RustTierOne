@@ -17,11 +17,14 @@ printf '%s  %s\n' affc483dfb7e7cab8d5c3c880bb10c2aa223d354c770316c49340350236387
     sha256sum --strict -c -
 TMPDIR="$work" cc -O2 "$guard" -o "$work/no-socket"
 mapfile -t sources < <(find "$sdk/src/main/java" "$sdk/src/test/java" -type f -name '*.kt' | LC_ALL=C sort)
-unshare -Urn bash -c '
-    set -Eeuo pipefail
-    [[ $(ip -o link show | wc -l) == 1 && -z $(ip -4 route show default) && -z $(ip -6 route show default) ]]
-    exec "$@"
-' bash java -XX:+DisableAttachMechanism -Xmx640m -Djava.io.tmpdir="$work" -cp "$compiler/*" \
+in_private_network() {
+    unshare -Urn bash -c '
+        set -Eeuo pipefail
+        [[ $(ip -o link show | wc -l) == 1 && -z $(ip -4 route show default) && -z $(ip -6 route show default) ]]
+        exec "$@"
+    ' bash "$@"
+}
+in_private_network java -XX:+DisableAttachMechanism -Xmx640m -Djava.io.tmpdir="$work" -cp "$compiler/*" \
     org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 17 -classpath "$classpath" \
     -d "$work/classes" "${sources[@]}"
 "$work/no-socket" java -XX:+DisableAttachMechanism -Djava.io.tmpdir="$work" \
@@ -33,3 +36,9 @@ mkdir "$work/drafts"
     -cp "$work/classes:$classpath" org.rusttier.android.PortSourceSubnetsCheckKt "$work/drafts"
 "$work/no-socket" java -XX:+DisableAttachMechanism -Djava.io.tmpdir="$work" \
     -cp "$work/classes:$classpath" org.rusttier.android.HostedRelayRegressionCheckKt
+mkdir "$work/preference" "$work/persistent-runtime"
+# The JVM file channel initializes a local socket pair before acquiring file locks.
+in_private_network java -XX:+DisableAttachMechanism -Djava.io.tmpdir="$work" \
+    -cp "$work/classes:$classpath" org.rusttier.android.HostedPortPreferenceCheckKt "$work/preference"
+in_private_network java -XX:+DisableAttachMechanism -Djava.io.tmpdir="$work" \
+    -cp "$work/classes:$classpath" org.rusttier.android.HostedPortPersistentRuntimeCheckKt "$work/persistent-runtime"
