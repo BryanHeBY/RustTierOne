@@ -69,12 +69,14 @@ internal fun SettingsScreen(
     appearance: Appearance,
     changeAppearance: (Appearance) -> Unit,
     openMoons: () -> Unit,
+    openPerAppProxy: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val names = remember { PeerNames.get(context) }
     val nameSettings by names.view.collectAsState()
     val speedResponder by AppBackend.responderFlow(context).collectAsState()
+    val perAppSummary by AppBackend.perAppSummaryFlow(context).collectAsState()
     var editName by rememberSaveable { mutableStateOf(false) }
     LazyColumn(
         modifier.fillMaxSize().padding(horizontal = 16.dp),
@@ -91,6 +93,29 @@ internal fun SettingsScreen(
                 Appearance.entries.forEach { mode ->
                     FilterChip(selected = appearance == mode, onClick = { changeAppearance(mode) },
                         label = { Text(stringResource(mode.label)) })
+                }
+            }
+        }
+        item {
+            Card(onClick = openPerAppProxy, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(stringResource(R.string.perapp_title), style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            perAppSummarySubtitle(perAppSummary),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        stringResource(R.string.perapp_open),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 }
             }
         }

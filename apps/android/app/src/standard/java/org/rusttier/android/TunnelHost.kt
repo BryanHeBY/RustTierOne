@@ -9,6 +9,8 @@ import androidx.annotation.Keep
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 import org.json.JSONObject
+import org.rusttier.android.perapp.AtomicPerAppStore
+import org.rusttier.android.perapp.VpnBuilderPolicyHelper
 
 @Keep
 internal class TunnelHost(
@@ -90,6 +92,11 @@ internal class TunnelHost(
             dns.getJSONArray("servers").strings().forEach { builder.addDnsServer(it) }
             builder.addSearchDomain(dns.getString("domain"))
         }
+        val perAppPolicy = AtomicPerAppStore.default(service).load()
+        val applied = runCatching {
+            VpnBuilderPolicyHelper.applyToVpnBuilder(builder, perAppPolicy)
+        }.isSuccess
+        if (!applied) return -1
         val tunnel = builder.establish() ?: return -1
         return tunnel.use { if (permitted.get()) it.detachFd() else -1 }
     }

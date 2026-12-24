@@ -2,9 +2,9 @@ import javax.xml.parsers.DocumentBuilderFactory
 import org.w3c.dom.Element
 
 plugins {
-    id("com.android.application") version "8.13.2"
-    id("org.jetbrains.kotlin.android") version "2.2.0"
-    id("org.jetbrains.kotlin.plugin.compose") version "2.2.0"
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 val rusttierAbi = providers.gradleProperty("rusttierAbi").orElse("arm64-v8a")
@@ -102,6 +102,7 @@ androidComponents.onVariants { variant ->
 kotlin.jvmToolchain(17)
 
 dependencies {
+    implementation(project(":perapp"))
     implementation(platform("androidx.compose:compose-bom:2026.01.01"))
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.compose.foundation:foundation")

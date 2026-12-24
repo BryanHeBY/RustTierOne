@@ -31,6 +31,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.StateFlow
+import org.rusttier.android.perapp.PerAppPolicy
 
 internal object AppBackend {
     val requiresVpnConsent: Boolean = false
@@ -49,6 +50,19 @@ internal object AppBackend {
         DaemonController.init(context)
         return DaemonController.responder
     }
+
+    fun perAppSummaryFlow(context: Context): StateFlow<PerAppRuntimeSummary> {
+        DaemonController.init(context)
+        return DaemonController.perAppSummary
+    }
+
+    suspend fun loadPerAppSummary(context: Context): PerAppRuntimeSummary =
+        DaemonController.loadPerAppSummary(context)
+
+    suspend fun savePerAppPolicy(
+        context: Context,
+        policy: PerAppPolicy,
+    ): Result<PerAppRuntimeSummary> = DaemonController.savePerAppPolicy(context, policy)
 
     fun prepareConsent(context: Context, ids: Set<String>): Intent? = null
 

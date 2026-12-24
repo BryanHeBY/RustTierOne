@@ -135,6 +135,7 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
     LaunchedEffect(tab) { onPeerPage(tab == 1 || tab == 2) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var showAdd by rememberSaveable { mutableStateOf(false) }
+    var showPerAppProxy by rememberSaveable { mutableStateOf(false) }
     var pendingConsent by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     val startVpn: (Set<String>) -> Unit = { ids ->
@@ -191,7 +192,12 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
     val goBack: () -> Unit = {
         if (inMoonDetails) moonNavigation = moonNavigation.parent() else returnToNetworks()
     }
-    BackHandler(enabled = canReturnToNetworks, onBack = goBack)
+    BackHandler(enabled = canReturnToNetworks && !(tab == 3 && showPerAppProxy), onBack = goBack)
+
+    if (tab == 3 && showPerAppProxy) {
+        PerAppProxyScreen(onBack = { showPerAppProxy = false })
+        return
+    }
 
     Scaffold(
         topBar = {
@@ -209,6 +215,7 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
                 }
                 AppTabs(tab, { next ->
                     if (next != 1) moonNavigation = MoonNavigation()
+                    if (next != 3) showPerAppProxy = false
                     tab = next
                 }, backLabel, goBack.takeIf { canReturnToNetworks })
             }
@@ -285,7 +292,13 @@ private fun RustTierApp(appearance: Appearance, changeAppearance: (Appearance) -
             }
             1 -> Peers(connection, Modifier.padding(inset), moonNavigation) { moonNavigation = it }
             2 -> Diagnostics(connection, Modifier.padding(inset))
-            3 -> SettingsScreen(appearance, changeAppearance, openMoons = { tab = 1 }, modifier = Modifier.padding(inset))
+            3 -> SettingsScreen(
+                appearance,
+                changeAppearance,
+                openMoons = { tab = 1 },
+                openPerAppProxy = { showPerAppProxy = true },
+                modifier = Modifier.padding(inset),
+            )
         }
     }
     if (showAdd) {

@@ -7,10 +7,13 @@ import android.os.Handler
 import android.os.Looper
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import org.rusttier.android.perapp.PerAppPolicy
 
 internal data class DaemonLinkStatus(
     val connected: Boolean = false,
@@ -47,6 +50,11 @@ internal object DaemonController {
 
     private val linkState = MutableStateFlow(DaemonLinkStatus())
     val linkStatus = linkState.asStateFlow()
+
+    private val perAppSummaryState = MutableStateFlow(
+        PerAppRuntimeSummary(supported = false, liveAppliesImmediately = true),
+    )
+    val perAppSummary = perAppSummaryState.asStateFlow()
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -157,6 +165,20 @@ internal object DaemonController {
                     JSONObject(responderResp.body).optBoolean("enabled", true)
                 } else null
 
+                val capsResp = UnixDaemonClient.request(cfg, "GET", "/capabilities")
+                val perAppSupported = capsResp.statusCode == 200 &&
+                    JSONObject(capsResp.body).optBoolean("perAppRouting", false)
+                val perAppSummaryUpdate = if (perAppSupported) {
+                    val perAppResp = UnixDaemonClient.request(cfg, "GET", "/config/per-app-routing")
+                    if (perAppResp.statusCode == 200) {
+                        DaemonMappers.mapPerAppStatus(JSONObject(perAppResp.body), supported = true)
+                    } else {
+                        PerAppRuntimeSummary(supported = false, liveAppliesImmediately = true)
+                    }
+                } else {
+                    PerAppRuntimeSummary(supported = false, liveAppliesImmediately = true)
+                }
+
                 val labels = store.loadLabels()
                 main.post {
                     val (mappedProfiles, mappedState) = DaemonMappers.mapSnapshot(
@@ -171,6 +193,7 @@ internal object DaemonController {
                         peerUid = statusResp.peerUid,
                     )
                     if (responderEnabled != null) responderState.value = responderEnabled
+                    perAppSummaryState.value = perAppSummaryUpdate
                     if (moonsJson != null) {
                         val (moons, choices) = DaemonMappers.mapManagedMoons(moonsJson)
                         MoonSettings.get(context).applyDaemonSnapshot(moons, choices)
@@ -432,6 +455,54 @@ internal object DaemonController {
         activeSpeedToken.set(null)
         activeSpeedSocket.getAndSet(null)?.let { socket ->
             runCatching { socket.close() }
+        }
+    }
+
+    suspend fun loadPerAppSummary(context: Context): PerAppRuntimeSummary {
+        init(context)
+        val cfg = checkNotNull(prefs).load()
+        return withContext(Dispatchers.IO) {
+            val response = runCatching {
+                UnixDaemonClient.request(cfg, "GET", "/config/per-app-routing")
+            }.getOrNull()
+            val mapped = when {
+                response == null -> PerAppRuntimeSummary(
+                    supported = false,
+                    liveAppliesImmediately = true,
+                    lastError = "Daemon unavailable",
+                )
+                response.statusCode == 200 ->
+                    DaemonMappers.mapPerAppStatus(JSONObject(response.body), supported = true)
+                response.statusCode == 404 || response.statusCode == 501 ->
+                    PerAppRuntimeSummary(supported = false, liveAppliesImmediately = true)
+                else -> PerAppRuntimeSummary(
+                    supported = false,
+                    liveAppliesImmediately = true,
+                    lastError = "HTTP ${response.statusCode}",
+                )
+            }
+            main.post { perAppSummaryState.value = mapped }
+            mapped
+        }
+    }
+
+    suspend fun savePerAppPolicy(
+        context: Context,
+        policy: PerAppPolicy,
+    ): Result<PerAppRuntimeSummary> {
+        init(context)
+        val cfg = checkNotNull(prefs).load()
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = policy.normalized().toJson().toString()
+                val response = UnixDaemonClient.request(cfg, "PUT", "/config/per-app-routing", payload)
+                check(response.statusCode in 200..299) {
+                    "PUT /config/per-app-routing returned HTTP ${response.statusCode}"
+                }
+                val mapped = DaemonMappers.mapPerAppStatus(JSONObject(response.body), supported = true)
+                main.post { perAppSummaryState.value = mapped }
+                mapped
+            }
         }
     }
 

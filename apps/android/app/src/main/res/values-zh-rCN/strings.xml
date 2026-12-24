@@ -174,4 +174,40 @@
     <string name="moon_endpoint_restore_description">取消端点 %1$s 的优先选择，根节点 %2$s</string>
     <string name="moon_speed_start">开始测速</string>
     <string name="peer_speed_export_sequence">导出逐包日志</string>
+    <string name="perapp_title">分应用代理</string>
+    <string name="perapp_open">管理</string>
+    <string name="perapp_back">返回设置</string>
+    <string name="perapp_more_options">更多选项</string>
+    <string name="perapp_mode_proxy">仅代理选中应用</string>
+    <string name="perapp_mode_bypass">绕过选中应用</string>
+    <string name="perapp_disabled_hint">未选择任何应用，所有应用均走 RustTier。</string>
+    <string name="perapp_status">%1$s · %2$s</string>
+    <string name="perapp_restart_required">重新连接 VPN 后生效</string>
+    <string name="perapp_live_apply">保存后守护进程立即生效</string>
+    <string name="perapp_search">搜索应用名或包名</string>
+    <string name="perapp_select_all">全选第三方应用</string>
+    <string name="perapp_deselect_all">取消全选可见项</string>
+    <string name="perapp_invert_visible">反选可见项</string>
+    <string name="perapp_show_system">显示系统应用</string>
+    <string name="perapp_hide_system">隐藏系统应用</string>
+    <string name="perapp_export">导出列表</string>
+    <string name="perapp_import">从剪贴板导入</string>
+    <string name="perapp_imported">已导入 %1$d 个应用（跳过 %2$d 个）</string>
+    <string name="perapp_import_invalid">剪贴板中没有有效的应用列表</string>
+    <string name="perapp_save_failed">无法保存分应用规则</string>
+    <string name="perapp_unsupported">守护进程需启用自定义路由表与策略优先级才能支持分应用 UID 分流。</string>
+    <string name="perapp_include_root">包含 root（UID 0）</string>
+    <string name="perapp_include_root_desc">白名单模式下允许 root 及 adb shell 进程走 RustTier。</string>
+    <string name="perapp_shared_uid_warning">有 %1$d 个已选应用与其他应用共享 UID，同 UID 应用将共用同一规则。</string>
+    <string name="perapp_unresolved_warning">有 %1$d 个已保存包名当前未在设备安装。</string>
+    <string name="perapp_summary_all">全部应用</string>
+    <plurals name="perapp_selected">
+        <item quantity="other">已选 %d 个应用</item>
+    </plurals>
+    <plurals name="perapp_summary_proxy">
+        <item quantity="other">仅代理 %d 个应用</item>
+    </plurals>
+    <plurals name="perapp_summary_bypass">
+        <item quantity="other">绕过 %d 个应用</item>
+    </plurals>
 </resources>

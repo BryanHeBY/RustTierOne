@@ -3,6 +3,7 @@ package org.rusttier.android
 
 import org.json.JSONArray
 import org.json.JSONObject
+import org.rusttier.android.perapp.PerAppPolicy
 
 internal object DaemonMappers {
     fun mapSnapshot(
@@ -179,6 +180,22 @@ internal object DaemonMappers {
         val aliasesObj = json.optJSONObject("peerAliases") ?: JSONObject()
         val aliases = aliasesObj.keys().asSequence().associateWith { aliasesObj.optString(it) }
         return PeerNameSettings(display, aliases)
+    }
+
+    fun mapPerAppStatus(json: JSONObject, supported: Boolean = true): PerAppRuntimeSummary {
+        val policy = PerAppPolicy.fromJson(json)
+        val active = json.optJSONObject("active") ?: JSONObject()
+        return PerAppRuntimeSummary(
+            policy = policy,
+            supported = supported,
+            enforced = active.optBoolean("enforced", false),
+            liveAppliesImmediately = true,
+            resolvedPackages = active.optInt("resolvedPackages", 0),
+            unresolvedPackages = active.optJSONArray("unresolvedPackages").strings(),
+            sharedUidPackages = active.optJSONArray("sharedUidPackages").strings(),
+            ruleCount = active.optInt("ruleCount", 0),
+            lastError = active.optionalString("lastError"),
+        )
     }
 
     fun mapSpeedSupport(token: String, reply: JSONObject): String {

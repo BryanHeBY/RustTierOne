@@ -5,9 +5,13 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import org.rusttier.android.perapp.AtomicPerAppStore
+import org.rusttier.android.perapp.PerAppPolicy
 
 internal object AppBackend {
     val requiresVpnConsent: Boolean = true
@@ -15,6 +19,8 @@ internal object AppBackend {
 
     private var profilesStore: Profiles? = null
     private var responderState: MutableStateFlow<Boolean>? = null
+    private var perAppStore: AtomicPerAppStore? = null
+    private var perAppSummaryState: MutableStateFlow<PerAppRuntimeSummary>? = null
 
     private fun ensureInitialized(context: Context) {
         val app = context.applicationContext
@@ -23,6 +29,11 @@ internal object AppBackend {
         }
         if (responderState == null) {
             responderState = MutableStateFlow(PeerSpeedResponderPreference.load(app))
+        }
+        if (perAppStore == null) {
+            val store = AtomicPerAppStore.default(app)
+            perAppStore = store
+            perAppSummaryState = MutableStateFlow(localSummary(store.load()))
         }
     }
 
@@ -38,6 +49,48 @@ internal object AppBackend {
             responderState = MutableStateFlow(responder)
         } else {
             responderState?.value = responder
+        }
+        val store = perAppStore ?: AtomicPerAppStore.default(app).also { perAppStore = it }
+        val summary = localSummary(store.load())
+        if (perAppSummaryState == null) {
+            perAppSummaryState = MutableStateFlow(summary)
+        } else {
+            perAppSummaryState?.value = summary
+        }
+    }
+
+    private fun localSummary(policy: PerAppPolicy) = PerAppRuntimeSummary(
+        policy = policy,
+        supported = true,
+        enforced = true,
+        liveAppliesImmediately = false,
+    )
+
+    fun perAppSummaryFlow(context: Context): StateFlow<PerAppRuntimeSummary> {
+        ensureInitialized(context)
+        return checkNotNull(perAppSummaryState).asStateFlow()
+    }
+
+    suspend fun loadPerAppSummary(context: Context): PerAppRuntimeSummary {
+        ensureInitialized(context)
+        val store = checkNotNull(perAppStore)
+        return withContext(Dispatchers.IO) {
+            localSummary(store.load()).also { perAppSummaryState?.value = it }
+        }
+    }
+
+    suspend fun savePerAppPolicy(
+        context: Context,
+        policy: PerAppPolicy,
+    ): Result<PerAppRuntimeSummary> {
+        ensureInitialized(context)
+        val store = checkNotNull(perAppStore)
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val canonical = policy.normalized()
+                store.save(canonical)
+                localSummary(canonical).also { perAppSummaryState?.value = it }
+            }
         }
     }
 
