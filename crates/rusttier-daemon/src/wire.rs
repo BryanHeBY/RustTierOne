@@ -346,7 +346,7 @@ impl Interfaces {
                 .or_else(|| topology_updated.then_some((interfaces::Changes::default(), false)));
             if let Some((change, periodic)) = effective_change {
                 self.invalidate(&change).await;
-                if !topology_updated {
+                if !topology_updated && (!periodic || !change.is_empty()) {
                     self.underlay.interfaces_changed();
                 }
                 let was_automatic = self.options.automatic_secondary();

@@ -57,6 +57,11 @@ impl PendingUdp {
 
     pub(super) fn register(self, generation: i64) -> io::Result<Binding> {
         self.socket.set_nonblocking(true)?;
+        rusttier::configure_udp_socket(
+            &SockRef::from(&self.socket),
+            self.local.is_ipv6(),
+            self.dual_stack,
+        );
         Ok(Binding {
             generation,
             socket: Some(UdpSocket::from_std(self.socket)?),

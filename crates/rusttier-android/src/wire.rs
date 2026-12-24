@@ -25,6 +25,7 @@ impl Binding {
     ) -> io::Result<Arc<Self>> {
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_only_v6(false)?;
+        rusttier::configure_udp_socket(&socket2::SockRef::from(&socket), true, true);
         let addresses = protect(socket.as_raw_fd())?;
         socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0).into())?;
         socket.set_nonblocking(true)?;

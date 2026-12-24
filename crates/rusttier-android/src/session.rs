@@ -495,6 +495,7 @@ async fn tunnel(
     let (packet_tx, mut packets) = mpsc::channel(64);
     let (change_tx, mut changes) = mpsc::channel(1);
     let mut device: Option<(AsyncDevice, SharedTunnel)> = None;
+    let mut pending_rx: Option<(u64, rusttier::ReceivedIpPacket)> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut buffer = vec![0; u16::MAX as usize];
@@ -524,6 +525,7 @@ async fn tunnel(
                     .is_some_and(|next| installed.remains_authorized_by(next))
             {
                 device = None;
+                pending_rx = None;
                 apply_addresses(&overlays, None).await?;
             }
             if let Some(plan) = desired {
@@ -531,6 +533,7 @@ async fn tunnel(
                     Ok(fd) => {
                         // Android already switched away from the previous TUN.
                         device = None;
+                        pending_rx = None;
                         // SAFETY: VpnService detached and transferred this nonblocking descriptor.
                         let tun = unsafe { AsyncDevice::from_fd(fd) };
                         if profiles.has_changed()? || configs_changed(&overlays) {
@@ -598,7 +601,7 @@ async fn tunnel(
                         }
                     }
                 }
-                Some((id, packet)) = packets.recv() => {
+                Some((id, packet)) = packets.recv(), if pending_rx.is_none() => {
                     if profiles.has_changed()? || configs_changed(&overlays) { break; }
                     if let Some((tun, plan)) = &device
                         && packet.is_deliverable()
@@ -608,10 +611,40 @@ async fn tunnel(
                         match tun.try_send(packet.packet()) {
                             Ok(size) if size == packet.packet().len() => {}
                             Ok(_) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                                pending_rx = Some((id, packet));
+                            }
                             Err(error) => return Err(error.into()),
                         }
                     }
+                }
+                write = async {
+                    let (tun, plan) = device.as_ref().expect("pending write requires TUN");
+                    let (id, packet) = pending_rx.as_ref().expect("pending write present");
+                    let valid = packet.is_deliverable()
+                        && packet_endpoints(packet.packet())
+                            .is_some_and(|(_, destination)| plan.accepts_local_address(*id, destination));
+                    if !valid {
+                        return Ok::<(), io::Error>(());
+                    }
+                    loop {
+                        tokio::select! {
+                            () = packet.invalidated() => return Ok(()),
+                            ready = tun.writable() => ready?,
+                        }
+                        if !packet.is_deliverable() {
+                            return Ok(());
+                        }
+                        match tun.try_send(packet.packet()) {
+                            Ok(size) if size == packet.packet().len() => return Ok(()),
+                            Ok(_) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => continue,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }, if pending_rx.is_some() && device.is_some() => {
+                    write?;
+                    pending_rx = None;
                 }
             }
         }

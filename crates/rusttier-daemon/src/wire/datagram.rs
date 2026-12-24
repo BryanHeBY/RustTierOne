@@ -112,6 +112,7 @@ pub(super) fn bind_socket(binding: &Binding, port: u16) -> io::Result<UdpSocket>
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
+    rusttier::configure_udp_socket(&socket2::SockRef::from(&socket), addr.is_ipv6(), false);
     let index = NonZeroU32::new(binding.index).ok_or(io::ErrorKind::AddrNotAvailable)?;
     bind_egress(&socket, binding, index)?;
     socket
@@ -248,6 +249,37 @@ impl WireTransport for DatagramTransport {
 
     async fn send_direct(&self, packet: OutgoingPacket) -> io::Result<()> {
         self.send_datagram(packet, false).await
+    }
+
+    async fn send_group(&self, packets: Vec<OutgoingPacket>) -> io::Result<()> {
+        if packets.is_empty() {
+            return Ok(());
+        }
+        for packet in &packets {
+            if !self.underlay.policy().allows_address(packet.remote.ip()) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        let (relayed, forced) = {
+            let relay = self.relay.read().unwrap();
+            let first = &packets[0];
+            if first.socket < -1 && relay.socket() != Some(first.socket) {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            let relayed = relay.enqueue_group(&packets);
+            (relayed, relay.forced())
+        };
+        if forced {
+            return relayed;
+        }
+        let mut result = Ok(());
+        for packet in packets {
+            let next = self.send_direct(packet).await;
+            if next.is_err() && result.is_ok() {
+                result = next;
+            }
+        }
+        if relayed.is_ok() { Ok(()) } else { result }
     }
 
     fn allow_path(&self, peer: Option<NodeId>, socket: i64, remote: SocketAddr) -> bool {

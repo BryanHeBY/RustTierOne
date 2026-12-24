@@ -198,28 +198,44 @@ impl Relay {
     }
 
     pub(super) fn enqueue(&self, packet: &OutgoingPacket) -> io::Result<()> {
-        let SocketAddr::V4(remote) = packet.remote else {
-            return Err(io::ErrorKind::Unsupported.into());
-        };
+        self.enqueue_group(std::slice::from_ref(packet))
+    }
+
+    pub(super) fn enqueue_group(&self, packets: &[OutgoingPacket]) -> io::Result<()> {
+        if packets.is_empty() {
+            return Ok(());
+        }
         if !self.settings.allowed || (!self.forced() && !self.activity.borrow().ready_now()) {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        if !(MIN_DATAGRAM..=usize::from(u16::MAX) - IPV4_ADDRESS_LENGTH)
-            .contains(&packet.payload.len())
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
+        let mut validated = Vec::with_capacity(packets.len());
+        for packet in packets {
+            let SocketAddr::V4(remote) = packet.remote else {
+                return Err(io::ErrorKind::Unsupported.into());
+            };
+            if !(MIN_DATAGRAM..=usize::from(u16::MAX) - IPV4_ADDRESS_LENGTH)
+                .contains(&packet.payload.len())
+            {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            if !is_global_underlay_address(packet.remote) {
+                return Err(io::ErrorKind::AddrNotAvailable.into());
+            }
+            validated.push((remote, &packet.payload));
         }
-        if !is_global_underlay_address(packet.remote) {
-            return Err(io::ErrorKind::AddrNotAvailable.into());
+        let slots =
+            self.outgoing
+                .try_reserve_many(validated.len())
+                .map_err(|error| match error {
+                    mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
+                    mpsc::error::TrySendError::Closed(()) => io::ErrorKind::BrokenPipe,
+                })?;
+        for (slot, (remote, payload)) in slots.zip(validated) {
+            slot.send(RelayDatagram {
+                remote,
+                data: payload.clone(),
+            });
         }
-        let slot = self.outgoing.try_reserve().map_err(|error| match error {
-            mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
-            mpsc::error::TrySendError::Closed(()) => io::ErrorKind::BrokenPipe,
-        })?;
-        slot.send(RelayDatagram {
-            remote,
-            data: packet.payload.clone(),
-        });
         Ok(())
     }
 }
@@ -297,6 +313,9 @@ async fn run(
                     _ = send => {}
                 }
                 connected.send_replace(None);
+                // Discard stale pre-disconnect packets (and any partial fragment
+                // chains) so they are not flushed onto the next TCP connection.
+                while outgoing.try_recv().is_ok() {}
             }
         }
         sleep(RETRY_DELAY).await;
@@ -363,6 +382,8 @@ pub(super) async fn connect(
                 std::num::NonZeroU32::new(binding.index).ok_or(io::ErrorKind::AddrNotAvailable)?,
             )?;
             configure_tcp_liveness(&socket);
+            #[cfg(unix)]
+            let _ = SockRef::from(&socket).set_tcp_nodelay(true);
             socket.bind((binding.address, 0).into())?;
             let stream = socket.connect(remote).await?;
             Ok((stream, Some(binding)))
@@ -513,6 +534,44 @@ mod tests {
     use crate::tap::TapStates;
     use crate::wire::DatagramTransport;
     use rusttier::WireTransport;
+
+    #[tokio::test]
+    async fn enqueue_group_is_atomic_when_only_one_slot_remains() {
+        let (_incoming, _packets) = mpsc::channel::<Datagram>(1);
+        let (outgoing, mut queue) = mpsc::channel(2);
+        let (activity, _) = watch::channel(Activity::new(Instant::now(), SystemTime::now()));
+        let (_connected, active) = watch::channel(None);
+        let relay = Relay {
+            settings: RelaySettings {
+                forced: true,
+                ..RelaySettings::default()
+            },
+            outgoing,
+            activity,
+            active,
+            task: None,
+        };
+        let packet = |byte| OutgoingPacket {
+            socket: -1,
+            remote: "192.0.0.1:9993".parse().unwrap(),
+            ttl: 0,
+            payload: vec![byte; MIN_DATAGRAM],
+        };
+        relay.enqueue(&packet(1)).unwrap();
+        assert_eq!(
+            relay
+                .enqueue_group(&[packet(2), packet(3)])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // Only the previously accepted standalone packet is queued; no orphan head leaked.
+        assert_eq!(queue.try_recv().unwrap().data, vec![1; MIN_DATAGRAM]);
+        assert!(queue.try_recv().is_err());
+        relay.enqueue_group(&[packet(2), packet(3)]).unwrap();
+        assert_eq!(queue.try_recv().unwrap().data, vec![2; MIN_DATAGRAM]);
+        assert_eq!(queue.try_recv().unwrap().data, vec![3; MIN_DATAGRAM]);
+    }
 
     #[tokio::test]
     async fn forced_transport_reports_relay_backpressure() {

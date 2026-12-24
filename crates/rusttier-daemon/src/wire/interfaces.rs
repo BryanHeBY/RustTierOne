@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::net::IpAddr;
+use std::os::fd::AsRawFd;
 
 use netlink_packet_core::{
     NLM_F_DUMP_INTR, NetlinkBuffer, NetlinkMessage, NetlinkPayload, NlasIterator,
@@ -49,6 +50,20 @@ pub(super) struct Changes {
     route_transitions: u32,
 }
 
+fn raise_netlink_rcvbuf(socket: &Socket) {
+    let size: libc::c_int = 512 * 1024;
+    // SAFETY: `socket` owns a live netlink descriptor and `size` matches `c_int`.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&size as *const libc::c_int).cast(),
+            std::mem::size_of_val(&size) as libc::socklen_t,
+        );
+    }
+}
+
 fn next_message(datagram: &[u8]) -> Option<(NetlinkBuffer<&[u8]>, &[u8])> {
     let header = NetlinkBuffer::new_checked(datagram).ok()?;
     let length = header.length() as usize;
@@ -63,6 +78,13 @@ fn next_message(datagram: &[u8]) -> Option<(NetlinkBuffer<&[u8]>, &[u8])> {
 }
 
 impl Changes {
+    pub fn is_empty(&self) -> bool {
+        !self.lost
+            && self.links.is_empty()
+            && self.addresses.is_empty()
+            && self.route_transitions == 0
+    }
+
     pub fn invalidates(&self, binding: &Binding) -> bool {
         self.lost
             || self.links.contains(&binding.index)
@@ -171,6 +193,7 @@ impl Changes {
 impl Monitor {
     pub fn new() -> io::Result<Self> {
         let mut socket = Socket::new(NETLINK_ROUTE)?;
+        raise_netlink_rcvbuf(&socket);
         socket.set_non_blocking(true)?;
         let groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
         // Keep route/rule subscriptions out of this binding monitor so route
@@ -220,6 +243,7 @@ impl Monitor {
 impl RouteMonitor {
     pub fn new() -> io::Result<Self> {
         let mut socket = Socket::new(NETLINK_ROUTE)?;
+        raise_netlink_rcvbuf(&socket);
         socket.set_non_blocking(true)?;
         socket.bind_auto()?;
         for group in [

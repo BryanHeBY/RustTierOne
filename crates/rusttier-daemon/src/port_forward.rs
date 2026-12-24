@@ -392,6 +392,27 @@ async fn wait_stop(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|&stopped| stopped).await;
 }
 
+fn configure_tcp_keepalive(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
+    let timeout_ms: libc::c_uint = 30_000;
+    // SAFETY: `timeout_ms` matches `c_uint` storage and `stream` owns a live TCP fd.
+    unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            (&timeout_ms as *const libc::c_uint).cast(),
+            std::mem::size_of_val(&timeout_ms) as libc::socklen_t,
+        );
+    }
+}
+
 async fn run_tcp_listener(
     listener: TcpListener,
     target: SocketAddr,
@@ -419,6 +440,7 @@ async fn run_tcp_listener(
                     continue;
                 };
                 let _ = inbound.set_nodelay(true);
+                configure_tcp_keepalive(&inbound);
                 let taps = taps.clone();
                 let mut flow_stop = stop_rx.clone();
                 tokio::spawn(async move {
@@ -433,6 +455,7 @@ async fn run_tcp_listener(
                         }
                     };
                     let _ = outbound.set_nodelay(true);
+                    configure_tcp_keepalive(&outbound);
                     tokio::select! {
                         _ = wait_stop(&mut flow_stop) => {}
                         _ = copy_bidirectional(&mut inbound, &mut outbound) => {}

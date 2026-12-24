@@ -5,7 +5,7 @@ use std::io;
 
 use netlink_packet_route::AddressFamily;
 use netlink_packet_route::route::{RouteAttribute, RouteMessage, RouteType};
-use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
+use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage};
 
 const RT_TABLE_DEFAULT: u32 = 253;
 const RT_TABLE_MAIN: u32 = 254;
@@ -206,7 +206,10 @@ fn rule_table(rule: &RuleMessage) -> u32 {
 }
 
 fn is_unmarked_default_rule(rule: &RuleMessage) -> bool {
-    if rule.header.src_len != 0 || rule.header.dst_len != 0 {
+    if rule.header.src_len != 0
+        || rule.header.dst_len != 0
+        || rule.header.flags.contains(RuleFlags::Invert)
+    {
         return false;
     }
     let mut fwmark = 0u32;
@@ -219,6 +222,7 @@ fn is_unmarked_default_rule(rule: &RuleMessage) -> bool {
             | RuleAttribute::IpProtocol(_)
             | RuleAttribute::SourcePortRange(_)
             | RuleAttribute::DestinationPortRange(_) => return false,
+            RuleAttribute::SuppressPrefixLen(prefix) if *prefix != u32::MAX => return false,
             RuleAttribute::Iifname(name) if name != "lo" => return false,
             RuleAttribute::FwMark(mark) => fwmark = *mark,
             _ => {}
@@ -364,5 +368,28 @@ mod tests {
         for name in ["wlan0", "eth0", "lo", "dummy0", "p2p0"] {
             assert!(!is_cellular_interface(name), "{name}");
         }
+    }
+
+    #[test]
+    fn ignores_inverted_and_suppressed_default_rules() {
+        let mut inverted = policy_rule(AddressFamily::Inet, 1000, 200, vec![]);
+        inverted.header.flags = RuleFlags::Invert;
+        assert!(!is_unmarked_default_rule(&inverted));
+
+        let suppressed = policy_rule(
+            AddressFamily::Inet,
+            1000,
+            200,
+            vec![RuleAttribute::SuppressPrefixLen(0)],
+        );
+        assert!(!is_unmarked_default_rule(&suppressed));
+
+        let unsuppressed = policy_rule(
+            AddressFamily::Inet,
+            1000,
+            200,
+            vec![RuleAttribute::SuppressPrefixLen(u32::MAX)],
+        );
+        assert!(is_unmarked_default_rule(&unsuppressed));
     }
 }

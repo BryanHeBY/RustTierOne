@@ -94,7 +94,11 @@ async fn read_queue(
 ) -> io::Result<()> {
     let mut buffer = vec![0; 65_536];
     loop {
-        let size = device.recv(&mut buffer).await?;
+        let size = match device.recv(&mut buffer).await {
+            Ok(size) => size,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
         if size == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -132,6 +136,7 @@ pub(super) async fn write_frame(
         match device.try_send_vectored(&buffers) {
             Ok(written) if written == header.len() + frame.payload.len() => return Ok(()),
             Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 tokio::select! {
                     () = received.invalidated() => return Ok(()),
