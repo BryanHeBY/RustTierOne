@@ -207,9 +207,8 @@ fn fields(bytes: &[u8]) -> (u8, u32, u32) {
             .unwrap_or(0)
     };
     match tag {
-        5 | 7 | 9 | 29 | 30 => (tag, word(18), 0),
+        1 | 5 | 7 | 9 | 17 | 23 => (tag, word(18), 0),
         6 | 10 => (tag, word(18), word(22)),
-        1 | 17 | 23 | 25 | 27 => (tag, word(18), 0),
         _ => (tag, 0, 0),
     }
 }
@@ -399,13 +398,15 @@ mod tests {
         let mut bytes = vec![0; 26];
         bytes[18..22].copy_from_slice(&27_u32.to_be_bytes());
         bytes[22..26].copy_from_slice(&400_u32.to_be_bytes());
-        for tag in [5, 9, 29, 30] {
+        for tag in [1, 5, 7, 9, 17, 23] {
             bytes[1] = tag;
             assert_eq!(super::fields(&bytes), (tag, 27, 0));
         }
-        bytes[1] = 10;
-        assert_eq!(super::fields(&bytes), (10, 27, 400));
-        for tag in [2, 3, 15, 26, 28] {
+        for tag in [6, 10] {
+            bytes[1] = tag;
+            assert_eq!(super::fields(&bytes), (tag, 27, 400));
+        }
+        for tag in [2, 3, 15, 18, 24, 25, 27, 29, 30] {
             bytes[1] = tag;
             assert_eq!(super::fields(&bytes), (tag, 0, 0));
         }
