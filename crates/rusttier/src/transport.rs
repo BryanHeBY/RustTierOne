@@ -66,13 +66,36 @@ impl OutgoingPacket {
     /// Darwin rejects IPv4 TTL options on the dual-stack socket.
     pub async fn send_udp(&self, socket: &UdpSocket) -> io::Result<()> {
         #[cfg(unix)]
-        let mut backoff = [250_u64, 500, 1_000].into_iter();
-        let size = loop {
-            #[cfg(target_vendor = "apple")]
-            let attempt =
-                apple::send(socket, self.remote, &self.payload, self.ttl.min(255) as u8).await;
-            #[cfg(not(target_vendor = "apple"))]
-            let attempt = if self.ttl == 0 {
+        let size = {
+            let mut backoff = [250_u64, 500, 1_000].into_iter();
+            loop {
+                match self.send_udp_once(socket).await {
+                    Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
+                        let Some(delay_us) = backoff.next() else {
+                            return Err(error);
+                        };
+                        tokio::time::sleep(Duration::from_micros(delay_us)).await;
+                    }
+                    result => break result?,
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let size = self.send_udp_once(socket).await?;
+        if size != self.payload.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    }
+
+    async fn send_udp_once(&self, socket: &UdpSocket) -> io::Result<usize> {
+        #[cfg(target_vendor = "apple")]
+        {
+            apple::send(socket, self.remote, &self.payload, self.ttl.min(255) as u8).await
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            if self.ttl == 0 {
                 socket.send_to(&self.payload, self.remote).await
             } else {
                 let ttl = self.ttl.min(255) as i32;
@@ -86,22 +109,8 @@ impl OutgoingPacket {
                     }
                     result => result,
                 }
-            };
-            match attempt {
-                #[cfg(unix)]
-                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                    let Some(delay_us) = backoff.next() else {
-                        return Err(error);
-                    };
-                    tokio::time::sleep(Duration::from_micros(delay_us)).await;
-                }
-                result => break result?,
             }
-        };
-        if size != self.payload.len() {
-            return Err(io::ErrorKind::WriteZero.into());
         }
-        Ok(())
     }
 }
 

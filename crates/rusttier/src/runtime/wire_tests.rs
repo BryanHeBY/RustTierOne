@@ -1159,7 +1159,11 @@ fn configure_udp_socket_disables_pmtu_discovery_and_dontfrag() {
     const IPV6_MTU_DISCOVER: libc::c_int = 23;
     const IPV6_DONTFRAG: libc::c_int = 62;
 
-    fn getsockopt_i32(fd: std::os::fd::RawFd, level: libc::c_int, opt: libc::c_int) -> i32 {
+    fn try_getsockopt_i32(
+        fd: std::os::fd::RawFd,
+        level: libc::c_int,
+        opt: libc::c_int,
+    ) -> io::Result<i32> {
         let mut val: libc::c_int = -1;
         let mut len = std::mem::size_of_val(&val) as libc::socklen_t;
         // SAFETY: `fd` is live and `val` matches `c_int` storage.
@@ -1172,14 +1176,17 @@ fn configure_udp_socket_disables_pmtu_discovery_and_dontfrag() {
                 &mut len,
             )
         };
-        assert_eq!(rc, 0, "getsockopt({level}, {opt}) failed");
-        val
+        if rc == 0 {
+            Ok(val)
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 
     let v4 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     crate::configure_udp_socket(&socket2::SockRef::from(&v4), false, false);
     assert_eq!(
-        getsockopt_i32(v4.as_raw_fd(), libc::IPPROTO_IP, IP_MTU_DISCOVER),
+        try_getsockopt_i32(v4.as_raw_fd(), libc::IPPROTO_IP, IP_MTU_DISCOVER).unwrap(),
         0
     );
 
@@ -1192,17 +1199,23 @@ fn configure_udp_socket_disables_pmtu_discovery_and_dontfrag() {
     v6.set_only_v6(false).unwrap();
     crate::configure_udp_socket(&socket2::SockRef::from(&v6), true, true);
     assert_eq!(
-        getsockopt_i32(v6.as_raw_fd(), libc::IPPROTO_IP, IP_MTU_DISCOVER),
+        try_getsockopt_i32(v6.as_raw_fd(), libc::IPPROTO_IP, IP_MTU_DISCOVER).unwrap(),
         0
     );
     assert_eq!(
-        getsockopt_i32(v6.as_raw_fd(), libc::IPPROTO_IPV6, IPV6_MTU_DISCOVER),
+        try_getsockopt_i32(v6.as_raw_fd(), libc::IPPROTO_IPV6, IPV6_MTU_DISCOVER).unwrap(),
         0
     );
-    assert_eq!(
-        getsockopt_i32(v6.as_raw_fd(), libc::IPPROTO_IPV6, IPV6_DONTFRAG),
-        0
-    );
+    // User-mode QEMU does not translate IPV6_DONTFRAG on getsockopt.
+    match try_getsockopt_i32(v6.as_raw_fd(), libc::IPPROTO_IPV6, IPV6_DONTFRAG) {
+        Ok(val) => assert_eq!(val, 0),
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOPROTOOPT | libc::EOPNOTSUPP)
+            ) => {}
+        Err(err) => panic!("getsockopt(IPPROTO_IPV6, IPV6_DONTFRAG) failed: {err}"),
+    }
 }
 
 #[test]
