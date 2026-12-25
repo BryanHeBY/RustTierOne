@@ -6,8 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, StatusCode};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use axum::http::{HeaderValue, header};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use axum::response::IntoResponse;
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusttier_management_client::capabilities::Capabilities;
@@ -16,9 +20,9 @@ use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 #[cfg(feature = "peer-speed-test")]
 use rusttier_management_client::peer_speed_test::SpeedTestResponderSetting;
 use rusttier_management_client::per_app_routing::PerAppRoutingConfig;
-use rusttier_management_client::port_forwarding::{
-    PortForwardConfig, PortForwardEdit, PortForwardEditError,
-};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use rusttier_management_client::port_forwarding::PortForwardEditError;
+use rusttier_management_client::port_forwarding::{PortForwardConfig, PortForwardEdit};
 use serde_json::{Map, Value, json};
 
 use crate::config::LocalConfig;
