@@ -1,5 +1,11 @@
-# Android ARM64 shared libraries must also load on kernels with 16 KiB pages.
+# Android shared libraries must also load on kernels with 16 KiB pages.
 [target.aarch64-linux-android]
+rustflags = [
+    "-Clink-arg=-Wl,-z,max-page-size=16384",
+    "-Clink-arg=-Wl,-z,common-page-size=16384",
+]
+
+[target.x86_64-linux-android]
 rustflags = [
     "-Clink-arg=-Wl,-z,max-page-size=16384",
     "-Clink-arg=-Wl,-z,common-page-size=16384",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify ARM64 Android ELF load alignment and reject unbundled dependencies."""
+"""Verify Android ELF load alignment and reject unbundled dependencies."""
 
 import argparse
 import os
@@ -10,13 +10,26 @@ from pathlib import Path
 from zipfile import ZipFile
 
 
-def check(path: Path, allowed: set[str], *, executable: bool = False) -> None:
+ABI_MACHINES = {
+    "arm64-v8a": (r"Machine:\s+AArch64", "ARM64"),
+    "x86_64": (r"Machine:\s+Advanced Micro Devices X86-64", "x86_64"),
+}
+
+
+def check(
+    path: Path,
+    allowed: set[str],
+    *,
+    abi: str = "arm64-v8a",
+    executable: bool = False,
+) -> None:
+    machine_pattern, label = ABI_MACHINES[abi]
     readelf = os.environ.get("READELF", "readelf")
     report = subprocess.check_output(
         [readelf, "--wide", "--file-header", "--program-headers", "--dynamic", path], text=True
     )
-    if not re.search(r"Machine:\s+AArch64", report) or not re.search(r"Type:\s+DYN\b", report):
-        kind = "ARM64 PIE executable" if executable else "ARM64 shared library"
+    if not re.search(machine_pattern, report) or not re.search(r"Type:\s+DYN\b", report):
+        kind = f"{label} PIE executable" if executable else f"{label} shared library"
         raise ValueError(f"{path}: expected an {kind}")
     loads = [line.split() for line in report.splitlines() if line.lstrip().startswith("LOAD ")]
     if not loads or any(
@@ -43,15 +56,16 @@ def check(path: Path, allowed: set[str], *, executable: bool = False) -> None:
     unexpected = dependencies - allowed
     if unexpected:
         raise ValueError(f"{path}: unbundled dependencies: {', '.join(sorted(unexpected))}")
-    print(f"{path}: ARM64, 16 KiB ELF alignment, DT_NEEDED {', '.join(sorted(dependencies))}")
+    print(f"{path}: {label}, 16 KiB ELF alignment, DT_NEEDED {', '.join(sorted(dependencies))}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path)
+    parser.add_argument("--abi", choices=tuple(ABI_MACHINES), default="arm64-v8a")
     parser.add_argument("--needs-rusttier", action="store_true")
-    parser.add_argument("--executable", action="store_true", help="verify an ARM64 Bionic PIE executable")
-    parser.add_argument("--apk", action="store_true", help="verify every ARM64 JNI library in an APK")
+    parser.add_argument("--executable", action="store_true", help="verify a Bionic PIE executable")
+    parser.add_argument("--apk", action="store_true", help="verify every matching ABI JNI library in an APK")
     args = parser.parse_args()
     if args.executable and (args.apk or args.needs_rusttier):
         parser.error("--executable cannot be combined with --apk or --needs-rusttier")
@@ -61,16 +75,18 @@ def main():
     if args.needs_rusttier:
         allow.add("librusttierone.so")
     if not args.apk:
-        check(args.library, allow, executable=args.executable)
+        check(args.library, allow, abi=args.abi, executable=args.executable)
         return
+    pattern = rf"lib/{re.escape(args.abi)}/[^/]+\.so"
+    label = ABI_MACHINES[args.abi][1]
     with ZipFile(args.library) as archive, tempfile.TemporaryDirectory(prefix="rusttier-elf-") as work:
-        libraries = [name for name in archive.namelist() if re.fullmatch(r"lib/arm64-v8a/[^/]+\.so", name)]
+        libraries = [name for name in archive.namelist() if re.fullmatch(pattern, name)]
         if not libraries:
-            raise ValueError(f"{args.library}: no ARM64 JNI libraries")
+            raise ValueError(f"{args.library}: no {label} JNI libraries")
         for name in libraries:
             library = Path(work) / Path(name).name
             library.write_bytes(archive.read(name))
-            check(library, allow)
+            check(library, allow, abi=args.abi)
 
 
 if __name__ == "__main__":
