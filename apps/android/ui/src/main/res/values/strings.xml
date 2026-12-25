@@ -56,6 +56,7 @@
     <string name="rusttier_dns_hint_daemon">Managed by the KernelSU daemon. Android system DNS is not rewritten automatically by this client.</string>
     <string name="rusttier_remove_network">Remove saved network</string>
     <string name="rusttier_remove_network_hint">This removes the profile and disconnects it if active.</string>
+    <string name="rusttier_remove_network_failed">Could not remove this network while it is active. Disconnect and try again.</string>
     <string name="rusttier_remove">Remove</string>
     <string name="rusttier_no_peers">There are no discovered peers yet.</string>
     <string name="rusttier_path_direct">Direct path</string>
@@ -64,6 +65,7 @@
     <string name="rusttier_copy_diagnostics">Copy diagnostics</string>
     <string name="rusttier_addresses_vpn">VPN addresses</string>
     <string name="rusttier_addresses_daemon">Virtual addresses</string>
+    <string name="rusttier_managed_routes">Managed routes</string>
     <string name="rusttier_vpn_no_addresses">This network has no configured virtual IP addresses.</string>
     <string name="rusttier_settings_title">Settings</string>
     <string name="rusttier_appearance">Appearance</string>
@@ -272,6 +274,8 @@
     <string name="rusttier_pf_reapply">Reapply</string>
     <string name="rusttier_pf_entrance_header">Entrance address</string>
     <string name="rusttier_pf_entrance_hint">Select the signed RustTier IPv4 address used as the listener entrance.</string>
+    <string name="rusttier_pf_entrance_stale_hint">The saved entrance address is not currently active. Clear it to let the next connection select automatically.</string>
+    <string name="rusttier_pf_entrance_clear">Use automatic</string>
     <string name="rusttier_pf_scope_title">RustTier virtual interfaces only</string>
     <string name="rusttier_pf_scope_body_open">Listeners bind only to active RustTier virtual addresses (not Wi-Fi, cellular, or public interfaces). Arbitrary TCP/UDP targets are allowed. Any peer on joined RustTier networks can reach mapped ports until you restrict allowed source CIDRs below.</string>
     <string name="rusttier_pf_scope_body_restricted">Listeners bind only to active RustTier virtual addresses (not Wi-Fi, cellular, or public interfaces). Arbitrary TCP/UDP targets are allowed. Access is restricted to the configured source CIDRs.</string>

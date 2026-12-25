@@ -112,6 +112,7 @@ data class ConnectionState(
     val peers: List<Peer> = emptyList(),
     val selectedProfiles: Set<String> = emptySet(),
     val profiles: Map<String, ConnectionState> = emptyMap(),
+    val managedRoutes: List<String> = emptyList(),
 )
 
 // Native readiness and root connectivity arrive independently. Retain the first
@@ -359,7 +360,11 @@ data class PeerSpeedState(
     val confirmedPartial: ConfirmedSpeedDirections? = null,
     val diagnostics: SpeedDiagnostics? = null,
     val sequenceReady: Boolean = false,
-)
+    val exportedDiagnosticsJson: String? = null,
+) {
+    fun diagnosticsJson(): String? =
+        exportedDiagnosticsJson?.takeIf(String::isNotBlank) ?: diagnostics?.toJson()
+}
 
 fun PeerSpeedState.finish(value: JSONObject, testedAt: Long, finishedAtElapsedMs: Long = 0L): PeerSpeedState {
     val error = value.optString("error").ifBlank { null }

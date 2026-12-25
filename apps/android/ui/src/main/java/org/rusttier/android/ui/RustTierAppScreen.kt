@@ -3,8 +3,6 @@ package org.rusttier.android.ui
 
 import android.Manifest
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -107,6 +105,7 @@ fun RustTierAppScreen(
     var tab by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(tab) { onPeerPageChanged(tab == 1 || tab == 2) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    var removeFailedProfileId by rememberSaveable { mutableStateOf<String?>(null) }
     var showAdd by rememberSaveable { mutableStateOf(false) }
     var showPerAppProxy by rememberSaveable { mutableStateOf(false) }
     var showPortForwarding by rememberSaveable { mutableStateOf(false) }
@@ -170,6 +169,7 @@ fun RustTierAppScreen(
         else -> null
     }
     val returnToNetworks: () -> Unit = {
+        removeFailedProfileId = null
         selected = null
         tab = 0
     }
@@ -241,12 +241,16 @@ fun RustTierAppScreen(
                         update = { host.saveProfile(it, it.id in active) },
                         remove = {
                             scope.launch {
+                                removeFailedProfileId = null
                                 if (host.removeProfile(profile.id, profile.id in active)) {
                                     selected = null
+                                } else {
+                                    removeFailedProfileId = profile.id
                                 }
                             }
                         },
                         openAuthUrl = { url -> host.openAuthUrl(context, url) },
+                        removeFailed = removeFailedProfileId == profile.id,
                         modifier = Modifier.padding(inset),
                     )
                 } else {
@@ -273,7 +277,13 @@ fun RustTierAppScreen(
                         }
                         if (list.isEmpty()) item { Text(stringResource(R.string.rusttier_empty_networks)) }
                         items(list, key = Profile::id) { profile ->
-                            Card(onClick = { selected = profile.id }, modifier = Modifier.fillMaxWidth()) {
+                            Card(
+                                onClick = {
+                                    removeFailedProfileId = null
+                                    selected = profile.id
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
                                 val live = connection.profiles[profile.id]
                                 val cardTitle = profile.title.ifBlank { live?.networkName ?: profile.id }
                                 Row(
@@ -327,6 +337,7 @@ fun RustTierAppScreen(
             dismiss = { showAdd = false },
             save = {
                 host.saveProfile(it, isActive = false)
+                removeFailedProfileId = null
                 selected = it.id
                 showAdd = false
             },
@@ -727,8 +738,7 @@ private fun Diagnostics(
                     .put("addresses", JSONArray(connection.addresses))
                     .put("peerCount", connection.peers.size.takeIf { connection.peersObserved })
                     .toString(2)
-                context.getSystemService(ClipboardManager::class.java)
-                    .setPrimaryClip(ClipData.newPlainText(clipboardLabel, report))
+                copySensitiveText(context, clipboardLabel, report)
             }) { Text(stringResource(R.string.rusttier_copy_diagnostics)) }
         }
     }

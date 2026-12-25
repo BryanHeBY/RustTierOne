@@ -56,6 +56,7 @@
     <string name="rusttier_dns_hint_daemon">由 KernelSU 守护进程托管。本客户端不会自动改写 Android 系统 DNS。</string>
     <string name="rusttier_remove_network">移除已保存的网络</string>
     <string name="rusttier_remove_network_hint">将移除此配置并断开当前连接。</string>
+    <string name="rusttier_remove_network_failed">当前无法移除该网络，请先断开连接后重试。</string>
     <string name="rusttier_remove">移除</string>
     <string name="rusttier_no_peers">尚未发现对端。</string>
     <string name="rusttier_path_direct">直连路径</string>
@@ -64,6 +65,7 @@
     <string name="rusttier_copy_diagnostics">复制诊断信息</string>
     <string name="rusttier_addresses_vpn">VPN 地址</string>
     <string name="rusttier_addresses_daemon">虚拟地址</string>
+    <string name="rusttier_managed_routes">托管路由</string>
     <string name="rusttier_vpn_no_addresses">此网络当前没有配置虚拟 IP 地址。</string>
     <string name="rusttier_settings_title">设置</string>
     <string name="rusttier_appearance">外观</string>
@@ -266,6 +268,8 @@
     <string name="rusttier_pf_reapply">重新应用</string>
     <string name="rusttier_pf_entrance_header">入口地址</string>
     <string name="rusttier_pf_entrance_hint">选择作为映射入口的已签发 RustTier IPv4 地址。</string>
+    <string name="rusttier_pf_entrance_stale_hint">已保存的入口地址当前未生效。清除后将在下次连接时自动选择。</string>
+    <string name="rusttier_pf_entrance_clear">清除并自动选择</string>
     <string name="rusttier_pf_scope_title">仅监听所有活跃 RustTier 虚拟网卡</string>
     <string name="rusttier_pf_scope_body_open">端口不会暴露在 Wi-Fi、蜂窝或公网接口上。允许转发至任意单播 TCP/UDP 目标；未配置来源网段时，已加入 RustTier 网络的任意对端均可访问映射端口。</string>
     <string name="rusttier_pf_scope_body_restricted">端口不会暴露在 Wi-Fi、蜂窝或公网接口上。允许转发至任意单播 TCP/UDP 目标；当前已按来源 CIDR 限制可访问对端。</string>

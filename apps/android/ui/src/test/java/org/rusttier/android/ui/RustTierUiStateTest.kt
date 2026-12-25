@@ -69,4 +69,22 @@ class RustTierUiStateTest {
         assertEquals(8, exported.getInt("droppedEvents"))
         assertEquals("complete", exported.getJSONObject("terminal").getString("outcome"))
     }
+
+    @Test
+    fun speedDiagnosticsJsonOverrideAndManagedRoutesDefault() {
+        val diag = SpeedDiagnostics("moon-tcp", 2000, 100L)
+        val fallback = PeerSpeedState("target", "tok", diagnostics = diag)
+        assertEquals(diag.toJson(), fallback.diagnosticsJson())
+
+        val blankOverride = fallback.copy(exportedDiagnosticsJson = "  ")
+        assertEquals(diag.toJson(), blankOverride.diagnosticsJson())
+
+        val custom = "{\"schemaVersion\":1,\"source\":\"hosted\"}"
+        val overridden = fallback.copy(exportedDiagnosticsJson = custom)
+        assertEquals(custom, overridden.diagnosticsJson())
+
+        assertTrue(ConnectionState().managedRoutes.isEmpty())
+        val routes = listOf("10.244.0.0/16", "10.10.4.0/24 via 10.244.4.1")
+        assertEquals(routes, ConnectionState(managedRoutes = routes).managedRoutes)
+    }
 }

@@ -1,8 +1,6 @@
 // Display and edit routing policy for one saved network profile.
 package org.rusttier.android.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.net.Uri
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
@@ -49,6 +47,7 @@ internal fun NetworkDetails(
     update: (Profile) -> Unit,
     remove: () -> Unit,
     openAuthUrl: (String) -> Unit,
+    removeFailed: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -95,8 +94,7 @@ internal fun NetworkDetails(
             state.nodeId?.let { id ->
                 val clipboardLabel = stringResource(R.string.rusttier_node_id)
                 TextButton(onClick = {
-                    context.getSystemService(ClipboardManager::class.java)
-                        .setPrimaryClip(ClipData.newPlainText(clipboardLabel, id))
+                    copySensitiveText(context, clipboardLabel, id)
                 }) { Text(stringResource(R.string.rusttier_copy_node_id)) }
             }
             if (state.status == "AUTHENTICATION_REQUIRED") {
@@ -127,6 +125,12 @@ internal fun NetworkDetails(
                     Text(stringResource(R.string.rusttier_vpn_no_addresses), color = scheme.onSurfaceVariant)
                 }
             }
+        }
+        if (state.managedRoutes.isNotEmpty()) {
+            item {
+                Text(stringResource(R.string.rusttier_managed_routes), style = MaterialTheme.typography.titleMedium)
+            }
+            items(state.managedRoutes) { Text(it, fontFamily = FontFamily.Monospace) }
         }
         if (policyCaps.hasAnySwitch) {
             item {
@@ -196,6 +200,13 @@ internal fun NetworkDetails(
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text(stringResource(R.string.rusttier_edit_label)) }
+                }
+                if (removeFailed) {
+                    Text(
+                        stringResource(R.string.rusttier_remove_network_failed),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.error,
+                    )
                 }
                 FilledTonalButton(
                     onClick = { confirmRemove = true },

@@ -380,7 +380,10 @@ fun PortForwardingScreen(
                 }
             }
 
-            if (capabilities.supportsEntranceSelection && summary.availableEntrances.size > 1) {
+            val staleSavedEntrance = config.entranceAddress?.takeIf { it !in summary.availableEntrances }
+            val showEntranceCard = capabilities.supportsEntranceSelection &&
+                (summary.availableEntrances.size > 1 || staleSavedEntrance != null)
+            if (showEntranceCard) {
                 item("entrance") {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -400,7 +403,10 @@ fun PortForwardingScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Text(
-                                    text = stringResource(R.string.rusttier_pf_entrance_hint),
+                                    text = stringResource(
+                                        if (summary.availableEntrances.isNotEmpty()) R.string.rusttier_pf_entrance_hint
+                                        else R.string.rusttier_pf_entrance_stale_hint,
+                                    ),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = scheme.onSurfaceVariant,
                                 )
@@ -415,6 +421,22 @@ fun PortForwardingScreen(
                                             onClick = { onSaveConfig(config.copy(entranceAddress = address)) },
                                             label = { Text(address, fontFamily = FontFamily.Monospace) },
                                         )
+                                    }
+                                    if (staleSavedEntrance != null) {
+                                        FilterChip(
+                                            selected = true,
+                                            enabled = false,
+                                            onClick = {},
+                                            label = { Text(staleSavedEntrance, fontFamily = FontFamily.Monospace) },
+                                        )
+                                    }
+                                }
+                                if (config.entranceAddress != null) {
+                                    TextButton(
+                                        enabled = editing && phase != PortForwardPhase.Stopping,
+                                        onClick = { onSaveConfig(config.copy(entranceAddress = null)) },
+                                    ) {
+                                        Text(stringResource(R.string.rusttier_pf_entrance_clear))
                                     }
                                 }
                             }

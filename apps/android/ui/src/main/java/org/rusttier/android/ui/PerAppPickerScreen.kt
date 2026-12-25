@@ -242,6 +242,7 @@ fun RustTierPerAppRoute(
             lastError = currentInspection?.lastError ?: summary.lastError,
         ),
         saving = saving,
+        pruneUninstalled = host.pruneUninstalledOnOpen,
         snackbarHostState = snackbarHostState,
         containerColor = containerColor,
     )
@@ -262,6 +263,7 @@ fun PerAppPickerScreen(
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     onExport: ((String) -> Unit)? = null,
     readClipboardText: (() -> String?)? = null,
+    pruneUninstalled: Boolean = true,
     containerColor: Color = RustTierTheme.colorScheme.background,
 ) {
     val context = LocalContext.current
@@ -399,10 +401,14 @@ fun PerAppPickerScreen(
                                     if (parsed == null) {
                                         scope.launch { snackbarHostState.showSnackbar(importInvalidText) }
                                     } else {
-                                        val applied = PerAppSelection.pruneUninstalled(
-                                            parsed.packages,
-                                            installedPackages,
-                                        )
+                                        val applied = if (pruneUninstalled) {
+                                            PerAppSelection.pruneUninstalled(
+                                                parsed.packages,
+                                                installedPackages,
+                                            )
+                                        } else {
+                                            parsed.packages
+                                        }
                                         val skipped = parsed.packages.size - applied.size
                                         onStateChange(
                                             state.copy(

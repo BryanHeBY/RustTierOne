@@ -221,10 +221,11 @@ fun SpeedTestDialogContent(
         title = {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.rusttier_peer_speed_test), Modifier.weight(1f))
+                val exportableDiagnostics = state?.diagnosticsJson()
                 TextButton(
-                    enabled = state?.diagnostics != null && pendingReport == null,
+                    enabled = exportableDiagnostics != null && pendingReport == null,
                     onClick = {
-                        state?.diagnostics?.toJson()?.let { report ->
+                        exportableDiagnostics?.let { report ->
                             pendingReport = report
                             try {
                                 export.launch("rusttier-speed-diagnostics.json")
