@@ -1718,7 +1718,9 @@ void ZT_RustTier_notePathMtuExceeded(ZT_Node* node, int64_t socket, const struct
 {
 	try {
 		if (node && address) {
-			reinterpret_cast<ZeroTier::Node*>(node)->notePathMtuExceeded(socket, ZeroTier::InetAddress(address), failedPacketSize);
+			ZeroTier::InetAddress remote;
+			remote = address;
+			reinterpret_cast<ZeroTier::Node*>(node)->notePathMtuExceeded(socket, remote, failedPacketSize);
 		}
 	}
 	catch (...) {

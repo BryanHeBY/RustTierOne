@@ -323,8 +323,7 @@ class Path {
 	 */
 	inline bool needsHeartbeat(const int64_t now) const
 	{
-		return ((now - _lastOut) >= ZT_PATH_HEARTBEAT_PERIOD)
-			|| (((now - _lastIn) >= ZT_PATH_HEARTBEAT_PERIOD) && ((now - _lastHeartbeatOut) >= ZT_PATH_HEARTBEAT_PERIOD));
+		return ((now - _lastOut) >= ZT_PATH_HEARTBEAT_PERIOD) || (((now - _lastIn) >= ZT_PATH_HEARTBEAT_PERIOD) && ((now - _lastHeartbeatOut) >= ZT_PATH_HEARTBEAT_PERIOD));
 	}
 
 	/**

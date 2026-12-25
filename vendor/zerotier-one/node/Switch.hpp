@@ -360,15 +360,7 @@ class Switch {
 
 	// Queue with additional flow state variables
 	struct ManagedQueue {
-		ManagedQueue(int id)
-			: id(id)
-			, byteCredit(ZT_AQM_QUANTUM)
-			, byteLength(0)
-			, first_above_time(0)
-			, count(0)
-			, drop_next(0)
-			, dropping(false)
-			, drop_next_time(0)
+		ManagedQueue(int id) : id(id), byteCredit(ZT_AQM_QUANTUM), byteLength(0), first_above_time(0), count(0), drop_next(0), dropping(false), drop_next_time(0)
 		{
 		}
 		~ManagedQueue()

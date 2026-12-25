@@ -388,7 +388,7 @@ class Topology {
 			}
 			return;
 		}
-		Hashtable<Path::HashKey, SharedPtr<Path> >::Iterator i(_paths);
+		Hashtable<Path::HashKey, SharedPtr<Path>>::Iterator i(_paths);
 		Path::HashKey* k = (Path::HashKey*)0;
 		SharedPtr<Path>* p = (SharedPtr<Path>*)0;
 		while (i.next(k, p)) {
