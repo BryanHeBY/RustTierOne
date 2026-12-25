@@ -204,6 +204,7 @@
     <string name="rusttier_route_review_superseded">已被 %1$s 覆盖</string>
     <string name="rusttier_route_review_confirm">确认并连接</string>
     <string name="rusttier_route_review_retry">重试</string>
+    <string name="rusttier_route_review_waiting">正在等待控制器下发已签发地址与路由…</string>
     <string name="rusttier_perapp_title">分应用代理</string>
     <string name="rusttier_perapp_open">管理</string>
     <string name="rusttier_perapp_back">返回设置</string>

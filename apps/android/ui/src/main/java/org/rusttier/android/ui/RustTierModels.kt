@@ -62,9 +62,15 @@ data class Profile(
     }
 }
 
+internal fun prefixedPreferencesName(prefix: String, baseName: String): String {
+    require('/' !in prefix && '\\' !in prefix) { "Invalid preferences prefix" }
+    return "$prefix$baseName"
+}
+
 /** Local SharedPreferences-backed profile store matching the standalone app storage keys. */
-class LocalProfileStore(context: Context) {
-    private val preferences = context.applicationContext.getSharedPreferences("networks", Context.MODE_PRIVATE)
+class LocalProfileStore(context: Context, preferencesPrefix: String = "") {
+    private val preferences = (context.applicationContext ?: context)
+        .getSharedPreferences(prefixedPreferencesName(preferencesPrefix, "networks"), Context.MODE_PRIVATE)
     private val saved = MutableStateFlow(load())
     val entries: StateFlow<List<Profile>> = saved.asStateFlow()
 
@@ -244,13 +250,17 @@ enum class RustTierAppearance {
     Light,
     Dark;
 
-    fun save(context: Context) {
-        context.getSharedPreferences("appearance", Context.MODE_PRIVATE).edit().putString("theme", name).apply()
+    fun save(context: Context, preferencesPrefix: String = "") {
+        (context.applicationContext ?: context)
+            .getSharedPreferences(prefixedPreferencesName(preferencesPrefix, "appearance"), Context.MODE_PRIVATE)
+            .edit().putString("theme", name).apply()
     }
 
     companion object {
-        fun load(context: Context): RustTierAppearance {
-            val saved = context.getSharedPreferences("appearance", Context.MODE_PRIVATE).getString("theme", null)
+        fun load(context: Context, preferencesPrefix: String = ""): RustTierAppearance {
+            val saved = (context.applicationContext ?: context)
+                .getSharedPreferences(prefixedPreferencesName(preferencesPrefix, "appearance"), Context.MODE_PRIVATE)
+                .getString("theme", null)
             return entries.firstOrNull { it.name == saved } ?: System
         }
     }
@@ -554,8 +564,11 @@ data class RouteReviewState(
     val warnings: List<String> = emptyList(),
     val busy: Boolean = false,
     val error: String? = null,
+    val waiting: Boolean = false,
+    val waitingMessage: String? = null,
 ) {
-    val canConfirm: Boolean get() = conflicts.isEmpty() && !busy
+    val canConfirm: Boolean
+        get() = addresses.isNotEmpty() && conflicts.isEmpty() && error == null && !busy && !waiting
 }
 
 internal fun JSONArray?.objects(): List<JSONObject> =

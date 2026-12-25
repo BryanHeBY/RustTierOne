@@ -87,4 +87,23 @@ class RustTierUiStateTest {
         val routes = listOf("10.244.0.0/16", "10.10.4.0/24 via 10.244.4.1")
         assertEquals(routes, ConnectionState(managedRoutes = routes).managedRoutes)
     }
+
+    @Test
+    fun routeReviewCanConfirmAndPreferencesPrefixValidation() {
+        val ready = RouteReviewState(
+            networkId = "aabbccddee001122",
+            addresses = listOf("10.244.4.10/16"),
+        )
+        assertTrue(ready.canConfirm)
+        assertFalse(ready.copy(addresses = emptyList()).canConfirm)
+        assertFalse(ready.copy(conflicts = listOf("conflict")).canConfirm)
+        assertFalse(ready.copy(error = "failed").canConfirm)
+        assertFalse(ready.copy(busy = true).canConfirm)
+        assertFalse(ready.copy(waiting = true).canConfirm)
+
+        assertEquals("networks", prefixedPreferencesName("", "networks"))
+        assertEquals("rusttier_networks", prefixedPreferencesName("rusttier_", "networks"))
+        assertTrue(runCatching { prefixedPreferencesName("a/b", "networks") }.isFailure)
+        assertTrue(runCatching { prefixedPreferencesName("a\\b", "networks") }.isFailure)
+    }
 }

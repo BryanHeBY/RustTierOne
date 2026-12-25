@@ -9,8 +9,10 @@ import kotlinx.coroutines.flow.asStateFlow
 class LocalPeerNameStore(
     context: Context,
     private val onSavePeerName: (peer: String?, name: String?, encodedSettings: String) -> Unit,
+    preferencesPrefix: String = "",
 ) {
-    private val preferences = context.applicationContext.getSharedPreferences("peer-names", Context.MODE_PRIVATE)
+    private val preferences = (context.applicationContext ?: context)
+        .getSharedPreferences(prefixedPreferencesName(preferencesPrefix, "peer-names"), Context.MODE_PRIVATE)
     private val state = MutableStateFlow(
         runCatching {
             PeerNameSettings.decode(preferences.getString("settings", "{}") ?: "{}")

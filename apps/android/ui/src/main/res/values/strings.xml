@@ -204,6 +204,7 @@
     <string name="rusttier_route_review_superseded">Superseded by %1$s</string>
     <string name="rusttier_route_review_confirm">Confirm &amp; connect</string>
     <string name="rusttier_route_review_retry">Retry</string>
+    <string name="rusttier_route_review_waiting">Waiting for the controller to issue signed addresses and routes…</string>
     <string name="rusttier_perapp_title">Per-app proxy</string>
     <string name="rusttier_perapp_open">Manage</string>
     <string name="rusttier_perapp_back">Back to settings</string>

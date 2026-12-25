@@ -45,8 +45,10 @@ class LocalMoonStore(
     private val onPreferEndpoint: (choicesJson: String, id: String, endpoint: MoonEndpointRow?) -> Unit,
     private val onProbeMoon: (id: String, endpoint: MoonEndpointRow?, requestJson: String) -> Boolean,
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    preferencesPrefix: String = "",
 ) {
-    private val preferences = context.applicationContext.getSharedPreferences("moon-orbits", Context.MODE_PRIVATE)
+    private val preferences = (context.applicationContext ?: context)
+        .getSharedPreferences(prefixedPreferencesName(preferencesPrefix, "moon-orbits"), Context.MODE_PRIVATE)
     private var applied = load("applied").mapNotNull(MoonEntry::parse)
     private var edits = load("edits").mapNotNull(MoonEdit::parse)
     private var choices = load("endpoint-preferences").mapNotNull { value ->

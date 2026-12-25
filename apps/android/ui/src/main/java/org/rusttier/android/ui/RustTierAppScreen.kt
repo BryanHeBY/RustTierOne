@@ -93,6 +93,7 @@ fun RustTierAppScreen(
     onAppearanceChange: (RustTierAppearance) -> Unit = {},
     onPeerPageChanged: (Boolean) -> Unit = {},
     settingsHeader: (@Composable () -> Unit)? = null,
+    preferencesPrefix: String = "",
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -120,7 +121,8 @@ fun RustTierAppScreen(
             Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            val prompts = context.getSharedPreferences("permissions", Context.MODE_PRIVATE)
+            val prompts = (context.applicationContext ?: context)
+                .getSharedPreferences(prefixedPreferencesName(preferencesPrefix, "permissions"), Context.MODE_PRIVATE)
             if (!prompts.getBoolean("notification", false)) {
                 prompts.edit().putBoolean("notification", true).apply()
                 notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)

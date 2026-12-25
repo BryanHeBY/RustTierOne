@@ -3,20 +3,24 @@ package org.rusttier.android.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -58,6 +62,25 @@ fun RouteReviewDialog(
                         Text(
                             stringResource(R.string.rusttier_route_review_revision, rev),
                             style = MaterialTheme.typography.labelSmall,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                if (state.waiting) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                        )
+                        Text(
+                            state.waitingMessage?.takeIf(String::isNotBlank)
+                                ?: stringResource(R.string.rusttier_route_review_waiting),
+                            style = MaterialTheme.typography.bodySmall,
                             color = scheme.onSurfaceVariant,
                         )
                     }
@@ -177,7 +200,7 @@ fun RouteReviewDialog(
             }
         },
         dismissButton = {
-            if (state.conflicts.isNotEmpty() || state.error != null) {
+            if (!state.waiting && (state.conflicts.isNotEmpty() || state.error != null)) {
                 TextButton(enabled = !state.busy, onClick = onRetry) {
                     Text(stringResource(R.string.rusttier_route_review_retry))
                 }
