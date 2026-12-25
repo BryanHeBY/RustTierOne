@@ -164,8 +164,8 @@ pub(super) struct AddressProbe {
     elapsed: Option<u64>,
 }
 
-pub(super) async fn probe_address(
-    host: &Host,
+pub(super) async fn probe_address<H: moon_paths::MoonHost + ?Sized>(
+    host: &H,
     node: &NodeHandle,
     streams: &MoonTcpStreams,
     (world, root): (u64, u64),

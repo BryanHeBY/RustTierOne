@@ -139,6 +139,41 @@ impl WireTransport for Underlay {
         }
     }
 
+    #[cfg(feature = "hosted-service-ports")]
+    async fn send_service(
+        &self,
+        mut packet: OutgoingPacket,
+        authority: Arc<rusttier::ServiceReplyAuthority>,
+    ) -> io::Result<()> {
+        let binding = self.0.borrow().clone();
+        if packet.socket != -1 && packet.socket != binding.id {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        if let IpAddr::V4(address) = packet.remote.ip() {
+            packet.remote = SocketAddr::new(address.to_ipv6_mapped().into(), packet.remote.port());
+        }
+        let socket = binding.async_socket()?;
+        loop {
+            if authority.with_current(|| ()).is_err() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            socket.writable().await?;
+            match authority.with_current(|| socket.try_send_to(&packet.payload, packet.remote))? {
+                Ok(size) if size == packet.payload.len() => return Ok(()),
+                Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     fn allow_path(&self, _peer: Option<NodeId>, socket: i64, _remote: SocketAddr) -> bool {
         socket == -1 || self.0.borrow().id == socket
     }

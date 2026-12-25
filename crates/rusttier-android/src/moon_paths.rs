@@ -19,8 +19,32 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
-use super::bridge::Host;
 use super::wire::Binding;
+
+pub(super) trait MoonHost: Send + Sync + 'static {
+    fn protect_moon(&self, fd: std::os::fd::RawFd, binding: i64) -> io::Result<()>;
+    fn resolve_moon(&self, name: &str, binding: i64) -> io::Result<Vec<std::net::IpAddr>>;
+}
+
+impl MoonHost for super::bridge::Host {
+    fn protect_moon(&self, fd: std::os::fd::RawFd, binding: i64) -> io::Result<()> {
+        self.protect_moon(fd, binding)
+    }
+
+    fn resolve_moon(&self, name: &str, binding: i64) -> io::Result<Vec<std::net::IpAddr>> {
+        self.resolve_moon(name, binding)
+    }
+}
+
+impl<T: MoonHost + ?Sized> MoonHost for Arc<T> {
+    fn protect_moon(&self, fd: std::os::fd::RawFd, binding: i64) -> io::Result<()> {
+        (**self).protect_moon(fd, binding)
+    }
+
+    fn resolve_moon(&self, name: &str, binding: i64) -> io::Result<Vec<std::net::IpAddr>> {
+        (**self).resolve_moon(name, binding)
+    }
+}
 
 const RETRY: Duration = Duration::from_secs(5);
 const DNS_REFRESH: Duration = Duration::from_secs(15);
@@ -77,8 +101,8 @@ fn configured(moons: &[Moon], choices: &Choices) -> BTreeMap<Configured, bool> {
         .collect()
 }
 
-pub(super) async fn resolve_addresses(
-    host: &Arc<Host>,
+pub(super) async fn resolve_addresses<H: MoonHost>(
+    host: &Arc<H>,
     binding: i64,
     endpoint: &MoonEndpoint,
 ) -> io::Result<Vec<SocketAddr>> {
@@ -101,8 +125,8 @@ pub(super) async fn resolve_addresses(
     ))
 }
 
-pub(super) async fn connect(
-    host: &Host,
+pub(super) async fn connect<H: MoonHost + ?Sized>(
+    host: &H,
     binding: i64,
     address: SocketAddr,
 ) -> io::Result<TcpStream> {
@@ -219,8 +243,8 @@ impl Paths {
 type DnsTask = (i64, Configured, io::Result<Vec<SocketAddr>>);
 type TcpTask = (i64, Candidate, io::Result<TcpStream>);
 
-pub(super) async fn run(
-    host: Arc<Host>,
+pub(super) async fn run<H: MoonHost>(
+    host: Arc<H>,
     node: &NodeHandle,
     streams: &MoonTcpStreams,
     mut bindings: watch::Receiver<Arc<Binding>>,

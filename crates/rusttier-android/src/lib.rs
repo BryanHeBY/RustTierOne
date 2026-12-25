@@ -7,6 +7,14 @@
 #![cfg(target_os = "android")]
 
 mod bridge;
+#[cfg(feature = "hosted-sdk")]
+mod hosted_bridge;
+#[cfg(feature = "hosted-sdk")]
+mod hosted_evidence;
+#[cfg(feature = "hosted-service-ports")]
+mod hosted_service_ports;
+#[cfg(feature = "hosted-sdk")]
+mod hosted_session;
 mod moon_paths;
 mod moons;
 mod names;
