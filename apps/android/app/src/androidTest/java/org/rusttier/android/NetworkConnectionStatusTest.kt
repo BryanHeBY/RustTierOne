@@ -7,6 +7,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.rusttier.android.ui.ConnectionState
+import org.rusttier.android.ui.R as UiR
+import org.rusttier.android.ui.acceptsSnapshot
+import org.rusttier.android.ui.statusLabel
+import org.rusttier.android.ui.withConnectionHistory
 
 @RunWith(AndroidJUnit4::class)
 class NetworkConnectionStatusTest {
@@ -28,24 +33,24 @@ class NetworkConnectionStatusTest {
         val connected = snapshot(profile(online = true)).withConnectionHistory(ready)
         val offline = snapshot(profile()).withConnectionHistory(connected)
 
-        assertEquals(R.string.connecting, statusLabel(initial))
-        assertEquals(R.string.connecting, statusLabel(ready))
-        assertEquals(R.string.connecting, statusLabel(ready.profiles.getValue(first)))
-        assertEquals(R.string.connected, statusLabel(connected))
-        assertEquals(R.string.overlay_offline, statusLabel(offline))
-        assertEquals(R.string.overlay_offline, statusLabel(offline.profiles.getValue(first)))
+        assertEquals(UiR.string.rusttier_connecting, statusLabel(initial))
+        assertEquals(UiR.string.rusttier_connecting, statusLabel(ready))
+        assertEquals(UiR.string.rusttier_connecting, statusLabel(ready.profiles.getValue(first)))
+        assertEquals(UiR.string.rusttier_connected, statusLabel(connected))
+        assertEquals(UiR.string.rusttier_overlay_offline, statusLabel(offline))
+        assertEquals(UiR.string.rusttier_overlay_offline, statusLabel(offline.profiles.getValue(first)))
     }
 
     @Test
     fun recentlySelectedProfileDoesNotInheritAnotherProfilesConnectionHistory() {
         val connected = snapshot(profile(online = true)).withConnectionHistory(ConnectionState())
         val mixed = snapshot(profile(), profile(second)).withConnectionHistory(connected)
-        assertEquals(R.string.overlay_offline, statusLabel(mixed.profiles.getValue(first)))
-        assertEquals(R.string.connecting, statusLabel(mixed.profiles.getValue(second)))
+        assertEquals(UiR.string.rusttier_overlay_offline, statusLabel(mixed.profiles.getValue(first)))
+        assertEquals(UiR.string.rusttier_connecting, statusLabel(mixed.profiles.getValue(second)))
 
         val deselected = snapshot(profile(second)).withConnectionHistory(mixed)
         val reenabled = snapshot(profile(), profile(second)).withConnectionHistory(deselected)
-        assertEquals(R.string.connecting, statusLabel(reenabled.profiles.getValue(first)))
+        assertEquals(UiR.string.rusttier_connecting, statusLabel(reenabled.profiles.getValue(first)))
     }
 
     @Test
@@ -60,10 +65,10 @@ class NetworkConnectionStatusTest {
     @Test
     fun actionableFailuresRemainVisibleDuringFirstConnection() {
         for ((state, label) in listOf(
-            "ACCESS_DENIED" to R.string.access_denied,
-            "NOT_FOUND" to R.string.network_not_found,
-            "AUTHENTICATION_REQUIRED" to R.string.authentication_required,
-            "ERROR" to R.string.connection_error,
+            "ACCESS_DENIED" to UiR.string.rusttier_access_denied,
+            "NOT_FOUND" to UiR.string.rusttier_network_not_found,
+            "AUTHENTICATION_REQUIRED" to UiR.string.rusttier_authentication_required,
+            "ERROR" to UiR.string.rusttier_connection_error_vpn,
         )) {
             val failed = snapshot(profile(status = state)).withConnectionHistory(ConnectionState())
             assertEquals(label, statusLabel(failed))

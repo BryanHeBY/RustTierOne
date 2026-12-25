@@ -1,10 +1,11 @@
-// Standard APK backend backed by the in-app VpnService and JNI runtime.
+// Standard APK backend implementing RustTierHost over the in-app VpnService and JNI runtime.
 package org.rusttier.android
 
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import androidx.compose.runtime.Composable
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -12,38 +13,43 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.rusttier.android.perapp.AtomicPerAppStore
 import org.rusttier.android.perapp.PerAppPolicy
-import org.rusttier.android.ui.PortForwardConfig
-import org.rusttier.android.ui.PortForwardSummary
+import org.rusttier.android.ui.ConnectionState
+import org.rusttier.android.ui.LocalMoonStore
+import org.rusttier.android.ui.LocalPeerNameStore
+import org.rusttier.android.ui.LocalProfileStore
+import org.rusttier.android.ui.MoonEndpointRow
+import org.rusttier.android.ui.MoonEntry
+import org.rusttier.android.ui.MoonProbeState
+import org.rusttier.android.ui.MoonSpeedPath
+import org.rusttier.android.ui.PeerNameSettings
+import org.rusttier.android.ui.PeerSpeedSessionController
+import org.rusttier.android.ui.PeerSpeedState
+import org.rusttier.android.ui.PerAppRuntimeSummary
+import org.rusttier.android.ui.Profile
+import org.rusttier.android.ui.RustTierCopyStyle
+import org.rusttier.android.ui.RustTierHost
+import org.rusttier.android.ui.RustTierHostCapabilities
+import org.rusttier.android.ui.RustTierPerAppHost
+import org.rusttier.android.ui.SpeedSupport
+import org.rusttier.android.ui.SpeedSupportTarget
 
 internal object AppBackend {
-    val requiresVpnConsent: Boolean = true
-    val connection: StateFlow<ConnectionState> = RustTierVpnService.connection
-
-    private var profilesStore: Profiles? = null
+    private var appContext: Context? = null
+    private var profilesStore: LocalProfileStore? = null
+    private var moonStoreInstance: LocalMoonStore? = null
+    private var peerNameStoreInstance: LocalPeerNameStore? = null
+    private var speedControllerInstance: PeerSpeedSessionController? = null
     private var responderState: MutableStateFlow<Boolean>? = null
     private var perAppStore: AtomicPerAppStore? = null
     private var perAppSummaryState: MutableStateFlow<PerAppRuntimeSummary>? = null
-    private val portForwardingState = MutableStateFlow(PortForwardSummary(supported = false))
+    private var hostInstance: RustTierHost? = null
 
-    private fun ensureInitialized(context: Context) {
-        val app = context.applicationContext
-        if (profilesStore == null) {
-            profilesStore = Profiles(app)
-        }
-        if (responderState == null) {
-            responderState = MutableStateFlow(PeerSpeedResponderPreference.load(app))
-        }
-        if (perAppStore == null) {
-            val store = AtomicPerAppStore.default(app)
-            perAppStore = store
-            perAppSummaryState = MutableStateFlow(localSummary(store.load()))
-        }
-    }
-
+    @Synchronized
     fun init(context: Context) {
         val app = context.applicationContext
+        appContext = app
         if (profilesStore == null) {
-            profilesStore = Profiles(app)
+            profilesStore = LocalProfileStore(app)
         } else {
             profilesStore?.reload()
         }
@@ -60,7 +66,67 @@ internal object AppBackend {
         } else {
             perAppSummaryState?.value = summary
         }
+        if (moonStoreInstance == null) {
+            moonStoreInstance = LocalMoonStore(
+                context = app,
+                onRefreshPeers = { RustTierVpnService.refreshPeers() },
+                onAddMoon = { editsJson, _, _, _, _ -> RustTierVpnService.updateMoons(editsJson) },
+                onRemoveMoon = { editsJson, _ -> RustTierVpnService.updateMoons(editsJson) },
+                onPreferEndpoint = { choicesJson, _, _ -> RustTierVpnService.updateMoonPreferences(choicesJson) },
+                onProbeMoon = { _, _, requestJson -> RustTierVpnService.probeMoon(requestJson) },
+            )
+        }
+        if (peerNameStoreInstance == null) {
+            peerNameStoreInstance = LocalPeerNameStore(
+                context = app,
+                onSavePeerName = { _, _, encodedSettings -> RustTierVpnService.updatePeerNames(encodedSettings) },
+            )
+        }
+        if (speedControllerInstance == null) {
+            speedControllerInstance = PeerSpeedSessionController(
+                onCheckSupport = { requestJson -> RustTierVpnService.checkPeerSpeedSupport(requestJson) },
+                onCancelSupport = { RustTierVpnService.checkPeerSpeedSupport("") },
+                onStartTest = { requestJson -> RustTierVpnService.testPeerSpeed(requestJson) },
+                onCancelTest = { RustTierVpnService.testPeerSpeed("") },
+                captureSequence = BuildConfig.RUSTTIER_SPEED_DIAGNOSTICS,
+                cacheDirProvider = { app.cacheDir },
+            )
+        }
     }
+
+    fun moonStore(context: Context): LocalMoonStore {
+        init(context)
+        return checkNotNull(moonStoreInstance)
+    }
+
+    fun peerNameStore(context: Context): LocalPeerNameStore {
+        init(context)
+        return checkNotNull(peerNameStoreInstance)
+    }
+
+    fun speedController(context: Context): PeerSpeedSessionController {
+        init(context)
+        return checkNotNull(speedControllerInstance)
+    }
+
+    fun speedControllerIfInitialized(): PeerSpeedSessionController? = speedControllerInstance
+
+    @Synchronized
+    fun host(context: Context): RustTierHost {
+        init(context)
+        return hostInstance ?: StandardHost(
+            app = checkNotNull(appContext),
+            profileStore = checkNotNull(profilesStore),
+            moonStore = checkNotNull(moonStoreInstance),
+            peerNameStore = checkNotNull(peerNameStoreInstance),
+            speedController = checkNotNull(speedControllerInstance),
+            responder = checkNotNull(responderState),
+            perAppStore = checkNotNull(perAppStore),
+            perAppSummary = checkNotNull(perAppSummaryState),
+        ).also { hostInstance = it }
+    }
+
+    fun settingsHeaderProvider(context: Context): (@Composable () -> Unit)? = null
 
     private fun localSummary(policy: PerAppPolicy) = PerAppRuntimeSummary(
         policy = policy,
@@ -69,134 +135,142 @@ internal object AppBackend {
         liveAppliesImmediately = false,
     )
 
-    fun perAppSummaryFlow(context: Context): StateFlow<PerAppRuntimeSummary> {
-        ensureInitialized(context)
-        return checkNotNull(perAppSummaryState).asStateFlow()
-    }
+    private class StandardHost(
+        private val app: Context,
+        private val profileStore: LocalProfileStore,
+        private val moonStore: LocalMoonStore,
+        private val peerNameStore: LocalPeerNameStore,
+        private val speedController: PeerSpeedSessionController,
+        private val responder: MutableStateFlow<Boolean>,
+        private val perAppStore: AtomicPerAppStore,
+        private val perAppSummary: MutableStateFlow<PerAppRuntimeSummary>,
+    ) : RustTierHost {
+        override val connection: StateFlow<ConnectionState> = RustTierVpnService.connection
+        override val profiles: StateFlow<List<Profile>> = profileStore.entries
+        override val capabilities: RustTierHostCapabilities = RustTierHostCapabilities(
+            supportsMultiNetwork = true,
+            supportsSpeedResponderToggle = true,
+            supportsPeerSpeedTest = true,
+            supportsOidcSignIn = false,
+            showAppearanceSetting = true,
+            requiresVpnConsent = true,
+            requiresNotificationPermissionPrompt = true,
+            captureSpeedSequence = BuildConfig.RUSTTIER_SPEED_DIAGNOSTICS,
+            copyStyle = RustTierCopyStyle.Vpn,
+        )
+        override val peerNames: StateFlow<PeerNameSettings> = peerNameStore.view
+        override val moons: StateFlow<List<MoonEntry>> = moonStore.view
+        override val moonProbes: StateFlow<Map<String, MoonProbeState>> = moonStore.probes
+        override val moonsRefreshing: StateFlow<Boolean> = moonStore.refreshing
+        override val speedResponder: StateFlow<Boolean> = responder.asStateFlow()
+        override val speedSupport: StateFlow<Map<SpeedSupportTarget, SpeedSupport>> = speedController.support
+        override val speedTestState: StateFlow<PeerSpeedState?> = speedController.state
 
-    suspend fun loadPerAppSummary(context: Context): PerAppRuntimeSummary {
-        ensureInitialized(context)
-        val store = checkNotNull(perAppStore)
-        return withContext(Dispatchers.IO) {
-            localSummary(store.load()).also { perAppSummaryState?.value = it }
+        override val perApp: RustTierPerAppHost = object : RustTierPerAppHost {
+            override val summaryFlow: StateFlow<PerAppRuntimeSummary> = perAppSummary.asStateFlow()
+            override val pruneUninstalledOnOpen: Boolean = true
+            override val showIncludeRootOption: Boolean = false
+
+            override suspend fun loadSummary(): PerAppRuntimeSummary = withContext(Dispatchers.IO) {
+                localSummary(perAppStore.load()).also { perAppSummary.value = it }
+            }
+
+            override suspend fun savePolicy(policy: PerAppPolicy): Result<PerAppRuntimeSummary> =
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val canonical = policy.normalized()
+                        perAppStore.save(canonical)
+                        localSummary(canonical).also { perAppSummary.value = it }
+                    }
+                }
         }
-    }
 
-    suspend fun savePerAppPolicy(
-        context: Context,
-        policy: PerAppPolicy,
-    ): Result<PerAppRuntimeSummary> {
-        ensureInitialized(context)
-        val store = checkNotNull(perAppStore)
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                val canonical = policy.normalized()
-                store.save(canonical)
-                localSummary(canonical).also { perAppSummaryState?.value = it }
+        override fun prepareVpnConsent(context: Context, ids: Set<String>): Intent? =
+            if (ids.isEmpty()) null else VpnService.prepare(context)
+
+        override fun onForegroundChanged(visible: Boolean, observePeers: Boolean) {
+            RustTierVpnService.observePeers(visible && observePeers)
+        }
+
+        override fun configureNetworks(ids: Set<String>) {
+            RustTierVpnService.configure(app, ids)
+        }
+
+        override fun saveProfile(profile: Profile, isActive: Boolean) {
+            val previous = profileStore.find(profile.id)
+            profileStore.save(profile)
+            if (isActive && previous != null && profile.flags != previous.flags) {
+                RustTierVpnService.configure(app, connection.value.selectedProfiles)
             }
         }
-    }
 
-    fun portForwardingSummaryFlow(context: Context): StateFlow<PortForwardSummary> =
-        portForwardingState.asStateFlow()
-
-    suspend fun loadPortForwardingSummary(context: Context): PortForwardSummary =
-        portForwardingState.value
-
-    suspend fun savePortForwardingConfig(
-        context: Context,
-        config: PortForwardConfig,
-    ): Result<PortForwardSummary> =
-        Result.failure(UnsupportedOperationException("RT-interface port forwarding requires the KSU daemon"))
-
-    fun profilesFlow(context: Context): StateFlow<List<Profile>> {
-        ensureInitialized(context)
-        return checkNotNull(profilesStore).entries
-    }
-
-    fun responderFlow(context: Context): StateFlow<Boolean> {
-        ensureInitialized(context)
-        return checkNotNull(responderState).asStateFlow()
-    }
-
-    fun prepareConsent(context: Context, ids: Set<String>): Intent? =
-        if (ids.isEmpty()) null else VpnService.prepare(context)
-
-    fun onForegroundChanged(context: Context, visible: Boolean, observePeers: Boolean) {
-        ensureInitialized(context)
-        RustTierVpnService.observePeers(visible && observePeers)
-    }
-
-    fun configureNetworks(context: Context, ids: Set<String>) {
-        RustTierVpnService.configure(context, ids)
-    }
-
-    fun saveProfile(context: Context, profile: Profile, isActive: Boolean) {
-        ensureInitialized(context)
-        val store = checkNotNull(profilesStore)
-        val previous = store.find(profile.id)
-        store.save(profile)
-        if (isActive && previous != null && profile.flags != previous.flags) {
-            RustTierVpnService.configure(context, connection.value.selectedProfiles)
+        override suspend fun removeProfile(id: String, isActive: Boolean): Boolean {
+            if (isActive) {
+                RustTierVpnService.configure(app, connection.value.selectedProfiles - id)
+            }
+            profileStore.remove(id)
+            return true
         }
-    }
 
-    fun removeProfile(context: Context, id: String, isActive: Boolean) {
-        ensureInitialized(context)
-        if (isActive) {
-            RustTierVpnService.configure(context, connection.value.selectedProfiles - id)
+        override fun refreshPeers(): Boolean = RustTierVpnService.refreshPeers()
+
+        override fun requestPeerIps(peer: String, network: String) {
+            RustTierVpnService.requestPeerIps(peer, network)
         }
-        checkNotNull(profilesStore).remove(id)
+
+        override fun savePeerName(peer: String?, name: String?) {
+            peerNameStore.save(peer, name)
+        }
+
+        override fun addMoon(id: String, seed: String?, name: String?, definitionHex: String?) {
+            moonStore.add(id, seed, name.orEmpty(), definitionHex)
+        }
+
+        override fun removeMoon(id: String) {
+            moonStore.remove(id)
+        }
+
+        override fun preferMoonEndpoint(id: String, endpoint: MoonEndpointRow?) {
+            moonStore.prefer(id, endpoint)
+        }
+
+        override fun probeMoon(id: String, endpoint: MoonEndpointRow?): Boolean =
+            moonStore.probe(id, endpoint)
+
+        override fun inspectMoon(bytes: ByteArray): String? = NativeVpn.inspectMoon(bytes)
+
+        override fun setSpeedResponder(enabled: Boolean) {
+            PeerSpeedResponderPreference.save(app, enabled)
+            responder.value = enabled
+            RustTierVpnService.setPeerSpeedResponder(enabled)
+        }
+
+        override fun checkPeerSpeedSupport(target: SpeedSupportTarget, repeat: Boolean) {
+            speedController.checkSupport(target, repeat)
+        }
+
+        override fun cancelPeerSpeedSupport(target: SpeedSupportTarget) {
+            speedController.cancelSupport(target)
+        }
+
+        override fun startPeerSpeedTest(
+            target: String,
+            peer: String,
+            network: String,
+            seconds: Int,
+            moon: MoonSpeedPath?,
+        ) {
+            speedController.startTest(target, peer, network, seconds, moon)
+        }
+
+        override fun cancelPeerSpeedTest(target: String) {
+            speedController.cancelTest(target)
+        }
+
+        override fun clearPeerSpeedTest(target: String?) {
+            speedController.clearTest(target)
+        }
+
+        override fun speedSequenceFile(token: String): File? = speedController.sequenceFile(token)
     }
-
-    fun refreshPeers(context: Context): Boolean = RustTierVpnService.refreshPeers()
-
-    fun requestPeerIps(context: Context, peer: String, network: String) {
-        RustTierVpnService.requestPeerIps(peer, network)
-    }
-
-    fun addMoon(context: Context, editsJson: String, id: String, seed: String?, name: String?, definition: String?) {
-        RustTierVpnService.updateMoons(editsJson)
-    }
-
-    fun removeMoon(context: Context, editsJson: String, id: String) {
-        RustTierVpnService.updateMoons(editsJson)
-    }
-
-    fun preferMoonEndpoint(context: Context, choicesJson: String, id: String, endpoint: MoonEndpointRow?) {
-        RustTierVpnService.updateMoonPreferences(choicesJson)
-    }
-
-    fun probeMoon(context: Context, id: String, endpoint: MoonEndpointRow?, requestJson: String): Boolean =
-        RustTierVpnService.probeMoon(requestJson)
-
-    fun inspectMoonBytes(payload: ByteArray): String? = NativeVpn.inspectMoon(payload)
-
-    fun savePeerName(context: Context, peer: String?, name: String?, encodedSettings: String) {
-        RustTierVpnService.updatePeerNames(encodedSettings)
-    }
-
-    fun setPeerSpeedResponder(context: Context, enabled: Boolean) {
-        ensureInitialized(context)
-        PeerSpeedResponderPreference.save(context, enabled)
-        responderState?.value = enabled
-        RustTierVpnService.setPeerSpeedResponder(enabled)
-    }
-
-    fun checkPeerSpeedSupport(context: Context?, requestJson: String): Boolean =
-        RustTierVpnService.checkPeerSpeedSupport(requestJson)
-
-    fun cancelPeerSpeedSupport() {
-        RustTierVpnService.checkPeerSpeedSupport("")
-    }
-
-    fun startPeerSpeedTest(context: Context, requestJson: String): Boolean =
-        RustTierVpnService.testPeerSpeed(requestJson)
-
-    fun cancelPeerSpeedTest() {
-        RustTierVpnService.testPeerSpeed("")
-    }
-
-    @Composable
-    fun SettingsHeader(context: Context) = Unit
 }

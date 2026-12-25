@@ -1,13 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">RustTierOne KSU</string>
-    <string name="profile_vpn_connection">%1$s 的守护进程连接</string>
-    <string name="connection_error">守护进程错误</string>
-    <string name="vpn_dns_hint">由 KernelSU 守护进程托管。本客户端不会自动改写 Android 系统 DNS。</string>
-    <string name="vpn_addresses">虚拟地址</string>
-    <string name="moon_shared">由 KernelSU 守护进程共用。</string>
-    <string name="moon_probe_requires_vpn">连接守护进程并启用网络后可探测 Moon 端点。</string>
-    <string name="moon_wait_vpn">将在守护进程生效</string>
     <string name="daemon_connection">KernelSU 守护进程</string>
     <string name="daemon_socket_path">Unix Socket 路径</string>
     <string name="daemon_expected_uid">预期守护进程 UID</string>

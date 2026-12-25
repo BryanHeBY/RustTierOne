@@ -7,6 +7,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.rusttier.android.ui.ConnectionState
+import org.rusttier.android.ui.MoonEndpointRow
+import org.rusttier.android.ui.PeerIp
 
 class DaemonMappersTest {
     @Test

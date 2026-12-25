@@ -21,6 +21,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import org.rusttier.android.ui.ConnectionState
+import org.rusttier.android.ui.LocalProfileStore
+import org.rusttier.android.ui.Profile
+import org.rusttier.android.ui.acceptsLiveVpnCallback
+import org.rusttier.android.ui.acceptsSnapshot
+import org.rusttier.android.ui.underlayRank
+import org.rusttier.android.ui.withConnectionHistory
 
 class RustTierVpnService : VpnService() {
     private val main = Handler(Looper.getMainLooper())
@@ -125,7 +132,7 @@ class RustTierVpnService : VpnService() {
             if (running == null && pending == null) stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        val saved = Profiles(this)
+        val saved = LocalProfileStore(this)
         val profiles = intent.getStringArrayListExtra(PROFILES).orEmpty().distinct().mapNotNull(saved::find)
         if (profiles.isEmpty() || prepare(this) != null) {
             disconnect(generation)
@@ -157,9 +164,8 @@ class RustTierVpnService : VpnService() {
         running = null
         linkFingerprints.clear()
         peerSession = null
-        PeerSpeedTests.clear()
-        PeerSpeedCapabilities.reset()
-        MoonSettings.get(this).clearProbes()
+        AppBackend.speedControllerIfInitialized()?.reset()
+        AppBackend.moonStore(this).clearProbes()
         worker.shutdown()
         if (observerRegistered) connectivity.unregisterNetworkCallback(callback)
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -211,7 +217,9 @@ class RustTierVpnService : VpnService() {
             return
         }
         val id = NativeVpn.create(PeerSpeedResponderPreference.load(this))
-        val moons = MoonSettings.get(this)
+        val moons = AppBackend.moonStore(this)
+        val speeds = AppBackend.speedController(this)
+        val names = AppBackend.peerNameStore(this)
         moons.clearProbes()
         val host = TunnelHost(this, onStatus = { state ->
             main.post {
@@ -233,14 +241,14 @@ class RustTierVpnService : VpnService() {
         }, onMoonProbe = { status ->
             main.post { if (acceptsLiveCallback(id)) moons.receiveProbe(status) }
         }, onPeerSpeed = { status ->
-            main.post { if (running?.id == id) PeerSpeedTests.receive(status) }
+            main.post { if (running?.id == id) speeds.receive(status) }
         })
         running = Running(id, selection, host)
         peerSession = id
         NativeVpn.observePeers(id, peersObserved)
         NativeVpn.updateMoons(id, moons.pendingJson())
         NativeVpn.updateMoonPreferences(id, moons.preferencesJson())
-        NativeVpn.updatePeerNames(id, PeerNames.get(this).encoded())
+        NativeVpn.updatePeerNames(id, names.encoded())
         sendProfiles(id, selection)
         worker.execute {
             val home = File(noBackupFilesDir, "node").absolutePath
@@ -265,8 +273,7 @@ class RustTierVpnService : VpnService() {
         session.stopping = true
         session.host.revoke()
         underlying = null
-        PeerSpeedTests.clear()
-        PeerSpeedCapabilities.reset()
+        AppBackend.speedControllerIfInitialized()?.reset()
         NativeVpn.stop(session.id)
     }
 
@@ -296,9 +303,8 @@ class RustTierVpnService : VpnService() {
         running = null
         linkFingerprints.clear()
         peerSession = null
-        PeerSpeedTests.clear()
-        PeerSpeedCapabilities.reset()
-        MoonSettings.get(this).clearProbes()
+        AppBackend.speedControllerIfInitialized()?.reset()
+        AppBackend.moonStore(this).clearProbes()
         val next = pending
         pending = null
         if (next?.generation == latestSelectionGeneration) {

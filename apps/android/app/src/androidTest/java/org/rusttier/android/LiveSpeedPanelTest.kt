@@ -4,7 +4,6 @@ package org.rusttier.android
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
-import java.io.File
 import android.os.SystemClock
 import android.text.format.DateUtils
 import android.view.accessibility.AccessibilityNodeInfo
@@ -13,6 +12,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -20,6 +20,18 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.rusttier.android.ui.ConfirmedSpeedDirections
+import org.rusttier.android.ui.PeerSpeedState
+import org.rusttier.android.ui.R as UiR
+import org.rusttier.android.ui.SpeedDiagnostics
+import org.rusttier.android.ui.SpeedLive
+import org.rusttier.android.ui.SpeedMeasurement
+import org.rusttier.android.ui.SpeedPhase
+import org.rusttier.android.ui.SpeedSample
+import org.rusttier.android.ui.SpeedTestDialogContent
+import org.rusttier.android.ui.finish
+import org.rusttier.android.ui.speedGaugeScale
+import org.rusttier.android.ui.speedGaugeValue
 
 @RunWith(AndroidJUnit4::class)
 class LiveSpeedPanelTest {
@@ -184,8 +196,16 @@ class LiveSpeedPanelTest {
                             val snapshot = PeerSpeedState("sample", "mock", running.value, result.value, live = live.value)
                             failure.value?.let { snapshot.finish(it, testedAt) } ?: snapshot
                         } else null
-                        SpeedTestDialogContent("sample", "Test telemetry (no network)", emptyList(), null,
-                            "sample", running.value, state) {}
+                        SpeedTestDialogContent(
+                            peerId = "sample",
+                            peerName = "Test telemetry (no network)",
+                            networks = emptyList(),
+                            moon = null,
+                            target = "sample",
+                            anyRunning = running.value,
+                            state = state,
+                            dismiss = {},
+                        )
                     }
                 }
             }
@@ -193,31 +213,29 @@ class LiveSpeedPanelTest {
                 val deadline = SystemClock.elapsedRealtime() + 5_000
                 while (SystemClock.elapsedRealtime() < deadline) {
                     val root = instrumentation.uiAutomation.rootInActiveWindow
-                    val result = root?.let { find(it, expected) }
-                    if (result != null) return result
+                    val rect = root?.let { find(it, expected) }
+                    if (rect != null) return rect
                     SystemClock.sleep(50)
                 }
-                error("Missing live speed UI content: " + expected)
+                error("Missing live speed UI content: $expected")
             }
             fun text(resource: Int, vararg args: Any) = activity.getString(resource, *args)
             fun layout(count: Int) = listOf(
-                bounds(text(R.string.peer_speed_phase_progress, text(R.string.peer_speed_download))),
-                bounds(text(R.string.peer_speed_phase_progress, text(R.string.peer_speed_upload))),
-                bounds(text(R.string.peer_speed_metric_latency)),
-                bounds(text(R.string.peer_speed_metric_jitter)),
-                bounds(text(R.string.peer_speed_graph_description, count)),
+                bounds(text(UiR.string.rusttier_peer_speed_phase_progress, text(UiR.string.rusttier_peer_speed_download))),
+                bounds(text(UiR.string.rusttier_peer_speed_phase_progress, text(UiR.string.rusttier_peer_speed_upload))),
+                bounds(text(UiR.string.rusttier_peer_speed_metric_latency)),
+                bounds(text(UiR.string.rusttier_peer_speed_metric_jitter)),
+                bounds(text(UiR.string.rusttier_peer_speed_graph_description, count)),
             )
             fun fullLayout(count: Int) = layout(count) + listOf(
-                bounds(text(R.string.peer_speed_test)),
-                bounds(text(R.string.moon_speed_start)),
-                // Stop and Cancel have different text widths, but share the same action row.
-                bounds(text(if (running.value) R.string.peer_speed_stop else android.R.string.cancel))
+                bounds(text(UiR.string.rusttier_peer_speed_test)),
+                bounds(text(UiR.string.rusttier_moon_speed_start)),
+                bounds(text(if (running.value) UiR.string.rusttier_peer_speed_stop else android.R.string.cancel))
                     .let { Rect(0, it.top, 0, it.bottom) },
             )
             fun capture(stage: String) {
                 if (InstrumentationRegistry.getArguments().getString("captureSpeedDialog") != "true") return
                 instrumentation.waitForIdleSync()
-                // Accessibility reflects composition before the emulator compositor presents it.
                 SystemClock.sleep(250)
                 instrumentation.waitForIdleSync()
                 val bitmap = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
@@ -231,12 +249,12 @@ class LiveSpeedPanelTest {
             }
             val idle = fullLayout(0)
             capture("01-idle")
-            val downloadLabel = bounds(text(R.string.peer_speed_download))
-            val uploadLabel = bounds(text(R.string.peer_speed_upload))
+            val downloadLabel = bounds(text(UiR.string.rusttier_peer_speed_download))
+            val uploadLabel = bounds(text(UiR.string.rusttier_peer_speed_upload))
             fun legends(count: Int): List<Rect> {
-                val graph = bounds(text(R.string.peer_speed_graph_description, count))
+                val graph = bounds(text(UiR.string.rusttier_peer_speed_graph_description, count))
                 val root = checkNotNull(instrumentation.uiAutomation.rootInActiveWindow)
-                return listOf(R.string.peer_speed_download, R.string.peer_speed_upload).map { label ->
+                return listOf(UiR.string.rusttier_peer_speed_download, UiR.string.rusttier_peer_speed_upload).map { label ->
                     findAll(root, text(label)).first { it.top >= graph.bottom }
                 }
             }
@@ -253,8 +271,8 @@ class LiveSpeedPanelTest {
                 running.value = true
                 live.value = live.value.update(sample("latency", latency = 15.3, jitter = 3.1))
             }
-            bounds(text(R.string.peer_speed_ms_value, 15.3))
-            bounds(text(R.string.peer_speed_ms_value, 3.1))
+            bounds(text(UiR.string.rusttier_peer_speed_ms_value, 15.3))
+            bounds(text(UiR.string.rusttier_peer_speed_ms_value, 3.1))
             assertEquals(idle, fullLayout(0))
             capture("02-latency")
             instrumentation.runOnMainSync {
@@ -264,16 +282,16 @@ class LiveSpeedPanelTest {
                     .update(sample("download", 640, 45.0))
                     .update(sample("download", 900, 3.75))
             }
-            bounds(text(R.string.peer_speed_mbps_value, 3.75))
+            bounds(text(UiR.string.rusttier_peer_speed_mbps_value, 3.75))
             assertEquals(idle, fullLayout(4))
-            bounds(text(R.string.peer_speed_local_received))
+            bounds(text(UiR.string.rusttier_peer_speed_local_received))
             capture("03-download")
             instrumentation.runOnMainSync {
                 live.value = live.value.update(sample("download", 1150, loaded = 22.5))
                     .update(sample("download", 2200, 0.0))
                     .update(sample("download", 3750, 8.0))
             }
-            bounds(text(R.string.peer_speed_mbps_value, 3.75))
+            bounds(text(UiR.string.rusttier_peer_speed_mbps_value, 3.75))
             instrumentation.runOnMainSync {
                 live.value = live.value.update(sample("upload"))
                     .update(sample("upload", 240, 15.0))
@@ -281,68 +299,67 @@ class LiveSpeedPanelTest {
                     .update(sample("upload", 680, 39.0))
                     .update(sample("upload", 1200, 47.77))
             }
-            bounds(text(R.string.peer_speed_mbps_value, 47.77))
-            bounds(text(R.string.peer_speed_mbps_value, 3.75))
+            bounds(text(UiR.string.rusttier_peer_speed_mbps_value, 47.77))
+            bounds(text(UiR.string.rusttier_peer_speed_mbps_value, 3.75))
             assertEquals(idle, fullLayout(10))
-            bounds(text(R.string.peer_speed_local_sent))
+            bounds(text(UiR.string.rusttier_peer_speed_local_sent))
             capture("04-upload")
             instrumentation.runOnMainSync {
                 running.value = false
                 result.value = SpeedMeasurement(1.5, 1.59, 2000.0, 2000.0, 15.3, testedAt,
                     "192.0.2.13:9993", jitterMs = 4.2)
             }
-            bounds(text(R.string.peer_speed_complete_confirmed))
-            bounds(text(R.string.peer_speed_recent_sample, text(R.string.peer_speed_mbps_value, 47.77)))
-            bounds(text(R.string.peer_speed_ms_value, 4.2))
-            bounds(text(R.string.peer_speed_mbps_value, 1.5))
+            bounds(text(UiR.string.rusttier_peer_speed_complete_confirmed))
+            bounds(text(UiR.string.rusttier_peer_speed_recent_sample, text(UiR.string.rusttier_peer_speed_mbps_value, 47.77)))
+            bounds(text(UiR.string.rusttier_peer_speed_ms_value, 4.2))
+            bounds(text(UiR.string.rusttier_peer_speed_mbps_value, 1.5))
             bounds("192.0.2.13:9993")
             val date = DateUtils.formatDateTime(activity, testedAt,
                 DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_YEAR)
-            bounds(text(R.string.moon_tested_at, date))
-            bounds(text(R.string.peer_speed_mbps_value, 1.59))
+            bounds(text(UiR.string.rusttier_moon_tested_at, date))
+            bounds(text(UiR.string.rusttier_peer_speed_mbps_value, 1.59))
             assertEquals(idle, fullLayout(10))
             capture("05-completed")
             instrumentation.runOnMainSync {
                 result.value = checkNotNull(result.value).copy(downloadMbps = 0.0, uploadMbps = 0.004)
             }
-            bounds(text(R.string.peer_speed_mbps_value, 0.0))
-            bounds("<" + text(R.string.peer_speed_mbps_value, 0.01))
+            bounds(text(UiR.string.rusttier_peer_speed_mbps_value, 0.0))
+            bounds("<" + text(UiR.string.rusttier_peer_speed_mbps_value, 0.01))
             assertEquals(idle, fullLayout(10))
             instrumentation.runOnMainSync {
                 result.value = null
                 failure.value = JSONObject().put("error", "timeout")
             }
-            bounds(text(R.string.peer_speed_timeout))
+            bounds(text(UiR.string.rusttier_peer_speed_timeout))
             assertEquals(idle, fullLayout(10))
-            assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let { find(it, text(R.string.peer_speed_ready)) })
+            assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let { find(it, text(UiR.string.rusttier_peer_speed_ready)) })
             assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let {
-                find(it, text(R.string.peer_speed_mbps_value, 3.75))
+                find(it, text(UiR.string.rusttier_peer_speed_mbps_value, 3.75))
             })
             assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let {
-                find(it, text(R.string.peer_speed_mbps_value, 47.77))
+                find(it, text(UiR.string.rusttier_peer_speed_mbps_value, 47.77))
             })
             instrumentation.runOnMainSync {
                 failure.value = JSONObject().put("error", "timeout")
                     .put("confirmedDownloadMbps", 1.59).put("confirmedJitterMs", 4.2)
             }
-            bounds(text(R.string.peer_speed_mbps_value, 1.59))
-            bounds(text(R.string.peer_speed_recent_sample, text(R.string.peer_speed_mbps_value, 3.75)))
+            bounds(text(UiR.string.rusttier_peer_speed_mbps_value, 1.59))
+            bounds(text(UiR.string.rusttier_peer_speed_recent_sample, text(UiR.string.rusttier_peer_speed_mbps_value, 3.75)))
             assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let {
-                find(it, text(R.string.peer_speed_mbps_value, 47.77))
+                find(it, text(UiR.string.rusttier_peer_speed_mbps_value, 47.77))
             })
-            bounds(text(R.string.peer_speed_ms_value, 4.2))
-            bounds(text(R.string.peer_speed_timeout))
+            bounds(text(UiR.string.rusttier_peer_speed_ms_value, 4.2))
+            bounds(text(UiR.string.rusttier_peer_speed_timeout))
             assertEquals(idle, fullLayout(10))
             assertNull(instrumentation.uiAutomation.rootInActiveWindow?.let {
-                find(it, text(R.string.peer_speed_complete_confirmed))
+                find(it, text(UiR.string.rusttier_peer_speed_complete_confirmed))
             })
-            // Legacy peers can report upload first; the visible columns must not swap.
             instrumentation.runOnMainSync {
                 failure.value = null
                 running.value = true
                 live.value = SpeedLive().update(sample("upload")).update(sample("upload", 120, 14.5))
             }
-            bounds(text(R.string.peer_speed_mbps_value, 14.5))
+            bounds(text(UiR.string.rusttier_peer_speed_mbps_value, 14.5))
             assertEquals(idleLegends, legends(1))
             assertEquals(idle, fullLayout(1))
         } finally {

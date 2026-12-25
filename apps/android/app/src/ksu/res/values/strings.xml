@@ -1,13 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">RustTierOne KSU</string>
-    <string name="profile_vpn_connection">Daemon connection for %1$s</string>
-    <string name="connection_error">Daemon error</string>
-    <string name="vpn_dns_hint">Managed by the KernelSU daemon. Android system DNS is not rewritten automatically by this client.</string>
-    <string name="vpn_addresses">Virtual addresses</string>
-    <string name="moon_shared">Shared by the KernelSU daemon.</string>
-    <string name="moon_probe_requires_vpn">Connect to the daemon and enable a network to test Moon endpoints.</string>
-    <string name="moon_wait_vpn">Applies on the daemon</string>
     <string name="daemon_connection">KernelSU daemon</string>
     <string name="daemon_socket_path">Unix socket path</string>
     <string name="daemon_expected_uid">Expected daemon UID</string>

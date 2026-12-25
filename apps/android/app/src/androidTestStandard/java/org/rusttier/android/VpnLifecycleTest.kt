@@ -34,6 +34,21 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.rusttier.android.ui.ConnectionState
+import org.rusttier.android.ui.LocalProfileStore
+import org.rusttier.android.ui.MoonDetail
+import org.rusttier.android.ui.MoonEndpointRow
+import org.rusttier.android.ui.MoonEntry
+import org.rusttier.android.ui.MoonRoot
+import org.rusttier.android.ui.Peer
+import org.rusttier.android.ui.PeerIp
+import org.rusttier.android.ui.Profile
+import org.rusttier.android.ui.R as UiR
+import org.rusttier.android.ui.SpeedSupport
+import org.rusttier.android.ui.defaultMoonId
+import org.rusttier.android.ui.moonId
+import org.rusttier.android.ui.speedNetworks
+import org.rusttier.android.ui.underlayRank
 
 @RunWith(AndroidJUnit4::class)
 class VpnLifecycleTest {
@@ -98,7 +113,7 @@ class VpnLifecycleTest {
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         ) as MainActivity
         val automation = instrumentation.uiAutomation
-        val settings = MoonSettings.get(context)
+        val settings = AppBackend.moonStore(context)
         val previous = settings.view.value
         fun publish(entries: List<MoonEntry>) {
             settings.receive(org.json.JSONObject().put("entries", org.json.JSONArray(entries.map(MoonEntry::json)))
@@ -119,21 +134,21 @@ class VpnLifecycleTest {
                     }
                 }
             }
-            val header = context.getString(R.string.moon_root, root)
-            val firstLabel = context.getString(R.string.moon_endpoint_speed_description, first, root)
-            val secondLabel = context.getString(R.string.moon_endpoint_speed_description, second, root)
-            val rowLabel = context.getString(R.string.moon_endpoint_row_description, first, root,
-                context.getString(R.string.moon_not_tested))
+            val header = context.getString(UiR.string.rusttier_moon_root, root)
+            val firstLabel = context.getString(UiR.string.rusttier_moon_endpoint_speed_description, first, root)
+            val secondLabel = context.getString(UiR.string.rusttier_moon_endpoint_speed_description, second, root)
+            val rowLabel = context.getString(UiR.string.rusttier_moon_endpoint_row_description, first, root,
+                context.getString(UiR.string.rusttier_moon_not_tested))
             automation.waitForControl(header, clickable = false)
             automation.waitForControl(first, clickable = false)
             val row = Rect().also { automation.waitForControl(rowLabel).getBoundsInScreen(it) }
             val firstButton = Rect().also { automation.waitForControl(firstLabel).getBoundsInScreen(it) }
-            val preferLabel = context.getString(R.string.moon_endpoint_prefer_description, first, root)
+            val preferLabel = context.getString(UiR.string.rusttier_moon_endpoint_prefer_description, first, root)
             val prefButton = Rect().also { automation.waitForControl(preferLabel).getBoundsInScreen(it) }
             assertTrue("Speed action must be a separate rightmost control", firstButton.left >= prefButton.right)
             assertTrue("Preference must be independent from endpoint details", prefButton.left >= row.right)
             automation.clickControl(preferLabel)
-            val clearLabel = context.getString(R.string.moon_endpoint_restore_description, first, root)
+            val clearLabel = context.getString(UiR.string.rusttier_moon_endpoint_restore_description, first, root)
             automation.waitForControl(clearLabel)
             assertEquals(MoonEndpointRow(root, first), settings.view.value.single().preferred)
             fun savedEndpoint(): String? {
@@ -166,7 +181,7 @@ class VpnLifecycleTest {
     fun navigatesMoonEndpointDetailsAndKeepsTabPositions() = runBlocking<Unit> {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        val settings = MoonSettings.get(context)
+        val settings = AppBackend.moonStore(context)
         val previous = settings.view.value
         val id = "000000aabbccddee"
         val root = "aabbccddee"
@@ -184,13 +199,13 @@ class VpnLifecycleTest {
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
         val automation = instrumentation.uiAutomation
-        val peers = context.getString(R.string.peers)
-        val backToMoonList = context.getString(R.string.back_moon)
-        val backToMoonDetails = context.getString(R.string.back_moon_endpoint)
-        val endpointDescription = context.getString(R.string.moon_endpoint_row_description, endpoint, root,
-            context.getString(R.string.moon_not_tested))
-        val rootHeading = context.getString(R.string.moon_root, root)
-        val listBack = context.getString(R.string.network_home)
+        val peers = context.getString(UiR.string.rusttier_peers)
+        val backToMoonList = context.getString(UiR.string.rusttier_back_moon)
+        val backToMoonDetails = context.getString(UiR.string.rusttier_back_moon_endpoint)
+        val endpointDescription = context.getString(UiR.string.rusttier_moon_endpoint_row_description, endpoint, root,
+            context.getString(UiR.string.rusttier_moon_not_tested))
+        val rootHeading = context.getString(UiR.string.rusttier_moon_root, root)
+        val listBack = context.getString(UiR.string.rusttier_network_home)
         suspend fun waitForMoonList() {
             // The heading can wrap or scroll off screen on a compact emulator.
             // Check the Peers list navigation and its actual Moon card instead.
@@ -208,23 +223,23 @@ class VpnLifecycleTest {
             val tabBounds = Rect().also { automation.waitForControl(peers, clickable = false).getBoundsInScreen(it) }
             automation.clickControl(fixture.name)
             automation.waitForControl(rootHeading, clickable = false)
-            automation.clickControl(context.getString(R.string.peer_speed_test))
-            automation.waitForControl(context.getString(R.string.moon_speed_choose_endpoint), clickable = false)
+            automation.clickControl(context.getString(UiR.string.rusttier_peer_speed_test))
+            automation.waitForControl(context.getString(UiR.string.rusttier_moon_speed_choose_endpoint), clickable = false)
             automation.clickControl(endpoint)
             if (Build.VERSION.SDK_INT >= 30) {
-                automation.waitForControl(context.getString(R.string.moon_speed_endpoint_selected), clickable = false)
+                automation.waitForControl(context.getString(UiR.string.rusttier_moon_speed_endpoint_selected), clickable = false)
             }
-            val start = automation.waitForControl(context.getString(R.string.moon_speed_configure), clickable = false)
+            val start = automation.waitForControl(context.getString(UiR.string.rusttier_moon_speed_configure), clickable = false)
             assertTrue(generateSequence(start) { it.parent }.none { it.isClickable && it.isEnabled })
             automation.clickControl(context.getString(android.R.string.cancel))
             openEndpoint("after closing the speed-test picker")
-            automation.clickControl(context.getString(R.string.moon_prefer_endpoint))
-            automation.waitForControl(context.getString(R.string.moon_restore_automatic))
+            automation.clickControl(context.getString(UiR.string.rusttier_moon_prefer_endpoint))
+            automation.waitForControl(context.getString(UiR.string.rusttier_moon_restore_automatic))
             assertEquals(MoonEndpointRow(root, endpoint), settings.view.value.single().preferred)
             val saved = context.getSharedPreferences("moon-orbits", 0).getString("endpoint-preferences", null)
             assertTrue(saved.orEmpty().contains("moon.example.net"))
-            automation.clickControl(context.getString(R.string.moon_restore_automatic))
-            automation.waitForControl(context.getString(R.string.moon_prefer_endpoint))
+            automation.clickControl(context.getString(UiR.string.rusttier_moon_restore_automatic))
+            automation.waitForControl(context.getString(UiR.string.rusttier_moon_prefer_endpoint))
             assertNull(settings.view.value.single().preferred)
             val cleared = context.getSharedPreferences("moon-orbits", 0).getString("endpoint-preferences", null)
             assertTrue(!cleared.orEmpty().contains(endpoint))
@@ -241,8 +256,8 @@ class VpnLifecycleTest {
                 root.copy(endpoints = root.endpoints - endpoint)
             })))
             val remainingEndpoint = context.getString(
-                R.string.moon_endpoint_row_description, "udp://192.0.2.1:9993", root,
-                context.getString(R.string.moon_not_tested),
+                UiR.string.rusttier_moon_endpoint_row_description, "udp://192.0.2.1:9993", root,
+                context.getString(UiR.string.rusttier_moon_not_tested),
             )
             automation.waitForControl(remainingEndpoint, stage = "after the selected endpoint was removed")
             automation.clickControl(backToMoonList, stage = "after the selected endpoint was removed")
@@ -260,7 +275,7 @@ class VpnLifecycleTest {
     fun nativeVpnStartsTwoFixturesAndStopsWithoutAccessibilityClicks() = runBlocking<Unit> {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        val profiles = Profiles(context)
+        val profiles = LocalProfileStore(context)
         val first = Profile("ff5f645f65000000", "JNI fixture one")
         val second = Profile("ff5f665f67000000", "JNI fixture two")
         profiles.save(first)
@@ -340,19 +355,19 @@ class VpnLifecycleTest {
         // Ad-hoc ZeroTier networks supply their configuration locally.
         val first = Profile("ff5f645f65000000", "First fixture")
         val second = Profile("ff5f665f67000000", "Second fixture")
-        val profiles = Profiles(context)
+        val profiles = LocalProfileStore(context)
         profiles.save(first)
         profiles.save(second)
-        assertEquals(listOf(first, second), Profiles(context).entries.value)
+        assertEquals(listOf(first, second), LocalProfileStore(context).entries.value)
         val activity = instrumentation.startActivitySync(
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
-        val moons = MoonSettings.get(context)
+        val moons = AppBackend.moonStore(context)
         val automation = instrumentation.uiAutomation
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
-        val firstSwitch = context.getString(R.string.profile_vpn_connection, first.title)
-        val secondSwitch = context.getString(R.string.profile_vpn_connection, second.title)
-        val back = context.getString(R.string.back_networks)
+        val firstSwitch = context.getString(UiR.string.rusttier_profile_connection_vpn, first.title)
+        val secondSwitch = context.getString(UiR.string.rusttier_profile_connection_vpn, second.title)
+        val back = context.getString(UiR.string.rusttier_back_networks)
         val seed = "a2b3c4d5e6"
         val world = checkNotNull(defaultMoonId(" A2B3C4D5E6 "))
         assertEquals("000000a2b3c4d5e6", world)
@@ -387,7 +402,7 @@ class VpnLifecycleTest {
             assertTrue(pendingProbe.unavailable)
             assertTrue(pendingProbe.rows.isEmpty())
 
-            val networksTab = context.getString(R.string.networks)
+            val networksTab = context.getString(UiR.string.rusttier_networks)
             val networksBounds = Rect().also { automation.waitForControl(networksTab, clickable = false).getBoundsInScreen(it) }
             automation.clickControl(first.title)
             automation.waitForControl(back)
@@ -398,11 +413,11 @@ class VpnLifecycleTest {
             assertEquals(first.id, RustTierVpnService.connection.value.profileId)
             automation.clickControl(first.title)
             automation.clickControl(back)
-            automation.clickControl(context.getString(R.string.peers))
-            automation.clickControl(context.getString(R.string.peers_refresh))
+            automation.clickControl(context.getString(UiR.string.rusttier_peers))
+            automation.clickControl(context.getString(UiR.string.rusttier_peers_refresh))
             withTimeout(10_000) { moons.refreshing.first { !it } }
             assertTrue(moons.view.value.any { it.id == world && it.waiting })
-            automation.clickControl(context.getString(R.string.network_home))
+            automation.clickControl(context.getString(UiR.string.rusttier_network_home))
             automation.waitForControl(secondSwitch)
 
             automation.clickControl(secondSwitch)
@@ -430,12 +445,12 @@ class VpnLifecycleTest {
             assertTrue(remaining.addresses.none { it in initial.addresses })
             connectivity.waitForVpnAddresses(remaining.addresses, absent = initial.addresses)
 
-            automation.clickControl(context.getString(R.string.disable_all_networks))
+            automation.clickControl(context.getString(UiR.string.rusttier_disable_all_networks))
             withTimeout(15_000) {
                 RustTierVpnService.connection.first { it.status == "DISCONNECTED" }
             }
 
-            automation.clickControl(context.getString(R.string.enable_all_networks))
+            automation.clickControl(context.getString(UiR.string.rusttier_enable_all_networks))
             val beforeRestart = withTimeout(30_000) {
                 RustTierVpnService.connection.first {
                     it.selectedProfiles.size == 2 && it.profiles.values.all(ConnectionState::interfaceReady)
@@ -457,12 +472,12 @@ class VpnLifecycleTest {
             }
             val replacementSession = checkNotNull(RustTierVpnService.nativeSessionIdForTest)
             assertTrue(stoppedSession != replacementSession)
-            automation.clickControl(context.getString(R.string.disable_all_networks))
+            automation.clickControl(context.getString(UiR.string.rusttier_disable_all_networks))
             withTimeout(15_000) {
                 RustTierVpnService.connection.first { it.status == "DISCONNECTED" && it.selectedProfiles.isEmpty() }
             }
             connectivity.waitForVpnAddresses(emptyList())
-            assertEquals(listOf(first, second), Profiles(context).entries.value)
+            assertEquals(listOf(first, second), LocalProfileStore(context).entries.value)
         } finally {
             instrumentation.runOnMainSync { moons.remove(world) }
             RustTierVpnService.disconnect(context)

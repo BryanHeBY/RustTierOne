@@ -14,8 +14,13 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.rusttier.android.perapp.PerAppPolicy
+import org.rusttier.android.ui.ConnectionState
+import org.rusttier.android.ui.MoonEndpointRow
+import org.rusttier.android.ui.PerAppRuntimeSummary
 import org.rusttier.android.ui.PortForwardConfig
 import org.rusttier.android.ui.PortForwardSummary
+import org.rusttier.android.ui.Profile
+import org.rusttier.android.ui.nodeId
 
 internal data class DaemonLinkStatus(
     val connected: Boolean = false,
@@ -217,10 +222,10 @@ internal object DaemonController {
                     portForwardingSummaryState.value = portForwardSummaryUpdate
                     if (moonsJson != null) {
                         val (moons, choices) = DaemonMappers.mapManagedMoons(moonsJson)
-                        MoonSettings.get(context).applyDaemonSnapshot(moons, choices)
+                        AppBackend.moonStore(context).applyDaemonSnapshot(moons, choices)
                     }
                     if (namesJson != null) {
-                        PeerNames.get(context).applyDaemonSnapshot(DaemonMappers.mapPeerNames(namesJson))
+                        AppBackend.peerNameStore(context).applyDaemonSnapshot(DaemonMappers.mapPeerNames(namesJson))
                     }
                 }
             } catch (error: Exception) {
@@ -347,7 +352,7 @@ internal object DaemonController {
     fun probeMoon(context: Context, id: String, endpoint: MoonEndpointRow?): Boolean {
         init(context)
         val cfg = checkNotNull(prefs).load()
-        val revision = MoonSettings.get(context).view.value.find { it.id == id }?.revision
+        val revision = AppBackend.moonStore(context).view.value.find { it.id == id }?.revision
         val body = JSONObject().apply {
             if (endpoint != null) {
                 put("root", endpoint.root)
@@ -363,7 +368,7 @@ internal object DaemonController {
                 JSONObject().put("id", id).put("revision", revision ?: JSONObject.NULL)
                     .put("unavailable", true).put("results", JSONArray()).toString()
             }
-            main.post { MoonSettings.get(context).receiveProbe(mapped) }
+            main.post { AppBackend.moonStore(context).receiveProbe(mapped) }
         }
         return true
     }
@@ -440,7 +445,7 @@ internal object DaemonController {
             main.post {
                 if (activeSupportToken.get() == token) {
                     activeSupportToken.set(null)
-                    PeerSpeedCapabilities.receive(JSONObject(mapped))
+                    AppBackend.speedController(checkNotNull(appContext)).receiveSupport(JSONObject(mapped))
                 }
             }
         }
@@ -471,7 +476,7 @@ internal object DaemonController {
                         if (activeSpeedToken.get() != token) return@streamNdjson false
                         val mapped = DaemonMappers.mapMeasurementFrame(token, line) ?: return@streamNdjson true
                         if (JSONObject(mapped).optString("kind") == "result") sawResult = true
-                        main.post { PeerSpeedTests.receive(mapped) }
+                        main.post { AppBackend.speedController(context).receive(mapped) }
                         !sawResult
                     },
                 )
@@ -479,12 +484,12 @@ internal object DaemonController {
                 if (activeSpeedToken.get() == token && !sawResult) {
                     val failure = JSONObject().put("kind", "result").put("token", token).put("error", "service").toString()
                     sawResult = true
-                    main.post { PeerSpeedTests.receive(failure) }
+                    main.post { AppBackend.speedController(context).receive(failure) }
                 }
             }
             if (activeSpeedToken.get() == token && !sawResult) {
                 val failure = JSONObject().put("kind", "result").put("token", token).put("error", "service").toString()
-                main.post { PeerSpeedTests.receive(failure) }
+                main.post { AppBackend.speedController(context).receive(failure) }
             }
             activeSpeedSocket.set(null)
             activeSpeedToken.compareAndSet(token, null)

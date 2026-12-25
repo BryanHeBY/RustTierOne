@@ -11,6 +11,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.rusttier.android.perapp.AtomicPerAppStore
 import org.rusttier.android.perapp.VpnBuilderPolicyHelper
+import org.rusttier.android.ui.ConnectionState
+import org.rusttier.android.ui.Peer
+import org.rusttier.android.ui.PeerIp
 
 @Keep
 internal class TunnelHost(

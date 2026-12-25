@@ -1,10 +1,9 @@
-// Pure-daemon KSU APK backend speaking HTTP/1.1 + NDJSON over LocalSocket.
+// Pure-daemon KSU APK backend implementing RustTierHost over HTTP/1.1 + NDJSON LocalSocket.
 package org.rusttier.android
 
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.os.Process
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -32,121 +31,239 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.StateFlow
 import org.rusttier.android.perapp.PerAppPolicy
+import org.rusttier.android.ui.ConnectionState
+import org.rusttier.android.ui.LocalMoonStore
+import org.rusttier.android.ui.LocalPeerNameStore
+import org.rusttier.android.ui.MoonEndpointRow
+import org.rusttier.android.ui.MoonEntry
+import org.rusttier.android.ui.MoonProbeState
+import org.rusttier.android.ui.MoonSpeedPath
+import org.rusttier.android.ui.PeerNameSettings
+import org.rusttier.android.ui.PeerSpeedSessionController
+import org.rusttier.android.ui.PeerSpeedState
+import org.rusttier.android.ui.PerAppRuntimeSummary
 import org.rusttier.android.ui.PortForwardConfig
 import org.rusttier.android.ui.PortForwardSummary
+import org.rusttier.android.ui.Profile
+import org.rusttier.android.ui.RustTierCopyStyle
+import org.rusttier.android.ui.RustTierHost
+import org.rusttier.android.ui.RustTierHostCapabilities
+import org.rusttier.android.ui.RustTierPerAppHost
+import org.rusttier.android.ui.RustTierPortForwardingHost
+import org.rusttier.android.ui.SpeedSupport
+import org.rusttier.android.ui.SpeedSupportTarget
 
 internal object AppBackend {
-    val requiresVpnConsent: Boolean = false
-    val connection: StateFlow<ConnectionState> = DaemonController.connection
+    private var appContext: Context? = null
+    private var moonStoreInstance: LocalMoonStore? = null
+    private var peerNameStoreInstance: LocalPeerNameStore? = null
+    private var speedControllerInstance: PeerSpeedSessionController? = null
+    private var hostInstance: RustTierHost? = null
 
+    @Synchronized
     fun init(context: Context) {
-        DaemonController.init(context)
+        val app = context.applicationContext
+        appContext = app
+        DaemonController.init(app)
+        if (moonStoreInstance == null) {
+            moonStoreInstance = LocalMoonStore(
+                context = app,
+                onRefreshPeers = {
+                    DaemonController.pollOnce()
+                    true
+                },
+                onAddMoon = { _, id, seed, name, definition ->
+                    DaemonController.addMoon(app, id, seed, name, definition)
+                },
+                onRemoveMoon = { _, id ->
+                    DaemonController.removeMoon(app, id)
+                },
+                onPreferEndpoint = { _, id, endpoint ->
+                    DaemonController.preferMoonEndpoint(app, id, endpoint)
+                },
+                onProbeMoon = { id, endpoint, _ ->
+                    DaemonController.probeMoon(app, id, endpoint)
+                },
+            )
+        }
+        if (peerNameStoreInstance == null) {
+            peerNameStoreInstance = LocalPeerNameStore(
+                context = app,
+                onSavePeerName = { peer, name, _ ->
+                    DaemonController.savePeerName(app, peer, name)
+                },
+            )
+        }
+        if (speedControllerInstance == null) {
+            speedControllerInstance = PeerSpeedSessionController(
+                onCheckSupport = { requestJson -> DaemonController.checkPeerSpeedSupport(app, requestJson) },
+                onCancelSupport = { DaemonController.cancelPeerSpeedSupport() },
+                onStartTest = { requestJson -> DaemonController.startPeerSpeedTest(app, requestJson) },
+                onCancelTest = { DaemonController.cancelPeerSpeedTest() },
+                captureSequence = false,
+            )
+        }
     }
 
-    fun profilesFlow(context: Context): StateFlow<List<Profile>> {
-        DaemonController.init(context)
-        return DaemonController.profiles
+    fun moonStore(context: Context): LocalMoonStore {
+        init(context)
+        return checkNotNull(moonStoreInstance)
     }
 
-    fun responderFlow(context: Context): StateFlow<Boolean> {
-        DaemonController.init(context)
-        return DaemonController.responder
+    fun peerNameStore(context: Context): LocalPeerNameStore {
+        init(context)
+        return checkNotNull(peerNameStoreInstance)
     }
 
-    fun perAppSummaryFlow(context: Context): StateFlow<PerAppRuntimeSummary> {
-        DaemonController.init(context)
-        return DaemonController.perAppSummary
+    fun speedController(context: Context): PeerSpeedSessionController {
+        init(context)
+        return checkNotNull(speedControllerInstance)
     }
 
-    suspend fun loadPerAppSummary(context: Context): PerAppRuntimeSummary =
-        DaemonController.loadPerAppSummary(context)
-
-    suspend fun savePerAppPolicy(
-        context: Context,
-        policy: PerAppPolicy,
-    ): Result<PerAppRuntimeSummary> = DaemonController.savePerAppPolicy(context, policy)
-
-    fun portForwardingSummaryFlow(context: Context): StateFlow<PortForwardSummary> {
-        DaemonController.init(context)
-        return DaemonController.portForwardingSummary
+    @Synchronized
+    fun host(context: Context): RustTierHost {
+        init(context)
+        return hostInstance ?: KsuHost(
+            app = checkNotNull(appContext),
+            moonStore = checkNotNull(moonStoreInstance),
+            peerNameStore = checkNotNull(peerNameStoreInstance),
+            speedController = checkNotNull(speedControllerInstance),
+        ).also { hostInstance = it }
     }
 
-    suspend fun loadPortForwardingSummary(context: Context): PortForwardSummary =
-        DaemonController.loadPortForwardingSummary(context)
-
-    suspend fun savePortForwardingConfig(
-        context: Context,
-        config: PortForwardConfig,
-    ): Result<PortForwardSummary> = DaemonController.savePortForwardingConfig(context, config)
-
-    fun prepareConsent(context: Context, ids: Set<String>): Intent? = null
-
-    fun onForegroundChanged(context: Context, visible: Boolean, observePeers: Boolean) {
-        DaemonController.onForegroundChanged(context, visible, observePeers)
+    fun settingsHeaderProvider(context: Context): (@Composable () -> Unit) = {
+        SettingsHeader(context)
     }
 
-    fun configureNetworks(context: Context, ids: Set<String>) {
-        DaemonController.configureNetworks(context, ids)
-    }
+    private class KsuHost(
+        private val app: Context,
+        private val moonStore: LocalMoonStore,
+        private val peerNameStore: LocalPeerNameStore,
+        private val speedController: PeerSpeedSessionController,
+    ) : RustTierHost {
+        override val connection: StateFlow<ConnectionState> = DaemonController.connection
+        override val profiles: StateFlow<List<Profile>> = DaemonController.profiles
+        override val capabilities: RustTierHostCapabilities = RustTierHostCapabilities(
+            supportsMultiNetwork = true,
+            supportsSpeedResponderToggle = true,
+            supportsPeerSpeedTest = true,
+            supportsOidcSignIn = false,
+            showAppearanceSetting = true,
+            requiresVpnConsent = false,
+            requiresNotificationPermissionPrompt = false,
+            captureSpeedSequence = false,
+            copyStyle = RustTierCopyStyle.Daemon,
+        )
+        override val peerNames: StateFlow<PeerNameSettings> = peerNameStore.view
+        override val moons: StateFlow<List<MoonEntry>> = moonStore.view
+        override val moonProbes: StateFlow<Map<String, MoonProbeState>> = moonStore.probes
+        override val moonsRefreshing: StateFlow<Boolean> = moonStore.refreshing
+        override val speedResponder: StateFlow<Boolean> = DaemonController.responder
+        override val speedSupport: StateFlow<Map<SpeedSupportTarget, SpeedSupport>> = speedController.support
+        override val speedTestState: StateFlow<PeerSpeedState?> = speedController.state
 
-    fun saveProfile(context: Context, profile: Profile, isActive: Boolean) {
-        DaemonController.saveProfile(context, profile)
-    }
+        override val perApp: RustTierPerAppHost = object : RustTierPerAppHost {
+            override val summaryFlow: StateFlow<PerAppRuntimeSummary> = DaemonController.perAppSummary
+            override val pruneUninstalledOnOpen: Boolean = true
+            override val showIncludeRootOption: Boolean = true
 
-    fun removeProfile(context: Context, id: String, isActive: Boolean) {
-        DaemonController.removeProfile(context, id)
-    }
+            override suspend fun loadSummary(): PerAppRuntimeSummary =
+                DaemonController.loadPerAppSummary(app)
 
-    fun refreshPeers(context: Context): Boolean {
-        DaemonController.pollOnce()
-        return true
-    }
+            override suspend fun savePolicy(policy: PerAppPolicy): Result<PerAppRuntimeSummary> =
+                DaemonController.savePerAppPolicy(app, policy)
+        }
 
-    fun requestPeerIps(context: Context, peer: String, network: String) {
-        DaemonController.requestPeerIps(context, peer, network)
-    }
+        override val portForwarding: RustTierPortForwardingHost = object : RustTierPortForwardingHost {
+            override val summaryFlow: StateFlow<PortForwardSummary> = DaemonController.portForwardingSummary
 
-    fun addMoon(context: Context, editsJson: String, id: String, seed: String?, name: String?, definition: String?) {
-        DaemonController.addMoon(context, id, seed, name, definition)
-    }
+            override suspend fun loadSummary(): PortForwardSummary =
+                DaemonController.loadPortForwardingSummary(app)
 
-    fun removeMoon(context: Context, editsJson: String, id: String) {
-        DaemonController.removeMoon(context, id)
-    }
+            override suspend fun saveConfig(config: PortForwardConfig): Result<PortForwardSummary> =
+                DaemonController.savePortForwardingConfig(app, config)
+        }
 
-    fun preferMoonEndpoint(context: Context, choicesJson: String, id: String, endpoint: MoonEndpointRow?) {
-        DaemonController.preferMoonEndpoint(context, id, endpoint)
-    }
+        override fun onForegroundChanged(visible: Boolean, observePeers: Boolean) {
+            DaemonController.onForegroundChanged(app, visible, observePeers)
+        }
 
-    fun probeMoon(context: Context, id: String, endpoint: MoonEndpointRow?, requestJson: String): Boolean =
-        DaemonController.probeMoon(context, id, endpoint)
+        override fun configureNetworks(ids: Set<String>) {
+            DaemonController.configureNetworks(app, ids)
+        }
 
-    fun inspectMoonBytes(payload: ByteArray): String? = MoonBinaryInspector.inspectWorldId(payload)
+        override fun saveProfile(profile: Profile, isActive: Boolean) {
+            DaemonController.saveProfile(app, profile)
+        }
 
-    fun savePeerName(context: Context, peer: String?, name: String?, encodedSettings: String) {
-        DaemonController.savePeerName(context, peer, name)
-    }
+        override suspend fun removeProfile(id: String, isActive: Boolean): Boolean {
+            DaemonController.removeProfile(app, id)
+            return true
+        }
 
-    fun setPeerSpeedResponder(context: Context, enabled: Boolean) {
-        DaemonController.setPeerSpeedResponder(context, enabled)
-    }
+        override fun refreshPeers(): Boolean {
+            DaemonController.pollOnce()
+            return true
+        }
 
-    fun checkPeerSpeedSupport(context: Context?, requestJson: String): Boolean =
-        DaemonController.checkPeerSpeedSupport(context, requestJson)
+        override fun requestPeerIps(peer: String, network: String) {
+            DaemonController.requestPeerIps(app, peer, network)
+        }
 
-    fun cancelPeerSpeedSupport() {
-        DaemonController.cancelPeerSpeedSupport()
-    }
+        override fun savePeerName(peer: String?, name: String?) {
+            peerNameStore.save(peer, name)
+        }
 
-    fun startPeerSpeedTest(context: Context, requestJson: String): Boolean =
-        DaemonController.startPeerSpeedTest(context, requestJson)
+        override fun addMoon(id: String, seed: String?, name: String?, definitionHex: String?) {
+            moonStore.add(id, seed, name.orEmpty(), definitionHex)
+        }
 
-    fun cancelPeerSpeedTest() {
-        DaemonController.cancelPeerSpeedTest()
+        override fun removeMoon(id: String) {
+            moonStore.remove(id)
+        }
+
+        override fun preferMoonEndpoint(id: String, endpoint: MoonEndpointRow?) {
+            moonStore.prefer(id, endpoint)
+        }
+
+        override fun probeMoon(id: String, endpoint: MoonEndpointRow?): Boolean =
+            moonStore.probe(id, endpoint)
+
+        override fun inspectMoon(bytes: ByteArray): String? = MoonBinaryInspector.inspectWorldId(bytes)
+
+        override fun setSpeedResponder(enabled: Boolean) {
+            DaemonController.setPeerSpeedResponder(app, enabled)
+        }
+
+        override fun checkPeerSpeedSupport(target: SpeedSupportTarget, repeat: Boolean) {
+            speedController.checkSupport(target, repeat)
+        }
+
+        override fun cancelPeerSpeedSupport(target: SpeedSupportTarget) {
+            speedController.cancelSupport(target)
+        }
+
+        override fun startPeerSpeedTest(
+            target: String,
+            peer: String,
+            network: String,
+            seconds: Int,
+            moon: MoonSpeedPath?,
+        ) {
+            speedController.startTest(target, peer, network, seconds, moon)
+        }
+
+        override fun cancelPeerSpeedTest(target: String) {
+            speedController.cancelTest(target)
+        }
+
+        override fun clearPeerSpeedTest(target: String?) {
+            speedController.clearTest(target)
+        }
     }
 
     @Composable
-    fun SettingsHeader(context: Context) {
+    private fun SettingsHeader(context: Context) {
         val saved = remember { DaemonController.config(context) }
         val status by DaemonController.linkStatus.collectAsState()
         var socketPath by rememberSaveable { mutableStateOf(saved.socketPath) }

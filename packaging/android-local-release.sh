@@ -76,7 +76,9 @@ gradle_args=(
     --no-daemon
     -PrusttierAbi=arm64-v8a
     :perapp:testDebugUnitTest
+    :sdk:testDebugUnitTest
     :ui:testDebugUnitTest
+    :sdk-ui:testDebugUnitTest
     :app:testKsuDebugUnitTest
     :app:assembleStandardRelease
     :app:assembleKsuRelease
