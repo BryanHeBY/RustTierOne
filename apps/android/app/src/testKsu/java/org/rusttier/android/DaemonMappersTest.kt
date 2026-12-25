@@ -10,6 +10,7 @@ import org.junit.Test
 import org.rusttier.android.ui.ConnectionState
 import org.rusttier.android.ui.MoonEndpointRow
 import org.rusttier.android.ui.PeerIp
+import org.rusttier.android.ui.SpeedDiagnostics
 
 class DaemonMappersTest {
     @Test
@@ -129,7 +130,11 @@ class DaemonMappersTest {
         assertEquals("result", timeout.getString("kind"))
         assertEquals("timeout", timeout.getString("error"))
         assertEquals(4.0, timeout.getDouble("confirmedDownloadMbps"), 0.001)
+        assertEquals(15.0, timeout.getDouble("confirmedLatencyMs"), 0.001)
         assertEquals(3.5, timeout.getDouble("confirmedJitterMs"), 0.001)
+        assertEquals(0L, timeout.getLong("downloadBytesSent"))
+        assertEquals(1024L, timeout.getLong("downloadBytesReceived"))
+        assertEquals(2000.0, timeout.getDouble("downloadDurationMs"), 0.001)
         assertFalse(timeout.has("confirmedUploadMbps"))
 
         val moonReq = DaemonMappers.mapMeasurementRequest(
@@ -149,5 +154,56 @@ class DaemonMappersTest {
         assertEquals("/moon/0000001122334455/measurement", moonReq.first)
         assertEquals("1122334455", moonReq.second.getJSONObject("request").getString("root"))
         assertNull(DaemonMappers.mapMeasurementFrame("tok-1", """{"event":"unknown"}"""))
+    }
+
+    @Test
+    fun mapsCompleteAndUnconfirmedByteCountsIntoSpeedDiagnostics() {
+        val complete = JSONObject(
+            DaemonMappers.mapMeasurementFrame(
+                "tok-complete",
+                """{"event":"result","reply":{"outcome":"complete","report":{"rttMs":12.5,"jitterMs":2.25,"upload":{"bitsPerSecond":8000000.0,"durationMs":1000.0,"bytesSent":1000000,"bytesReceived":0},"download":{"bitsPerSecond":16000000.0,"durationMs":1000.0,"bytesSent":2000000,"bytesReceived":1999500}}}}""",
+            )!!
+        )
+        assertEquals(1000000L, complete.getLong("uploadBytesSent"))
+        assertEquals(0L, complete.getLong("uploadBytesReceived"))
+        assertEquals(2000000L, complete.getLong("downloadBytesSent"))
+        assertEquals(1999500L, complete.getLong("downloadBytesReceived"))
+        val completeDiag = JSONObject(SpeedDiagnostics("peer", 1000, 10L).finish(complete, 1010L).toJson())
+            .getJSONObject("terminal")
+        assertEquals(0L, completeDiag.getLong("uploadBytesReceived"))
+        assertEquals(1999500L, completeDiag.getLong("downloadBytesReceived"))
+
+        val timeoutWithUpload = JSONObject(
+            DaemonMappers.mapMeasurementFrame(
+                "tok-timeout",
+                """{"event":"result","reply":{"outcome":"timed-out"},"confirmed":{"rttMs":19.0,"jitterMs":3.0,"upload":{"bitsPerSecond":2000000.0,"durationMs":800.0,"bytesSent":200000,"bytesReceived":199000},"download":{"bitsPerSecond":4000000.0,"durationMs":1000.0,"bytesSent":500000,"bytesReceived":499000}}}""",
+            )!!
+        )
+        assertEquals(19.0, timeoutWithUpload.getDouble("confirmedLatencyMs"), 0.001)
+        assertEquals(200000L, timeoutWithUpload.getLong("uploadBytesSent"))
+        assertEquals(199000L, timeoutWithUpload.getLong("uploadBytesReceived"))
+        assertEquals(800.0, timeoutWithUpload.getDouble("uploadDurationMs"), 0.001)
+        assertEquals(500000L, timeoutWithUpload.getLong("downloadBytesSent"))
+        assertEquals(499000L, timeoutWithUpload.getLong("downloadBytesReceived"))
+        val timeoutDiag = JSONObject(SpeedDiagnostics("peer", 1000, 10L).finish(timeoutWithUpload, 1010L).toJson())
+            .getJSONObject("terminal")
+        assertEquals(19.0, timeoutDiag.getDouble("confirmedLatencyMs"), 0.001)
+        assertEquals(199000L, timeoutDiag.getLong("uploadBytesReceived"))
+
+        val unconfirmed = JSONObject(
+            DaemonMappers.mapMeasurementFrame(
+                "tok-unconfirmed",
+                """{"event":"result","reply":{"outcome":"measurement-unconfirmed"},"confirmed":{"rttMs":11.0,"jitterMs":1.5,"upload":{"bitsPerSecond":2000000.0,"durationMs":500.0,"bytesSent":125000,"bytesReceived":124000},"download":{"bitsPerSecond":4000000.0,"durationMs":1000.0,"bytesSent":500000,"bytesReceived":500000}}}""",
+            )!!
+        )
+        assertEquals(4.0, unconfirmed.getDouble("confirmedDownloadMbps"), 0.001)
+        assertEquals(500000L, unconfirmed.getLong("downloadBytesSent"))
+        assertEquals(500000L, unconfirmed.getLong("downloadBytesReceived"))
+        assertEquals(1000.0, unconfirmed.getDouble("downloadDurationMs"), 0.001)
+        assertFalse(unconfirmed.has("confirmedUploadMbps"))
+        assertFalse(unconfirmed.has("uploadBytesSent"))
+        assertFalse(unconfirmed.has("uploadBytesReceived"))
+        assertFalse(unconfirmed.has("confirmedLatencyMs"))
+        assertFalse(unconfirmed.has("confirmedJitterMs"))
     }
 }

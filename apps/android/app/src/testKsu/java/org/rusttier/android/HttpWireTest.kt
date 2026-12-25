@@ -22,6 +22,41 @@ class HttpWireTest {
     }
 
     @Test
+    fun writesExtraHeadersAndRejectsInvalidHeaderCharacters() {
+        val out = ByteArrayOutputStream()
+        HttpWire.writeHttpRequest(
+            out,
+            "PUT",
+            "/config/port-forwarding",
+            "{}",
+            extraHeaders = mapOf("If-Match" to "\"abc123\""),
+        )
+        val text = out.toString("UTF-8")
+        assertTrue(text.contains("If-Match: \"abc123\"\r\n"))
+
+        assertTrue(
+            runCatching {
+                HttpWire.writeHttpRequest(
+                    ByteArrayOutputStream(),
+                    "GET",
+                    "/status",
+                    extraHeaders = mapOf("X-Bad:Name" to "ok"),
+                )
+            }.isFailure,
+        )
+        assertTrue(
+            runCatching {
+                HttpWire.writeHttpRequest(
+                    ByteArrayOutputStream(),
+                    "GET",
+                    "/status",
+                    extraHeaders = mapOf("If-Match" to "abc\r\nInjected: 1"),
+                )
+            }.isFailure,
+        )
+    }
+
+    @Test
     fun parsesContentLengthAndChunkedResponses() {
         val fixed = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
         val fixedIn = BufferedInputStream(ByteArrayInputStream(fixed.encodeToByteArray()))

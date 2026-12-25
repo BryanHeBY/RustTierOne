@@ -106,4 +106,73 @@ class RustTierUiStateTest {
         assertTrue(runCatching { prefixedPreferencesName("a/b", "networks") }.isFailure)
         assertTrue(runCatching { prefixedPreferencesName("a\\b", "networks") }.isFailure)
     }
+
+    @Test
+    fun speedMetricValueAndTerminalStatesAgreeOnLatencyAndJitter() {
+        assertEquals(2.5, speedMetricValue(finalValue = null, liveValue = 2.5, terminalUnconfirmed = false)!!, 0.001)
+        assertNull(speedMetricValue(finalValue = null, liveValue = 2.5, terminalUnconfirmed = true))
+        assertEquals(4.1, speedMetricValue(finalValue = 4.1, liveValue = 2.5, terminalUnconfirmed = true)!!, 0.001)
+
+        val base = PeerSpeedState(
+            target = "peer",
+            token = "tok",
+            diagnostics = SpeedDiagnostics("peer", 2000, 100L),
+        )
+        val completeWithoutJitter = base.finish(
+            JSONObject()
+                .put("uploadMbps", 10.0)
+                .put("downloadMbps", 20.0)
+                .put("uploadDurationMs", 1000.0)
+                .put("downloadDurationMs", 1000.0)
+                .put("latencyMs", 12.5),
+            testedAt = 500L,
+            finishedAtElapsedMs = 300L,
+        )
+        assertNull(completeWithoutJitter.measurement?.jitterMs)
+        assertNull(
+            speedMetricValue(
+                finalValue = completeWithoutJitter.measurement?.jitterMs,
+                liveValue = 3.2,
+                terminalUnconfirmed = !completeWithoutJitter.running,
+            ),
+        )
+
+        val timeoutPartial = base.finish(
+            JSONObject()
+                .put("error", "timeout")
+                .put("confirmedDownloadMbps", 8.0)
+                .put("confirmedLatencyMs", 15.25)
+                .put("confirmedJitterMs", 4.5),
+            testedAt = 500L,
+            finishedAtElapsedMs = 300L,
+        )
+        assertEquals(8.0, timeoutPartial.confirmedPartial?.downloadMbps!!, 0.001)
+        assertEquals(15.25, timeoutPartial.confirmedPartial?.latencyMs!!, 0.001)
+        assertEquals(4.5, timeoutPartial.confirmedPartial?.jitterMs!!, 0.001)
+        assertEquals(
+            15.25,
+            JSONObject(timeoutPartial.diagnosticsJson()!!).getJSONObject("terminal").getDouble("confirmedLatencyMs"),
+            0.001,
+        )
+
+        val unconfirmed = base.finish(
+            JSONObject()
+                .put("error", "measurement-unconfirmed")
+                .put("confirmedDownloadMbps", 6.0)
+                .put("confirmedUploadMbps", 2.0)
+                .put("confirmedLatencyMs", 18.0)
+                .put("confirmedJitterMs", 1.5),
+            testedAt = 500L,
+            finishedAtElapsedMs = 300L,
+        )
+        assertEquals(6.0, unconfirmed.confirmedPartial?.downloadMbps!!, 0.001)
+        assertNull(unconfirmed.confirmedPartial?.uploadMbps)
+        assertNull(unconfirmed.confirmedPartial?.latencyMs)
+        assertNull(unconfirmed.confirmedPartial?.jitterMs)
+
+        for (err in listOf("cancelled", "unauthorized", "timeout")) {
+            val failed = base.finish(JSONObject().put("error", err), testedAt = 500L, finishedAtElapsedMs = 300L)
+            assertNull(failed.confirmedPartial)
+        }
+    }
 }

@@ -406,12 +406,21 @@ fun LiveSpeedPanel(
         verticalArrangement = Arrangement.spacedBy(speedPanelRowGap),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(speedPanelRowGap)) {
+            val latencyMs = speedMetricValue(
+                result?.latencyMs ?: confirmedPartial?.latencyMs,
+                live.latencyMs,
+                terminalUnconfirmed = !running,
+            )
             SpeedMetric(
                 stringResource(R.string.rusttier_peer_speed_metric_latency),
-                result?.latencyMs ?: live.latencyMs,
+                latencyMs,
                 Modifier.weight(1f),
             )
-            val jitterMs = result?.jitterMs ?: confirmedPartial?.jitterMs ?: live.jitterMs
+            val jitterMs = speedMetricValue(
+                result?.jitterMs ?: confirmedPartial?.jitterMs,
+                live.jitterMs,
+                terminalUnconfirmed = !running,
+            )
             SpeedMetric(
                 stringResource(R.string.rusttier_peer_speed_metric_jitter),
                 jitterMs,

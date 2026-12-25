@@ -362,6 +362,10 @@ internal object DaemonMappers {
                         out.put("downloadMbps", download.optDouble("bitsPerSecond") / 1_000_000.0)
                         out.put("uploadDurationMs", upload.optDouble("durationMs"))
                         out.put("downloadDurationMs", download.optDouble("durationMs"))
+                        copyOptionalLong(upload, "bytesSent", out, "uploadBytesSent")
+                        copyOptionalLong(upload, "bytesReceived", out, "uploadBytesReceived")
+                        copyOptionalLong(download, "bytesSent", out, "downloadBytesSent")
+                        copyOptionalLong(download, "bytesReceived", out, "downloadBytesReceived")
                         out.put("latencyMs", report.optDouble("rttMs"))
                         if (!report.isNull("jitterMs")) out.put("jitterMs", report.optDouble("jitterMs"))
                         report.optJSONObject("moonEndpoint")?.optString("address")?.takeIf(String::isNotBlank)?.let {
@@ -378,15 +382,36 @@ internal object DaemonMappers {
                             else -> "unavailable"
                         }
                         out.put("error", error)
-                        frame.optJSONObject("confirmed")?.let { confirmed ->
-                            confirmed.optJSONObject("download")?.takeIf { !it.isNull("bitsPerSecond") }?.let {
-                                out.put("confirmedDownloadMbps", it.optDouble("bitsPerSecond") / 1_000_000.0)
-                            }
-                            confirmed.optJSONObject("upload")?.takeIf { !it.isNull("bitsPerSecond") }?.let {
-                                out.put("confirmedUploadMbps", it.optDouble("bitsPerSecond") / 1_000_000.0)
-                            }
-                            if (!confirmed.isNull("jitterMs")) {
-                                out.put("confirmedJitterMs", confirmed.optDouble("jitterMs"))
+                        if (error == "timeout" || error == "measurement-unconfirmed") {
+                            frame.optJSONObject("confirmed")?.let { confirmed ->
+                                confirmed.optJSONObject("download")?.let { download ->
+                                    if (!download.isNull("bitsPerSecond")) {
+                                        out.put("confirmedDownloadMbps", download.optDouble("bitsPerSecond") / 1_000_000.0)
+                                    }
+                                    copyOptionalLong(download, "bytesSent", out, "downloadBytesSent")
+                                    copyOptionalLong(download, "bytesReceived", out, "downloadBytesReceived")
+                                    if (!download.isNull("durationMs")) {
+                                        out.put("downloadDurationMs", download.optDouble("durationMs"))
+                                    }
+                                }
+                                if (error == "timeout") {
+                                    confirmed.optJSONObject("upload")?.let { upload ->
+                                        if (!upload.isNull("bitsPerSecond")) {
+                                            out.put("confirmedUploadMbps", upload.optDouble("bitsPerSecond") / 1_000_000.0)
+                                        }
+                                        copyOptionalLong(upload, "bytesSent", out, "uploadBytesSent")
+                                        copyOptionalLong(upload, "bytesReceived", out, "uploadBytesReceived")
+                                        if (!upload.isNull("durationMs")) {
+                                            out.put("uploadDurationMs", upload.optDouble("durationMs"))
+                                        }
+                                    }
+                                    if (!confirmed.isNull("rttMs")) {
+                                        out.put("confirmedLatencyMs", confirmed.optDouble("rttMs"))
+                                    }
+                                    if (!confirmed.isNull("jitterMs")) {
+                                        out.put("confirmedJitterMs", confirmed.optDouble("jitterMs"))
+                                    }
+                                }
                             }
                         }
                     }
@@ -406,6 +431,12 @@ internal object DaemonMappers {
         if (port.toIntOrNull() !in 1..65535) return null
         val formattedHost = if (':' in host && !host.startsWith('[')) "[$host]" else host
         return "udp://$formattedHost:$port"
+    }
+
+    private fun copyOptionalLong(from: JSONObject, fromKey: String, to: JSONObject, toKey: String) {
+        if (from.has(fromKey) && !from.isNull(fromKey)) {
+            to.put(toKey, from.optLong(fromKey))
+        }
     }
 
     private fun JSONArray?.objects(): List<JSONObject> =

@@ -225,6 +225,22 @@ impl PeerMeasurementReply {
     }
 }
 
+fn finite_nonnegative(value: Option<f64>) -> Option<f64> {
+    value.filter(|number| number.is_finite() && *number >= 0.0)
+}
+
+/// Select the displayed latency or jitter metric using one authoritative rule across clients:
+/// once settled (terminal), never promote provisional live observations onto panels or terminal summaries.
+pub fn displayed_metric(confirmed: Option<f64>, live: Option<f64>, settled: bool) -> Option<f64> {
+    finite_nonnegative(confirmed)
+        .or_else(|| (!settled).then_some(finite_nonnegative(live)).flatten())
+}
+
+/// Select the displayed transfer rate using the same authoritative-first rule as [`displayed_metric`].
+pub fn displayed_rate(confirmed: Option<f64>, live: Option<f64>, settled: bool) -> Option<f64> {
+    displayed_metric(confirmed, live, settled)
+}
+
 /// Opt-in content type for the live local management stream.
 pub const SPEED_TEST_STREAM_CONTENT_TYPE: &str = "application/x-ndjson";
 
@@ -692,6 +708,21 @@ impl<R: serde::de::DeserializeOwned> ProgressFrames<R> {
 #[cfg(test)]
 mod progress_tests {
     use super::*;
+
+    #[test]
+    fn displayed_metric_and_rate_never_promote_live_samples_once_settled() {
+        assert_eq!(displayed_metric(None, Some(2.5), false), Some(2.5));
+        assert_eq!(displayed_metric(None, Some(2.5), true), None);
+        assert_eq!(displayed_metric(Some(1.2), Some(2.5), false), Some(1.2));
+        assert_eq!(displayed_metric(Some(1.2), Some(2.5), true), Some(1.2));
+        assert_eq!(displayed_metric(None, Some(-1.0), false), None);
+        assert_eq!(
+            displayed_metric(Some(f64::NAN), Some(2.5), false),
+            Some(2.5)
+        );
+        assert_eq!(displayed_rate(None, Some(100.0), true), None);
+        assert_eq!(displayed_rate(Some(0.0), Some(100.0), true), Some(0.0));
+    }
 
     #[tokio::test]
     async fn old_daemon_gets_one_strict_request_and_never_receives_legacy_fallback() {

@@ -31,6 +31,7 @@ internal object HttpWire {
         path: String,
         body: String? = null,
         accept: String = "application/json",
+        extraHeaders: Map<String, String> = emptyMap(),
     ) {
         val bodyBytes = body?.encodeToByteArray() ?: ByteArray(0)
         val header = buildString {
@@ -38,6 +39,12 @@ internal object HttpWire {
             append("Host: localhost\r\n")
             append("Connection: close\r\n")
             append("Accept: ").append(accept).append("\r\n")
+            for ((name, value) in extraHeaders) {
+                require(name.none { it == '\r' || it == '\n' || it == ':' } && value.none { it == '\r' || it == '\n' }) {
+                    "Invalid HTTP header"
+                }
+                append(name).append(": ").append(value).append("\r\n")
+            }
             if (body != null) {
                 append("Content-Type: application/json\r\n")
                 append("Content-Length: ").append(bodyBytes.size).append("\r\n")

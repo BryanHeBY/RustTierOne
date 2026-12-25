@@ -358,6 +358,7 @@ data class ConfirmedSpeedDirections(
     val downloadMbps: Double?,
     val uploadMbps: Double?,
     val jitterMs: Double?,
+    val latencyMs: Double? = null,
 )
 
 data class PeerSpeedState(
@@ -397,6 +398,7 @@ fun PeerSpeedState.finish(value: JSONObject, testedAt: Long, finishedAtElapsedMs
                 download,
                 upload,
                 nonnegative("confirmedJitterMs"),
+                nonnegative("confirmedLatencyMs"),
             ) else null
         }
         "measurement-unconfirmed" -> nonnegative("confirmedDownloadMbps")?.let { download ->
@@ -425,6 +427,12 @@ fun speedGaugeValue(
     liveRate: Double?,
     terminalUnconfirmed: Boolean,
 ): Double? = finalRate ?: liveRate.takeUnless { terminalUnconfirmed }
+
+fun speedMetricValue(
+    finalValue: Double?,
+    liveValue: Double?,
+    terminalUnconfirmed: Boolean,
+): Double? = finalValue ?: liveValue.takeUnless { terminalUnconfirmed }
 
 /** A bounded, local record of Android speed-test callbacks. Never export request JSON. */
 data class SpeedDiagnostics(
@@ -496,7 +504,8 @@ data class SpeedDiagnostics(
         val resultFields = listOf(
             "uploadMbps", "downloadMbps", "uploadDurationMs", "downloadDurationMs",
             "latencyMs", "jitterMs", "uploadBytesSent", "uploadBytesReceived", "downloadBytesSent",
-            "downloadBytesReceived", "confirmedDownloadMbps", "confirmedUploadMbps", "confirmedJitterMs",
+            "downloadBytesReceived", "confirmedDownloadMbps", "confirmedUploadMbps",
+            "confirmedLatencyMs", "confirmedJitterMs",
         )
 
         fun copyNumbers(from: JSONObject, to: JSONObject, keys: List<String>) {

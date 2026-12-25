@@ -9,7 +9,7 @@ use gpui_kit::*;
 use rusttier_i18n::Language;
 use rusttier_management_client::peer_speed_test::{
     PeerMeasurementReply, PeerMeasurementReport, PeerSpeedTestPhase, PeerSpeedTestRequest,
-    PeerSpeedTestSupport, PeerSpeedTestTransfer,
+    PeerSpeedTestSupport, PeerSpeedTestTransfer, displayed_metric,
 };
 
 use super::DesktopView;
@@ -647,6 +647,9 @@ fn encode_speed_diagnostics(
             })
         })
     };
+    let settled = terminal_unconfirmed(Some(state));
+    let latency_ms = displayed_metric(report.map(|r| r.rtt_ms), trace.rtt_ms, settled);
+    let jitter_ms = displayed_metric(report.and_then(|r| r.jitter_ms), trace.jitter_ms, settled);
     let bundle = json!({
         "schemaVersion": 1,
         "platform": "desktop",
@@ -654,12 +657,15 @@ fn encode_speed_diagnostics(
         "directionDurationMs": duration_ms,
         "lastPhase": trace.phase,
         "lastPhaseElapsedMs": trace.phase_elapsed_ms,
-        "latencyMs": report.map(|r| r.rtt_ms).or(trace.rtt_ms),
-        "jitterMs": report.and_then(|r| r.jitter_ms).or(trace.jitter_ms),
-        "loadedLatencyMs": trace.loaded_latency_ms,
+        "latencyMs": latency_ms,
+        "jitterMs": jitter_ms,
+        "liveLatencyMs": trace.rtt_ms,
+        "liveJitterMs": trace.jitter_ms,
         "events": events,
         "terminal": outcome.map(|outcome| json!({
             "outcome": outcome,
+            "latencyMs": report.map(|r| r.rtt_ms),
+            "jitterMs": report.and_then(|r| r.jitter_ms),
             "download": direction(report.and_then(|r| r.download.as_ref())),
             "upload": direction(report.and_then(|r| r.upload.as_ref())),
         })),
@@ -776,12 +782,16 @@ fn speed_metrics_panel(
                 .gap(px(SPEED_COLUMN_GAP))
                 .child(latency_metric(
                     local("Latency", "延迟"),
-                    report.map(|report| report.rtt_ms).or(trace.rtt_ms),
+                    displayed_metric(report.map(|report| report.rtt_ms), trace.rtt_ms, settled),
                     cx,
                 ))
                 .child(latency_metric(
                     local("Jitter", "抖动"),
-                    report.map_or(trace.jitter_ms, |report| report.jitter_ms),
+                    displayed_metric(
+                        report.and_then(|report| report.jitter_ms),
+                        trace.jitter_ms,
+                        settled,
+                    ),
                     cx,
                 )),
         )
@@ -1619,5 +1629,67 @@ mod tests {
             .as_deref(),
             Some("测速超时。")
         );
+    }
+
+    #[test]
+    fn settled_panel_and_diagnostics_agree_on_missing_jitter_and_terminal_failures() {
+        use super::{
+            PeerMeasurementReply, PeerMeasurementReport, PeerSpeedTestState, SpeedTestDestination,
+            SpeedTrace, displayed_metric, encode_speed_diagnostics,
+        };
+
+        let destination = SpeedTestDestination::Peer("peer".into());
+        let trace = SpeedTrace {
+            rtt_ms: Some(18.0),
+            jitter_ms: Some(2.5),
+            ..Default::default()
+        };
+        let report_without_jitter = PeerMeasurementReport {
+            peer_id: "peer".into(),
+            network_id: "network".into(),
+            rtt_ms: 19.0,
+            jitter_ms: None,
+            upload: None,
+            download: None,
+            moon_endpoint: None,
+        };
+        let complete = PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Complete {
+            report: Box::new(report_without_jitter.clone()),
+        }));
+        assert_eq!(
+            displayed_metric(report_without_jitter.jitter_ms, trace.jitter_ms, true),
+            None
+        );
+        let json: serde_json::Value = serde_json::from_str(&encode_speed_diagnostics(
+            &destination,
+            2000,
+            &complete,
+            &trace,
+            Some(&report_without_jitter),
+        ))
+        .unwrap();
+        assert_eq!(json["latencyMs"], 19.0);
+        assert!(json["jitterMs"].is_null());
+        assert_eq!(json["terminal"]["latencyMs"], 19.0);
+        assert!(json["terminal"]["jitterMs"].is_null());
+        assert_eq!(json["liveLatencyMs"], 18.0);
+        assert_eq!(json["liveJitterMs"], 2.5);
+
+        // Terminal failure with no confirmed report clears both latency and jitter on panel and terminal JSON.
+        let cancelled = PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::Cancelled));
+        assert_eq!(displayed_metric(None, trace.rtt_ms, true), None);
+        assert_eq!(displayed_metric(None, trace.jitter_ms, true), None);
+        let json: serde_json::Value = serde_json::from_str(&encode_speed_diagnostics(
+            &destination,
+            2000,
+            &cancelled,
+            &trace,
+            None,
+        ))
+        .unwrap();
+        assert!(json["latencyMs"].is_null());
+        assert!(json["jitterMs"].is_null());
+        assert!(json["terminal"]["latencyMs"].is_null());
+        assert!(json["terminal"]["jitterMs"].is_null());
     }
 }

@@ -36,9 +36,9 @@ internal object DaemonController {
     private val pollExecutor = Executors.newSingleThreadExecutor()
     private val actionExecutor = Executors.newSingleThreadExecutor()
     private val speedExecutor = Executors.newSingleThreadExecutor()
-    private val activeSpeedSocket = AtomicReference<LocalSocket?>(null)
-    private val activeSpeedToken = AtomicReference<String?>(null)
+    private val speedTasks = SpeedTaskCoordinator<LocalSocket>(speedExecutor)
     private val activeSupportToken = AtomicReference<String?>(null)
+    private val portForwardingEtag = AtomicReference<String?>(null)
 
     private var appContext: Context? = null
     private var prefs: DaemonPrefs? = null
@@ -434,6 +434,7 @@ internal object DaemonController {
         if (peer.isBlank() || network.isBlank() || token.isBlank()) return false
         activeSupportToken.set(token)
         actionExecutor.execute {
+            if (activeSupportToken.get() != token) return@execute
             val mapped = runCatching {
                 val body = JSONObject().put("networkId", network).toString()
                 val response = UnixDaemonClient.request(cfg, "POST", "/peer/$peer/speed-test/support", body, timeoutMs = 10_000)
@@ -462,18 +463,16 @@ internal object DaemonController {
         val request = runCatching { JSONObject(requestJson) }.getOrNull() ?: return false
         val token = request.optString("token").ifBlank { return false }
         val (path, payload) = DaemonMappers.mapMeasurementRequest(request) ?: return false
-        cancelPeerSpeedTest()
-        activeSpeedToken.set(token)
-        speedExecutor.execute {
+        speedTasks.start(token) { isCurrent, onSocketOpened ->
             var sawResult = false
             runCatching {
                 UnixDaemonClient.streamNdjson(
                     config = cfg,
                     path = path,
                     body = payload.toString(),
-                    onSocketOpened = { socket -> activeSpeedSocket.set(socket) },
+                    onSocketOpened = onSocketOpened,
                     onLine = { line ->
-                        if (activeSpeedToken.get() != token) return@streamNdjson false
+                        if (!isCurrent()) return@streamNdjson false
                         val mapped = DaemonMappers.mapMeasurementFrame(token, line) ?: return@streamNdjson true
                         if (JSONObject(mapped).optString("kind") == "result") sawResult = true
                         main.post { AppBackend.speedController(context).receive(mapped) }
@@ -481,27 +480,22 @@ internal object DaemonController {
                     },
                 )
             }.onFailure {
-                if (activeSpeedToken.get() == token && !sawResult) {
+                if (isCurrent() && !sawResult) {
                     val failure = JSONObject().put("kind", "result").put("token", token).put("error", "service").toString()
                     sawResult = true
                     main.post { AppBackend.speedController(context).receive(failure) }
                 }
             }
-            if (activeSpeedToken.get() == token && !sawResult) {
+            if (isCurrent() && !sawResult) {
                 val failure = JSONObject().put("kind", "result").put("token", token).put("error", "service").toString()
                 main.post { AppBackend.speedController(context).receive(failure) }
             }
-            activeSpeedSocket.set(null)
-            activeSpeedToken.compareAndSet(token, null)
         }
         return true
     }
 
     fun cancelPeerSpeedTest() {
-        activeSpeedToken.set(null)
-        activeSpeedSocket.getAndSet(null)?.let { socket ->
-            runCatching { socket.close() }
-        }
+        speedTasks.cancel()
     }
 
     suspend fun loadPerAppSummary(context: Context): PerAppRuntimeSummary {
@@ -564,8 +558,10 @@ internal object DaemonController {
                     supported = false,
                     lastError = "Daemon unavailable",
                 )
-                response.statusCode == 200 ->
+                response.statusCode == 200 -> {
+                    portForwardingEtag.set(response.headers["etag"])
                     DaemonMappers.mapPortForwardingStatus(JSONObject(response.body), supported = true)
+                }
                 response.statusCode == 404 || response.statusCode == 501 ->
                     PortForwardSummary(supported = false)
                 else -> PortForwardSummary(
@@ -587,13 +583,34 @@ internal object DaemonController {
         return withContext(Dispatchers.IO) {
             runCatching {
                 val payload = DaemonMappers.encodePortForwardingConfig(config).toString()
-                val response = UnixDaemonClient.request(cfg, "PUT", "/config/port-forwarding", payload)
+                val headers = portForwardingEtag.get()?.let { mapOf("If-Match" to it) }.orEmpty()
+                val response = UnixDaemonClient.request(
+                    cfg,
+                    "PUT",
+                    "/config/port-forwarding",
+                    payload,
+                    extraHeaders = headers,
+                )
+                if (response.statusCode == 409) {
+                    runCatching {
+                        val refreshed = UnixDaemonClient.request(cfg, "GET", "/config/port-forwarding")
+                        if (refreshed.statusCode == 200) {
+                            portForwardingEtag.set(refreshed.headers["etag"])
+                            val latest = DaemonMappers.mapPortForwardingStatus(
+                                JSONObject(refreshed.body),
+                                supported = true,
+                            )
+                            main.post { portForwardingSummaryState.value = latest }
+                        }
+                    }
+                }
                 if (response.statusCode !in 200..299) {
                     val detail = runCatching { JSONObject(response.body).optString("error") }
                         .getOrNull()
                         ?.takeIf(String::isNotBlank)
                     error(detail ?: "HTTP ${response.statusCode}")
                 }
+                portForwardingEtag.set(response.headers["etag"])
                 val mapped = DaemonMappers.mapPortForwardingStatus(JSONObject(response.body), supported = true)
                 main.post { portForwardingSummaryState.value = mapped }
                 mapped
