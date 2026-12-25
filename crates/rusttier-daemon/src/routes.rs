@@ -187,6 +187,10 @@ impl PolicyRules {
         self.priority
     }
 
+    pub fn installed_count(&self) -> usize {
+        self.installed.len()
+    }
+
     #[cfg(test)]
     pub async fn reconcile(&mut self, target: PolicyRuleTarget) -> std::io::Result<usize> {
         self.reconcile_with_sources(&target, &BTreeSet::new()).await
@@ -207,6 +211,23 @@ impl PolicyRules {
         sources: &BTreeSet<IpAddr>,
         forwards: &BTreeSet<crate::subnet_forward::ForwardingGrant>,
     ) -> std::io::Result<usize> {
+        self.reconcile_all_with(target, sources, forwards, |message, create| {
+            netlink::change(message, create)
+        })
+        .await
+    }
+
+    async fn reconcile_all_with<F, Fut>(
+        &mut self,
+        target: &PolicyRuleTarget,
+        sources: &BTreeSet<IpAddr>,
+        forwards: &BTreeSet<crate::subnet_forward::ForwardingGrant>,
+        mut change: F,
+    ) -> std::io::Result<usize>
+    where
+        F: FnMut(RouteNetlinkMessage, bool) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<()>>,
+    {
         let desired = desired_rules(target, sources, forwards, self.ipv6_supported);
         // Linux fib_nl_delrule() treats `from all` as a wildcard matching uidrange rules
         // at the same priority, so remove obsolete `All` rules before adding replacements.
@@ -223,7 +244,7 @@ impl PolicyRules {
                 self.priority,
                 &rule.selector,
             );
-            match netlink::change(RouteNetlinkMessage::DelRule(message), false).await {
+            match change(RouteNetlinkMessage::DelRule(message), false).await {
                 Ok(()) => {
                     self.installed.remove(&rule);
                 }
@@ -236,6 +257,8 @@ impl PolicyRules {
                         self.table.raw(),
                         self.priority.raw()
                     );
+                    // Do not add narrower rules underneath a still-active `from all` rule.
+                    return Err(error);
                 }
             }
         }
@@ -251,7 +274,7 @@ impl PolicyRules {
                 self.priority,
                 &rule.selector,
             );
-            match netlink::change(RouteNetlinkMessage::NewRule(message), true).await {
+            match change(RouteNetlinkMessage::NewRule(message), true).await {
                 Ok(()) => {
                     self.installed.insert(rule.clone());
                     newly_added.push(rule);
@@ -274,8 +297,7 @@ impl PolicyRules {
                             self.priority,
                             &added.selector,
                         );
-                        let _ =
-                            netlink::change(RouteNetlinkMessage::DelRule(rollback), false).await;
+                        let _ = change(RouteNetlinkMessage::DelRule(rollback), false).await;
                         self.installed.remove(&added);
                     }
                     return Err(error);
@@ -285,6 +307,7 @@ impl PolicyRules {
         let final_desired = desired_rules(target, sources, forwards, self.ipv6_supported);
         let to_remove: Vec<InstalledRule> =
             self.installed.difference(&final_desired).cloned().collect();
+        let mut first_delete_error: Option<std::io::Error> = None;
         for rule in to_remove.into_iter().rev() {
             let message = rule_message(
                 rule.family.as_address_family(),
@@ -292,7 +315,7 @@ impl PolicyRules {
                 self.priority,
                 &rule.selector,
             );
-            match netlink::change(RouteNetlinkMessage::DelRule(message), false).await {
+            match change(RouteNetlinkMessage::DelRule(message), false).await {
                 Ok(()) => {
                     self.installed.remove(&rule);
                 }
@@ -305,8 +328,12 @@ impl PolicyRules {
                         self.table.raw(),
                         self.priority.raw()
                     );
+                    first_delete_error.get_or_insert(error);
                 }
             }
+        }
+        if let Some(error) = first_delete_error {
+            return Err(error);
         }
         Ok(final_desired.len())
     }
@@ -1725,5 +1752,110 @@ mod tests {
 
         rules.remove().await;
         assert!(read_rules().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconcile_all_fails_when_deleting_obsolete_rules_fails() {
+        let table = ManagedTable::custom(249).unwrap();
+        let priority = ManagedRulePriority::new(9501).unwrap();
+        let mut rules = PolicyRules {
+            table,
+            priority,
+            installed: BTreeSet::new(),
+            ipv6_supported: false,
+        };
+        rules
+            .reconcile_all_with(
+                &PolicyRuleTarget::All,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                |_, _| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rules.installed_count(), 1);
+
+        // Switching All -> UidRanges when DelRule(All) fails with EPERM must abort before adding UidRange.
+        let mut saw_new_rule = false;
+        let err = rules
+            .reconcile_all_with(
+                &PolicyRuleTarget::UidRanges(vec![(1000, 1000)]),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                |msg, _| {
+                    let is_new = matches!(msg, RouteNetlinkMessage::NewRule(_));
+                    if is_new {
+                        saw_new_rule = true;
+                    }
+                    async move {
+                        if is_new {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::from_raw_os_error(libc::EPERM))
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+        assert!(!saw_new_rule);
+        assert_eq!(rules.installed_count(), 1);
+
+        // Retry after EPERM clears succeeds cleanly.
+        assert_eq!(
+            rules
+                .reconcile_all_with(
+                    &PolicyRuleTarget::UidRanges(vec![(1000, 1000), (1001, 1001)]),
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    |_, _| async { Ok(()) },
+                )
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(rules.installed_count(), 2);
+
+        // Removing two UidRanges when one DelRule fails still attempts the other, returns Err,
+        // and retains the failed rule in `installed`.
+        let mut delete_attempts = 0usize;
+        let err = rules
+            .reconcile_all_with(
+                &PolicyRuleTarget::UidRanges(Vec::new()),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                |_, _| {
+                    delete_attempts += 1;
+                    let attempt = delete_attempts;
+                    async move {
+                        if attempt == 1 {
+                            Err(std::io::Error::from_raw_os_error(libc::EIO))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert_eq!(delete_attempts, 2);
+        assert_eq!(rules.installed_count(), 1);
+
+        // ENOENT on DelRule is treated as already deleted and clears `installed`.
+        assert_eq!(
+            rules
+                .reconcile_all_with(
+                    &PolicyRuleTarget::UidRanges(Vec::new()),
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    |_, _| async { Err(std::io::Error::from_raw_os_error(libc::ENOENT)) },
+                )
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(rules.installed_count(), 0);
     }
 }

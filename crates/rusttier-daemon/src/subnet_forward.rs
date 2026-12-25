@@ -729,23 +729,55 @@ impl SystemFirewallExecutor {
         Self::run_iptables(bin, &insert)
     }
 
-    fn remove_jumps(bin: &Path, table: Option<&str>, parent: &str, chain: &str) {
+    fn is_absent_firewall_object(stderr: &str) -> bool {
+        let lower = stderr.to_ascii_lowercase();
+        lower.contains("no chain/target/match")
+            || lower.contains("does not exist")
+            || lower.contains("no such file or directory")
+    }
+
+    fn run_iptables_cleanup(bin: &Path, args: &[String]) -> io::Result<()> {
+        let output = Command::new(bin).args(args).output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if Self::is_absent_firewall_object(&stderr) {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "{} {} failed: {}",
+            bin.display(),
+            args.join(" "),
+            stderr.trim()
+        )))
+    }
+
+    fn remove_jumps(bin: &Path, table: Option<&str>, parent: &str, chain: &str) -> io::Result<()> {
         for _ in 0..8 {
             let mut args: Vec<String> = vec!["-w".into(), "5".into()];
             if let Some(table) = table {
                 args.extend(["-t".into(), table.into()]);
             }
             args.extend(["-D".into(), parent.into(), "-j".into(), chain.into()]);
-            let ok = Command::new(bin)
-                .args(&args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success());
-            if !ok {
-                break;
+            let output = Command::new(bin).args(&args).output()?;
+            if output.status.success() {
+                continue;
             }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if Self::is_absent_firewall_object(&stderr)
+                || stderr.to_ascii_lowercase().contains("bad rule")
+            {
+                return Ok(());
+            }
+            return Err(io::Error::other(format!(
+                "{} {} failed: {}",
+                bin.display(),
+                args.join(" "),
+                stderr.trim()
+            )));
         }
+        Ok(())
     }
 }
 
@@ -769,41 +801,51 @@ impl FirewallExecutor for SystemFirewallExecutor {
                 "iptables binary unavailable",
             ));
         };
-        let cmds = iptables_apply_commands(grants, family);
-        for cmd in &cmds {
-            let is_create = cmd.iter().any(|arg| arg == "-N");
-            if is_create {
-                let _ = Self::run_iptables(bin, cmd);
-            } else {
-                Self::run_iptables(bin, cmd)?;
+        let result = (|| -> io::Result<()> {
+            let cmds = iptables_apply_commands(grants, family);
+            for cmd in &cmds {
+                let is_create = cmd.iter().any(|arg| arg == "-N");
+                if is_create {
+                    let _ = Self::run_iptables(bin, cmd);
+                } else {
+                    Self::run_iptables(bin, cmd)?;
+                }
             }
+            // Best-effort TCPMSS clamping ahead of ACCEPT; skip silently if xt_TCPMSS is absent.
+            for cmd in iptables_tcpmss_commands(grants, family) {
+                let _ = Self::run_iptables(bin, &cmd);
+            }
+            Self::ensure_jump(bin, None, "FORWARD", IPTABLES_FILTER_CHAIN)?;
+            Self::ensure_jump(bin, Some("nat"), "POSTROUTING", IPTABLES_NAT_CHAIN)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.cleanup_iptables(family);
         }
-        // Best-effort TCPMSS clamping ahead of ACCEPT; skip silently if xt_TCPMSS is absent.
-        for cmd in iptables_tcpmss_commands(grants, family) {
-            let _ = Self::run_iptables(bin, &cmd);
-        }
-        Self::ensure_jump(bin, None, "FORWARD", IPTABLES_FILTER_CHAIN)?;
-        Self::ensure_jump(bin, Some("nat"), "POSTROUTING", IPTABLES_NAT_CHAIN)?;
-        Ok(())
+        result
     }
 
     fn cleanup_iptables(&mut self, family: FirewallFamily) -> io::Result<()> {
         let Some(bin) = self.iptables_bin(family) else {
             return Ok(());
         };
-        Self::remove_jumps(bin, None, "FORWARD", IPTABLES_FILTER_CHAIN);
-        Self::remove_jumps(bin, Some("nat"), "POSTROUTING", IPTABLES_NAT_CHAIN);
+        let mut first_error = Self::remove_jumps(bin, None, "FORWARD", IPTABLES_FILTER_CHAIN).err();
+        if let Err(error) = Self::remove_jumps(bin, Some("nat"), "POSTROUTING", IPTABLES_NAT_CHAIN)
+        {
+            first_error.get_or_insert(error);
+        }
         for cmd in iptables_cleanup_commands(family) {
             if cmd.iter().any(|arg| arg == "-D") {
                 continue;
             }
-            let _ = Command::new(bin)
-                .args(&cmd)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if let Err(error) = Self::run_iptables_cleanup(bin, &cmd) {
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     fn apply_nft(&mut self, script: &str) -> io::Result<()> {
@@ -837,12 +879,21 @@ impl FirewallExecutor for SystemFirewallExecutor {
         let Some(bin) = self.backends.nft.as_deref() else {
             return Ok(());
         };
-        let _ = Command::new(bin)
+        let output = Command::new(bin)
             .args(["delete", "table", "inet", NFT_TABLE_NAME])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        Ok(())
+            .output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if Self::is_absent_firewall_object(&stderr) {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "{} delete table inet {NFT_TABLE_NAME} failed: {}",
+            bin.display(),
+            stderr.trim()
+        )))
     }
 }
 
@@ -869,26 +920,47 @@ fn apply_firewall_grants(
         .any(|grant| FirewallFamily::from_net(grant.subnet) == FirewallFamily::V6);
 
     if grants.is_empty() {
+        let mut first_error: Option<io::Error> = None;
         if state.iptables_v4_applied {
-            executor.cleanup_iptables(FirewallFamily::V4)?;
-            state.iptables_v4_applied = false;
+            match executor.cleanup_iptables(FirewallFamily::V4) {
+                Ok(()) => state.iptables_v4_applied = false,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
         }
         if state.iptables_v6_applied {
-            executor.cleanup_iptables(FirewallFamily::V6)?;
-            state.iptables_v6_applied = false;
+            match executor.cleanup_iptables(FirewallFamily::V6) {
+                Ok(()) => state.iptables_v6_applied = false,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
         }
         if state.nft_applied {
-            executor.cleanup_nft()?;
-            state.nft_applied = false;
+            match executor.cleanup_nft() {
+                Ok(()) => state.nft_applied = false,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            state.dirty = true;
+            return Err(error);
         }
         state.applied_grants.clear();
         state.dirty = false;
         return Ok(());
     }
 
+    let was_ipt_v4 = state.iptables_v4_applied;
+    let was_ipt_v6 = state.iptables_v6_applied;
+    let was_nft = state.nft_applied;
     let mut applied_any_v4 = !has_v4;
     let mut applied_any_v6 = !has_v6;
     let mut first_error: Option<io::Error> = None;
+    let mut mandatory_error: Option<io::Error> = None;
 
     if has_v4 {
         if executor.has_iptables(FirewallFamily::V4) {
@@ -898,13 +970,31 @@ fn apply_firewall_grants(
                     applied_any_v4 = true;
                 }
                 Err(error) => {
-                    first_error.get_or_insert(error);
+                    if was_ipt_v4 {
+                        if executor.cleanup_iptables(FirewallFamily::V4).is_ok() {
+                            state.iptables_v4_applied = false;
+                        }
+                        mandatory_error.get_or_insert(error);
+                    } else {
+                        first_error.get_or_insert(error);
+                    }
                 }
             }
+        } else if was_ipt_v4 {
+            mandatory_error.get_or_insert_with(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "iptables binary disappeared before updating existing rules",
+                )
+            });
         }
     } else if state.iptables_v4_applied {
-        let _ = executor.cleanup_iptables(FirewallFamily::V4);
-        state.iptables_v4_applied = false;
+        match executor.cleanup_iptables(FirewallFamily::V4) {
+            Ok(()) => state.iptables_v4_applied = false,
+            Err(error) => {
+                mandatory_error.get_or_insert(error);
+            }
+        }
     }
 
     if has_v6 {
@@ -915,13 +1005,31 @@ fn apply_firewall_grants(
                     applied_any_v6 = true;
                 }
                 Err(error) => {
-                    first_error.get_or_insert(error);
+                    if was_ipt_v6 {
+                        if executor.cleanup_iptables(FirewallFamily::V6).is_ok() {
+                            state.iptables_v6_applied = false;
+                        }
+                        mandatory_error.get_or_insert(error);
+                    } else {
+                        first_error.get_or_insert(error);
+                    }
                 }
             }
+        } else if was_ipt_v6 {
+            mandatory_error.get_or_insert_with(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "ip6tables binary disappeared before updating existing rules",
+                )
+            });
         }
     } else if state.iptables_v6_applied {
-        let _ = executor.cleanup_iptables(FirewallFamily::V6);
-        state.iptables_v6_applied = false;
+        match executor.cleanup_iptables(FirewallFamily::V6) {
+            Ok(()) => state.iptables_v6_applied = false,
+            Err(error) => {
+                mandatory_error.get_or_insert(error);
+            }
+        }
     }
 
     if executor.has_nft()
@@ -945,18 +1053,32 @@ fn apply_firewall_grants(
                 }
             }
             Err(error) => {
-                first_error.get_or_insert(error);
+                if was_nft {
+                    if executor.cleanup_nft().is_ok() {
+                        state.nft_applied = false;
+                    }
+                    mandatory_error.get_or_insert(error);
+                } else {
+                    first_error.get_or_insert(error);
+                }
             }
         }
+    } else if was_nft {
+        mandatory_error.get_or_insert_with(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "nft binary disappeared before updating existing rules",
+            )
+        });
     }
 
-    if applied_any_v4 && applied_any_v6 {
+    if applied_any_v4 && applied_any_v6 && mandatory_error.is_none() {
         state.applied_grants = grants.clone();
         state.dirty = false;
         Ok(())
     } else {
         state.dirty = true;
-        Err(first_error.unwrap_or_else(|| {
+        Err(mandatory_error.or(first_error).unwrap_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "no iptables or nftables backend available for subnet forwarding",
@@ -970,15 +1092,57 @@ fn apply_firewall_grants(
 #[derive(Clone)]
 pub(crate) struct SubnetForwardController {
     policy_rules: Option<crate::per_app::PolicyRuleController>,
-    inner: Arc<Mutex<SubnetForwardState>>,
+    op_lock: Arc<Mutex<()>>,
+    state: Arc<std::sync::Mutex<SubnetForwardState>>,
 }
 
 impl SubnetForwardController {
     pub(crate) fn new(policy_rules: Option<crate::per_app::PolicyRuleController>) -> Self {
         Self {
             policy_rules,
-            inner: Arc::new(Mutex::new(SubnetForwardState::default())),
+            op_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(std::sync::Mutex::new(SubnetForwardState::default())),
         }
+    }
+
+    async fn apply_grants_with<F, E>(
+        &self,
+        grants: BTreeSet<ForwardingGrant>,
+        make_executor: F,
+    ) -> io::Result<BTreeSet<ForwardingGrant>>
+    where
+        F: FnOnce() -> E + Send + 'static,
+        E: FirewallExecutor + 'static,
+    {
+        let op_gate = self.op_lock.clone().lock_owned().await;
+        {
+            let state = self.state.lock().unwrap();
+            if !state.dirty && state.applied_grants == grants {
+                return Ok(grants);
+            }
+        }
+        if let Some(policy_rules) = &self.policy_rules {
+            policy_rules.set_forwarding_grants(grants.clone()).await?;
+        }
+        let shared = self.state.clone();
+        let grants_for_task = grants.clone();
+        tokio::task::spawn_blocking(move || {
+            let _gate = op_gate;
+            let mut snapshot = {
+                let mut guard = shared.lock().unwrap();
+                std::mem::take(&mut *guard)
+            };
+            let mut executor = make_executor();
+            snapshot.sysctls.reconcile(&grants_for_task);
+            let result = apply_firewall_grants(&mut snapshot, &mut executor, &grants_for_task);
+            // Commit inside the blocking task before dropping `_gate` so task abort
+            // on shutdown cannot lose applied backend flags before `remove()` runs.
+            *shared.lock().unwrap() = snapshot;
+            result
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(grants)
     }
 
     pub(crate) async fn resolve_and_reconcile(
@@ -991,7 +1155,7 @@ impl SubnetForwardController {
             .iter()
             .any(|(_, _, subnets)| !subnets.is_empty());
         {
-            let state = self.inner.lock().await;
+            let state = self.state.lock().unwrap();
             if !has_requested
                 && state.applied_grants.is_empty()
                 && !state.iptables_v4_applied
@@ -1032,19 +1196,10 @@ impl SubnetForwardController {
             BTreeSet::new()
         };
 
-        let mut executor = SystemFirewallExecutor {
+        self.apply_grants_with(grants, || SystemFirewallExecutor {
             backends: FirewallBackends::discover(),
-        };
-        let mut state = self.inner.lock().await;
-        if !state.dirty && state.applied_grants == grants {
-            return Ok(grants);
-        }
-        if let Some(policy_rules) = &self.policy_rules {
-            policy_rules.set_forwarding_grants(grants.clone()).await?;
-        }
-        state.sysctls.reconcile(&grants);
-        apply_firewall_grants(&mut state, &mut executor, &grants)?;
-        Ok(grants)
+        })
+        .await
     }
 
     pub(crate) fn spawn_sync(
@@ -1083,36 +1238,54 @@ impl SubnetForwardController {
                             return;
                         }
                     }
-                    _ = poll.tick(), if has_entries => {}
+                    _ = poll.tick(), if has_entries || last_error.is_some() => {}
                 }
             }
         })
     }
 
-    pub(crate) async fn remove(&self) {
-        let mut executor = SystemFirewallExecutor {
-            backends: FirewallBackends::discover(),
-        };
-        let mut state = self.inner.lock().await;
-        if state.iptables_v4_applied {
-            let _ = executor.cleanup_iptables(FirewallFamily::V4);
-            state.iptables_v4_applied = false;
-        }
-        if state.iptables_v6_applied {
-            let _ = executor.cleanup_iptables(FirewallFamily::V6);
-            state.iptables_v6_applied = false;
-        }
-        if state.nft_applied {
-            let _ = executor.cleanup_nft();
-            state.nft_applied = false;
-        }
-        state.sysctls.restore_all();
-        state.applied_grants.clear();
-        state.dirty = false;
-        drop(state);
+    async fn remove_with<F, E>(&self, make_executor: F)
+    where
+        F: FnOnce() -> E + Send + 'static,
+        E: FirewallExecutor + 'static,
+    {
+        let op_gate = self.op_lock.clone().lock_owned().await;
+        let shared = self.state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _gate = op_gate;
+            let mut snapshot = {
+                let mut guard = shared.lock().unwrap();
+                std::mem::take(&mut *guard)
+            };
+            let mut executor = make_executor();
+            if snapshot.iptables_v4_applied {
+                let _ = executor.cleanup_iptables(FirewallFamily::V4);
+                snapshot.iptables_v4_applied = false;
+            }
+            if snapshot.iptables_v6_applied {
+                let _ = executor.cleanup_iptables(FirewallFamily::V6);
+                snapshot.iptables_v6_applied = false;
+            }
+            if snapshot.nft_applied {
+                let _ = executor.cleanup_nft();
+                snapshot.nft_applied = false;
+            }
+            snapshot.sysctls.restore_all();
+            snapshot.applied_grants.clear();
+            snapshot.dirty = false;
+            *shared.lock().unwrap() = snapshot;
+        })
+        .await;
         if let Some(policy_rules) = &self.policy_rules {
             let _ = policy_rules.set_forwarding_grants(BTreeSet::new()).await;
         }
+    }
+
+    pub(crate) async fn remove(&self) {
+        self.remove_with(|| SystemFirewallExecutor {
+            backends: FirewallBackends::discover(),
+        })
+        .await;
     }
 }
 
@@ -1555,6 +1728,249 @@ mod tests {
                 .unwrap()
                 .trim(),
             "2"
+        );
+    }
+
+    #[derive(Default)]
+    struct FaultyFirewall {
+        ipt_v4: bool,
+        ipt_v6: bool,
+        nft: bool,
+        fail_apply_ipt_v4: bool,
+        fail_cleanup_ipt_v4: bool,
+        fail_apply_nft: bool,
+        fail_cleanup_nft: bool,
+        events: Vec<String>,
+    }
+
+    impl FirewallExecutor for FaultyFirewall {
+        fn has_iptables(&self, family: FirewallFamily) -> bool {
+            match family {
+                FirewallFamily::V4 => self.ipt_v4,
+                FirewallFamily::V6 => self.ipt_v6,
+            }
+        }
+        fn has_nft(&self) -> bool {
+            self.nft
+        }
+        fn apply_iptables(
+            &mut self,
+            family: FirewallFamily,
+            _: &BTreeSet<ForwardingGrant>,
+        ) -> io::Result<()> {
+            self.events.push(format!("apply-ipt-{family:?}"));
+            if family == FirewallFamily::V4 && self.fail_apply_ipt_v4 {
+                return Err(io::Error::other("iptables apply failed"));
+            }
+            Ok(())
+        }
+        fn cleanup_iptables(&mut self, family: FirewallFamily) -> io::Result<()> {
+            self.events.push(format!("cleanup-ipt-{family:?}"));
+            if family == FirewallFamily::V4 && self.fail_cleanup_ipt_v4 {
+                return Err(io::Error::other("iptables cleanup failed"));
+            }
+            Ok(())
+        }
+        fn apply_nft(&mut self, _: &str) -> io::Result<()> {
+            self.events.push("apply-nft".into());
+            if self.fail_apply_nft {
+                return Err(io::Error::other("nft apply failed"));
+            }
+            Ok(())
+        }
+        fn cleanup_nft(&mut self) -> io::Result<()> {
+            self.events.push("cleanup-nft".into());
+            if self.fail_cleanup_nft {
+                return Err(io::Error::other("nft cleanup failed"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn narrowing_subnet_fails_closed_when_one_backend_fails() {
+        let wide = ForwardingGrant {
+            tap_iface: "zt0".into(),
+            local_iface: "lxcbr0".into(),
+            subnet: "10.10.0.0/16".parse().unwrap(),
+            local_table: 1008,
+        };
+        let narrow = ForwardingGrant {
+            subnet: "10.10.4.0/24".parse().unwrap(),
+            ..wide.clone()
+        };
+        let wide_set = BTreeSet::from([wide]);
+        let narrow_set = BTreeSet::from([narrow]);
+
+        // Case 1: nft fails while narrowing /16 -> /24; iptables succeeds.
+        let mut state = SubnetForwardState::default();
+        let mut fw = FaultyFirewall {
+            ipt_v4: true,
+            nft: true,
+            ..Default::default()
+        };
+        apply_firewall_grants(&mut state, &mut fw, &wide_set).unwrap();
+        fw.events.clear();
+        fw.fail_apply_nft = true;
+        assert!(apply_firewall_grants(&mut state, &mut fw, &narrow_set).is_err());
+        assert!(state.dirty);
+        assert_eq!(state.applied_grants, wide_set);
+        assert!(fw.events.contains(&"cleanup-nft".into()));
+        assert!(!state.nft_applied);
+        fw.fail_apply_nft = false;
+        apply_firewall_grants(&mut state, &mut fw, &narrow_set).unwrap();
+        assert!(!state.dirty);
+        assert!(state.nft_applied);
+        assert_eq!(state.applied_grants, narrow_set);
+
+        // Case 2: iptables_v4 fails while narrowing /16 -> /24; nft succeeds.
+        let mut state = SubnetForwardState::default();
+        let mut fw = FaultyFirewall {
+            ipt_v4: true,
+            nft: true,
+            ..Default::default()
+        };
+        apply_firewall_grants(&mut state, &mut fw, &wide_set).unwrap();
+        fw.events.clear();
+        fw.fail_apply_ipt_v4 = true;
+        assert!(apply_firewall_grants(&mut state, &mut fw, &narrow_set).is_err());
+        assert!(state.dirty);
+        assert_eq!(state.applied_grants, wide_set);
+        assert!(fw.events.contains(&"cleanup-ipt-V4".into()));
+        assert!(!state.iptables_v4_applied);
+        fw.fail_apply_ipt_v4 = false;
+        apply_firewall_grants(&mut state, &mut fw, &narrow_set).unwrap();
+        assert!(!state.dirty);
+        assert!(state.iptables_v4_applied);
+        assert_eq!(state.applied_grants, narrow_set);
+    }
+
+    #[test]
+    fn family_removal_and_empty_cleanup_surface_errors_and_continue_other_backends() {
+        let g4 = ForwardingGrant {
+            tap_iface: "zt0".into(),
+            local_iface: "lxcbr0".into(),
+            subnet: "10.10.4.0/24".parse().unwrap(),
+            local_table: 1008,
+        };
+        let g6 = ForwardingGrant {
+            subnet: "fd10:4::/64".parse().unwrap(),
+            ..g4.clone()
+        };
+        let mut state = SubnetForwardState::default();
+        let mut fw = FaultyFirewall {
+            ipt_v4: true,
+            ipt_v6: true,
+            nft: true,
+            ..Default::default()
+        };
+        apply_firewall_grants(&mut state, &mut fw, &BTreeSet::from([g4, g6.clone()])).unwrap();
+
+        // Removing V4 while cleanup_iptables(V4) fails must return Err and keep flag true.
+        fw.fail_cleanup_ipt_v4 = true;
+        assert!(apply_firewall_grants(&mut state, &mut fw, &BTreeSet::from([g6])).is_err());
+        assert!(state.iptables_v4_applied);
+        assert!(state.dirty);
+
+        // Empty cleanup must still attempt nft cleanup even if iptables(V4) cleanup fails.
+        fw.events.clear();
+        assert!(apply_firewall_grants(&mut state, &mut fw, &BTreeSet::new()).is_err());
+        assert!(fw.events.contains(&"cleanup-ipt-V4".into()));
+        assert!(fw.events.contains(&"cleanup-nft".into()));
+        assert!(state.iptables_v4_applied);
+        assert!(!state.iptables_v6_applied);
+        assert!(!state.nft_applied);
+        assert!(state.dirty);
+    }
+
+    #[tokio::test]
+    async fn blocking_firewall_work_does_not_starve_tokio_and_serializes_abort_with_remove() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let controller = SubnetForwardController::new(None);
+        let grant = ForwardingGrant {
+            tap_iface: "zt0".into(),
+            local_iface: "lxcbr0".into(),
+            subnet: "10.10.4.0/24".parse().unwrap(),
+            local_table: 1008,
+        };
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let timeline = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let timeline_apply = timeline.clone();
+        struct SlowFirewall {
+            entered: Option<tokio::sync::oneshot::Sender<()>>,
+            timeline: Arc<std::sync::Mutex<Vec<&'static str>>>,
+            apply_only: bool,
+        }
+        impl FirewallExecutor for SlowFirewall {
+            fn has_iptables(&self, family: FirewallFamily) -> bool {
+                family == FirewallFamily::V4
+            }
+            fn has_nft(&self) -> bool {
+                false
+            }
+            fn apply_iptables(
+                &mut self,
+                _: FirewallFamily,
+                _: &BTreeSet<ForwardingGrant>,
+            ) -> io::Result<()> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(Duration::from_millis(120));
+                self.timeline.lock().unwrap().push("apply-done");
+                Ok(())
+            }
+            fn cleanup_iptables(&mut self, _: FirewallFamily) -> io::Result<()> {
+                assert!(!self.apply_only);
+                self.timeline.lock().unwrap().push("cleanup-done");
+                Ok(())
+            }
+            fn apply_nft(&mut self, _: &str) -> io::Result<()> {
+                unreachable!()
+            }
+            fn cleanup_nft(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let c_apply = controller.clone();
+        let apply_task = tokio::spawn(async move {
+            c_apply
+                .apply_grants_with(BTreeSet::from([grant]), move || SlowFirewall {
+                    entered: Some(entered_tx),
+                    timeline: timeline_apply,
+                    apply_only: true,
+                })
+                .await
+        });
+        entered_rx.await.unwrap();
+
+        // A sibling async task finishes while the blocking executor is sleeping.
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_flag = woke.clone();
+        tokio::time::timeout(Duration::from_millis(60), async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            woke_flag.store(true, Ordering::SeqCst);
+        })
+        .await
+        .unwrap();
+        assert!(woke.load(Ordering::SeqCst));
+
+        // Abort mid-apply and immediately invoke remove(): cleanup must wait for apply to commit.
+        apply_task.abort();
+        let _ = apply_task.await;
+        let timeline_rm = timeline.clone();
+        controller
+            .remove_with(move || SlowFirewall {
+                entered: None,
+                timeline: timeline_rm,
+                apply_only: false,
+            })
+            .await;
+        assert_eq!(
+            *timeline.lock().unwrap(),
+            vec!["apply-done", "cleanup-done"]
         );
     }
 }

@@ -464,14 +464,17 @@ async fn run_tcp_listener(
     stop_rx: watch::Receiver<bool>,
 ) {
     let slots = Arc::new(Semaphore::new(MAX_TCP_FLOWS_PER_LISTENER));
+    let mut flows = tokio::task::JoinSet::new();
     let mut loop_stop = stop_rx.clone();
     loop {
         tokio::select! {
-            _ = wait_stop(&mut loop_stop) => return,
+            biased;
+            _ = wait_stop(&mut loop_stop) => break,
+            Some(_) = flows.join_next(), if !flows.is_empty() => {}
             accepted = listener.accept() => {
                 let Ok((inbound, peer)) = accepted else {
                     if *stop_rx.borrow() {
-                        return;
+                        break;
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                     continue;
@@ -486,9 +489,10 @@ async fn run_tcp_listener(
                 configure_tcp_keepalive(&inbound);
                 let taps = taps.clone();
                 let mut flow_stop = stop_rx.clone();
-                tokio::spawn(async move {
+                flows.spawn(async move {
                     let _permit = permit;
                     let outbound = tokio::select! {
+                        biased;
                         _ = wait_stop(&mut flow_stop) => return,
                         connected = connect_tcp_upstream(target, &taps) => {
                             match connected {
@@ -500,6 +504,7 @@ async fn run_tcp_listener(
                     let _ = outbound.set_nodelay(true);
                     configure_tcp_keepalive(&outbound);
                     tokio::select! {
+                        biased;
                         _ = wait_stop(&mut flow_stop) => {}
                         _ = relay_tcp_flow(inbound, outbound, TCP_HALF_CLOSE_TIMEOUT) => {}
                     }
@@ -507,6 +512,8 @@ async fn run_tcp_listener(
             }
         }
     }
+    drop(listener);
+    while flows.join_next().await.is_some() {}
 }
 
 struct UdpSession {
@@ -557,10 +564,7 @@ async fn run_udp_listener(
     loop {
         tokio::select! {
             _ = wait_stop(&mut loop_stop) => {
-                for (_, session) in sessions.drain() {
-                    session.reply_task.abort();
-                }
-                return;
+                break;
             }
             _ = sweep.tick() => {
                 let current = now_ms();
@@ -640,6 +644,7 @@ async fn run_udp_listener(
     }
     for (_, session) in sessions.drain() {
         session.reply_task.abort();
+        let _ = session.reply_task.await;
     }
 }
 
@@ -976,6 +981,131 @@ mod tests {
             0
         );
 
+        controller.remove().await;
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stopping_tcp_listener_waits_for_all_active_child_flows_to_exit() {
+        use std::sync::atomic::AtomicUsize;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = upstream.local_addr().unwrap().port();
+        let active = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::channel(8);
+        let active_srv = active.clone();
+        let closed_srv = closed.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else {
+                    break;
+                };
+                let active_conn = active_srv.clone();
+                let closed_conn = closed_srv.clone();
+                let accepted_tx = accepted_tx.clone();
+                tokio::spawn(async move {
+                    active_conn.fetch_add(1, Ordering::SeqCst);
+                    let _ = accepted_tx.send(()).await;
+                    let mut buf = [0u8; 16];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    closed_conn.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        let listen_port = free_tcp_port();
+        let controller = PortForwardController::new(TapStates::default());
+        controller.set_endpoints(vec![loopback_endpoint()]).await;
+        controller
+            .apply(PortForwardConfig {
+                enabled: true,
+                allowed_sources: Vec::new(),
+                rules: vec![PortForwardRule {
+                    protocol: PortForwardProtocol::Tcp,
+                    listen_port,
+                    target_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    target_port,
+                    enabled: true,
+                    ..Default::default()
+                }],
+            })
+            .await
+            .unwrap();
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            let stream = TcpStream::connect(("127.0.0.1", listen_port))
+                .await
+                .unwrap();
+            clients.push(stream);
+            tokio::time::timeout(Duration::from_secs(2), accepted_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 3);
+        controller.remove().await;
+        // Wait briefly only for loopback kernel FIN delivery after the relay tasks dropped their sockets.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while closed.load(Ordering::SeqCst) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(closed.load(Ordering::SeqCst), 3);
+        drop(clients);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_reaps_completed_flows_past_max_limit() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4];
+                    if s.read_exact(&mut buf).await.is_ok() {
+                        let _ = s.write_all(&buf).await;
+                    }
+                });
+            }
+        });
+        let listen_port = free_tcp_port();
+        let controller = PortForwardController::new(TapStates::default());
+        controller.set_endpoints(vec![loopback_endpoint()]).await;
+        controller
+            .apply(PortForwardConfig {
+                enabled: true,
+                allowed_sources: Vec::new(),
+                rules: vec![PortForwardRule {
+                    protocol: PortForwardProtocol::Tcp,
+                    listen_port,
+                    target_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    target_port,
+                    enabled: true,
+                    ..Default::default()
+                }],
+            })
+            .await
+            .unwrap();
+        for _ in 0..(MAX_TCP_FLOWS_PER_LISTENER + 4) {
+            let mut client = TcpStream::connect(("127.0.0.1", listen_port))
+                .await
+                .unwrap();
+            client.write_all(b"ping").await.unwrap();
+            let mut buf = [0u8; 4];
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+        }
         controller.remove().await;
         echo_task.abort();
     }
