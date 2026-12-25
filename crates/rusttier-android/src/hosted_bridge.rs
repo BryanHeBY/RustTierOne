@@ -21,9 +21,33 @@ use crate::hosted_session::HostedOwnedIpGate;
 use crate::hosted_session::{self, HostedSessionHandle};
 use crate::moon_paths::MoonHost;
 
+struct SessionRegistry<T> {
+    sessions: HashMap<jlong, Arc<T>>,
+}
+
+impl<T> SessionRegistry<T> {
+    fn new() -> Self {
+        Self {
+            sessions: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, id: jlong, handle: Arc<T>) {
+        self.sessions.insert(id, handle);
+    }
+
+    fn get(&self, id: jlong) -> Option<Arc<T>> {
+        self.sessions.get(&id).cloned()
+    }
+
+    fn remove(&mut self, id: jlong) -> Option<Arc<T>> {
+        self.sessions.remove(&id)
+    }
+}
+
 static NEXT: AtomicI64 = AtomicI64::new(1);
-static SESSIONS: LazyLock<Mutex<HashMap<jlong, Arc<HostedSessionHandle>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static SESSIONS: LazyLock<Mutex<SessionRegistry<HostedSessionHandle>>> =
+    LazyLock::new(|| Mutex::new(SessionRegistry::new()));
 
 pub(super) struct HostedHost {
     vm: JavaVM,
@@ -168,7 +192,7 @@ impl MoonHost for HostedHost {
 }
 
 fn lookup_session(id: jlong) -> Option<Arc<HostedSessionHandle>> {
-    SESSIONS.lock().ok()?.get(&id).cloned()
+    SESSIONS.lock().ok()?.get(id)
 }
 
 #[cfg(feature = "hosted-service-ports")]
@@ -227,6 +251,28 @@ extern "system" fn Java_org_rusttier_android_RustTierHostedNative_run(
     let Some(handle) = lookup_session(session) else {
         return to_jstring(&env, Some("hosted session not found".to_owned()));
     };
+    if !handle.try_begin_run() {
+        return to_jstring(
+            &env,
+            Some("hosted session already started or stopped".to_owned()),
+        );
+    }
+    struct RunCleanup {
+        session: jlong,
+        handle: Arc<HostedSessionHandle>,
+    }
+    impl Drop for RunCleanup {
+        fn drop(&mut self) {
+            self.handle.mark_stopped();
+            if let Ok(mut sessions) = SESSIONS.lock() {
+                sessions.remove(self.session);
+            }
+        }
+    }
+    let _cleanup = RunCleanup {
+        session,
+        handle: handle.clone(),
+    };
     let Ok(directory) = env.get_string(&directory).map(String::from) else {
         return to_jstring(&env, Some("invalid hosted state directory".to_owned()));
     };
@@ -241,8 +287,7 @@ extern "system" fn Java_org_rusttier_android_RustTierHostedNative_run(
             result
         },
     ));
-    handle.mark_stopped();
-    SESSIONS.lock().unwrap().remove(&session);
+    drop(_cleanup);
     match result {
         Ok(Ok(())) => std::ptr::null_mut(),
         Ok(Err(error)) => to_jstring(&env, Some(error.to_string())),
@@ -471,7 +516,55 @@ extern "system" fn Java_org_rusttier_android_RustTierHostedNative_stop(
     _this: JObject<'_>,
     session: jlong,
 ) {
-    if let Some(handle) = lookup_session(session) {
+    // Release the registry lock before calling stop() so callbacks cannot re-enter and deadlock.
+    let handle = SESSIONS
+        .lock()
+        .ok()
+        .and_then(|mut sessions| sessions.remove(session));
+    if let Some(handle) = handle {
         handle.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct TrackedSession(Arc<AtomicUsize>);
+
+    impl Drop for TrackedSession {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn registry_releases_unstarted_session_on_immediate_stop_and_guards_concurrent_run() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut registry = SessionRegistry::new();
+
+        // create -> immediate stop without run: Arc & Drop execute immediately.
+        let handle = Arc::new(TrackedSession(drops.clone()));
+        let weak = Arc::downgrade(&handle);
+        registry.insert(1, handle);
+        let removed = registry.remove(1).expect("entry present");
+        drop(removed);
+        assert!(weak.upgrade().is_none());
+        assert!(registry.get(1).is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // create -> run retains Arc -> concurrent stop removes entry -> run exits -> dropped once.
+        let handle = Arc::new(TrackedSession(drops.clone()));
+        let weak = Arc::downgrade(&handle);
+        registry.insert(2, handle);
+        let run_ref = registry.get(2).unwrap();
+        let stop_ref = registry.remove(2).unwrap();
+        drop(stop_ref);
+        assert!(registry.get(2).is_none());
+        assert!(weak.upgrade().is_some());
+        drop(run_ref);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 }

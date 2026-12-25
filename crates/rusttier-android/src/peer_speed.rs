@@ -99,6 +99,7 @@ async fn measure_moon(
     let deadline = Instant::now() + Duration::from_secs(6);
     publish_stage(host, token, "verify-endpoint");
     let mut verified = None;
+    let mut timed_out = false;
     for address in addresses {
         let probe = super::moons::probe_address(
             host,
@@ -114,11 +115,16 @@ async fn measure_moon(
             verified = Some(address);
             break;
         }
+        timed_out |= probe.status == "timed-out";
         if Instant::now() >= deadline {
             return Err(PeerSpeedTestError::Timeout);
         }
     }
-    let address = verified.ok_or(PeerSpeedTestError::Unavailable)?;
+    let address = verified.ok_or(if timed_out {
+        PeerSpeedTestError::Timeout
+    } else {
+        PeerSpeedTestError::Unavailable
+    })?;
     let tcp = if endpoint.transport() == MoonTransport::Tcp {
         publish_stage(host, token, "tcp-connect");
         Some(
@@ -285,6 +291,7 @@ fn encode_failure(token: &str, error: &str, confirmed: Option<&PeerMeasurementRe
         report["uploadBytesReceived"] = json!(upload.bytes_received);
         report["uploadDurationMs"] = json!(upload.duration.as_secs_f64() * 1000.0);
     }
+    report["confirmedLatencyMs"] = json!(confirmed.rtt.as_secs_f64() * 1000.0);
     if let Some(jitter) = confirmed.jitter {
         report["confirmedJitterMs"] = json!(jitter.as_secs_f64() * 1000.0);
     }
@@ -508,6 +515,7 @@ mod tests {
         let timeout = encode_failure("test", "timeout", Some(&confirmed));
         assert_eq!(timeout["error"], "timeout");
         assert_eq!(timeout["confirmedDownloadMbps"].as_f64(), Some(1.59));
+        assert_eq!(timeout["confirmedLatencyMs"].as_f64(), Some(15.0));
         assert_eq!(timeout["confirmedJitterMs"].as_f64(), Some(4.2));
         assert!(timeout.get("confirmedUploadMbps").is_none());
         assert!(timeout.get("downloadMbps").is_none());
