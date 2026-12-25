@@ -430,14 +430,15 @@ internal class HostedPortRelay private constructor(
             if (tunnelIndex <= 0 || loopbackIndex <= 0) return null
             val relay = HostedPortRelay(current, tunnelIndex, loopbackIndex, tcp, udp)
             return try {
-                for (draft in drafts) {
+                val expanded = drafts.filter(PortMappingDraft::enabled).flatMap(PortMappingDraft::expandTransports)
+                for (draft in expanded) {
                     val address = checkNotNull(draft.targetAddress?.let(PortMappingDraft::parseTarget))
                     val targets = draft.service.map { InetSocketAddress(address, it) }
                     val proto = if (draft.transport == MappedTransport.TCP) HostedServiceProtocol.Tcp else HostedServiceProtocol.Udp
                     for ((offset, port) in draft.entry.withIndex()) {
                         relay.localEntries += LocalEntry(entrance, port, targets[offset], localSources, draft.transport)
                     }
-                    val forbidden = drafts.filter {
+                    val forbidden = expanded.filter {
                         it.transport == draft.transport && it.targetAddress == local.hostAddress
                     }.flatMap { it.service.toList() }.toSet()
                     val remote = relay.reserveRemote(local, targets, sources::permits, draft.transport, forbidden)

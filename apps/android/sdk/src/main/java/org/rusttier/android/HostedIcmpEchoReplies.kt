@@ -7,7 +7,7 @@ import java.net.Inet4Address
  * Correlate them with requests written by the authenticated RT session. This instance
  * belongs to one TUN reader and is discarded on retirement or a network change.
  */
-internal class HostedIcmpEchoReplies(
+class HostedIcmpEchoReplies(
     localAddresses: Set<Inet4Address>,
     private val elapsedMillis: () -> Long,
 ) {

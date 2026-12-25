@@ -1,45 +1,89 @@
 package org.rusttier.android
 
 import java.io.File
-import java.io.IOException
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.net.InetAddress
 
-enum class MappedTransport { TCP, UDP }
+enum class MappedTransport {
+    TCP,
+    UDP,
+    BOTH;
+
+    fun includesTcp(): Boolean = this == TCP || this == BOTH
+    fun includesUdp(): Boolean = this == UDP || this == BOTH
+
+    fun overlaps(other: MappedTransport): Boolean =
+        (includesTcp() && other.includesTcp()) || (includesUdp() && other.includesUdp())
+
+    fun expand(): List<MappedTransport> = when (this) {
+        TCP -> listOf(TCP)
+        UDP -> listOf(UDP)
+        BOTH -> listOf(TCP, UDP)
+    }
+}
 
 data class PortMappingDraft(
     val transport: MappedTransport,
     val entry: IntRange,
     val service: IntRange,
     val targetAddress: String? = null,
+    val enabled: Boolean = true,
+    val label: String = "",
 ) {
     val entryText: String get() = format(entry)
     val serviceText: String get() = format(service)
 
     internal val isValid: Boolean
         get() = validRange(entry) && validRange(service) && entry.last - entry.first == service.last - service.first &&
-            (targetAddress == null || parseTarget(targetAddress)?.hostAddress == targetAddress)
+            (targetAddress == null || parseTarget(targetAddress)?.hostAddress == targetAddress) &&
+            isValidLabel(label)
 
     fun conflictsWith(other: PortMappingDraft): Boolean =
-        transport == other.transport && entry.first <= other.entry.last && other.entry.first <= entry.last
+        transport.overlaps(other.transport) && entry.first <= other.entry.last && other.entry.first <= entry.last
+
+    fun expandTransports(): List<PortMappingDraft> =
+        transport.expand().map { single -> copy(transport = single) }
 
     companion object {
         /** An empty target in a new or explicitly saved rule uses this device. */
         const val DEFAULT_EDITOR_TARGET = "127.0.0.1"
+        const val MAX_RULES = 32
+        const val MAX_TOTAL_PORTS = 128
+        const val MAX_LABEL_LEN = 64
 
-        fun validateEditorInput(transport: MappedTransport, entry: String, service: String, target: String): PortMappingDraft? =
-            validate(transport, entry, service, target.ifBlank { DEFAULT_EDITOR_TARGET })
+        fun validateEditorInput(
+            transport: MappedTransport,
+            entry: String,
+            service: String,
+            target: String,
+            enabled: Boolean = true,
+            label: String = "",
+        ): PortMappingDraft? =
+            validate(transport, entry, service, target.ifBlank { DEFAULT_EDITOR_TARGET }, enabled, label)
 
         private const val maximumRangeSize = 16
         private val pattern = Regex("[0-9]{1,5}(-[0-9]{1,5})?")
         private val reservedDebugPorts = setOf(5037, 5554, 5555)
 
-        fun validate(transport: MappedTransport, entry: String, service: String, target: String? = null): PortMappingDraft? {
+        fun validate(
+            transport: MappedTransport,
+            entry: String,
+            service: String,
+            target: String? = null,
+            enabled: Boolean = true,
+            label: String = "",
+        ): PortMappingDraft? {
             val source = parse(entry) ?: return null
             val ports = parse(service) ?: return null
             val address = if (target == null) null else parseTarget(target.trim())?.hostAddress ?: return null
-            return PortMappingDraft(transport, source, ports, address).takeIf { it.isValid }
+            val normalizedLabel = label.trim()
+            if (!isValidLabel(normalizedLabel)) return null
+            return PortMappingDraft(transport, source, ports, address, enabled, normalizedLabel).takeIf { it.isValid }
         }
+
+        internal fun isValidLabel(label: String): Boolean =
+            label.length <= MAX_LABEL_LEN && label.none(Char::isISOControl)
 
         internal fun parseTarget(value: String): InetAddress? = HostedPrefix.numericAddress(value)?.takeIf {
             !it.isAnyLocalAddress && !it.isMulticastAddress && (!it.isLinkLocalAddress || it.address.size == 4) &&
@@ -74,29 +118,35 @@ sealed interface PortDraftSaveResult {
     data object Changed : PortDraftSaveResult
 }
 
-/** Local editor drafts. This file contains no runtime state or authorization. */
+/** Local editor drafts stored in the v1 TSV schema. Contains no runtime state or authorization. */
 class RustTierPortDraftStore(private val file: File) {
     fun load(): PortDraftSnapshot = try {
         file.inputStream().bufferedReader(Charsets.UTF_8).use { reader ->
-            val header = reader.readLine()
-            val format = header?.substringBefore('\t')
-            val generation = if (header == "v1") 1L else header?.split('\t')
-                ?.takeIf { it.size == if (format == "v4") 3 else 2 }
-                ?.takeIf { format in setOf("v2", "v3", "v4") }?.get(1)?.toLongOrNull()?.takeIf { it >= 1 }
-                ?: throw IOException("Invalid port draft format")
-            val sources = if (format == "v4") {
-                PortSourceSubnets.parse(header.substringAfterLast('\t'))
-                    ?: throw IOException("Invalid saved forwarding source list")
-            } else PortSourceSubnets.AllAuthorized
+            val header = reader.readLine() ?: throw IOException("Missing port draft header")
+            val headerParts = header.split('\t')
+            if (headerParts.size != 3 || headerParts[0] != FORMAT_VERSION) {
+                throw IOException("Invalid port draft format")
+            }
+            val generation = headerParts[1].toLongOrNull()?.takeIf { it >= 1 }
+                ?: throw IOException("Invalid port draft generation")
+            val sources = PortSourceSubnets.parse(headerParts[2])
+                ?: throw IOException("Invalid saved forwarding source list")
             val drafts = reader.lineSequence().map { line ->
                 val fields = line.split('\t')
-                if (fields.size != if (format == "v3" || format == "v4") 4 else 3) throw IOException("Invalid port draft record")
+                if (fields.size != 6) throw IOException("Invalid port draft record")
                 val transport = MappedTransport.entries.find { it.name == fields[0] }
                     ?: throw IOException("Invalid port draft transport")
-                val target = fields.getOrNull(3)?.ifEmpty { null }
-                PortMappingDraft.validate(transport, fields[1], fields[2], target)
+                val target = fields[3].ifEmpty { null }
+                val enabled = when (fields[4]) {
+                    "1" -> true
+                    "0" -> false
+                    else -> throw IOException("Invalid port draft enabled flag")
+                }
+                val label = fields[5]
+                PortMappingDraft.validate(transport, fields[1], fields[2], target, enabled, label)
                     ?: throw IOException("Invalid saved port draft")
             }.toList()
+            if (!withinLimits(drafts)) throw IOException("Saved port drafts exceed limits")
             if (hasConflict(drafts)) throw IOException("Overlapping saved port drafts")
             PortDraftSnapshot(generation, drafts, sources)
         }
@@ -112,18 +162,22 @@ class RustTierPortDraftStore(private val file: File) {
     @Synchronized
     fun save(expected: PortDraftSnapshot, drafts: List<PortMappingDraft>, sourceText: String): PortDraftSaveResult {
         val sources = PortSourceSubnets.parse(sourceText) ?: return PortDraftSaveResult.Invalid
-        if (drafts.any { !it.isValid }) return PortDraftSaveResult.Invalid
-        if (hasConflict(drafts)) return PortDraftSaveResult.Conflict
+        val normalized = drafts.map { draft -> draft.copy(label = draft.label.trim()) }
+        if (normalized.any { !it.isValid } || !withinLimits(normalized)) return PortDraftSaveResult.Invalid
+        if (hasConflict(normalized)) return PortDraftSaveResult.Conflict
         if (load() != expected || expected.generation == Long.MAX_VALUE) return PortDraftSaveResult.Changed
-        val saved = PortDraftSnapshot(expected.generation + 1, drafts.toList(), sources)
+        val saved = PortDraftSnapshot(expected.generation + 1, normalized, sources)
         val destination = file.absoluteFile
         val temporary = File.createTempFile("rusttier-port-drafts-", ".tmp", destination.parentFile)
         try {
             temporary.outputStream().use { stream ->
                 val writer = stream.bufferedWriter()
-                writer.appendLine("v4\t${saved.generation}\t${saved.sources.text}")
-                drafts.forEach {
-                    writer.appendLine("${it.transport.name}\t${it.entryText}\t${it.serviceText}\t${it.targetAddress.orEmpty()}")
+                writer.appendLine("$FORMAT_VERSION\t${saved.generation}\t${saved.sources.text}")
+                normalized.forEach {
+                    writer.appendLine(
+                        "${it.transport.name}\t${it.entryText}\t${it.serviceText}\t" +
+                            "${it.targetAddress.orEmpty()}\t${if (it.enabled) "1" else "0"}\t${it.label}",
+                    )
                 }
                 writer.flush()
                 stream.fd.sync()
@@ -135,11 +189,23 @@ class RustTierPortDraftStore(private val file: File) {
         }
     }
 
-    private fun hasConflict(drafts: List<PortMappingDraft>) =
-        drafts.sortedWith(compareBy({ it.transport }, { it.entry.first })).zipWithNext()
+    private fun withinLimits(drafts: List<PortMappingDraft>): Boolean {
+        if (drafts.size > PortMappingDraft.MAX_RULES) return false
+        val expanded = drafts.flatMap(PortMappingDraft::expandTransports)
+        if (expanded.size > PortMappingDraft.MAX_RULES) return false
+        val totalPorts = expanded.sumOf { it.entry.last - it.entry.first + 1 }
+        return totalPorts <= PortMappingDraft.MAX_TOTAL_PORTS
+    }
+
+    private fun hasConflict(drafts: List<PortMappingDraft>): Boolean =
+        drafts.flatMap(PortMappingDraft::expandTransports)
+            .sortedWith(compareBy({ it.transport }, { it.entry.first }))
+            .zipWithNext()
             .any { (first, second) -> first.conflictsWith(second) }
 
     companion object {
+        internal const val FORMAT_VERSION = "v1"
+
         /** Each host supplies its existing app-private, no-backup directory. */
         fun inStorage(directory: File) = RustTierPortDraftStore(File(directory, "rusttier-port-drafts"))
     }

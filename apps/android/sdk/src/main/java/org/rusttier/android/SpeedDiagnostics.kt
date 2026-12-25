@@ -6,7 +6,7 @@ import org.json.JSONObject
 
 internal const val MAX_SPEED_DIAGNOSTIC_EVENTS = 192
 
-internal data class HostedMoonSpeedDiagnostics(
+data class HostedMoonSpeedDiagnostics(
     private val transport: String,
     private val directionDurationMs: Int,
     private val startedMs: Long,

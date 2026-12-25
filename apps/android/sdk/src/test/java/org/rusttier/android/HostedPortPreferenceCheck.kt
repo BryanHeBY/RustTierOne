@@ -13,7 +13,7 @@ private fun HostedPortPreferenceStore.WriteResult.saved(): HostedPortPreferenceS
 fun main(args: Array<String>) {
     val directory = File(args.single())
     val existingDrafts = File(directory, "rusttier-port-drafts")
-    val oldDraftBytes = "v4\t21\t\nTCP\t9100\t9200\t127.0.0.1\n".toByteArray()
+    val oldDraftBytes = "v1\t21\t\nTCP\t9100\t9200\t127.0.0.1\t1\t\n".toByteArray()
     existingDrafts.writeBytes(oldDraftBytes)
     val first = HostedPortPreferenceStore.inStorage(directory)
     val missing = first.load()

@@ -4,7 +4,7 @@ import java.net.InetAddress
 
 /** No numeric parsing here can consult a system resolver. */
 @ConsistentCopyVisibility
-internal data class HostedPrefix private constructor(
+data class HostedPrefix private constructor(
     private val octets: List<Int>,
     val length: Int,
 ) {
@@ -104,7 +104,7 @@ internal data class HostedPrefix private constructor(
     }
 }
 
-internal data class HostedRouteKey(
+data class HostedRouteKey(
     val token: Long,
     val selection: Long,
     val physicalNetwork: Long,
@@ -115,7 +115,7 @@ internal data class HostedRouteKey(
 }
 
 @ConsistentCopyVisibility
-internal data class HostedRoutePlan private constructor(
+data class HostedRoutePlan private constructor(
     val mtu: Int,
     val addresses: Set<HostedPrefix>,
     val routes: Set<HostedPrefix>,

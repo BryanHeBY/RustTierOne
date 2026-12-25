@@ -187,12 +187,13 @@ class HostedPortForwardingControl(
             ?: return "select_signed_address"
         val saved = runCatching { store.load() }.getOrNull() ?: return "configuration_unreadable"
         if (saved.generation != selected.configuration) return "configuration_changed"
-        if (saved.rules.isEmpty() || saved.rules.size > 32 ||
-            saved.rules.sumOf { it.entry.last - it.entry.first + 1 } > 128
+        val activeDrafts = saved.rules.filter(PortMappingDraft::enabled).flatMap(PortMappingDraft::expandTransports)
+        if (activeDrafts.isEmpty() || activeDrafts.size > PortMappingDraft.MAX_RULES ||
+            activeDrafts.sumOf { it.entry.last - it.entry.first + 1 } > PortMappingDraft.MAX_TOTAL_PORTS
         ) return "invalid_rules"
-        if (saved.rules.any { it.targetAddress == null }) return "enter_target_address"
-        if (saved.rules.any { draft ->
-                draft.targetAddress == entrance.hostAddress && saved.rules.any { other ->
+        if (activeDrafts.any { it.targetAddress == null }) return "enter_target_address"
+        if (activeDrafts.any { draft ->
+                draft.targetAddress == entrance.hostAddress && activeDrafts.any { other ->
                     draft.transport == other.transport && draft.service.first <= other.entry.last && other.entry.first <= draft.service.last
                 }
             }) return "mapping_targets_own_entry"
@@ -235,7 +236,7 @@ class HostedPortForwardingControl(
         if (tunnel.index == loopback.index || !valid()) return fail("binding_unconfirmed")
         val relay = HostedPortRelay.prepare(
             transport.local, entrance, tunnel.index, loopback.index, localPortSources(transport, entrance),
-            saved.sources, saved.rules, ::valid,
+            saved.sources, activeDrafts, ::valid,
             { socket, target -> connectMappedTarget(transport, socket, target) },
             { socket, target -> connectMappedTarget(transport, socket, target) },
         ) ?: return fail("binding_unconfirmed")

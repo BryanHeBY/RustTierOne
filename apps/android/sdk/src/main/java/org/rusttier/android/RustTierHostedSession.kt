@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * real nonblocking packet writer. There is no method to borrow or consume a TUN
  * descriptor. Socket-protection hooks below own only their existing borrow.
  */
-internal interface HostedRuntimeCallbacks {
+interface HostedRuntimeCallbacks {
     fun protectSocket(fd: Int, binding: Long): String?
     fun protectMoonSocket(fd: Int, binding: Long): Boolean
     fun resolveMoonHost(name: String, binding: Long): String?
@@ -119,13 +119,13 @@ private object RustTierHostedNative {
 }
 
 /** A record from the actual Android owner, taken after installing this specific offer. */
-internal data class HostedAndroidInstallation(
+data class HostedAndroidInstallation(
     val key: HostedRouteKey,
     val network: Network,
     val interfaceName: String,
 )
 
-internal class HostedRouteOffer internal constructor(
+class HostedRouteOffer internal constructor(
     val key: HostedRouteKey,
     val plan: HostedRoutePlan,
     val advertisedAddresses: List<String>,
@@ -170,35 +170,35 @@ internal class HostedRouteOffer internal constructor(
     }
 }
 
-internal data class HostedManagedRoute(val destination: String, val via: String?)
-internal data class HostedSignedNetwork(
+data class HostedManagedRoute(val destination: String, val via: String?)
+data class HostedSignedNetwork(
     val network: ULong,
     val revision: ULong,
     val assigned: List<String>,
     val managed: List<HostedManagedRoute>,
 )
 
-internal data class HostedUnsupportedProfile(
+data class HostedUnsupportedProfile(
     val network: String,
     val global: Boolean,
     val defaultRoute: Boolean,
     val dns: Boolean,
 )
 
-internal sealed interface HostedManagement {
+sealed interface HostedManagement {
     class Ready internal constructor(val epoch: Long, internal val owner: Any) : HostedManagement
     data object Unsupported : HostedManagement
     data object Unavailable : HostedManagement
 }
 
-internal enum class HostedSubmit { Accepted, Full, Detached, Invalid }
-internal sealed interface HostedWrite {
+enum class HostedSubmit { Accepted, Full, Detached, Invalid }
+sealed interface HostedWrite {
     data class Written(val bytes: Int) : HostedWrite
     data object NoPacket : HostedWrite
     data object Detached : HostedWrite
     data object Dropped : HostedWrite
 }
-internal sealed interface HostedOpen {
+sealed interface HostedOpen {
     data class Ready(val session: RustTierHostedSession) : HostedOpen
     data object NotAvailable : HostedOpen
     data object VpnConsentRequired : HostedOpen
@@ -251,7 +251,7 @@ private class AndroidHostedProof(
  * its installation and call refresh before replacing the protected underlay.
  */
 @RequiresApi(33)
-internal class RustTierHostedSession private constructor(
+class RustTierHostedSession private constructor(
     private val id: Long,
     private val proof: AndroidHostedProof,
     private val identity: Any,
@@ -559,7 +559,7 @@ internal class RustTierHostedSession private constructor(
      * No rule, FD, listener or packet is installed by this view.
      */
     @WorkerThread
-    fun servicePortEvidence(
+    internal fun servicePortEvidence(
         offer: HostedRouteOffer, network: ULong, entrance: Inet4Address,
         local: Inet4Address, prefixLength: Int, installedTun: () -> HostedServiceTun?,
     ): HostedServicePortEvidence<ParcelFileDescriptor>? {
