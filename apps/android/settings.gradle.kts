@@ -29,4 +29,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "RustTierOneAndroid"
-include(":app", ":perapp", ":ui")
+include(":app", ":perapp", ":sdk", ":ui", ":sdk-ui")

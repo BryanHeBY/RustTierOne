@@ -1,0 +1,41 @@
+package org.rusttier.android.sdkui
+
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.rusttier.android.HostedBootAutoConnectStore
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class HostedStartOnBootHostAdapterTest {
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun requiresConfirmedTargetBeforeEnablingAndPersistsState() = runTest {
+        val dir = tempFolder.newFolder("boot-adapter")
+        val store = HostedBootAutoConnectStore.inStorage(dir)
+        val adapter = HostedStartOnBootHostAdapter(store, ioDispatcher = StandardTestDispatcher(testScheduler))
+
+        assertFalse(adapter.state.value.canEnable)
+        assertFalse(adapter.state.value.enabled)
+        assertTrue(adapter.setEnabled(true).isFailure)
+
+        val recorded = adapter.recordConfirmedTarget("aabbccddee001122", 7L, "digest-7").getOrThrow()
+        assertTrue(recorded.canEnable)
+        assertFalse(recorded.enabled)
+
+        assertTrue(adapter.setEnabled(true).isSuccess)
+        assertTrue(adapter.state.value.enabled)
+        assertEquals(true, store.load().enabled)
+
+        assertTrue(adapter.setEnabled(false).isSuccess)
+        assertFalse(adapter.state.value.enabled)
+        assertTrue(adapter.state.value.canEnable)
+    }
+}
