@@ -376,24 +376,22 @@ async fn port_forward_command(
 ) -> Result<(), Box<dyn Error>> {
     use args::PortForwardCommand;
     use rusttier_management_client::port_forwarding::{
-        PortForwardConfig, PortForwardProtocol, PortForwardRule, PortForwardStatus,
+        PortForwardEdit, PortForwardProtocol, PortForwardRule, PortForwardStatus,
     };
 
-    let current = client
-        .port_forwarding()
-        .await?
-        .ok_or("This daemon does not support RT-interface port forwarding; update the daemon")?;
     let status: PortForwardStatus = match command {
-        PortForwardCommand::Show => current,
+        PortForwardCommand::Show => client.port_forwarding().await?.ok_or(
+            "This daemon does not support RT-interface port forwarding; update the daemon",
+        )?,
         PortForwardCommand::Enable => {
-            let mut next = current.config;
-            next.enabled = true;
-            client.set_port_forwarding(&next).await?
+            client
+                .edit_port_forwarding(&PortForwardEdit::SetEnabled { enabled: true })
+                .await?
         }
         PortForwardCommand::Disable => {
-            let mut next = current.config;
-            next.enabled = false;
-            client.set_port_forwarding(&next).await?
+            client
+                .edit_port_forwarding(&PortForwardEdit::SetEnabled { enabled: false })
+                .await?
         }
         PortForwardCommand::Add {
             proto,
@@ -402,7 +400,6 @@ async fn port_forward_command(
             label,
             disabled,
         } => {
-            let mut next = current.config;
             let rule = PortForwardRule {
                 protocol: proto.into(),
                 listen_port,
@@ -413,44 +410,30 @@ async fn port_forward_command(
                 label,
             }
             .normalized()?;
-            next.rules.retain(|existing| {
-                !(existing.protocol == rule.protocol
-                    && existing.listen_port == rule.listen_port
-                    && existing.listen_end() == rule.listen_end())
-            });
-            next.rules.push(rule);
-            let next = next.normalized()?;
-            client.set_port_forwarding(&next).await?
+            client
+                .edit_port_forwarding(&PortForwardEdit::UpsertRule { rule })
+                .await?
         }
         PortForwardCommand::Remove {
             proto,
             listen: (listen_port, listen_port_end),
         } => {
-            let mut next = current.config;
-            let proto: PortForwardProtocol = proto.into();
-            let listen_end = listen_port_end.unwrap_or(listen_port);
-            let before = next.rules.len();
-            next.rules.retain(|existing| {
-                !(existing.protocol == proto
-                    && existing.listen_port == listen_port
-                    && existing.listen_end() == listen_end)
-            });
-            if next.rules.len() == before {
-                return Err("no matching forwarding rule found".into());
-            }
-            client.set_port_forwarding(&next).await?
-        }
-        PortForwardCommand::Sources { cidrs, clear } => {
-            let mut next = current.config;
-            next.allowed_sources = if clear { Vec::new() } else { cidrs };
-            let next = next.normalized()?;
-            client.set_port_forwarding(&next).await?
-        }
-        PortForwardCommand::Clear => {
             client
-                .set_port_forwarding(&PortForwardConfig::default())
+                .edit_port_forwarding(&PortForwardEdit::RemoveRule {
+                    protocol: proto.into(),
+                    listen_port,
+                    listen_port_end,
+                })
                 .await?
         }
+        PortForwardCommand::Sources { cidrs, clear } => {
+            client
+                .edit_port_forwarding(&PortForwardEdit::SetAllowedSources {
+                    allowed_sources: if clear { Vec::new() } else { cidrs },
+                })
+                .await?
+        }
+        PortForwardCommand::Clear => client.edit_port_forwarding(&PortForwardEdit::Clear).await?,
     };
 
     if json {

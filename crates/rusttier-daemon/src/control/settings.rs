@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusttier_management_client::capabilities::Capabilities;
@@ -15,7 +16,9 @@ use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 #[cfg(feature = "peer-speed-test")]
 use rusttier_management_client::peer_speed_test::SpeedTestResponderSetting;
 use rusttier_management_client::per_app_routing::PerAppRoutingConfig;
-use rusttier_management_client::port_forwarding::PortForwardConfig;
+use rusttier_management_client::port_forwarding::{
+    PortForwardConfig, PortForwardEdit, PortForwardEditError,
+};
 use serde_json::{Map, Value, json};
 
 use crate::config::LocalConfig;
@@ -48,7 +51,9 @@ pub(super) fn routes() -> Router<Control> {
         )
         .route(
             "/config/port-forwarding",
-            get(port_forwarding).put(update_port_forwarding),
+            get(port_forwarding)
+                .put(update_port_forwarding)
+                .patch(edit_port_forwarding),
         )
 }
 
@@ -116,11 +121,45 @@ async fn update_per_app_routing(
     }
 }
 
-async fn port_forwarding(State(control): State<Control>) -> Result {
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn port_forwarding_etag(config: &PortForwardConfig) -> String {
+    use sha2::{Digest, Sha256};
+
+    let canonical = config
+        .clone()
+        .normalized()
+        .unwrap_or_else(|_| config.clone());
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    format!("\"{}\"", hex::encode(digest))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn etag_matches(header_value: &str, current: &str) -> bool {
+    header_value
+        .split(',')
+        .map(str::trim)
+        .any(|candidate| candidate == "*" || candidate == current)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn port_forwarding_response(
+    status: &rusttier_management_client::port_forwarding::PortForwardStatus,
+) -> Response {
+    let mut response = Json(json!(status)).into_response();
+    if let Ok(value) = HeaderValue::from_str(&port_forwarding_etag(&status.config)) {
+        response.headers_mut().insert(header::ETAG, value);
+    }
+    response
+}
+
+async fn port_forwarding(
+    State(control): State<Control>,
+) -> std::result::Result<Response, super::ApiError> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(controller) = &control.port_forward {
         let status = controller.status().await;
-        return Ok(Json(json!(status)));
+        return Ok(port_forwarding_response(&status));
     }
     let _ = &control;
     Err(StatusCode::NOT_IMPLEMENTED.into())
@@ -128,8 +167,9 @@ async fn port_forwarding(State(control): State<Control>) -> Result {
 
 async fn update_port_forwarding(
     State(control): State<Control>,
+    headers: HeaderMap,
     Json(request): Json<PortForwardConfig>,
-) -> Result {
+) -> std::result::Result<Response, super::ApiError> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let normalized = request.normalized().map_err(|message| {
@@ -138,23 +178,101 @@ async fn update_port_forwarding(
         let Some(controller) = control.port_forward.clone() else {
             return Err(StatusCode::NOT_IMPLEMENTED.into());
         };
-        let persisted = serde_json::to_value(&normalized).map_err(config_error)?;
-        let _ = write_settings(control, move |config| {
-            settings_mut(config)?.insert("portForwarding".into(), persisted);
-            Ok(())
-        })
-        .await?;
-        match controller.apply(normalized).await {
-            Ok(status) => Ok(Json(json!(status))),
-            Err(message) => Err(super::ApiError::JsonStatus(
-                StatusCode::BAD_REQUEST,
-                json!({ "error": message }),
-            )),
-        }
+        let if_match = headers
+            .get(header::IF_MATCH)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        control
+            .mutations
+            .clone()
+            .run(Key::Settings, async move {
+                if let Some(expected) = if_match.as_deref() {
+                    let current = controller.status().await.config;
+                    let current_etag = port_forwarding_etag(&current);
+                    if !etag_matches(expected, &current_etag) {
+                        return Err(super::ApiError::JsonStatus(
+                            StatusCode::CONFLICT,
+                            json!({
+                                "error": "port forwarding configuration changed concurrently; reload and retry"
+                            }),
+                        ));
+                    }
+                }
+                let persisted = serde_json::to_value(&normalized).map_err(config_error)?;
+                let _ = persist_settings(control, move |config| {
+                    settings_mut(config)?.insert("portForwarding".into(), persisted);
+                    Ok(())
+                })
+                .await?;
+                match controller.apply(normalized).await {
+                    Ok(status) => Ok(port_forwarding_response(&status)),
+                    Err(message) => Err(super::ApiError::JsonStatus(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": message }),
+                    )),
+                }
+            })
+            .await?
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        let _ = (&control, request);
+        let _ = (&control, headers, request);
+        Err(StatusCode::NOT_IMPLEMENTED.into())
+    }
+}
+
+async fn edit_port_forwarding(
+    State(control): State<Control>,
+    Json(edit): Json<PortForwardEdit>,
+) -> std::result::Result<Response, super::ApiError> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let Some(controller) = control.port_forward.clone() else {
+            return Err(StatusCode::NOT_IMPLEMENTED.into());
+        };
+        control
+            .mutations
+            .clone()
+            .run(Key::Settings, async move {
+                let current_config = {
+                    let source = control.local_config.lock().await.clone();
+                    let parsed = LocalConfig::from_source(source).map_err(config_error)?;
+                    parsed.settings.port_forwarding().unwrap_or_default()
+                };
+                let normalized = match edit.apply_to(&current_config) {
+                    Ok(next) => next,
+                    Err(PortForwardEditError::NotFound(message)) => {
+                        return Err(super::ApiError::JsonStatus(
+                            StatusCode::NOT_FOUND,
+                            json!({ "error": message }),
+                        ));
+                    }
+                    Err(PortForwardEditError::Invalid(message)) => {
+                        return Err(super::ApiError::JsonStatus(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": message }),
+                        ));
+                    }
+                };
+                let persisted = serde_json::to_value(&normalized).map_err(config_error)?;
+                let _ = persist_settings(control, move |config| {
+                    settings_mut(config)?.insert("portForwarding".into(), persisted);
+                    Ok(())
+                })
+                .await?;
+                match controller.apply(normalized).await {
+                    Ok(status) => Ok(port_forwarding_response(&status)),
+                    Err(message) => Err(super::ApiError::JsonStatus(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": message }),
+                    )),
+                }
+            })
+            .await?
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (&control, edit);
         Err(StatusCode::NOT_IMPLEMENTED.into())
     }
 }

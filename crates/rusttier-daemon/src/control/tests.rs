@@ -910,3 +910,130 @@ async fn port_forwarding_endpoint_persists_validates_and_reports_status() {
     }
     runtime.shutdown().await.unwrap();
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn port_forwarding_patch_and_etag_prevent_lost_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirectoryStateStore::open(dir.path()).unwrap();
+    let runtime = NodeRuntime::start(store, Detached, NodeOptions::default())
+        .await
+        .unwrap();
+    let taps = TapStates::default();
+    let controller = crate::port_forward::PortForwardController::new(taps.clone());
+    let app = router(
+        runtime.handle(),
+        TOKEN,
+        taps,
+        NetworkPolicies::open(dir.path()).unwrap(),
+        TransportStatus::test_fixture(9993),
+        LocalManagement {
+            home_dir: dir.path().to_owned(),
+            config: Arc::default(),
+            bind_override: None,
+            sso: None,
+            mutations: Default::default(),
+            #[cfg(feature = "moon-endpoints")]
+            moon_probe: None,
+            policy_rules: None,
+            port_forward: Some(controller.clone()),
+        },
+    );
+    let path = "/config/port-forwarding";
+    let call_with_headers = |method: &'static str, body: &'static str, if_match: Option<String>| {
+        let app = app.clone();
+        async move {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("x-zt1-auth", TOKEN)
+                .header("content-type", "application/json");
+            if let Some(etag) = if_match {
+                builder = builder.header("if-match", etag);
+            }
+            let response = app
+                .oneshot(builder.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let etag = response
+                .headers()
+                .get("etag")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+            let json: Option<Value> = serde_json::from_slice(&bytes).ok();
+            (status, etag, json)
+        }
+    };
+
+    let (status, etag0, _) = call_with_headers("GET", "", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag0 = etag0.expect("GET returns ETag");
+
+    // UI adds rule A with matching If-Match.
+    let (status, etag1, saved_a) = call_with_headers(
+        "PUT",
+        r#"{"enabled":true,"rules":[{"protocol":"tcp","listenPort":31022,"targetAddress":"127.0.0.1","targetPort":30022,"label":"a"}]}"#,
+        Some(etag0.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let etag1 = etag1.expect("PUT returns updated ETag");
+    assert_ne!(etag1, etag0);
+    assert_eq!(saved_a.unwrap()["rules"].as_array().unwrap().len(), 1);
+
+    // CLI adds rule B via PATCH without overwriting rule A.
+    let (status, etag2, saved_ab) = call_with_headers(
+        "PATCH",
+        r#"{"op":"upsertRule","rule":{"protocol":"udp","listenPort":31222,"targetAddress":"127.0.0.1","targetPort":30222,"label":"b"}}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let etag2 = etag2.expect("PATCH returns updated ETag");
+    assert_ne!(etag2, etag1);
+    let saved_ab = saved_ab.unwrap();
+    assert_eq!(saved_ab["rules"].as_array().unwrap().len(), 2);
+
+    // Stale UI PUT with etag1 fails with 409 Conflict without dropping rule B.
+    let (status, _, conflict) = call_with_headers(
+        "PUT",
+        r#"{"enabled":true,"rules":[{"protocol":"tcp","listenPort":31022,"targetAddress":"127.0.0.1","targetPort":30022,"label":"stale"}]}"#,
+        Some(etag1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(conflict.unwrap().get("error").is_some());
+
+    // Missing RemoveRule returns 404; overlapping UpsertRule returns 400; neither mutates state.
+    let (status, _, _) = call_with_headers(
+        "PATCH",
+        r#"{"op":"removeRule","protocol":"tcp","listenPort":39999}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call_with_headers(
+        "PATCH",
+        r#"{"op":"upsertRule","rule":{"protocol":"both","listenPort":31022,"targetAddress":"127.0.0.1","targetPort":30023}}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Confirm both rules remain intact and ETag is unchanged.
+    let (status, etag_check, current) = call_with_headers("GET", "", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(etag_check.as_deref(), Some(etag2.as_str()));
+    assert_eq!(current.unwrap()["rules"].as_array().unwrap().len(), 2);
+
+    // Backward-compatible PUT without If-Match still succeeds.
+    let (status, _, replaced) =
+        call_with_headers("PUT", r#"{"enabled":false,"rules":[]}"#, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replaced.unwrap()["rules"].as_array().unwrap().len(), 0);
+
+    controller.remove().await;
+    runtime.shutdown().await.unwrap();
+}

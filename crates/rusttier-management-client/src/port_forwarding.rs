@@ -384,6 +384,112 @@ pub struct PortForwardStatus {
     pub active: PortForwardActive,
 }
 
+/// Error returned when applying a [`PortForwardEdit`] delta to a configuration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PortForwardEditError {
+    /// Target rule did not match any existing rule.
+    NotFound(String),
+    /// Resulting configuration failed validation or overlap checks.
+    Invalid(String),
+}
+
+impl std::fmt::Display for PortForwardEditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(message) | Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl Error for PortForwardEditError {}
+
+/// Incremental atomic edit for `PATCH /config/port-forwarding`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum PortForwardEdit {
+    /// Enable or disable all forwarding listeners.
+    SetEnabled {
+        /// Whether forwarding listeners should be active.
+        enabled: bool,
+    },
+    /// Insert or replace a rule matching the same protocol and listen range.
+    UpsertRule {
+        /// Rule to insert or replace.
+        rule: PortForwardRule,
+    },
+    /// Remove the rule matching the exact protocol and listen range.
+    RemoveRule {
+        /// Transport protocol of the rule to remove.
+        protocol: PortForwardProtocol,
+        /// Starting listen port of the rule to remove.
+        #[serde(rename = "listenPort")]
+        listen_port: u16,
+        /// Optional inclusive ending listen port of the rule to remove.
+        #[serde(default, rename = "listenPortEnd")]
+        listen_port_end: Option<u16>,
+    },
+    /// Replace the optional source CIDR allowlist.
+    SetAllowedSources {
+        /// New CIDR allowlist entries (empty allows any source on RustTier interfaces).
+        #[serde(default, rename = "allowedSources")]
+        allowed_sources: Vec<String>,
+    },
+    /// Reset port forwarding to disabled with no rules or source restrictions.
+    Clear,
+}
+
+impl PortForwardEdit {
+    /// Apply this delta onto `current` and return the validated normalized result.
+    pub fn apply_to(
+        &self,
+        current: &PortForwardConfig,
+    ) -> Result<PortForwardConfig, PortForwardEditError> {
+        let mut next = current.clone();
+        match self {
+            Self::SetEnabled { enabled } => {
+                next.enabled = *enabled;
+            }
+            Self::UpsertRule { rule } => {
+                let rule = rule
+                    .clone()
+                    .normalized()
+                    .map_err(PortForwardEditError::Invalid)?;
+                next.rules.retain(|existing| {
+                    !(existing.protocol == rule.protocol
+                        && existing.listen_port == rule.listen_port
+                        && existing.listen_end() == rule.listen_end())
+                });
+                next.rules.push(rule);
+            }
+            Self::RemoveRule {
+                protocol,
+                listen_port,
+                listen_port_end,
+            } => {
+                let listen_end = listen_port_end.unwrap_or(*listen_port);
+                let before = next.rules.len();
+                next.rules.retain(|existing| {
+                    !(existing.protocol == *protocol
+                        && existing.listen_port == *listen_port
+                        && existing.listen_end() == listen_end)
+                });
+                if next.rules.len() == before {
+                    return Err(PortForwardEditError::NotFound(
+                        "no matching forwarding rule found".into(),
+                    ));
+                }
+            }
+            Self::SetAllowedSources { allowed_sources } => {
+                next.allowed_sources = allowed_sources.clone();
+            }
+            Self::Clear => {
+                next = PortForwardConfig::default();
+            }
+        }
+        next.normalized().map_err(PortForwardEditError::Invalid)
+    }
+}
+
 impl ManagementClient {
     /// Read the daemon's current port-forwarding configuration and live listener status.
     ///
@@ -408,9 +514,34 @@ impl ManagementClient {
         &self,
         config: &PortForwardConfig,
     ) -> Result<PortForwardStatus, Box<dyn Error>> {
+        self.set_port_forwarding_if_match(config, None).await
+    }
+
+    /// Persist a full port-forwarding configuration, optionally guarded by an `If-Match` ETag.
+    pub async fn set_port_forwarding_if_match(
+        &self,
+        config: &PortForwardConfig,
+        if_match: Option<&str>,
+    ) -> Result<PortForwardStatus, Box<dyn Error>> {
         let body = Bytes::from(serde_json::to_vec(config)?);
+        let mut request = self.request(Method::PUT, "/config/port-forwarding", Some(body))?;
+        if let Some(etag) = if_match {
+            request
+                .headers_mut()
+                .insert(hyper::header::IF_MATCH, etag.parse()?);
+        }
+        let response = self.send(request).await?;
+        Ok(serde_json::from_slice(&success_body(response).await?)?)
+    }
+
+    /// Atomically apply one incremental port-forwarding change on the daemon.
+    pub async fn edit_port_forwarding(
+        &self,
+        edit: &PortForwardEdit,
+    ) -> Result<PortForwardStatus, Box<dyn Error>> {
+        let body = Bytes::from(serde_json::to_vec(edit)?);
         let response = self
-            .send(self.request(Method::PUT, "/config/port-forwarding", Some(body))?)
+            .send(self.request(Method::PATCH, "/config/port-forwarding", Some(body))?)
             .await?;
         Ok(serde_json::from_slice(&success_body(response).await?)?)
     }
@@ -477,6 +608,74 @@ mod tests {
         );
         let decoded: PortForwardStatus = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, status);
+    }
+
+    #[test]
+    fn port_forward_edit_round_trips_and_applies_deltas() {
+        let initial = PortForwardConfig::default();
+        let enabled = PortForwardEdit::SetEnabled { enabled: true }
+            .apply_to(&initial)
+            .unwrap();
+        assert!(enabled.enabled);
+
+        let ssh = PortForwardRule {
+            protocol: PortForwardProtocol::Tcp,
+            listen_port: 31022,
+            listen_port_end: None,
+            target_address: "127.0.0.1".parse().unwrap(),
+            target_port: 30022,
+            enabled: true,
+            label: "ssh".into(),
+        };
+        let with_ssh = PortForwardEdit::UpsertRule { rule: ssh.clone() }
+            .apply_to(&enabled)
+            .unwrap();
+        assert_eq!(with_ssh.rules, vec![ssh]);
+
+        let with_sources = PortForwardEdit::SetAllowedSources {
+            allowed_sources: vec!["10.244.4.9/24".into()],
+        }
+        .apply_to(&with_ssh)
+        .unwrap();
+        assert_eq!(with_sources.allowed_sources, vec!["10.244.4.0/24"]);
+
+        let missing = PortForwardEdit::RemoveRule {
+            protocol: PortForwardProtocol::Udp,
+            listen_port: 31022,
+            listen_port_end: None,
+        }
+        .apply_to(&with_sources)
+        .unwrap_err();
+        assert!(matches!(missing, PortForwardEditError::NotFound(_)));
+
+        let removed = PortForwardEdit::RemoveRule {
+            protocol: PortForwardProtocol::Tcp,
+            listen_port: 31022,
+            listen_port_end: None,
+        }
+        .apply_to(&with_sources)
+        .unwrap();
+        assert!(removed.rules.is_empty());
+
+        let cleared = PortForwardEdit::Clear.apply_to(&with_sources).unwrap();
+        assert_eq!(cleared, PortForwardConfig::default());
+
+        for edit in [
+            PortForwardEdit::SetEnabled { enabled: true },
+            PortForwardEdit::RemoveRule {
+                protocol: PortForwardProtocol::Both,
+                listen_port: 31022,
+                listen_port_end: Some(31023),
+            },
+            PortForwardEdit::SetAllowedSources {
+                allowed_sources: vec!["10.0.0.0/8".into()],
+            },
+            PortForwardEdit::Clear,
+        ] {
+            let encoded = serde_json::to_string(&edit).unwrap();
+            let decoded: PortForwardEdit = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, edit);
+        }
     }
 
     #[test]
