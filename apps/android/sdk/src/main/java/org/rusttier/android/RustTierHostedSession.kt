@@ -20,8 +20,8 @@ import java.net.Inet4Address
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Private, opt-in experiment. The app owns its existing Android VPN and its
- * real nonblocking packet writer. There is no method to borrow or consume a TUN
+ * Official hosted single-TUN SDK callbacks. The host owns its existing Android VPN
+ * and its real nonblocking packet writer. There is no method to borrow or consume a TUN
  * descriptor. Socket-protection hooks below own only their existing borrow.
  */
 interface HostedRuntimeCallbacks {
@@ -48,7 +48,6 @@ interface HostedRuntimeCallbacks {
 @Keep
 internal class HostedCallbackBridge(
     private val host: HostedRuntimeCallbacks,
-    private val fixtureDns: HostedDnsFixturePublisher? = null,
     private val moonRequests: HostedMoonRequests? = null,
     private val monotonicMs: () -> Long = SystemClock::elapsedRealtime,
 ) {
@@ -66,10 +65,6 @@ internal class HostedCallbackBridge(
     fun publishMoonProbe(encoded: String) = host.publishMoonProbe(encoded)
     fun publishPeerSpeed(encoded: String) = host.publishPeerSpeed(encoded)
     fun hostedChanged() = host.hostedChanged()
-
-    fun publishFixtureDns(challenge: String): String? = fixtureDns?.publish(challenge)
-    fun observeFixtureDns(challenge: String): String? = fixtureDns?.observe(challenge)
-    fun abortFixtureDns(challenge: String) { fixtureDns?.abort(challenge) }
 
     fun writeHostedPacket(packet: ByteArray): Int = HostedFinalWrite.guarded { host.writeHostedPacket(packet) }
 }
@@ -96,10 +91,6 @@ private object RustTierHostedNative {
         System.loadLibrary("RustTierOneJNI")
     }
     external fun create(owner: HostedCallbackBridge, responder: Boolean): Long
-    external fun createFixtureDns(owner: HostedCallbackBridge, responder: Boolean): Long
-    external fun acknowledgeFixtureDns(session: Long, route: Long): Boolean
-    external fun fixtureForwardTrace(session: Long): String?
-    external fun submitFixtureDns(session: Long, route: Long, clientPacket: ByteArray): Int
     external fun run(session: Long, directory: String): String?
     external fun replaceProfiles(session: Long, encoded: String): String?
     external fun routeProposal(session: Long): String?
@@ -270,7 +261,7 @@ private class AndroidHostedProof(
 }
 
 /**
- * Internal API only, and never selected by NativeVpn's standalone entry point.
+ * Official hosted single-TUN session API. The standalone NativeVpn entry point does not use this class.
  * The outer Android owner must withdraw the route before removing or changing
  * its installation and call refresh before replacing the protected underlay.
  */
@@ -279,7 +270,6 @@ class RustTierHostedSession private constructor(
     private val id: Long,
     private val proof: AndroidHostedProof,
     private val identity: Any,
-    private val fixtureDns: HostedDnsFixturePublisher?,
     private val moonRequests: HostedMoonRequests,
 ) : Closeable, HostedServiceForwardingSession {
     private val closed = AtomicBoolean(false)
@@ -296,45 +286,24 @@ class RustTierHostedSession private constructor(
             host: HostedRuntimeCallbacks,
             currentInstallation: () -> HostedAndroidInstallation?,
             respondToPeerSpeedTests: Boolean = false,
-        ): HostedOpen = openInner(context, host, currentInstallation, respondToPeerSpeedTests, false)
-
-        internal fun openFixtureDns(
-            context: Context,
-            host: HostedRuntimeCallbacks,
-            currentInstallation: () -> HostedAndroidInstallation?,
-        ): HostedOpen = openInner(context, host, currentInstallation, false, true)
-
-        private fun openInner(
-            context: Context,
-            host: HostedRuntimeCallbacks,
-            currentInstallation: () -> HostedAndroidInstallation?,
-            respondToPeerSpeedTests: Boolean,
-            fixtureOnly: Boolean,
         ): HostedOpen {
             HostedFinalWrite.requireOutside()
             if (Build.VERSION.SDK_INT < 33) return HostedOpen.NotAvailable
             val app = context.applicationContext
             if (VpnService.prepare(app) != null) return HostedOpen.VpnConsentRequired
-            if (fixtureOnly && !HostedDnsFixturePublisher.permitted(app)) return HostedOpen.NotAvailable
             val identity = Any()
             val proof = AndroidHostedProof(app, currentInstallation)
-            val fixtureDns = if (fixtureOnly) {
-                HostedDnsFixturePublisher(app, identity, currentInstallation, proof::observe)
-            } else null
             val moonRequests = HostedMoonRequests(identity)
             val id = try {
-                val bridge = HostedCallbackBridge(host, fixtureDns, moonRequests)
-                if (fixtureOnly) RustTierHostedNative.createFixtureDns(bridge, respondToPeerSpeedTests)
-                else RustTierHostedNative.create(bridge, respondToPeerSpeedTests)
+                val bridge = HostedCallbackBridge(host, moonRequests)
+                RustTierHostedNative.create(bridge, respondToPeerSpeedTests)
             } catch (_: LinkageError) {
-                fixtureDns?.close()
                 return HostedOpen.NotAvailable // Feature-off libraries do not export this JNI.
             }
             if (id <= 0) {
-                fixtureDns?.close()
                 return HostedOpen.NotAvailable
             }
-            return HostedOpen.Ready(RustTierHostedSession(id, proof, identity, fixtureDns, moonRequests))
+            return HostedOpen.Ready(RustTierHostedSession(id, proof, identity, moonRequests))
         }
     }
 
@@ -349,10 +318,8 @@ class RustTierHostedSession private constructor(
     fun replaceProfiles(encoded: String): List<HostedUnsupportedProfile>? {
         HostedFinalWrite.requireOutside()
         if (closed.get() || encoded.length > 65536) return null
-        val previousFixture = fixtureDns?.currentKey()
         val response = RustTierHostedNative.replaceProfiles(id, encoded) ?: return null
         moonRequests.retire(SystemClock.elapsedRealtime())
-        previousFixture?.let { fixtureDns?.retire(it) }
         return runCatching {
             val invalid = JSONObject(response).getJSONArray("unsupported")
             List(invalid.length()) { index ->
@@ -762,31 +729,6 @@ class RustTierHostedSession private constructor(
         }, evidence, authority, enabled) { HostedServiceForwardingJni(id, ::peerAddress) }
     }
 
-    /** No framework evidence is accepted from the caller; the native gate
-     * asks the independent SDK publisher tied to this sole session. */
-    internal fun acknowledgeFixtureDns(offer: HostedRouteOffer): Boolean {
-        HostedFinalWrite.requireOutside()
-        if (fixtureDns == null || !owns(offer)) return false
-        return RustTierHostedNative.acknowledgeFixtureDns(id, offer.key.token)
-    }
-
-    internal fun submitFixtureDns(offer: HostedRouteOffer, clientPacket: ByteArray): HostedSubmit {
-        HostedFinalWrite.requireOutside()
-        if (fixtureDns == null || !owns(offer)) return HostedSubmit.Detached
-        return when (RustTierHostedNative.submitFixtureDns(id, offer.key.token, clientPacket)) {
-            1 -> HostedSubmit.Accepted
-            0 -> HostedSubmit.Full
-            -1 -> HostedSubmit.Detached
-            else -> HostedSubmit.Invalid
-        }
-    }
-
-    internal fun fixtureForwardTrace(context: Context): String? {
-        HostedFinalWrite.requireOutside()
-        if (!HostedDnsFixturePublisher.permitted(context) || closed.get()) return null
-        return runCatching { RustTierHostedNative.fixtureForwardTrace(id) }.getOrNull()
-    }
-
     fun submit(offer: HostedRouteOffer, packet: ByteArray): HostedSubmit {
         HostedFinalWrite.requireOutside()
         if (!owns(offer)) return HostedSubmit.Detached
@@ -812,11 +754,9 @@ class RustTierHostedSession private constructor(
 
     fun refresh(): Boolean {
         HostedFinalWrite.requireOutside()
-        val previous = fixtureDns?.currentKey()
         val refreshed = !closed.get() && RustTierHostedNative.refresh(id)
         if (refreshed) {
             moonRequests.retire(SystemClock.elapsedRealtime())
-            previous?.let { fixtureDns?.retire(it) }
         }
         return refreshed
     }
@@ -826,7 +766,6 @@ class RustTierHostedSession private constructor(
         val revoked = owns(offer) && RustTierHostedNative.revoke(id, offer.key.token)
         if (revoked) {
             moonRequests.retire(SystemClock.elapsedRealtime())
-            fixtureDns?.retire(offer.key)
         }
         return revoked
     }
@@ -837,11 +776,7 @@ class RustTierHostedSession private constructor(
         forwardingHost?.close()
         if (closed.compareAndSet(false, true)) {
             moonRequests.close(SystemClock.elapsedRealtime())
-            try {
-                RustTierHostedNative.stop(id)
-            } finally {
-                fixtureDns?.close()
-            }
+            RustTierHostedNative.stop(id)
         }
     }
 
