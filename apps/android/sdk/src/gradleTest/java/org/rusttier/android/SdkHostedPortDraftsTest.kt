@@ -60,14 +60,35 @@ class SdkHostedPortDraftsTest {
     }
 
     @Test
-    fun runsPureJvmCheckEntryPoints() {
+    fun runsPortSourceSubnetsCheck() {
         val draftsDir = tempFolder.newFolder("check-drafts")
-        val prefsDir = tempFolder.newFolder("check-prefs")
-        val runtimeDir = tempFolder.newFolder("check-runtime")
         invokeMain("org.rusttier.android.PortSourceSubnetsCheckKt", arrayOf(draftsDir.absolutePath))
+    }
+
+    @Test
+    fun runsHostedPortLifecycleCheck() {
         invokeMain("org.rusttier.android.HostedPortLifecycleCheckKt")
+    }
+
+    @Test
+    fun runsHostedIcmpEchoRepliesCheck() {
+        invokeMain("org.rusttier.android.HostedIcmpEchoRepliesCheckKt")
+    }
+
+    @Test
+    fun runsHostedRelayRegressionCheck() {
         invokeMain("org.rusttier.android.HostedRelayRegressionCheckKt")
+    }
+
+    @Test
+    fun runsHostedPortPreferenceCheck() {
+        val prefsDir = tempFolder.newFolder("check-prefs")
         invokeMain("org.rusttier.android.HostedPortPreferenceCheckKt", arrayOf(prefsDir.absolutePath))
+    }
+
+    @Test
+    fun runsHostedPortPersistentRuntimeCheck() {
+        val runtimeDir = tempFolder.newFolder("check-runtime")
         invokeMain("org.rusttier.android.HostedPortPersistentRuntimeCheckKt", arrayOf(runtimeDir.absolutePath))
     }
 
