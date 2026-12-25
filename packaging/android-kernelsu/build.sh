@@ -25,12 +25,14 @@ python3 "$project/tests/android-elf.py" --executable "$binary"
 IFS=. read -r major minor patch <<< "$version"
 version_code=$(( major * 10000 + minor * 100 + patch ))
 stage="$scratch/module"
-mkdir -p "$stage/bin" "$stage/system/bin" "$stage/META-INF/com/google/android"
+mkdir -p "$stage/bin" "$stage/META-INF/com/google/android"
 
 sed -e "s/@VERSION@/$version/g" -e "s/@VERSION_CODE@/$version_code/g" \
     "$source_dir/module.prop.in" > "$stage/module.prop"
+: > "$stage/skip_mount"
+chmod 0644 "$stage/skip_mount"
 install -m 0755 "$binary" "$stage/bin/rusttier-one"
-install -m 0755 "$source_dir/rusttier-cli" "$stage/system/bin/rusttier-cli"
+install -m 0755 "$source_dir/rusttier-cli" "$stage/bin/rusttier-cli"
 for script in customize.sh common.sh service.sh action.sh uninstall.sh; do
     install -m 0755 "$source_dir/$script" "$stage/$script"
 done

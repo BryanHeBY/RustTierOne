@@ -2,6 +2,7 @@
 # Shared POSIX helpers for the RustTierOne KernelSU module.
 
 MODDIR=${MODDIR:-/data/adb/modules/rusttier-one}
+LIVE_MODDIR=${LIVE_MODDIR:-/data/adb/modules/rusttier-one}
 STATE_DIR=${STATE_DIR:-/data/local/rusttier-one}
 LEGACY_STATE_DIR=${LEGACY_STATE_DIR:-/data/adb/rusttier-one}
 CONF_FILE=${CONF_FILE:-$STATE_DIR/ksu.conf}
@@ -17,6 +18,27 @@ SOCKET_PATH=/dev/rusttier-one/rusttier.sock
 SELINUX_SOCK_CTX=${SELINUX_SOCK_CTX:-u:object_r:rusttier_sock_file:s0}
 ROUTE_TABLE=250
 ROUTE_RULE_PRIORITY=9500
+
+cleanup_legacy_system_wrapper() {
+    target_moddir=${1:-$MODDIR}
+    [ -n "$target_moddir" ] || return 0
+    [ -d "$target_moddir" ] && [ ! -L "$target_moddir" ] || return 0
+    legacy_sys="$target_moddir/system"
+    legacy_bin="$legacy_sys/bin"
+    legacy_cli="$legacy_bin/rusttier-cli"
+    if [ -L "$legacy_sys" ] || [ -L "$legacy_bin" ]; then
+        return 0
+    fi
+    if [ -f "$legacy_cli" ] || [ -L "$legacy_cli" ]; then
+        rm -f "$legacy_cli"
+    fi
+    if [ -d "$legacy_bin" ]; then
+        rmdir "$legacy_bin" 2>/dev/null || true
+    fi
+    if [ -d "$legacy_sys" ]; then
+        rmdir "$legacy_sys" 2>/dev/null || true
+    fi
+}
 
 migrate_legacy_state_dir() {
     if [ -L "$STATE_DIR" ] || [ -L "$LEGACY_STATE_DIR" ]; then

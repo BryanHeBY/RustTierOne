@@ -10,6 +10,12 @@ fi
 MODDIR="$MODPATH"
 . "$MODPATH/common.sh"
 
+cleanup_legacy_system_wrapper "$MODPATH"
+if [ "$LIVE_MODDIR" != "$MODPATH" ]; then
+    cleanup_legacy_system_wrapper "$LIVE_MODDIR"
+fi
+[ -f "$MODPATH/skip_mount" ] || : > "$MODPATH/skip_mount"
+
 had_legacy=0
 if [ -d "$LEGACY_STATE_DIR" ] && [ ! -L "$LEGACY_STATE_DIR" ] && [ ! -e "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ]; then
     had_legacy=1
@@ -39,8 +45,9 @@ EOF
 fi
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
+set_perm "$MODPATH/skip_mount" 0 0 0644
 set_perm "$MODPATH/bin/rusttier-one" 0 0 0755
-set_perm "$MODPATH/system/bin/rusttier-cli" 0 0 0755
+set_perm "$MODPATH/bin/rusttier-cli" 0 0 0755
 set_perm "$MODPATH/common.sh" 0 0 0755
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/action.sh" 0 0 0755

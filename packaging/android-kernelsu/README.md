@@ -4,16 +4,19 @@ Runs the Android Bionic (`aarch64-linux-android`) `rusttier-one` daemon under Ke
 separate `RustTierOne KSU` APK (`org.rusttier.android.ksu`) can control it over a
 peer-authenticated Unix domain socket with **zero root permissions**.
 
+The module ships `skip_mount` and does **not** contain a `system/` overlay, so it requires
+no metamodule, no `meta-overlayfs`, no bind mounts, and no global `PATH` edits.
+
 ## Packaging
 
 ```sh
 bash packaging/android-kernelsu/build.sh \
     0.1.0 \
-    target/linux-musl-tar/rusttier-one-v0.1.0-linux-aarch64-musl.tar.gz \
-    target/android-kernelsu
+    target/aarch64-linux-android/release/rusttier-one \
+    target/local-release
 ```
 
-Output: `target/android-kernelsu/rusttier-one-v0.1.0-android-arm64-kernelsu.zip`.
+Output: `target/local-release/rusttier-one-v0.1.0-android-arm64-kernelsu.zip`.
 
 ## Runtime layout
 
@@ -22,7 +25,28 @@ Output: `target/android-kernelsu/rusttier-one-v0.1.0-android-arm64-kernelsu.zip`
 - Socket directory: `/dev/rusttier-one` (`0750 root:<app_uid>`, SELinux `rusttier_sock_file`)
 - Socket path: `/dev/rusttier-one/rusttier.sock` (`0660 root:<app_uid>`, `SO_PEERCRED` allowlist)
 - Policy routing: custom table `250`, IPv4/IPv6 `ip rule` priority `9500`
-- CLI wrapper: `/system/bin/rusttier-cli`
+- CLI wrapper: `/data/adb/modules/rusttier-one/bin/rusttier-cli` (no `/system/bin` mount)
+
+## CLI usage
+
+Invoke the wrapper directly by absolute path:
+
+```sh
+/data/adb/modules/rusttier-one/bin/rusttier-cli info
+```
+
+Or add the module `bin/` directory to `PATH` inside your SSH/terminal session profile:
+
+```sh
+export PATH="/data/adb/modules/rusttier-one/bin:$PATH"
+rusttier-cli info
+```
+
+Set `RUSTTIER_STATE_DIR` to override the default `/data/local/rusttier-one` state directory:
+
+```sh
+RUSTTIER_STATE_DIR=/path/to/state /data/adb/modules/rusttier-one/bin/rusttier-cli info
+```
 
 ## After installing or reinstalling `RustTierOne KSU`
 
@@ -37,6 +61,7 @@ getenforce
 ls -ldZ /dev/rusttier-one /dev/rusttier-one/rusttier.sock
 ip rule show
 ip route show table 250
-rusttier-cli status
+/data/adb/modules/rusttier-one/bin/rusttier-cli info
+/data/adb/modules/rusttier-one/bin/rusttier-cli status
 dmesg | grep -i avc | grep -i rusttier || true
 ```

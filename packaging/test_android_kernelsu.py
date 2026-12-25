@@ -1,9 +1,15 @@
 """Verify deterministic KernelSU module packaging and shell helper behavior."""
 
 from pathlib import Path
+import json
+import os
+import signal
+import socket
 import stat
 import struct
 import subprocess
+import sys
+import time
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 from zipfile import ZipFile
@@ -286,6 +292,7 @@ class AndroidKernelSuPackagingTests(TestCase):
                 names = set(archive.namelist())
                 for required in (
                     "module.prop",
+                    "skip_mount",
                     "customize.sh",
                     "common.sh",
                     "service.sh",
@@ -293,17 +300,26 @@ class AndroidKernelSuPackagingTests(TestCase):
                     "uninstall.sh",
                     "sepolicy.rule",
                     "bin/rusttier-one",
-                    "system/bin/rusttier-cli",
+                    "bin/rusttier-cli",
                     "META-INF/com/google/android/update-binary",
                     "META-INF/com/google/android/updater-script",
                 ):
                     self.assertIn(required, names)
+                self.assertEqual(
+                    [name for name in names if name == "system" or name.startswith("system/")],
+                    [],
+                )
+                self.assertEqual(archive.read("skip_mount"), b"")
+                skip_mode = stat.S_IMODE(archive.getinfo("skip_mount").external_attr >> 16)
+                self.assertEqual(skip_mode, 0o644)
                 prop = archive.read("module.prop").decode("utf-8")
                 self.assertIn("id=rusttier-one\n", prop)
                 self.assertIn("version=v0.1.0\n", prop)
                 self.assertIn("versionCode=100\n", prop)
                 bin_mode = stat.S_IMODE(archive.getinfo("bin/rusttier-one").external_attr >> 16)
                 self.assertEqual(bin_mode, 0o755)
+                cli_mode = stat.S_IMODE(archive.getinfo("bin/rusttier-cli").external_attr >> 16)
+                self.assertEqual(cli_mode, 0o755)
                 self.assertEqual(archive.read("bin/rusttier-one"), elf)
                 sepolicy = archive.read("sepolicy.rule").decode("utf-8")
                 self.assertIn("mlstrustedobject", sepolicy)
@@ -330,9 +346,16 @@ class AndroidKernelSuPackagingTests(TestCase):
                     self.assertIn(f"allow {domain} {domain} rawip_socket {{", sepolicy)
                     self.assertIn(f"allow {domain} proc_net file {{", sepolicy)
                     self.assertIn(f"allow {domain} system_file file {{", sepolicy)
-                cli = archive.read("system/bin/rusttier-cli").decode("utf-8")
+                cli = archive.read("bin/rusttier-cli").decode("utf-8")
+                self.assertTrue(cli.startswith("#!/system/bin/sh\n"))
                 self.assertIn("/data/local/rusttier-one", cli)
                 self.assertNotIn("/data/adb/rusttier-one", cli)
+                for script_name in ("customize.sh", "common.sh", "service.sh", "action.sh"):
+                    script_text = archive.read(script_name).decode("utf-8")
+                    self.assertNotIn("mount --bind", script_text)
+                    self.assertNotIn("overlay", script_text.lower())
+                    self.assertNotIn("/etc/profile", script_text)
+                    self.assertNotIn("system/bin/rusttier-cli", script_text)
                 for line in sepolicy.splitlines():
                     stripped = line.strip()
                     if stripped.startswith("allow "):
@@ -357,6 +380,361 @@ class AndroidKernelSuPackagingTests(TestCase):
                 )
                 action = archive.read("action.sh").decode("utf-8")
                 self.assertIn("log_selinux_status", action)
+
+    def test_cli_wrapper_defaults_env_override_and_arg_passthrough(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            elf = make_arm64_bionic_elf()
+            bin_path = root / "rusttier-one"
+            bin_path.write_bytes(elf)
+            out_dir = root / "out"
+            subprocess.run(
+                ["bash", str(MODULE_DIR / "build.sh"), "0.1.0", str(bin_path), str(out_dir)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            mod_dir = root / "mod" / "bin"
+            mod_dir.mkdir(parents=True)
+            cli_path = mod_dir / "rusttier-cli"
+            with ZipFile(out_dir / "rusttier-one-v0.1.0-android-arm64-kernelsu.zip") as archive:
+                cli_path.write_bytes(archive.read("bin/rusttier-cli"))
+            cli_path.chmod(0o755)
+            stub_daemon = mod_dir / "rusttier-one"
+            stub_daemon.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "sys.stdout.buffer.write(b'\\0'.join(a.encode('utf-8') for a in sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            stub_daemon.chmod(0o755)
+
+            base_env = os.environ.copy()
+            base_env.pop("RUSTTIER_STATE_DIR", None)
+            default_res = subprocess.run(
+                ["sh", str(cli_path), "info", "--json", "", "arg with spaces", "--", "-x"],
+                env=base_env,
+                check=True,
+                capture_output=True,
+            )
+            self.assertEqual(
+                default_res.stdout.decode("utf-8").split("\0"),
+                ["-q", "-D", "/data/local/rusttier-one", "info", "--json", "", "arg with spaces", "--", "-x"],
+            )
+
+            override_env = base_env.copy()
+            override_env["RUSTTIER_STATE_DIR"] = str(root / "custom state dir")
+            override_res = subprocess.run(
+                ["sh", str(cli_path), "listnetworks"],
+                env=override_env,
+                check=True,
+                capture_output=True,
+            )
+            self.assertEqual(
+                override_res.stdout.decode("utf-8").split("\0"),
+                ["-q", "-D", str(root / "custom state dir"), "listnetworks"],
+            )
+
+            # PATH lookup resolves module-local bin/rusttier-cli with no /system mount.
+            path_env = base_env.copy()
+            path_env["PATH"] = f"{mod_dir}:{path_env.get('PATH', '')}"
+            resolved = subprocess.check_output(
+                ["sh", "-eu", "-c", "command -v rusttier-cli"],
+                env=path_env,
+                text=True,
+            ).strip()
+            self.assertEqual(resolved, str(cli_path))
+            path_res = subprocess.run(
+                ["sh", resolved, "status"],
+                env=path_env,
+                check=True,
+                capture_output=True,
+            )
+            self.assertEqual(
+                path_res.stdout.decode("utf-8").split("\0"),
+                ["-q", "-D", "/data/local/rusttier-one", "status"],
+            )
+
+    def test_zero_mount_daemon_startup_and_cli_via_abs_path_and_path(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            elf = make_arm64_bionic_elf()
+            bin_path = root / "rusttier-one-elf"
+            bin_path.write_bytes(elf)
+            out_dir = root / "out"
+            subprocess.run(
+                ["bash", str(MODULE_DIR / "build.sh"), "0.1.0", str(bin_path), str(out_dir)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+
+            mod_dir = root / "modules" / "rusttier-one"
+            mod_dir.mkdir(parents=True)
+            with ZipFile(out_dir / "rusttier-one-v0.1.0-android-arm64-kernelsu.zip") as archive:
+                for info in archive.infolist():
+                    dest = mod_dir / info.filename
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(archive.read(info.filename))
+                    dest.chmod(stat.S_IMODE(info.external_attr >> 16))
+            self.assertTrue((mod_dir / "skip_mount").is_file())
+            self.assertFalse((mod_dir / "system").exists())
+
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            sock_dir = root / "sockdir"
+            sock_path = sock_dir / "rusttier.sock"
+            conf_file = state_dir / "ksu.conf"
+            conf_file.write_text(
+                f"APP_PACKAGE=org.rusttier.android.ksu\n"
+                f"SOCKET_DIR={sock_dir}\n"
+                f"SOCKET_PATH={sock_path}\n"
+                f"ROUTE_TABLE=250\n"
+                f"ROUTE_RULE_PRIORITY=9500\n",
+                encoding="utf-8",
+            )
+            conf_file.chmod(0o600)
+            packages = root / "packages.list"
+            packages.write_text(
+                "org.rusttier.android.ksu 10345 0 /data/user/0/org.rusttier.android.ksu default\n",
+                encoding="utf-8",
+            )
+
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            (fake_bin / "getprop").write_text("#!/bin/sh\nprintf '1\\n'\n", encoding="utf-8")
+            (fake_bin / "getprop").chmod(0o755)
+            (fake_bin / "chown").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (fake_bin / "chown").chmod(0o755)
+
+            mock_bin = mod_dir / "bin" / "rusttier-one"
+            mock_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, signal, socket, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "if '-U' in args:\n"
+                "    state = Path(args[args.index('-D') + 1])\n"
+                "    sock_path = Path(args[args.index('--management-socket') + 1])\n"
+                "    ident = state / 'identity.public'\n"
+                "    if not ident.exists():\n"
+                "        ident.write_text('bdd01dbdee:0:pub\\n', encoding='utf-8')\n"
+                "    sock_path.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    if sock_path.exists():\n"
+                "        sock_path.unlink()\n"
+                "    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "    srv.bind(str(sock_path))\n"
+                "    srv.listen(8)\n"
+                "    srv.settimeout(0.2)\n"
+                "    running = True\n"
+                "    def _stop(_sig, _frame):\n"
+                "        global running\n"
+                "        running = False\n"
+                "    signal.signal(signal.SIGTERM, _stop)\n"
+                "    signal.signal(signal.SIGINT, _stop)\n"
+                "    payload = json.dumps({'address': 'bdd01dbdee', 'online': True, 'version': '0.1.0'}).encode()\n"
+                "    resp = b'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\nConnection: close\\r\\n\\r\\n' + payload\n"
+                "    try:\n"
+                "        while running:\n"
+                "            try:\n"
+                "                conn, _ = srv.accept()\n"
+                "            except socket.timeout:\n"
+                "                continue\n"
+                "            with conn:\n"
+                "                conn.recv(4096)\n"
+                "                conn.sendall(resp)\n"
+                "    finally:\n"
+                "        srv.close()\n"
+                "        if sock_path.exists():\n"
+                "            sock_path.unlink()\n"
+                "else:\n"
+                "    state = Path(args[args.index('-D') + 1])\n"
+                "    conf = dict(line.split('=', 1) for line in (state / 'ksu.conf').read_text().splitlines() if '=' in line)\n"
+                "    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:\n"
+                "        cli.connect(conf['SOCKET_PATH'])\n"
+                "        cli.sendall(b'GET /status HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n')\n"
+                "        data = b''\n"
+                "        while True:\n"
+                "            chunk = cli.recv(4096)\n"
+                "            if not chunk:\n"
+                "                break\n"
+                "            data += chunk\n"
+                "    body = json.loads(data.split(b'\\r\\n\\r\\n', 1)[1])\n"
+                "    status = 'ONLINE' if body['online'] else 'OFFLINE'\n"
+                "    print(f\"200 info {body['address']} {body['version']} {status}\")\n",
+                encoding="utf-8",
+            )
+            mock_bin.chmod(0o755)
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": f"{fake_bin}:{env.get('PATH', '')}",
+                    "MODDIR": str(mod_dir),
+                    "LIVE_MODDIR": str(mod_dir),
+                    "STATE_DIR": str(state_dir),
+                    "LEGACY_STATE_DIR": str(root / "legacy-absent"),
+                    "CONF_FILE": str(conf_file),
+                    "PACKAGES_LIST": str(packages),
+                    "RUSTTIER_STATE_DIR": str(state_dir),
+                }
+            )
+            supervisor = subprocess.Popen(
+                ["sh", str(mod_dir / "service.sh")],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if sock_path.exists() and (state_dir / "rusttier-one.pid").is_file():
+                        break
+                    if supervisor.poll() is not None:
+                        self.fail(f"service.sh exited early: {supervisor.stderr.read().decode()}")
+                    time.sleep(0.05)
+                log_text = (state_dir / "ksu-daemon.log").read_text() if (state_dir / "ksu-daemon.log").is_file() else ""
+                self.assertTrue(sock_path.exists(), f"management socket did not appear; log={log_text!r}")
+
+                cli_abs = str(mod_dir / "bin" / "rusttier-cli")
+                out_abs = subprocess.check_output(
+                    ["sh", cli_abs, "info"],
+                    env=env,
+                    text=True,
+                ).strip()
+                path_env = env.copy()
+                path_env["PATH"] = f"{mod_dir / 'bin'}:{env['PATH']}"
+                resolved = subprocess.check_output(
+                    ["sh", "-eu", "-c", "command -v rusttier-cli"],
+                    env=path_env,
+                    text=True,
+                ).strip()
+                self.assertEqual(resolved, cli_abs)
+                out_path = subprocess.check_output(
+                    ["sh", resolved, "info"],
+                    env=path_env,
+                    text=True,
+                ).strip()
+                self.assertEqual(out_abs, "200 info bdd01dbdee 0.1.0 ONLINE")
+                self.assertEqual(out_path, out_abs)
+            finally:
+                if supervisor.poll() is None:
+                    supervisor.send_signal(signal.SIGTERM)
+                    try:
+                        supervisor.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        supervisor.kill()
+                        supervisor.wait(timeout=5)
+                pid_file = state_dir / "rusttier-one.pid"
+                if pid_file.is_file():
+                    try:
+                        os.kill(int(pid_file.read_text().strip()), signal.SIGTERM)
+                    except (ValueError, ProcessLookupError):
+                        pass
+                if supervisor.stderr:
+                    supervisor.stderr.close()
+
+    def test_upgrade_from_legacy_module_preserves_state_and_cleans_only_rt_wrapper(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            elf = make_arm64_bionic_elf()
+            bin_path = root / "rusttier-one"
+            bin_path.write_bytes(elf)
+            out_dir = root / "out"
+            subprocess.run(
+                ["bash", str(MODULE_DIR / "build.sh"), "0.1.0", str(bin_path), str(out_dir)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+
+            modules_root = root / "modules"
+            live_mod = modules_root / "rusttier-one"
+            staged_mod = modules_root / "rusttier-one-staged"
+            other_mod_tool = modules_root / "other-mod" / "system" / "bin" / "other-tool"
+            other_mod_tool.parent.mkdir(parents=True)
+            other_mod_tool.write_text("#!/system/bin/sh\necho ok\n", encoding="utf-8")
+
+            # Seed legacy wrapper on live module.
+            legacy_wrapper = live_mod / "system" / "bin" / "rusttier-cli"
+            legacy_wrapper.parent.mkdir(parents=True)
+            legacy_wrapper.write_text("#!/bin/sh\necho old\n", encoding="utf-8")
+
+            # Seed populated state directory with identity, config, per-app, port forwarding, and network conf.
+            state_dir = root / "local" / "rusttier-one"
+            (state_dir / "networks.d").mkdir(parents=True)
+            expected_files = {
+                "identity.public": "bdd01dbdee:0:pub\n",
+                "identity.secret": "bdd01dbdee:0:sec\n",
+                "authtoken.secret": "tok-123\n",
+                "ksu.conf": (
+                    "APP_PACKAGE=org.rusttier.android.ksu\n"
+                    "SOCKET_DIR=/dev/rusttier-one\n"
+                    "SOCKET_PATH=/dev/rusttier-one/rusttier.sock\n"
+                    "ROUTE_TABLE=242\n"
+                    "ROUTE_RULE_PRIORITY=9100\n"
+                ),
+                "local.conf": json.dumps(
+                    {
+                        "settings": {
+                            "perAppRouting": {"mode": "allow", "packages": ["com.example.app"]},
+                            "portForwarding": {
+                                "enabled": True,
+                                "rules": [{"protocol": "tcp", "listenPort": 31022, "targetAddress": "127.0.0.1", "targetPort": 22}],
+                            },
+                        }
+                    }
+                )
+                + "\n",
+                "networks.d/8056c2e21c000001.conf": "allowManaged=1\n",
+            }
+            for rel, content in expected_files.items():
+                (state_dir / rel).write_text(content, encoding="utf-8")
+
+            with ZipFile(out_dir / "rusttier-one-v0.1.0-android-arm64-kernelsu.zip") as archive:
+                for info in archive.infolist():
+                    dest = staged_mod / info.filename
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(archive.read(info.filename))
+                    dest.chmod(stat.S_IMODE(info.external_attr >> 16))
+
+            def run_customize(modpath: Path, live_moddir: Path) -> None:
+                harness = (
+                    "ui_print() { :; }\n"
+                    "abort() { echo \"$*\" >&2; exit 1; }\n"
+                    "set_perm() { chmod \"$4\" \"$1\"; }\n"
+                    "set_perm_recursive() { :; }\n"
+                    "chown() { :; }\n"
+                    "ARCH=arm64\n"
+                    f'MODPATH="{modpath}"\n'
+                    f'LIVE_MODDIR="{live_moddir}"\n'
+                    f'STATE_DIR="{state_dir}"\n'
+                    f'LEGACY_STATE_DIR="{root / "legacy-absent"}"\n'
+                    f'CONF_FILE="{state_dir / "ksu.conf"}"\n'
+                    f'PACKAGES_LIST="{root / "missing-packages.list"}"\n'
+                    f'. "{modpath / "customize.sh"}"\n'
+                )
+                subprocess.run(["sh", "-eu", "-c", harness], check=True)
+
+            # Staged upgrade: cleans live module's legacy wrapper and empty system/ dir.
+            run_customize(staged_mod, live_mod)
+            self.assertFalse(legacy_wrapper.exists())
+            self.assertFalse((live_mod / "system").exists())
+            self.assertTrue((staged_mod / "skip_mount").is_file())
+            self.assertTrue((staged_mod / "bin" / "rusttier-cli").is_file())
+            self.assertEqual(other_mod_tool.read_text(encoding="utf-8"), "#!/system/bin/sh\necho ok\n")
+
+            # In-place upgrade when system/bin contains another non-RT file preserves that file.
+            foreign_file = staged_mod / "system" / "bin" / "custom-user-tool"
+            foreign_file.parent.mkdir(parents=True)
+            foreign_file.write_text("#!/system/bin/sh\necho keep\n", encoding="utf-8")
+            staged_legacy = staged_mod / "system" / "bin" / "rusttier-cli"
+            staged_legacy.write_text("#!/bin/sh\necho stale\n", encoding="utf-8")
+            run_customize(staged_mod, staged_mod)
+            self.assertFalse(staged_legacy.exists())
+            self.assertTrue(foreign_file.is_file())
+            self.assertEqual(foreign_file.read_text(encoding="utf-8"), "#!/system/bin/sh\necho keep\n")
+
+            # All node identity, config, per-app, port forwarding, and network files remain byte-for-byte intact.
+            for rel, content in expected_files.items():
+                self.assertEqual((state_dir / rel).read_text(encoding="utf-8"), content)
 
     def test_build_script_rejects_non_bionic_or_misaligned_binaries(self):
         cases = (

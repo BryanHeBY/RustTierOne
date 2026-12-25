@@ -9,6 +9,7 @@ while [ "$(getprop sys.boot_completed)" != "1" ]; do
 done
 
 migrate_legacy_state_dir || true
+cleanup_legacy_system_wrapper "$MODDIR"
 load_config
 mkdir -p "$STATE_DIR"
 chown 0:0 "$STATE_DIR"

@@ -1,2 +1,10 @@
-#!/bin/sh
-exec /data/adb/modules/rusttier-one/bin/rusttier-one -q -D "${RUSTTIER_STATE_DIR:-/data/local/rusttier-one}" "$@"
+#!/system/bin/sh
+case "$0" in
+    */*) BIN_DIR=${0%/*} ;;
+    *) BIN_DIR=/data/adb/modules/rusttier-one/bin ;;
+esac
+DAEMON_BIN="$BIN_DIR/rusttier-one"
+if [ ! -x "$DAEMON_BIN" ]; then
+    DAEMON_BIN=/data/adb/modules/rusttier-one/bin/rusttier-one
+fi
+exec "$DAEMON_BIN" -q -D "${RUSTTIER_STATE_DIR:-/data/local/rusttier-one}" "$@"
