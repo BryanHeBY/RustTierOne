@@ -61,4 +61,49 @@ class HostedStartOnBootHostAdapterTest {
         val recorded = adapter.recordConfirmedTarget("aabbccddee001122", 7L, "digest-7").getOrThrow()
         assertEquals("BOOT:aabbccddee001122:7", recorded.subtitle)
     }
+
+    @Test
+    fun invokesSystemStateCallbackAndRollsBackStoreOnFailure() = runTest {
+        val dir = tempFolder.newFolder("boot-adapter-system")
+        val store = HostedBootAutoConnectStore.inStorage(dir)
+        val applied = mutableListOf<Boolean>()
+        var failWith: RuntimeException? = null
+        val adapter = HostedStartOnBootHostAdapter(
+            store = store,
+            ioDispatcher = StandardTestDispatcher(testScheduler),
+            onApplySystemState = { enabled ->
+                applied += enabled
+                failWith?.let { throw it }
+            },
+        )
+        adapter.recordConfirmedTarget("aabbccddee001122", 7L, "digest-7").getOrThrow()
+
+        failWith = IllegalStateException("receiver_enable_failed")
+        val enableFailure = adapter.setEnabled(true)
+        assertTrue(enableFailure.isFailure)
+        assertFalse(store.load().enabled)
+        assertFalse(adapter.state.value.enabled)
+        assertEquals("receiver_enable_failed", adapter.state.value.lastError)
+        assertEquals(listOf(true), applied)
+
+        failWith = null
+        assertTrue(adapter.setEnabled(true).isSuccess)
+        assertTrue(store.load().enabled)
+        assertTrue(adapter.state.value.enabled)
+        assertEquals(listOf(true, true), applied)
+
+        failWith = IllegalStateException("receiver_disable_failed")
+        val disableFailure = adapter.setEnabled(false)
+        assertTrue(disableFailure.isFailure)
+        assertTrue(store.load().enabled)
+        assertTrue(adapter.state.value.enabled)
+        assertEquals("receiver_disable_failed", adapter.state.value.lastError)
+        assertEquals(listOf(true, true, false), applied)
+
+        failWith = null
+        assertTrue(adapter.setEnabled(false).isSuccess)
+        assertFalse(store.load().enabled)
+        assertFalse(adapter.state.value.enabled)
+        assertEquals(listOf(true, true, false, false), applied)
+    }
 }
