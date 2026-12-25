@@ -1,6 +1,7 @@
 // Adapter bridging HostedBootAutoConnectStore into :ui's RustTierStartOnBootHost.
 package org.rusttier.android.sdkui
 
+import android.content.Context
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,10 +16,23 @@ class HostedStartOnBootHostAdapter(
     private val store: HostedBootAutoConnectStore,
     private val supported: Boolean = true,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val subtitleFormatter: (HostedBootAutoConnectStore.Target?) -> String? = { target ->
-        target?.let { "Restores ${it.networkId} (rev ${it.confirmedRouteRevision}) after reboot." }
-    },
+    private val subtitleFormatter: ((HostedBootAutoConnectStore.Target?) -> String?)? = null,
+    private val strings: HostedUiStrings = HostedUiStrings.English,
 ) : RustTierStartOnBootHost {
+    constructor(
+        context: Context,
+        store: HostedBootAutoConnectStore,
+        supported: Boolean = true,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        subtitleFormatter: ((HostedBootAutoConnectStore.Target?) -> String?)? = null,
+    ) : this(
+        store = store,
+        supported = supported,
+        ioDispatcher = ioDispatcher,
+        subtitleFormatter = subtitleFormatter,
+        strings = HostedUiStrings.from(context),
+    )
+
     private val stateFlow = MutableStateFlow(toUiState(store.load()))
     override val state: StateFlow<StartOnBootState> = stateFlow.asStateFlow()
 
@@ -35,9 +49,9 @@ class HostedStartOnBootHostAdapter(
             val current = store.load()
             when (val result = store.recordConfirmedTarget(current, networkId, routeRevision, routeDigest)) {
                 is HostedBootAutoConnectStore.WriteResult.Saved -> toUiState(result.snapshot)
-                is HostedBootAutoConnectStore.WriteResult.Changed -> error("Start-on-boot preference changed concurrently.")
-                HostedBootAutoConnectStore.WriteResult.InvalidTarget -> error("Invalid confirmed network route metadata.")
-                is HostedBootAutoConnectStore.WriteResult.Failed -> error(describeIssue(result.issue))
+                is HostedBootAutoConnectStore.WriteResult.Changed -> error(strings.startOnBootChanged)
+                HostedBootAutoConnectStore.WriteResult.InvalidTarget -> error(strings.startOnBootInvalidTarget)
+                is HostedBootAutoConnectStore.WriteResult.Failed -> error(strings.startOnBootIssue(result.issue))
             }.also { stateFlow.value = it }
         }
     }
@@ -48,10 +62,9 @@ class HostedStartOnBootHostAdapter(
             val current = store.load()
             when (val write = store.setEnabled(current, enabled)) {
                 is HostedBootAutoConnectStore.WriteResult.Saved -> toUiState(write.snapshot)
-                is HostedBootAutoConnectStore.WriteResult.Changed -> error("Start-on-boot preference changed concurrently.")
-                HostedBootAutoConnectStore.WriteResult.InvalidTarget ->
-                    error("Connect and confirm a network route once before enabling start on boot.")
-                is HostedBootAutoConnectStore.WriteResult.Failed -> error(describeIssue(write.issue))
+                is HostedBootAutoConnectStore.WriteResult.Changed -> error(strings.startOnBootChanged)
+                HostedBootAutoConnectStore.WriteResult.InvalidTarget -> error(strings.startOnBootTargetRequired)
+                is HostedBootAutoConnectStore.WriteResult.Failed -> error(strings.startOnBootIssue(write.issue))
             }
         }
         result.onSuccess { updated ->
@@ -67,14 +80,11 @@ class HostedStartOnBootHostAdapter(
             enabled = snapshot.enabled,
             supported = supported && snapshot.issue == null,
             canEnable = snapshot.target != null && snapshot.issue == null,
-            subtitle = if (snapshot.target != null) subtitleFormatter(snapshot.target) else null,
+            subtitle = snapshot.target?.let { target ->
+                subtitleFormatter?.invoke(target)
+                    ?: strings.startOnBootSubtitle(target.networkId, target.confirmedRouteRevision)
+            },
             busy = false,
-            lastError = snapshot.issue?.let(::describeIssue),
+            lastError = snapshot.issue?.let(strings::startOnBootIssue),
         )
-
-    private fun describeIssue(issue: HostedBootAutoConnectStore.Issue): String = when (issue) {
-        HostedBootAutoConnectStore.Issue.Corrupt -> "Start-on-boot preference is corrupt."
-        HostedBootAutoConnectStore.Issue.Unavailable -> "Start-on-boot preference is unavailable."
-        HostedBootAutoConnectStore.Issue.RevisionExhausted -> "Start-on-boot preference revision exhausted."
-    }
 }

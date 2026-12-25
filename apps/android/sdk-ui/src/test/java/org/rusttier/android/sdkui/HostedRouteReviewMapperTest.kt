@@ -39,4 +39,24 @@ class HostedRouteReviewMapperTest {
         assertFalse(conflictReview.canConfirm)
         assertTrue(conflictReview.conflicts.isNotEmpty())
     }
+
+    @Test
+    fun usesCustomLocalizedConflictReasons() {
+        val conflict = RustTierAndroidRoutePlanner.plan(
+            assignedAddresses = listOf("192.168.1.5/24"),
+            admittedRoutes = listOf("192.168.1.0/24"),
+            physicalPreferredRoutes = listOf("192.168.1.0/24"),
+            physicalAddresses = listOf("192.168.1.5/24"),
+        )
+        val customStrings = object : HostedUiStrings by HostedUiStrings.English {
+            override fun routeConflictReason(reason: RustTierAndroidRoutePlanner.ConflictReason): String =
+                "CONFLICT:${reason.name}"
+        }
+        val review = HostedRouteReviewMapper.fromPlan(
+            networkId = "aabbccddee001122",
+            result = conflict,
+            strings = customStrings,
+        )
+        assertTrue(review.conflicts.single().endsWith("CONFLICT:DuplicatePhysicalAddress"))
+    }
 }

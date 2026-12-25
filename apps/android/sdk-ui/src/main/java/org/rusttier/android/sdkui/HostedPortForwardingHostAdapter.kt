@@ -1,6 +1,7 @@
 // Adapter bridging :sdk hosted port-forwarding stores/control into :ui's RustTierPortForwardingHost.
 package org.rusttier.android.sdkui
 
+import android.content.Context
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -144,6 +145,7 @@ object HostedPortForwardingMapper {
         preference: HostedPortPreferenceStore.Snapshot,
         runtime: HostedPortForwardingRuntimeSnapshot,
         draftError: String? = null,
+        strings: HostedUiStrings = HostedUiStrings.English,
     ): PortForwardSummary {
         val desired = preference.desired
         val enabled = desired != null
@@ -153,7 +155,7 @@ object HostedPortForwardingMapper {
             ?.map(String::trim)
             ?.filter(String::isNotEmpty)
             .orEmpty()
-        val entrance = desired?.entrance ?: runtime.availableEntrances.singleOrNull()
+        val entrance = desired?.entrance
         val readbackState = runtime.readback.state
         val generationMismatch = desired != null && drafts != null &&
             (desired.configurationGeneration != drafts.generation ||
@@ -184,16 +186,10 @@ object HostedPortForwardingMapper {
         } else {
             0
         }
-        val statusDetail = when (phase) {
-            PortForwardPhase.NeedsReapply -> "Saved rules or sources differ from the active session. Reapply to update listeners."
-            PortForwardPhase.Waiting -> "Waiting for an active hosted network connection."
-            PortForwardPhase.Stopping -> "Withdrawing active listeners."
-            PortForwardPhase.Applying -> "Confirming tunnel scope and opening listeners."
-            else -> null
-        }
+        val statusDetail = strings.portForwardPhaseDetail(phase)
         val lastError = draftError
-            ?: preference.issue?.let { describePreferenceIssue(it) }
-            ?: runtime.readback.issue?.let(::describeIssue)
+            ?: preference.issue?.let { describeIssue(preferenceIssueCode(it), strings) }
+            ?: runtime.readback.issue?.let { describeIssue(it, strings) }
             ?: runtime.lastError
         return PortForwardSummary(
             config = PortForwardConfig(
@@ -217,32 +213,13 @@ object HostedPortForwardingMapper {
         )
     }
 
-    fun describeIssue(code: String): String = when (code) {
-        "stale_owner" -> "Connect a hosted network before enabling port forwarding."
-        "configuration_changed" -> "Rules changed while applying. Review and reapply."
-        "configuration_unreadable" -> "Could not read saved port-forwarding rules."
-        "invalid_rules" -> "Check that enabled rules are valid and within limits."
-        "enter_target_address" -> "Every forwarding rule requires a target IP address."
-        "mapping_targets_own_entry" -> "A forwarding rule cannot target its own entrance port."
-        "select_signed_address" -> "Select which signed IPv4 entrance address to listen on."
-        "source_subnets_unavailable" -> "Source subnet filtering is unavailable in this build."
-        "binding_unconfirmed" -> "Could not verify the active tunnel scope for listeners."
-        "local_entry_unavailable" -> "Could not open local entrance listeners on the tunnel."
-        "debug_safety_denied" -> "Debug ports are blocked by runtime safety policy."
-        "preference_corrupt" -> "Saved forwarding preference is corrupt."
-        "preference_unavailable" -> "Saved forwarding preference is unavailable."
-        "preference_revision_exhausted" -> "Forwarding preference revision counter is exhausted."
-        "preference_changed" -> "Forwarding preference changed concurrently. Retry."
-        "superseded" -> "Superseded by a newer port-forwarding action."
-        "request_pending" -> "A previous forwarding transition is still settling."
-        "invalid_selection" -> "Selected configuration or entrance address is invalid."
-        else -> code
-    }
+    fun describeIssue(code: String, strings: HostedUiStrings = HostedUiStrings.English): String =
+        strings.portForwardIssue(code)
 
-    private fun describePreferenceIssue(issue: HostedPortPreferenceStore.Issue): String = when (issue) {
-        HostedPortPreferenceStore.Issue.Corrupt -> describeIssue("preference_corrupt")
-        HostedPortPreferenceStore.Issue.Unavailable -> describeIssue("preference_unavailable")
-        HostedPortPreferenceStore.Issue.RevisionExhausted -> describeIssue("preference_revision_exhausted")
+    internal fun preferenceIssueCode(issue: HostedPortPreferenceStore.Issue): String = when (issue) {
+        HostedPortPreferenceStore.Issue.Corrupt -> "preference_corrupt"
+        HostedPortPreferenceStore.Issue.Unavailable -> "preference_unavailable"
+        HostedPortPreferenceStore.Issue.RevisionExhausted -> "preference_revision_exhausted"
     }
 }
 
@@ -252,7 +229,23 @@ class HostedPortForwardingHostAdapter(
     private val bridge: HostedPortForwardingRuntimeBridge,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+    private val strings: HostedUiStrings = HostedUiStrings.English,
 ) : RustTierPortForwardingHost {
+    constructor(
+        context: Context,
+        draftStore: RustTierPortDraftStore,
+        preferenceStore: HostedPortPreferenceStore,
+        bridge: HostedPortForwardingRuntimeBridge,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+    ) : this(
+        draftStore = draftStore,
+        preferenceStore = preferenceStore,
+        bridge = bridge,
+        ioDispatcher = ioDispatcher,
+        scope = scope,
+        strings = HostedUiStrings.from(context),
+    )
     private val summaryState = MutableStateFlow(readSummary(bridge.runtimeState.value))
     override val summaryFlow: StateFlow<PortForwardSummary> = summaryState.asStateFlow()
 
@@ -276,7 +269,7 @@ class HostedPortForwardingHostAdapter(
                 val currentPreference = preferenceStore.load()
                 val targetDrafts = config.rules.map { rule ->
                     HostedPortForwardingMapper.toDraft(rule)
-                        ?: error("Invalid port-forwarding rule: ${rule.listenDisplay()} -> ${rule.targetDisplay()}")
+                        ?: error(strings.portForwardInvalidRule(rule.listenDisplay(), rule.targetDisplay()))
                 }
                 val targetSources = config.allowedSources.joinToString(", ")
                 val draftsChanged = targetDrafts != currentDrafts.rules ||
@@ -284,9 +277,9 @@ class HostedPortForwardingHostAdapter(
                 val updatedDrafts = if (draftsChanged) {
                     when (val saved = draftStore.save(currentDrafts, targetDrafts, targetSources)) {
                         is PortDraftSaveResult.Saved -> saved.snapshot
-                        PortDraftSaveResult.Invalid -> error("Rules or source CIDRs are invalid.")
-                        PortDraftSaveResult.Conflict -> error("Forwarding rules overlap on the same protocol.")
-                        PortDraftSaveResult.Changed -> error("Saved rules changed concurrently. Retry.")
+                        PortDraftSaveResult.Invalid -> error(strings.portForwardInvalidDrafts)
+                        PortDraftSaveResult.Conflict -> error(strings.portForwardConflictDrafts)
+                        PortDraftSaveResult.Changed -> error(strings.portForwardChangedDrafts)
                     }
                 } else {
                     currentDrafts
@@ -297,23 +290,52 @@ class HostedPortForwardingHostAdapter(
                 if (!config.enabled) {
                     if (wasEnabled || runtime.readback.state in activeReadbackStates) {
                         val issue = bridge.disablePersistent(currentPreference.revision)
-                        if (issue != null) error(HostedPortForwardingMapper.describeIssue(issue))
+                        if (issue != null) error(strings.portForwardIssue(issue))
                     }
                 } else {
                     if (updatedDrafts.rules.none(PortMappingDraft::enabled)) {
-                        error("Add at least one enabled rule before enabling port forwarding.")
+                        error(strings.portForwardNoEnabledRules)
                     }
-                    val entrance = config.entranceAddress
-                        ?: currentPreference.desired?.entrance
-                        ?: runtime.availableEntrances.singleOrNull()
+                    val entrance = if (!wasEnabled) {
+                        config.entranceAddress ?: runtime.availableEntrances.singleOrNull()
+                    } else {
+                        config.entranceAddress
+                    }
                     val needEnable = !wasEnabled || currentPreference.desired?.entrance != entrance
                     if (needEnable) {
-                        val issue = bridge.enablePersistent(
-                            configurationGeneration = updatedDrafts.generation,
-                            entrance = entrance,
-                            expectedPreferenceRevision = currentPreference.revision,
-                        )
-                        if (issue != null) error(HostedPortForwardingMapper.describeIssue(issue))
+                        val savedDesired = currentPreference.desired
+                        val canClearOffline = wasEnabled &&
+                            savedDesired != null &&
+                            entrance == null &&
+                            runtime.activeNetworkId == null &&
+                            runtime.readback.state !in activeReadbackStates
+                        if (canClearOffline) {
+                            when (val write = preferenceStore.enable(
+                                expected = currentPreference,
+                                network = savedDesired.network,
+                                configurationGeneration = savedDesired.configurationGeneration,
+                                entrance = null,
+                            )) {
+                                is HostedPortPreferenceStore.WriteResult.Saved -> Unit
+                                is HostedPortPreferenceStore.WriteResult.Changed ->
+                                    error(strings.portForwardIssue("preference_changed"))
+                                HostedPortPreferenceStore.WriteResult.InvalidSelection ->
+                                    error(strings.portForwardIssue("invalid_selection"))
+                                is HostedPortPreferenceStore.WriteResult.Failed ->
+                                    error(
+                                        strings.portForwardIssue(
+                                            HostedPortForwardingMapper.preferenceIssueCode(write.issue),
+                                        ),
+                                    )
+                            }
+                        } else {
+                            val issue = bridge.enablePersistent(
+                                configurationGeneration = updatedDrafts.generation,
+                                entrance = entrance,
+                                expectedPreferenceRevision = currentPreference.revision,
+                            )
+                            if (issue != null) error(strings.portForwardIssue(issue))
+                        }
                     }
                 }
                 readSummary(bridge.runtimeState.value).also { summaryState.value = it }
@@ -325,7 +347,7 @@ class HostedPortForwardingHostAdapter(
             val drafts = draftStore.load()
             val preference = preferenceStore.load()
             if (drafts.rules.none(PortMappingDraft::enabled)) {
-                error("Add at least one enabled rule before enabling port forwarding.")
+                error(strings.portForwardNoEnabledRules)
             }
             val runtime = bridge.runtimeState.value
             val entrance = preference.desired?.entrance ?: runtime.availableEntrances.singleOrNull()
@@ -334,7 +356,7 @@ class HostedPortForwardingHostAdapter(
                 entrance = entrance,
                 expectedPreferenceRevision = preference.revision,
             )
-            if (issue != null) error(HostedPortForwardingMapper.describeIssue(issue))
+            if (issue != null) error(strings.portForwardIssue(issue))
             readSummary(bridge.runtimeState.value).also { summaryState.value = it }
         }
     }
@@ -342,11 +364,11 @@ class HostedPortForwardingHostAdapter(
     private fun readSummary(runtime: HostedPortForwardingRuntimeSnapshot): PortForwardSummary {
         var draftError: String? = null
         val drafts = runCatching { draftStore.load() }.getOrElse { error ->
-            draftError = error.message ?: "Could not read saved port-forwarding rules."
+            draftError = error.message ?: strings.portForwardIssue("configuration_unreadable")
             null
         }
         val preference = preferenceStore.load()
-        return HostedPortForwardingMapper.buildSummary(drafts, preference, runtime, draftError)
+        return HostedPortForwardingMapper.buildSummary(drafts, preference, runtime, draftError, strings)
     }
 
     private companion object {

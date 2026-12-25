@@ -38,4 +38,27 @@ class HostedStartOnBootHostAdapterTest {
         assertFalse(adapter.state.value.enabled)
         assertTrue(adapter.state.value.canEnable)
     }
+
+    @Test
+    fun usesCustomLocalizedStringsForSubtitleAndErrors() = runTest {
+        val dir = tempFolder.newFolder("boot-adapter-i18n")
+        val store = HostedBootAutoConnectStore.inStorage(dir)
+        val customStrings = object : HostedUiStrings by HostedUiStrings.English {
+            override fun startOnBootSubtitle(networkId: String, routeRevision: Long): String =
+                "BOOT:$networkId:$routeRevision"
+            override val startOnBootTargetRequired: String = "TARGET_REQUIRED_LOCALIZED"
+        }
+        val adapter = HostedStartOnBootHostAdapter(
+            store = store,
+            ioDispatcher = StandardTestDispatcher(testScheduler),
+            strings = customStrings,
+        )
+
+        val failure = adapter.setEnabled(true)
+        assertEquals("TARGET_REQUIRED_LOCALIZED", failure.exceptionOrNull()?.message)
+        assertEquals("TARGET_REQUIRED_LOCALIZED", adapter.state.value.lastError)
+
+        val recorded = adapter.recordConfirmedTarget("aabbccddee001122", 7L, "digest-7").getOrThrow()
+        assertEquals("BOOT:aabbccddee001122:7", recorded.subtitle)
+    }
 }
