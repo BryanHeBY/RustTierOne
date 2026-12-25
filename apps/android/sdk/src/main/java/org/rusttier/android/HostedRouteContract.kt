@@ -165,7 +165,7 @@ data class HostedRoutePlan private constructor(
             RustTierAndroidRoutePlanner.Preference.LongestPrefixPreferLocalOnTie,
     ): HostedRoutePlan? {
         if (lan.isEmpty) return this
-        val physicalRoutes = lan.routes.map(HostedPrefix::network).filter { it.length > 0 }
+        val physicalRoutes = lan.routes.map(HostedPrefix::network).filter { it.length > 0 }.toSet()
         val planned = RustTierAndroidRoutePlanner.plan(
             assignedAddresses = addresses.map(HostedPrefix::cidr),
             admittedRoutes = routes.map(HostedPrefix::cidr),
@@ -176,23 +176,14 @@ data class HostedRoutePlan private constructor(
         val plannedRoutes = planned.vpnRoutes.mapNotNull { prefix ->
             HostedPrefix.fromAddress(prefix.address.address, prefix.length)?.network()
         }.toSet()
-        val connectedNetworks = addresses.map(HostedPrefix::network)
-        val exclusions = if (!planned.connectedRoutesRequireExclusions) {
-            emptySet()
-        } else {
-            planned.physicalExclusions.mapNotNull { prefix ->
-                HostedPrefix.fromAddress(prefix.address.address, prefix.length)?.network()
-            }.filter { exclusion ->
-                connectedNetworks.any { connected ->
-                    connected.overlaps(exclusion) && exclusion.length >= connected.length
-                }
-            }.toSet()
-        }
+        val plannedExclusions = planned.physicalExclusions.mapNotNull { prefix ->
+            HostedPrefix.fromAddress(prefix.address.address, prefix.length)?.network()
+        }.toSet()
         return HostedRoutePlan(
             mtu = mtu,
             addresses = addresses,
             routes = plannedRoutes,
-            additionalLocalExclusions = additionalLocalExclusions + exclusions,
+            additionalLocalExclusions = additionalLocalExclusions + (plannedExclusions - physicalRoutes),
         )
     }
 
@@ -225,15 +216,48 @@ internal data class HostedInstalledEvidence(
     val physicalLan: HostedPhysicalLan = HostedPhysicalLan(),
 )
 
-internal object HostedRouteAdmission {
-    fun check(key: HostedRouteKey, plan: HostedRoutePlan, evidence: HostedInstalledEvidence?): HostedRouteVerdict {
+object HostedRouteAdmission {
+    fun routesMatch(
+        effectivePlan: HostedRoutePlan,
+        physicalLanRoutes: Set<HostedPrefix>,
+        installedRoutes: Set<HostedPrefix>,
+        excludedRoutes: Set<HostedPrefix>,
+    ): Boolean {
+        val installed = installedRoutes.mapTo(HashSet(), HostedPrefix::network)
+        val excluded = excludedRoutes.mapTo(HashSet(), HostedPrefix::network)
+        val requiredExclusions = physicalLanRoutes
+            .asSequence()
+            .map(HostedPrefix::network)
+            .filter { it.length > 0 }
+            .toSet() + effectivePlan.additionalLocalExclusions.map(HostedPrefix::network)
+
+        if (!installed.containsAll(effectivePlan.routes)) return false
+        if (!excluded.containsAll(requiredExclusions)) return false
+
+        if (effectivePlan.routes.any { route ->
+                excluded.any { exclusion -> exclusion.length >= route.length && exclusion.overlaps(route) }
+            }
+        ) return false
+
+        if (requiredExclusions.any { exclusion ->
+                installed.any { route ->
+                    route !in effectivePlan.routes &&
+                        route.length >= exclusion.length &&
+                        route.overlaps(exclusion)
+                }
+            }
+        ) return false
+
+        return true
+    }
+
+    internal fun check(key: HostedRouteKey, plan: HostedRoutePlan, evidence: HostedInstalledEvidence?): HostedRouteVerdict {
         if (evidence != null && !evidence.consentGranted) return HostedRouteVerdict.PermissionDenied
         val effective = evidence?.let { plan.forPhysicalLan(it.physicalLan) }
         if (evidence == null || effective == null || evidence.key != key || !evidence.ownedVpn ||
             evidence.mtu != effective.mtu ||
             !evidence.addresses.containsAll(effective.addresses) ||
-            !evidence.routes.containsAll(effective.routes) ||
-            !evidence.excludedRoutes.containsAll(effective.additionalLocalExclusions)
+            !routesMatch(effective, evidence.physicalLan.routes, evidence.routes, evidence.excludedRoutes)
         ) return HostedRouteVerdict.InstallFailed
         // The outer TUN is allowed to carry other owners' routes. Only the
         // exact private entries in this offer are acknowledged for RustTier.

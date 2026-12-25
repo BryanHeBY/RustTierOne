@@ -67,7 +67,8 @@ class HostedRouteContractTest {
             ),
         )
         assertNotNull(subPrefix)
-        assertEquals(setOf(prefix("10.244.99.0/24")), subPrefix!!.additionalLocalExclusions)
+        // 10.244.99.0/24 is already in lan.routes, so additionalLocalExclusions stays empty.
+        assertTrue(subPrefix!!.additionalLocalExclusions.isEmpty())
         assertFalse(prefix("10.244.99.0/24") in subPrefix.routes)
         assertTrue(subPrefix.routes.isNotEmpty())
         assertTrue(subPrefix.routes.none { it.overlaps(prefix("10.244.99.0/24")) })
@@ -88,9 +89,9 @@ class HostedRouteContractTest {
         )
         assertNotNull(equalPhysical)
         assertTrue(equalPhysical!!.routes.isEmpty())
-        assertEquals(setOf(prefix("10.244.4.0/24")), equalPhysical.additionalLocalExclusions)
+        assertTrue(equalPhysical.additionalLocalExclusions.isEmpty())
 
-        // Broader physical super-prefix under LongestPrefixPreferLocalOnTie must not add an exclusion.
+        // Broader physical super-prefix under LongestPrefixPreferLocalOnTie keeps 10.244.0.0/16.
         val superPrefix = plan.forPhysicalLan(
             HostedPhysicalLan(
                 routes = setOf(prefix("10.0.0.0/8")),
@@ -100,6 +101,18 @@ class HostedRouteContractTest {
         assertNotNull(superPrefix)
         assertEquals(setOf(prefix("10.244.0.0/16")), superPrefix!!.routes)
         assertTrue(superPrefix.additionalLocalExclusions.isEmpty())
+
+        // Under PreferLocal, a broader physical super-prefix requires excluding the connected /16.
+        val preferLocalSuper = plan.forPhysicalLan(
+            HostedPhysicalLan(
+                routes = setOf(prefix("10.0.0.0/8")),
+                addresses = setOf(prefix("10.1.2.3/8")),
+            ),
+            preference = RustTierAndroidRoutePlanner.Preference.PreferLocal,
+        )
+        assertNotNull(preferLocalSuper)
+        assertTrue(preferLocalSuper!!.routes.isEmpty())
+        assertEquals(setOf(prefix("10.244.0.0/16")), preferLocalSuper.additionalLocalExclusions)
 
         // Non-connected managed route split keeps additionalLocalExclusions empty.
         val managedPlan = checkNotNull(
@@ -128,6 +141,68 @@ class HostedRouteContractTest {
 
         // Duplicate physical IP conflicts and returns null.
         assertNull(plan.forPhysicalLan(HostedPhysicalLan(addresses = setOf(prefix("10.244.4.10/24")))))
+    }
+
+    @Test
+    fun preservesLocalPhysicalHostIpsWhenOfferedLongerPrefixes() {
+        val v4Plan = checkNotNull(
+            HostedRoutePlan.parse(
+                mtu = 1400,
+                addresses = listOf("10.244.4.10/16"),
+                routes = listOf("10.32.2.0/25"),
+                dnsRequested = false,
+            ),
+        )
+        val v4Lan = HostedPhysicalLan(
+            routes = setOf(prefix("10.32.2.0/24")),
+            addresses = setOf(prefix("10.32.2.7/24")),
+        )
+        val v4Effective = checkNotNull(v4Plan.forPhysicalLan(v4Lan))
+        assertEquals(setOf(prefix("10.32.2.7/32")), v4Effective.additionalLocalExclusions)
+        assertTrue(v4Effective.routes.any { it.contains(checkNotNull(HostedPrefix.numericAddress("10.32.2.6"))) })
+        assertTrue(v4Effective.routes.any { it.contains(checkNotNull(HostedPrefix.numericAddress("10.32.2.8"))) })
+        assertTrue(v4Effective.routes.none { it.contains(checkNotNull(HostedPrefix.numericAddress("10.32.2.7"))) })
+
+        val v4HostOnlyPlan = checkNotNull(
+            HostedRoutePlan.parse(
+                mtu = 1400,
+                addresses = listOf("10.244.4.10/16"),
+                routes = listOf("10.32.2.7/32"),
+                dnsRequested = false,
+            ),
+        )
+        val v4HostOnly = checkNotNull(v4HostOnlyPlan.forPhysicalLan(v4Lan))
+        assertTrue(v4HostOnly.routes.isEmpty())
+        assertEquals(setOf(prefix("10.32.2.7/32")), v4HostOnly.additionalLocalExclusions)
+
+        val v6Plan = checkNotNull(
+            HostedRoutePlan.parse(
+                mtu = 1400,
+                addresses = listOf("fd00:244::10/64"),
+                routes = listOf("fd00:32::/80", "fd00:32::7/128"),
+                dnsRequested = false,
+            ),
+        )
+        val v6Lan = HostedPhysicalLan(
+            routes = setOf(prefix("fd00:32::/64")),
+            addresses = setOf(prefix("fd00:32::7/64")),
+        )
+        val v6Effective = checkNotNull(v6Plan.forPhysicalLan(v6Lan))
+        assertEquals(setOf(prefix("fd00:32::7/128")), v6Effective.additionalLocalExclusions)
+        assertTrue(v6Effective.routes.none { it.contains(checkNotNull(HostedPrefix.numericAddress("fd00:32::7"))) })
+        assertTrue(v6Effective.routes.any { it.contains(checkNotNull(HostedPrefix.numericAddress("fd00:32::8"))) })
+
+        // When the physical LAN prefix already beats the offered route, /32 is not redundantly added.
+        val shieldedPlan = checkNotNull(
+            HostedRoutePlan.parse(
+                mtu = 1400,
+                addresses = listOf("10.244.4.10/16"),
+                routes = listOf("10.32.0.0/16"),
+                dnsRequested = false,
+            ),
+        )
+        val shielded = checkNotNull(shieldedPlan.forPhysicalLan(v4Lan))
+        assertTrue(shielded.additionalLocalExclusions.isEmpty())
     }
 
     @Test
@@ -169,6 +244,123 @@ class HostedRouteContractTest {
 
         val denied = okEvidence.copy(consentGranted = false)
         assertEquals(HostedRouteVerdict.PermissionDenied, HostedRouteAdmission.check(key, plan, denied))
+    }
+
+    @Test
+    fun routesMatchEnforcesAllSharedTunAndExclusionInvariants() {
+        val key = HostedRouteKey(token = 1L, selection = 2L, physicalNetwork = 3L)
+        val plan = checkNotNull(
+            HostedRoutePlan.parse(
+                mtu = 1400,
+                addresses = listOf("10.244.4.10/16"),
+                routes = listOf("10.244.0.0/16"),
+                dnsRequested = false,
+            ),
+        )
+        val wifiLan = HostedPhysicalLan(
+            routes = setOf(prefix("192.168.1.0/24")),
+            addresses = setOf(prefix("192.168.1.5/24")),
+        )
+        val effective = checkNotNull(plan.forPhysicalLan(wifiLan))
+        assertTrue(effective.additionalLocalExclusions.isEmpty())
+
+        // Shared TUN carrying 0.0.0.0/0 passes when Wi-Fi LAN is excluded, fails when missing.
+        val sharedTunRoutes = effective.routes + prefix("0.0.0.0/0")
+        assertTrue(
+            HostedRouteAdmission.routesMatch(
+                effectivePlan = effective,
+                physicalLanRoutes = wifiLan.routes,
+                installedRoutes = sharedTunRoutes,
+                excludedRoutes = setOf(prefix("192.168.1.0/24")),
+            ),
+        )
+        assertFalse(
+            HostedRouteAdmission.routesMatch(
+                effectivePlan = effective,
+                physicalLanRoutes = wifiLan.routes,
+                installedRoutes = sharedTunRoutes,
+                excludedRoutes = emptySet(),
+            ),
+        )
+        assertEquals(
+            HostedRouteVerdict.InstallFailed,
+            HostedRouteAdmission.check(
+                key,
+                plan,
+                HostedInstalledEvidence(
+                    key = key,
+                    consentGranted = true,
+                    ownedVpn = true,
+                    mtu = 1400,
+                    addresses = setOf(prefix("10.244.4.10/16")),
+                    routes = sharedTunRoutes,
+                    excludedRoutes = emptySet(),
+                    physicalLan = wifiLan,
+                ),
+            ),
+        )
+
+        // Abnormal RTN_THROW shadowing an effective RT route must fail.
+        assertFalse(
+            HostedRouteAdmission.routesMatch(
+                effectivePlan = effective,
+                physicalLanRoutes = wifiLan.routes,
+                installedRoutes = effective.routes,
+                excludedRoutes = setOf(prefix("192.168.1.0/24"), prefix("10.244.4.0/24")),
+            ),
+        )
+        assertFalse(
+            HostedRouteAdmission.routesMatch(
+                effectivePlan = effective,
+                physicalLanRoutes = wifiLan.routes,
+                installedRoutes = effective.routes,
+                excludedRoutes = setOf(prefix("192.168.1.0/24"), prefix("10.244.0.0/16")),
+            ),
+        )
+
+        // Extra unicast route overriding a required exclusion (LAN or /32 host exclusion) must fail.
+        val longerPlan = checkNotNull(
+            HostedRoutePlan.parse(
+                mtu = 1400,
+                addresses = listOf("10.244.4.10/16"),
+                routes = listOf("10.32.2.0/25"),
+                dnsRequested = false,
+            ),
+        )
+        val longerLan = HostedPhysicalLan(
+            routes = setOf(prefix("10.32.2.0/24")),
+            addresses = setOf(prefix("10.32.2.7/24")),
+        )
+        val longerEffective = checkNotNull(longerPlan.forPhysicalLan(longerLan))
+        val longerExclusions = longerLan.routes + longerEffective.additionalLocalExclusions
+
+        // Valid longer RT routes that are part of effectivePlan.routes pass, along with 0.0.0.0/0.
+        assertTrue(
+            HostedRouteAdmission.routesMatch(
+                effectivePlan = longerEffective,
+                physicalLanRoutes = longerLan.routes,
+                installedRoutes = longerEffective.routes + prefix("0.0.0.0/0"),
+                excludedRoutes = longerExclusions,
+            ),
+        )
+        // Extra /25 overriding 10.32.2.0/24 fails.
+        assertFalse(
+            HostedRouteAdmission.routesMatch(
+                effectivePlan = longerEffective,
+                physicalLanRoutes = longerLan.routes,
+                installedRoutes = longerEffective.routes + prefix("10.32.2.128/25"),
+                excludedRoutes = longerExclusions,
+            ),
+        )
+        // Extra /32 overriding additionalLocalExclusions fails.
+        assertFalse(
+            HostedRouteAdmission.routesMatch(
+                effectivePlan = longerEffective,
+                physicalLanRoutes = longerLan.routes,
+                installedRoutes = longerEffective.routes + prefix("10.32.2.7/32"),
+                excludedRoutes = longerExclusions,
+            ),
+        )
     }
 
     @Test

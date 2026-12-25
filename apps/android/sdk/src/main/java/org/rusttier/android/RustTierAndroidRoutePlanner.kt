@@ -64,7 +64,12 @@ object RustTierAndroidRoutePlanner {
         val host = parsePrefixes(hostTransportAddresses)
         val local = networks(parsePrefixes(physicalPreferredRoutes))
         require(local.none { it.length == 0 }) { "A preferred physical route cannot be a default route" }
-        val physical = parsePrefixes(physicalAddresses).mapTo(hashSetOf(), HostedPrefix::address)
+        val physicalPrefixes = parsePrefixes(physicalAddresses)
+        val physical = physicalPrefixes.mapTo(linkedSetOf(), HostedPrefix::address)
+        val physicalHosts = physicalPrefixes.map { prefix ->
+            val bytes = prefix.address().address
+            checkNotNull(HostedPrefix.fromAddress(bytes, bytes.size * 8))
+        }.distinct()
         val hostNetworks = networks(host)
         val offered = networks(parsePrefixes(admittedRoutes))
 
@@ -89,11 +94,18 @@ object RustTierAndroidRoutePlanner {
         if (conflicts.isNotEmpty()) return Result.Conflict(conflicts.distinct())
 
         val connected = networks(assigned + host)
+        val localHosts = physicalHosts.filter { hostPrefix ->
+            (connected + offered).any { vpn ->
+                vpn.overlaps(hostPrefix) &&
+                    local.none { it.overlaps(hostPrefix) && it.overlaps(vpn) && physicalWins(it, vpn, preference) }
+            }
+        }
+        val preferredLocal = (local + localHosts).distinct()
         val neededConnectedExclusions = connected.flatMap { vpn ->
-            local.filter { it.overlaps(vpn) && physicalWins(it, vpn, preference) }
+            preferredLocal.filter { it.overlaps(vpn) && physicalWins(it, vpn, preference) }
                 .map { if (it.length >= vpn.length) it else vpn }
         }
-        val exclusions = (local + neededConnectedExclusions).distinct()
+        val exclusions = (preferredLocal + neededConnectedExclusions).distinct()
         val decisions = offered.map { route ->
             val physicalWinners = exclusions.filter { it.overlaps(route) && physicalWins(it, route, preference) }
             val hostWinners = hostNetworks.filter { it.overlaps(route) }
