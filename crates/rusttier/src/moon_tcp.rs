@@ -53,11 +53,27 @@ struct Datagram {
     data: Vec<u8>,
 }
 
+struct OutgoingFrame {
+    payload: Vec<u8>,
+    #[cfg(feature = "hosted-service-ports")]
+    authority: Option<Arc<crate::ServiceReplyAuthority>>,
+}
+
+impl OutgoingFrame {
+    fn ordinary(payload: Vec<u8>) -> Self {
+        Self {
+            payload,
+            #[cfg(feature = "hosted-service-ports")]
+            authority: None,
+        }
+    }
+}
+
 struct Connection {
     expected: Option<u64>,
     listener: Option<SocketAddr>,
     remote: SocketAddr,
-    outgoing: mpsc::Sender<Vec<u8>>,
+    outgoing: mpsc::Sender<OutgoingFrame>,
     #[cfg(feature = "speed-diagnostics")]
     observations: Observations,
     // Dropping the sender interrupts reads and writes before draining queued frames.
@@ -146,7 +162,7 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
             .ok_or(io::ErrorKind::NotConnected)?;
         session
             .outgoing
-            .try_send(packet.payload)
+            .try_send(OutgoingFrame::ordinary(packet.payload))
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => {
                     #[cfg(feature = "speed-diagnostics")]
@@ -187,7 +203,10 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
             .with_current(|| {
                 session
                     .outgoing
-                    .try_send(packet.payload)
+                    .try_send(OutgoingFrame {
+                        payload: packet.payload,
+                        authority: Some(authority.clone()),
+                    })
                     .map_err(|error| match error {
                         mpsc::error::TrySendError::Full(_) => {
                             #[cfg(feature = "speed-diagnostics")]
@@ -241,7 +260,7 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
                     }
                 })?;
         for (slot, packet) in slots.zip(packets) {
-            slot.send(packet.payload);
+            slot.send(OutgoingFrame::ordinary(packet.payload));
         }
         Ok(())
     }
@@ -294,7 +313,7 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
                 .lock()
                 .unwrap()
                 .admitted(std::time::Instant::now());
-            slot.send(packet.payload.to_vec());
+            slot.send(OutgoingFrame::ordinary(packet.payload.to_vec()));
             Ok(())
         })())
     }
@@ -595,14 +614,65 @@ fn poll_notsent_writable(fd: std::os::fd::RawFd) -> io::Result<()> {
     }
 }
 
+#[cfg(feature = "hosted-service-ports")]
+async fn write_authorized_bytes<W, Wait, WaitFut>(
+    frame: &[u8],
+    is_current: impl Fn() -> bool,
+    mut try_write_authorized: W,
+    mut wait_writable: Wait,
+) -> io::Result<bool>
+where
+    W: FnMut(&[u8]) -> io::Result<io::Result<usize>>,
+    Wait: FnMut() -> WaitFut,
+    WaitFut: std::future::Future<Output = io::Result<()>>,
+{
+    if !is_current() {
+        return Ok(false);
+    }
+    let mut written = 0usize;
+    while written < frame.len() {
+        wait_writable().await?;
+        match try_write_authorized(&frame[written..]) {
+            Err(_) => {
+                // Dropping before any byte hits the TCP stream keeps framing intact;
+                // once a prefix is on the wire, close the stream instead of leaking tail bytes.
+                return if written == 0 {
+                    Ok(false)
+                } else {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                };
+            }
+            Ok(Ok(0)) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(Err(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(n)) => written += n,
+        }
+    }
+    Ok(true)
+}
+
 async fn write_frames(
     mut writer: OwnedWriteHalf,
-    mut packets: mpsc::Receiver<Vec<u8>>,
+    mut packets: mpsc::Receiver<OutgoingFrame>,
     lowat_enabled: bool,
     #[cfg(feature = "speed-diagnostics")] observations: Observations,
 ) -> io::Result<()> {
     let mut frame = Vec::new();
-    while let Some(data) = packets.recv().await {
+    while let Some(item) = packets.recv().await {
+        #[cfg(feature = "hosted-service-ports")]
+        if let Some(authority) = item.authority.as_deref()
+            && !authority.current()
+        {
+            continue;
+        }
+        let data = item.payload;
         #[cfg(feature = "speed-diagnostics")]
         let started = {
             let mut stats = observations.lock().unwrap();
@@ -615,7 +685,7 @@ async fn write_frames(
         frame.reserve(2 + data.len());
         frame.extend_from_slice(&size.to_be_bytes());
         frame.extend_from_slice(&data);
-        tokio::time::timeout(WRITE_TIMEOUT, async {
+        let sent = tokio::time::timeout(WRITE_TIMEOUT, async {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             if lowat_enabled {
                 use std::os::fd::AsRawFd;
@@ -627,14 +697,28 @@ async fn write_frames(
             }
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let _ = lowat_enabled;
-            writer.write_all(&frame).await
+            #[cfg(feature = "hosted-service-ports")]
+            if let Some(authority) = item.authority.as_deref() {
+                return write_authorized_bytes(
+                    &frame,
+                    || authority.current(),
+                    |slice| authority.with_current(|| writer.try_write(slice)),
+                    || writer.writable(),
+                )
+                .await;
+            }
+            writer.write_all(&frame).await.map(|()| true)
         })
         .await??;
         #[cfg(feature = "speed-diagnostics")]
-        observations
-            .lock()
-            .unwrap()
-            .written(size, started.elapsed());
+        if sent {
+            observations
+                .lock()
+                .unwrap()
+                .written(size, started.elapsed());
+        }
+        #[cfg(not(feature = "speed-diagnostics"))]
+        let _ = sent;
     }
     Ok(())
 }
@@ -707,11 +791,20 @@ mod tests {
             io::ErrorKind::NotConnected
         );
         queue(socket + 1, address, 5).unwrap().unwrap();
-        assert_eq!(other.try_recv().unwrap(), vec![5; MIN_DATAGRAM]);
-        assert_eq!(backlogged.try_recv().unwrap(), vec![1; MIN_DATAGRAM]);
+        assert_eq!(other.try_recv().unwrap().payload, vec![5; MIN_DATAGRAM]);
+        assert_eq!(
+            backlogged.try_recv().unwrap().payload,
+            vec![1; MIN_DATAGRAM]
+        );
         queue(socket, address, 3).unwrap().unwrap();
-        assert_eq!(backlogged.try_recv().unwrap(), vec![2; MIN_DATAGRAM]);
-        assert_eq!(backlogged.try_recv().unwrap(), vec![3; MIN_DATAGRAM]);
+        assert_eq!(
+            backlogged.try_recv().unwrap().payload,
+            vec![2; MIN_DATAGRAM]
+        );
+        assert_eq!(
+            backlogged.try_recv().unwrap().payload,
+            vec![3; MIN_DATAGRAM]
+        );
         #[cfg(feature = "speed-diagnostics")]
         {
             assert_eq!(streams.queue_stats(socket).unwrap().direct_full, 1);
@@ -759,11 +852,11 @@ mod tests {
                 .kind(),
             io::ErrorKind::WouldBlock
         );
-        assert_eq!(packets.try_recv().unwrap(), vec![1; MIN_DATAGRAM]);
+        assert_eq!(packets.try_recv().unwrap().payload, vec![1; MIN_DATAGRAM]);
         assert!(packets.try_recv().is_err());
         wire.send_group(vec![pkt(2), pkt(3)]).await.unwrap();
-        assert_eq!(packets.try_recv().unwrap(), vec![2; MIN_DATAGRAM]);
-        assert_eq!(packets.try_recv().unwrap(), vec![3; MIN_DATAGRAM]);
+        assert_eq!(packets.try_recv().unwrap().payload, vec![2; MIN_DATAGRAM]);
+        assert_eq!(packets.try_recv().unwrap().payload, vec![3; MIN_DATAGRAM]);
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -789,7 +882,9 @@ mod tests {
         let frame_count = 64usize;
         let payload = vec![0x5a; 8192];
         for _ in 0..frame_count {
-            tx.send(payload.clone()).await.unwrap();
+            tx.send(OutgoingFrame::ordinary(payload.clone()))
+                .await
+                .unwrap();
         }
         drop(tx);
         // Pause briefly so the kernel send queue saturates while peer isn't reading,
@@ -837,7 +932,7 @@ mod tests {
         let socket = connection.unwrap();
         streams.0.connections.read().unwrap()[&socket]
             .outgoing
-            .try_send(vec![7; MIN_DATAGRAM])
+            .try_send(OutgoingFrame::ordinary(vec![7; MIN_DATAGRAM]))
             .unwrap();
         streams.close(socket);
         let received = tokio::time::timeout(Duration::from_secs(1), remote.read_u8())
@@ -1055,12 +1150,111 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         for _ in 0..usable_bulk {
-            assert_eq!(packets.try_recv().unwrap().len(), STREAM_BULK_THRESHOLD);
+            assert_eq!(
+                packets.try_recv().unwrap().payload.len(),
+                STREAM_BULK_THRESHOLD
+            );
         }
         for _ in 0..STREAM_CONTROL_RESERVE {
-            assert_eq!(packets.try_recv().unwrap().len(), 64);
+            assert_eq!(packets.try_recv().unwrap().payload.len(), 64);
         }
         assert!(packets.try_recv().is_err());
+    }
+
+    #[cfg(feature = "hosted-service-ports")]
+    #[tokio::test]
+    async fn authorized_frame_drops_on_revocation_before_write_and_fails_mid_frame() {
+        use std::sync::atomic::AtomicBool;
+
+        let frame = b"\x00\x05hello";
+        let live = AtomicBool::new(false);
+        let mut writes = 0usize;
+        let sent = write_authorized_bytes(
+            frame,
+            || live.load(Ordering::SeqCst),
+            |_| {
+                writes += 1;
+                Ok(Ok(1))
+            },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert!(!sent);
+        assert_eq!(writes, 0);
+
+        // Revocation after waiting for writability but before any byte is written.
+        let live = AtomicBool::new(true);
+        let mut out = Vec::new();
+        let sent = write_authorized_bytes(
+            frame,
+            || live.load(Ordering::SeqCst),
+            |slice| {
+                if !live.load(Ordering::SeqCst) {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                out.extend_from_slice(slice);
+                Ok(Ok(slice.len()))
+            },
+            || {
+                live.store(false, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!sent);
+        assert!(out.is_empty());
+
+        // Revocation mid-frame after a partial prefix hits the wire must error so the stream closes.
+        let live = AtomicBool::new(true);
+        let mut calls = 0usize;
+        let mut partial = Vec::new();
+        let error = write_authorized_bytes(
+            frame,
+            || live.load(Ordering::SeqCst),
+            |slice| {
+                if !live.load(Ordering::SeqCst) {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                calls += 1;
+                let n = 2.min(slice.len());
+                partial.extend_from_slice(&slice[..n]);
+                live.store(false, Ordering::SeqCst);
+                Ok(Ok(n))
+            },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1);
+        assert_eq!(partial, &frame[..2]);
+    }
+
+    #[cfg(feature = "hosted-service-ports")]
+    #[tokio::test]
+    async fn authorized_frame_handles_would_block_and_completes_ordinary_framing() {
+        let mut attempts = 0usize;
+        let mut wire_bytes = Vec::new();
+        let sent = write_authorized_bytes(
+            b"\x00\x04test",
+            || true,
+            |slice| {
+                attempts += 1;
+                if attempts == 1 {
+                    return Ok(Err(io::ErrorKind::WouldBlock.into()));
+                }
+                let n = 3.min(slice.len());
+                wire_bytes.extend_from_slice(&slice[..n]);
+                Ok(Ok(n))
+            },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert!(sent);
+        assert_eq!(wire_bytes, b"\x00\x04test");
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
