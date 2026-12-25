@@ -1,4 +1,4 @@
-// Pure-Kotlin port-forwarding models and validation matching the daemon wire contract.
+// Pure-Kotlin port-forwarding models and validation shared across daemon and hosted backends.
 package org.rusttier.android.ui
 
 import java.net.Inet4Address
@@ -16,11 +16,38 @@ enum class PortForwardProtocol(val key: String) {
     fun overlaps(other: PortForwardProtocol): Boolean =
         (includesTcp() && other.includesTcp()) || (includesUdp() && other.includesUdp())
 
+    fun expandedCount(): Int = if (this == Both) 2 else 1
+
     companion object {
         fun fromKey(raw: String?): PortForwardProtocol? =
             entries.firstOrNull { it.key == raw?.trim()?.lowercase() }
     }
 }
+
+enum class PortForwardPhase {
+    Off,
+    Waiting,
+    Applying,
+    Active,
+    Stopping,
+    NeedsReapply,
+    Unavailable,
+}
+
+data class PortForwardCapabilities(
+    val allowedProtocols: Set<PortForwardProtocol> = setOf(
+        PortForwardProtocol.Tcp,
+        PortForwardProtocol.Udp,
+        PortForwardProtocol.Both,
+    ),
+    val supportsPerRuleToggle: Boolean = true,
+    val supportsRuleLabels: Boolean = true,
+    val forbidsDebugPorts: Boolean = false,
+    val supportsIpv6Sources: Boolean = true,
+    val requiresRulesToEnable: Boolean = false,
+    val supportsEntranceSelection: Boolean = false,
+    val hostedScopeNotice: Boolean = false,
+)
 
 data class PortForwardRule(
     val protocol: PortForwardProtocol = PortForwardProtocol.Tcp,
@@ -33,6 +60,7 @@ data class PortForwardRule(
 ) {
     val effectiveListenEnd: Int get() = listenPortEnd ?: listenPort
     val portCount: Int get() = (effectiveListenEnd - listenPort).coerceAtLeast(0) + 1
+    val expandedPortCount: Int get() = portCount * protocol.expandedCount()
     val targetPortEnd: Int get() = targetPort + (effectiveListenEnd - listenPort).coerceAtLeast(0)
 
     fun listenDisplay(): String =
@@ -73,6 +101,7 @@ data class PortForwardConfig(
     val enabled: Boolean = false,
     val allowedSources: List<String> = emptyList(),
     val rules: List<PortForwardRule> = emptyList(),
+    val entranceAddress: String? = null,
 )
 
 data class PortForwardBoundEndpoint(
@@ -87,6 +116,8 @@ data class PortForwardActiveStatus(
     val ruleErrors: List<String> = emptyList(),
     val warnings: List<String> = emptyList(),
     val lastError: String? = null,
+    val phase: PortForwardPhase? = null,
+    val statusDetail: String? = null,
 )
 
 data class PortForwardSummary(
@@ -94,7 +125,17 @@ data class PortForwardSummary(
     val supported: Boolean = true,
     val active: PortForwardActiveStatus = PortForwardActiveStatus(),
     val lastError: String? = null,
-)
+    val capabilities: PortForwardCapabilities = PortForwardCapabilities(),
+    val availableEntrances: List<String> = emptyList(),
+) {
+    val effectivePhase: PortForwardPhase
+        get() = active.phase ?: when {
+            !supported -> PortForwardPhase.Unavailable
+            config.enabled && active.activeListeners > 0 -> PortForwardPhase.Active
+            config.enabled -> PortForwardPhase.Waiting
+            else -> PortForwardPhase.Off
+        }
+}
 
 enum class PortForwardValidationError {
     InvalidListenPort,
@@ -108,7 +149,11 @@ enum class PortForwardValidationError {
     TooManyTotalPorts,
     OverlappingRule,
     InvalidSourceCidr,
+    InvalidIpv4SourceCidr,
     TooManySources,
+    DebugPortForbidden,
+    RulesRequiredToEnable,
+    SelfLoopTarget,
 }
 
 object PortForwardValidation {
@@ -189,6 +234,8 @@ object PortForwardValidation {
         enabled: Boolean,
         existingRules: List<PortForwardRule>,
         ignoreIndex: Int? = null,
+        capabilities: PortForwardCapabilities = PortForwardCapabilities(),
+        entranceAddress: String? = null,
     ): Pair<PortForwardRule?, PortForwardValidationError?> {
         val range = parsePortRange(listenText) ?: return null to PortForwardValidationError.InvalidListenPort
         val listenStart = range.first
@@ -208,7 +255,7 @@ object PortForwardValidation {
             ?: return null to PortForwardValidationError.InvalidTargetPort
         if (targetPort + span > 65535) return null to PortForwardValidationError.TargetRangeOverflow
 
-        val label = labelText.trim()
+        val label = if (capabilities.supportsRuleLabels) labelText.trim() else ""
         if (label.length > MAX_LABEL_LEN || label.any { it.isISOControl() }) {
             return null to PortForwardValidationError.InvalidLabel
         }
@@ -219,22 +266,44 @@ object PortForwardValidation {
             listenPortEnd = listenEnd.takeIf { it != listenStart },
             targetAddress = parsedTarget.hostAddress ?: targetRaw,
             targetPort = targetPort,
-            enabled = enabled,
+            enabled = if (capabilities.supportsPerRuleToggle) enabled else true,
             label = label,
         )
 
+        if (capabilities.forbidsDebugPorts && touchesSensitiveDebugPort(candidate)) {
+            return null to PortForwardValidationError.DebugPortForbidden
+        }
+
         val remaining = existingRules.filterIndexed { index, _ -> index != ignoreIndex }
         if (remaining.size >= MAX_RULES) return null to PortForwardValidationError.TooManyRules
-        if (remaining.sumOf(PortForwardRule::portCount) + candidate.portCount > MAX_TOTAL_PORTS) {
+        if (remaining.sumOf(PortForwardRule::expandedCount) + candidate.protocol.expandedCount() > MAX_RULES) {
+            return null to PortForwardValidationError.TooManyRules
+        }
+        if (remaining.sumOf(PortForwardRule::expandedPortCount) + candidate.expandedPortCount > MAX_TOTAL_PORTS) {
             return null to PortForwardValidationError.TooManyTotalPorts
         }
         if (remaining.any { it.conflictsWith(candidate) }) {
             return null to PortForwardValidationError.OverlappingRule
         }
+        val entrance = entranceAddress?.trim()?.takeIf(String::isNotEmpty)
+        if (entrance != null && candidate.enabled) {
+            val allEnabled = (remaining + candidate).filter(PortForwardRule::enabled)
+            val loops = allEnabled.any { rule ->
+                rule.targetAddress == entrance && allEnabled.any { other ->
+                    rule.protocol.overlaps(other.protocol) &&
+                        rule.targetPort <= other.effectiveListenEnd &&
+                        other.listenPort <= rule.targetPortEnd
+                }
+            }
+            if (loops) return null to PortForwardValidationError.SelfLoopTarget
+        }
         return candidate to null
     }
 
-    fun parseAllowedSources(raw: String): Pair<List<String>?, PortForwardValidationError?> {
+    fun parseAllowedSources(
+        raw: String,
+        capabilities: PortForwardCapabilities = PortForwardCapabilities(),
+    ): Pair<List<String>?, PortForwardValidationError?> {
         if (raw.isBlank()) return emptyList<String>() to null
         val tokens = raw.split(',', '\n', ';')
             .map(String::trim)
@@ -244,15 +313,18 @@ object PortForwardValidation {
         for (token in tokens) {
             val slash = token.indexOf('/')
             if (slash <= 0 || token.indexOf('/', slash + 1) >= 0) {
-                return null to PortForwardValidationError.InvalidSourceCidr
+                return null to sourceError(capabilities)
             }
             val addrStr = token.substring(0, slash).trim()
             val lenStr = token.substring(slash + 1).trim()
-            val addr = parseNumericIp(addrStr) ?: return null to PortForwardValidationError.InvalidSourceCidr
+            val addr = parseNumericIp(addrStr) ?: return null to sourceError(capabilities)
+            if (!capabilities.supportsIpv6Sources && addr !is Inet4Address) {
+                return null to PortForwardValidationError.InvalidIpv4SourceCidr
+            }
             val prefixLen = lenStr.toIntOrNull()?.takeIf { lenStr.all(Char::isDigit) }
-                ?: return null to PortForwardValidationError.InvalidSourceCidr
+                ?: return null to sourceError(capabilities)
             val maxLen = if (addr is Inet4Address) 32 else 128
-            if (prefixLen !in 0..maxLen) return null to PortForwardValidationError.InvalidSourceCidr
+            if (prefixLen !in 0..maxLen) return null to sourceError(capabilities)
             val bytes = addr.address.copyOf()
             val fullBytes = prefixLen / 8
             val remBits = prefixLen % 8
@@ -270,4 +342,10 @@ object PortForwardValidation {
         }
         return canonical.toList() to null
     }
+
+    private fun sourceError(capabilities: PortForwardCapabilities): PortForwardValidationError =
+        if (capabilities.supportsIpv6Sources) PortForwardValidationError.InvalidSourceCidr
+        else PortForwardValidationError.InvalidIpv4SourceCidr
 }
+
+private fun PortForwardRule.expandedCount(): Int = protocol.expandedCount()

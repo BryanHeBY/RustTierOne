@@ -1,6 +1,7 @@
 // Reusable, host-themeable RT-interface-scoped TCP/UDP port forwarding screen.
 package org.rusttier.android.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +27,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,9 +45,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,10 +61,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @Composable
 fun portForwardingSummary(summary: PortForwardSummary): String {
     if (!summary.supported) return stringResource(R.string.rusttier_pf_unsupported)
+    if (summary.effectivePhase == PortForwardPhase.NeedsReapply) {
+        return stringResource(R.string.rusttier_pf_summary_needs_reapply)
+    }
     val count = summary.config.rules.size
     if (!summary.config.enabled) {
         return if (count == 0) stringResource(R.string.rusttier_pf_summary_off)
@@ -70,6 +80,64 @@ fun portForwardingSummary(summary: PortForwardSummary): String {
         count,
         count,
         summary.active.activeListeners,
+    )
+}
+
+@Composable
+fun RustTierPortForwardingRoute(
+    host: RustTierPortForwardingHost,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    containerColor: Color = RustTierTheme.colorScheme.background,
+) {
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val summary by host.summaryFlow.collectAsState()
+    var loading by remember { mutableStateOf(true) }
+    var saving by remember { mutableStateOf(false) }
+
+    val saveFailedText = stringResource(R.string.rusttier_pf_save_failed)
+
+    BackHandler(onBack = onBack)
+
+    LaunchedEffect(host) {
+        try {
+            host.loadSummary()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Live summary flow already carries the error state when available.
+        } finally {
+            loading = false
+        }
+    }
+
+    val runAction: (suspend () -> Result<PortForwardSummary>) -> Unit = { action ->
+        if (!saving && !loading) {
+            saving = true
+            scope.launch {
+                val result = action()
+                saving = false
+                result.onFailure { error ->
+                    val detail = error.message?.takeIf(String::isNotBlank)
+                    snackbarHostState.showSnackbar(
+                        if (detail != null) "$saveFailedText: $detail" else saveFailedText,
+                    )
+                }
+            }
+        }
+    }
+
+    PortForwardingScreen(
+        summary = summary,
+        loading = loading,
+        saving = saving,
+        onSaveConfig = { next -> runAction { host.saveConfig(next) } },
+        onBack = onBack,
+        onReapply = { runAction { host.reapply() } },
+        modifier = modifier,
+        snackbarHostState = snackbarHostState,
+        containerColor = containerColor,
     )
 }
 
@@ -84,11 +152,16 @@ fun PortForwardingScreen(
     modifier: Modifier = Modifier,
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     containerColor: Color = RustTierTheme.colorScheme.background,
+    onReapply: (() -> Unit)? = null,
 ) {
     val scheme = RustTierTheme.colorScheme
     val extended = RustTierTheme.colors
+    val capabilities = summary.capabilities
     val editing = !loading && !saving && summary.supported
     val config = summary.config
+    val phase = summary.effectivePhase
+    val scope = rememberCoroutineScope()
+    val rulesRequiredText = stringResource(R.string.rusttier_pf_err_rules_required)
 
     var editingIndex by remember { mutableStateOf<Int?>(null) }
     var dialogOpen by remember { mutableStateOf(false) }
@@ -97,6 +170,8 @@ fun PortForwardingScreen(
         mutableStateOf(config.allowedSources.joinToString(", "))
     }
     var sourcesError by remember { mutableStateOf<PortForwardValidationError?>(null) }
+
+    val activeEntrance = config.entranceAddress ?: summary.availableEntrances.singleOrNull()
 
     Scaffold(
         modifier = modifier,
@@ -148,10 +223,17 @@ fun PortForwardingScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Scope and security notice banner.
             item("notice") {
                 val warnBg = if (config.enabled) extended.warningContainer else scheme.surfaceVariant
                 val warnFg = if (config.enabled) extended.onWarningContainer else scheme.onSurfaceVariant
+                val bodyRes = when {
+                    capabilities.hostedScopeNotice && config.allowedSources.isEmpty() ->
+                        R.string.rusttier_pf_scope_body_hosted_open
+                    capabilities.hostedScopeNotice ->
+                        R.string.rusttier_pf_scope_body_hosted_restricted
+                    config.allowedSources.isEmpty() -> R.string.rusttier_pf_scope_body_open
+                    else -> R.string.rusttier_pf_scope_body_restricted
+                }
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = warnBg,
@@ -167,10 +249,7 @@ fun PortForwardingScreen(
                             style = MaterialTheme.typography.titleSmall,
                         )
                         Text(
-                            text = stringResource(
-                                if (config.allowedSources.isEmpty()) R.string.rusttier_pf_scope_body_open
-                                else R.string.rusttier_pf_scope_body_restricted,
-                            ),
+                            text = stringResource(bodyRes),
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -187,7 +266,6 @@ fun PortForwardingScreen(
                 }
             }
 
-            // Master switch + live status card.
             item("master") {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -218,29 +296,37 @@ fun PortForwardingScreen(
                                 )
                             }
                             StatusBadge(
-                                label = stringResource(
-                                    when {
-                                        !summary.supported -> R.string.rusttier_pf_state_unavailable
-                                        config.enabled && summary.active.activeListeners > 0 ->
-                                            R.string.rusttier_pf_state_active
-                                        config.enabled -> R.string.rusttier_pf_state_waiting
-                                        else -> R.string.rusttier_pf_state_off
-                                    },
-                                ),
-                                tone = when {
-                                    !summary.supported -> StatusTone.Negative
-                                    config.enabled && summary.active.activeListeners > 0 -> StatusTone.Positive
-                                    config.enabled -> StatusTone.Warning
-                                    else -> StatusTone.Neutral
-                                },
+                                label = stringResource(phaseLabel(phase)),
+                                tone = phaseTone(phase),
                             )
                             Switch(
                                 checked = config.enabled,
-                                enabled = editing,
+                                enabled = editing && phase != PortForwardPhase.Stopping,
                                 onCheckedChange = { enabled ->
-                                    onSaveConfig(config.copy(enabled = enabled))
+                                    if (enabled && capabilities.requiresRulesToEnable && config.rules.none(PortForwardRule::enabled)) {
+                                        scope.launch { snackbarHostState.showSnackbar(rulesRequiredText) }
+                                    } else {
+                                        onSaveConfig(config.copy(enabled = enabled))
+                                    }
                                 },
                             )
+                        }
+
+                        summary.active.statusDetail?.takeIf(String::isNotBlank)?.let { detail ->
+                            Text(
+                                text = detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (phase == PortForwardPhase.NeedsReapply) extended.onWarningContainer else scheme.onSurfaceVariant,
+                            )
+                        }
+
+                        if (phase == PortForwardPhase.NeedsReapply && onReapply != null) {
+                            OutlinedButton(
+                                enabled = editing,
+                                onClick = onReapply,
+                            ) {
+                                Text(stringResource(R.string.rusttier_pf_reapply))
+                            }
                         }
 
                         if (summary.active.boundEndpoints.isNotEmpty()) {
@@ -294,7 +380,49 @@ fun PortForwardingScreen(
                 }
             }
 
-            // Rules header.
+            if (capabilities.supportsEntranceSelection && summary.availableEntrances.size > 1) {
+                item("entrance") {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.rusttier_pf_entrance_header).uppercase(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = scheme.onSurfaceVariant,
+                        )
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainerLow),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.rusttier_pf_entrance_hint),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = scheme.onSurfaceVariant,
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    summary.availableEntrances.forEach { address ->
+                                        FilterChip(
+                                            selected = config.entranceAddress == address,
+                                            enabled = editing,
+                                            onClick = { onSaveConfig(config.copy(entranceAddress = address)) },
+                                            label = { Text(address, fontFamily = FontFamily.Monospace) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             item("rules_header") {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
@@ -340,6 +468,8 @@ fun PortForwardingScreen(
                     PortForwardRuleCard(
                         rule = rule,
                         enabled = editing,
+                        showToggle = capabilities.supportsPerRuleToggle,
+                        showLabel = capabilities.supportsRuleLabels,
                         onClick = {
                             editingIndex = index
                             dialogOpen = true
@@ -355,7 +485,6 @@ fun PortForwardingScreen(
                 }
             }
 
-            // Optional allowed source CIDR allowlist.
             item("sources") {
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -382,12 +511,27 @@ fun PortForwardingScreen(
                                 },
                                 enabled = editing,
                                 isError = sourcesError != null,
-                                label = { Text(stringResource(R.string.rusttier_pf_sources_label)) },
-                                placeholder = { Text("10.244.4.0/24, fd18::/64") },
+                                label = {
+                                    Text(
+                                        stringResource(
+                                            if (capabilities.supportsIpv6Sources) R.string.rusttier_pf_sources_label
+                                            else R.string.rusttier_pf_sources_label_ipv4,
+                                        ),
+                                    )
+                                },
+                                placeholder = {
+                                    Text(
+                                        if (capabilities.supportsIpv6Sources) "10.244.4.0/24, fd18::/64"
+                                        else "10.244.4.0/24, 10.245.0.0/16",
+                                    )
+                                },
                                 supportingText = {
                                     Text(
                                         sourcesError?.let { validationMessage(it) }
-                                            ?: stringResource(R.string.rusttier_pf_sources_hint),
+                                            ?: stringResource(
+                                                if (capabilities.supportsIpv6Sources) R.string.rusttier_pf_sources_hint
+                                                else R.string.rusttier_pf_sources_hint_ipv4,
+                                            ),
                                     )
                                 },
                                 minLines = 1,
@@ -412,7 +556,10 @@ fun PortForwardingScreen(
                                 Button(
                                     enabled = editing,
                                     onClick = {
-                                        val (parsed, error) = PortForwardValidation.parseAllowedSources(sourcesText)
+                                        val (parsed, error) = PortForwardValidation.parseAllowedSources(
+                                            sourcesText,
+                                            capabilities = capabilities,
+                                        )
                                         if (error != null || parsed == null) {
                                             sourcesError = error ?: PortForwardValidationError.InvalidSourceCidr
                                         } else {
@@ -437,6 +584,8 @@ fun PortForwardingScreen(
             initial = current,
             existingRules = config.rules,
             ignoreIndex = editingIndex,
+            capabilities = capabilities,
+            entranceAddress = activeEntrance,
             onDismiss = { dialogOpen = false },
             onConfirm = { rule ->
                 dialogOpen = false
@@ -490,10 +639,30 @@ fun PortForwardingScreen(
     }
 }
 
+private fun phaseLabel(phase: PortForwardPhase): Int = when (phase) {
+    PortForwardPhase.Active -> R.string.rusttier_pf_state_active
+    PortForwardPhase.Waiting -> R.string.rusttier_pf_state_waiting
+    PortForwardPhase.Applying -> R.string.rusttier_pf_state_applying
+    PortForwardPhase.Stopping -> R.string.rusttier_pf_state_stopping
+    PortForwardPhase.NeedsReapply -> R.string.rusttier_pf_state_needs_reapply
+    PortForwardPhase.Off -> R.string.rusttier_pf_state_off
+    PortForwardPhase.Unavailable -> R.string.rusttier_pf_state_unavailable
+}
+
+private fun phaseTone(phase: PortForwardPhase): StatusTone = when (phase) {
+    PortForwardPhase.Active -> StatusTone.Positive
+    PortForwardPhase.Waiting, PortForwardPhase.Applying, PortForwardPhase.Stopping, PortForwardPhase.NeedsReapply ->
+        StatusTone.Warning
+    PortForwardPhase.Off -> StatusTone.Neutral
+    PortForwardPhase.Unavailable -> StatusTone.Negative
+}
+
 @Composable
 private fun PortForwardRuleCard(
     rule: PortForwardRule,
     enabled: Boolean,
+    showToggle: Boolean,
+    showLabel: Boolean,
     onClick: () -> Unit,
     onToggle: (Boolean) -> Unit,
     onDelete: () -> Unit,
@@ -526,7 +695,7 @@ private fun PortForwardRuleCard(
                         },
                         tone = tone,
                     )
-                    if (rule.label.isNotEmpty()) {
+                    if (showLabel && rule.label.isNotEmpty()) {
                         Text(
                             text = rule.label,
                             style = MaterialTheme.typography.titleSmall,
@@ -542,11 +711,13 @@ private fun PortForwardRuleCard(
                     color = scheme.onSurface,
                 )
             }
-            Switch(
-                checked = rule.enabled,
-                enabled = enabled,
-                onCheckedChange = onToggle,
-            )
+            if (showToggle) {
+                Switch(
+                    checked = rule.enabled,
+                    enabled = enabled,
+                    onCheckedChange = onToggle,
+                )
+            }
             IconButton(enabled = enabled, onClick = onDelete) {
                 Icon(
                     painter = painterResource(R.drawable.ic_rusttier_delete),
@@ -565,12 +736,21 @@ private fun PortForwardRuleDialog(
     initial: PortForwardRule?,
     existingRules: List<PortForwardRule>,
     ignoreIndex: Int?,
+    capabilities: PortForwardCapabilities,
+    entranceAddress: String?,
     onDismiss: () -> Unit,
     onConfirm: (PortForwardRule) -> Unit,
 ) {
     val scheme = RustTierTheme.colorScheme
     val extended = RustTierTheme.colors
-    var protocol by remember { mutableStateOf(initial?.protocol ?: PortForwardProtocol.Tcp) }
+    val options = remember(capabilities.allowedProtocols) {
+        PortForwardProtocol.entries.filter { it in capabilities.allowedProtocols }.ifEmpty {
+            listOf(PortForwardProtocol.Tcp, PortForwardProtocol.Udp)
+        }
+    }
+    var protocol by remember {
+        mutableStateOf(initial?.protocol?.takeIf { it in options } ?: options.first())
+    }
     var listenText by remember { mutableStateOf(initial?.listenDisplay().orEmpty()) }
     var targetAddr by remember { mutableStateOf(initial?.targetAddress ?: PortForwardRule.DEFAULT_TARGET_ADDRESS) }
     var targetPort by remember { mutableStateOf(initial?.targetPort?.toString().orEmpty()) }
@@ -582,7 +762,7 @@ private fun PortForwardRuleDialog(
         !PortForwardValidation.isLoopbackTarget(previewTarget)
     val previewRange = PortForwardValidation.parsePortRange(listenText)
     val previewTargetPort = targetPort.trim().toIntOrNull()
-    val showDebugPortWarning = previewRange != null && previewTargetPort != null &&
+    val touchesDebugPort = previewRange != null && previewTargetPort != null &&
         PortForwardValidation.touchesSensitiveDebugPort(
             PortForwardRule(
                 protocol = protocol,
@@ -592,6 +772,7 @@ private fun PortForwardRuleDialog(
                 targetPort = previewTargetPort.coerceIn(1, 65535),
             ),
         )
+    val showDebugPortWarning = touchesDebugPort && !capabilities.forbidsDebugPorts
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -609,7 +790,6 @@ private fun PortForwardRuleDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    val options = PortForwardProtocol.entries
                     options.forEachIndexed { index, option ->
                         SegmentedButton(
                             selected = protocol == option,
@@ -663,16 +843,18 @@ private fun PortForwardRuleDialog(
                     placeholder = { Text("30022") },
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = label,
-                    onValueChange = {
-                        label = it.take(PortForwardValidation.MAX_LABEL_LEN)
-                        validationError = null
-                    },
-                    singleLine = true,
-                    label = { Text(stringResource(R.string.rusttier_pf_rule_label)) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (capabilities.supportsRuleLabels) {
+                    OutlinedTextField(
+                        value = label,
+                        onValueChange = {
+                            label = it.take(PortForwardValidation.MAX_LABEL_LEN)
+                            validationError = null
+                        },
+                        singleLine = true,
+                        label = { Text(stringResource(R.string.rusttier_pf_rule_label)) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 if (showNonLoopbackNotice || showDebugPortWarning) {
                     Surface(
                         shape = RoundedCornerShape(8.dp),
@@ -725,6 +907,8 @@ private fun PortForwardRuleDialog(
                         enabled = initial?.enabled ?: true,
                         existingRules = existingRules,
                         ignoreIndex = ignoreIndex,
+                        capabilities = capabilities,
+                        entranceAddress = entranceAddress,
                     )
                     if (error != null || rule == null) {
                         validationError = error ?: PortForwardValidationError.InvalidListenPort
@@ -753,6 +937,10 @@ private fun validationMessage(error: PortForwardValidationError): String = strin
         PortForwardValidationError.TooManyTotalPorts -> R.string.rusttier_pf_err_too_many_ports
         PortForwardValidationError.OverlappingRule -> R.string.rusttier_pf_err_overlap
         PortForwardValidationError.InvalidSourceCidr -> R.string.rusttier_pf_err_source_cidr
+        PortForwardValidationError.InvalidIpv4SourceCidr -> R.string.rusttier_pf_err_source_cidr_ipv4
         PortForwardValidationError.TooManySources -> R.string.rusttier_pf_err_too_many_sources
+        PortForwardValidationError.DebugPortForbidden -> R.string.rusttier_pf_err_debug_forbidden
+        PortForwardValidationError.RulesRequiredToEnable -> R.string.rusttier_pf_err_rules_required
+        PortForwardValidationError.SelfLoopTarget -> R.string.rusttier_pf_err_self_loop
     },
 )

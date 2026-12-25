@@ -1,4 +1,4 @@
-// Reusable, host-themeable Per-App Proxy picker screen backed by :perapp.
+// Reusable, host-themeable Per-App Proxy picker screen and host route backed by :perapp.
 package org.rusttier.android.ui
 
 import android.content.ClipboardManager
@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -42,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -59,9 +61,13 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.rusttier.android.perapp.AppBulkAction
 import org.rusttier.android.perapp.InstalledApp
+import org.rusttier.android.perapp.InstalledAppsRepository
 import org.rusttier.android.perapp.PerAppListCodec
 import org.rusttier.android.perapp.PerAppMode
 import org.rusttier.android.perapp.PerAppPickerState
@@ -74,8 +80,11 @@ data class PerAppPickerNotice(
     val supported: Boolean = true,
     val liveAppliesImmediately: Boolean = false,
     val showIncludeRootOption: Boolean = false,
+    val appliedToCurrentSession: Boolean? = null,
+    val customApplyHint: String? = null,
     val unresolvedPackages: List<String> = emptyList(),
     val sharedUidPackages: List<String> = emptyList(),
+    val warnings: List<String> = emptyList(),
     val lastError: String? = null,
 )
 
@@ -116,6 +125,128 @@ fun drawableToImageBitmap(drawable: Drawable, sizePx: Int = 96): ImageBitmap {
     return bitmap.asImageBitmap()
 }
 
+@Composable
+fun RustTierPerAppRoute(
+    host: RustTierPerAppHost,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    containerColor: Color = RustTierTheme.colorScheme.background,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val catalog = remember(context) { InstalledAppsRepository(context.applicationContext) }
+    val iconCache = remember { mutableMapOf<String, ImageBitmap?>() }
+
+    var state by remember { mutableStateOf(PerAppPickerState(loading = true)) }
+    var summary by remember { mutableStateOf(PerAppRuntimeSummary()) }
+    var inspection by remember { mutableStateOf<PerAppSelectionInspection?>(null) }
+    var installedPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var saving by remember { mutableStateOf(false) }
+
+    val saveFailedText = stringResource(R.string.rusttier_perapp_save_failed)
+
+    BackHandler(onBack = onBack)
+
+    LaunchedEffect(host) {
+        try {
+            val loadedSummary = host.loadSummary()
+            val apps = catalog.loadApps()
+            val census = catalog.installedPackageNames()
+            summary = loadedSummary
+            installedPackages = census
+            val initialSelected = if (host.pruneUninstalledOnOpen) {
+                PerAppSelection.pruneUninstalled(loadedSummary.policy.packages, census)
+            } else {
+                loadedSummary.policy.packages
+            }
+            state = PerAppPickerState(
+                loading = false,
+                selectionMode = loadedSummary.policy.toUiSelectionMode(),
+                selected = initialSelected,
+                includeRoot = loadedSummary.policy.includeRoot,
+                allUsers = loadedSummary.policy.allUsers,
+                apps = apps,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            summary = summary.copy(lastError = error.message ?: error.javaClass.simpleName)
+            state = state.copy(loading = false)
+        }
+    }
+
+    LaunchedEffect(host, state.loading, state.selectionMode, state.selected, state.includeRoot) {
+        if (!state.loading) {
+            inspection = try {
+                host.inspectSelection(state.toPolicy())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                PerAppSelectionInspection(lastError = error.message ?: error.javaClass.simpleName)
+            }
+        }
+    }
+
+    val saveAction: () -> Unit = {
+        if (!saving && !state.loading) {
+            saving = true
+            scope.launch {
+                val targetPolicy = state.toPolicy()
+                val result = host.savePolicy(targetPolicy)
+                saving = false
+                result.onSuccess { updated ->
+                    summary = updated
+                    onBack()
+                }.onFailure { error ->
+                    val detail = error.message?.takeIf(String::isNotBlank)
+                    snackbarHostState.showSnackbar(
+                        if (detail != null) "$saveFailedText: $detail" else saveFailedText,
+                    )
+                }
+            }
+        }
+    }
+
+    val currentInspection = inspection
+    PerAppPickerScreen(
+        state = state,
+        installedPackages = installedPackages,
+        onStateChange = { state = it },
+        onSave = saveAction,
+        onBack = onBack,
+        loadIcon = { pkg ->
+            if (iconCache.containsKey(pkg)) {
+                iconCache[pkg]
+            } else {
+                val drawable = catalog.loadIcon(pkg)
+                val bitmap = drawable?.let {
+                    withContext(Dispatchers.Default) {
+                        runCatching { drawableToImageBitmap(it) }.getOrNull()
+                    }
+                }
+                iconCache[pkg] = bitmap
+                bitmap
+            }
+        },
+        modifier = modifier,
+        notice = PerAppPickerNotice(
+            supported = summary.supported,
+            liveAppliesImmediately = summary.liveAppliesImmediately,
+            showIncludeRootOption = host.showIncludeRootOption,
+            appliedToCurrentSession = summary.appliedToCurrentSession,
+            customApplyHint = summary.customApplyHint,
+            unresolvedPackages = currentInspection?.unresolvedPackages ?: summary.unresolvedPackages,
+            sharedUidPackages = currentInspection?.sharedUidPackages ?: summary.sharedUidPackages,
+            warnings = currentInspection?.warnings ?: summary.warnings,
+            lastError = currentInspection?.lastError ?: summary.lastError,
+        ),
+        saving = saving,
+        snackbarHostState = snackbarHostState,
+        containerColor = containerColor,
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PerAppPickerScreen(
@@ -136,6 +267,7 @@ fun PerAppPickerScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val scheme = RustTierTheme.colorScheme
+    val extended = RustTierTheme.colors
     var menuOpen by remember { mutableStateOf(false) }
 
     val importedFormat = stringResource(R.string.rusttier_perapp_imported)
@@ -351,10 +483,15 @@ fun PerAppPickerScreen(
                 val hint = if (state.selected.isEmpty()) {
                     stringResource(R.string.rusttier_perapp_disabled_hint)
                 } else {
-                    val applyHint = if (notice.liveAppliesImmediately) {
-                        stringResource(R.string.rusttier_perapp_live_apply)
-                    } else {
-                        stringResource(R.string.rusttier_perapp_restart_required)
+                    val applyHint = notice.customApplyHint ?: when {
+                        notice.appliedToCurrentSession == true ->
+                            stringResource(R.string.rusttier_perapp_applied_current)
+                        notice.appliedToCurrentSession == false ->
+                            stringResource(R.string.rusttier_perapp_pending_reconnect)
+                        notice.liveAppliesImmediately ->
+                            stringResource(R.string.rusttier_perapp_live_apply)
+                        else ->
+                            stringResource(R.string.rusttier_perapp_restart_required)
                     }
                     stringResource(
                         R.string.rusttier_perapp_status,
@@ -409,7 +546,7 @@ fun PerAppPickerScreen(
                             notice.sharedUidPackages.size,
                         ),
                         style = MaterialTheme.typography.bodySmall,
-                        color = scheme.onSurfaceVariant,
+                        color = extended.onWarningContainer,
                     )
                 }
                 if (notice.unresolvedPackages.isNotEmpty()) {
@@ -419,7 +556,14 @@ fun PerAppPickerScreen(
                             notice.unresolvedPackages.size,
                         ),
                         style = MaterialTheme.typography.bodySmall,
-                        color = scheme.onSurfaceVariant,
+                        color = extended.onWarningContainer,
+                    )
+                }
+                notice.warnings.forEach { warning ->
+                    Text(
+                        text = warning,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extended.onWarningContainer,
                     )
                 }
                 notice.lastError?.let { errorText ->

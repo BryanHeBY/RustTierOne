@@ -82,4 +82,64 @@ class PortForwardingModelsTest {
             PortForwardValidation.parseAllowedSources("not-a-cidr").second,
         )
     }
+
+    @Test
+    fun enforcesHostedCapabilitiesDebugPortBlockIpv4OnlyAndSelfLoop() {
+        val hosted = PortForwardCapabilities(
+            forbidsDebugPorts = true,
+            supportsIpv6Sources = false,
+            requiresRulesToEnable = true,
+            supportsEntranceSelection = true,
+            hostedScopeNotice = true,
+        )
+
+        val (_, debugErr) = PortForwardValidation.validateRule(
+            protocol = PortForwardProtocol.Tcp,
+            listenText = "31555",
+            targetAddressText = "127.0.0.1",
+            targetPortText = "5555",
+            labelText = "adb",
+            enabled = true,
+            existingRules = emptyList(),
+            capabilities = hosted,
+        )
+        assertEquals(PortForwardValidationError.DebugPortForbidden, debugErr)
+
+        val (_, loopErr) = PortForwardValidation.validateRule(
+            protocol = PortForwardProtocol.Both,
+            listenText = "31022",
+            targetAddressText = "10.244.4.10",
+            targetPortText = "31022",
+            labelText = "",
+            enabled = true,
+            existingRules = emptyList(),
+            capabilities = hosted,
+            entranceAddress = "10.244.4.10",
+        )
+        assertEquals(PortForwardValidationError.SelfLoopTarget, loopErr)
+
+        val existing = (0 until 16).map { i ->
+            PortForwardRule(PortForwardProtocol.Both, 20000 + i, null, "127.0.0.1", 20000 + i)
+        }
+        val (_, capErr) = PortForwardValidation.validateRule(
+            protocol = PortForwardProtocol.Tcp,
+            listenText = "21000",
+            targetAddressText = "127.0.0.1",
+            targetPortText = "21000",
+            labelText = "",
+            enabled = true,
+            existingRules = existing,
+            capabilities = hosted,
+        )
+        assertEquals(PortForwardValidationError.TooManyRules, capErr)
+
+        assertEquals(
+            PortForwardValidationError.InvalidIpv4SourceCidr,
+            PortForwardValidation.parseAllowedSources("fd18::/64", hosted).second,
+        )
+        assertEquals(
+            listOf("10.244.4.0/24"),
+            PortForwardValidation.parseAllowedSources("10.244.4.9/24", hosted).first,
+        )
+    }
 }
