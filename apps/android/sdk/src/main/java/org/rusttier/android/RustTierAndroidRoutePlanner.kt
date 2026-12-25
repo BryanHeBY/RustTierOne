@@ -97,9 +97,7 @@ object RustTierAndroidRoutePlanner {
         val decisions = offered.map { route ->
             val physicalWinners = exclusions.filter { it.overlaps(route) && physicalWins(it, route, preference) }
             val hostWinners = hostNetworks.filter { it.overlaps(route) }
-            val installed = (physicalWinners + hostWinners).fold(listOf(route)) { remaining, winner ->
-                remaining.flatMap { it.subtract(winner) }
-            }
+            val installed = route.excluding(physicalWinners + hostWinners)
             RouteDecision(route.value(), installed.map { it.value() },
                 physicalWinners.map { it.value() }, hostWinners.map { it.value() })
         }
@@ -124,18 +122,4 @@ object RustTierAndroidRoutePlanner {
         preference == Preference.PreferLocal || physical.length >= vpn.length
 
     private fun HostedPrefix.value() = Prefix(address(), length)
-
-    private fun HostedPrefix.overlaps(other: HostedPrefix): Boolean =
-        if (length <= other.length) contains(other.address()) else other.contains(address())
-
-    private fun HostedPrefix.subtract(other: HostedPrefix): List<HostedPrefix> {
-        if (!overlaps(other)) return listOf(this)
-        if (other.length <= length) return emptyList()
-        // The siblings along the excluded prefix's path cover exactly the remainder.
-        return (length until other.length).map { bit ->
-            val bytes = other.address().address
-            bytes[bit / 8] = (bytes[bit / 8].toInt() xor (0x80 ushr (bit % 8))).toByte()
-            checkNotNull(HostedPrefix.fromAddress(bytes, bit + 1)).network()
-        }
-    }
 }

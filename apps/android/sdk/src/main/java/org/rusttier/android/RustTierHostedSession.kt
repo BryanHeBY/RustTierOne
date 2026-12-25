@@ -2,6 +2,7 @@ package org.rusttier.android
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.RouteInfo
@@ -123,6 +124,7 @@ data class HostedAndroidInstallation(
     val key: HostedRouteKey,
     val network: Network,
     val interfaceName: String,
+    val physicalLan: HostedPhysicalLan = HostedPhysicalLan(),
 )
 
 class HostedRouteOffer internal constructor(
@@ -204,6 +206,21 @@ sealed interface HostedOpen {
     data object VpnConsentRequired : HostedOpen
 }
 
+/** Collect normalized route prefixes of [type] belonging to this [LinkProperties] interface. */
+@RequiresApi(33)
+fun LinkProperties.hostedRoutePrefixes(type: Int): Set<HostedPrefix> {
+    val iface = interfaceName
+    return routes.mapNotNull { entry ->
+        if (entry.type != type) return@mapNotNull null
+        val matchesInterface = when (type) {
+            RouteInfo.RTN_THROW -> entry.`interface` == null || (iface != null && entry.`interface` == iface)
+            else -> iface != null && entry.`interface` == iface
+        }
+        if (!matchesInterface) return@mapNotNull null
+        HostedPrefix.fromAddress(entry.destination.address.address, entry.destination.prefixLength)?.network()
+    }.toSet()
+}
+
 /** Android evidence is always observed outside the native packet lock. */
 @RequiresApi(33)
 private class AndroidHostedProof(
@@ -231,17 +248,24 @@ private class AndroidHostedProof(
         val addresses = properties.linkAddresses.mapNotNull { entry ->
             HostedPrefix.fromAddress(entry.address.address, entry.prefixLength)
         }.toSet()
-        val routes = properties.routes.mapNotNull { entry ->
-            if (entry.type != RouteInfo.RTN_UNICAST || entry.`interface` != installed.interfaceName) return@mapNotNull null
-            HostedPrefix.fromAddress(entry.destination.address.address, entry.destination.prefixLength)?.network()
-        }.toSet()
+        val routes = properties.hostedRoutePrefixes(RouteInfo.RTN_UNICAST)
+        val excludedRoutes = properties.hostedRoutePrefixes(RouteInfo.RTN_THROW)
 
         // Fail if the Android owner changed the precise installation during the
         // (out-of-lock) system reads. The native commit additionally fences a
         // selection change, underlay change or revoke after this observation.
         val sameOwner = currentInstallation() == installed && isOwnVpn()
         val stillConsented = VpnService.prepare(context) == null
-        return HostedInstalledEvidence(key, stillConsented, sameOwner, properties.mtu, addresses, routes)
+        return HostedInstalledEvidence(
+            key = key,
+            consentGranted = stillConsented,
+            ownedVpn = sameOwner,
+            mtu = properties.mtu,
+            addresses = addresses,
+            routes = routes,
+            excludedRoutes = excludedRoutes,
+            physicalLan = installed.physicalLan,
+        )
     }
 }
 
@@ -264,7 +288,7 @@ class RustTierHostedSession private constructor(
     internal fun serviceForwardingOwnerIdentity(): Any = identity
 
     /** For a private native C adapter in the same owner. Check optional SDK exports first. */
-    internal fun privateSdkOwnerId(): Long = if (closed.get()) 0 else id
+    fun privateSdkOwnerId(): Long = if (closed.get()) 0 else id
 
     companion object {
         fun open(
@@ -538,7 +562,7 @@ class RustTierHostedSession private constructor(
     }
 
     /** Bind only the transport actually observed on the installed host VPN. */
-    internal fun acknowledgeTransport(offer: HostedRouteOffer, local: java.net.Inet4Address, width: Int): Boolean {
+    fun acknowledgeTransport(offer: HostedRouteOffer, local: java.net.Inet4Address, width: Int): Boolean {
         HostedFinalWrite.requireOutside()
         if (!owns(offer)) return false
         val current = routeProposal()?.takeIf { it.key == offer.key } ?: return false

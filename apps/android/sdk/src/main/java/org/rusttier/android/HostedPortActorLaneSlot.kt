@@ -3,8 +3,8 @@ package org.rusttier.android
 import java.io.Closeable
 
 /** A single optional SDK lane owned by the existing TUN packet actor. */
-internal class HostedPortActorLaneSlot<Lane : Closeable> {
-    internal class Plan<Lane : Closeable>(
+class HostedPortActorLaneSlot<Lane : Closeable> {
+    class Plan<Lane : Closeable>(
         val current: () -> Boolean,
         val open: () -> Lane?,
         // True means that an SDK request exists and must provide a terminal receipt.

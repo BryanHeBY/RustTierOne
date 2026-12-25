@@ -32,13 +32,44 @@ data class HostedPrefix private constructor(
         length,
     )
 
-    internal fun address(): InetAddress = InetAddress.getByAddress(octets.map(Int::toByte).toByteArray())
+    fun address(): InetAddress = InetAddress.getByAddress(octets.map(Int::toByte).toByteArray())
+
+    fun cidr(): String {
+        val addr = address()
+        val host = if (octets.size == 16 && addr.address.size == 4) {
+            "::ffff:${addr.hostAddress}"
+        } else {
+            addr.hostAddress
+        }
+        return "$host/$length"
+    }
 
     fun contains(address: InetAddress): Boolean =
         fromAddress(address.address, length)?.network() == network()
 
+    fun overlaps(other: HostedPrefix): Boolean =
+        octets.size == other.octets.size &&
+            if (length <= other.length) contains(other.address()) else other.contains(address())
+
+    fun excluding(other: HostedPrefix): List<HostedPrefix> {
+        val base = network()
+        val cut = other.network()
+        if (!base.overlaps(cut)) return listOf(base)
+        if (cut.length <= base.length) return emptyList()
+        return (base.length until cut.length).map { bit ->
+            val bytes = cut.address().address
+            bytes[bit / 8] = (bytes[bit / 8].toInt() xor (0x80 ushr (bit % 8))).toByte()
+            checkNotNull(fromAddress(bytes, bit + 1)).network()
+        }
+    }
+
+    fun excluding(others: Iterable<HostedPrefix>): List<HostedPrefix> =
+        others.fold(listOf(network())) { remaining, other ->
+            remaining.flatMap { it.excluding(other) }
+        }
+
     companion object {
-        internal fun numericAddress(value: String): InetAddress? {
+        fun numericAddress(value: String): InetAddress? {
             if (value.length !in 2..45) return null
             val bytes = if (':' in value) ipv6(value) else ipv4(value)
             return bytes?.let { InetAddress.getByAddress(it.map(Int::toByte).toByteArray()) }
@@ -114,12 +145,57 @@ data class HostedRouteKey(
     }
 }
 
+data class HostedPhysicalLan(
+    val routes: Set<HostedPrefix> = emptySet(),
+    val addresses: Set<HostedPrefix> = emptySet(),
+) {
+    val isEmpty: Boolean get() = routes.isEmpty() && addresses.isEmpty()
+}
+
 @ConsistentCopyVisibility
 data class HostedRoutePlan private constructor(
     val mtu: Int,
     val addresses: Set<HostedPrefix>,
     val routes: Set<HostedPrefix>,
+    val additionalLocalExclusions: Set<HostedPrefix> = emptySet(),
 ) {
+    fun forPhysicalLan(
+        lan: HostedPhysicalLan,
+        preference: RustTierAndroidRoutePlanner.Preference =
+            RustTierAndroidRoutePlanner.Preference.LongestPrefixPreferLocalOnTie,
+    ): HostedRoutePlan? {
+        if (lan.isEmpty) return this
+        val physicalRoutes = lan.routes.map(HostedPrefix::network).filter { it.length > 0 }
+        val planned = RustTierAndroidRoutePlanner.plan(
+            assignedAddresses = addresses.map(HostedPrefix::cidr),
+            admittedRoutes = routes.map(HostedPrefix::cidr),
+            physicalPreferredRoutes = physicalRoutes.map(HostedPrefix::cidr),
+            physicalAddresses = lan.addresses.map(HostedPrefix::cidr),
+            preference = preference,
+        ) as? RustTierAndroidRoutePlanner.Result.Planned ?: return null
+        val plannedRoutes = planned.vpnRoutes.mapNotNull { prefix ->
+            HostedPrefix.fromAddress(prefix.address.address, prefix.length)?.network()
+        }.toSet()
+        val connectedNetworks = addresses.map(HostedPrefix::network)
+        val exclusions = if (!planned.connectedRoutesRequireExclusions) {
+            emptySet()
+        } else {
+            planned.physicalExclusions.mapNotNull { prefix ->
+                HostedPrefix.fromAddress(prefix.address.address, prefix.length)?.network()
+            }.filter { exclusion ->
+                connectedNetworks.any { connected ->
+                    connected.overlaps(exclusion) && exclusion.length >= connected.length
+                }
+            }.toSet()
+        }
+        return HostedRoutePlan(
+            mtu = mtu,
+            addresses = addresses,
+            routes = plannedRoutes,
+            additionalLocalExclusions = additionalLocalExclusions + exclusions,
+        )
+    }
+
     companion object {
         fun parse(mtu: Int, addresses: List<String>, routes: List<String>, dnsRequested: Boolean): HostedRoutePlan? {
             if (dnsRequested || mtu !in 40..65535 || addresses.size !in 1..1024 ||
@@ -145,13 +221,19 @@ internal data class HostedInstalledEvidence(
     val mtu: Int,
     val addresses: Set<HostedPrefix>,
     val routes: Set<HostedPrefix>,
+    val excludedRoutes: Set<HostedPrefix> = emptySet(),
+    val physicalLan: HostedPhysicalLan = HostedPhysicalLan(),
 )
 
 internal object HostedRouteAdmission {
     fun check(key: HostedRouteKey, plan: HostedRoutePlan, evidence: HostedInstalledEvidence?): HostedRouteVerdict {
         if (evidence != null && !evidence.consentGranted) return HostedRouteVerdict.PermissionDenied
-        if (evidence == null || evidence.key != key || !evidence.ownedVpn || evidence.mtu != plan.mtu ||
-            !evidence.addresses.containsAll(plan.addresses) || !evidence.routes.containsAll(plan.routes)
+        val effective = evidence?.let { plan.forPhysicalLan(it.physicalLan) }
+        if (evidence == null || effective == null || evidence.key != key || !evidence.ownedVpn ||
+            evidence.mtu != effective.mtu ||
+            !evidence.addresses.containsAll(effective.addresses) ||
+            !evidence.routes.containsAll(effective.routes) ||
+            !evidence.excludedRoutes.containsAll(effective.additionalLocalExclusions)
         ) return HostedRouteVerdict.InstallFailed
         // The outer TUN is allowed to carry other owners' routes. Only the
         // exact private entries in this offer are acknowledged for RustTier.
