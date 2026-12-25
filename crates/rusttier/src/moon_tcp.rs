@@ -167,6 +167,43 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
         }
     }
 
+    #[cfg(feature = "hosted-service-ports")]
+    async fn send_service(
+        &self,
+        packet: OutgoingPacket,
+        authority: Arc<crate::ServiceReplyAuthority>,
+    ) -> io::Result<()> {
+        if packet.socket < FIRST_STREAM_SOCKET {
+            return self.underlay.send_service(packet, authority).await;
+        }
+        if !self.allow_path(None, packet.socket, packet.remote) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let connections = self.shared.connections.read().unwrap();
+        let session = connections
+            .get(&packet.socket)
+            .ok_or(io::ErrorKind::NotConnected)?;
+        authority
+            .with_current(|| {
+                session
+                    .outgoing
+                    .try_send(packet.payload)
+                    .map_err(|error| match error {
+                        mpsc::error::TrySendError::Full(_) => {
+                            #[cfg(feature = "speed-diagnostics")]
+                            {
+                                session.observations.lock().unwrap().totals.ordinary_full += 1;
+                            }
+                            io::Error::from(io::ErrorKind::WouldBlock)
+                        }
+                        mpsc::error::TrySendError::Closed(_) => {
+                            io::Error::from(io::ErrorKind::NotConnected)
+                        }
+                    })
+            })
+            .and_then(|result| result)
+    }
+
     async fn send_group(&self, packets: Vec<OutgoingPacket>) -> io::Result<()> {
         let Some(first) = packets.first() else {
             return Ok(());

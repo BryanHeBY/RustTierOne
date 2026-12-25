@@ -9,6 +9,8 @@ publish = false
 
 [features]
 default = ["moon-endpoints", "peer-display-names", "peer-speed-test"]
+hosted-sdk = []
+hosted-service-ports = ["hosted-sdk"]
 moon-endpoints = ["tokio/io-util"]
 peer-display-names = []
 peer-speed-test = ["dep:getrandom"]

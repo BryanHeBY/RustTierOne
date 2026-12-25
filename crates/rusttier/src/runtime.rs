@@ -4,6 +4,8 @@
 //! that owner through a bounded queue and receive snapshots by value.
 
 mod multicast;
+#[cfg(feature = "hosted-sdk")]
+pub(crate) mod owned_ingress;
 mod port;
 mod worker;
 
@@ -132,6 +134,34 @@ impl NodeRuntime {
         transport: impl WireTransport,
         options: NodeOptions,
     ) -> Result<Self, RuntimeError> {
+        Self::start_inner(
+            store,
+            transport,
+            options,
+            #[cfg(feature = "hosted-sdk")]
+            None,
+        )
+        .await
+    }
+
+    /// Start a native node with hosted owned-IP ingress bound to the supplied inbox.
+    #[cfg(feature = "hosted-sdk")]
+    pub async fn start_with_owned_ip_ingress(
+        store: impl StateStore + Send + 'static,
+        transport: impl WireTransport,
+        options: NodeOptions,
+        inbox: Arc<owned_ingress::OwnedIpInbox>,
+    ) -> Result<Self, RuntimeError> {
+        inbox.bind_runtime()?;
+        Self::start_inner(store, transport, options, Some(inbox)).await
+    }
+
+    async fn start_inner(
+        store: impl StateStore + Send + 'static,
+        transport: impl WireTransport,
+        options: NodeOptions,
+        #[cfg(feature = "hosted-sdk")] owned_ingress: Option<Arc<owned_ingress::OwnedIpInbox>>,
+    ) -> Result<Self, RuntimeError> {
         let (commands, requests) = mpsc::channel(COMMAND_CAPACITY);
         let (stop, stopped) = oneshot::channel();
         let (ready, started) = oneshot::channel();
@@ -145,7 +175,15 @@ impl NodeRuntime {
                         .enable_all()
                         .build()?;
                     runtime.block_on(run(
-                        store, transport, options, requests, stopped, ready, events,
+                        store,
+                        transport,
+                        options,
+                        requests,
+                        stopped,
+                        ready,
+                        events,
+                        #[cfg(feature = "hosted-sdk")]
+                        owned_ingress,
                     ))
                 })();
                 let _ = finished.send(result);
@@ -364,6 +402,52 @@ impl NodeHandle {
     /// Read a single peer and its current paths.
     pub async fn peer(&self, id: u64) -> Result<Option<PeerInfo>, RuntimeError> {
         self.request(|reply| Command::Peer(id, reply)).await
+    }
+
+    /// Queue a reverse-mapped hosted service reply without blocking the caller.
+    #[cfg(feature = "hosted-service-ports")]
+    pub fn try_service_reply(
+        &self,
+        reply: crate::hosted_service_ports::ServiceReply,
+    ) -> io::Result<()> {
+        self.commands
+            .try_send(Command::ServiceReply(reply))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                mpsc::error::TrySendError::Closed(_) => io::ErrorKind::BrokenPipe.into(),
+            })
+    }
+
+    /// Look up a peer's controller-certified private IPv4 address for an authorized network revision.
+    /// Must be called from outside the node owner thread.
+    #[cfg(feature = "hosted-sdk")]
+    pub fn hosted_peer_ipv4(
+        &self,
+        member: u64,
+        network: u64,
+        revision: u64,
+    ) -> Option<std::net::Ipv4Addr> {
+        if member == 0 || member >> 40 != 0 || network >> 24 == 0 || revision == 0 {
+            return None;
+        }
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        let command = Command::HostedPeerIpv4 {
+            member,
+            network,
+            revision,
+            reply,
+        };
+        let sent = if tokio::runtime::Handle::try_current().is_ok() {
+            self.commands.try_send(command).is_ok()
+        } else {
+            self.commands.blocking_send(command).is_ok()
+        };
+        if !sent {
+            return None;
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .ok()
+            .flatten()
     }
 
     /// Read controller-certified addresses already learned for the requested peers.

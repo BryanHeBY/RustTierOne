@@ -234,6 +234,33 @@ impl<S: StateStore> Node<S> {
         self.callbacks.halted
     }
 
+    /// Enable the node's synchronous owned-IP ingress callback for hosted single-TUN runtimes.
+    #[cfg(feature = "hosted-sdk")]
+    pub fn enable_owned_ip_ingress(&mut self) -> Result<(), Error> {
+        self.call(|node| {
+            // SAFETY: The node is exclusively owned and the callback matches this node's store type.
+            unsafe {
+                ffi::ZT_RustTier_setOwnedIpIngress(node, Some(callbacks::deliver_owned_ip::<S>));
+            }
+            ffi::ZT_RESULT_OK
+        })
+    }
+
+    #[cfg(feature = "hosted-service-ports")]
+    pub(crate) fn with_private_service<T>(
+        &mut self,
+        operation: impl FnOnce(*mut ffi::ZT_Node) -> T,
+    ) -> Result<T, Error> {
+        if self.callbacks.halted {
+            return Err(Error::Halted);
+        }
+        let result = operation(self.raw.as_ptr());
+        if let Some(error) = self.callbacks.error.take() {
+            return Err(error);
+        }
+        Ok(result)
+    }
+
     /// Request membership. The network may still be waiting for authorization.
     pub fn join(&mut self, network: u64) -> Result<(), Error> {
         self.load_paused_networks()?;

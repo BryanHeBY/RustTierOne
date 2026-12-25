@@ -161,6 +161,11 @@ pub trait Host {
     }
     /// Deliver an inbound Ethernet frame to the corresponding host network port.
     fn deliver_frame(&mut self, network: u64, frame: EthernetFrame<'_>);
+    /// Deliver an authenticated IPv4 packet to hosted owned-IP ingress. Return `true` if claimed.
+    #[cfg(feature = "hosted-sdk")]
+    fn deliver_owned_ip(&mut self, _frame: crate::OwnedIpFrame) -> bool {
+        false
+    }
     /// Apply the requested port operation and report failures to the native engine.
     fn configure_port(&mut self, operation: PortOperation, config: NetworkConfig)
     -> io::Result<()>;

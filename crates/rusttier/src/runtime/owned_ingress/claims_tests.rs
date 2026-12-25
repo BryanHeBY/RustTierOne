@@ -2,9 +2,7 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use super::super::OwnedIpInbox;
-use crate::private_service_ports::{
-    ServiceNetworkPortRule, ServicePortPolicy, ServiceSourcePrefix,
-};
+use crate::hosted_service_ports::{ServiceNetworkPortRule, ServicePortPolicy, ServiceSourcePrefix};
 use crate::{EthernetFrame, OwnedIpOrigin};
 
 const NETWORK: u64 = 0x1234_5678_9a12_3456;
@@ -89,7 +87,7 @@ fn shared_mapping_keeps_ordinary_packets_through_the_same_rt_address() {
 fn claimed_port_denial_never_falls_back_and_retired_ports_do_not_claim_the_address() {
     let inbox = Arc::new(OwnedIpInbox::default());
     let previous = policy(Ipv4Addr::new(10, 242, 1, 0), 30022, 6);
-    let bytes = crate::private_service_ports::rewrite(&packet(6, 30022), true, ADDRESS, 30022);
+    let bytes = crate::hosted_service_ports::rewrite(&packet(6, 30022), true, ADDRESS, 30022);
     assert!(policy(SOURCE_NET, 30022, 6).accepts(
         OwnedIpOrigin {
             network: NETWORK,

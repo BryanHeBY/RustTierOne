@@ -29,6 +29,8 @@
 
 mod bond;
 mod host;
+#[cfg(feature = "hosted-service-ports")]
+pub mod hosted_service_ports;
 mod identity;
 mod ip;
 mod managed_ip;
@@ -41,6 +43,8 @@ mod moon_endpoints;
 mod moon_tcp;
 mod net;
 mod node;
+#[cfg(feature = "hosted-sdk")]
+mod owned_ip_ingress;
 #[cfg(feature = "peer-display-names")]
 mod peer_display_names;
 #[cfg(feature = "peer-speed-test")]
@@ -82,6 +86,10 @@ pub use net::{
     AddressScope, MAX_PHYSICAL_PATHS, PhysicalPathConfig, address_scope, is_global_underlay_address,
 };
 pub use node::{Error, NetworkMembership, Node, NodeId, NodeOptions, NodeStatus, TopologyStatus};
+#[cfg(feature = "hosted-service-ports")]
+pub use owned_ip_ingress::ServiceReplyAuthority;
+#[cfg(feature = "hosted-sdk")]
+pub use owned_ip_ingress::{OwnedIpFrame, OwnedIpOrigin};
 #[cfg(feature = "peer-display-names")]
 pub use peer_display_names::{DisplayedPeerName, PeerDisplayNameConfig, PeerNameSource};
 #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
@@ -92,6 +100,8 @@ pub use peer_speed_test::{
     PeerSpeedTestError, PeerSpeedTestOptions, PeerSpeedTestPhase, PeerSpeedTestProgress,
     PeerSpeedTestResult, PeerSpeedTestSupport,
 };
+#[cfg(feature = "hosted-sdk")]
+pub use runtime::owned_ingress::{OwnedIpInbox, OwnedIpRoute, OwnedIpSubscription};
 pub use runtime::{
     FramePort, FrameSender, NodeHandle, NodeRuntime, OwnedFrame, ReceivedFrame, RuntimeError,
     RuntimeEvent, RuntimeQueueStats,

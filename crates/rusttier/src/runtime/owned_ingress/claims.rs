@@ -1,15 +1,15 @@
 //! Decides which packets belong to a dedicated consumer or a shared port mapping.
 //! Nothing here authenticates a peer or grants a TUN write.
 
-#[cfg(feature = "private-service-ports")]
-use crate::private_service_ports::ServicePortPolicy;
+#[cfg(feature = "hosted-service-ports")]
+use crate::hosted_service_ports::ServicePortPolicy;
 
 pub(super) enum Claim {
     // The older ingress API deliberately reserves a whole dedicated address.
     Exclusive {
         service: bool,
     },
-    #[cfg(feature = "private-service-ports")]
+    #[cfg(feature = "hosted-service-ports")]
     Shared(PortClaims),
 }
 
@@ -18,7 +18,7 @@ impl Claim {
         Self::Exclusive { service: false }
     }
 
-    #[cfg(feature = "private-service-ports")]
+    #[cfg(feature = "hosted-service-ports")]
     pub(super) fn service(policy: &ServicePortPolicy) -> Self {
         let Some(ports) = policy.shared_entrance_ports() else {
             return Self::Exclusive { service: true };
@@ -42,9 +42,9 @@ impl Claim {
     pub(super) fn can_follow(&self, next: &Self) -> bool {
         match (self, next) {
             (Self::Exclusive { service: old }, Self::Exclusive { service: new }) => !old || *new,
-            #[cfg(feature = "private-service-ports")]
+            #[cfg(feature = "hosted-service-ports")]
             (Self::Shared(_), Self::Shared(_)) => true,
-            #[cfg(feature = "private-service-ports")]
+            #[cfg(feature = "hosted-service-ports")]
             _ => false,
         }
     }
@@ -54,9 +54,9 @@ impl Claim {
     pub(super) fn extend(&mut self, next: Self) {
         match (self, next) {
             (Self::Exclusive { service }, Self::Exclusive { service: next }) => *service |= next,
-            #[cfg(feature = "private-service-ports")]
+            #[cfg(feature = "hosted-service-ports")]
             (Self::Shared(current), Self::Shared(next)) => current.extend(next),
-            #[cfg(feature = "private-service-ports")]
+            #[cfg(feature = "hosted-service-ports")]
             _ => unreachable!("incompatible ingress ownership"),
         }
     }
@@ -64,16 +64,16 @@ impl Claim {
     pub(super) fn matches(&self, _bytes: &[u8]) -> bool {
         match self {
             Self::Exclusive { .. } => true,
-            #[cfg(feature = "private-service-ports")]
+            #[cfg(feature = "hosted-service-ports")]
             Self::Shared(ports) => ports.matches(_bytes),
         }
     }
 }
 
-#[cfg(feature = "private-service-ports")]
+#[cfg(feature = "hosted-service-ports")]
 const PORT_WORDS: usize = 1024;
 
-#[cfg(feature = "private-service-ports")]
+#[cfg(feature = "hosted-service-ports")]
 #[derive(Default)]
 pub(super) struct PortClaims {
     // Fixed-size per protocol, even if the user repeatedly changes the rules.
@@ -81,7 +81,7 @@ pub(super) struct PortClaims {
     udp: Option<Box<[u64; PORT_WORDS]>>,
 }
 
-#[cfg(feature = "private-service-ports")]
+#[cfg(feature = "hosted-service-ports")]
 impl PortClaims {
     fn extend(&mut self, next: Self) {
         for (current, next) in [(&mut self.tcp, next.tcp), (&mut self.udp, next.udp)] {
@@ -123,6 +123,6 @@ impl PortClaims {
     }
 }
 
-#[cfg(all(test, feature = "private-service-ports"))]
+#[cfg(all(test, feature = "hosted-service-ports"))]
 #[path = "claims_tests.rs"]
 mod tests;

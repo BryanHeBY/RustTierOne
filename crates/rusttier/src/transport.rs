@@ -224,6 +224,21 @@ pub trait WireTransport: Send + Sync + 'static {
         std::future::ready(Err(io::ErrorKind::Unsupported.into()))
     }
 
+    /// Send a reverse-mapped hosted service reply under its dual flow-revocation authority.
+    #[cfg(feature = "hosted-service-ports")]
+    fn send_service(
+        &self,
+        packet: OutgoingPacket,
+        authority: std::sync::Arc<crate::ServiceReplyAuthority>,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async move {
+            if !authority.current() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            self.send(packet).await
+        }
+    }
+
     /// Send all fragments belonging to one local frame. Stream or relay transports
     /// should override this to admit the group atomically and avoid orphan heads.
     fn send_group(

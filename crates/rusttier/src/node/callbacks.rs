@@ -318,6 +318,32 @@ unsafe extern "C" fn deliver_frame<S: StateStore>(
     });
 }
 
+#[cfg(feature = "hosted-sdk")]
+pub(super) unsafe extern "C" fn deliver_owned_ip<S: StateStore>(
+    user: *mut c_void,
+    permit: *const c_void,
+    metadata: *const ffi::ZT_RustTier_OwnedIpMetadata,
+    data: *const u8,
+    length: c_uint,
+) -> c_int {
+    if user.is_null() {
+        return 0;
+    }
+    // SAFETY: The callback is synchronous with a live, exclusive context.
+    let callbacks = unsafe { &mut *user.cast::<Callbacks<S>>() };
+    callbacks
+        .guard(|callbacks| {
+            // SAFETY: Permit, metadata, and bytes belong to this synchronous native call.
+            let Some(frame) = (unsafe {
+                crate::OwnedIpFrame::from_callback(permit, metadata, data, length as usize)
+            }) else {
+                return false;
+            };
+            callbacks.host.deliver_owned_ip(frame)
+        })
+        .map_or(0, c_int::from)
+}
+
 unsafe extern "C" fn report_event<S: StateStore>(
     _: *mut ffi::ZT_Node,
     user: *mut c_void,

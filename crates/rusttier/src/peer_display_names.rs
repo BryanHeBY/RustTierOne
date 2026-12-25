@@ -328,19 +328,39 @@ mod tests {
                 reported: None,
             },
         );
-        assert!(names.query_priority(id, start + Duration::from_secs(2)).is_none());
-        assert!(names.query_priority(id, start + UNANSWERED_RETRY_INITIAL).is_some());
+        assert!(
+            names
+                .query_priority(id, start + Duration::from_secs(2))
+                .is_none()
+        );
+        assert!(
+            names
+                .query_priority(id, start + UNANSWERED_RETRY_INITIAL)
+                .is_some()
+        );
 
         let second = start + UNANSWERED_RETRY_INITIAL;
         names.queries.get_mut(&id).unwrap().requested = second;
         names.queries.get_mut(&id).unwrap().unanswered_attempts = 2;
-        assert!(names.query_priority(id, second + Duration::from_secs(9)).is_none());
-        assert!(names.query_priority(id, second + UNANSWERED_RETRY_SECOND).is_some());
+        assert!(
+            names
+                .query_priority(id, second + Duration::from_secs(9))
+                .is_none()
+        );
+        assert!(
+            names
+                .query_priority(id, second + UNANSWERED_RETRY_SECOND)
+                .is_some()
+        );
 
         let third = second + UNANSWERED_RETRY_SECOND;
         names.queries.get_mut(&id).unwrap().requested = third;
         names.queries.get_mut(&id).unwrap().unanswered_attempts = 3;
-        assert!(names.query_priority(id, third + Duration::from_secs(29)).is_none());
+        assert!(
+            names
+                .query_priority(id, third + Duration::from_secs(29))
+                .is_none()
+        );
         assert!(names.query_priority(id, third + RETRY).is_some());
     }
 
@@ -360,9 +380,21 @@ mod tests {
                 reported: Some((start, "router".into())),
             },
         );
-        assert!(names.query_priority(id, start + UNANSWERED_RETRY_INITIAL).is_none());
-        assert!(names.query_priority(id, start + UNANSWERED_RETRY_SECOND).is_none());
-        assert!(names.query_priority(id, start + Duration::from_secs(29)).is_none());
+        assert!(
+            names
+                .query_priority(id, start + UNANSWERED_RETRY_INITIAL)
+                .is_none()
+        );
+        assert!(
+            names
+                .query_priority(id, start + UNANSWERED_RETRY_SECOND)
+                .is_none()
+        );
+        assert!(
+            names
+                .query_priority(id, start + Duration::from_secs(29))
+                .is_none()
+        );
         assert!(names.query_priority(id, start + RETRY).is_some());
         assert_eq!(retry_delay(&names.queries[&id]), RETRY);
     }

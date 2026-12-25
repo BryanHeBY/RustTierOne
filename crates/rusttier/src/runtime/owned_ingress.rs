@@ -64,8 +64,8 @@ impl OwnedIpRoute {
 
 enum Admission {
     Exact(OwnedIpRoute),
-    #[cfg(feature = "private-service-ports")]
-    Service(crate::private_service_ports::ServicePortPolicy),
+    #[cfg(feature = "hosted-service-ports")]
+    Service(crate::hosted_service_ports::ServicePortPolicy),
 }
 
 struct Installed {
@@ -218,20 +218,28 @@ impl OwnedIpInbox {
     }
 
     /// Own only configured transport ports on a shared network IPv4 address.
-    /// The legacy service policy still owns its dedicated address exclusively.
-    #[cfg(feature = "private-service-ports")]
-    pub fn attach_service(self: &Arc<Self>, epoch: u64, policy: crate::private_service_ports::ServicePortPolicy) -> io::Result<OwnedIpSubscription> {
+    #[cfg(feature = "hosted-service-ports")]
+    pub fn attach_service(
+        self: &Arc<Self>,
+        epoch: u64,
+        policy: crate::hosted_service_ports::ServicePortPolicy,
+    ) -> io::Result<OwnedIpSubscription> {
         self.install(epoch, policy.key(), Admission::Service(policy))
     }
 
-    fn install(self: &Arc<Self>, epoch: u64, key: Destination, admission: Admission) -> io::Result<OwnedIpSubscription> {
+    fn install(
+        self: &Arc<Self>,
+        epoch: u64,
+        key: Destination,
+        admission: Admission,
+    ) -> io::Result<OwnedIpSubscription> {
         let mut state = self.state.lock().unwrap();
         if state.closed || state.epoch != epoch {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let ownership = match &admission {
             Admission::Exact(_) => Claim::exact(),
-            #[cfg(feature = "private-service-ports")]
+            #[cfg(feature = "hosted-service-ports")]
             Admission::Service(policy) => Claim::service(policy),
         };
         if let Some(old) = state.claimed.get(&key) {
@@ -250,10 +258,17 @@ impl OwnedIpInbox {
         }
         let gate = Arc::new(WriteGate(RwLock::new(true)));
         let (packets, receiver) = mpsc::channel(QUEUE_DEPTH);
-        let installed = Some(Installed { admission, gate: gate.clone(), packets });
+        let installed = Some(Installed {
+            admission,
+            gate: gate.clone(),
+            packets,
+        });
         match state.claimed.entry(key) {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(ClaimedDestination { ownership, installed });
+                entry.insert(ClaimedDestination {
+                    ownership,
+                    installed,
+                });
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 let claimed = entry.get_mut();
@@ -293,16 +308,16 @@ impl OwnedIpInbox {
             && let Some(installed) = &claim.installed
             && match &installed.admission {
                 Admission::Exact(route) => {
-                    #[cfg(feature = "private-service-ports")]
+                    #[cfg(feature = "hosted-service-ports")]
                     let direct = !frame.uses_managed_route();
-                    #[cfg(not(feature = "private-service-ports"))]
+                    #[cfg(not(feature = "hosted-service-ports"))]
                     let direct = true;
                     direct && route.allows(origin)
                 }
-                #[cfg(feature = "private-service-ports")]
+                #[cfg(feature = "hosted-service-ports")]
                 Admission::Service(policy) => {
-                    (!frame.uses_managed_route() || policy.accepts_managed_route_source()) &&
-                        policy.accepts(origin, frame.ip_bytes())
+                    (!frame.uses_managed_route() || policy.accepts_managed_route_source())
+                        && policy.accepts(origin, frame.ip_bytes())
                 }
             }
             && let Some(slot) = self.reserve(&installed.packets)
@@ -344,18 +359,21 @@ pub struct OwnedIpSubscription {
 
 impl OwnedIpSubscription {
     /// Whether this subscription's generation still allows packet operations.
-    #[cfg(feature = "private-service-ports")]
-    pub fn is_current(&self) -> bool { self.gate.acquire().is_ok() }
+    #[cfg(feature = "hosted-service-ports")]
+    pub fn is_current(&self) -> bool {
+        self.gate.acquire().is_ok()
+    }
 
     /// Restore a coalesced wake after a bounded turn of dropped frames.
     /// Never call for a pending writer. That case needs a TUN-writable event.
-    #[cfg(feature = "private-service-ports")]
+    #[cfg(feature = "hosted-service-ports")]
     pub fn rearm_if_queued(&self) {
         rearm_pending(&self.receiver, &self.gate, &self.inbox.ready);
     }
 
     /// Take one authenticated receipt for dispatch on the app's packet actor.
     /// Empty returns None and a revoked route reports PermissionDenied.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> io::Result<Option<OwnedIpFrame>> {
         let _active = self.gate.acquire()?;
         for _ in 0..QUEUE_DEPTH {
@@ -372,7 +390,7 @@ impl OwnedIpSubscription {
     }
 }
 
-#[cfg(feature = "private-service-ports")]
+#[cfg(feature = "hosted-service-ports")]
 fn rearm_pending<T>(receiver: &mpsc::Receiver<T>, gate: &WriteGate, ready: &Notify) {
     // A producer arriving after an empty check issues its own notification.
     if let Ok(_live) = gate.acquire()
@@ -382,7 +400,7 @@ fn rearm_pending<T>(receiver: &mpsc::Receiver<T>, gate: &WriteGate, ready: &Noti
     }
 }
 
-#[cfg(all(test, feature = "private-service-ports"))]
+#[cfg(all(test, feature = "hosted-service-ports"))]
 #[test]
 fn rearm_only_queued_work_on_a_live_subscription() {
     let (sender, mut receiver) = mpsc::channel(QUEUE_DEPTH);
@@ -418,7 +436,8 @@ impl Drop for OwnedIpSubscription {
     fn drop(&mut self) {
         let mut state = self.inbox.state.lock().unwrap();
         if let Some(slot) = state.claimed.get_mut(&self.key)
-            && slot.installed
+            && slot
+                .installed
                 .as_ref()
                 .is_some_and(|entry| Arc::ptr_eq(&entry.gate, &self.gate))
         {
@@ -430,5 +449,70 @@ impl Drop for OwnedIpSubscription {
 }
 
 #[cfg(test)]
-#[path = "owned_ingress_wire_tests.rs"]
-mod wire_tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbox_epoch_advance_and_close_invalidate_subscriptions() {
+        let inbox = Arc::new(OwnedIpInbox::default());
+        let initial = inbox.epoch();
+        assert!(initial > 0);
+        inbox.bind_runtime().unwrap();
+        assert!(inbox.bind_runtime().is_err());
+
+        let route = OwnedIpRoute {
+            network: 0x1234_5678_9a00_0001,
+            member: 0x0011_2233_4455,
+            source: Ipv4Addr::new(10, 244, 4, 2),
+            destination: Ipv4Addr::new(10, 244, 4, 1),
+        };
+        let mut sub = inbox.attach(initial, route).unwrap();
+        assert!(sub.next().unwrap().is_none());
+        assert!(inbox.claims_frame(
+            route.network,
+            &EthernetFrame {
+                source: [1; 6],
+                destination: [2; 6],
+                ether_type: 0x0800,
+                vlan_id: 0,
+                payload: &[
+                    0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 244, 4, 2, 10, 244, 4, 1,
+                ],
+            },
+        ));
+
+        inbox.advance();
+        assert!(inbox.epoch() > initial);
+        assert_eq!(
+            sub.next().err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        inbox.close();
+        assert_eq!(inbox.epoch(), 0);
+        assert!(inbox.attach(initial, route).is_err());
+    }
+
+    #[test]
+    fn attach_rejects_non_private_or_duplicate_endpoints() {
+        let inbox = Arc::new(OwnedIpInbox::default());
+        let epoch = inbox.epoch();
+        let public = OwnedIpRoute {
+            network: 0x1234_5678_9a00_0001,
+            member: 1,
+            source: Ipv4Addr::new(8, 8, 8, 8),
+            destination: Ipv4Addr::new(10, 244, 4, 1),
+        };
+        assert_eq!(
+            inbox.attach(epoch, public).err().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let same = OwnedIpRoute {
+            source: Ipv4Addr::new(10, 244, 4, 1),
+            ..public
+        };
+        assert_eq!(
+            inbox.attach(epoch, same).err().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}

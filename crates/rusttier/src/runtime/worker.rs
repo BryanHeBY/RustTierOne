@@ -134,6 +134,15 @@ pub(super) enum Command {
     Peer(u64, Reply<Option<PeerInfo>>),
     PeerNetworkIps(Vec<u64>, Reply<BTreeMap<u64, Vec<crate::PeerNetworkIp>>>),
     RequestPeerNetworkCredentials(u64, u64, Reply<bool>),
+    #[cfg(feature = "hosted-sdk")]
+    HostedPeerIpv4 {
+        member: u64,
+        network: u64,
+        revision: u64,
+        reply: std::sync::mpsc::SyncSender<Option<std::net::Ipv4Addr>>,
+    },
+    #[cfg(feature = "hosted-service-ports")]
+    ServiceReply(crate::hosted_service_ports::ServiceReply),
     #[cfg(feature = "peer-speed-test")]
     PeerSpeedTestNetworks(Vec<u64>, Reply<BTreeMap<u64, Vec<u64>>>),
     #[cfg(feature = "peer-speed-test")]
@@ -276,6 +285,8 @@ struct PrivateMessages {
 enum WireEgress {
     Ordinary,
     Direct,
+    #[cfg(feature = "hosted-service-ports")]
+    Service(Arc<crate::ServiceReplyAuthority>),
 }
 
 type QueuedPacket = (OutgoingPacket, WireEgress, u8);
@@ -286,6 +297,8 @@ struct RuntimeHost<T> {
     tx_gate: Arc<TxGate>,
     events: broadcast::Sender<RuntimeEvent>,
     transport: Arc<T>,
+    #[cfg(feature = "hosted-sdk")]
+    owned_ingress: Option<Arc<super::owned_ingress::OwnedIpInbox>>,
     #[cfg(feature = "peer-display-names")]
     names: mpsc::Sender<PrivateMessage>,
     #[cfg(feature = "peer-speed-test")]
@@ -439,6 +452,10 @@ impl<T> RuntimeHost<T> {
 
 impl<T: WireTransport> Host for RuntimeHost<T> {
     fn send_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()> {
+        #[cfg(feature = "hosted-service-ports")]
+        if let Some(authority) = crate::hosted_service_ports::direct_egress() {
+            return self.queue_wire(packet, WireEgress::Service(authority));
+        }
         self.queue_wire(packet, WireEgress::Ordinary)
     }
 
@@ -454,7 +471,22 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
     }
 
     fn deliver_frame(&mut self, network: u64, frame: EthernetFrame<'_>) {
+        #[cfg(feature = "hosted-sdk")]
+        if self
+            .owned_ingress
+            .as_ref()
+            .is_some_and(|inbox| inbox.claims_frame(network, &frame))
+        {
+            return;
+        }
         self.ports.deliver_frame(network, frame);
+    }
+
+    #[cfg(feature = "hosted-sdk")]
+    fn deliver_owned_ip(&mut self, frame: crate::OwnedIpFrame) -> bool {
+        self.owned_ingress
+            .as_ref()
+            .is_some_and(|inbox| inbox.deliver(frame))
     }
 
     fn configure_port(
@@ -530,6 +562,19 @@ impl<T: WireTransport> Host for RuntimeHost<T> {
     }
 }
 
+#[cfg(feature = "hosted-sdk")]
+struct CloseOwnedInbox(Option<Arc<super::owned_ingress::OwnedIpInbox>>);
+
+#[cfg(feature = "hosted-sdk")]
+impl Drop for CloseOwnedInbox {
+    fn drop(&mut self) {
+        if let Some(inbox) = self.0.take() {
+            inbox.close();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     mut store: impl StateStore,
     transport: impl WireTransport,
@@ -538,7 +583,10 @@ pub(super) async fn run(
     stopped: oneshot::Receiver<()>,
     ready: oneshot::Sender<RuntimeReady>,
     events: broadcast::Sender<RuntimeEvent>,
+    #[cfg(feature = "hosted-sdk")] owned_ingress: Option<Arc<super::owned_ingress::OwnedIpInbox>>,
 ) -> Result<(), RuntimeError> {
+    #[cfg(feature = "hosted-sdk")]
+    let _close_owned = CloseOwnedInbox(owned_ingress.clone());
     let ports = PortRegistry::default();
     let transport = Arc::new(transport);
     let (outgoing, packets) = mpsc::channel(OUTGOING_PACKET_CAPACITY);
@@ -554,6 +602,8 @@ pub(super) async fn run(
         tx_gate: tx_gate.clone(),
         events: events.clone(),
         transport: transport.clone(),
+        #[cfg(feature = "hosted-sdk")]
+        owned_ingress: owned_ingress.clone(),
         #[cfg(feature = "peer-display-names")]
         names,
         #[cfg(feature = "peer-speed-test")]
@@ -562,6 +612,10 @@ pub(super) async fn run(
     let networks = store.remembered_networks()?;
     let moons = store.remembered_moons()?;
     let mut node = Node::with_host(store, host, options, unix_ms()?)?;
+    #[cfg(feature = "hosted-sdk")]
+    if owned_ingress.is_some() {
+        node.enable_owned_ip_ingress()?;
+    }
     node.load_paused_networks()?;
     let mut joined = BTreeSet::new();
     for network in networks {
@@ -602,14 +656,25 @@ pub(super) async fn run(
         .await;
     });
     let result = tokio::select! {
-        result = drive(node, transport.as_ref(), requests, mtu_hints, ports, memberships, retired_ports, PrivateMessages {
-            #[cfg(feature = "peer-display-names")]
-            names: name_messages,
-            #[cfg(feature = "peer-speed-test")]
-            speed: speed_messages,
-            #[cfg(feature = "peer-speed-test")]
-            speed_respondent: options.peer_speed_test_responder,
-        }) => result,
+        result = drive(
+            node,
+            transport.as_ref(),
+            requests,
+            mtu_hints,
+            ports,
+            memberships,
+            retired_ports,
+            #[cfg(feature = "hosted-sdk")]
+            owned_ingress,
+            PrivateMessages {
+                #[cfg(feature = "peer-display-names")]
+                names: name_messages,
+                #[cfg(feature = "peer-speed-test")]
+                speed: speed_messages,
+                #[cfg(feature = "peer-speed-test")]
+                speed_respondent: options.peer_speed_test_responder,
+            },
+        ) => result,
         _ = stopped => Ok(()),
     };
     sender.abort();
@@ -644,6 +709,8 @@ async fn send_packets(
             let result = match egress {
                 WireEgress::Ordinary => transport.send(packet).await,
                 WireEgress::Direct => transport.send_direct(packet).await,
+                #[cfg(feature = "hosted-service-ports")]
+                WireEgress::Service(authority) => transport.send_service(packet, authority).await,
             };
             (1, result)
         };
@@ -673,6 +740,7 @@ async fn drive(
     ports: PortRegistry,
     memberships: watch::Sender<BTreeSet<u64>>,
     retired_ports: Arc<Notify>,
+    #[cfg(feature = "hosted-sdk")] owned_ingress: Option<Arc<super::owned_ingress::OwnedIpInbox>>,
     private: PrivateMessages,
 ) -> Result<(), RuntimeError> {
     #[cfg(any(feature = "peer-display-names", feature = "peer-speed-test"))]
@@ -748,6 +816,8 @@ async fn drive(
                 let payload = buffer
                     .get(..packet.length)
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad wire packet length"))?;
+                #[cfg(feature = "hosted-sdk")]
+                let _dispatch = owned_ingress.as_ref().map(|inbox| inbox.enter_wire());
                 node.receive_wire(clock.now()?, packet.socket, packet.remote, payload, &mut deadline)?;
             }
             _ = retired_ports.notified() => state.multicast.release_ports(&mut node, ports.reap_closed())?,
@@ -873,6 +943,46 @@ fn handle_command(
                 node.request_peer_network_credentials(peer, network)
                     .map_err(Into::into),
             );
+        }
+        #[cfg(feature = "hosted-sdk")]
+        Command::HostedPeerIpv4 {
+            member,
+            network,
+            revision,
+            reply,
+        } => {
+            let address = node
+                .network(network)
+                .filter(|config| {
+                    config.status == crate::NetworkStatus::Ok
+                        && !config.public
+                        && config.revision == revision
+                })
+                .and_then(|_| {
+                    node.peer_network_ips(&[member]).ok().and_then(|mut map| {
+                        let ips = map.remove(&member)?;
+                        let mut matches = ips.into_iter().filter_map(|entry| {
+                            if entry.network_id != network {
+                                return None;
+                            }
+                            match entry.address {
+                                IpAddr::V4(ip) if ip.is_private() => Some(ip),
+                                _ => None,
+                            }
+                        });
+                        let first = matches.next()?;
+                        if matches.next().is_some() {
+                            None
+                        } else {
+                            Some(first)
+                        }
+                    })
+                });
+            let _ = reply.send(address);
+        }
+        #[cfg(feature = "hosted-service-ports")]
+        Command::ServiceReply(reply_packet) => {
+            crate::hosted_service_ports::submit_native(node, reply_packet);
         }
         #[cfg(feature = "peer-speed-test")]
         Command::PeerSpeedTestNetworks(peers, reply) => {
@@ -1311,6 +1421,8 @@ mod wire_queue_tests {
                 tx_gate: Arc::new(TxGate::default()),
                 events: broadcast::channel(1).0,
                 transport: Arc::new(Disconnected),
+                #[cfg(feature = "hosted-sdk")]
+                owned_ingress: None,
                 #[cfg(feature = "peer-display-names")]
                 names: mpsc::channel(1).0,
                 #[cfg(feature = "peer-speed-test")]
