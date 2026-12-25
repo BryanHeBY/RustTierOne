@@ -1423,6 +1423,145 @@ async fn manage_requests(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn encode_peers_reply(
+    epoch: i64,
+    token: i64,
+    node_id: &str,
+    online: bool,
+    peers: &[rusttier::PeerInfo],
+    names: &BTreeMap<u64, rusttier::DisplayedPeerName>,
+    addresses: &BTreeMap<u64, Vec<rusttier::PeerNetworkIp>>,
+    speed_networks: &BTreeMap<u64, Vec<u64>>,
+) -> Value {
+    let entries: Vec<Value> = peers
+        .iter()
+        .map(|peer| {
+            let direct = peer
+                .paths
+                .iter()
+                .any(|path| path.preferred && !path.expired);
+            let paths: Vec<Value> = peer
+                .paths
+                .iter()
+                .map(|path| json!({ "preferred": path.preferred, "expired": path.expired }))
+                .collect();
+            json!({
+                "id": peer.id.to_string(),
+                "name": names.get(&peer.id.as_u64()).map(|n| &n.name),
+                "role": format!("{:?}", peer.role),
+                "latency": peer.latency_ms,
+                "latencyMs": peer.latency_ms,
+                "direct": direct,
+                "paths": paths,
+                "speedTestNetworks": speed_networks
+                    .get(&peer.id.as_u64())
+                    .into_iter()
+                    .flatten()
+                    .map(|n| format!("{n:016x}"))
+                    .collect::<Vec<_>>(),
+                "networkIps": addresses
+                    .get(&peer.id.as_u64())
+                    .into_iter()
+                    .flatten()
+                    .map(|e| json!({
+                        "networkId": format!("{:016x}", e.network_id),
+                        "address": e.address,
+                    }))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({
+        "kind": "peers",
+        "epoch": epoch.to_string(),
+        "token": token.to_string(),
+        "state": if peers.is_empty() { "empty" } else { "observed" },
+        "nodeId": node_id,
+        "online": online,
+        "peers": entries,
+    })
+}
+
+fn encode_moons_reply(epoch: i64, token: i64, moons: Vec<rusttier::ManagedMoon>) -> Value {
+    let entries: Vec<Value> = moons
+        .into_iter()
+        .map(|moon| {
+            let roots: Vec<Value> = moon
+                .definition
+                .iter()
+                .flat_map(|def| def.roots.iter().map(move |root| (def, root)))
+                .map(|(def, root)| {
+                    let id = root.public_identity.split(':').next().unwrap_or_default();
+                    let endpoints: BTreeSet<String> = root
+                        .stable_endpoints
+                        .iter()
+                        .copied()
+                        .map(MoonEndpoint::udp)
+                        .chain(
+                            root.node_address()
+                                .and_then(|id| def.extended_endpoints.get(&id))
+                                .into_iter()
+                                .flatten()
+                                .cloned(),
+                        )
+                        .map(|e| e.to_string())
+                        .collect();
+                    json!({ "id": id, "endpoints": endpoints })
+                })
+                .collect();
+            json!({
+                "id": format!("{:016x}", moon.id),
+                "seed": moon.seed.map(|id| format!("{id:010x}")),
+                "name": moon.name,
+                "waiting": moon.definition.is_none(),
+                "directRootPath": moon.direct_root_path,
+                "revision": moon.definition.as_ref().map(|def| def.timestamp),
+                "roots": roots,
+            })
+        })
+        .collect();
+    json!({
+        "kind": "moons",
+        "epoch": epoch.to_string(),
+        "token": token.to_string(),
+        "state": "moons",
+        "entries": entries,
+    })
+}
+
+fn encode_moon_mutation_reply(
+    kind: &str,
+    epoch: i64,
+    token: i64,
+    world: &str,
+    err: Option<String>,
+) -> Value {
+    json!({
+        "kind": kind,
+        "epoch": epoch.to_string(),
+        "token": token.to_string(),
+        "state": if err.is_none() { "applied" } else { "error" },
+        "world": world,
+        "error": err,
+    })
+}
+
+fn encode_moon_diagnostics_reply(epoch: i64, token: i64) -> Value {
+    json!({
+        "kind": "moon_diagnostics",
+        "epoch": epoch.to_string(),
+        "token": token.to_string(),
+        "state": "supported",
+        "version": 1,
+        "terminalReceipts": 1,
+        "concurrentReads": 1,
+        "liveProgress": 1,
+        "probeReceipts": 0,
+        "phaseReceipts": 0,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_management(
     handle: &Arc<HostedSessionHandle>,
     node: &NodeHandle,
@@ -1453,91 +1592,21 @@ async fn execute_management(
                 .peer_speed_test_networks(raw_ids)
                 .await
                 .unwrap_or_default();
-            let entries: Vec<Value> = peers
-                .iter()
-                .map(|peer| {
-                    let direct = peer
-                        .paths
-                        .iter()
-                        .any(|path| path.preferred && !path.expired);
-                    json!({
-                        "id": peer.id.to_string(),
-                        "name": names.get(&peer.id.as_u64()).map(|n| &n.name),
-                        "role": format!("{:?}", peer.role),
-                        "latency": peer.latency_ms,
-                        "direct": direct,
-                        "speedTestNetworks": speed_networks
-                            .get(&peer.id.as_u64())
-                            .into_iter()
-                            .flatten()
-                            .map(|n| format!("{n:016x}"))
-                            .collect::<Vec<_>>(),
-                        "networkIps": addresses
-                            .get(&peer.id.as_u64())
-                            .into_iter()
-                            .flatten()
-                            .map(|e| json!({
-                                "networkId": format!("{:016x}", e.network_id),
-                                "address": e.address,
-                            }))
-                            .collect::<Vec<_>>(),
-                    })
-                })
-                .collect();
-            Some(json!({
-                "kind": "peers",
-                "epoch": epoch_str,
-                "token": token_str,
-                "nodeId": node.id().to_string(),
-                "online": node.is_online().await.unwrap_or(false),
-                "peers": entries,
-            }))
+            let online = node.is_online().await.unwrap_or(false);
+            Some(encode_peers_reply(
+                epoch,
+                token,
+                &node.id().to_string(),
+                online,
+                &peers,
+                &names,
+                &addresses,
+                &speed_networks,
+            ))
         }
         "moons" => {
             let moons = node.managed_moons().await.ok()?;
-            let entries: Vec<Value> = moons
-                .into_iter()
-                .map(|moon| {
-                    let roots: Vec<Value> = moon
-                        .definition
-                        .iter()
-                        .flat_map(|def| def.roots.iter().map(move |root| (def, root)))
-                        .map(|(def, root)| {
-                            let id = root.public_identity.split(':').next().unwrap_or_default();
-                            let endpoints: BTreeSet<String> = root
-                                .stable_endpoints
-                                .iter()
-                                .copied()
-                                .map(MoonEndpoint::udp)
-                                .chain(
-                                    root.node_address()
-                                        .and_then(|id| def.extended_endpoints.get(&id))
-                                        .into_iter()
-                                        .flatten()
-                                        .cloned(),
-                                )
-                                .map(|e| e.to_string())
-                                .collect();
-                            json!({ "id": id, "endpoints": endpoints })
-                        })
-                        .collect();
-                    json!({
-                        "id": format!("{:016x}", moon.id),
-                        "seed": moon.seed.map(|id| format!("{id:010x}")),
-                        "name": moon.name,
-                        "waiting": moon.definition.is_none(),
-                        "directRootPath": moon.direct_root_path,
-                        "revision": moon.definition.as_ref().map(|def| def.timestamp),
-                        "roots": roots,
-                    })
-                })
-                .collect();
-            Some(json!({
-                "kind": "moons",
-                "epoch": epoch_str,
-                "token": token_str,
-                "entries": entries,
-            }))
+            Some(encode_moons_reply(epoch, token, moons))
         }
         "apply" => {
             let world = request
@@ -1572,13 +1641,9 @@ async fn execute_management(
                 }
                 Err(e) => Some(e),
             };
-            Some(json!({
-                "kind": "apply",
-                "epoch": epoch_str,
-                "token": token_str,
-                "world": world,
-                "error": err,
-            }))
+            Some(encode_moon_mutation_reply(
+                "apply", epoch, token, world, err,
+            ))
         }
         "deorbit" => {
             let world = request
@@ -1589,26 +1654,14 @@ async fn execute_management(
                 Ok(world_id) => node.deorbit(world_id).await.err().map(|e| e.to_string()),
                 Err(e) => Some(e),
             };
-            Some(json!({
-                "kind": "deorbit",
-                "epoch": epoch_str,
-                "token": token_str,
-                "world": world,
-                "error": err,
-            }))
+            Some(encode_moon_mutation_reply(
+                "deorbit", epoch, token, world, err,
+            ))
         }
-        "moon_diagnostics" => Some(json!({
-            "kind": "moon_diagnostics",
-            "epoch": epoch_str,
-            "token": token_str,
-            "supported": true,
-            "probeReceipts": 1,
-            "phaseReceipts": 1,
-            "liveProgress": 1,
-        })),
+        "moon_diagnostics" => Some(encode_moon_diagnostics_reply(epoch, token)),
         "probe_moon" => {
             let target = MoonTargetKey::from_json(request.get("target")?)?;
-            let with_receipt = request.get("probeReceipt").and_then(Value::as_u64) == Some(1);
+            let record_stages = request.get("probeReceipt").and_then(Value::as_u64) == Some(1);
             Some(
                 handle_probe_moon(
                     handle,
@@ -1618,7 +1671,7 @@ async fn execute_management(
                     epoch,
                     token,
                     target,
-                    with_receipt,
+                    record_stages,
                     &mut cancel,
                 )
                 .await,
@@ -1626,19 +1679,9 @@ async fn execute_management(
         }
         "qualify_moon_speed" => {
             let target = MoonTargetKey::from_json(request.get("target")?)?;
-            let with_receipt = request.get("phaseReceipts").and_then(Value::as_u64) == Some(1);
             Some(
-                handle_qualify_moon(
-                    handle,
-                    node,
-                    bindings,
-                    epoch,
-                    token,
-                    target,
-                    with_receipt,
-                    &mut cancel,
-                )
-                .await,
+                handle_qualify_moon(handle, node, bindings, epoch, token, target, &mut cancel)
+                    .await,
             )
         }
         "measure_moon_speed" => {
@@ -1667,7 +1710,7 @@ async fn execute_management(
                     }));
                 }
             };
-            let with_receipt = request.get("phaseReceipts").and_then(Value::as_u64) == Some(1);
+            let record_stages = request.get("probeReceipt").and_then(Value::as_u64) == Some(1);
             let live_progress = request.get("liveProgress").and_then(Value::as_u64) == Some(1);
             Some(
                 handle_measure_moon(
@@ -1681,7 +1724,7 @@ async fn execute_management(
                     qualification,
                     duration_ms,
                     mode,
-                    with_receipt,
+                    record_stages,
                     live_progress,
                     &mut cancel,
                 )
@@ -1767,7 +1810,7 @@ async fn handle_probe_moon(
     epoch: i64,
     token: i64,
     target: MoonTargetKey,
-    with_receipt: bool,
+    record_stages: bool,
     cancel: &mut watch::Receiver<bool>,
 ) -> Value {
     let binding = bindings.borrow().id();
@@ -1806,7 +1849,7 @@ async fn handle_probe_moon(
                 _ = cancel.changed() => return base("cancelled"),
                 res = tokio::time::timeout_at(
                     deadline.min(tokio::time::Instant::now() + Duration::from_secs(3)),
-                    connect_tcp_with_receipt(&handle.host, binding, address, with_receipt),
+                    connect_tcp_with_receipt(&handle.host, binding, address, record_stages),
                 ) => res,
             };
             let stream = match connected {
@@ -1819,9 +1862,7 @@ async fn handle_probe_moon(
                     } else {
                         "unavailable"
                     };
-                    if with_receipt {
-                        last_connect_error = Some(connect_error_json(&err));
-                    }
+                    last_connect_error = Some(connect_error_json(&err));
                     continue;
                 }
                 Err(_) => {
@@ -1841,14 +1882,12 @@ async fn handle_probe_moon(
                 Ok(Ok(elapsed)) => {
                     let mut reply = base("verified");
                     reply["elapsedMs"] = json!(elapsed);
-                    if with_receipt {
-                        reply["terminalReceipt"] = json!({
-                            "version": 1,
-                            "binding": binding.to_string(),
-                            "phase": "probe",
-                            "reason": "verified",
-                        });
-                    }
+                    reply["terminalReceipt"] = json!({
+                        "version": 1,
+                        "binding": binding.to_string(),
+                        "phase": "probe",
+                        "reason": "verified",
+                    });
                     return reply;
                 }
                 Ok(Err(MoonDiagnosticError::Transport(err)))
@@ -1878,14 +1917,12 @@ async fn handle_probe_moon(
                 Ok(Ok(elapsed)) => {
                     let mut reply = base("verified");
                     reply["elapsedMs"] = json!(elapsed);
-                    if with_receipt {
-                        reply["terminalReceipt"] = json!({
-                            "version": 1,
-                            "binding": binding.to_string(),
-                            "phase": "probe",
-                            "reason": "verified",
-                        });
-                    }
+                    reply["terminalReceipt"] = json!({
+                        "version": 1,
+                        "binding": binding.to_string(),
+                        "phase": "probe",
+                        "reason": "verified",
+                    });
                     return reply;
                 }
                 Err(_) => last_state = "timeout",
@@ -1894,18 +1931,16 @@ async fn handle_probe_moon(
         }
     }
     let mut reply = base(last_state);
-    if with_receipt {
-        let mut receipt = json!({
-            "version": 1,
-            "binding": binding.to_string(),
-            "phase": if last_connect_error.is_some() { "connect" } else { "probe" },
-            "reason": if last_connect_error.is_some() { "connect-failed" } else { last_state },
-        });
-        if let Some(err) = last_connect_error {
-            receipt["connectError"] = err;
-        }
-        reply["terminalReceipt"] = receipt;
+    let mut receipt = json!({
+        "version": 1,
+        "binding": binding.to_string(),
+        "phase": if last_connect_error.is_some() { "connect" } else { "probe" },
+        "reason": if last_connect_error.is_some() { "connect-failed" } else { last_state },
+    });
+    if let Some(err) = last_connect_error {
+        receipt["connectError"] = err;
     }
+    reply["terminalReceipt"] = receipt;
     reply
 }
 
@@ -1917,27 +1952,23 @@ async fn handle_qualify_moon(
     epoch: i64,
     token: i64,
     target: MoonTargetKey,
-    with_receipt: bool,
     cancel: &mut watch::Receiver<bool>,
 ) -> Value {
     let binding = bindings.borrow().id();
     let base = |state: &str| {
-        let mut reply = json!({
+        json!({
             "kind": "qualify_moon_speed",
             "epoch": epoch.to_string(),
             "token": token.to_string(),
             "target": target.json(),
             "state": state,
-        });
-        if with_receipt {
-            reply["terminalReceipt"] = json!({
+            "terminalReceipt": {
                 "version": 1,
                 "binding": binding.to_string(),
                 "phase": "qualification",
                 "reason": state,
-            });
-        }
-        reply
+            },
+        })
     };
     let Some((_world, root, _endpoint, network)) = verify_signed_moon_target(node, &target).await
     else {
@@ -2006,32 +2037,29 @@ async fn handle_measure_moon(
     qualification: i64,
     duration_ms: u32,
     mode: PeerMeasurementMode,
-    with_receipt: bool,
+    record_stages: bool,
     live_progress: bool,
     cancel: &mut watch::Receiver<bool>,
 ) -> Value {
     let binding = bindings.borrow().id();
     let base = |state: &str, phase: &str, connect_err: Option<Value>| {
-        let mut reply = json!({
+        let mut receipt = json!({
+            "version": 1,
+            "binding": binding.to_string(),
+            "phase": phase,
+            "reason": if connect_err.is_some() { "connect-failed" } else { state },
+        });
+        if let Some(err) = connect_err {
+            receipt["connectError"] = err;
+        }
+        json!({
             "kind": "measure_moon_speed",
             "epoch": epoch.to_string(),
             "token": token.to_string(),
             "target": target.json(),
             "state": state,
-        });
-        if with_receipt {
-            let mut receipt = json!({
-                "version": 1,
-                "binding": binding.to_string(),
-                "phase": phase,
-                "reason": if connect_err.is_some() { "connect-failed" } else { state },
-            });
-            if let Some(err) = connect_err {
-                receipt["connectError"] = err;
-            }
-            reply["terminalReceipt"] = receipt;
-        }
-        reply
+            "terminalReceipt": receipt,
+        })
     };
     let grant_valid = {
         let mut state = handle.state.lock().unwrap();
@@ -2086,7 +2114,7 @@ async fn handle_measure_moon(
                 _ = cancel.changed() => return base("cancelled", "lifecycle", None),
                 res = tokio::time::timeout(
                     Duration::from_secs(3),
-                    connect_tcp_with_receipt(&handle.host, binding, candidate, with_receipt),
+                    connect_tcp_with_receipt(&handle.host, binding, candidate, record_stages),
                 ) => res,
             };
             match connected {
@@ -2111,11 +2139,7 @@ async fn handle_measure_moon(
                     "unavailable"
                 }
             });
-            let err_json = if with_receipt {
-                last_err.as_ref().map(connect_error_json)
-            } else {
-                None
-            };
+            let err_json = last_err.as_ref().map(connect_error_json);
             return base(err_kind, "connect", err_json);
         }
     }
@@ -2238,8 +2262,7 @@ async fn handle_measure_moon(
                 | PeerSpeedTestError::Runtime(_) => "unavailable",
             };
             let mut reply = base(state_name, "measurement", None);
-            if with_receipt
-                && mode == PeerMeasurementMode::Both
+            if mode == PeerMeasurementMode::Both
                 && matches!(
                     state_name,
                     "timeout" | "unavailable" | "measurement-unconfirmed"
@@ -2256,5 +2279,206 @@ async fn handle_measure_moon(
             }
             reply
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusttier::{
+        DisplayedPeerName, Identity, ManagedMoon, Moon, MoonRoot, PeerInfo, PeerNameSource,
+        PeerNetworkIp, PeerPath, PeerRole,
+    };
+
+    #[test]
+    fn peers_reply_reports_state_latency_ms_and_paths() {
+        let empty = encode_peers_reply(
+            7,
+            42,
+            "1122334455",
+            false,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(empty["kind"], "peers");
+        assert_eq!(empty["epoch"], "7");
+        assert_eq!(empty["token"], "42");
+        assert_eq!(empty["state"], "empty");
+        assert_eq!(empty["nodeId"], "1122334455");
+        assert_eq!(empty["online"], false);
+        assert_eq!(empty["peers"], json!([]));
+
+        let peer_id = Identity::generate(None).unwrap().address();
+        let peer_key = peer_id.as_u64();
+        let peer = PeerInfo {
+            id: peer_id,
+            version: Some((1, 16, 2)),
+            latency_ms: Some(23),
+            role: PeerRole::Leaf,
+            bonded: false,
+            bond_policy: None,
+            bond_details: None,
+            alive_links: 0,
+            total_links: 0,
+            paths: vec![
+                PeerPath {
+                    remote: "192.0.2.10:9993".parse().unwrap(),
+                    last_send: 1,
+                    last_receive: 2,
+                    local_socket: 1,
+                    local_port: 9993,
+                    trusted_path_id: 0,
+                    preferred: true,
+                    expired: false,
+                    interface: "wlan0".to_owned(),
+                    bonded: false,
+                    eligible: false,
+                    metrics: None,
+                },
+                PeerPath {
+                    remote: "192.0.2.11:9993".parse().unwrap(),
+                    last_send: 1,
+                    last_receive: 0,
+                    local_socket: 1,
+                    local_port: 9993,
+                    trusted_path_id: 0,
+                    preferred: false,
+                    expired: true,
+                    interface: "wlan0".to_owned(),
+                    bonded: false,
+                    eligible: false,
+                    metrics: None,
+                },
+            ],
+        };
+        let names = BTreeMap::from([(
+            peer_key,
+            DisplayedPeerName {
+                name: "home".to_owned(),
+                source: PeerNameSource::LocalAlias,
+            },
+        )]);
+        let addresses = BTreeMap::from([(
+            peer_key,
+            vec![PeerNetworkIp {
+                address: "10.244.4.2".parse().unwrap(),
+                network_id: 0x0102_0304_0506_0708,
+            }],
+        )]);
+        let speed_networks = BTreeMap::from([(peer_key, vec![0x0102_0304_0506_0708])]);
+
+        let observed = encode_peers_reply(
+            7,
+            43,
+            "1122334455",
+            true,
+            &[peer],
+            &names,
+            &addresses,
+            &speed_networks,
+        );
+        assert_eq!(observed["state"], "observed");
+        assert_eq!(observed["online"], true);
+        let entry = &observed["peers"][0];
+        assert_eq!(entry["id"], peer_id.to_string());
+        assert_eq!(entry["name"], "home");
+        assert_eq!(entry["role"], "Leaf");
+        assert_eq!(entry["latency"], 23);
+        assert_eq!(entry["latencyMs"], 23);
+        assert_eq!(entry["direct"], true);
+        assert_eq!(
+            entry["paths"],
+            json!([
+                { "preferred": true, "expired": false },
+                { "preferred": false, "expired": true },
+            ])
+        );
+        assert_eq!(entry["speedTestNetworks"], json!(["0102030405060708"]));
+        assert_eq!(
+            entry["networkIps"],
+            json!([{ "networkId": "0102030405060708", "address": "10.244.4.2" }])
+        );
+    }
+
+    #[test]
+    fn moons_reply_includes_state_and_entries() {
+        let root_id = 0x00aa_bbcc_ddee_u64;
+        let moon = ManagedMoon {
+            id: 0x1122_3344_5566_7788,
+            seed: Some(root_id),
+            name: "lab".to_owned(),
+            definition: Some(Moon {
+                id: 0x1122_3344_5566_7788,
+                timestamp: 1234,
+                signature: Vec::new(),
+                updates_must_be_signed_by: Vec::new(),
+                roots: vec![MoonRoot {
+                    public_identity: format!("{root_id:010x}:0:deadbeef"),
+                    stable_endpoints: vec!["192.0.2.5:9993".parse().unwrap()],
+                }],
+                extended_endpoints: BTreeMap::new(),
+                has_endpoint_attachment: false,
+            }),
+            direct_root_path: true,
+        };
+        let reply = encode_moons_reply(3, 9, vec![moon]);
+        assert_eq!(reply["kind"], "moons");
+        assert_eq!(reply["epoch"], "3");
+        assert_eq!(reply["token"], "9");
+        assert_eq!(reply["state"], "moons");
+        assert_eq!(reply["entries"][0]["id"], "1122334455667788");
+        assert_eq!(reply["entries"][0]["revision"], 1234);
+        assert_eq!(reply["entries"][0]["directRootPath"], true);
+        assert_eq!(
+            reply["entries"][0]["roots"][0]["endpoints"],
+            json!(["udp://192.0.2.5:9993"])
+        );
+    }
+
+    #[test]
+    fn moon_mutation_reply_sets_applied_or_error_state() {
+        for kind in ["apply", "deorbit"] {
+            let ok = encode_moon_mutation_reply(kind, 4, 10, "1122334455667788", None);
+            assert_eq!(ok["kind"], kind);
+            assert_eq!(ok["epoch"], "4");
+            assert_eq!(ok["token"], "10");
+            assert_eq!(ok["state"], "applied");
+            assert_eq!(ok["world"], "1122334455667788");
+            assert!(ok["error"].is_null());
+
+            let failed = encode_moon_mutation_reply(
+                kind,
+                4,
+                11,
+                "1122334455667788",
+                Some("invalid Moon".to_owned()),
+            );
+            assert_eq!(failed["kind"], kind);
+            assert_eq!(failed["state"], "error");
+            assert_eq!(failed["error"], "invalid Moon");
+        }
+    }
+
+    #[test]
+    fn moon_diagnostics_reply_advertises_exact_capabilities() {
+        let reply = encode_moon_diagnostics_reply(5, 12);
+        assert_eq!(
+            reply,
+            json!({
+                "kind": "moon_diagnostics",
+                "epoch": "5",
+                "token": "12",
+                "state": "supported",
+                "version": 1,
+                "terminalReceipts": 1,
+                "concurrentReads": 1,
+                "liveProgress": 1,
+                "probeReceipts": 0,
+                "phaseReceipts": 0,
+            })
+        );
+        assert!(reply.get("supported").is_none());
     }
 }

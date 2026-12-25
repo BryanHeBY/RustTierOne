@@ -39,7 +39,7 @@ def main():
     env.setdefault("CARGO_INCREMENTAL", "0")
     result = subprocess.run(
         ["cargo", "test", "--locked", "-p", "rusttier", "-p", "rusttier-android", "--lib", "--no-run",
-         "--target", args.target, "--message-format=json-render-diagnostics"],
+         "--features", "hosted-service-ports", "--target", args.target, "--message-format=json-render-diagnostics"],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True,
     )
     if result.returncode:
