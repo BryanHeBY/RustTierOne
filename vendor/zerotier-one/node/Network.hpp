@@ -24,6 +24,7 @@
 #include "Multicaster.hpp"
 #include "Mutex.hpp"
 #include "NetworkConfig.hpp"
+#include "OwnedIpPermit.hpp"
 #include "SharedPtr.hpp"
 
 #include <algorithm>
@@ -115,6 +116,21 @@ class Network {
 	{
 		return { _frameEpoch, _frameEpoch->load() };
 	}
+	std::shared_ptr<OwnedIpGate> ownedIpGate() const
+	{
+		return _ownedIpGate;
+	}
+	bool tryDeliverOwnedIp(
+		void* tPtr,
+		const SharedPtr<Peer>& sourcePeer,
+		const FrameAuthorization& authorization,
+		const MAC& macSource,
+		const MAC& macDest,
+		unsigned int etherType,
+		unsigned int vlanId,
+		const uint8_t* frameData,
+		unsigned int frameLen);
+	bool sendServiceReply(void* tPtr, const OwnedIpPermit& permit, const uint8_t* data, uint32_t length);
 	void deliverFrame(void* tPtr, const FrameAuthorization& authorization, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len);
 	uint64_t snapshotRevision() const
 	{
@@ -507,6 +523,7 @@ class Network {
 	bool _portUpPending = true;
 	int64_t _lastPortAttempt = 0;
 	const std::shared_ptr<std::atomic<uint64_t>> _frameEpoch = std::make_shared<std::atomic<uint64_t>>(0);
+	std::shared_ptr<OwnedIpGate> _ownedIpGate;
 
 	std::vector<MulticastGroup> _myMulticastGroups;					// multicast groups that we belong to (according to tap)
 	Hashtable<MulticastGroup, uint64_t> _multicastGroupsBehindMe;	// multicast groups that seem to be behind us and when we last saw them (if we are a bridge)

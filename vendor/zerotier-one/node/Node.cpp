@@ -153,6 +153,7 @@ Node::Node(void* uptr, void* tptr, const struct ZT_Node_Config* config, const st
 
 Node::~Node()
 {
+	_alive->store(false, std::memory_order_release);
 	if (RR->bc) {
 		RR->bc->clearBonds();
 	}
@@ -169,6 +170,9 @@ Node::~Node()
 			network = *entry;
 			const auto key = *id;
 			_networks.erase(key);
+		}
+		if (network && network->ownedIpGate()) {
+			network->ownedIpGate()->invalidate(false);
 		}
 	}
 	_destroyRuntimeComponents();
@@ -2013,6 +2017,72 @@ void ZT_version(int* major, int* minor, int* revision)
 	}
 	if (revision) {
 		*revision = ZEROTIER_ONE_VERSION_REVISION;
+	}
+}
+
+void ZT_RustTier_setOwnedIpIngress(ZT_Node* node, ZT_RustTier_OwnedIpIngressFunction handler)
+{
+	if (node) {
+		reinterpret_cast<ZeroTier::Node*>(node)->setOwnedIpIngress(handler);
+	}
+}
+
+void* ZT_RustTier_retainOwnedIpIngress(const void* permit)
+{
+	if (! permit) {
+		return nullptr;
+	}
+	return const_cast<ZeroTier::OwnedIpPermit*>(reinterpret_cast<const ZeroTier::OwnedIpPermit*>(permit))->retain();
+}
+
+int ZT_RustTier_acquireOwnedIpIngress(const void* permit)
+{
+	return (permit && reinterpret_cast<const ZeroTier::OwnedIpPermit*>(permit)->acquireIngress()) ? 1 : 0;
+}
+
+int ZT_RustTier_acquireOwnedIpFlow(const void* permit)
+{
+	return (permit && reinterpret_cast<const ZeroTier::OwnedIpPermit*>(permit)->acquireFlow()) ? 1 : 0;
+}
+
+void ZT_RustTier_releaseOwnedIpIngress(const void* permit)
+{
+	if (permit) {
+		reinterpret_cast<const ZeroTier::OwnedIpPermit*>(permit)->release();
+	}
+}
+
+void ZT_RustTier_dropOwnedIpIngress(void* permit)
+{
+	if (permit) {
+		reinterpret_cast<ZeroTier::OwnedIpPermit*>(permit)->drop();
+	}
+}
+
+int ZT_RustTier_ownedIpUsesManagedRoute(const void* permit)
+{
+	return (permit && reinterpret_cast<const ZeroTier::OwnedIpPermit*>(permit)->usesManagedRoute) ? 1 : 0;
+}
+
+int ZT_RustTier_sendServiceReply(ZT_Node* node, const void* authority, const uint8_t* data, uint32_t length)
+{
+	if (! node || ! authority || ! data) {
+		return 0;
+	}
+	try {
+		auto* self = reinterpret_cast<ZeroTier::Node*>(node);
+		const auto* permit = reinterpret_cast<const ZeroTier::OwnedIpPermit*>(authority);
+		if (! permit->gate || permit->gate->nodeAlive != self->aliveFlag() || ! permit->flowIsCurrent()) {
+			return 0;
+		}
+		const ZeroTier::SharedPtr<ZeroTier::Network> network(self->network(permit->network));
+		if (! network) {
+			return 0;
+		}
+		return network->sendServiceReply(nullptr, *permit, data, length) ? 1 : 0;
+	}
+	catch (...) {
+		return 0;
 	}
 }
 

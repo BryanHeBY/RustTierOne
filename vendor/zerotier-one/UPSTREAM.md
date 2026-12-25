@@ -86,4 +86,6 @@ RustTier's peer credential queries check the active network and known peer befor
 
 RustTier selects the longest matching positive physical MTU in `Topology::getOutboundPathInfo`. The first matching rule still selects trust, even with a zero trust ID. Bond link limits still constrain the resulting budget. The internal `ZT_RustTier_sendMoonSpeedMessageStatus` reports an authenticated oversize direct message separately from a blocked send. The previous boolean entry point still returns success only for an admitted message. No native packet format changes are required.
 
+`ZT_RustTier_setOwnedIpIngress`, the `ZT_RustTier_*OwnedIp*` permit helpers, and `ZT_RustTier_sendServiceReply` expose authenticated IPv4 owned-IP ingress and reverse-mapped reply submission for hosted single-TUN runtimes. Permits are scoped to a node lifetime flag, the network's frame/flow epochs, and a nonblocking shared-mutex gate invalidated on network configuration replacement, failure, revocation, membership eviction, or teardown.
+
 See [LICENSE.txt](LICENSE.txt) for the upstream license boundary and [LICENSE-MPL.txt](LICENSE-MPL.txt) for the core. Files under `ext/` retain their original terms and notices.

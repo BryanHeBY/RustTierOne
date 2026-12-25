@@ -119,6 +119,22 @@ class Node : public NetworkController::Sender {
 	bool putDirectPacket(void* tPtr, int64_t socket, const InetAddress& address, const void* data, unsigned int length);
 	int putDirectPacketStatus(void* tPtr, int64_t socket, const InetAddress& address, const void* data, unsigned int length);
 
+	inline std::shared_ptr<std::atomic<bool>> aliveFlag() const
+	{
+		return _alive;
+	}
+	inline void setOwnedIpIngress(ZT_RustTier_OwnedIpIngressFunction handler)
+	{
+		_ownedIpIngress = handler;
+	}
+	inline bool hasOwnedIpIngress() const
+	{
+		return _ownedIpIngress != nullptr;
+	}
+	inline int deliverOwnedIp(const void* permit, const ZT_RustTier_OwnedIpMetadata* metadata, const uint8_t* data, unsigned int length)
+	{
+		return _ownedIpIngress ? _ownedIpIngress(_uPtr, permit, metadata, data, length) : 0;
+	}
 	inline void putFrame(void* tPtr, uint64_t nwid, void** nuptr, const MAC& source, const MAC& dest, unsigned int etherType, unsigned int vlanId, const void* data, unsigned int len)
 	{
 		_cb.virtualNetworkFrameFunction(reinterpret_cast<ZT_Node*>(this), _uPtr, tPtr, nwid, nuptr, source.toInt(), dest.toInt(), etherType, vlanId, data, len);
@@ -411,6 +427,8 @@ class Node : public NetworkController::Sender {
 	int64_t _lastMemoizedTraceSettings;
 	volatile int64_t _prngState[2];
 	std::atomic<bool> _online;
+	std::shared_ptr<std::atomic<bool>> _alive = std::make_shared<std::atomic<bool>>(true);
+	ZT_RustTier_OwnedIpIngressFunction _ownedIpIngress = nullptr;
 };
 
 }	// namespace ZeroTier

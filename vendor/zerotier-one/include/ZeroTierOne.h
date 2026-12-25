@@ -2232,6 +2232,36 @@ ZT_SDK_API enum ZT_ResultCode ZT_RustTier_bondDetails(ZT_Node* node, uint64_t pe
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_rotateBond(ZT_Node* node, uint64_t peer);
 ZT_SDK_API enum ZT_ResultCode ZT_RustTier_setBondMtu(ZT_Node* node, uint16_t mtu, const char* interfaceName, const struct sockaddr_storage* remote);
 
+/** Immutable metadata describing an authenticated IPv4 packet admitted by owned-IP ingress. */
+typedef struct {
+	uint64_t network;
+	uint64_t controller;
+	uint64_t member;
+	uint64_t receiver;
+	uint8_t source[4];
+	uint8_t destination[4];
+} ZT_RustTier_OwnedIpMetadata;
+
+/** Synchronous callback invoked on the node thread for owned-IP ingress admission. Return nonzero if claimed. */
+typedef int (*ZT_RustTier_OwnedIpIngressFunction)(void* user, const void* permit, const ZT_RustTier_OwnedIpMetadata* metadata, const uint8_t* data, unsigned int length);
+
+/** Register or clear the hosted owned-IP ingress callback for this node. */
+ZT_SDK_API void ZT_RustTier_setOwnedIpIngress(ZT_Node* node, ZT_RustTier_OwnedIpIngressFunction handler);
+/** Retain an owned-IP permit handle across callbacks. Release with ZT_RustTier_dropOwnedIpIngress. */
+ZT_SDK_API void* ZT_RustTier_retainOwnedIpIngress(const void* permit);
+/** Acquire a shared nonblocking write lease for an ingress permit. Release with ZT_RustTier_releaseOwnedIpIngress. */
+ZT_SDK_API int ZT_RustTier_acquireOwnedIpIngress(const void* permit);
+/** Acquire a shared nonblocking write lease for a retained service flow permit. Release with ZT_RustTier_releaseOwnedIpIngress. */
+ZT_SDK_API int ZT_RustTier_acquireOwnedIpFlow(const void* permit);
+/** Release a shared lease acquired by ZT_RustTier_acquireOwnedIpIngress or ZT_RustTier_acquireOwnedIpFlow. */
+ZT_SDK_API void ZT_RustTier_releaseOwnedIpIngress(const void* permit);
+/** Drop a retained owned-IP permit reference. */
+ZT_SDK_API void ZT_RustTier_dropOwnedIpIngress(void* permit);
+/** Return nonzero when the permit's authenticated source was authorized via a managed route gateway. */
+ZT_SDK_API int ZT_RustTier_ownedIpUsesManagedRoute(const void* permit);
+/** Submit a reverse-mapped IPv4 reply packet pinned to an authenticated service-flow permit. */
+ZT_SDK_API int ZT_RustTier_sendServiceReply(ZT_Node* node, const void* authority, const uint8_t* data, uint32_t length);
+
 /**
  * Get this node's 40-bit ZeroTier address
  *

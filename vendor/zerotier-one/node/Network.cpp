@@ -663,6 +663,7 @@ Network::Network(const RuntimeEnvironment* renv, void* tPtr, uint64_t nwid, void
 	, _netconfFailure(NETCONF_FAILURE_NONE)
 	, _netconfFailurePersisted(false)
 	, _portError(0)
+	, _ownedIpGate(std::make_shared<OwnedIpGate>(renv->node->aliveFlag()))
 	, _num_multicast_groups { Metrics::network_num_multicast_groups.AddScoped({ { "network_id", _nwidStr } }) }
 	, _incoming_packets_accepted { Metrics::network_packets.AddScoped({ { "direction", "rx" }, { "network_id", _nwidStr }, { "accepted", "yes" } }) }
 	, _incoming_packets_dropped { Metrics::network_packets.AddScoped({ { "direction", "rx" }, { "network_id", _nwidStr }, { "accepted", "no" } }) }
@@ -746,7 +747,11 @@ void Network::_applyPort(void* tPtr, ZT_VirtualNetworkConfigOperation operation,
 		_portUpPending = false;
 	}
 	++_snapshotRevision;
-	_newFrameEpoch(_permitsFrames());
+	const bool permits = _permitsFrames();
+	_newFrameEpoch(permits);
+	if (! permits) {
+		_ownedIpGate->invalidate(false);
+	}
 }
 
 void Network::_retryPort(void* tPtr, int64_t now)
@@ -774,6 +779,9 @@ void Network::_retryPort(void* tPtr, int64_t now)
 Network::~Network()
 {
 	_newFrameEpoch(false);
+	if (_ownedIpGate) {
+		_ownedIpGate->invalidate(false);
+	}
 	ZT_VirtualNetworkConfig ctmp;
 	_externalConfig(&ctmp);
 	Metrics::network_num_joined--;
@@ -795,6 +803,179 @@ void Network::deliverFrame(void* tPtr, const FrameAuthorization& authorization, 
 	if (authorization.current == _frameEpoch && authorization.valid()) {
 		RR->node->putFrame(tPtr, _id, &_uPtr, source, dest, etherType, vlanId, data, len);
 	}
+}
+
+namespace {
+
+bool peerOwnsManagedRouteSource(const NetworkConfig& config, const Membership& membership, const InetAddress& source)
+{
+	int maxConnected = -1;
+	for (unsigned int i = 0; i < config.staticIpCount; ++i) {
+		const InetAddress assigned(config.staticIps[i]);
+		if (assigned.isV4() && assigned.netmaskBitsValid() && assigned.containsAddress(source)) {
+			maxConnected = std::max(maxConnected, static_cast<int>(assigned.netmaskBits()));
+		}
+	}
+	bool found = false;
+	int bestPrefix = -1;
+	unsigned int bestMetric = 0;
+	InetAddress bestVia;
+	for (unsigned int i = 0; i < config.routeCount; ++i) {
+		const InetAddress target(config.routes[i].target);
+		const InetAddress via(config.routes[i].via);
+		if (! target.isV4() || ! target.netmaskBitsValid() || target.netmaskBits() == 0 || ! target.containsAddress(source)) {
+			continue;
+		}
+		const int prefix = static_cast<int>(target.netmaskBits());
+		const unsigned int metric = config.routes[i].metric;
+		if (! found || prefix > bestPrefix || (prefix == bestPrefix && metric < bestMetric)) {
+			found = true;
+			bestPrefix = prefix;
+			bestMetric = metric;
+			bestVia = via;
+		}
+	}
+	return found && bestPrefix > maxConnected && bestVia.isV4() && membership.hasCertificateOfOwnershipFor<InetAddress>(config, bestVia);
+}
+
+bool configAssignsIpv4(const NetworkConfig& config, const InetAddress& address)
+{
+	for (unsigned int i = 0; i < config.staticIpCount; ++i) {
+		if (config.staticIps[i].isV4() && config.staticIps[i].ipsEqual(address)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+}	// namespace
+
+bool Network::tryDeliverOwnedIp(
+	void* tPtr,
+	const SharedPtr<Peer>& sourcePeer,
+	const FrameAuthorization& authorization,
+	const MAC& macSource,
+	const MAC& macDest,
+	unsigned int etherType,
+	unsigned int vlanId,
+	const uint8_t* frameData,
+	unsigned int frameLen)
+{
+	(void)tPtr;
+	if (! RR->node->hasOwnedIpIngress() || etherType != ZT_ETHERTYPE_IPV4 || vlanId != 0 || frameLen < 20 || (frameData[0] >> 4) != 4 || macDest != _mac || macSource != MAC(sourcePeer->address(), _id)) {
+		return false;
+	}
+	InetAddress src;
+	InetAddress dst;
+	src.set(frameData + 12, 4, 0);
+	dst.set(frameData + 16, 4, 0);
+	if (src.ipsEqual(dst)) {
+		return false;
+	}
+
+	ZT_RustTier_OwnedIpMetadata metadata = {};
+	bool usesManagedRoute = false;
+	uint64_t configRevision = 0;
+	uint64_t flowEpoch = 0;
+	{
+		Mutex::Lock _l(_lock);
+		if (_destroyed || ! _permitsFrames() || ! _config->isPrivate() || authorization.current != _frameEpoch || ! authorization.valid()) {
+			return false;
+		}
+		Membership* membership = _memberships.get(sourcePeer->address());
+		if (! membership || ! membership->isAllowedOnNetwork(*_config, sourcePeer->identity())) {
+			return false;
+		}
+		if (! configAssignsIpv4(*_config, dst)) {
+			return false;
+		}
+		const bool directOwned = membership->hasCertificateOfOwnershipFor<InetAddress>(*_config, src);
+		if (! directOwned) {
+			if (! peerOwnsManagedRouteSource(*_config, *membership, src)) {
+				return false;
+			}
+			usesManagedRoute = true;
+		}
+		configRevision = _config->revision;
+		flowEpoch = _ownedIpGate->ensureActive();
+		metadata.network = _id;
+		metadata.controller = _id >> 24;
+		metadata.member = sourcePeer->address().toInt();
+		metadata.receiver = RR->identity.address().toInt();
+		memcpy(metadata.source, frameData + 12, 4);
+		memcpy(metadata.destination, frameData + 16, 4);
+	}
+
+	auto* permit = new OwnedIpPermit();
+	permit->network = metadata.network;
+	permit->controller = metadata.controller;
+	permit->member = metadata.member;
+	permit->receiver = metadata.receiver;
+	memcpy(permit->source, metadata.source, 4);
+	memcpy(permit->destination, metadata.destination, 4);
+	permit->usesManagedRoute = usesManagedRoute;
+	permit->configRevision = configRevision;
+	permit->frameAuth = authorization;
+	permit->gate = _ownedIpGate;
+	permit->flowEpoch = flowEpoch;
+	const int claimed = RR->node->deliverOwnedIp(permit, &metadata, frameData, frameLen);
+	permit->drop();
+	return claimed != 0;
+}
+
+bool Network::sendServiceReply(void* tPtr, const OwnedIpPermit& permit, const uint8_t* data, uint32_t length)
+{
+	if (! data || length < 20 || length > ZT_MAX_VIRTUAL_FRAME_PAYLOAD || (data[0] >> 4) != 4) {
+		return false;
+	}
+	if (memcmp(data + 12, permit.destination, 4) != 0 || memcmp(data + 16, permit.source, 4) != 0) {
+		return false;
+	}
+	if (! permit.flowIsCurrent() || permit.network != _id || permit.controller != (_id >> 24) || permit.receiver != RR->identity.address().toInt()) {
+		return false;
+	}
+	const SharedPtr<Peer> peer(RR->topology->getPeerNoCache(Address(permit.member)));
+	if (! peer) {
+		return false;
+	}
+	InetAddress src;
+	InetAddress dst;
+	src.set(permit.source, 4, 0);
+	dst.set(permit.destination, 4, 0);
+	FrameAuthorization authorization;
+	{
+		Mutex::Lock _l(_lock);
+		if (_destroyed || ! _permitsFrames() || ! _config->isPrivate() || _config->revision != permit.configRevision || length > _config->mtu) {
+			return false;
+		}
+		if (! permit.flowIsCurrent()) {
+			return false;
+		}
+		Membership* membership = _memberships.get(peer->address());
+		if (! membership || ! membership->isAllowedOnNetwork(*_config, peer->identity())) {
+			return false;
+		}
+		if (! configAssignsIpv4(*_config, dst)) {
+			return false;
+		}
+		const bool sourceValid = permit.usesManagedRoute ? peerOwnsManagedRouteSource(*_config, *membership, src) : membership->hasCertificateOfOwnershipFor<InetAddress>(*_config, src);
+		if (! sourceValid) {
+			return false;
+		}
+		authorization = frameAuthorization();
+	}
+	const MAC destMac(peer->address(), _id);
+	uint8_t qosBucket = 255;
+	if (! filterOutgoingPacket(tPtr, false, RR->identity.address(), peer->address(), _mac, destMac, data, length, ZT_ETHERTYPE_IPV4, 0, qosBucket, authorization)) {
+		return false;
+	}
+	pushCredentialsIfNeeded(tPtr, peer->address(), RR->node->now());
+	Packet outp(peer->address(), RR->identity.address(), Packet::VERB_FRAME);
+	outp.append(_id);
+	outp.append(static_cast<uint16_t>(ZT_ETHERTYPE_IPV4));
+	outp.append(data, length);
+	RR->sw->aqm_enqueue(tPtr, RR->node->network(_id), outp, true, qosBucket, _id, Switch::flowIdForFrame(ZT_ETHERTYPE_IPV4, data, length), authorization);
+	return true;
 }
 
 bool Network::filterOutgoingPacket(
@@ -1328,6 +1509,7 @@ void Network::_setNetconfFailure(void* tPtr, NetconfFailure failure)
 	// Keep the joined network across restarts without reviving its old config or SSO challenge.
 	_netconfFailure = failure;
 	_newFrameEpoch(false);
+	_ownedIpGate->invalidate(false);
 	_netconfFailurePersisted = false;
 	const auto marker = _failureMarker(failure);
 	const uint64_t id[2] = { _id, 0 };
@@ -1426,6 +1608,7 @@ int Network::setConfiguration(void* tPtr, const NetworkConfig& nconf, bool saveT
 				}
 
 				_newFrameEpoch(false);
+				_ownedIpGate->invalidate(false);
 				std::atomic_store(&_config, std::move(next));
 				++_snapshotRevision;
 				_authenticationURL.swap(authenticationURL);
@@ -1730,6 +1913,7 @@ void Network::clean()
 			if (! RR->topology->getPeerNoCache(*a)) {
 				_memberships.erase(*a);
 				_newFrameEpoch(_permitsFrames());
+				_ownedIpGate->invalidate(false);
 			}
 			else {
 				m->clean(now, *_config);
@@ -1816,6 +2000,7 @@ Membership::AddCredentialResult Network::addCredential(void* tPtr, const Address
 		if (auto* member = _memberships.get(rev.target())) {
 			member->setRevocationThresholds(&history->second);
 		}
+		_ownedIpGate->invalidate(false);
 	}
 	else if (inserted) {
 		_revocationHistory.erase(history);
@@ -1850,6 +2035,7 @@ void Network::destroy()
 	Mutex::Lock _l(_lock);
 	_destroyed = true;
 	_newFrameEpoch(false);
+	_ownedIpGate->invalidate(false);
 }
 
 ZT_VirtualNetworkStatus Network::_status(bool applyingPort) const
