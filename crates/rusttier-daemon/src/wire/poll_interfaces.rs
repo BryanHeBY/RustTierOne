@@ -21,6 +21,10 @@ pub(super) struct Monitor {
 pub(super) struct Changes(BTreeSet<AddressRecord>);
 
 impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn invalidates(&self, binding: &Binding) -> bool {
         self.0.iter().any(|(index, address, name)| {
             *index == binding.index && *address == binding.address && *name == binding.name

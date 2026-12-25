@@ -1728,6 +1728,33 @@ async fn kernel_tap_inbound_return_routing_and_per_app_isolation() {
     assert!(!v6_after.contains("9501:") && !v6_after.contains("9500:"));
 }
 
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn find_linux_tool(candidates: &[&str]) -> String {
+    for candidate in candidates {
+        if candidate.contains('/') {
+            let path = std::path::Path::new(candidate);
+            if is_executable(path) {
+                return candidate.to_string();
+            }
+        } else if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let full = dir.join(candidate);
+                if is_executable(&full) {
+                    return full.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    panic!("required Linux tool not found among candidates: {candidates:?}");
+}
+
 fn run_cmd(program: &str, args: &[&str]) -> String {
     let result = std::process::Command::new(program)
         .args(args)
@@ -1823,6 +1850,14 @@ async fn kernel_tap_subnet_forwarding_and_nat_exemption() {
 
     use crate::routes::{ManagedProtocol, ManagedRulePriority, ManagedTable};
 
+    let iptables = find_linux_tool(&[
+        "iptables-nft",
+        "/usr/sbin/iptables-nft",
+        "/sbin/iptables-nft",
+        "/usr/bin/iptables-nft",
+    ]);
+    let nft = find_linux_tool(&["nft", "/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"]);
+
     let table = ManagedTable::custom(249).unwrap();
     let priority = ManagedRulePriority::new(9501).unwrap();
     let states = TapStates::new(Path::new("/tmp"), ManagedProtocol::default(), table);
@@ -1886,13 +1921,15 @@ async fn kernel_tap_subnet_forwarding_and_nat_exemption() {
     ]);
 
     struct TestFirewallGuard {
+        iptables: String,
+        nft: String,
         bridge_iface: String,
         wan_iface: String,
     }
 
     impl Drop for TestFirewallGuard {
         fn drop(&mut self) {
-            let _ = std::process::Command::new("/usr/bin/iptables-nft")
+            let _ = std::process::Command::new(&self.iptables)
                 .args([
                     "-w",
                     "5",
@@ -1906,16 +1943,16 @@ async fn kernel_tap_subnet_forwarding_and_nat_exemption() {
                     "ACCEPT",
                 ])
                 .output();
-            let _ = std::process::Command::new("/usr/bin/iptables-nft")
+            let _ = std::process::Command::new(&self.iptables)
                 .args(["-w", "5", "-D", "FORWARD", "-j", "tetherctrl_FORWARD"])
                 .output();
-            let _ = std::process::Command::new("/usr/bin/iptables-nft")
+            let _ = std::process::Command::new(&self.iptables)
                 .args(["-w", "5", "-F", "tetherctrl_FORWARD"])
                 .output();
-            let _ = std::process::Command::new("/usr/bin/iptables-nft")
+            let _ = std::process::Command::new(&self.iptables)
                 .args(["-w", "5", "-X", "tetherctrl_FORWARD"])
                 .output();
-            let _ = std::process::Command::new("/usr/bin/nft")
+            let _ = std::process::Command::new(&self.nft)
                 .args(["delete", "table", "inet", "local_bridge_nat"])
                 .output();
             // SAFETY: Running sequentially with --test-threads=1 in an isolated namespace test binary.
@@ -1927,34 +1964,33 @@ async fn kernel_tap_subnet_forwarding_and_nat_exemption() {
     }
 
     let _fw_guard = TestFirewallGuard {
+        iptables: iptables.clone(),
+        nft: nft.clone(),
         bridge_iface: br_a.clone(),
         wan_iface: wan.clone(),
     };
 
     // Simulated Android tetherctrl_FORWARD DROP and local bridge masquerade rules.
-    let _ = std::process::Command::new("/usr/bin/iptables-nft")
+    let _ = std::process::Command::new(&iptables)
         .args(["-w", "5", "-N", "tetherctrl_FORWARD"])
         .output();
+    run_cmd(&iptables, &["-w", "5", "-F", "tetherctrl_FORWARD"]);
     run_cmd(
-        "/usr/bin/iptables-nft",
-        &["-w", "5", "-F", "tetherctrl_FORWARD"],
-    );
-    run_cmd(
-        "/usr/bin/iptables-nft",
+        &iptables,
         &["-w", "5", "-A", "tetherctrl_FORWARD", "-j", "DROP"],
     );
     // Scoped local bridge -> WAN accept rule ahead of tetherctrl_FORWARD DROP.
     run_cmd(
-        "/usr/bin/iptables-nft",
+        &iptables,
         &[
             "-w", "5", "-A", "FORWARD", "-i", &br_a, "-o", &wan, "-j", "ACCEPT",
         ],
     );
     run_cmd(
-        "/usr/bin/iptables-nft",
+        &iptables,
         &["-w", "5", "-A", "FORWARD", "-j", "tetherctrl_FORWARD"],
     );
-    let mut nft_child = std::process::Command::new("/usr/bin/nft")
+    let mut nft_child = std::process::Command::new(&nft)
         .args(["-f", "-"])
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -1973,8 +2009,8 @@ async fn kernel_tap_subnet_forwarding_and_nat_exemption() {
 
     // SAFETY: Running sequentially with --test-threads=1 in an isolated namespace test binary.
     unsafe {
-        std::env::set_var("RUSTTIER_IPTABLES", "/usr/bin/iptables-nft");
-        std::env::set_var("RUSTTIER_NFT", "/usr/bin/nft");
+        std::env::set_var("RUSTTIER_IPTABLES", &iptables);
+        std::env::set_var("RUSTTIER_NFT", &nft);
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -2058,7 +2094,7 @@ async fn kernel_tap_subnet_forwarding_and_nat_exemption() {
         .await
         .unwrap();
     assert_eq!(
-        run_cmd("/usr/bin/iptables-nft", &["-w", "5", "-S", "FORWARD"])
+        run_cmd(&iptables, &["-w", "5", "-S", "FORWARD"])
             .lines()
             .filter(|line| line.contains(crate::subnet_forward::IPTABLES_FILTER_CHAIN))
             .count(),
@@ -2205,11 +2241,8 @@ async fn kernel_tap_subnet_forwarding_and_nat_exemption() {
         "=== IPv4 rules (subnet fwd) ===\n{}\n=== table 249 (subnet fwd) ===\n{}\n=== FORWARD iptables ===\n{}\n=== nft rusttier_subnet_fwd ===\n{}",
         ip(&["-4", "rule", "show"]),
         ip(&["-4", "route", "show", "table", "249"]),
-        run_cmd("/usr/bin/iptables-nft", &["-w", "5", "-S", "rt_subnet_fwd"]),
-        run_cmd(
-            "/usr/bin/nft",
-            &["list", "table", "inet", "rusttier_subnet_fwd"]
-        )
+        run_cmd(&iptables, &["-w", "5", "-S", "rt_subnet_fwd"]),
+        run_cmd(&nft, &["list", "table", "inet", "rusttier_subnet_fwd"])
     );
 
     // Interface switch: move 10.10.4.0/24 from br_a to br_b and confirm old rules are replaced.
@@ -2220,7 +2253,7 @@ async fn kernel_tap_subnet_forwarding_and_nat_exemption() {
         .await
         .unwrap();
     assert_eq!(switched.iter().next().unwrap().local_iface, br_b);
-    let fwd_dump = run_cmd("/usr/bin/iptables-nft", &["-w", "5", "-S", "rt_subnet_fwd"]);
+    let fwd_dump = run_cmd(&iptables, &["-w", "5", "-S", "rt_subnet_fwd"]);
     assert!(fwd_dump.contains(&br_b) && !fwd_dump.contains(&br_a));
 
     // Route removal cleans up forwarding rules/tables/policy rules; re-add restores them.
@@ -2238,11 +2271,11 @@ async fn kernel_tap_subnet_forwarding_and_nat_exemption() {
         .unwrap();
     assert!(removed.is_empty());
     assert!(
-        !run_cmd("/usr/bin/iptables-nft", &["-w", "5", "-S", "FORWARD"])
+        !run_cmd(&iptables, &["-w", "5", "-S", "FORWARD"])
             .contains(crate::subnet_forward::IPTABLES_FILTER_CHAIN)
     );
     assert!(
-        !std::process::Command::new("/usr/bin/nft")
+        !std::process::Command::new(&nft)
             .args([
                 "list",
                 "table",
@@ -2277,18 +2310,15 @@ async fn kernel_tap_subnet_forwarding_and_nat_exemption() {
     assert_eq!(fs::read_to_string(&br_fwd_path).unwrap().trim(), "0");
     assert_eq!(fs::read_to_string(&br_b_fwd_path).unwrap().trim(), "0");
     assert!(
-        !run_cmd("/usr/bin/iptables-nft", &["-w", "5", "-S", "FORWARD"])
+        !run_cmd(&iptables, &["-w", "5", "-S", "FORWARD"])
             .contains(crate::subnet_forward::IPTABLES_FILTER_CHAIN)
     );
     assert!(
-        !run_cmd(
-            "/usr/bin/iptables-nft",
-            &["-w", "5", "-t", "nat", "-S", "POSTROUTING"],
-        )
-        .contains(crate::subnet_forward::IPTABLES_NAT_CHAIN)
+        !run_cmd(&iptables, &["-w", "5", "-t", "nat", "-S", "POSTROUTING"])
+            .contains(crate::subnet_forward::IPTABLES_NAT_CHAIN)
     );
     assert!(
-        !std::process::Command::new("/usr/bin/nft")
+        !std::process::Command::new(&nft)
             .args([
                 "list",
                 "table",
