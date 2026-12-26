@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +27,7 @@ import org.json.JSONObject
 import org.rusttier.android.ui.ConnectionState
 import org.rusttier.android.ui.LocalProfileStore
 import org.rusttier.android.ui.Profile
+import org.rusttier.android.ui.R as UiR
 import org.rusttier.android.ui.acceptsLiveVpnCallback
 import org.rusttier.android.ui.acceptsSnapshot
 import org.rusttier.android.ui.underlayRank
@@ -149,7 +151,11 @@ class RustTierVpnService : VpnService() {
         lastStartId = startId
         if (intent?.action == DISCONNECT) {
             val generation = intent.getLongExtra(GENERATION, 0).takeIf { it != 0L }
-            disconnect(generation ?: ++latestSelectionGeneration)
+            if (generation == null || intent.getStringExtra(PROCESS) == processToken) {
+                disconnect(generation ?: ++latestSelectionGeneration)
+            } else if (running == null && pending == null) {
+                stopSelfResult(startId)
+            }
             return START_NOT_STICKY
         }
         if (intent?.action != CONFIGURE) {
@@ -157,28 +163,49 @@ class RustTierVpnService : VpnService() {
             return START_NOT_STICKY
         }
         val generation = intent.getLongExtra(GENERATION, 0)
-        if (generation == 0L || latestSelectionGeneration == 0L) {
-            // The framework may deliver a queued intent after process death.
-            // Its generation is not an in-process selection; do not publish
-            // a foreground notification or leave an idle service behind.
+        val ids = intent.getStringArrayListExtra(PROFILES).orEmpty().toSet()
+        if (intent.getStringExtra(PROCESS) != processToken || generation != latestSelectionGeneration ||
+            !currentState.value.acceptsVpnStart(generation, ids)
+        ) {
+            // An older or previous-process intent cannot change a newer selection.
             if (running == null && pending == null) stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        val saved = LocalProfileStore(this)
-        val profiles = intent.getStringArrayListExtra(PROFILES).orEmpty().distinct().mapNotNull(saved::find)
-        if (profiles.isEmpty() || prepare(this) != null) {
-            disconnect(generation)
-            return START_NOT_STICKY
-        }
-        startForeground(NOTIFICATION_ID, notification(profiles))
-        if (generation == latestSelectionGeneration) {
-            connect(SelectionRequest(generation, profiles))
-        }
+        startSelection(generation, ids)
         return START_NOT_STICKY
     }
 
+    private fun startSelection(generation: Long, ids: Set<String>) {
+        try {
+            val saved = LocalProfileStore(this)
+            val profiles = ids.mapNotNull(saved::find)
+            if (profiles.size != ids.size) {
+                failSelection(generation, UiR.string.rusttier_consent_changed)
+                return
+            }
+            if (prepare(this) != null) {
+                failSelection(generation, UiR.string.rusttier_consent_revoked)
+                return
+            }
+            startForeground(NOTIFICATION_ID, notification(profiles))
+            connect(SelectionRequest(generation, profiles))
+        } catch (_: Exception) {
+            failSelection(generation, UiR.string.rusttier_consent_start_failed)
+        } catch (_: LinkageError) {
+            failSelection(generation, UiR.string.rusttier_consent_start_failed)
+        }
+    }
+
+    private fun failSelection(generation: Long, reason: Int) {
+        if (generation != latestSelectionGeneration) return
+        val message = getString(reason)
+        running?.stopError = message
+        disconnect(generation)
+        currentState.value = currentState.value.failedVpnStart(generation, message)
+    }
+
     override fun onRevoke() {
-        main.post { if (!destroyed) disconnect(++latestSelectionGeneration) }
+        main.post { if (!destroyed) failSelection(++latestSelectionGeneration, UiR.string.rusttier_consent_revoked) }
     }
 
     override fun onDestroy() {
@@ -187,7 +214,9 @@ class RustTierVpnService : VpnService() {
         running?.let {
             stop(it)
             val visible = currentState.value
-            if (visible.selectionGeneration <= it.selection.generation || visible.selectedProfiles.isEmpty()) {
+            if (visible.status != "ERROR" &&
+                (visible.selectionGeneration <= it.selection.generation || visible.selectedProfiles.isEmpty())
+            ) {
                 currentState.value = ConnectionState(
                     nodeId = visible.nodeId, selectionGeneration = visible.selectionGeneration,
                 )
@@ -264,7 +293,7 @@ class RustTierVpnService : VpnService() {
                     state.selectionGeneration == latestSelectionGeneration &&
                     previous.acceptsSnapshot(state)
                 ) {
-                    currentState.value = state.withConnectionHistory(previous)
+                    currentState.value = state.withVerifiedVpnInterface().withConnectionHistory(previous)
                 }
             }
         }, onMoons = { status ->
@@ -343,7 +372,7 @@ class RustTierVpnService : VpnService() {
         val next = pending
         pending = null
         if (next?.generation == latestSelectionGeneration) {
-            connect(next)
+            startSelection(next.generation, next.profiles.mapTo(linkedSetOf(), Profile::id))
             return
         }
         val visible = currentState.value
@@ -392,6 +421,8 @@ class RustTierVpnService : VpnService() {
     }
 
     companion object {
+        private const val PROCESS = "process"
+        private val processToken = UUID.randomUUID().toString()
         private const val PROFILES = "profiles"
         private const val GENERATION = "generation"
         private const val CONFIGURE = "org.rusttier.android.CONFIGURE"
@@ -459,41 +490,29 @@ class RustTierVpnService : VpnService() {
             return true
         }
 
-        private fun publishSelection(ids: Set<String>, generation: Long) {
-            val current = currentState.value
-            val profiles = ids.associateWith { id ->
-                current.profiles[id] ?: ConnectionState(id, "CONNECTING", nodeId = current.nodeId)
+        internal fun configure(context: Context, ids: Set<String>): Boolean {
+            val generation = latestSelectionGeneration + 1
+            val next = dispatchVpnSelection(
+                currentState.value,
+                ids,
+                generation,
+                context.getString(UiR.string.rusttier_consent_start_failed),
+            ) {
+                val intent = Intent(context, RustTierVpnService::class.java)
+                    .putExtra(PROCESS, processToken)
+                    .putExtra(GENERATION, generation)
+                if (ids.isEmpty()) {
+                    context.startService(intent.setAction(DISCONNECT)) != null
+                } else {
+                    intent.setAction(CONFIGURE).putStringArrayListExtra(PROFILES, ArrayList(ids))
+                    if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) != null
+                    else context.startService(intent) != null
+                }
             }
-            val primary = profiles.values.firstOrNull { it.interfaceReady } ?: profiles.values.firstOrNull()
-            currentState.value = (primary ?: ConnectionState()).copy(
-                nodeId = current.nodeId,
-                selectedProfiles = ids,
-                selectionGeneration = generation,
-                profiles = profiles,
-                peersObserved = current.peersObserved,
-                peers = current.peers,
-                addresses = profiles.values.flatMap { it.addresses },
-            )
-        }
-
-        internal fun configure(context: Context, ids: Set<String>) {
-            val generation = ++latestSelectionGeneration
-            val intent = Intent(context, RustTierVpnService::class.java).putExtra(GENERATION, generation)
-            if (ids.isEmpty()) {
-                currentState.value = ConnectionState(
-                    status = "DISCONNECTING",
-                    nodeId = currentState.value.nodeId,
-                    selectionGeneration = generation,
-                )
-                context.startService(intent.setAction(DISCONNECT))
-                return
-            }
-            // Reflect the requested state immediately so rapid changes to two
-            // different switches build on the same selection.
-            publishSelection(ids, generation)
-            intent.setAction(CONFIGURE).putStringArrayListExtra(PROFILES, ArrayList(ids))
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
-            else context.startService(intent)
+            val accepted = next.selectionGeneration == generation
+            if (accepted) latestSelectionGeneration = generation
+            currentState.value = next
+            return accepted
         }
 
         internal fun disconnect(context: Context) {

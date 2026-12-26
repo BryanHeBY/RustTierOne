@@ -219,7 +219,7 @@ internal object AppBackend {
         }
 
         override fun configureNetworks(ids: Set<String>) {
-            RustTierVpnService.configure(app, ids)
+            check(RustTierVpnService.configure(app, ids)) { "Could not dispatch VPN selection" }
         }
 
         override fun saveProfile(profile: Profile, isActive: Boolean) {
@@ -231,9 +231,7 @@ internal object AppBackend {
         }
 
         override suspend fun removeProfile(id: String, isActive: Boolean): Boolean {
-            if (isActive) {
-                RustTierVpnService.configure(app, connection.value.selectedProfiles - id)
-            }
+            if (isActive && !RustTierVpnService.configure(app, connection.value.selectedProfiles - id)) return false
             profileStore.remove(id)
             return true
         }
