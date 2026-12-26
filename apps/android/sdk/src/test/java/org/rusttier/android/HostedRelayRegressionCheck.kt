@@ -92,7 +92,7 @@ private fun descriptorGateLifecycle() {
     gate.requestClose()
     check(retired.get() == 1 && closed.get() == 0)
     check(gate.acquire() == null)
-    check(gate.use { error("closed gate accepted a lease") } == null)
+    check(gate.use { true } == null) { "closed gate accepted a lease" }
     gate.release()
     check(closed.get() == 0)
     gate.release()

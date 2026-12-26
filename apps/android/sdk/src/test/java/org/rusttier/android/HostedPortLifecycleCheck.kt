@@ -1,5 +1,7 @@
 package org.rusttier.android
 
+import kotlinx.coroutines.runBlocking
+
 import org.rusttier.android.HostedServiceApplicationState.Applied
 import org.rusttier.android.HostedServiceApplicationState.Disabled
 import org.rusttier.android.HostedServiceApplicationState.Prepared
@@ -126,9 +128,12 @@ fun main() {
     live.markWithdrawn()
     live.receive()
     check(!live.state.settled && live.state.observation().state == HostedPortControlState.WithdrawalPending)
+    // A Native Withdrawn receipt without actor settlement is still pending.
+    check(!runBlocking { live.state.awaitRetirement(1) })
     live.release = true
     live.receive()
     check(live.state.settled && live.state.observation().state == HostedPortControlState.Withdrawn)
+    check(runBlocking { live.state.awaitRetirement(0) })
     live.state.observe(lateApplied, reservationReleased = false)
     check(live.state.observation().state == HostedPortControlState.Withdrawn)
     println("PASS stop fences an installed lane and a late Applied receipt can never reopen it")

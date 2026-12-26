@@ -18,7 +18,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 /** One manual mapping set tied to the current hosted installation. */
 class HostedPortForwardingControl(
@@ -269,15 +268,8 @@ class HostedPortForwardingControl(
 
     /** A timeout leaves withdrawal pending. Call again to wait on the same
      * attempt. Only a matching native cleanup and reservation settlement count. */
-    suspend fun awaitRetirement(timeoutMs: Long): Boolean {
-        val retiring = attempt.get() ?: return true
-        if (retiring.lifecycle.settled) return true
-        if (retiring.lifecycle.enabled || timeoutMs <= 0) return false
-        return withTimeoutOrNull(timeoutMs) {
-            while (!retiring.lifecycle.settled) delay(25)
-            true
-        } ?: false
-    }
+    suspend fun awaitRetirement(timeoutMs: Long): Boolean =
+        attempt.get()?.lifecycle?.awaitRetirement(timeoutMs) ?: true
 
     private fun retire(value: Attempt, issue: String?) {
         if (value.lifecycle.stop(issue)) value.lane.get()?.retire()

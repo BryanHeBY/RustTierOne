@@ -1,5 +1,8 @@
 package org.rusttier.android
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
+
 /**
  * The owner, the packet actor and the receipt poller share one attempt. Keep the
  * user intent and the displayed phase in a single snapshot so a late native
@@ -12,12 +15,22 @@ internal class HostedPortAttemptState(private val authorization: Long) {
         val readback: HostedPortControlReadback,
     )
 
+    private val retired = CompletableDeferred<Unit>()
+
     @Volatile
     private var snapshot = Snapshot(true, false, readback(HostedPortControlState.Prepared))
 
     val enabled get() = snapshot.enabled
     val settled get() = snapshot.settled
     fun observation() = snapshot.readback
+
+    /** Each waiter owns its deadline, never the cleanup job or completion signal. */
+    suspend fun awaitRetirement(timeoutMs: Long): Boolean {
+        val state = snapshot
+        if (state.settled) return true
+        if (state.enabled || timeoutMs <= 0) return false
+        return withTimeoutOrNull(timeoutMs) { retired.await() } != null
+    }
 
     /** The caller fences the relay and actor after this intent becomes visible. */
     @Synchronized
@@ -32,6 +45,7 @@ internal class HostedPortAttemptState(private val authorization: Long) {
     fun preparationFailed(failure: String) {
         val reason = snapshot.readback.issue ?: failure.takeIf { snapshot.enabled }
         snapshot = Snapshot(false, true, readback(HostedPortControlState.Disabled, reason))
+        retired.complete(Unit)
     }
 
     /**
@@ -65,6 +79,7 @@ internal class HostedPortAttemptState(private val authorization: Long) {
             }
         }
         snapshot = Snapshot(enabled, terminal, readback(phase, issue))
+        if (terminal) retired.complete(Unit)
     }
 
     private fun readback(phase: HostedPortControlState, issue: String? = null) =
