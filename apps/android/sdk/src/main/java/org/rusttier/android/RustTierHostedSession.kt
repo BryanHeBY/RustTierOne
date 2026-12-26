@@ -91,6 +91,24 @@ enum class HostedMoonMeasurementMode(internal val wire: String) {
     Upload("upload"), Download("download"), Both("both"),
 }
 
+internal fun encodeTrackedMoonRequest(
+    target: HostedMoonTarget, request: HostedMoonTerminals.Request, leg: HostedMoonTerminals.Leg,
+    qualification: Long?, liveProgress: Boolean,
+): JSONObject? {
+    val encoded = JSONObject().put("kind", leg.kind).put("target", target.json())
+    if (leg != HostedMoonTerminals.Leg.Measurement) return encoded
+    if (qualification == null || qualification <= 0) return null
+    val mode = when (request.action) {
+        HostedMoonTerminals.Action.Upload -> HostedMoonMeasurementMode.Upload
+        HostedMoonTerminals.Action.Download -> HostedMoonMeasurementMode.Download
+        HostedMoonTerminals.Action.Both -> HostedMoonMeasurementMode.Both
+        HostedMoonTerminals.Action.Probe -> return null
+    }
+    encoded.put("qualification", qualification.toString()).put("durationMs", request.durationMs).put("mode", mode.wire)
+    if (liveProgress) encoded.put("liveProgress", 1)
+    return encoded
+}
+
 @Keep
 private object RustTierHostedNative {
     init {
@@ -444,7 +462,10 @@ class RustTierHostedSession private constructor(
     fun probeMoon(scope: HostedManagement.Ready, target: HostedMoonTarget): Long? =
         requestManagement(scope, JSONObject().put("kind", "probe_moon").put("target", target.json()))
 
-    /** Request local TCP stages only if moonDiagnostics advertised probeReceipts version 1. */
+    /**
+     * Compatibility entry for owners advertising probeReceipts version 1 in [moonDiagnostics].
+     * At version 0 use [probeMoon]. A terminalReceipt does not imply TCP stage timings.
+     */
     @WorkerThread
     fun probeMoonWithReceipt(scope: HostedManagement.Ready, target: HostedMoonTarget): Long? =
         requestManagement(scope, JSONObject().put("kind", "probe_moon").put("target", target.json())
@@ -463,13 +484,19 @@ class RustTierHostedSession private constructor(
         .put("target", target.json()).put("qualification", qualification.toString())
         .put("durationMs", durationMs).put("mode", mode.wire))
 
-    /** Request a phase receipt from a hosted owner that advertised phaseReceipts version 1. */
+    /**
+     * Compatibility entry for owners advertising phaseReceipts version 1 in [moonDiagnostics].
+     * At version 0 use [qualifyMoonSpeed], which can still return a terminalReceipt.
+     */
     @WorkerThread
     fun qualifyMoonSpeedWithPhaseReceipt(scope: HostedManagement.Ready, target: HostedMoonTarget): Long? =
         requestManagement(scope, JSONObject().put("kind", "qualify_moon_speed")
             .put("target", target.json()).put("phaseReceipts", 1))
 
-    /** The ordinary terminal may additionally include evidence for this same qualification and ticket. */
+    /**
+     * Compatibility entry for owners advertising phaseReceipts version 1 in [moonDiagnostics].
+     * At version 0 use [measureMoonSpeed]. A terminalReceipt does not imply per-phase timings.
+     */
     @WorkerThread
     fun measureMoonSpeedWithPhaseReceipt(
         scope: HostedManagement.Ready, target: HostedMoonTarget, qualification: Long,
@@ -502,7 +529,8 @@ class RustTierHostedSession private constructor(
 
     /**
      * Submit one leg of an owner-collected Moon request. A measurement uses the qualification
-     * captured from the same request. Set [liveProgress] only on an advertised capable owner.
+     * captured from the same request. Tracking consumes ordinary terminals without requesting
+     * probe or phase receipts. Set [liveProgress] only on an advertised capable owner.
      */
     @WorkerThread
     fun submitTrackedMoonRequest(
@@ -513,22 +541,7 @@ class RustTierHostedSession private constructor(
         HostedFinalWrite.requireOutside()
         if (closed.get() || scope.owner !== identity || !runCatching { proof.hasConsent() }.getOrDefault(false)) return null
         return moonRequests.submit(target, scope.epoch, binding, request, leg) { qualification ->
-            val encoded = JSONObject().put("kind", leg.kind).put("target", target.json())
-            when (leg) {
-                HostedMoonTerminals.Leg.Probe -> encoded.put("probeReceipt", 1)
-                HostedMoonTerminals.Leg.Qualification -> encoded.put("phaseReceipts", 1)
-                HostedMoonTerminals.Leg.Measurement -> {
-                    val mode = when (request.action) {
-                        HostedMoonTerminals.Action.Upload -> HostedMoonMeasurementMode.Upload
-                        HostedMoonTerminals.Action.Download -> HostedMoonMeasurementMode.Download
-                        HostedMoonTerminals.Action.Both -> HostedMoonMeasurementMode.Both
-                        HostedMoonTerminals.Action.Probe -> return@submit null
-                    }
-                    encoded.put("qualification", qualification.toString())
-                        .put("durationMs", request.durationMs).put("mode", mode.wire).put("phaseReceipts", 1)
-                    if (liveProgress) encoded.put("liveProgress", 1)
-                }
-            }
+            val encoded = encodeTrackedMoonRequest(target, request, leg, qualification, liveProgress) ?: return@submit null
             if (closed.get()) null else enqueueManagement(scope, encoded)
         }
     }

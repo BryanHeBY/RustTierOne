@@ -156,16 +156,14 @@ class HostedMoonTerminals @JvmOverloads constructor(
             "busy" -> Outcome.Busy
             else -> Outcome.Unknown
         }
+        val reportedPhase = receipt?.let { receiptPhase(it, leg, state) }
         val connect = receipt?.takeIf {
-            it.opt("version") == 1 && it.optString("phase") == "connect" &&
-                it.optString("reason") == "connect-failed" && leg in setOf(Leg.Probe, Leg.Measurement) &&
-                outcome in setOf(Outcome.Unavailable, Outcome.Timeout)
+            reportedPhase == "connect" && it.opt("reason") == "connect-failed"
         }?.optJSONObject("connectError")?.let {
             val kind = it.optString("kind").takeIf(connectKinds::contains) ?: "unknown"
             ConnectError(kind, integer(it, "rawOsError")?.takeIf { code -> code in 1..Int.MAX_VALUE.toLong() }?.toInt())
         }
-        val phase = when {
-            connect != null -> "connect"
+        val phase = reportedPhase ?: when {
             outcome == Outcome.Denied -> "authorization"
             outcome == Outcome.Cancelled || outcome == Outcome.ScopeChanged -> "lifecycle"
             outcome == Outcome.QualificationUnconfirmed || leg == Leg.Qualification -> "qualification"
@@ -179,7 +177,7 @@ class HostedMoonTerminals @JvmOverloads constructor(
         val partialDownload = reply.optJSONObject("confirmedDownload")?.takeIf {
             leg == Leg.Measurement && request.action == Action.Both &&
                 outcome in setOf(Outcome.Timeout, Outcome.Unavailable, Outcome.MeasurementUnconfirmed) &&
-                receipt?.opt("version") == 1 && it.opt("version") == 1
+                reportedPhase == "measurement" && it.opt("version") == 1
         }?.let { receiveDirection(it, allowUnknownZero = true) }
         return finish(request, Terminal(request.id, request.action, outcome, phase, connectError = connect,
             probeElapsedMs = elapsed, upload = upload.takeIf { complete },
@@ -375,6 +373,35 @@ class HostedMoonTerminals @JvmOverloads constructor(
         const val MAX_FINISHED_REQUESTS = 8
         val connectKinds = setOf("connection-refused", "connection-reset", "connection-aborted", "network-unreachable",
             "host-unreachable", "not-connected", "address-not-available", "permission-denied", "timed-out", "unknown")
+
+        // A measurement can fail while revalidating the endpoint, before any data transfer.
+        // Only expose phase/reason combinations produced by the v1 Moon terminal publisher.
+        fun receiptPhase(receipt: JSONObject, leg: Leg, state: String): String? {
+            if (receipt.opt("version") != 1) return null
+            val phase = receipt.opt("phase") as? String ?: return null
+            val reason = receipt.opt("reason")
+            if (phase == "connect" && leg != Leg.Qualification) {
+                return phase.takeIf {
+                    (reason == "connect-failed" && state in setOf("refused", "timeout", "unavailable")) ||
+                        (leg == Leg.Measurement && state == "timeout" && reason == state)
+                }
+            }
+            if (reason != state) return null
+            return phase.takeIf {
+                when (phase) {
+                    "resolve" -> leg != Leg.Qualification && state == "dns-failed"
+                    "probe" -> (leg == Leg.Probe && state == "verified") ||
+                        (leg != Leg.Qualification && state in setOf("unavailable", "unverified", "refused", "timeout"))
+                    "qualification" -> (leg == Leg.Measurement && state == "qualification-required") ||
+                        (leg == Leg.Qualification && state in setOf("qualification-required", "unconfirmed", "unauthorized",
+                            "busy", "timeout", "unavailable", "cancelled", "target-changed", "retired"))
+                    "measurement" -> leg == Leg.Measurement && state in setOf("complete", "measurement-unconfirmed",
+                        "unauthorized", "busy", "timeout", "unavailable", "cancelled")
+                    "lifecycle" -> state in setOf("cancelled", "retired", "target-changed")
+                    else -> false
+                }
+            }
+        }
 
         fun received(value: JSONObject, name: String): Transfer? {
             val direction = value.optJSONObject(name) ?: return null
