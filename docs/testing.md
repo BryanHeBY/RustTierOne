@@ -19,6 +19,7 @@ Choose a [workflow run](https://github.com/BryanHeBY/RustTierOne/actions/workflo
 | Windows x64 | `rusttier-one-windows-x64-msi` for English and Chinese installers | MSVC C SDK ZIP |
 | macOS ARM64 | `rusttier-one-macos-arm64-pkg` | C SDK ZIP |
 | Android ARM64 | `rusttier-one-android-arm64-apk`, `rusttier-one-android-arm64-ksu-apk`, `rusttier-one-android-arm64-kernelsu-module`, `rusttier-one-android-hosted-jni-arm64` | C SDK ZIP |
+| Android Hosted SDK | `rusttier-one-android-sdk-arm64-v8a`, `rusttier-one-android-sdk-x86_64` | One [Kotlin SDK ZIP](android-sdk/README.md) per ABI with a local Maven repository, JNI, sources and examples |
 | iOS ARM64 | Build and simulator checks only | None |
 
 The `rusttier-release-assets` artifact contains the [verified release set](../packaging/release.py) and checksums for that run. Installers and Android development APKs are separate CI artifacts. [Speed sequence capture](speed-sequence-capture.md) requires an explicit diagnostic build. Production builds leave `speed-diagnostics` disabled.

@@ -26,3 +26,29 @@ to compare two synthetic builds with different wall clocks. Compiler output,
 signatures and the provenance of independent private SDKs require separate
 checks. The workspace's path dependencies and external native source still
 require a complete source tree. These archive rules do not enable Cargo publication.
+
+## Android Kotlin SDK ZIPs
+
+From a clean checkout with the [Android toolchain](../docs/android.md) and
+both Android Rust targets installed, build the two Hosted libraries and run
+the same packaging and R8 consumer checks as CI.
+
+```sh
+for abi in arm64-v8a x86_64; do
+    sh apps/android/build-native.sh --hosted --output-dir "target/android-hosted-jni/$abi" "$abi"
+done
+bash packaging/android-sdk.sh target/android-hosted-jni target/android-sdk
+for zip in target/android-sdk/*.zip; do
+    bash tests/android-sdk.sh "$zip"
+done
+```
+
+Each [SDK](../docs/android-sdk/README.md) has four shared Kotlin AARs and
+one JNI AAR. Packaging compares the JNI bytes against the verified input.
+Release collection requires both ABIs from the expected commit and compares
+the shared Maven artifacts byte for byte. To verify and extract one archive
+without Gradle, run `python3 packaging/release.py unpack-android-sdk SDK.zip OUT`.
+
+The consumer check builds two minified apps using only the extracted
+repository for RustTier artifacts. CI adds `--emulator` for the x86_64 ZIP
+to check loading and callbacks in an isolated API 36 emulator.
