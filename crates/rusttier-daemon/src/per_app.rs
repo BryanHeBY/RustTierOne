@@ -255,6 +255,26 @@ pub fn resolve_policy(
     }
 }
 
+/// Both package app IDs and the set of Android profiles affect the resulting UID ranges.
+#[derive(PartialEq)]
+struct CatalogVersion {
+    packages: Option<FileVersion>,
+    users: Option<FileVersion>,
+}
+
+impl CatalogVersion {
+    fn read(paths: &PackageCatalogPaths, all_users: bool) -> io::Result<Self> {
+        Ok(Self {
+            packages: FileVersion::read(&paths.packages_list)?,
+            users: if all_users {
+                FileVersion::read(&paths.users_dir)?
+            } else {
+                None
+            },
+        })
+    }
+}
+
 struct PolicyControllerState {
     rules: Option<PolicyRules>,
     paths: PackageCatalogPaths,
@@ -264,7 +284,7 @@ struct PolicyControllerState {
     source_sync_dirty: bool,
     forwarding_sync_dirty: bool,
     status: PerAppRoutingStatus,
-    catalog_version: Option<FileVersion>,
+    catalog_version: Option<CatalogVersion>,
 }
 
 /// Synchronizes daemon-owned policy rules with configuration updates, package installs,
@@ -532,20 +552,18 @@ impl PolicyRuleController {
     }
 
     pub(crate) async fn refresh_if_catalog_changed(&self) -> io::Result<()> {
-        let (config, list_path) = {
+        let (config, paths) = {
             let state = self.inner.lock().await;
             if state.rules.is_none() || state.status.config.mode == PerAppRoutingMode::All {
                 return Ok(());
             }
-            (
-                state.status.config.clone(),
-                state.paths.packages_list.clone(),
-            )
+            (state.status.config.clone(), state.paths.clone())
         };
-        let current_version = tokio::task::spawn_blocking(move || FileVersion::read(&list_path))
-            .await
-            .map_err(io::Error::other)??;
-        if self.inner.lock().await.catalog_version == current_version {
+        let current_version =
+            tokio::task::spawn_blocking(move || CatalogVersion::read(&paths, config.all_users))
+                .await
+                .map_err(io::Error::other)??;
+        if self.inner.lock().await.catalog_version == Some(current_version) {
             return Ok(());
         }
         self.apply(config)
@@ -574,11 +592,12 @@ impl PolicyRuleController {
 async fn resolve_blocking(
     paths: PackageCatalogPaths,
     config: PerAppRoutingConfig,
-) -> (Option<FileVersion>, io::Result<ResolvedPolicy>) {
+) -> (Option<CatalogVersion>, io::Result<ResolvedPolicy>) {
     let result = tokio::task::spawn_blocking(move || {
-        let version = FileVersion::read(&paths.packages_list).ok().flatten();
+        let version = CatalogVersion::read(&paths, config.all_users).ok();
         let resolved = resolve_policy(&paths, &config);
-        (version, resolved)
+        // A transient read error must remain retryable even if mtime never changes.
+        (if resolved.is_ok() { version } else { None }, resolved)
     })
     .await;
     match result {
@@ -590,6 +609,34 @@ async fn resolve_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn catalog_tracks_user_changes_and_only_acknowledges_successful_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = PackageCatalogPaths {
+            packages_list: dir.path().join("packages.list"),
+            users_dir: dir.path().join("user"),
+        };
+        let config = PerAppRoutingConfig {
+            mode: PerAppRoutingMode::Allow,
+            packages: vec!["example.app".into()],
+            ..Default::default()
+        };
+        fs::create_dir(&paths.users_dir).unwrap();
+        fs::write(&paths.packages_list, [0xff]).unwrap();
+        let (version, result) = resolve_blocking(paths.clone(), config.clone()).await;
+        assert!(result.is_err());
+        assert!(version.is_none());
+        fs::write(&paths.packages_list, "example.app 10010 0 /data/user/0").unwrap();
+        let (version, result) = resolve_blocking(paths.clone(), config.clone()).await;
+        assert_eq!(result.unwrap().uid_ranges.len(), 1);
+        let owner_only = CatalogVersion::read(&paths, false).unwrap();
+        fs::create_dir(paths.users_dir.join("10")).unwrap();
+        assert!(CatalogVersion::read(&paths, true).unwrap() != version.unwrap());
+        assert!(CatalogVersion::read(&paths, false).unwrap() == owner_only);
+        let (_, result) = resolve_blocking(paths, config).await;
+        assert_eq!(result.unwrap().uid_ranges.len(), 2);
+    }
 
     fn range(start: u32, end: u32) -> PerAppUidRange {
         PerAppUidRange { start, end }
