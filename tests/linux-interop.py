@@ -4390,9 +4390,14 @@ def test_daemon_user(args, cleanup, directory, rust, stock, root, moon):
     private_config.mkdir(mode=0o700)
     (private_config / "local.conf").write_text("{}", encoding="utf-8")
     token = (rust.home / "authtoken.secret").read_text(encoding="ascii").strip()
+    # The mapped service UID cannot necessarily traverse the runner's checkout.
+    # Give it only the CLI executable in this test's disposable directory.
+    delegated_cli = directory / "rusttier-cli"
+    shutil.copyfile(rust.cli, delegated_cli)
+    delegated_cli.chmod(0o755)
     delegated_dump = run(
         *rust.prefix, "setpriv", f"--reuid={account.pw_uid}", f"--regid={account.pw_gid}", "--clear-groups",
-        rust.cli, "-H127.0.0.1", f"-p{PORT}", f"-T{token}", f"-D{private_config}", "--json", "dump",
+        delegated_cli, "-H127.0.0.1", f"-p{PORT}", f"-T{token}", f"-D{private_config}", "--json", "dump",
     )
     report = json.loads(delegated_dump.stdout)
     if (report["status"]["address"] != identity or network not in {entry["nwid"] for entry in report["networks"]}

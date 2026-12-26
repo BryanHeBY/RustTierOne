@@ -72,6 +72,20 @@ def interop_cases(upstream, relay, user, controller):
             yield f"{name}-{family}", [*underlay, *tun, *extra]
 
 
+def interop_shard(cases, spec):
+    """Round-robin the same ordered case list used by the full local suite."""
+    cases = list(cases)
+    if len({name for name, _ in cases}) != len(cases):
+        raise ValueError("duplicate interop case name would overwrite test evidence")
+    try:
+        index, total = map(int, spec.split("/"))
+    except ValueError as error:
+        raise ValueError("--interop-shard must be INDEX/TOTAL, e.g. 1/3") from error
+    if not 1 <= index <= total <= len(cases):
+        raise ValueError(f"--interop-shard requires 1 <= INDEX <= TOTAL <= {len(cases)}")
+    return cases[index - 1::total]
+
+
 def run_case(name, command, logs, env):
     command = list(map(str, command))
     start = monotonic()
@@ -91,6 +105,9 @@ def main():
     parser.add_argument("--source-archive", required=True, type=Path, help="pinned upstream source archive")
     parser.add_argument("--tcp-proxy", required=True, type=Path, help="TCP proxy built from the pinned upstream source")
     parser.add_argument("--daemon-user", required=True, help="an existing non-root account for the credential test")
+    parser.add_argument("--interop-shard", metavar="INDEX/TOTAL",
+                        help="only run this one-based slice of the interop matrix using prebuilt binaries")
+    parser.add_argument("--controller", type=Path, help="prebuilt private controller for --interop-shard")
     parser.add_argument("--openbao", type=Path, help="also run the Vault identity test against this OpenBao executable")
     parser.add_argument("--jobs", type=int, default=4, help="number of test cases to run concurrently")
     parser.add_argument("--offline", action="store_true", help="use the local Cargo cache")
@@ -104,6 +121,10 @@ def main():
             parser.error(f"file does not exist: {path}")
     if args.openbao is not None and not args.openbao.is_file():
         parser.error(f"file does not exist: {args.openbao}")
+    if bool(args.controller) != (args.interop_shard is not None):
+        parser.error("--controller and --interop-shard must be provided together")
+    if args.controller and args.openbao:
+        parser.error("--openbao is only available in the full suite")
 
     args.logs.mkdir(parents=True, exist_ok=True)
     logs = Path(tempfile.mkdtemp(prefix="run-", dir=args.logs.resolve()))
@@ -111,6 +132,23 @@ def main():
     env = {**os.environ, "CARGO_TARGET_DIR": str(TARGET)}
     if args.offline:
         env["CARGO_NET_OFFLINE"] = "true"
+    if args.controller:
+        for binary in (args.controller, args.upstream, args.tcp_proxy, TARGET / "debug/rusttier-one",
+                       TARGET / "debug/rusttier-cli", TARGET / "debug/rusttier-idtool",
+                       TARGET / "debug/examples/tun-client"):
+            if not binary.is_file() or not os.access(binary, os.X_OK):
+                parser.error(f"missing or non-executable fixture: {binary}")
+        cases = interop_cases(args.upstream.resolve(), args.tcp_proxy.resolve(),
+                              args.daemon_user, args.controller.resolve())
+        try:
+            checks = interop_shard(cases, args.interop_shard)
+        except ValueError as error:
+            parser.error(str(error))
+        if any(name == "multicore" for name, _ in checks) and len(os.sched_getaffinity(0)) < 3:
+            parser.error("multicore requires at least three available CPUs to exercise two TAP queues")
+        print(f"Interop shard {args.interop_shard}: {len(checks)} cases, {args.jobs} workers", flush=True)
+        return run_checks([], checks, logs, env, args.jobs)
+
     controller = logs / "test-controller"
     setup = [
         ("build", ["cargo", "build", "--workspace", "--bins", "--examples", "--locked"]),
@@ -136,7 +174,10 @@ def main():
     if args.openbao is not None:
         checks.append(("vault-openbao", [*PYTHON, "tests/vault-identity.py", "--openbao", args.openbao.resolve()]))
     checks.extend(interop_cases(args.upstream.resolve(), args.tcp_proxy.resolve(), args.daemon_user, controller))
+    return run_checks(setup, checks, logs, env, args.jobs)
 
+
+def run_checks(setup, checks, logs, env, jobs):
     with (logs / "summary.tsv").open("w", encoding="utf-8") as summary:
         print("case\texit_status\tseconds", file=summary, flush=True)
 
@@ -145,12 +186,20 @@ def main():
             outcome = "PASS" if status == 0 else f"FAIL ({status})"
             print(f"{name:<28} {outcome:<12} {elapsed:7.1f}s", flush=True)
             print(f"{name}\t{status}\t{elapsed:.1f}", file=summary, flush=True)
+            if status:
+                path = logs / f"{name}.log"
+                print(f"See {path}", flush=True)
+                if env.get("GITHUB_ACTIONS") == "true":
+                    with path.open("rb") as output:
+                        output.seek(max(0, path.stat().st_size - 4096))
+                        for line in output.read().decode(errors="replace").splitlines()[-20:]:
+                            print(f"[{name}] {line}", flush=True)
             return status == 0
 
         for name, command in setup:
             if not report(run_case(name, command, logs, env)):
                 return 1
-        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
             pending = [pool.submit(run_case, name, command, logs, env) for name, command in checks]
             passed = sum(report(future.result()) for future in as_completed(pending))
     print(f"{passed}/{len(checks)} checks passed", flush=True)
