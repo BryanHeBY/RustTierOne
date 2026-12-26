@@ -186,6 +186,8 @@ data class MoonProbeState(
     val unavailable: Boolean = false,
     val rows: List<MoonProbeRow> = emptyList(),
     val testedAt: Map<MoonEndpointRow, Long> = emptyMap(),
+    val errorStage: String? = null,
+    val revision: Long? = null,
 )
 
 data class MoonEntry(
@@ -199,6 +201,7 @@ data class MoonEntry(
     val error: String? = null,
     val revision: Long? = null,
     val preferred: MoonEndpointRow? = null,
+    val removing: Boolean = false,
 ) {
     fun endpoints(): List<MoonEndpointRow> = roots.flatMap { root -> root.endpoints.map { MoonEndpointRow(root.id, it) } }
 

@@ -81,10 +81,10 @@ internal object AppBackend {
                 onPreferEndpoint = { _, id, endpoint ->
                     DaemonController.preferMoonEndpoint(app, id, endpoint)
                 },
-                onProbeMoon = { id, endpoint, _ ->
-                    DaemonController.probeMoon(app, id, endpoint)
+                onProbeMoon = { id, endpoint, request ->
+                    DaemonController.probeMoon(app, id, endpoint, org.json.JSONObject(request).getString("requestId"))
                 },
-            )
+            ).also { it.markInterruptedEdits() }
         }
         if (peerNameStoreInstance == null) {
             peerNameStoreInstance = LocalPeerNameStore(
@@ -202,10 +202,7 @@ internal object AppBackend {
         override suspend fun removeProfile(id: String, isActive: Boolean): Boolean =
             DaemonController.removeProfile(app, id)
 
-        override fun refreshPeers(): Boolean {
-            DaemonController.pollOnce()
-            return true
-        }
+        override fun refreshPeers(): Boolean = moonStore.refresh()
 
         override fun requestPeerIps(peer: String, network: String) {
             DaemonController.requestPeerIps(app, peer, network)
@@ -217,6 +214,11 @@ internal object AppBackend {
 
         override fun addMoon(id: String, seed: String?, name: String?, definitionHex: String?) {
             moonStore.add(id, seed, name.orEmpty(), definitionHex)
+        }
+
+        override fun retryMoonEdit(id: String): Boolean {
+            moonStore.retry(id)
+            return true
         }
 
         override fun removeMoon(id: String) {

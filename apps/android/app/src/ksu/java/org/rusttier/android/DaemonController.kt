@@ -36,6 +36,7 @@ internal data class DaemonLinkStatus(
 internal object DaemonController {
     private val main = Handler(Looper.getMainLooper())
     private val polls = CoalescingPoll(Executors.newSingleThreadExecutor())
+    private val moonRevision = AtomicLong()
     private val networkRevision = AtomicLong()
     private val pendingNetworks = AtomicReference<Set<String>?>(null)
     @Volatile private var networkError: String? = null
@@ -100,6 +101,10 @@ internal object DaemonController {
         }
         checkNotNull(prefs).save(checked)
         val session = policies.connect(checked)
+        AppBackend.moonStore(context).apply {
+            clearProbes()
+            markInterruptedEdits()
+        }
         networkError = null
         pendingNetworks.set(null)
         networkRevision.incrementAndGet()
@@ -175,6 +180,7 @@ internal object DaemonController {
                     if (peersResp.statusCode == 200) JSONArray(peersResp.body) else null
                 } else null
 
+                val moonVersion = moonRevision.get()
                 val moonsJson = if (fetchPeers) {
                     val moonsResp = UnixDaemonClient.request(cfg, "GET", "/moon/managed")
                     if (moonsResp.statusCode == 200) JSONArray(moonsResp.body) else null
@@ -210,7 +216,7 @@ internal object DaemonController {
                         peerUid = statusResp.peerUid,
                     )
                     if (responderEnabled != null) responderState.value = responderEnabled
-                    if (moonsJson != null) {
+                    if (moonsJson != null && moonVersion == moonRevision.get()) {
                         val (moons, choices) = DaemonMappers.mapManagedMoons(moonsJson)
                         AppBackend.moonStore(context).applyDaemonSnapshot(moons, choices)
                     }
@@ -294,32 +300,40 @@ internal object DaemonController {
     }
 
     fun addMoon(context: Context, id: String, seed: String?, name: String?, definition: String?) {
-        init(context)
-        val cfg = checkNotNull(prefs).load()
         val body = JSONObject().put("id", id)
         if (seed != null) body.put("seed", seed)
         if (!name.isNullOrBlank()) body.put("name", name)
         if (definition != null) body.put("definition", definition)
-        actionExecutor.execute {
-            runCatching {
-                val response = UnixDaemonClient.request(cfg, "POST", "/moon/managed", body.toString())
-                check(response.statusCode in 200..299) { "POST /moon/managed returned HTTP ${response.statusCode}" }
-            }.onFailure { reportError(it) }
-            pollOnce()
-        }
+        editMoon(context, id, body.toString())
     }
 
-    fun removeMoon(context: Context, id: String) {
+    fun removeMoon(context: Context, id: String) = editMoon(context, id, null)
+
+    private fun editMoon(context: Context, id: String, body: String?) {
         init(context)
-        val cfg = checkNotNull(prefs).load()
+        val session = policies.connection
+        val store = AppBackend.moonStore(context)
+        val token = store.operationId(id) ?: return
         actionExecutor.execute {
-            runCatching {
-                val response = UnixDaemonClient.request(cfg, "DELETE", "/moon/$id")
-                check(response.statusCode in 200..299 || response.statusCode == 404) {
-                    "DELETE /moon/$id returned HTTP ${response.statusCode}"
+            val result = runCatching {
+                check(policies.connection === session)
+                val response = if (body != null) {
+                    UnixDaemonClient.request(session.config, "POST", "/moon/managed", body)
+                } else {
+                    UnixDaemonClient.request(session.config, "DELETE", "/moon/$id")
                 }
-            }.onFailure { reportError(it) }
-            pollOnce()
+                check(response.statusCode in 200..299 || (body == null && response.statusCode == 404))
+                val readback = UnixDaemonClient.request(session.config, "GET", "/moon/managed")
+                check(readback.statusCode == 200)
+                DaemonMappers.mapManagedMoons(JSONArray(readback.body))
+            }
+            main.post {
+                if (session !== policies.connection || store.operationId(id) != token) return@post
+                moonRevision.incrementAndGet()
+                result.onSuccess { (moons, choices) -> store.applyDaemonSnapshot(moons, choices, token) }
+                    .onFailure { store.rejectEdit(token) }
+                pollOnce()
+            }
         }
     }
 
@@ -343,9 +357,10 @@ internal object DaemonController {
         }
     }
 
-    fun probeMoon(context: Context, id: String, endpoint: MoonEndpointRow?): Boolean {
+    fun probeMoon(context: Context, id: String, endpoint: MoonEndpointRow?, requestId: String): Boolean {
         init(context)
-        val cfg = checkNotNull(prefs).load()
+        val session = policies.connection
+        val cfg = session.config
         val revision = AppBackend.moonStore(context).view.value.find { it.id == id }?.revision
         val body = JSONObject().apply {
             if (endpoint != null) {
@@ -355,6 +370,7 @@ internal object DaemonController {
         }.toString()
         actionExecutor.execute {
             val mapped = runCatching {
+                check(session === policies.connection)
                 val response = UnixDaemonClient.request(cfg, "POST", "/moon/$id/probe", body, timeoutMs = 15_000)
                 check(response.statusCode in 200..299) { "HTTP ${response.statusCode}" }
                 DaemonMappers.mapMoonProbeResponse(id, revision, JSONArray(response.body))
@@ -362,7 +378,10 @@ internal object DaemonController {
                 JSONObject().put("id", id).put("revision", revision ?: JSONObject.NULL)
                     .put("unavailable", true).put("results", JSONArray()).toString()
             }
-            main.post { AppBackend.moonStore(context).receiveProbe(mapped) }
+            main.post {
+                if (session !== policies.connection) return@post
+                AppBackend.moonStore(context).receiveProbe(JSONObject(mapped).put("requestId", requestId).toString())
+            }
         }
         return true
     }

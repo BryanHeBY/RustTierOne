@@ -38,6 +38,11 @@ data class RustTierHostCapabilities(
     val requiresNotificationPermissionPrompt: Boolean = true,
     val captureSpeedSequence: Boolean = false,
     val copyStyle: RustTierCopyStyle = RustTierCopyStyle.Vpn,
+    val supportsMoonProbe: Boolean = true,
+    val supportsMoonSpeedTest: Boolean = supportsPeerSpeedTest,
+    val supportsMoonManagement: Boolean = true,
+    val supportsPeerIpRequest: Boolean = true,
+    val supportsPeerObservation: Boolean = true,
 )
 
 interface RustTierPerAppHost {
@@ -95,10 +100,16 @@ interface RustTierHost {
 
     fun refreshPeers(): Boolean
     fun requestPeerIps(peer: String, network: String)
+    /** True means the request was accepted, not that the peer replied. */
+    suspend fun submitPeerIpRequest(peer: String, network: String): Boolean {
+        requestPeerIps(peer, network)
+        return true
+    }
     fun savePeerName(peer: String?, name: String?)
 
     fun addMoon(id: String, seed: String?, name: String?, definitionHex: String?)
     fun removeMoon(id: String)
+    fun retryMoonEdit(id: String): Boolean = false
     fun preferMoonEndpoint(id: String, endpoint: MoonEndpointRow?)
     fun probeMoon(id: String, endpoint: MoonEndpointRow?): Boolean
     fun inspectMoon(bytes: ByteArray): String?

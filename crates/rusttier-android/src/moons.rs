@@ -59,6 +59,9 @@ pub(super) fn hex_id(value: &str, width: usize) -> Result<u64, String> {
 
 #[derive(Deserialize)]
 struct ProbeRequest {
+    #[serde(rename = "requestId")]
+    request_id: Option<String>,
+    revision: Option<u64>,
     world: String,
     root: Option<String>,
     endpoint: Option<String>,
@@ -95,13 +98,13 @@ pub(super) async fn probe_requests(
         let result = match hex_id(world, 16) {
             Ok(id) => match node.moons().await {
                 Ok(moons) => moons.into_iter().find(|moon| moon.id == id),
-                Err(_) => return,
+                Err(_) => None,
             },
             Err(_) => None,
         };
         let Some(moon) = result else {
             let _ = host.publish_moon_probe(
-                &json!({"id": world, "results": [], "unavailable": true}).to_string(),
+                &json!({"id": world, "requestId": request.request_id, "results": [], "unavailable": true, "errorStage": "definition"}).to_string(),
             );
             continue;
         };
@@ -111,9 +114,14 @@ pub(super) async fn probe_requests(
             // Restrict network requests to the signed definition for this exact root.
             endpoints.retain(|endpoint| endpoint == target);
         }
-        if target.is_err() || endpoints.is_empty() {
+        if request
+            .revision
+            .is_some_and(|revision| revision != moon.timestamp)
+            || target.is_err()
+            || endpoints.is_empty()
+        {
             let _ = host.publish_moon_probe(
-                &json!({"id": world, "revision": moon.timestamp, "results": [], "unavailable": true}).to_string(),
+                &json!({"id": world, "requestId": request.request_id, "revision": moon.timestamp, "results": [], "unavailable": true, "errorStage": "target"}).to_string(),
             );
             continue;
         }
@@ -148,11 +156,12 @@ pub(super) async fn probe_requests(
                     results.push(json!({"root": format!("{root:010x}"), "endpoint": endpoint.to_string(), "outcome": "dns-failed"}));
                 }
             }
-            json!({"id": world, "revision": moon.timestamp, "results": results})
+            json!({"id": world, "requestId": request.request_id, "revision": moon.timestamp, "results": results})
         };
         let result = tokio::select! {
             biased;
-            _ = bindings.changed() => json!({"id": world, "revision": moon.timestamp, "results": [], "unavailable": true}),
+            _ = bindings.changed() => json!({"id": world, "requestId": request.request_id, "revision": moon.timestamp, "results": [], "unavailable": true, "errorStage": "binding"}),
+            _ = tokio::time::sleep_until(deadline) => json!({"id": world, "requestId": request.request_id, "revision": moon.timestamp, "results": [], "unavailable": true, "errorStage": "timeout"}),
             result = measure => result,
         };
         let _ = host.publish_moon_probe(&result.to_string());
@@ -216,8 +225,8 @@ pub(super) async fn manage(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if Instant::now() >= refresh {
-            if node.refresh_moons().await.is_err() {
-                return;
+            if let Err(error) = node.refresh_moons().await {
+                eprintln!("could not refresh Android Moon status: {error}");
             }
             refresh = Instant::now() + Duration::from_secs(15);
         }

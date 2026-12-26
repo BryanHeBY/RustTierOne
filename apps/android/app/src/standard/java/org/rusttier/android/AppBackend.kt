@@ -236,7 +236,7 @@ internal object AppBackend {
             return true
         }
 
-        override fun refreshPeers(): Boolean = RustTierVpnService.refreshPeers()
+        override fun refreshPeers(): Boolean = moonStore.refresh()
 
         override fun requestPeerIps(peer: String, network: String) {
             RustTierVpnService.requestPeerIps(peer, network)
@@ -248,6 +248,11 @@ internal object AppBackend {
 
         override fun addMoon(id: String, seed: String?, name: String?, definitionHex: String?) {
             moonStore.add(id, seed, name.orEmpty(), definitionHex)
+        }
+
+        override fun retryMoonEdit(id: String): Boolean {
+            moonStore.retry(id)
+            return true
         }
 
         override fun removeMoon(id: String) {
