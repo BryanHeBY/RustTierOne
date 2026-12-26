@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.rusttier.android.perapp.AtomicPerAppStore
 import org.rusttier.android.perapp.PerAppPolicy
+import org.rusttier.android.perapp.PolicyRead
 import org.rusttier.android.ui.ConnectionState
 import org.rusttier.android.ui.LocalMoonStore
 import org.rusttier.android.ui.LocalPeerNameStore
@@ -60,7 +61,7 @@ internal object AppBackend {
             responderState?.value = responder
         }
         val store = perAppStore ?: AtomicPerAppStore.default(app).also { perAppStore = it }
-        val summary = localSummary(store.load())
+        val summary = readSummary(app, store, perAppSummaryState?.value)
         if (perAppSummaryState == null) {
             perAppSummaryState = MutableStateFlow(summary)
         } else {
@@ -128,6 +129,24 @@ internal object AppBackend {
 
     fun settingsHeaderProvider(context: Context): (@Composable () -> Unit)? = null
 
+    private fun readSummary(
+        app: Context,
+        store: AtomicPerAppStore,
+        previous: PerAppRuntimeSummary?,
+    ): PerAppRuntimeSummary {
+        val read = store.read()
+        if (read == PolicyRead.Missing || read is PolicyRead.Valid) return localSummary(read.requirePolicy())
+        return (previous ?: PerAppRuntimeSummary()).copy(
+            loadFailed = true,
+            canReset = read == PolicyRead.Corrupt,
+            enforced = false,
+            lastError = app.getString(
+                if (read == PolicyRead.Corrupt) org.rusttier.android.ui.R.string.rusttier_perapp_corrupt
+                else org.rusttier.android.ui.R.string.rusttier_perapp_unavailable,
+            ),
+        )
+    }
+
     private fun localSummary(policy: PerAppPolicy) = PerAppRuntimeSummary(
         policy = policy,
         supported = true,
@@ -172,7 +191,12 @@ internal object AppBackend {
             override val showIncludeRootOption: Boolean = false
 
             override suspend fun loadSummary(): PerAppRuntimeSummary = withContext(Dispatchers.IO) {
-                localSummary(perAppStore.load()).also { perAppSummary.value = it }
+                readSummary(app, perAppStore, perAppSummary.value).also { perAppSummary.value = it }
+            }
+
+            override suspend fun resetCorruptPolicy() = withContext(Dispatchers.IO) {
+                perAppStore.resetCorruptPolicy()
+                perAppSummary.value = localSummary(PerAppPolicy())
             }
 
             override suspend fun savePolicy(policy: PerAppPolicy): Result<PerAppRuntimeSummary> =

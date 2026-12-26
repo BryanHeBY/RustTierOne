@@ -36,16 +36,11 @@ data class PerAppPolicy(
 ) {
     fun normalized(): PerAppPolicy {
         require(packages.size <= MAX_PACKAGES) { "At most $MAX_PACKAGES packages are supported" }
-        val clean = packages.asSequence()
-            .map(String::trim)
-            .filter(String::isNotEmpty)
-            .onEach { require(isValidPackageName(it)) { "Invalid package name: $it" } }
-            .toSortedSet()
-        return if (mode == PerAppMode.All) {
-            copy(packages = emptySet())
-        } else {
-            copy(packages = clean)
+        require((mode == PerAppMode.All) == packages.isEmpty()) {
+            "Only all-app routing can have an empty package list"
         }
+        packages.forEach { require(isValidPackageName(it)) { "Invalid package name" } }
+        return copy(packages = packages.toSortedSet())
     }
 
     /** Convert a canonical policy into the two-way UI toggle (empty All defaults to Proxy). */
@@ -69,10 +64,23 @@ data class PerAppPolicy(
         const val MAX_PACKAGES = 4096
         const val MAX_PACKAGE_NAME_LEN = 255
 
-        fun isValidPackageName(value: String): Boolean =
-            value.isNotEmpty() &&
-                value.length <= MAX_PACKAGE_NAME_LEN &&
-                value.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '.' }
+        fun isValidPackageName(value: String): Boolean {
+            if (value == "android") return true
+            if (value.length !in 1..MAX_PACKAGE_NAME_LEN || '.' !in value) return false
+            var segmentStart = true
+            for (ch in value) {
+                if (ch in 'a'..'z' || ch in 'A'..'Z') {
+                    segmentStart = false
+                } else if (segmentStart) {
+                    return false
+                } else if (ch == '.') {
+                    segmentStart = true
+                } else if (ch !in '0'..'9' && ch != '_') {
+                    return false
+                }
+            }
+            return !segmentStart
+        }
 
         /**
          * Build a canonical policy from the two-way UI controls.
@@ -102,22 +110,26 @@ data class PerAppPolicy(
         }
 
         fun fromJson(json: JSONObject): PerAppPolicy {
-            val mode = PerAppMode.fromKey(json.optString("mode")) ?: PerAppMode.All
-            val rawPackages = json.optJSONArray("packages")
+            val mode = requireNotNull(PerAppMode.entries.find { it.key == json.opt("mode") }) {
+                "Missing or invalid per-app mode"
+            }
+            val rawPackages = requireNotNull(json.optJSONArray("packages")) { "Missing per-app package list" }
+            require(rawPackages.length() <= MAX_PACKAGES) { "Too many per-app packages" }
             val parsed = LinkedHashSet<String>()
-            if (rawPackages != null) {
-                for (index in 0 until rawPackages.length()) {
-                    val pkg = rawPackages.optString(index).trim()
-                    if (isValidPackageName(pkg)) {
-                        parsed.add(pkg)
-                    }
-                }
+            for (index in 0 until rawPackages.length()) {
+                val pkg = rawPackages.opt(index)
+                require(pkg is String && isValidPackageName(pkg)) { "Invalid package at index $index" }
+                parsed.add(pkg)
+            }
+            fun flag(name: String, default: Boolean): Boolean {
+                if (!json.has(name)) return default
+                return requireNotNull(json.opt(name) as? Boolean) { "Invalid $name flag" }
             }
             return PerAppPolicy(
                 mode = mode,
                 packages = parsed,
-                includeRoot = json.optBoolean("includeRoot", false),
-                allUsers = json.optBoolean("allUsers", true),
+                includeRoot = flag("includeRoot", false),
+                allUsers = flag("allUsers", true),
             ).normalized()
         }
     }

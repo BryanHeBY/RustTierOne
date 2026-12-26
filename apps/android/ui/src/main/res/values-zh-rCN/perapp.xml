@@ -1,0 +1,8 @@
+<resources>
+    <string name="rusttier_perapp_corrupt">分应用规则已损坏或格式未知，无法建立 VPN。</string>
+    <string name="rusttier_perapp_unavailable">无法读取分应用规则，无法建立 VPN。</string>
+    <string name="rusttier_perapp_retry">重试</string>
+    <string name="rusttier_perapp_reset">重置为全部应用</string>
+    <string name="rusttier_perapp_reset_confirm">要丢弃无法读取的规则吗？下次连接 VPN 时，全部应用都将使用 RustTier。</string>
+    <string name="rusttier_perapp_cancel">取消</string>
+</resources>

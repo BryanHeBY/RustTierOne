@@ -1,0 +1,8 @@
+<resources>
+    <string name="rusttier_perapp_corrupt">The per-app policy is damaged or uses an unknown format. VPN setup is blocked.</string>
+    <string name="rusttier_perapp_unavailable">Cannot read the per-app policy. VPN setup is blocked.</string>
+    <string name="rusttier_perapp_retry">Retry</string>
+    <string name="rusttier_perapp_reset">Reset to all apps</string>
+    <string name="rusttier_perapp_reset_confirm">Discard the unreadable rules? All apps will use RustTier on the next VPN connection.</string>
+    <string name="rusttier_perapp_cancel">Cancel</string>
+</resources>

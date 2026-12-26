@@ -126,9 +126,12 @@ internal fun SettingsScreen(
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(stringResource(R.string.rusttier_perapp_title), style = MaterialTheme.typography.titleMedium)
                             Text(
-                                perAppPolicySummary(policy = perAppSummary.policy, supported = perAppSummary.supported),
+                                perAppSummary.lastError ?: perAppPolicySummary(
+                                    policy = perAppSummary.policy,
+                                    supported = perAppSummary.supported,
+                                ),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = scheme.onSurfaceVariant,
+                                color = if (perAppSummary.lastError != null) scheme.error else scheme.onSurfaceVariant,
                             )
                         }
                         Text(

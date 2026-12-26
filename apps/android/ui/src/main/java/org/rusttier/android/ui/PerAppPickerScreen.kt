@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -40,6 +41,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -86,6 +88,7 @@ data class PerAppPickerNotice(
     val sharedUidPackages: List<String> = emptyList(),
     val warnings: List<String> = emptyList(),
     val lastError: String? = null,
+    val loadFailed: Boolean = false,
 )
 
 @Composable
@@ -143,14 +146,22 @@ fun RustTierPerAppRoute(
     var inspection by remember { mutableStateOf<PerAppSelectionInspection?>(null) }
     var installedPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
     var saving by remember { mutableStateOf(false) }
+    var reload by remember { mutableStateOf(0) }
+    var resetRequested by remember { mutableStateOf(false) }
 
     val saveFailedText = stringResource(R.string.rusttier_perapp_save_failed)
 
     BackHandler(onBack = onBack)
 
-    LaunchedEffect(host) {
+    LaunchedEffect(host, reload) {
+        state = state.copy(loading = true)
         try {
             val loadedSummary = host.loadSummary()
+            if (loadedSummary.loadFailed) {
+                summary = loadedSummary
+                state = state.copy(loading = false)
+                return@LaunchedEffect
+            }
             val apps = catalog.loadApps()
             val census = catalog.installedPackageNames()
             summary = loadedSummary
@@ -171,13 +182,13 @@ fun RustTierPerAppRoute(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            summary = summary.copy(lastError = error.message ?: error.javaClass.simpleName)
+            summary = summary.copy(loadFailed = true, lastError = error.message ?: error.javaClass.simpleName)
             state = state.copy(loading = false)
         }
     }
 
     LaunchedEffect(host, state.loading, state.selectionMode, state.selected, state.includeRoot) {
-        if (!state.loading) {
+        if (!state.loading && !summary.loadFailed) {
             inspection = try {
                 host.inspectSelection(state.toPolicy())
             } catch (cancelled: CancellationException) {
@@ -189,7 +200,7 @@ fun RustTierPerAppRoute(
     }
 
     val saveAction: () -> Unit = {
-        if (!saving && !state.loading) {
+        if (!saving && !state.loading && !summary.loadFailed) {
             saving = true
             scope.launch {
                 val targetPolicy = state.toPolicy()
@@ -206,6 +217,34 @@ fun RustTierPerAppRoute(
                 }
             }
         }
+    }
+
+    if (resetRequested) {
+        AlertDialog(
+            onDismissRequest = { resetRequested = false },
+            text = { Text(stringResource(R.string.rusttier_perapp_reset_confirm)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    resetRequested = false
+                    saving = true
+                    scope.launch {
+                        try {
+                            host.resetCorruptPolicy()
+                            reload++
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            snackbarHostState.showSnackbar(error.message ?: saveFailedText)
+                        } finally {
+                            saving = false
+                        }
+                    }
+                }) { Text(stringResource(R.string.rusttier_perapp_reset)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { resetRequested = false }) { Text(stringResource(R.string.rusttier_perapp_cancel)) }
+            },
+        )
     }
 
     val currentInspection = inspection
@@ -239,8 +278,11 @@ fun RustTierPerAppRoute(
             unresolvedPackages = currentInspection?.unresolvedPackages ?: summary.unresolvedPackages,
             sharedUidPackages = currentInspection?.sharedUidPackages ?: summary.sharedUidPackages,
             warnings = currentInspection?.warnings ?: summary.warnings,
-            lastError = currentInspection?.lastError ?: summary.lastError,
+            lastError = summary.lastError ?: currentInspection?.lastError,
+            loadFailed = summary.loadFailed,
         ),
+        onRetry = { reload++ },
+        onReset = if (summary.canReset) ({ resetRequested = true }) else null,
         saving = saving,
         pruneUninstalled = host.pruneUninstalledOnOpen,
         snackbarHostState = snackbarHostState,
@@ -265,6 +307,8 @@ fun PerAppPickerScreen(
     readClipboardText: (() -> String?)? = null,
     pruneUninstalled: Boolean = true,
     containerColor: Color = RustTierTheme.colorScheme.background,
+    onRetry: (() -> Unit)? = null,
+    onReset: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -275,7 +319,7 @@ fun PerAppPickerScreen(
     val importedFormat = stringResource(R.string.rusttier_perapp_imported)
     val importInvalidText = stringResource(R.string.rusttier_perapp_import_invalid)
     val unsupportedText = stringResource(R.string.rusttier_perapp_unsupported)
-    val editing = !state.loading && !saving && notice.supported
+    val editing = !state.loading && !saving && notice.supported && !notice.loadFailed
 
     Scaffold(
         modifier = modifier,
@@ -445,6 +489,22 @@ fun PerAppPickerScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 CircularProgressIndicator()
+            }
+            return@Scaffold
+        }
+
+        if (notice.loadFailed) {
+            Column(
+                modifier = Modifier.padding(padding).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(notice.lastError ?: stringResource(R.string.rusttier_perapp_unavailable), color = scheme.error)
+                onRetry?.let { retry ->
+                    TextButton(onClick = retry, enabled = !saving) { Text(stringResource(R.string.rusttier_perapp_retry)) }
+                }
+                onReset?.let { reset ->
+                    TextButton(onClick = reset, enabled = !saving) { Text(stringResource(R.string.rusttier_perapp_reset)) }
+                }
             }
             return@Scaffold
         }

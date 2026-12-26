@@ -95,8 +95,8 @@ internal class TunnelHost(
             dns.getJSONArray("servers").strings().forEach { builder.addDnsServer(it) }
             builder.addSearchDomain(dns.getString("domain"))
         }
-        val perAppPolicy = AtomicPerAppStore.default(service).load()
         val applied = runCatching {
+            val perAppPolicy = AtomicPerAppStore.default(service).load()
             VpnBuilderPolicyHelper.applyToVpnBuilder(builder, perAppPolicy)
         }.isSuccess
         if (!applied) return -1

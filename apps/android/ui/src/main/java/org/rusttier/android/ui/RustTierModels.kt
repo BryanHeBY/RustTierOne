@@ -532,6 +532,8 @@ data class PerAppRuntimeSummary(
     val warnings: List<String> = emptyList(),
     val ruleCount: Int = 0,
     val lastError: String? = null,
+    val loadFailed: Boolean = false,
+    val canReset: Boolean = false,
 )
 
 @Immutable

@@ -46,6 +46,7 @@ interface RustTierPerAppHost {
     val showIncludeRootOption: Boolean get() = false
 
     suspend fun loadSummary(): PerAppRuntimeSummary
+    suspend fun resetCorruptPolicy(): Unit = error("Per-app reset unavailable")
     suspend fun savePolicy(policy: PerAppPolicy): Result<PerAppRuntimeSummary>
     suspend fun inspectSelection(policy: PerAppPolicy): PerAppSelectionInspection? = null
 }
