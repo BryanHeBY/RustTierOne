@@ -19,6 +19,8 @@ use tokio::task::JoinHandle;
 
 use crate::tap::{TapListenEndpoint, TapStates};
 
+const FIRST_BIND_RETRY: Duration = Duration::from_secs(1);
+const MAX_BIND_RETRY: Duration = Duration::from_secs(30);
 const MAX_TCP_FLOWS_PER_LISTENER: usize = 64;
 const MAX_UDP_SESSIONS_PER_LISTENER: usize = 128;
 const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -87,6 +89,7 @@ struct PortForwardState {
 pub(crate) struct PortForwardController {
     taps: TapStates,
     inner: Arc<Mutex<PortForwardState>>,
+    changed: watch::Sender<()>,
 }
 
 impl PortForwardController {
@@ -94,6 +97,7 @@ impl PortForwardController {
         let endpoints = taps.listen_endpoints();
         Self {
             taps,
+            changed: watch::channel(()).0,
             inner: Arc::new(Mutex::new(PortForwardState {
                 endpoints,
                 ..PortForwardState::default()
@@ -107,7 +111,7 @@ impl PortForwardController {
         config: PortForwardConfig,
     ) -> Result<PortForwardStatus, String> {
         let status = self.status().await;
-        if status.config == config && status.active.rule_errors.is_empty() {
+        if status.config == config {
             return Ok(status);
         }
         self.apply(config).await
@@ -121,6 +125,7 @@ impl PortForwardController {
         let mut state = self.inner.lock().await;
         state.config = normalized;
         self.reconcile_locked(&mut state).await;
+        self.changed.send_replace(());
         Ok(PortForwardStatus {
             config: state.config.clone(),
             active: state.active.clone(),
@@ -134,6 +139,7 @@ impl PortForwardController {
         }
         state.endpoints = endpoints;
         self.reconcile_locked(&mut state).await;
+        self.changed.send_replace(());
     }
 
     pub(crate) async fn status(&self) -> PortForwardStatus {
@@ -149,12 +155,28 @@ impl PortForwardController {
         mut rx: watch::Receiver<Vec<TapListenEndpoint>>,
     ) -> JoinHandle<()> {
         let controller = self.clone();
+        let mut changed = self.changed.subscribe();
         tokio::spawn(async move {
+            let mut delay = FIRST_BIND_RETRY;
             loop {
                 let endpoints = rx.borrow_and_update().clone();
                 controller.set_endpoints(endpoints).await;
-                if rx.changed().await.is_err() {
-                    return;
+                let retry = !controller.inner.lock().await.active.rule_errors.is_empty();
+                tokio::select! {
+                    result = rx.changed() => {
+                        if result.is_err() { return; }
+                        delay = FIRST_BIND_RETRY;
+                    }
+                    _ = changed.changed() => delay = FIRST_BIND_RETRY,
+                    _ = tokio::time::sleep(delay), if retry => {
+                        let mut state = controller.inner.lock().await;
+                        if !state.active.rule_errors.is_empty() {
+                            // Reconcile the live configuration, never a stale retry plan.
+                            // Existing listeners and TCP flows are kept intact.
+                            controller.reconcile_locked(&mut state).await;
+                            delay = (delay * 2).min(MAX_BIND_RETRY);
+                        }
+                    }
                 }
             }
         })
@@ -167,6 +189,7 @@ impl PortForwardController {
             listener.stop().await;
         }
         state.active = PortForwardActive::default();
+        self.changed.send_replace(());
     }
 
     async fn reconcile_locked(&self, state: &mut PortForwardState) {
@@ -238,7 +261,9 @@ impl PortForwardController {
                         spec.iface,
                         spec.target
                     );
-                    eprintln!("rusttier-one port forwarding bind failed: {message}");
+                    if !state.active.rule_errors.contains(&message) {
+                        eprintln!("rusttier-one port forwarding bind failed: {message}");
+                    }
                     rule_errors.push(message);
                 }
             }
@@ -623,6 +648,7 @@ async fn run_udp_listener(
                 let last_active_ms = Arc::new(AtomicU64::new(stamp));
                 let reply_socket = upstream.clone();
                 let listener_tx = listener.clone();
+                let reply_sources = allowed_sources.clone();
                 let reply_active = last_active_ms.clone();
                 let mut reply_stop = stop_rx.clone();
                 let reply_task = tokio::spawn(async move {
@@ -633,8 +659,20 @@ async fn run_udp_listener(
                             res = reply_socket.recv(&mut reply_buf) => {
                                 match res {
                                     Ok(n) => {
+                                        // Recheck each datagram, including replies delayed
+                                        // across a source-filter update. Never hold a lock
+                                        // while waiting for socket capacity.
+                                        loop {
+                                            if listener_tx.writable().await.is_err() { return; }
+                                            let allowed = reply_sources.read().unwrap();
+                                            if !source_allowed(&allowed, peer.ip()) { return; }
+                                            match listener_tx.try_send_to(&reply_buf[..n], peer) {
+                                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                                                Err(_) => return,
+                                                Ok(_) => break,
+                                            }
+                                        }
                                         reply_active.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                                        let _ = listener_tx.send_to(&reply_buf[..n], peer).await;
                                     }
                                     Err(_) => return,
                                 }
@@ -688,6 +726,120 @@ mod tests {
             iface: "lo".into(),
             address: IpAddr::V4(Ipv4Addr::LOCALHOST),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_only_failed_binds_without_an_endpoint_change_and_cancels_on_disable() {
+        let controller = PortForwardController::new(TapStates::default());
+        let (tx, rx) = watch::channel(vec![loopback_endpoint()]);
+        let worker = controller.spawn_sync(rx);
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blocked_port = occupied.local_addr().unwrap().port();
+        let ready_port = free_tcp_port();
+        let config = PortForwardConfig {
+            enabled: true,
+            rules: [ready_port, blocked_port]
+                .into_iter()
+                .map(|listen_port| PortForwardRule {
+                    listen_port,
+                    target_port: 22,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        controller.set_endpoints(vec![loopback_endpoint()]).await;
+        let state = controller.apply(config).await.unwrap();
+        assert_eq!(state.active.active_listeners, 1);
+        assert_eq!(state.active.rule_errors.len(), 1);
+        let survivor = controller
+            .inner
+            .lock()
+            .await
+            .listeners
+            .values()
+            .next()
+            .unwrap()
+            .task
+            .id();
+        tokio::task::yield_now().await;
+        drop(occupied);
+        tokio::time::advance(FIRST_BIND_RETRY + Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        let state = controller.status().await;
+        assert_eq!(state.active.active_listeners, 2);
+        assert!(state.active.rule_errors.is_empty());
+        assert!(
+            controller
+                .inner
+                .lock()
+                .await
+                .listeners
+                .values()
+                .any(|listener| listener.task.id() == survivor)
+        );
+
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = state.config;
+        config.rules[1].listen_port = occupied.local_addr().unwrap().port();
+        assert_eq!(
+            controller
+                .apply(config)
+                .await
+                .unwrap()
+                .active
+                .rule_errors
+                .len(),
+            1
+        );
+        controller
+            .apply(PortForwardConfig::default())
+            .await
+            .unwrap();
+        drop(occupied);
+        tokio::time::advance(MAX_BIND_RETRY * 2).await;
+        tokio::task::yield_now().await;
+        assert!(controller.inner.lock().await.listeners.is_empty());
+        drop(tx);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn source_filter_change_suppresses_late_udp_replies() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let listen_port = free_udp_port();
+        let controller = PortForwardController::new(TapStates::default());
+        controller.set_endpoints(vec![loopback_endpoint()]).await;
+        let mut config = PortForwardConfig {
+            enabled: true,
+            rules: vec![PortForwardRule {
+                protocol: PortForwardProtocol::Udp,
+                listen_port,
+                target_port: server.local_addr().unwrap().port(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        controller.apply(config.clone()).await.unwrap();
+        client
+            .send_to(b"request", ("127.0.0.1", listen_port))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let (_, session) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        config.allowed_sources = vec!["192.0.2.0/24".into()];
+        controller.apply(config).await.unwrap();
+        server.send_to(b"delayed", session).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), client.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+        controller.remove().await;
     }
 
     #[tokio::test]
