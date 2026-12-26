@@ -56,7 +56,8 @@
     <string name="rusttier_dns_hint_daemon">由 KernelSU 守护进程托管。本客户端不会自动改写 Android 系统 DNS。</string>
     <string name="rusttier_remove_network">移除已保存的网络</string>
     <string name="rusttier_remove_network_hint">将移除此配置并断开当前连接。</string>
-    <string name="rusttier_remove_network_failed">当前无法移除该网络，请先断开连接后重试。</string>
+    <string name="rusttier_remove_network_failed">无法确认移除结果，请核对当前网络配置后重试。</string>
+    <string name="rusttier_remove_network_update_required">请更新 RustTier 服务后再移除此网络，以免误删已变更的配置。</string>
     <string name="rusttier_remove">移除</string>
     <string name="rusttier_no_peers">尚未发现对端。</string>
     <string name="rusttier_path_direct">直连路径</string>

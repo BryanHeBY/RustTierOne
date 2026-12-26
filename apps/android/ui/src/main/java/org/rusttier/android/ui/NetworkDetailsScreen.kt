@@ -25,6 +25,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -45,14 +46,17 @@ internal fun NetworkDetails(
     capabilities: RustTierHostCapabilities,
     changeVpn: (Boolean) -> Unit,
     update: (Profile) -> Unit,
-    remove: () -> Unit,
+    remove: (Profile) -> Unit,
     openAuthUrl: (String) -> Unit,
+    removePending: Boolean = false,
     removeFailed: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val scheme = RustTierTheme.colorScheme
-    var confirmRemove by rememberSaveable(profile.id) { mutableStateOf(false) }
+    // A replacement profile or a recreated screen requires a new confirmation.
+    var confirmRemove by remember(profile) { mutableStateOf<Profile?>(null) }
+    val versioned = !profile.revision.isNullOrBlank()
     var label by rememberSaveable(profile.id) { mutableStateOf(profile.title) }
     var editingLabel by rememberSaveable(profile.id) { mutableStateOf(false) }
     val state = live ?: ConnectionState()
@@ -201,15 +205,19 @@ internal fun NetworkDetails(
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text(stringResource(R.string.rusttier_edit_label)) }
                 }
-                if (removeFailed) {
+                if (!versioned || removeFailed) {
                     Text(
-                        stringResource(R.string.rusttier_remove_network_failed),
+                        stringResource(
+                            if (versioned) R.string.rusttier_remove_network_failed
+                            else R.string.rusttier_remove_network_update_required,
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = scheme.error,
                     )
                 }
                 FilledTonalButton(
-                    onClick = { confirmRemove = true },
+                    onClick = { confirmRemove = profile },
+                    enabled = versioned && !removePending,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.filledTonalButtonColors(
                         containerColor = scheme.errorContainer,
@@ -219,17 +227,17 @@ internal fun NetworkDetails(
             }
         }
     }
-    if (confirmRemove) {
+    confirmRemove?.let { confirmed ->
         AlertDialog(
-            onDismissRequest = { confirmRemove = false },
+            onDismissRequest = { confirmRemove = null },
             title = { Text(stringResource(R.string.rusttier_remove_network)) },
             text = { Text(stringResource(R.string.rusttier_remove_network_hint)) },
-            dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text(stringResource(R.string.rusttier_cancel)) } },
+            dismissButton = { TextButton(onClick = { confirmRemove = null }) { Text(stringResource(R.string.rusttier_cancel)) } },
             confirmButton = {
                 Button(
                     onClick = {
-                        confirmRemove = false
-                        remove()
+                        confirmRemove = null
+                        remove(confirmed)
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = scheme.error,

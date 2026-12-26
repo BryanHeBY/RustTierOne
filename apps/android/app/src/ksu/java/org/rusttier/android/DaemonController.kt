@@ -239,8 +239,8 @@ internal object DaemonController {
         }
     }
 
-    private fun networkMutations(config: DaemonConnectionConfig) = NetworkMutations { method, path, body ->
-        UnixDaemonClient.request(config, method, path, body)
+    private fun networkMutations(config: DaemonConnectionConfig) = NetworkMutations { method, path, body, headers ->
+        UnixDaemonClient.request(config, method, path, body, extraHeaders = headers)
     }
 
     fun configureNetworks(context: Context, ids: Set<String>) {
@@ -286,17 +286,22 @@ internal object DaemonController {
         }
     }
 
-    suspend fun removeProfile(context: Context, id: String): Boolean {
+    suspend fun removeProfile(context: Context, profile: Profile): Boolean {
         init(context)
         val store = checkNotNull(prefs)
-        val cfg = store.load()
+        val session = policies.connection
+        val revision = networkRevision.get()
         return withContext(actionDispatcher) {
             val result = runCatching {
-                check(store.load() == cfg) { "Daemon connection changed" }
-                networkMutations(cfg).remove(id, store::removeLabel)
+                check(profile in profilesState.value)
+                networkMutations(session.config).remove(profile, isCurrent = {
+                    policies.connection === session && linkState.value.connected &&
+                        networkRevision.get() == revision && pendingNetworks.get() == null &&
+                        profilesState.value.none { it.id == profile.id && it != profile } &&
+                        store.loadLabels()[profile.id].orEmpty() == profile.title
+                }, removeLabel = store::removeLabel)
                 networkRevision.incrementAndGet()
             }
-            result.onFailure(::reportError)
             pollOnce()
             result.isSuccess
         }

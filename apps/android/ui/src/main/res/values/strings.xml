@@ -56,7 +56,8 @@
     <string name="rusttier_dns_hint_daemon">Managed by the KernelSU daemon. Android system DNS is not rewritten automatically by this client.</string>
     <string name="rusttier_remove_network">Remove saved network</string>
     <string name="rusttier_remove_network_hint">This removes the profile and disconnects it if active.</string>
-    <string name="rusttier_remove_network_failed">Could not remove this network while it is active. Disconnect and try again.</string>
+    <string name="rusttier_remove_network_failed">Could not confirm removal. Review the current network settings and try again.</string>
+    <string name="rusttier_remove_network_update_required">Update the RustTier service to remove this network safely.</string>
     <string name="rusttier_remove">Remove</string>
     <string name="rusttier_no_peers">There are no discovered peers yet.</string>
     <string name="rusttier_path_direct">Direct path</string>

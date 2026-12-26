@@ -38,22 +38,36 @@ internal class CoalescingPoll(private val executor: Executor) {
     }
 }
 
+private val profileRevisionPattern = Regex("[0-9a-f]{32}")
+
+internal fun daemonProfileRevision(value: Any?): String? =
+    (value as? String)?.takeIf(profileRevisionPattern::matches)
+
 /** All reads and writes here run on the same serial action executor. */
 internal class NetworkMutations(
-    private val request: (String, String, String?) -> DaemonHttpResponse,
+    private val request: (String, String, String?, Map<String, String>) -> DaemonHttpResponse,
 ) {
-    private fun checked(method: String, path: String, body: String? = null): DaemonHttpResponse {
-        val response = request(method, path, body)
-        check(response.statusCode in 200..299 || method == "DELETE" && response.statusCode == 404) {
+    private fun checked(
+        method: String,
+        path: String,
+        body: String? = null,
+        headers: Map<String, String> = emptyMap(),
+    ): DaemonHttpResponse {
+        val response = request(method, path, body, headers)
+        check(response.statusCode in 200..299) {
             "$method $path returned HTTP ${response.statusCode}"
         }
         return response
     }
 
-    fun remove(id: String, removeLabel: (String) -> Unit) {
-        require(Profile.validId(id))
-        checked("DELETE", "/network/$id")
-        removeLabel(id)
+    fun remove(profile: Profile, isCurrent: () -> Boolean, removeLabel: (String) -> Unit) {
+        require(Profile.validId(profile.id))
+        val revision = requireNotNull(daemonProfileRevision(profile.revision))
+        check(isCurrent())
+        // Old daemons may ignore If-Match on the legacy unconditional DELETE path.
+        checked("DELETE", "/network/${profile.id}/profile", headers = mapOf("If-Match" to "\"$revision\""))
+        check(isCurrent())
+        removeLabel(profile.id)
     }
 
     fun configure(target: Set<String>, isCurrent: () -> Boolean) {

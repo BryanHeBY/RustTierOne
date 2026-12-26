@@ -24,12 +24,15 @@ import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.net.InetAddress
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -285,15 +288,41 @@ class VpnLifecycleTest {
         }
     }
 
+    private fun LocalProfileStore.fixture(id: String, title: String): Profile {
+        save(Profile(id, title))
+        return checkNotNull(find(id))
+    }
+
+    @Test
+    fun oldConfirmationCannotRemoveAnIdenticalReplacementInAnotherStore() = runBlocking<Unit> {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        withContext(Dispatchers.Main) {
+            val other = LocalProfileStore(context)
+            val confirmed = other.fixture("ff5f685f69000000", "Removal fixture")
+            val host = AppBackend.host(context)
+            assertEquals(confirmed, host.profiles.value.single { it.id == confirmed.id })
+            assertTrue(other.remove(confirmed))
+            val replacement = other.fixture(confirmed.id, confirmed.title)
+            try {
+                val before = host.connection.value
+                assertFalse(host.removeProfile(confirmed, isActive = true))
+                assertEquals(before, host.connection.value)
+                assertEquals(replacement, host.profiles.value.single { it.id == confirmed.id })
+                assertEquals(replacement, LocalProfileStore(context).find(confirmed.id))
+            } finally {
+                other.remove(replacement)
+                AppBackend.init(context)
+            }
+        }
+    }
+
     @Test
     fun nativeVpnStartsTwoFixturesAndStopsWithoutAccessibilityClicks() = runBlocking<Unit> {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val profiles = LocalProfileStore(context)
-        val first = Profile("ff5f645f65000000", "JNI fixture one")
-        val second = Profile("ff5f665f67000000", "JNI fixture two")
-        profiles.save(first)
-        profiles.save(second)
+        val first = profiles.fixture("ff5f645f65000000", "JNI fixture one")
+        val second = profiles.fixture("ff5f665f67000000", "JNI fixture two")
         val activity = instrumentation.startActivitySync(
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
@@ -347,8 +376,8 @@ class VpnLifecycleTest {
         } finally {
             instrumentation.runOnMainSync {
                 RustTierVpnService.configure(context, emptySet())
-                profiles.remove(first.id)
-                profiles.remove(second.id)
+                profiles.remove(first)
+                profiles.remove(second)
                 activity.finish()
             }
         }
@@ -367,11 +396,9 @@ class VpnLifecycleTest {
             assertTrue(context.packageManager.getApplicationIcon(context.applicationInfo) is AdaptiveIconDrawable)
         }
         // Ad-hoc ZeroTier networks supply their configuration locally.
-        val first = Profile("ff5f645f65000000", "First fixture")
-        val second = Profile("ff5f665f67000000", "Second fixture")
         val profiles = LocalProfileStore(context)
-        profiles.save(first)
-        profiles.save(second)
+        val first = profiles.fixture("ff5f645f65000000", "First fixture")
+        val second = profiles.fixture("ff5f665f67000000", "Second fixture")
         assertEquals(listOf(first, second), LocalProfileStore(context).entries.value)
         val activity = instrumentation.startActivitySync(
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
@@ -503,8 +530,8 @@ class VpnLifecycleTest {
                 if (moons.view.value.any { it.id == world && !it.removing }) moons.remove(world)
             }
             RustTierVpnService.disconnect(context)
-            profiles.remove(first.id)
-            profiles.remove(second.id)
+            profiles.remove(first)
+            profiles.remove(second)
             instrumentation.runOnMainSync { activity.finish() }
         }
     }

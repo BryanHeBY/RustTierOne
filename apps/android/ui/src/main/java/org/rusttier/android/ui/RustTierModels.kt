@@ -2,8 +2,10 @@
 package org.rusttier.android.ui
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.compose.runtime.Immutable
 import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,6 +33,8 @@ data class Profile(
     val global: Boolean = false,
     val defaultRoute: Boolean = false,
     val dns: Boolean = false,
+    /** Opaque identity of this saved version. Never sent in the runtime configuration. */
+    val revision: String? = null,
 ) {
     val flags: Int
         get() = (if (managed) 1 else 0) or (if (global) 2 else 0) or
@@ -67,37 +71,69 @@ internal fun prefixedPreferencesName(prefix: String, baseName: String): String {
     return "$prefix$baseName"
 }
 
-/** Local SharedPreferences-backed profile store matching the standalone app storage keys. */
-class LocalProfileStore(context: Context, preferencesPrefix: String = "") {
-    private val preferences = (context.applicationContext ?: context)
-        .getSharedPreferences(prefixedPreferencesName(preferencesPrefix, "networks"), Context.MODE_PRIVATE)
+/** Use one process to own the preferences. Multiple stores in that process share the edit lock. */
+class LocalProfileStore internal constructor(private val preferences: SharedPreferences) {
+    constructor(context: Context, preferencesPrefix: String = "") : this(
+        (context.applicationContext ?: context)
+            .getSharedPreferences(prefixedPreferencesName(preferencesPrefix, "networks"), Context.MODE_PRIVATE),
+    )
+
+    private companion object {
+        val editLock = Any()
+    }
+
     private val saved = MutableStateFlow(load())
     val entries: StateFlow<List<Profile>> = saved.asStateFlow()
 
     fun find(id: String): Profile? = saved.value.firstOrNull { it.id == id }
 
-    fun reload() {
+    fun reload() = synchronized(editLock) {
         saved.value = load()
     }
 
-    fun save(profile: Profile) {
+    fun save(profile: Profile) = synchronized(editLock) {
         require(Profile.validId(profile.id))
-        val updated = saved.value.map { if (it.id == profile.id) profile else it }
-        saveAll(if (updated.any { it.id == profile.id }) updated else updated + profile)
+        // A re-added network can be byte-for-byte identical to the removed one.
+        val next = profile.copy(revision = UUID.randomUUID().toString())
+        val updated = load().map { if (it.id == profile.id) next else it }
+        saveAll(if (updated.any { it.id == profile.id }) updated else updated + next)
     }
 
-    fun remove(id: String) = saveAll(saved.value.filterNot { it.id == id })
+    /**
+     * Pass the original entry shown for confirmation, even after a suspend point.
+     * The optional synchronous guard runs only for a matching version, under the
+     * edit lock. Use it for a short dispatch that can veto removal, never to wait.
+     */
+    fun remove(profile: Profile, beforeRemove: () -> Boolean = { true }): Boolean = synchronized(editLock) {
+        // An immediate StateFlow collector can re-enter the lock. Publish only
+        // after rejecting the operation or committing the final change.
+        if (profile.revision.isNullOrBlank() || profile !in load() || !beforeRemove()) {
+            saved.value = load()
+            return false
+        }
+        // The guard can also synchronously edit this or another store.
+        val current = load()
+        if (profile !in current) {
+            saved.value = current
+            return false
+        }
+        saveAll(current.filterNot { it.id == profile.id })
+        true
+    }
 
     private fun saveAll(profiles: List<Profile>) {
-        val encoded = JSONArray(profiles.map { it.json() }).toString()
+        val encoded = JSONArray(profiles.map { it.json().put("revision", it.revision) }).toString()
         preferences.edit().putString("profiles", encoded).apply()
         saved.value = profiles
     }
 
     private fun load(): List<Profile> = runCatching {
         val array = JSONArray(preferences.getString("profiles", "[]"))
-        (0 until array.length()).mapNotNull { array.optJSONObject(it)?.let(Profile::fromJson) }
-            .distinctBy { it.id }
+        (0 until array.length()).mapNotNull { index ->
+            val entry = array.optJSONObject(index) ?: return@mapNotNull null
+            // An old entry keeps its identity until the first save. All writes mint a fresh revision.
+            Profile.fromJson(entry)?.copy(revision = entry.optString("revision", "legacy"))
+        }.distinctBy { it.id }
     }.getOrDefault(emptyList())
 }
 

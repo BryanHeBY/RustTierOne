@@ -40,6 +40,7 @@ class VpnConsentTest {
         assertFalse(request.matches(connection.copy(status = "DISCONNECTING"), profiles))
         assertFalse(request.matches(connection, emptyList()))
         assertFalse(request.matches(connection, listOf(profile.copy(dns = true))))
+        assertFalse(request.matches(connection, listOf(profile.copy(revision = "readded"))))
     }
 
     @Test

@@ -48,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -99,7 +100,8 @@ fun RustTierAppScreen(
     var tab by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(tab) { onPeerPageChanged(tab == 1 || tab == 2) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
-    var removeFailedProfileId by rememberSaveable { mutableStateOf<String?>(null) }
+    var removeFailedRevision by rememberSaveable(host, selected) { mutableStateOf<String?>(null) }
+    var removing by remember(host) { mutableStateOf<Profile?>(null) }
     var showAdd by rememberSaveable { mutableStateOf(false) }
     var showPerAppProxy by rememberSaveable { mutableStateOf(false) }
     var showPortForwarding by rememberSaveable { mutableStateOf(false) }
@@ -130,7 +132,6 @@ fun RustTierAppScreen(
         else -> null
     }
     val returnToNetworks: () -> Unit = {
-        removeFailedProfileId = null
         selected = null
         tab = 0
     }
@@ -209,18 +210,31 @@ fun RustTierAppScreen(
                         capabilities = capabilities,
                         changeVpn = { changeVpn(profile.id, it) },
                         update = { host.saveProfile(it, it.id in active) },
-                        remove = {
+                        removePending = removing != null,
+                        remove = { confirmed ->
                             scope.launch {
-                                removeFailedProfileId = null
-                                if (host.removeProfile(profile.id, profile.id in active)) {
-                                    selected = null
-                                } else {
-                                    removeFailedProfileId = profile.id
+                                if (removing != null) return@launch
+                                removing = confirmed
+                                removeFailedRevision = null
+                                try {
+                                    val ok = confirmed in host.profiles.value &&
+                                        host.removeProfile(confirmed, confirmed.id in host.connection.value.selectedProfiles)
+                                    // A late completion must not dismiss another network's details.
+                                    if (selected == confirmed.id) {
+                                        if (!ok) {
+                                            // Display the conflict on the current entry, never a later re-add.
+                                            removeFailedRevision = host.profiles.value.firstOrNull { it.id == confirmed.id }?.revision
+                                        } else if (host.profiles.value.none { it.id == confirmed.id && it != confirmed }) {
+                                            selected = null
+                                        }
+                                    }
+                                } finally {
+                                    removing = null
                                 }
                             }
                         },
                         openAuthUrl = { url -> host.openAuthUrl(context, url) },
-                        removeFailed = removeFailedProfileId == profile.id,
+                        removeFailed = removeFailedRevision != null && removeFailedRevision == profile.revision,
                         modifier = Modifier.padding(inset),
                     )
                 } else {
@@ -249,7 +263,6 @@ fun RustTierAppScreen(
                         items(list, key = Profile::id) { profile ->
                             Card(
                                 onClick = {
-                                    removeFailedProfileId = null
                                     selected = profile.id
                                 },
                                 modifier = Modifier.fillMaxWidth(),
@@ -307,7 +320,6 @@ fun RustTierAppScreen(
             dismiss = { showAdd = false },
             save = {
                 host.saveProfile(it, isActive = false)
-                removeFailedProfileId = null
                 selected = it.id
                 showAdd = false
             },

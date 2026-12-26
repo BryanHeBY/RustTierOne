@@ -101,6 +101,7 @@ internal object DaemonMappers {
                     global = item.optBoolean("allowGlobal", false),
                     defaultRoute = item.optBoolean("allowDefault", false),
                     dns = item.optBoolean("allowDNS", false),
+                    revision = daemonProfileRevision(item.opt("profileRevision")),
                 )
             )
         }

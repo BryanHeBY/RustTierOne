@@ -30,14 +30,14 @@ internal class VpnConsentRequest(
     val target = ids.toSet()
     private val generation = connection.selectionGeneration
     private val previous = connection.selectedProfiles.toSet()
-    private val flags = profiles.filter { it.id in target }.associate { it.id to it.flags }
+    private val requested = profiles.filter { it.id in target }.associateBy(Profile::id)
 
     fun matches(connection: ConnectionState, profiles: List<Profile>): Boolean =
         connection.selectionGeneration == generation &&
             connection.selectedProfiles == previous &&
             connection.status != "DISCONNECTING" &&
-            flags.keys == target &&
-            profiles.filter { it.id in target }.associate { it.id to it.flags } == flags
+            requested.keys == target &&
+            profiles.filter { it.id in target }.associateBy(Profile::id) == requested
 
     fun denialReason(
         granted: Boolean,

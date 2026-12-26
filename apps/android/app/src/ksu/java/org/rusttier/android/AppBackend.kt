@@ -199,8 +199,8 @@ internal object AppBackend {
             DaemonController.saveProfile(app, profile)
         }
 
-        override suspend fun removeProfile(id: String, isActive: Boolean): Boolean =
-            DaemonController.removeProfile(app, id)
+        override suspend fun removeProfile(profile: Profile, isActive: Boolean): Boolean =
+            DaemonController.removeProfile(app, profile)
 
         override fun refreshPeers(): Boolean = moonStore.refresh()
 

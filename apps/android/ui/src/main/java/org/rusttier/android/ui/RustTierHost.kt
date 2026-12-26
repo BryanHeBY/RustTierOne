@@ -96,7 +96,12 @@ interface RustTierHost {
     fun onForegroundChanged(visible: Boolean, observePeers: Boolean) {}
     fun configureNetworks(ids: Set<String>)
     fun saveProfile(profile: Profile, isActive: Boolean)
-    suspend fun removeProfile(id: String, isActive: Boolean): Boolean
+    /**
+     * Remove only the version shown in the confirmation dialog. Keep [profile] across
+     * asynchronous work and check its revision at commit, e.g. [LocalProfileStore.remove].
+     * Recheck current selection before stopping a network. [isActive] is a UI hint.
+     */
+    suspend fun removeProfile(profile: Profile, isActive: Boolean): Boolean
 
     fun refreshPeers(): Boolean
     fun requestPeerIps(peer: String, network: String)

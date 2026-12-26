@@ -231,11 +231,11 @@ internal object AppBackend {
             }
         }
 
-        override suspend fun removeProfile(id: String, isActive: Boolean): Boolean {
-            if (isActive && !RustTierVpnService.configure(app, connection.value.selectedProfiles - id)) return false
-            profileStore.remove(id)
-            return true
-        }
+        override suspend fun removeProfile(profile: Profile, isActive: Boolean): Boolean =
+            profileStore.remove(profile) {
+                val selected = connection.value.selectedProfiles
+                profile.id !in selected || RustTierVpnService.configure(app, selected - profile.id)
+            }
 
         override fun refreshPeers(): Boolean = moonStore.refresh()
 

@@ -79,6 +79,7 @@ class DaemonMappersTest {
             .put(
                 JSONObject()
                     .put("id", "aabbccddee000001")
+                    .put("profileRevision", "0123456789abcdef".repeat(2))
                     .put("name", "Home")
                     .put("status", "OK")
                     .put("enabled", true)
@@ -119,6 +120,8 @@ class DaemonMappersTest {
             mapOf("aabbccddee000001" to "My Home"), ConnectionState(),
         )
         assertEquals(2, profiles.size)
+        assertEquals("0123456789abcdef".repeat(2), profiles.first().revision)
+        assertNull(profiles.last().revision)
         assertEquals("My Home", profiles[0].title)
         assertTrue(profiles[0].dns)
         assertEquals(setOf("aabbccddee000001"), state.selectedProfiles)
