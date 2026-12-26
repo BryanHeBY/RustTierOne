@@ -1,0 +1,7 @@
+<resources>
+    <string name="rusttier_consent_denied">VPN permission was denied or cancelled. Turn the network on to try again.</string>
+    <string name="rusttier_consent_changed">The network selection or screen changed. Select the network again to request VPN permission.</string>
+    <string name="rusttier_consent_launch_failed">Cannot open Android VPN approval. Check your device settings and try again.</string>
+    <string name="rusttier_consent_start_failed">Android could not start the VPN service. Check your settings and try again.</string>
+    <string name="rusttier_consent_revoked">Android revoked VPN permission. Turn the network on to request it again.</string>
+</resources>

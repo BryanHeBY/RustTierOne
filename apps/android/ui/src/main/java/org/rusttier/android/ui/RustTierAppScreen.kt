@@ -1,14 +1,7 @@
 // Unified top-level Compose UI for standalone RustTier apps and embedding hosts.
 package org.rusttier.android.ui
 
-import android.Manifest
-import android.app.Activity
-import android.content.Context
-import android.content.pm.PackageManager
-import android.os.Build
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -110,44 +103,10 @@ fun RustTierAppScreen(
     var showAdd by rememberSaveable { mutableStateOf(false) }
     var showPerAppProxy by rememberSaveable { mutableStateOf(false) }
     var showPortForwarding by rememberSaveable { mutableStateOf(false) }
-    var pendingConsent by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
-
-    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-    val startVpn: (Set<String>) -> Unit = { ids ->
-        host.configureNetworks(ids)
-        if (capabilities.requiresNotificationPermissionPrompt &&
-            capabilities.requiresVpnConsent &&
-            ids.isNotEmpty() &&
-            Build.VERSION.SDK_INT >= 33 &&
-            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            val prompts = (context.applicationContext ?: context)
-                .getSharedPreferences(prefixedPreferencesName(preferencesPrefix, "permissions"), Context.MODE_PRIVATE)
-            if (!prompts.getBoolean("notification", false)) {
-                prompts.edit().putBoolean("notification", true).apply()
-                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-    }
-    val consent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val ids = pendingConsent
-        pendingConsent = null
-        if (result.resultCode == Activity.RESULT_OK && ids != null) {
-            startVpn(ids.toSet())
-        }
-    }
-    val configure: (Set<String>) -> Unit = { ids ->
-        val request = host.prepareVpnConsent(context, ids)
-        if (request == null) {
-            startVpn(ids)
-        } else {
-            pendingConsent = ArrayList(ids)
-            consent.launch(request)
-        }
-    }
-
+    val selection = rememberNetworkSelection(host, connection, list, preferencesPrefix)
+    val configure = selection.configure
     val active = connection.selectedProfiles
-    val canChangeVpn = pendingConsent == null && connection.status != "DISCONNECTING"
+    val canChangeVpn = !selection.pending && connection.status != "DISCONNECTING"
     val changeVpn: (String, Boolean) -> Unit = { id, checked ->
         val current = host.connection.value.selectedProfiles
         if (canChangeVpn && checked != (id in current)) {
@@ -213,6 +172,15 @@ fun RustTierAppScreen(
                         }
                     }
                 }
+                val issue = selection.issue ?: connection.error?.takeIf {
+                    capabilities.requiresVpnConsent && connection.status == "ERROR"
+                }
+                if (issue != null) Text(
+                    issue,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = RustTierTheme.colorScheme.error,
+                )
                 AppTabs(
                     selected = tab,
                     selectTab = { next ->
