@@ -73,6 +73,16 @@ Recompile host adapters and update any IPC messages carrying profiles or port st
   its final receipt, or publish `null` on disconnect. Saving Off can leave the UI
   in `Stopping`. Only a matching `Withdrawn` or `Disabled` readback with
   `retirementConfirmed` confirms cleanup.
+- **Entrance selection.** Keep one `HostedPortForwardingHostAdapter` for the
+  current screen lifecycle. While forwarding is off, save the selected address
+  via `saveConfig(summary.config.copy(entranceAddress = address))`. Enable from
+  the **returned** config with `copy(enabled = true)`. Treat `etag` as opaque.
+  The adapter keeps this selection in memory across refreshes and rule edits.
+  Selecting an address leaves the saved Off preference and listeners untouched.
+  Re-select after replacing the adapter, installation or network. Only a single
+  available address can be chosen automatically. Clear or replace a stale
+  selection explicitly. The host must recheck the installation and its signed
+  addresses when accepting the command.
 - **Moon files.** On API 33+, delegate `RustTierHost.inspectMoon` to
   `RustTierHostedSession.inspectMoon(bytes)`. It returns a 16-digit hex world ID
   or `null` offline, before consent or session creation. Enable

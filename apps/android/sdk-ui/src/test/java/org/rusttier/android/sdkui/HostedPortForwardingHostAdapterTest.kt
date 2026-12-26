@@ -304,11 +304,16 @@ class HostedPortForwardingHostAdapterTest {
         val initial = adapter.loadSummary()
         assertEquals(PortForwardPhase.Off, initial.effectivePhase)
         val rule = PortForwardRule(PortForwardProtocol.Tcp, 31022, null, "127.0.0.1", 22022)
-        val enabled = adapter.saveConfig(initial.config.copy(enabled = true, rules = listOf(rule))).getOrThrow()
+        val enabled = adapter.saveConfig(initial.config.copy(
+            enabled = true, rules = listOf(rule), entranceAddress = "10.244.4.10",
+        )).getOrThrow()
         val applied = bridge.runtimeState.value
         val stopping = adapter.saveConfig(enabled.config.copy(enabled = false)).getOrThrow()
         assertFalse(stopping.config.enabled)
         assertEquals(PortForwardPhase.Stopping, stopping.effectivePhase)
+        assertTrue(adapter.saveConfig(stopping.config.copy(entranceAddress = "10.244.4.11")).isFailure)
+        assertTrue(adapter.saveConfig(stopping.config.copy(enabled = true)).isFailure)
+        assertEquals(1, bridge.enableCalls)
         assertFalse(stopping.active.active)
         assertTrue(stopping.active.boundEndpoints.isEmpty())
         val revision = prefs.load().revision
@@ -357,7 +362,9 @@ class HostedPortForwardingHostAdapterTest {
                 RustTierPortDraftStore.inStorage(dir), prefs, bridge, StandardTestDispatcher(testScheduler), backgroundScope,
             )
             val rule = PortForwardRule(PortForwardProtocol.Tcp, 31022, null, "127.0.0.1", 22022)
-            val on = adapter.saveConfig(adapter.loadSummary().config.copy(enabled = true, rules = listOf(rule))).getOrThrow()
+            val on = adapter.saveConfig(adapter.loadSummary().config.copy(
+                enabled = true, rules = listOf(rule), entranceAddress = "10.244.4.10",
+            )).getOrThrow()
             val off = on.config.copy(enabled = false)
             if (failure is CancellationException) {
                 val thrown = runCatching { adapter.saveConfig(off) }.exceptionOrNull()
@@ -372,6 +379,157 @@ class HostedPortForwardingHostAdapterTest {
             assertNull(prefs.load().desired)
             adapter.close()
         }
+    }
+
+    @Test
+    fun disabledEntranceSurvivesRefreshAndRuleSaveUntilEnable() = runTest {
+        val dir = tempFolder.newFolder("disabled-entrance")
+        val prefs = HostedPortPreferenceStore.inStorage(dir)
+        val bridge = FakeBridge(prefs)
+        val adapter = HostedPortForwardingHostAdapter(
+            RustTierPortDraftStore.inStorage(dir), prefs, bridge, StandardTestDispatcher(testScheduler), backgroundScope,
+        )
+        val chosen = "10.244.4.11"
+        val picked = adapter.saveConfig(adapter.loadSummary().config.copy(entranceAddress = chosen)).getOrThrow()
+        assertFalse(picked.config.enabled)
+        assertEquals(chosen, picked.config.entranceAddress)
+        bridge.runtimeState.value = bridge.runtimeState.value.copy(boundInterfaceName = "tun1")
+        runCurrent()
+        assertEquals(chosen, adapter.summaryFlow.value.config.entranceAddress)
+        val rule = PortForwardRule(PortForwardProtocol.Tcp, 31022, null, "127.0.0.1", 22022)
+        val edited = adapter.saveConfig(adapter.loadSummary().config.copy(rules = listOf(rule))).getOrThrow()
+        assertEquals(chosen, edited.config.entranceAddress)
+        assertNull(prefs.load().desired)
+        assertEquals(0, bridge.enableCalls)
+        val enabled = adapter.saveConfig(adapter.loadSummary().config.copy(enabled = true)).getOrThrow()
+        assertEquals(1, bridge.enableCalls)
+        assertEquals(chosen, bridge.lastEntrance)
+        assertEquals(RustTierPortDraftStore.inStorage(dir).load().generation, bridge.lastEnabledGen)
+        assertEquals(chosen, prefs.load().desired?.entrance)
+        assertEquals(PortForwardPhase.Active, enabled.effectivePhase)
+        adapter.close()
+    }
+
+    @Test
+    fun disabledEntranceCanBeClearedAndAmbiguousEnableNeverCallsBridge() = runTest {
+        val dir = tempFolder.newFolder("disabled-clear")
+        val prefs = HostedPortPreferenceStore.inStorage(dir)
+        val bridge = FakeBridge(prefs)
+        val adapter = HostedPortForwardingHostAdapter(
+            RustTierPortDraftStore.inStorage(dir), prefs, bridge, StandardTestDispatcher(testScheduler), backgroundScope,
+        )
+        val rule = PortForwardRule(PortForwardProtocol.Tcp, 31022, null, "127.0.0.1", 22022)
+        val rulesOnly = adapter.saveConfig(adapter.loadSummary().config.copy(rules = listOf(rule))).getOrThrow()
+        assertNull(rulesOnly.config.entranceAddress)
+        assertTrue(adapter.saveConfig(rulesOnly.config.copy(enabled = true)).isFailure)
+        assertEquals(0, bridge.enableCalls)
+        val picked = adapter.saveConfig(rulesOnly.config.copy(entranceAddress = "10.244.4.11")).getOrThrow()
+        assertEquals("10.244.4.11", picked.config.entranceAddress)
+        adapter.saveConfig(picked.config.copy(entranceAddress = null)).getOrThrow()
+        val cleared = adapter.loadSummary()
+        assertNull(cleared.config.entranceAddress)
+        assertTrue(adapter.saveConfig(rulesOnly.config.copy(entranceAddress = "10.244.4.10")).isFailure)
+        assertTrue(adapter.saveConfig(picked.config.copy(enabled = true)).isFailure)
+        assertTrue(adapter.saveConfig(cleared.config.copy(enabled = true)).isFailure)
+        assertEquals(0, bridge.enableCalls)
+        assertNull(prefs.load().desired)
+        bridge.runtimeState.value = bridge.runtimeState.value.copy(availableEntrances = listOf("10.244.4.10"))
+        adapter.saveConfig(adapter.loadSummary().config.copy(enabled = true)).getOrThrow()
+        assertEquals(1, bridge.enableCalls)
+        assertEquals("10.244.4.10", bridge.lastEntrance)
+        adapter.close()
+    }
+
+    @Test
+    fun disabledEntranceNeverCrossesNetworksOrSubstitutesForAnExpiredAddress() = runTest {
+        val dir = tempFolder.newFolder("disabled-stale")
+        val prefs = HostedPortPreferenceStore.inStorage(dir)
+        val bridge = FakeBridge(prefs)
+        val adapter = HostedPortForwardingHostAdapter(
+            RustTierPortDraftStore.inStorage(dir), prefs, bridge, StandardTestDispatcher(testScheduler), backgroundScope,
+        )
+        val rule = PortForwardRule(PortForwardProtocol.Tcp, 31022, null, "127.0.0.1", 22022)
+        val selected = adapter.loadSummary().config.copy(rules = listOf(rule), entranceAddress = "10.244.4.11")
+        val saved = adapter.saveConfig(selected).getOrThrow()
+        val stale = saved.config.copy(enabled = true, entranceAddress = selected.entranceAddress)
+        val original = bridge.runtimeState.value
+        bridge.runtimeState.value = original.copy(availableEntrances = listOf("10.244.4.10"))
+        assertTrue(adapter.saveConfig(stale).isFailure)
+        val expired = adapter.loadSummary()
+        assertEquals("10.244.4.11", expired.config.entranceAddress)
+        assertTrue(adapter.saveConfig(expired.config.copy(enabled = true)).isFailure)
+        assertEquals(0, bridge.enableCalls)
+        bridge.runtimeState.value = original
+        adapter.saveConfig(adapter.loadSummary().config.copy(entranceAddress = selected.entranceAddress)).getOrThrow()
+        bridge.runtimeState.value = original.copy(activeNetworkId = "ffdcba9876543210")
+        assertNull(adapter.loadSummary().config.entranceAddress)
+        assertTrue(adapter.saveConfig(stale).isFailure)
+        assertEquals(0, bridge.enableCalls)
+        assertNull(prefs.load().desired)
+        adapter.close()
+    }
+
+    @Test
+    fun disabledEntranceIsScopedToTheInstallationAndConfirmedOffRevision() = runTest {
+        val dir = tempFolder.newFolder("disabled-owner")
+        val prefs = HostedPortPreferenceStore.inStorage(dir)
+        val bridge = FakeBridge(prefs)
+        val adapter = HostedPortForwardingHostAdapter(
+            RustTierPortDraftStore.inStorage(dir), prefs, bridge, StandardTestDispatcher(testScheduler), backgroundScope,
+        )
+        val rule = PortForwardRule(PortForwardProtocol.Tcp, 31022, null, "127.0.0.1", 22022)
+        val enabled = adapter.saveConfig(adapter.loadSummary().config.copy(
+            enabled = true, rules = listOf(rule), entranceAddress = "10.244.4.10",
+        )).getOrThrow()
+        val off = adapter.saveConfig(enabled.config.copy(enabled = false)).getOrThrow()
+        val receipt = prefs.load()
+        val picked = adapter.saveConfig(off.config.copy(entranceAddress = "10.244.4.11")).getOrThrow()
+        assertEquals(PortForwardPhase.Off, picked.effectivePhase)
+        assertEquals(receipt, prefs.load())
+        val replacement = checkNotNull(bridge.currentOwner.value).copy(installationGeneration = 4)
+        bridge.currentOwner.value = replacement
+        bridge.runtimeState.value = bridge.runtimeState.value.copy(owner = replacement)
+        val fresh = adapter.loadSummary()
+        assertNull(fresh.config.entranceAddress)
+        assertTrue(adapter.saveConfig(off.config.copy(entranceAddress = "10.244.4.11")).isFailure)
+        assertTrue(adapter.saveConfig(picked.config.copy(enabled = true)).isFailure)
+        assertEquals(1, bridge.enableCalls)
+        val newPick = adapter.saveConfig(fresh.config.copy(entranceAddress = "10.244.4.11")).getOrThrow()
+        bridge.failEnableWith = "request_pending"
+        assertTrue(adapter.saveConfig(newPick.config.copy(enabled = true)).isFailure)
+        assertEquals(receipt, prefs.load())
+        bridge.failEnableWith = null
+        val retry = adapter.loadSummary()
+        assertEquals("10.244.4.11", retry.config.entranceAddress)
+        adapter.saveConfig(retry.config.copy(enabled = true)).getOrThrow()
+        assertEquals("10.244.4.11", bridge.lastEntrance)
+        assertEquals(3, bridge.enableCalls)
+        adapter.close()
+    }
+
+    @Test
+    fun cannotReapplyPinnedEntranceToAnotherNetworkWithTheSameAddresses() = runTest {
+        val dir = tempFolder.newFolder("cross-network")
+        val prefs = HostedPortPreferenceStore.inStorage(dir)
+        val bridge = FakeBridge(prefs)
+        val adapter = HostedPortForwardingHostAdapter(
+            RustTierPortDraftStore.inStorage(dir), prefs, bridge, StandardTestDispatcher(testScheduler), backgroundScope,
+        )
+        val rule = PortForwardRule(PortForwardProtocol.Tcp, 31022, null, "127.0.0.1", 22022)
+        adapter.saveConfig(adapter.loadSummary().config.copy(
+            enabled = true, rules = listOf(rule), entranceAddress = "10.244.4.10",
+        )).getOrThrow()
+        bridge.runtimeState.value = bridge.runtimeState.value.copy(
+            activeNetworkId = "ffdcba9876543210", readback = HostedPortControlReadback(HostedPortControlState.Withdrawn),
+        )
+        val other = adapter.loadSummary()
+        assertEquals("ffdcba9876543210", other.config.ownerNetwork)
+        assertTrue(adapter.reapply().isFailure)
+        assertTrue(adapter.saveConfig(other.config.copy(entranceAddress = "10.244.4.11")).isFailure)
+        assertEquals(1, bridge.enableCalls)
+        adapter.saveConfig(other.config.copy(enabled = false)).getOrThrow()
+        assertEquals(1, bridge.disableCalls)
+        adapter.close()
     }
 
     @Test
@@ -462,7 +620,9 @@ class HostedPortForwardingHostAdapterTest {
 
         bridge.failEnableWith = "stale_owner"
         val rule = PortForwardRule(PortForwardProtocol.Tcp, 31022, null, "127.0.0.1", 22022)
-        val staleFailure = adapter.saveConfig(PortForwardConfig(enabled = true, rules = listOf(rule)))
+        val staleFailure = adapter.saveConfig(PortForwardConfig(
+            enabled = true, rules = listOf(rule), entranceAddress = "10.244.4.10",
+        ))
         assertEquals("ISSUE:stale_owner", staleFailure.exceptionOrNull()?.message)
 
         val savedPref = (prefStore.enable(prefStore.load(), 0xfedcba9876543210UL.toLong(), 1L, null)

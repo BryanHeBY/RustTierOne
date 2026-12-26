@@ -442,7 +442,7 @@ fun PortForwardingScreen(
                                     summary.availableEntrances.forEach { address ->
                                         FilterChip(
                                             selected = config.entranceAddress == address,
-                                            enabled = editing,
+                                            enabled = editing && phase != PortForwardPhase.Stopping,
                                             onClick = { onSaveConfig(config.copy(entranceAddress = address)) },
                                             label = { Text(address, fontFamily = FontFamily.Monospace) },
                                         )

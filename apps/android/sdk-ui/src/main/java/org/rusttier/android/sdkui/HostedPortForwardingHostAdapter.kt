@@ -2,6 +2,7 @@
 package org.rusttier.android.sdkui
 
 import android.content.Context
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -87,6 +88,10 @@ data class HostedPortForwardingRuntimeSnapshot(
             next.readback.state == HostedPortControlState.Prepared
     }
 }
+
+private fun HostedPortForwardingRuntimeSnapshot?.stopping(preference: HostedPortPreferenceStore.Snapshot): Boolean =
+    this?.readback?.state == HostedPortControlState.WithdrawalPending ||
+        (preference.desired == null && preference.revision > 0 && this?.retired != true)
 
 private val activeReadbackStates = setOf(
     HostedPortControlState.ReadyForAdmission,
@@ -224,9 +229,8 @@ object HostedPortForwardingMapper {
             desired.configurationGeneration != drafts.generation
         val phase = when {
             !supported || preference.issue != null -> PortForwardPhase.Unavailable
-            readbackState == HostedPortControlState.WithdrawalPending -> PortForwardPhase.Stopping
             // Saving Off fences intent. Only a matching, settled receipt proves cleanup.
-            !enabled && preference.revision > 0 && observed?.retired != true -> PortForwardPhase.Stopping
+            observed.stopping(preference) -> PortForwardPhase.Stopping
             generationMismatch -> PortForwardPhase.NeedsReapply
             applied -> PortForwardPhase.Active
             readbackState == HostedPortControlState.Prepared ||
@@ -307,6 +311,49 @@ class HostedPortForwardingHostAdapter(
         strings = HostedUiStrings.from(context),
     )
     private var accepted: HostedPortForwardingRuntimeSnapshot? = null
+    // Selecting an address while Off must not create an On preference or advance
+    // the revision that proves withdrawal. Fence stale UI edits with an opaque tag.
+    private data class EntranceDraft(
+        val owner: HostedPortRuntimeOwner,
+        val network: String,
+        val revision: Long,
+        val generation: Long,
+        val available: Set<String>,
+        val address: String? = null,
+    ) {
+        // A copy is a new edit, even when clearing the selection back to null.
+        val tag: String = UUID.randomUUID().toString()
+    }
+
+    private var entranceDraft: EntranceDraft? = null
+
+    private fun currentEntranceDraft(
+        runtime: HostedPortForwardingRuntimeSnapshot,
+        preference: HostedPortPreferenceStore.Snapshot,
+        drafts: PortDraftSnapshot?,
+    ): EntranceDraft? {
+        val previous = entranceDraft
+        val available = runtime.availableEntrances.toSet()
+        entranceDraft = when {
+            drafts == null || preference.desired != null || preference.issue != null || !runtime.supported ||
+                runtime.stopping(preference) || runtime.owner == null || runtime.activeNetworkId == null -> null
+            previous == null || runtime.owner != previous.owner || runtime.activeNetworkId != previous.network ||
+                preference.revision != previous.revision || drafts.generation != previous.generation ->
+                EntranceDraft(runtime.owner, runtime.activeNetworkId, preference.revision, drafts.generation, available)
+            previous.available != available -> previous.copy(available = available)
+            else -> previous
+        }
+        return entranceDraft
+    }
+
+    private fun resolveEntrance(runtime: HostedPortForwardingRuntimeSnapshot, requested: String?): String {
+        if (runtime.activeNetworkId == null || !runtime.supported) error(strings.portForwardIssue("stale_owner"))
+        // Never replace an expired explicit choice with a different, now unique, address.
+        return (requested ?: runtime.availableEntrances.singleOrNull())
+            ?.takeIf { it in runtime.availableEntrances }
+            ?: error(strings.portForwardIssue("select_signed_address"))
+    }
+
     private val summaryState = MutableStateFlow(readSummary())
     override val summaryFlow: StateFlow<PortForwardSummary> = summaryState.asStateFlow()
 
@@ -350,14 +397,27 @@ class HostedPortForwardingHostAdapter(
                 return@edit
             }
             val currentDrafts = draftStore.load()
+            val pending = currentEntranceDraft(runtime, currentPreference, currentDrafts)
             val initial = config.etag == null && config.connectionGeneration == null &&
-                currentDrafts.generation == 0L && currentPreference.revision == 0L
-            if (!initial && (config.etag != currentDrafts.generation.toString() ||
+                currentDrafts.generation == 0L && currentPreference.revision == 0L && pending?.address == null
+            if (!initial && (config.etag != (pending?.tag ?: currentDrafts.generation.toString()) ||
                     (runtime.activeNetworkId != null && config.ownerNetwork != runtime.activeNetworkId))
             ) error(strings.portForwardChangedDrafts)
             val targetDrafts = config.rules.map { rule ->
                 HostedPortForwardingMapper.toDraft(rule)
                     ?: error(strings.portForwardInvalidRule(rule.listenDisplay(), rule.targetDisplay()))
+            }
+            val savedDesired = currentPreference.desired
+            val wasEnabled = savedDesired != null
+            if (config.enabled && targetDrafts.none(PortMappingDraft::enabled)) error(strings.portForwardNoEnabledRules)
+            if ((config.enabled || config.entranceAddress != null) && runtime.stopping(currentPreference)) {
+                error(strings.portForwardIssue("request_pending"))
+            }
+            val entrance = when {
+                config.enabled && !wasEnabled -> resolveEntrance(runtime, config.entranceAddress ?: pending?.address)
+                config.entranceAddress != null && config.entranceAddress != (savedDesired?.entrance ?: pending?.address) ->
+                    resolveEntrance(runtime, config.entranceAddress)
+                else -> config.entranceAddress
             }
             val targetSources = config.allowedSources.joinToString(", ")
             val draftsChanged = targetDrafts != currentDrafts.rules ||
@@ -373,52 +433,46 @@ class HostedPortForwardingHostAdapter(
                 currentDrafts
             }
 
-            val wasEnabled = currentPreference.desired != null
-            if (config.enabled) {
-                if (updatedDrafts.rules.none(PortMappingDraft::enabled)) {
-                    error(strings.portForwardNoEnabledRules)
-                }
-                val entrance = if (!wasEnabled) {
-                    config.entranceAddress ?: runtime.availableEntrances.singleOrNull()
-                } else {
-                    config.entranceAddress
-                }
-                val needEnable = !wasEnabled || currentPreference.desired?.entrance != entrance
-                if (needEnable) {
-                    val savedDesired = currentPreference.desired
-                    val canClearOffline = wasEnabled &&
-                        savedDesired != null &&
-                        entrance == null &&
-                        runtime.activeNetworkId == null &&
-                        runtime.readback.state !in activeReadbackStates
-                    if (canClearOffline) {
-                        when (val write = preferenceStore.enable(
-                            expected = currentPreference,
-                            network = savedDesired.network,
-                            configurationGeneration = savedDesired.configurationGeneration,
-                            entrance = null,
-                        )) {
-                            is HostedPortPreferenceStore.WriteResult.Saved -> Unit
-                            is HostedPortPreferenceStore.WriteResult.Changed ->
-                                error(strings.portForwardIssue("preference_changed"))
-                            HostedPortPreferenceStore.WriteResult.InvalidSelection ->
-                                error(strings.portForwardIssue("invalid_selection"))
-                            is HostedPortPreferenceStore.WriteResult.Failed ->
-                                error(
-                                    strings.portForwardIssue(
-                                        HostedPortForwardingMapper.preferenceIssueCode(write.issue),
-                                    ),
-                                )
-                        }
-                    } else {
-                        if (runtime.activeNetworkId == null) error(strings.portForwardIssue("stale_owner"))
-                        val issue = bridge.enablePersistent(
-                            configurationGeneration = updatedDrafts.generation,
-                            entrance = entrance,
-                            expectedPreferenceRevision = currentPreference.revision,
-                        )
-                        if (issue != null) error(strings.portForwardIssue(issue))
+            if (pending != null && (draftsChanged || pending.address != entrance)) {
+                entranceDraft = pending.copy(generation = updatedDrafts.generation, address = entrance)
+            }
+            if (config.enabled && (savedDesired == null || savedDesired.entrance != entrance)) {
+                val canClearOffline = savedDesired != null &&
+                    entrance == null &&
+                    runtime.activeNetworkId == null &&
+                    runtime.readback.state !in activeReadbackStates
+                if (canClearOffline) {
+                    when (val write = preferenceStore.enable(
+                        expected = currentPreference,
+                        network = savedDesired.network,
+                        configurationGeneration = savedDesired.configurationGeneration,
+                        entrance = null,
+                    )) {
+                        is HostedPortPreferenceStore.WriteResult.Saved -> Unit
+                        is HostedPortPreferenceStore.WriteResult.Changed ->
+                            error(strings.portForwardIssue("preference_changed"))
+                        HostedPortPreferenceStore.WriteResult.InvalidSelection ->
+                            error(strings.portForwardIssue("invalid_selection"))
+                        is HostedPortPreferenceStore.WriteResult.Failed ->
+                            error(
+                                strings.portForwardIssue(
+                                    HostedPortForwardingMapper.preferenceIssueCode(write.issue),
+                                ),
+                            )
                     }
+                } else {
+                    val latest = currentRuntime(currentPreference)
+                    if (runtime.activeNetworkId == null || latest.owner != runtime.owner || !latest.supported ||
+                        latest.activeNetworkId != runtime.activeNetworkId || latest.stopping(currentPreference) ||
+                        latest.availableEntrances.toSet() != runtime.availableEntrances.toSet() ||
+                        (savedDesired != null && savedDesired.network.toULong() != runtime.activeNetworkId.toULongOrNull(16))
+                    ) error(strings.portForwardIssue("stale_owner"))
+                    val issue = bridge.enablePersistent(
+                        configurationGeneration = updatedDrafts.generation,
+                        entrance = entrance,
+                        expectedPreferenceRevision = currentPreference.revision,
+                    )
+                    if (issue != null) error(strings.portForwardIssue(issue))
                 }
             }
         }
@@ -428,7 +482,8 @@ class HostedPortForwardingHostAdapter(
             val drafts = draftStore.load()
             val preference = preferenceStore.load()
             val config = summaryState.value.config
-            if (preference.desired == null || preference.revision != config.connectionGeneration) {
+            val desired = preference.desired
+            if (desired == null || preference.revision != config.connectionGeneration) {
                 error(strings.portForwardIssue("preference_changed"))
             }
             if (config.etag != drafts.generation.toString()) error(strings.portForwardChangedDrafts)
@@ -436,10 +491,13 @@ class HostedPortForwardingHostAdapter(
                 error(strings.portForwardNoEnabledRules)
             }
             val runtime = currentRuntime(preference)
-            if (runtime.activeNetworkId == null || runtime.activeNetworkId != config.ownerNetwork) {
+            if (runtime.stopping(preference)) error(strings.portForwardIssue("request_pending"))
+            if (runtime.activeNetworkId == null || runtime.activeNetworkId != config.ownerNetwork ||
+                desired.network.toULong() != runtime.activeNetworkId.toULongOrNull(16)
+            ) {
                 error(strings.portForwardIssue("stale_owner"))
             }
-            val entrance = preference.desired?.entrance ?: runtime.availableEntrances.singleOrNull()
+            val entrance = resolveEntrance(runtime, desired.entrance)
             val issue = bridge.enablePersistent(
                 configurationGeneration = drafts.generation,
                 entrance = entrance,
@@ -473,8 +531,10 @@ class HostedPortForwardingHostAdapter(
         }
         val preference = preferenceStore.load()
         val runtime = currentRuntime(preference)
-        return HostedPortForwardingMapper.buildSummary(
+        val summary = HostedPortForwardingMapper.buildSummary(
             drafts, preference, runtime, draftError, strings, currentOwner = runtime.owner,
         )
+        val pending = currentEntranceDraft(runtime, preference, drafts) ?: return summary
+        return summary.copy(config = summary.config.copy(entranceAddress = pending.address, etag = pending.tag))
     }
 }

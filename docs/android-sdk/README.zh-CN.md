@@ -44,6 +44,7 @@ dependencies {
 
 - **网络删除。** 在 `RustTierHost` 实现 `suspend fun removeProfile(profile: Profile, isActive: Boolean): Boolean`。异步等待期间保留用户确认的原条目，停网前重新核对当前选择，删除时把原条目传给 `LocalProfileStore.remove(profile)`。冲突时返回 `false` 并请用户重新确认。自建存储要在每次保存或重新加入时生成并持久化新的 `Profile.revision`，删除时原子校验版本。`Profile.json()` 不含此字段，缺少版本时 UI 会禁用删除。
 - **端口状态。** 由宿主生命周期独立维护 `HostedPortForwardingRuntimeBridge.currentOwner`。每次服务启动为 `HostedPortRuntimeOwner` 分配新实例 ID，代号均使用正数。每次尝试安装监听都要更新 `installationGeneration`。记录本次操作的 `owner` 和保存后的 `preferenceRevision`，通过 `HostedPortForwardingRuntimeSnapshot` 原样传回。即使草稿已变更，也从实际安装的配置取得 `activeNetworkId`、`activeConfigurationGeneration` 和 `readback.activeListeners`。撤出期间保留原所有者直到最终回执，失联时发布 `null`。关闭偏好保存后仍可能显示 `Stopping`。只有匹配的 `Withdrawn` 或 `Disabled` 回执带有 `retirementConfirmed = true` 才能确认资源已释放。
+- **入口选择。** 页面刷新时复用同一个 `HostedPortForwardingHostAdapter`。关闭转发时用 `saveConfig(summary.config.copy(entranceAddress = address))` 选择地址，再基于返回的配置调用 `copy(enabled = true)` 并保存。请原样传回 `etag`，不要将其解析成配置代号。待选地址保存在适配器内存中，刷新和修改规则时保留，不会开启监听或修改关闭偏好。更换适配器、运行实例、安装代或网络后需重新选择。只有一个可用地址且未指定入口时才自动选择。已选地址失效后，需要手动清除或改选。宿主受理命令时仍需核对安装身份和签名地址。
 - **Moon 文件。** API 33 及以上可将 `RustTierHost.inspectMoon` 委托给 `RustTierHostedSession.inspectMoon(bytes)`。它可在 VPN 授权和会话创建前离线返回 16 位十六进制世界 ID 或 `null`。仅当 `RustTierHostedSession.supportsMoonFileImport` 为真且宿主能提交文件时开启 `RustTierHostCapabilities.supportsMoonFileImport`。该开关默认关闭，保留 `supportsMoonManagement` 即可手动添加。检查文件不会建立初始信任。请用户确认来源后，在管理会话就绪时将原字节转成十六进制，作为 `definitionHex` 传给 `applyMoon`。
 
 ### Moon 编辑与单项重试
