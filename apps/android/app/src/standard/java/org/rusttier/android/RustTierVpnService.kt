@@ -25,7 +25,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import org.rusttier.android.ui.ConnectionState
+import org.rusttier.android.ui.LocalMoonStore
 import org.rusttier.android.ui.LocalProfileStore
+import org.rusttier.android.ui.MoonEditFailure
 import org.rusttier.android.ui.Profile
 import org.rusttier.android.ui.R as UiR
 import org.rusttier.android.ui.acceptsLiveVpnCallback
@@ -54,6 +56,10 @@ class RustTierVpnService : VpnService() {
         private set
 
     private data class SelectionRequest(val generation: Long, val profiles: List<Profile>)
+
+    private class PeerSession(val id: Long, val moons: LocalMoonStore) {
+        var submitted: String? = null
+    }
 
     private data class Running(
         val id: Long,
@@ -224,7 +230,6 @@ class RustTierVpnService : VpnService() {
         }
         running = null
         linkFingerprints.clear()
-        peerSession = null
         AppBackend.speedControllerIfInitialized()?.reset()
         AppBackend.moonStore(this).clearProbes()
         worker.shutdown()
@@ -298,9 +303,10 @@ class RustTierVpnService : VpnService() {
             }
         }, onMoons = { status ->
             main.post {
-                if (acceptsLiveCallback(id) && moons.receive(status)) {
-                    NativeVpn.updateMoons(id, moons.pendingJson())
-                }
+                if (!acceptsLiveCallback(id)) return@post
+                moons.receive(status)
+                // Both confirmed and failed tokens leave the native work queue.
+                updateMoons(moons.pendingJson())
             }
         }, onMoonProbe = { status ->
             main.post { if (acceptsLiveCallback(id)) moons.receiveProbe(status) }
@@ -308,9 +314,9 @@ class RustTierVpnService : VpnService() {
             main.post { if (running?.id == id) speeds.receive(status) }
         })
         running = Running(id, selection, host)
-        peerSession = id
         NativeVpn.observePeers(id, peersObserved)
-        NativeVpn.updateMoons(id, moons.pendingJson())
+        activePeer = PeerSession(id, moons)
+        updateMoons(moons.pendingJson())
         NativeVpn.updateMoonPreferences(id, moons.preferencesJson())
         NativeVpn.updatePeerNames(id, names.encoded())
         sendProfiles(id, selection)
@@ -335,10 +341,19 @@ class RustTierVpnService : VpnService() {
     private fun stop(session: Running) {
         if (session.stopping) return
         session.stopping = true
+        retirePeerSession(session.id, MoonEditFailure.Revoked)
         session.host.revoke()
         underlying = null
         AppBackend.speedControllerIfInitialized()?.reset()
         NativeVpn.stop(session.id)
+    }
+
+    private fun retirePeerSession(id: Long, reason: MoonEditFailure) {
+        val current = activePeer?.takeIf { it.id == id } ?: return
+        // Detach immediately. Edits made while the worker winds down belong
+        // to the next session and must survive the old finished() callback.
+        activePeer = null
+        current.moons.markInterruptedEdits(reason)
     }
 
     private fun disconnect(generation: Long) {
@@ -366,7 +381,7 @@ class RustTierVpnService : VpnService() {
         underlying = null
         running = null
         linkFingerprints.clear()
-        peerSession = null
+        retirePeerSession(id, MoonEditFailure.Unconfirmed)
         AppBackend.speedControllerIfInitialized()?.reset()
         AppBackend.moonStore(this).clearProbes()
         val next = pending
@@ -431,7 +446,8 @@ class RustTierVpnService : VpnService() {
         private const val NOTIFICATION_ID = 42
         private val currentState = MutableStateFlow(ConnectionState())
         internal val connection = currentState.asStateFlow()
-        private var peerSession: Long? = null
+        private var activePeer: PeerSession? = null
+        private val peerSession: Long? get() = activePeer?.id
         @get:androidx.annotation.VisibleForTesting
         internal val nativeSessionIdForTest: Long? get() = peerSession
         private var peersObserved = false
@@ -457,7 +473,15 @@ class RustTierVpnService : VpnService() {
         }
 
         internal fun updateMoons(edits: String) {
-            peerSession?.let { NativeVpn.updateMoons(it, edits) }
+            // Offline edits stay queued without a timeout until the next connect.
+            val session = activePeer ?: return
+            if (edits == session.submitted) return
+            val pending = session.moons.markBatchSubmitted(edits) {
+                // Startup may still be waiting for a transport when a token expires.
+                if (activePeer === session) updateMoons(session.moons.pendingJson())
+            }
+            NativeVpn.updateMoons(session.id, pending)
+            session.submitted = pending
         }
 
         internal fun updateMoonPreferences(choices: String) {

@@ -1,7 +1,12 @@
 <resources>
     <string name="rusttier_moon_removing">Removal pending</string>
     <string name="rusttier_moon_removal_failed">Removal unconfirmed</string>
-    <string name="rusttier_moon_unconfirmed">The service has not confirmed this change. Retry to check again.</string>
+    <string name="rusttier_moon_unconfirmed">The service has not confirmed this change. Refresh before retrying.</string>
+    <string name="rusttier_moon_edit_busy">The service is busy. Retry this change in a moment.</string>
+    <string name="rusttier_moon_edit_timeout">Confirmation timed out. Refresh to check whether the change took effect.</string>
+    <string name="rusttier_moon_edit_rejected">The service rejected this change. Check the Moon details before retrying.</string>
+    <string name="rusttier_moon_edit_cancelled">The request was cancelled. Refresh to check the current Moon settings.</string>
+    <string name="rusttier_moon_edit_revoked">The management session ended. Reconnect before retrying.</string>
     <string name="rusttier_moon_submission_failed">The service did not accept this request. Check the connection and retry.</string>
     <string name="rusttier_moon_changed">This Moon definition or endpoint is unavailable. Refresh and try again.</string>
     <string name="rusttier_moon_underlay_changed">The connection changed while probing. Try again.</string>

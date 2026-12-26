@@ -109,7 +109,11 @@ internal fun MoonPeerList(
             openEndpoint = { navigate(MoonNavigation(viewedMoon.id, it.root, it.url)) },
             test = { rejected = !host.probeMoon(viewedMoon.id, endpoint) },
             rejected = rejected,
-            retry = { rejected = !host.retryMoonEdit(viewedMoon.id) },
+            retry = {
+                val latest = host.moons.value.find { it.id == viewedMoon.id }
+                rejected = latest?.editToken != viewedMoon.editToken || latest?.editFailure == null ||
+                    !host.retryMoonEdit(viewedMoon.id)
+            },
             supportsProbe = host.capabilities.supportsMoonProbe,
             supportsManagement = host.capabilities.supportsMoonManagement,
             remove = { removing = viewedMoon.id },
@@ -400,9 +404,16 @@ fun MoonDetail(
                         )
                     }
                 }
-                moon.error?.let {
-                    val message = if (it == "unconfirmed") stringResource(R.string.rusttier_moon_unconfirmed) else it
-                    Text(message, color = colors.error, style = MaterialTheme.typography.bodySmall)
+                moon.editFailure?.let { failure ->
+                    val message = when (failure) {
+                        MoonEditFailure.Busy -> R.string.rusttier_moon_edit_busy
+                        MoonEditFailure.Timeout -> R.string.rusttier_moon_edit_timeout
+                        MoonEditFailure.Rejected -> R.string.rusttier_moon_edit_rejected
+                        MoonEditFailure.Cancelled -> R.string.rusttier_moon_edit_cancelled
+                        MoonEditFailure.Revoked -> R.string.rusttier_moon_edit_revoked
+                        MoonEditFailure.Unconfirmed -> R.string.rusttier_moon_unconfirmed
+                    }
+                    Text(stringResource(message), color = colors.error, style = MaterialTheme.typography.bodySmall)
                     if (supportsManagement && retry != null) {
                         OutlinedButton(onClick = retry) { Text(stringResource(R.string.rusttier_route_review_retry)) }
                     }

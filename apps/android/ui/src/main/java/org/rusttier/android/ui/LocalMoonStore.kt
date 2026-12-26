@@ -12,6 +12,22 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Stable, non-sensitive codes shared by native receipts, daemon adapters and stored edits. */
+enum class MoonEditFailure(val code: String) {
+    Busy("busy"),
+    Timeout("timeout"),
+    Rejected("rejected"),
+    Cancelled("cancelled"),
+    Revoked("revoked"),
+    Unconfirmed("unconfirmed");
+
+    companion object {
+        /** Unknown legacy values and raw exception text must never reach storage or the screen. */
+        fun fromCode(code: String?): MoonEditFailure =
+            entries.firstOrNull { it.code == code } ?: Unconfirmed
+    }
+}
+
 private data class MoonEdit(
     val token: String,
     val id: String,
@@ -22,6 +38,13 @@ private data class MoonEdit(
 ) {
     fun json(): JSONObject = JSONObject().put("token", token).put("id", id).put("seed", seed).put("name", name)
         .put("definition", definition).put("remove", remove)
+
+    fun matches(entry: MoonEntry?): Boolean {
+        if (remove) return entry == null
+        return entry != null && (seed == null || entry.seed == seed) &&
+            (name == null || entry.name == name.trim()) &&
+            (definition == null || (!entry.waiting && entry.revision != null))
+    }
 
     companion object {
         fun parse(value: JSONObject): MoonEdit? {
@@ -80,7 +103,11 @@ class LocalMoonStore internal constructor(
         val endpoint = value.optionalString("endpoint") ?: return@mapNotNull null
         world to MoonEndpointRow(root, endpoint)
     }.toMap()
-    private var failures = load("failures").associate { it.optString("token") to "unconfirmed" }
+    // Interrupted submissions cannot be replayed safely. Offline edits were never submitted.
+    private val cancelEditTimers = mutableMapOf<String, () -> Unit>()
+    private var failures = load("failures").associate {
+        it.optString("token") to MoonEditFailure.fromCode(it.optString("reason"))
+    }.filterKeys { token -> edits.any { it.token == token } }
     private val state = MutableStateFlow(entries())
     val view: StateFlow<List<MoonEntry>> = state.asStateFlow()
     private val probeState = MutableStateFlow<Map<String, MoonProbeState>>(emptyMap())
@@ -199,22 +226,32 @@ class LocalMoonStore internal constructor(
 
     fun add(id: String, seed: String?, name: String, definition: String?) {
         val importedName = if (definition != null && name.isBlank()) null else name
-        val edit = MoonEdit(UUID.randomUUID().toString(), id, seed, importedName, definition, false)
-        operationId(id)?.let { failures = failures - it }
-        edits = edits.filterNot { it.id == id } + edit
-        persist()
-        state.value = entries()
-        onAddMoon(pendingJson(), id, seed, importedName, definition)
+        submit(MoonEdit(UUID.randomUUID().toString(), id, seed, importedName, definition, false))
     }
 
     fun remove(id: String) {
-        val edit = MoonEdit(UUID.randomUUID().toString(), id, null, "", null, true)
-        operationId(id)?.let { failures = failures - it }
-        edits = edits.filterNot { it.id == id } + edit
+        submit(MoonEdit(UUID.randomUUID().toString(), id, null, "", null, true))
+    }
+
+    private fun submit(edit: MoonEdit) {
+        operationId(edit.id)?.let {
+            cancelEditTimers.remove(it)?.invoke()
+            failures = failures - it
+        }
+        edits = edits.filterNot { it.id == edit.id } + edit
         persist()
         state.value = entries()
-        invalidateProbes()
-        onRemoveMoon(pendingJson(), id)
+        if (edit.remove) invalidateProbes()
+        if (!isPending(edit.token)) return
+        try {
+            if (edit.remove) onRemoveMoon(pendingJson(), edit.id)
+            else onAddMoon(pendingJson(), edit.id, edit.seed, edit.name, edit.definition)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            rejectEdit(edit.token, MoonEditFailure.Cancelled)
+            throw cancelled
+        } catch (_: Exception) {
+            rejectEdit(edit.token)
+        }
     }
 
     fun prefer(id: String, endpoint: MoonEndpointRow?) {
@@ -227,24 +264,65 @@ class LocalMoonStore internal constructor(
 
     fun operationId(id: String): String? = edits.find { it.id == id }?.token
 
+    /** Retain the captured token across asynchronous work. A replacement gets a fresh token. */
+    fun isPending(token: String): Boolean = token !in failures && edits.any { it.token == token }
+
+    /** Start one deadline once the host dispatches the command. Offline drafts have no deadline. */
+    fun markSubmitted(token: String): Boolean {
+        if (!isPending(token)) return false
+        if (token !in cancelEditTimers) {
+            startDeadline(token)
+            persist()
+        }
+        return true
+    }
+
+    private fun startDeadline(token: String, onExpired: () -> Unit = {}) {
+        cancelEditTimers[token] = scheduleTimeout(Runnable {
+            if (isPending(token)) {
+                rejectEdit(token, MoonEditFailure.Timeout)
+                onExpired()
+            }
+        })
+    }
+
+    /** A native VPN session receives all outstanding edits through a single watch channel. */
+    fun markBatchSubmitted(edits: String, onExpired: () -> Unit = {}): String {
+        val tokens = JSONArray(edits).objects().mapTo(hashSetOf()) { it.getString("token") }
+        val pending = this.edits.filter { it.token in tokens && it.token !in failures }
+        val fresh = pending.filterNot { it.token in cancelEditTimers }
+        if (fresh.isNotEmpty()) {
+            fresh.forEach { startDeadline(it.token, onExpired) }
+            persist()
+        }
+        return JSONArray(pending.map(MoonEdit::json)).toString()
+    }
+
     /** KernelSU must not replay an interrupted command against a different daemon. */
-    fun markInterruptedEdits() {
-        if (edits.isEmpty()) return
-        failures = edits.associate { it.token to "unconfirmed" }
+    fun markInterruptedEdits(reason: MoonEditFailure = MoonEditFailure.Unconfirmed) {
+        val interrupted = edits.filter { isPending(it.token) }
+        if (interrupted.isEmpty()) return
+        interrupted.forEach { cancelEditTimers.remove(it.token)?.invoke() }
+        failures = failures + interrupted.associate { it.token to reason }
         persist()
         state.value = entries()
     }
 
-    fun rejectEdit(token: String) {
-        if (edits.none { it.token == token }) return
-        failures = failures + (token to "unconfirmed")
+    /** Only the first terminal outcome for this request can change its status. */
+    fun rejectEdit(token: String, reason: MoonEditFailure = MoonEditFailure.Unconfirmed) {
+        if (!isPending(token)) return
+        cancelEditTimers.remove(token)?.invoke()
+        failures = failures + (token to reason)
         persist()
         state.value = entries()
     }
 
-    fun retry(id: String) {
-        val edit = edits.find { it.id == id && it.token in failures } ?: return
-        if (edit.remove) remove(id) else add(id, edit.seed, edit.name.orEmpty(), edit.definition)
+    fun retry(id: String, expectedToken: String? = operationId(id)): Boolean {
+        val edit = edits.find {
+            it.id == id && it.token == expectedToken && it.token in failures
+        } ?: return false
+        submit(edit.copy(token = UUID.randomUUID().toString()))
+        return true
     }
 
     fun applyDaemonSnapshot(
@@ -252,7 +330,7 @@ class LocalMoonStore internal constructor(
         nextChoices: Map<String, MoonEndpointRow>,
         confirmedToken: String? = null,
     ) {
-        if (confirmedToken != null && edits.none { it.token == confirmedToken }) return
+        if (confirmedToken != null && !isPending(confirmedToken)) return
         val results = JSONObject()
         if (confirmedToken != null) results.put(confirmedToken, JSONObject.NULL)
         choices = nextChoices
@@ -263,30 +341,55 @@ class LocalMoonStore internal constructor(
         JSONObject().put("world", world).put("root", endpoint.root).put("endpoint", endpoint.url)
     }).toString()
 
-    fun pendingJson(): String = JSONArray(edits.map(MoonEdit::json)).toString()
+    /** Includes queued edits and in-flight requests, never a previously failed request. */
+    fun pendingJson(): String = JSONArray(edits.filterNot { it.token in failures }.map(MoonEdit::json)).toString()
+
+    /**
+     * Supply the entries from the matching Hosted readback after an Applied receipt.
+     * An absent or malformed readback never proves removal. Pass the original local
+     * edit token, not the native management token.
+     */
+    fun confirmEdit(token: String, entriesJson: String): Boolean {
+        if (!isPending(token)) return false
+        val entries = runCatching { JSONArray(entriesJson) }.getOrNull()
+        return receiveResults(entries, JSONObject().put(token, JSONObject.NULL))
+    }
 
     fun receive(encoded: String): Boolean {
-        val snapshot = JSONObject(encoded)
-        val results = snapshot.getJSONObject("results")
-        val nextApplied = snapshot.getJSONArray("entries").objects().mapNotNull(MoonEntry::parse)
+        val snapshot = runCatching { JSONObject(encoded) }.getOrNull() ?: return false
+        val results = snapshot.optJSONObject("results") ?: return false
+        if (results.length() > 0 && results.keys().asSequence().none(::isPending)) return false
+        return receiveResults(snapshot.optJSONArray("entries"), results)
+    }
+
+    private fun receiveResults(entries: JSONArray?, results: JSONObject): Boolean {
+        val nextApplied = runCatching { entries?.objects()?.mapNotNull(MoonEntry::parse) }.getOrNull()
+        if (entries == null || nextApplied == null || nextApplied.size != entries.length() ||
+            nextApplied.distinctBy(MoonEntry::id).size != nextApplied.size
+        ) {
+            // A failed read is not evidence that a removed Moon is absent.
+            edits.filter { results.has(it.token) }.forEach {
+                rejectEdit(it.token, MoonEditFailure.fromCode(results.optString(it.token)))
+            }
+            return false
+        }
         return reconcile(nextApplied, results)
     }
 
     private fun reconcile(nextApplied: List<MoonEntry>, results: JSONObject): Boolean {
         val oldFailures = failures
-        val accepted = edits.filter { results.has(it.token) && results.isNull(it.token) }
-        val confirmed = accepted.filter { edit -> nextApplied.any { it.id == edit.id } != edit.remove }
+        val completed = edits.filter { it.token !in failures && results.has(it.token) }
+        completed.forEach { cancelEditTimers.remove(it.token)?.invoke() }
+        val accepted = completed.filter { results.isNull(it.token) }
+        val byWorld = nextApplied.associateBy(MoonEntry::id)
+        val confirmed = accepted.filter { it.matches(byWorld[it.id]) }
         val removed = confirmed.filter(MoonEdit::remove).map(MoonEdit::id)
         val changed = applied != nextApplied || confirmed.isNotEmpty()
         applied = nextApplied
         edits = edits - confirmed.toSet()
-        failures = edits.mapNotNull { edit ->
-            when {
-                results.has(edit.token) -> edit.token to "unconfirmed"
-                edit.token in oldFailures -> edit.token to oldFailures.getValue(edit.token)
-                else -> null
-            }
-        }.toMap()
+        failures = oldFailures + (completed - confirmed.toSet()).associate {
+            it.token to MoonEditFailure.fromCode(results.optString(it.token))
+        }
         if (changed || failures != oldFailures) persist()
         if (removed.any { it in choices }) {
             choices = choices - removed.toSet()
@@ -315,9 +418,13 @@ class LocalMoonStore internal constructor(
     }.getOrDefault(emptyList())
 
     private fun persist() {
+        // An in-flight request without a terminal receipt becomes unconfirmed on process death.
+        val receipts = failures + cancelEditTimers.keys.associateWith { MoonEditFailure.Unconfirmed }
         preferences.edit().putString("applied", JSONArray(applied.map(MoonEntry::json)).toString())
-            .putString("failures", JSONArray(failures.keys.map { JSONObject().put("token", it) }).toString())
-            .putString("edits", pendingJson()).apply()
+            .putString("failures", JSONArray(receipts.map { (token, reason) ->
+                JSONObject().put("token", token).put("reason", reason.code)
+            }).toString())
+            .putString("edits", JSONArray(edits.map(MoonEdit::json)).toString()).apply()
     }
 
     private fun entries(): List<MoonEntry> {
@@ -325,7 +432,7 @@ class LocalMoonStore internal constructor(
         for (edit in edits) {
             val failure = failures[edit.token]
             val entry = rows[edit.id] ?: MoonEntry(edit.id, edit.seed, edit.name.orEmpty())
-            rows[edit.id] = entry.copy(queued = true, error = failure, removing = edit.remove)
+            rows[edit.id] = entry.copy(queued = true, error = failure?.code, removing = edit.remove, editToken = edit.token)
         }
         return rows.values.map { it.copy(preferred = choices[it.id]) }
     }

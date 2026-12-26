@@ -239,7 +239,11 @@ data class MoonEntry(
     val revision: Long? = null,
     val preferred: MoonEndpointRow? = null,
     val removing: Boolean = false,
+    /** Identity of this local change. Separate from the signed world revision. */
+    val editToken: String? = null,
 ) {
+    val editFailure: MoonEditFailure? get() = error?.let(MoonEditFailure::fromCode)
+
     fun endpoints(): List<MoonEndpointRow> = roots.flatMap { root -> root.endpoints.map { MoonEndpointRow(root.id, it) } }
 
     fun json(): JSONObject = JSONObject().put("id", id).put("seed", seed).put("name", name)

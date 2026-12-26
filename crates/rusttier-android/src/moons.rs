@@ -1,49 +1,105 @@
 //! Apply Android Moon edits on the existing VPN session and report their results.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rusttier::{MoonDiagnosticError, MoonEndpoint, MoonTcpStreams, MoonTransport, NodeHandle};
-use serde::Deserialize;
+use rusttier::{
+    Error, MoonDiagnosticError, MoonEndpoint, MoonTcpStreams, MoonTransport, NodeHandle,
+    RuntimeError,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::bridge::Host;
 use super::{moon_paths, wire::Binding};
 
+// Keep platform paths and core diagnostics out of callbacks and saved UI state.
+// The VPN owner reports permission revocation when it retires the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum EditFailure {
+    Busy,
+    Timeout,
+    Rejected,
+    Cancelled,
+    Unconfirmed,
+}
+
+impl From<RuntimeError> for EditFailure {
+    fn from(error: RuntimeError) -> Self {
+        match error {
+            RuntimeError::Node(Error::Core(_)) => Self::Rejected,
+            RuntimeError::Io(error) | RuntimeError::Node(Error::State(error)) => match error.kind()
+            {
+                ErrorKind::WouldBlock => Self::Busy,
+                ErrorKind::TimedOut => Self::Timeout,
+                ErrorKind::Interrupted => Self::Cancelled,
+                // A signed definition can already be installed when a subsequent
+                // metadata write fails. Never infer rollback from a storage error.
+                _ => Self::Unconfirmed,
+            },
+            _ => Self::Unconfirmed,
+        }
+    }
+}
+
+type EditResults = BTreeMap<String, Option<EditFailure>>;
+
 #[derive(Deserialize)]
-struct Edit {
-    token: String,
-    id: String,
-    seed: Option<String>,
-    name: Option<String>,
-    definition: Option<String>,
-    remove: bool,
+pub(crate) struct Edit {
+    pub(crate) id: String,
+    pub(crate) seed: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) definition: Option<String>,
+    pub(crate) remove: bool,
 }
 
 impl Edit {
-    async fn apply(self, node: &NodeHandle) -> Result<(), String> {
-        let world = hex_id(&self.id, 16)?;
+    pub(crate) async fn apply(self, node: &NodeHandle) -> Result<(), EditFailure> {
+        let world = hex_id(&self.id, 16).map_err(|_| EditFailure::Rejected)?;
         if self.remove {
-            return node.deorbit(world).await.map_err(|error| error.to_string());
+            return node.deorbit(world).await.map_err(Into::into);
         }
         let seed = self
             .seed
             .as_deref()
             .map(|value| hex_id(value, 10))
-            .transpose()?;
+            .transpose()
+            .map_err(|_| EditFailure::Rejected)?;
         let definition = self
             .definition
             .map(hex::decode)
             .transpose()
-            .map_err(|error| error.to_string())?;
+            .map_err(|_| EditFailure::Rejected)?;
         node.configure_moon(world, seed, self.name, definition)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(Into::into)
     }
+}
+
+// Decode each item separately so one malformed edit cannot strand its siblings.
+fn edit_batch(encoded: &str) -> serde_json::Result<Vec<(String, Option<Edit>)>> {
+    Ok(serde_json::from_str::<Vec<Value>>(encoded)?
+        .into_iter()
+        .filter_map(|value| {
+            let token = value.get("token")?.as_str()?.to_owned();
+            Some((token, serde_json::from_value(value).ok()))
+        })
+        .collect())
+}
+
+fn failed_readback(results: &mut EditResults) -> Value {
+    // An empty entries array would falsely prove that all Moons were removed.
+    // Keep failures terminal, including when a later readback succeeds.
+    for failure in results.values_mut() {
+        failure.get_or_insert(EditFailure::Unconfirmed);
+    }
+    json!({ "results": results })
 }
 
 pub(super) fn hex_id(value: &str, width: usize) -> Result<u64, String> {
@@ -218,36 +274,44 @@ pub(super) async fn manage(
     mut updates: watch::Receiver<String>,
     mut observation: watch::Receiver<bool>,
 ) {
-    let mut results = BTreeMap::new();
+    let mut results = EditResults::new();
     let mut previous = Value::Null;
     let mut refresh = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        if Instant::now() >= refresh {
-            if let Err(error) = node.refresh_moons().await {
-                eprintln!("could not refresh Android Moon status: {error}");
-            }
-            refresh = Instant::now() + Duration::from_secs(15);
-        }
         if updates.has_changed().unwrap_or(false) || previous.is_null() {
-            let edits = serde_json::from_str::<Vec<Edit>>(&updates.borrow_and_update());
+            let edits = edit_batch(&updates.borrow_and_update());
             match edits {
                 Ok(edits) => {
-                    results.retain(|token, _| edits.iter().any(|edit| &edit.token == token));
-                    for edit in edits {
-                        let token = edit.token.clone();
+                    // Share the budget across the batch. A full command queue
+                    // must not outlive the host's per-token watchdog.
+                    let deadline = Instant::now() + Duration::from_secs(8);
+                    results.retain(|token, _| edits.iter().any(|(id, _)| id == token));
+                    for (token, edit) in edits {
+                        if updates.has_changed().unwrap_or(true) {
+                            break;
+                        }
                         if let std::collections::btree_map::Entry::Vacant(entry) =
                             results.entry(token)
                         {
-                            entry.insert(edit.apply(node).await.err());
+                            let failure = match edit {
+                                None => Some(EditFailure::Rejected),
+                                Some(_) if Instant::now() >= deadline => Some(EditFailure::Busy),
+                                Some(edit) => timeout_at(deadline, edit.apply(node))
+                                    .await
+                                    .unwrap_or(Err(EditFailure::Timeout))
+                                    .err(),
+                            };
+                            entry.insert(failure);
                         }
                     }
                 }
                 Err(error) => eprintln!("could not read Android Moon edits: {error}"),
             }
         }
-        if let Ok(moons) = node.managed_moons().await {
+        let readback = timeout(Duration::from_secs(4), node.managed_moons()).await;
+        let status = if let Ok(Ok(moons)) = readback {
             let entries: Vec<_> = moons
                 .into_iter()
                 .map(|moon| {
@@ -287,13 +351,23 @@ pub(super) async fn manage(
                     })
                 })
                 .collect();
-            let status = json!({ "entries": entries, "results": results });
-            if status != previous {
-                match host.publish_moons(&status.to_string()) {
-                    Ok(()) => previous = status,
-                    Err(error) => eprintln!("could not publish Android Moon status: {error}"),
-                }
+            json!({ "entries": entries, "results": results })
+        } else if !results.is_empty() {
+            failed_readback(&mut results)
+        } else {
+            Value::Null
+        };
+        if !status.is_null() && status != previous {
+            match host.publish_moons(&status.to_string()) {
+                Ok(()) => previous = status,
+                Err(error) => eprintln!("could not publish Android Moon status: {error}"),
             }
+        }
+        if Instant::now() >= refresh {
+            if let Ok(Err(error)) = timeout(Duration::from_secs(4), node.refresh_moons()).await {
+                eprintln!("could not refresh Android Moon status: {error}");
+            }
+            refresh = Instant::now() + Duration::from_secs(15);
         }
         tokio::select! {
             changed = updates.changed() => {
@@ -310,5 +384,51 @@ pub(super) async fn manage(
             },
             _ = tick.tick() => {},
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn malformed_edit_does_not_discard_other_tokens() {
+        let batch = edit_batch(
+            r#"[{"token":"bad","remove":"yes"},null,{"token":"good","id":"0000000123456789","remove":true}]"#,
+        )
+        .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].0, "bad");
+        assert!(batch[0].1.is_none());
+        assert_eq!(batch[1].0, "good");
+        assert!(batch[1].1.as_ref().unwrap().remove);
+    }
+
+    #[test]
+    fn native_errors_are_bounded_and_readback_failure_cannot_acknowledge_deletion() {
+        let mut results = EditResults::from([
+            ("remove".to_owned(), None),
+            ("invalid".to_owned(), Some(EditFailure::Rejected)),
+        ]);
+        for (token, kind) in [
+            ("busy", ErrorKind::WouldBlock),
+            ("timeout", ErrorKind::TimedOut),
+            ("cancelled", ErrorKind::Interrupted),
+            ("unconfirmed", ErrorKind::PermissionDenied),
+        ] {
+            let error = Error::State(io::Error::new(kind, "/private/identity.secret"));
+            results.insert(token.to_owned(), Some(RuntimeError::Node(error).into()));
+        }
+        assert_eq!(json!(results)["remove"], Value::Null);
+        let status = failed_readback(&mut results);
+        assert_eq!(
+            status,
+            json!({"results": {
+                "remove": "unconfirmed", "invalid": "rejected", "busy": "busy",
+                "timeout": "timeout", "cancelled": "cancelled", "unconfirmed": "unconfirmed"
+            }})
+        );
+        assert_eq!(results["remove"], Some(EditFailure::Unconfirmed));
     }
 }

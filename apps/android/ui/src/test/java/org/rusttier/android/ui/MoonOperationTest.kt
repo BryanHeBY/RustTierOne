@@ -20,6 +20,7 @@ class MoonOperationTest {
     )
     private val data = mutableMapOf<String, String>()
     private val sent = mutableListOf<JSONObject>()
+    private val batches = mutableListOf<String>()
     private var timer: Runnable? = null
     private var accepted = true
 
@@ -44,7 +45,7 @@ class MoonOperationTest {
             }
         }
         return LocalMoonStore(
-            preferences, { true }, { _, _, _, _, _ -> }, { _, _ -> }, { _, _, _ -> },
+            preferences, { true }, { json, _, _, _, _ -> batches += json }, { json, _ -> batches += json }, { _, _, _ -> },
             { _, _, json -> sent += JSONObject(json); accepted }, { 500L },
             scheduleTimeout = { task -> timer = task; { timer = null } },
         )
@@ -52,6 +53,133 @@ class MoonOperationTest {
 
     private fun snapshot(entries: List<MoonEntry>, results: JSONObject = JSONObject()) =
         JSONObject().put("entries", JSONArray(entries.map(MoonEntry::json))).put("results", results).toString()
+
+    @Test
+    fun retryReplacesOnlyTheSelectedFailureAndNeverReplaysAnotherWorld() {
+        val other = "000000aabbccddee"
+        val original = store()
+        original.add(world, root, "Test", null)
+        original.remove(other)
+        val old = requireNotNull(original.operationId(world))
+        val removal = requireNotNull(original.operationId(other))
+        val results = JSONObject().put(old, "busy").put(removal, "rejected")
+        original.receive(snapshot(emptyList(), results))
+        assertEquals("[]", original.pendingJson())
+        val resumed = store()
+        resumed.markInterruptedEdits()
+        assertEquals(MoonEditFailure.Busy, resumed.view.value.single { it.id == world }.editFailure)
+        assertFalse(resumed.retry(world, removal))
+        assertTrue(resumed.retry(world, old))
+        val fresh = requireNotNull(resumed.operationId(world))
+        assertFalse(resumed.retry(world, old))
+        val batch = JSONArray(batches.last())
+        assertEquals(1, batch.length())
+        assertEquals(fresh, batch.getJSONObject(0).getString("token"))
+        assertEquals(root, batch.getJSONObject(0).getString("seed"))
+        resumed.rejectEdit(old, MoonEditFailure.Cancelled)
+        assertTrue(resumed.isPending(fresh))
+        val updated = moon.copy(seed = root, name = "Test")
+        assertTrue(resumed.receive(snapshot(listOf(updated), JSONObject().put(fresh, JSONObject.NULL))))
+        assertFalse(resumed.receive(snapshot(emptyList(), JSONObject().put(old, JSONObject.NULL))))
+        assertEquals(updated, resumed.view.value.single { it.id == world })
+        val pending = store().view.value.single { it.id == other }
+        assertTrue(pending.removing)
+        assertEquals(removal, pending.editToken)
+        assertEquals(MoonEditFailure.Rejected, pending.editFailure)
+    }
+
+    @Test
+    fun hostedReadbackMustConfirmTheRequestedEditAndCannotCompleteAnotherAttempt() {
+        val live = store()
+        live.add(world, root, "New", null)
+        val initial = requireNotNull(live.operationId(world))
+        assertFalse(live.confirmEdit(initial, JSONArray().put(moon.json()).toString()))
+        assertEquals(MoonEditFailure.Unconfirmed, live.view.value.single().editFailure)
+        assertTrue(live.retry(world))
+        val updated = JSONArray().put(moon.copy(seed = root, name = "New").json()).toString()
+        assertFalse(live.confirmEdit(initial, updated))
+        assertTrue(live.confirmEdit(requireNotNull(live.operationId(world)), updated))
+        assertNull(live.operationId(world))
+        live.remove(world)
+        assertFalse(live.confirmEdit(requireNotNull(live.operationId(world)), "[null]"))
+        assertTrue(live.view.value.single().removing)
+        assertTrue(live.retry(world))
+        assertTrue(live.confirmEdit(requireNotNull(live.operationId(world)), "[]"))
+        assertTrue(live.view.value.isEmpty())
+    }
+
+    @Test
+    fun submittedEditsHaveOneDeadlineAndOfflineEditsSurviveRestart() {
+        val original = store()
+        original.add(world, root, "offline", null)
+        val token = requireNotNull(original.operationId(world))
+        assertNull(timer)
+        val live = store()
+        assertTrue(live.isPending(token))
+        val batch = live.pendingJson()
+        val updates = mutableListOf<String>()
+        assertEquals(batch, live.markBatchSubmitted(batch) { updates += live.pendingJson() })
+        val timeout = requireNotNull(timer)
+        assertTrue(live.markSubmitted(token))
+        assertTrue(timer === timeout)
+        assertEquals(MoonEditFailure.Unconfirmed, store().view.value.single().editFailure)
+        timeout.run()
+        assertNull(timer)
+        assertFalse(live.markSubmitted(token))
+        assertEquals("[]", live.markBatchSubmitted(batch))
+        live.rejectEdit(token, MoonEditFailure.Busy)
+        live.receive(snapshot(listOf(moon), JSONObject().put(token, JSONObject.NULL)))
+        assertEquals(MoonEditFailure.Timeout, store().view.value.single().editFailure)
+        assertTrue(live.retry(world))
+        timeout.run()
+        assertNull(live.view.value.single().editFailure)
+        assertEquals(listOf("[]"), updates)
+    }
+
+    @Test
+    fun eachFailureIsDurableAndOnlyAnExplicitRetryCanReplaceIt() {
+        val live = store()
+        live.receive(snapshot(listOf(moon)))
+        live.remove(world)
+        for (reason in MoonEditFailure.entries) {
+            val token = requireNotNull(live.operationId(world))
+            assertTrue(live.markSubmitted(token))
+            live.rejectEdit(token, reason)
+            live.markInterruptedEdits(MoonEditFailure.Revoked)
+            live.applyDaemonSnapshot(emptyList(), emptyMap(), token)
+            val row = store().view.value.single()
+            assertTrue(row.removing)
+            assertEquals(moon.revision, row.revision)
+            assertEquals(reason, row.editFailure)
+            assertEquals(reason.code, row.error)
+            assertTrue(live.retry(world, token))
+        }
+    }
+
+    @Test
+    fun failedReadbackDoesNotInventRemovalOrExposeNativeDetails() {
+        val live = store()
+        live.receive(snapshot(listOf(moon)))
+        live.remove(world)
+        val failed = requireNotNull(live.operationId(world))
+        val failure = JSONObject().put("results", JSONObject().put(failed, "revoked"))
+        assertFalse(live.receive(failure.toString()))
+        assertEquals(MoonEditFailure.Revoked, live.view.value.single().editFailure)
+        assertTrue(live.retry(world))
+        val second = requireNotNull(live.operationId(world))
+        live.receive(snapshot(listOf(moon), JSONObject().put(second, "raw error: sensitive")))
+        assertFalse(data.values.any { "sensitive" in it })
+        assertEquals(MoonEditFailure.Unconfirmed, store().view.value.single().editFailure)
+        assertTrue(live.retry(world))
+        val last = requireNotNull(live.operationId(world))
+        val partial = JSONObject().put("results", JSONObject().put(last, JSONObject.NULL))
+            .put("entries", JSONArray().put(JSONObject()))
+        assertFalse(live.receive(partial.toString()))
+        assertEquals(moon.revision, live.view.value.single().revision)
+        assertEquals(MoonEditFailure.Unconfirmed, live.view.value.single().editFailure)
+        data["failures"] = JSONArray().put(JSONObject().put("token", last)).toString()
+        assertEquals(MoonEditFailure.Unconfirmed, store().view.value.single().editFailure)
+    }
 
     @Test
     fun removalNeedsBothItsOwnReceiptAndAbsenceAndCanResumeAfterRestart() {
