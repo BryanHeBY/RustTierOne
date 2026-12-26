@@ -150,7 +150,8 @@ internal object AppBackend {
     private fun localSummary(policy: PerAppPolicy) = PerAppRuntimeSummary(
         policy = policy,
         supported = true,
-        enforced = true,
+        // Stored settings alone cannot establish live enforcement on the current VPN.
+        enforced = false,
         liveAppliesImmediately = false,
     )
 
