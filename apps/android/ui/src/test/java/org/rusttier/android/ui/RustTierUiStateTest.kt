@@ -41,6 +41,7 @@ class RustTierUiStateTest {
             captureSequence = false,
             elapsedRealtimeMs = { 100L },
             wallClockMs = { 1_000L },
+            scheduleTimeout = { _, _ -> {} },
         )
         val target = SpeedSupportTarget("1122334455", "aabbccddee000001")
         controller.checkSupport(target)
@@ -52,6 +53,54 @@ class RustTierUiStateTest {
         controller.resetSupport()
         assertNull(controller.support.value[target])
         assertEquals(0, cancelTestCalls)
+    }
+
+    @Test
+    fun droppedSpeedReceiptsAndLateCallbacksCannotPinOrReplaceANewerRun() {
+        val peer = SpeedSupportTarget("1122334455", "aabbccddee000001")
+        var supportToken = ""
+        var timeout: Runnable? = null
+        var cancellations = 0
+        val controller = PeerSpeedSessionController(
+            onCheckSupport = { supportToken = JSONObject(it).getString("token"); true },
+            onCancelSupport = {},
+            onStartTest = { true },
+            onCancelTest = { cancellations++ },
+            elapsedRealtimeMs = { 100L },
+            wallClockMs = { 1_000L },
+            scheduleTimeout = { _, task -> timeout = task; { timeout = null } },
+        )
+        controller.checkSupport(peer)
+        requireNotNull(timeout).run()
+        assertEquals(SpeedSupport.Failed, controller.support.value[peer])
+        controller.checkSupport(peer)
+        controller.receiveSupport(JSONObject().put("token", supportToken).put("error", "unsupported"))
+        assertEquals(SpeedSupport.Unsupported, controller.support.value[peer])
+        assertFalse(controller.canAttempt(peer, moon = true))
+        controller.checkSupport(peer)
+        controller.receiveSupport(JSONObject().put("token", supportToken).put("supported", true))
+        controller.startTest("one", peer.peer, peer.network, 2, null)
+        val first = requireNotNull(controller.state.value)
+        val expired = requireNotNull(timeout)
+        expired.run()
+        assertEquals(1, cancellations)
+        assertEquals("timeout", controller.state.value?.error)
+        controller.startTest("two", peer.peer, peer.network, 2, null)
+        val second = requireNotNull(controller.state.value)
+        expired.run()
+        controller.receive(JSONObject().put("token", first.token).put("error", "busy").toString())
+        assertEquals(second, controller.state.value)
+        assertTrue(second.running)
+        assertEquals(1, cancellations)
+        controller.receive(JSONObject().put("token", second.token).put("downloadMbps", 123).toString())
+        val terminal = requireNotNull(controller.state.value)
+        assertNull(timeout)
+        assertFalse(terminal.running)
+        assertNull(terminal.measurement)
+        assertEquals("measurement-unconfirmed", terminal.error)
+        assertEquals("measurement-unconfirmed", JSONObject(terminal.diagnosticsJson()!!).getJSONObject("terminal").getString("outcome"))
+        controller.receive(JSONObject().put("token", second.token).put("error", "timeout").toString())
+        assertEquals(terminal, controller.state.value)
     }
 
     @Test

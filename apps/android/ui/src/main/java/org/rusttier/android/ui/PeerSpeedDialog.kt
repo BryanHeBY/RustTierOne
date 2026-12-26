@@ -83,6 +83,9 @@ internal fun SpeedSupportStatus(
 ) {
     val resource = when {
         target == null -> missingNetwork
+        support == SpeedSupport.Busy -> R.string.rusttier_peer_speed_busy
+        support == SpeedSupport.Failed -> R.string.rusttier_peer_speed_check_failed
+        support == SpeedSupport.Unsupported -> if (moon) R.string.rusttier_moon_speed_unsupported else R.string.rusttier_peer_speed_unsupported
         support == SpeedSupport.Unauthorized -> R.string.rusttier_peer_speed_no_authorization
         support == SpeedSupport.Checking -> R.string.rusttier_peer_speed_support_checking
         support?.supports(moon) == true -> R.string.rusttier_peer_speed_support_confirmed
@@ -123,7 +126,7 @@ fun SpeedTestDialog(
     sequenceFile: (String) -> File? = { null },
     dismiss: () -> Unit,
 ) {
-    val target = moon?.let { "${it.world}/$peerId/${it.endpoint.url}" } ?: peerId
+    val target = moon?.let { "${it.world}/${it.revision}/$peerId/${it.endpoint.url}" } ?: peerId
     val state = activeState?.takeIf { it.target == target }
     SpeedTestDialogContent(
         peerId = peerId,
@@ -143,9 +146,6 @@ fun SpeedTestDialog(
         sequenceFile = sequenceFile,
         dismiss = dismiss,
     )
-    DisposableEffect(target) {
-        onDispose { onClearTest(target) }
-    }
 }
 
 @Composable
@@ -269,7 +269,7 @@ fun SpeedTestDialogContent(
                         ),
                         color = colors.onSurfaceVariant,
                     )
-                    val failure = state?.error?.let { error ->
+                    val failure = if (anyRunning && !running) R.string.rusttier_peer_speed_busy else state?.error?.let { error ->
                         when (error) {
                             "unavailable" -> R.string.rusttier_peer_speed_unavailable
                             "unauthorized" -> R.string.rusttier_peer_speed_no_authorization

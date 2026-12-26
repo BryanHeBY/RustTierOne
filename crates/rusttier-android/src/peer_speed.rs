@@ -33,6 +33,7 @@ struct Request {
 #[serde(rename_all = "camelCase")]
 struct MoonRequest {
     world: String,
+    revision: Option<u64>,
     endpoint: String,
     observed_address: Option<String>,
 }
@@ -79,6 +80,9 @@ async fn measure_moon(
         .map_err(|_| PeerSpeedTestError::InvalidOptions)?;
     let trusted = node.moons().await?.into_iter().any(|moon| {
         moon.id == world
+            && request
+                .revision
+                .is_none_or(|revision| revision == moon.timestamp)
             && moon
                 .endpoint_candidates()
                 .contains(&(root, endpoint.clone()))
@@ -396,13 +400,20 @@ pub(super) async fn run(
                     result = &mut measure => break result,
                 }
             };
-            let encoded = match result {
+            let mut encoded = match result {
                 Ok((report, address)) => encode_measurement(&request.token, report, address),
                 Err(error) => encode_failure(&request.token, error, retained.borrow().as_ref()),
             };
+            // The TCP download has receiver confirmation but no sender counter.
+            if request
+                .moon
+                .as_ref()
+                .is_some_and(|moon| moon.endpoint.starts_with("tcp://"))
+            {
+                encoded.as_object_mut().unwrap().remove("downloadBytesSent");
+            }
             #[cfg(feature = "speed-diagnostics")]
             let encoded = {
-                let mut encoded = encoded;
                 if let Some(sequence) = sequence {
                     encoded["sequenceReady"] = json!(
                         tokio::task::spawn_blocking(move || sequence.finish())

@@ -1,6 +1,8 @@
 // Instantiable controller managing authenticated speed-test support probes and active measurements.
 package org.rusttier.android.ui
 
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import java.io.File
 import java.util.UUID
@@ -19,6 +21,11 @@ class PeerSpeedSessionController(
     private val cacheDirProvider: () -> File? = { null },
     private val elapsedRealtimeMs: () -> Long = SystemClock::elapsedRealtime,
     private val wallClockMs: () -> Long = System::currentTimeMillis,
+    private val scheduleTimeout: (Long, Runnable) -> () -> Unit = schedule@{ delay, task ->
+        val handler = Handler(Looper.getMainLooper())
+        handler.postDelayed(task, delay)
+        return@schedule { handler.removeCallbacks(task) }
+    },
 ) {
     private data class SupportProbe(val target: SpeedSupportTarget, val token: String)
 
@@ -29,6 +36,8 @@ class PeerSpeedSessionController(
     val state: StateFlow<PeerSpeedState?> = testState.asStateFlow()
 
     private var pendingSupport: SupportProbe? = null
+    private var supportTimer: (() -> Unit)? = null
+    private var testTimer: (() -> Unit)? = null
 
     fun supports(target: SpeedSupportTarget, moon: Boolean): Boolean =
         supportState.value[target]?.supports(moon) == true
@@ -38,7 +47,7 @@ class PeerSpeedSessionController(
 
     fun checkSupport(target: SpeedSupportTarget, repeat: Boolean = false) {
         if (pendingSupport?.target == target || (!repeat && supports(target, moon = false))) return
-        pendingSupport?.let { supportState.value = supportState.value - it.target }
+        pendingSupport?.let { cancelSupport(it.target) }
         val probe = SupportProbe(target, UUID.randomUUID().toString())
         pendingSupport = probe
         supportState.value = supportState.value + (target to SpeedSupport.Checking)
@@ -46,13 +55,21 @@ class PeerSpeedSessionController(
             .put("peer", target.peer)
             .put("network", target.network)
             .put("token", probe.token)
-        if (!onCheckSupport(request.toString())) {
-            completeSupport(probe, SpeedSupport.Unconfirmed)
+        supportTimer = scheduleTimeout(15_000, Runnable {
+            if (pendingSupport == probe) {
+                completeSupport(probe, SpeedSupport.Failed)
+                onCancelSupport()
+            }
+        })
+        if (!runCatching { onCheckSupport(request.toString()) }.getOrDefault(false)) {
+            completeSupport(probe, SpeedSupport.Failed)
         }
     }
 
     fun cancelSupport(target: SpeedSupportTarget) {
         if (pendingSupport?.target != target) return
+        supportTimer?.invoke()
+        supportTimer = null
         pendingSupport = null
         supportState.value = supportState.value - target
         onCancelSupport()
@@ -82,6 +99,7 @@ class PeerSpeedSessionController(
                 "moon",
                 JSONObject()
                     .put("world", it.world)
+                    .put("revision", it.revision)
                     .put("root", it.endpoint.root)
                     .put("endpoint", it.endpoint.url)
                     .put("observedAddress", it.observedAddress),
@@ -102,12 +120,16 @@ class PeerSpeedSessionController(
                 }
             }
         }
-        if (!onStartTest(request.toString())) {
-            testState.update { current ->
-                if (current?.token == next.token && current.running) {
-                    current.finish(JSONObject().put("error", "service"), wallClockMs(), elapsedRealtimeMs())
-                } else current
+        // Allow setup, both measurement windows and final receiver acknowledgement.
+        testTimer = scheduleTimeout(45_000L + seconds.coerceIn(1, 10) * 2_000L, Runnable {
+            val current = testState.value
+            if (current?.token == next.token && current.running) {
+                receive(JSONObject().put("token", next.token).put("error", "timeout").toString())
+                onCancelTest()
             }
+        })
+        if (!runCatching { onStartTest(request.toString()) }.getOrDefault(false)) {
+            receive(JSONObject().put("token", next.token).put("error", "service").toString())
         }
     }
 
@@ -115,14 +137,23 @@ class PeerSpeedSessionController(
         val current = testState.value?.takeIf { it.target == target && it.running } ?: return
         // Freeze the cancelled session before native callbacks can arrive.
         val cancelled = current.finish(JSONObject().put("error", "cancelled"), wallClockMs(), elapsedRealtimeMs())
-        if (testState.compareAndSet(current, cancelled)) onCancelTest()
+        if (testState.compareAndSet(current, cancelled)) {
+            stopTimer()
+            onCancelTest()
+        }
     }
 
     fun clearTest(target: String? = null) {
         val current = testState.value ?: return
         if (target != null && current.target != target) return
+        stopTimer()
         testState.value = null
         if (current.running) onCancelTest()
+    }
+
+    private fun stopTimer() {
+        testTimer?.invoke()
+        testTimer = null
     }
 
     fun sequenceFile(token: String): File? {
@@ -139,6 +170,7 @@ class PeerSpeedSessionController(
         val token = value.optString("token")
         val kind = value.optString("kind")
         val observedAt = elapsedRealtimeMs()
+        if (kind != "progress" && kind != "diagnostic" && testState.value?.token == token) stopTimer()
         testState.update { observed ->
             val current = observed?.takeIf { it.running && it.token == token } ?: return@update observed
             when (kind) {
@@ -155,6 +187,9 @@ class PeerSpeedSessionController(
         val probe = pendingSupport?.takeIf { it.token == value.optString("token") } ?: return
         val result = when {
             value.optString("error") == "unauthorized" -> SpeedSupport.Unauthorized
+            value.optString("error") == "unsupported" -> SpeedSupport.Unsupported
+            value.optString("error") == "busy" -> SpeedSupport.Busy
+            value.optString("error") == "service" -> SpeedSupport.Failed
             !value.optBoolean("supported") -> SpeedSupport.Unconfirmed
             value.optBoolean("moonEndpoint") -> SpeedSupport.Moon
             else -> SpeedSupport.Peer
@@ -163,7 +198,7 @@ class PeerSpeedSessionController(
     }
 
     fun resetSupport() {
-        pendingSupport = null
+        pendingSupport?.let { cancelSupport(it.target) }
         supportState.value = emptyMap()
     }
 
@@ -173,6 +208,9 @@ class PeerSpeedSessionController(
     }
 
     private fun completeSupport(probe: SupportProbe, support: SpeedSupport) {
+        if (pendingSupport != probe) return
+        supportTimer?.invoke()
+        supportTimer = null
         pendingSupport = null
         supportState.value = supportState.value + (probe.target to support)
     }

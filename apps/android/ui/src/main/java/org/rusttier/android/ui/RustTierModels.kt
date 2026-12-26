@@ -276,6 +276,9 @@ enum class SpeedSupport {
     Checking,
     Unconfirmed,
     Unauthorized,
+    Busy,
+    Unsupported,
+    Failed,
     Peer,
     Moon;
 
@@ -306,6 +309,7 @@ data class MoonSpeedPath(
     val world: String,
     val endpoint: MoonEndpointRow,
     val observedAddress: String?,
+    val revision: Long? = null,
 )
 
 enum class SpeedPhase { Latency, Upload, Download }
@@ -382,8 +386,15 @@ data class PeerSpeedState(
 }
 
 fun PeerSpeedState.finish(value: JSONObject, testedAt: Long, finishedAtElapsedMs: Long = 0L): PeerSpeedState {
-    val error = value.optString("error").ifBlank { null }
     fun nonnegative(name: String): Double? = value.optDouble(name).takeIf { it.isFinite() && it >= 0 }
+    val error = value.optString("error").ifBlank {
+        // A truncated or unknown terminal callback is never a successful report.
+        if (nonnegative("uploadMbps") == null || nonnegative("downloadMbps") == null ||
+            nonnegative("uploadDurationMs")?.takeIf { it > 0 } == null ||
+            nonnegative("downloadDurationMs")?.takeIf { it > 0 } == null ||
+            nonnegative("latencyMs") == null
+        ) "measurement-unconfirmed" else null
+    }
     val measurement = if (error == null) SpeedMeasurement(
         uploadMbps = value.getDouble("uploadMbps"),
         downloadMbps = value.getDouble("downloadMbps"),
@@ -415,7 +426,10 @@ fun PeerSpeedState.finish(value: JSONObject, testedAt: Long, finishedAtElapsedMs
         measurement = measurement,
         error = error,
         confirmedPartial = confirmed,
-        diagnostics = diagnostics?.finish(value, finishedAtElapsedMs),
+        diagnostics = diagnostics?.finish(
+            if (error != null && value.optString("error").isBlank()) JSONObject().put("error", error) else value,
+            finishedAtElapsedMs,
+        ),
         sequenceReady = value.optBoolean("sequenceReady"),
     )
 }

@@ -351,7 +351,7 @@ fun MoonDetail(
                 peerId = selected.root,
                 peerName = null,
                 networks = networksFor(selected),
-                moon = MoonSpeedPath(moon.id, selected, verifiedAddress),
+                moon = MoonSpeedPath(moon.id, selected, verifiedAddress, moon.revision),
                 activeState = speedTestState,
                 supportMap = speedSupport,
                 onCheckSupport = onCheckSpeedSupport,
