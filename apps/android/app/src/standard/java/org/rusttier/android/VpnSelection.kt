@@ -38,6 +38,7 @@ internal fun dispatchVpnSelection(
         selectionGeneration = generation,
         profiles = profiles,
         peersObserved = previous.peersObserved,
+        peerObservation = previous.peerObservation,
         peers = previous.peers,
         addresses = profiles.values.flatMap { it.addresses },
     )

@@ -12,7 +12,7 @@ use std::sync::{LazyLock, Mutex};
 use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
 use jni::sys::{jboolean, jlong, jstring};
 use jni::{JNIEnv, JavaVM};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use super::session::{self, Signals};
 
@@ -20,7 +20,7 @@ struct Controls {
     active: watch::Sender<bool>,
     network: watch::Sender<()>,
     peers: watch::Sender<bool>,
-    peer_ip_request: watch::Sender<Option<(u64, u64)>>,
+    peer_ip_request: Option<mpsc::Sender<(u64, u64)>>,
     moon_edits: watch::Sender<String>,
     moon_preferences: watch::Sender<String>,
     moon_probe: watch::Sender<String>,
@@ -256,7 +256,7 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_create(
             active: watch::Sender::new(true),
             network: watch::Sender::new(()),
             peers: watch::Sender::new(false),
-            peer_ip_request: watch::Sender::new(None),
+            peer_ip_request: None,
             moon_edits: watch::Sender::new("[]".to_owned()),
             moon_preferences: watch::Sender::new("[]".to_owned()),
             moon_probe: watch::Sender::new(String::new()),
@@ -422,12 +422,17 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_requestPeerIps(
     id: jlong,
     peer: jlong,
     network: jlong,
-) {
-    if let Some(controls) = SESSIONS.lock().unwrap().get(&id) {
-        controls
-            .peer_ip_request
-            .send_replace(Some((peer as u64, network as u64)));
-    }
+) -> jboolean {
+    // One request per user action. A watch slot would silently replace an
+    // earlier accepted network query when several buttons are tapped.
+    SESSIONS
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|controls| *controls.active.borrow())
+        .and_then(|controls| controls.peer_ip_request.as_ref())
+        .is_some_and(|tx| tx.try_send((peer as u64, network as u64)).is_ok())
+        .into()
 }
 
 #[unsafe(no_mangle)]
@@ -466,6 +471,8 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_run(
             return std::ptr::null_mut();
         };
         controls.started = true;
+        let (tx, peer_ip_request) = mpsc::channel(16);
+        controls.peer_ip_request = Some(tx);
         Signals {
             active: controls.active.subscribe(),
             network_changes: controls.network.subscribe(),
@@ -476,7 +483,7 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_run(
             peer_speed: controls.peer_speed.subscribe(),
             peer_speed_support: controls.peer_speed_support.subscribe(),
             peer_speed_responder: controls.peer_speed_responder.subscribe(),
-            peer_ip_request: controls.peer_ip_request.subscribe(),
+            peer_ip_request,
             names: controls.names.subscribe(),
             profiles: controls.profiles.subscribe(),
         }

@@ -287,7 +287,7 @@ pub(super) struct Signals {
     pub(super) peer_speed: watch::Receiver<String>,
     pub(super) peer_speed_support: watch::Receiver<String>,
     pub(super) peer_speed_responder: watch::Receiver<bool>,
-    pub(super) peer_ip_request: watch::Receiver<Option<(u64, u64)>>,
+    pub(super) peer_ip_request: mpsc::Receiver<(u64, u64)>,
     pub(super) names: watch::Receiver<String>,
     pub(super) profiles: watch::Receiver<String>,
 }
@@ -360,14 +360,8 @@ pub(super) async fn run(host: Host, home: &Path, signals: Signals) -> Result<(),
         };
         let moon_observation = peers.clone();
         let request_peer_ips = async {
-            loop {
-                let request = *peer_ip_request.borrow_and_update();
-                if let Some((peer, network)) = request {
-                    let _ = node.request_peer_network_credentials(peer, network).await;
-                }
-                if peer_ip_request.changed().await.is_err() {
-                    break;
-                }
+            while let Some((peer, network)) = peer_ip_request.recv().await {
+                let _ = node.request_peer_network_credentials(peer, network).await;
             }
         };
         let update_responder = async {
@@ -615,7 +609,9 @@ async fn maintain_status<Read, Publish>(
             let mut status = read(ctx, refresh).await?;
             status["selectionGeneration"] = json!(generation);
             status["tunTxQueueDrops"] = json!(tx_dropped);
-            if status != previous {
+            // A successful unchanged sample is still a heartbeat. The Android
+            // UI ages it out if observation or its publisher subsequently stops.
+            if status != previous || status["peersObserved"] == true {
                 publish(status.to_string()).await?;
                 previous = status;
             }
@@ -942,11 +938,32 @@ async fn session_view(
             network_view(id, config, plan, error)
         })
         .collect();
-    let peers = if include_peers {
-        node.peers().await?
+    // Keep authorization and TUN changes visible even when the peer query
+    // fails. An unobserved or failed snapshot cannot confirm an empty list.
+    let (observed, failed, peers) = if include_peers {
+        match session_peers(node, refresh_addresses).await {
+            Ok(peers) => (true, false, peers),
+            Err(_) => (false, true, Vec::new()),
+        }
     } else {
-        Vec::new()
+        (false, false, Vec::new())
     };
+    Ok(json!({
+        "nodeId": node.id().to_string(),
+        "online": node.is_online().await?,
+        "hasInterface": installed.is_some(),
+        "profiles": profiles,
+        "peersObserved": observed,
+        "peersFailed": failed,
+        "peers": peers,
+    }))
+}
+
+async fn session_peers(
+    node: &NodeHandle,
+    refresh_addresses: bool,
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    let peers = node.peers().await?;
     let names = if peers.is_empty() {
         Default::default()
     } else {
@@ -992,14 +1009,7 @@ async fn session_view(
             })
         })
         .collect();
-    Ok(json!({
-        "nodeId": node.id().to_string(),
-        "online": node.is_online().await?,
-        "hasInterface": installed.is_some(),
-        "profiles": profiles,
-        "peersObserved": include_peers,
-        "peers": peers,
-    }))
+    Ok(peers)
 }
 
 #[cfg(test)]
@@ -1041,6 +1051,45 @@ mod tests {
         queue.clear();
         assert_eq!(queue.total, 0);
         assert!(queue.queues.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unchanged_observed_peer_snapshots_still_publish_a_heartbeat() {
+        let (tx, rx) = watch::channel(StatusContext {
+            selection_generation: 1,
+            tx_dropped: Arc::default(),
+            configs: BTreeMap::new(),
+            installed: None,
+            conflicts: BTreeSet::new(),
+            interface_error: None,
+            include_peers: true,
+            refresh_generation: 1,
+        });
+        let mut sender = Some(tx);
+        let mut refreshes = Vec::new();
+        let mut writes = 0;
+        let task = maintain_status(
+            rx,
+            |_, refresh| {
+                refreshes.push(refresh);
+                std::future::ready(Ok(json!({"peersObserved": true, "peers": []})))
+            },
+            |_| {
+                writes += 1;
+                if writes == 1 {
+                    // Re-read the same snapshot without issuing another IP request.
+                    sender.as_ref().unwrap().send_modify(|_| {});
+                } else {
+                    drop(sender.take());
+                }
+                std::future::ready(Ok(()))
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap();
+        assert_eq!(refreshes, [true, false]);
+        assert_eq!(writes, 2);
     }
 
     #[tokio::test]

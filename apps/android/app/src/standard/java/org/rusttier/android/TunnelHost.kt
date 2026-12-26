@@ -15,6 +15,8 @@ import org.rusttier.android.perapp.VpnBuilderPolicyHelper
 import org.rusttier.android.ui.ConnectionState
 import org.rusttier.android.ui.Peer
 import org.rusttier.android.ui.PeerIp
+import org.rusttier.android.ui.PeerObservation
+import org.rusttier.android.ui.PeerObservationStatus
 
 @Keep
 internal class TunnelHost(
@@ -153,7 +155,7 @@ internal class TunnelHost(
                 online = online,
                 selectionGeneration = status.optLong("selectionGeneration"),
                 addresses = profiles.values.flatMap { it.addresses },
-                peersObserved = status.optBoolean("peersObserved"),
+                peersObserved = status.optBoolean("peersObserved") && !status.optBoolean("peersFailed"),
                 peers = status.getJSONArray("peers").let { peers ->
                     List(peers.length()) { index ->
                         val peer = peers.getJSONObject(index)
@@ -175,7 +177,13 @@ internal class TunnelHost(
                 },
                 selectedProfiles = profiles.keys,
                 profiles = profiles,
-            ),
+            ).let { state ->
+                state.copy(peerObservation = when {
+                    status.optBoolean("peersFailed") -> PeerObservation(PeerObservationStatus.Failed)
+                    state.peersObserved -> PeerObservation.success(state.peers)
+                    else -> PeerObservation(PeerObservationStatus.Loading)
+                })
+            },
         )
     }
 

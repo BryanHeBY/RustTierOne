@@ -243,6 +243,9 @@ internal object AppBackend {
             RustTierVpnService.requestPeerIps(peer, network)
         }
 
+        override suspend fun submitPeerIpRequest(peer: String, network: String): Boolean =
+            RustTierVpnService.requestPeerIps(peer, network)
+
         override fun savePeerName(peer: String?, name: String?) {
             peerNameStore.save(peer, name)
         }

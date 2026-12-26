@@ -449,11 +449,11 @@ class RustTierVpnService : VpnService() {
             return true
         }
 
-        internal fun requestPeerIps(peer: String, network: String) {
-            val session = peerSession ?: return
-            val peerId = peer.toULongOrNull(16) ?: return
-            val networkId = network.toULongOrNull(16) ?: return
-            NativeVpn.requestPeerIps(session, peerId.toLong(), networkId.toLong())
+        internal fun requestPeerIps(peer: String, network: String): Boolean {
+            val session = peerSession ?: return false
+            val peerId = peer.toULongOrNull(16) ?: return false
+            val networkId = network.toULongOrNull(16) ?: return false
+            return NativeVpn.requestPeerIps(session, peerId.toLong(), networkId.toLong())
         }
 
         internal fun updateMoons(edits: String) {

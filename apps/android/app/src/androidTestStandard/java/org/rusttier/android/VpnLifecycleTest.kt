@@ -42,6 +42,7 @@ import org.rusttier.android.ui.MoonEntry
 import org.rusttier.android.ui.MoonRoot
 import org.rusttier.android.ui.Peer
 import org.rusttier.android.ui.PeerIp
+import org.rusttier.android.ui.PeerObservationStatus
 import org.rusttier.android.ui.Profile
 import org.rusttier.android.ui.R as UiR
 import org.rusttier.android.ui.SpeedSupport
@@ -52,6 +53,26 @@ import org.rusttier.android.ui.underlayRank
 
 @RunWith(AndroidJUnit4::class)
 class VpnLifecycleTest {
+    @Test
+    fun onlySuccessfulNativeReadsReportAnEmptyPeerList() {
+        var snapshot: ConnectionState? = null
+        val host = TunnelHost(RustTierVpnService(), { snapshot = it }, {}, {}, {})
+        fun publish(observed: Boolean, failed: Boolean) {
+            host.publishStatus("""
+                {"nodeId":"ffeeddccbb","online":true,"profiles":[],"peers":[],
+                 "peersObserved":$observed,"peersFailed":$failed}
+            """.trimIndent())
+        }
+        publish(false, false)
+        assertEquals(PeerObservationStatus.Loading, snapshot?.peerObservation?.status)
+        publish(false, true)
+        assertEquals(PeerObservationStatus.Failed, snapshot?.peerObservation?.status)
+        assertNull(snapshot?.peerObservation?.updatedAtMillis)
+        publish(true, false)
+        assertEquals(PeerObservationStatus.Empty, snapshot?.peerObservation?.status)
+        assertNotNull(snapshot?.peerObservation?.updatedAtMillis)
+    }
+
     @Test
     fun nativeSnapshotPreservesAllPeerNetworkAddresses() {
         var snapshot: ConnectionState? = null
