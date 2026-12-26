@@ -963,6 +963,8 @@ bool Network::sendServiceReply(void* tPtr, const OwnedIpPermit& permit, const ui
 			return false;
 		}
 		authorization = frameAuthorization();
+		// Scope copies emitted by TEE and REDIRECT to the same lease as the reply.
+		authorization.immediateOnly = true;
 	}
 	const MAC destMac(peer->address(), _id);
 	uint8_t qosBucket = 255;
@@ -974,8 +976,7 @@ bool Network::sendServiceReply(void* tPtr, const OwnedIpPermit& permit, const ui
 	outp.append(_id);
 	outp.append(static_cast<uint16_t>(ZT_ETHERTYPE_IPV4));
 	outp.append(data, length);
-	RR->sw->aqm_enqueue(tPtr, RR->node->network(_id), outp, true, qosBucket, _id, Switch::flowIdForFrame(ZT_ETHERTYPE_IPV4, data, length), authorization);
-	return true;
+	return RR->sw->send(tPtr, outp, true, _id, Switch::flowIdForFrame(ZT_ETHERTYPE_IPV4, data, length), authorization);
 }
 
 bool Network::filterOutgoingPacket(

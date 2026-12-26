@@ -653,7 +653,7 @@ void Switch::aqm_enqueue(void* tPtr, const SharedPtr<Network>& network, Packet& 
 	if (! authorization.valid()) {
 		return;
 	}
-	if (! network->qosEnabled()) {
+	if (authorization.immediateOnly || ! network->qosEnabled()) {
 		send(tPtr, packet, encrypt, nwid, flowId, authorization);
 		return;
 	}
@@ -939,17 +939,20 @@ void Switch::removeNetworkQoSControlBlock(uint64_t nwid)
 	}
 }
 
-void Switch::send(void* tPtr, Packet& packet, bool encrypt, uint64_t nwid, int32_t flowId, const FrameAuthorization& authorization)
+bool Switch::send(void* tPtr, Packet& packet, bool encrypt, uint64_t nwid, int32_t flowId, const FrameAuthorization& authorization)
 {
 	if ((packet.verb() == Packet::VERB_FRAME || packet.verb() == Packet::VERB_EXT_FRAME || packet.verb() == Packet::VERB_MULTICAST_FRAME) && ! authorization.valid()) {
-		return;
+		return false;
 	}
 	const Address dest(packet.destination());
 	if (dest == RR->identity.address()) {
-		return;
+		return false;
 	}
 	_recordOutgoingPacketMetrics(packet);
 	if (! _trySend(tPtr, packet, encrypt, nwid, flowId, authorization)) {
+		if (authorization.immediateOnly) {
+			return false;
+		}
 		{
 			Mutex::Lock _l(_txQueue_m);
 			if (_txQueue.size() >= ZT_TX_QUEUE_SIZE) {
@@ -961,6 +964,7 @@ void Switch::send(void* tPtr, Packet& packet, bool encrypt, uint64_t nwid, int32
 			requestWhois(tPtr, RR->node->now(), dest);
 		}
 	}
+	return true;
 }
 
 void Switch::requestWhois(void* tPtr, const int64_t now, const Address& addr)
@@ -1271,7 +1275,7 @@ void Switch::_sendViaPaths(
 		const unsigned int size = std::min(packet.size() - offset, fragmentPayload);
 		const Packet::Fragment fragment(packet, offset, size, fno, totalFragments);
 		for (unsigned int i = 0; i < count; ++i) {
-			if (sentHead[i]) {
+			if (sentHead[i] && (! authorization.current || authorization.valid())) {
 				paths[i]->send(RR, tPtr, fragment.data(), fragment.size(), now);
 			}
 		}

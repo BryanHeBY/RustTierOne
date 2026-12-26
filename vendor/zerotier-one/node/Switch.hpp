@@ -175,7 +175,8 @@ class Switch {
 	 *
 	 * The packet must be fully composed with source and destination but not
 	 * yet encrypted. If the destination peer is known the packet
-	 * is sent immediately. Otherwise it is queued and a WHOIS is dispatched.
+	 * is sent immediately. Otherwise it is queued and a WHOIS is dispatched,
+	 * unless its authorization is scoped to this call.
 	 *
 	 * The packet may be compressed. Compression isn't done here.
 	 *
@@ -187,7 +188,7 @@ class Switch {
 	 * @param encrypt Encrypt packet payload? (always true except for HELLO)
 	 * @param nwid Network ID to which this packet is related or 0 if none
 	 */
-	void send(void* tPtr, Packet& packet, bool encrypt, uint64_t nwid, int32_t flowId, const FrameAuthorization& authorization = {});
+	bool send(void* tPtr, Packet& packet, bool encrypt, uint64_t nwid, int32_t flowId, const FrameAuthorization& authorization = {});
 
 	/**
 	 * Request WHOIS on a given address

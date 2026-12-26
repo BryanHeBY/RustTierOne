@@ -6,6 +6,7 @@
 #include "node/Switch.hpp"
 #include "node/Topology.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -34,6 +35,7 @@ struct Host {
 	bool holdFrame = false;
 	bool frameEntered = false;
 	bool captureWire = false;
+	void *receipt = nullptr;
 	int wireResult = 0;
 	std::vector<std::vector<unsigned char>> wire;
 	std::mutex portMutex;
@@ -482,6 +484,77 @@ void controllerCredentialUpdatesInvalidateOlderFrameDecisions()
 		assert(network->addCredential(nullptr, oldTag) == Membership::ADD_REJECTED);
 		assert(network->addCredential(nullptr, controller.address(), tag) == Membership::ADD_ACCEPTED_REDUNDANT);
 		assert(refreshed.valid());
+	}
+	ZT_Node_delete(raw);
+}
+
+void serviceRepliesNeverOutliveTheHostCallback()
+{
+	using namespace ZeroTier;
+	Host host;
+	ZT_Node *raw = nullptr;
+	assert(host.start(&raw) == ZT_RESULT_OK);
+	auto *node = reinterpret_cast<Node *>(raw);
+	const auto &local = node->RR->identity;
+	const uint64_t id = (local.address().toInt() << 24) | 1;
+	assert(node->join(id, nullptr, nullptr) == ZT_RESULT_OK);
+	{
+		auto *topology = node->RR->topology;
+		Identity remote;
+		remote.generate();
+		auto peer = topology->addPeer(nullptr, SharedPtr<Peer>(new Peer(node->RR, local, remote)));
+		const auto network = node->network(id);
+		NetworkConfig config;
+		config.networkId = id;
+		config.issuedTo = local.address();
+		config.type = ZT_NETWORK_TYPE_PRIVATE;
+		config.mtu = 1500;
+		config.ruleCount = 1;
+		config.rules[0].t = ZT_NETWORK_RULE_ACTION_ACCEPT;
+		config.staticIpCount = 1;
+		config.staticIps[0] = InetAddress("10.1.2.1/24");
+		config.timestamp = node->now();
+		config.credentialTimeMaxDelta = ZT_NETWORKCONFIG_DEFAULT_CREDENTIAL_TIME_DFL_MAX_DELTA;
+		config.com = CertificateOfMembership(config.timestamp, config.credentialTimeMaxDelta, id, local);
+		assert(config.com.sign(local));
+		assert(network->setConfiguration(nullptr, config, false) == 2);
+		CertificateOfMembership membership(config.timestamp, config.credentialTimeMaxDelta, id, remote);
+		CertificateOfOwnership address(id, config.timestamp, remote.address(), 1);
+		address.addThing(InetAddress("10.1.2.2/24"));
+		assert(membership.sign(local) && address.sign(local));
+		assert(network->addCredential(nullptr, membership) == Membership::ADD_ACCEPTED_NEW);
+		assert(network->addCredential(nullptr, address) == Membership::ADD_ACCEPTED_NEW);
+		ZT_RustTier_setOwnedIpIngress(raw, [](void *user, const void *permit, const ZT_RustTier_OwnedIpMetadata *,
+											  const uint8_t *, unsigned int) {
+			static_cast<Host *>(user)->receipt = ZT_RustTier_retainOwnedIpIngress(permit);
+			return 1;
+		});
+		uint8_t ip[20] = {0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 1, 2, 2, 10, 1, 2, 1};
+		const auto authorization = network->frameAuthorization();
+		assert(network->tryDeliverOwnedIp(nullptr, peer, authorization, MAC(remote.address(), id), network->mac(),
+										  ZT_ETHERTYPE_IPV4, 0, ip, sizeof(ip)));
+		assert(host.receipt);
+		std::swap(ip[15], ip[19]);
+		// An ordinary frame may wait for a path. The host cannot attach its
+		// service lease when the native switch retries on a later turn.
+		assert(!ZT_RustTier_sendServiceReply(raw, host.receipt, ip, sizeof(ip)));
+		Packet ordinary(remote.address(), local.address(), Packet::VERB_FRAME);
+		ordinary.append(id);
+		ordinary.append(static_cast<uint16_t>(ZT_ETHERTYPE_IPV4));
+		ordinary.append(ip, sizeof(ip));
+		assert(node->RR->sw->send(nullptr, ordinary, true, id, ZT_QOS_NO_FLOW, authorization));
+		const auto path = topology->getPath(1, InetAddress("192.0.2.9/9993"));
+		peer->received(nullptr, path, 0, 42, 0, Packet::VERB_OK, 7, Packet::VERB_HELLO, false, 0, ZT_QOS_NO_FLOW);
+		host.captureWire = true;
+		node->RR->sw->doAnythingWaitingForPeer(nullptr, peer);
+		const auto countFrames = [&] {
+			return std::count_if(host.wire.begin(), host.wire.end(),
+								 [&](const auto &bytes) { return bytes.size() == ordinary.size(); });
+		};
+		assert(countFrames() == 1);
+		assert(ZT_RustTier_sendServiceReply(raw, host.receipt, ip, sizeof(ip)));
+		assert(countFrames() == 2);
+		ZT_RustTier_dropOwnedIpIngress(host.receipt);
 	}
 	ZT_Node_delete(raw);
 }
@@ -1035,6 +1108,7 @@ int main()
 	retriesPortErrorWithoutResavingConfiguration();
 	leaveWaitsForAFrameAtTheAdvertisedMtu();
 	controllerCredentialUpdatesInvalidateOlderFrameDecisions();
+	serviceRepliesNeverOutliveTheHostCallback();
 	directHelloStaysWithinTheMtuAndRotatesMoonAnnouncements();
 	helloPagingCoversEachPathAndUsesTheBondBudget();
 	ipv4FragmentsShareAFlowWithoutReadingTransportPorts();

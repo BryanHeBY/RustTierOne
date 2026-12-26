@@ -16,6 +16,9 @@ namespace ZeroTier {
 struct FrameAuthorization {
 	std::shared_ptr<std::atomic<uint64_t>> current;
 	uint64_t epoch = 0;
+	// A hosted reply also needs a host lease supplied only during its
+	// synchronous wire callbacks. The native retry queue cannot retain it.
+	bool immediateOnly = false;
 
 	bool valid() const
 	{
