@@ -3,6 +3,8 @@ package org.rusttier.android.ui
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
 import org.junit.Test
 import org.rusttier.android.perapp.PerAppPickerState
@@ -28,6 +30,15 @@ class PerAppDraftTest {
         assertThrows(IllegalStateException::class.java) { runBlocking { savePerAppDraft(host, draft, "mismatch") } }
         host.summaryFlow.value = PerAppRuntimeSummary(draft.toPolicy())
         assertEquals(host.summaryFlow.value, runBlocking { savePerAppDraft(host, draft, "mismatch") })
+    }
+
+    @Test
+    fun unsupportedOrFailedReadsNeverAdvertiseAllApps() {
+        val ready = PerAppPickerNotice()
+        assertTrue(ready.showSelectionHint)
+        assertFalse(ready.copy(lastError = "Failed to apply policy").showSelectionHint)
+        assertFalse(ready.copy(loadFailed = true).showSelectionHint)
+        assertFalse(ready.copy(supported = false).showSelectionHint)
     }
 
     @Test

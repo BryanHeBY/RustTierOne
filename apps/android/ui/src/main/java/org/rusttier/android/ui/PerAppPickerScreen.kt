@@ -92,7 +92,9 @@ data class PerAppPickerNotice(
     val lastError: String? = null,
     val loadFailed: Boolean = false,
     val blockSave: Boolean = false,
-)
+) {
+    internal val showSelectionHint get() = supported && !loadFailed && lastError == null
+}
 
 @Composable
 fun perAppPolicySummary(
@@ -101,8 +103,10 @@ fun perAppPolicySummary(
 ): String {
     if (!supported) return stringResource(R.string.rusttier_perapp_unsupported)
     return when {
-        policy.mode == PerAppMode.All || policy.packages.isEmpty() ->
+        policy.mode == PerAppMode.All && policy.packages.isEmpty() ->
             stringResource(R.string.rusttier_perapp_summary_all)
+        policy.mode == PerAppMode.All || policy.packages.isEmpty() ->
+            stringResource(R.string.rusttier_perapp_unavailable)
         policy.mode == PerAppMode.Allow ->
             pluralStringResource(
                 R.plurals.rusttier_perapp_summary_proxy,
@@ -613,7 +617,9 @@ fun PerAppPickerScreen(
                     }
                 }
 
-                val hint = if (state.selected.isEmpty()) {
+                val hint = if (!notice.showSelectionHint) {
+                    null
+                } else if (state.selected.isEmpty()) {
                     stringResource(R.string.rusttier_perapp_disabled_hint)
                 } else {
                     val applyHint = notice.customApplyHint ?: when {
@@ -636,7 +642,7 @@ fun PerAppPickerScreen(
                         applyHint,
                     )
                 }
-                Text(
+                if (hint != null) Text(
                     text = hint,
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
