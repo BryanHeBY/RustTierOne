@@ -95,11 +95,20 @@ impl Default for SharedState {
 }
 
 impl SharedState {
+    fn invalidate_packets(&mut self) {
+        // A packet may still be waiting in the frame or IP channel when
+        // ack_watch wakes a reader with the replacement installation's gate.
+        for sender in self.senders.values() {
+            sender.invalidate_queued_packets();
+        }
+        self.rx_queue.clear();
+    }
+
     pub(super) fn retire_active(&mut self) -> Option<Arc<OwnedIpInbox>> {
         if let Some(mut old) = self.active.take() {
             old.retire();
         }
-        self.rx_queue.clear();
+        self.invalidate_packets();
         let inbox = self.inbox.clone();
         if let Some(ref inbox) = inbox {
             inbox.advance();
@@ -204,12 +213,14 @@ impl SharedState {
             if !active.acknowledged || !active.gate.is_active() {
                 active.gate.retire();
                 active.gate = HostedOwnedIpGate::new();
+                active.acknowledged = true;
+                // Exclude packets admitted while no host was installed.
+                self.invalidate_packets();
             }
-            active.acknowledged = true;
             (true, None)
         } else {
             active.retire();
-            self.rx_queue.clear();
+            self.invalidate_packets();
             (false, self.inbox.clone())
         }
     }
@@ -235,17 +246,20 @@ impl SharedState {
         {
             return false;
         }
-        if active.transport_local.is_some_and(|old| old != local) {
+        if active
+            .transport_local
+            .replace(local)
+            .is_some_and(|old| old != local)
+        {
             // Route and selection can stay unchanged across a host TUN rebind.
             // Revoke every writer that captured the old address before publishing the new one.
             active.gate.retire();
             active.gate = HostedOwnedIpGate::new();
-            self.rx_queue.clear();
+            self.invalidate_packets();
             if let Some(inbox) = &self.inbox {
                 inbox.advance();
             }
         }
-        active.transport_local = Some(local);
         true
     }
 
@@ -699,9 +713,9 @@ impl HostedSessionHandle {
                 return;
             };
             state.stopped = true;
+            state.retire_active();
             state.senders.clear();
             state.node = None;
-            state.retire_active();
             state.bump_management_epoch()
         };
         self.publish_retired(retired);

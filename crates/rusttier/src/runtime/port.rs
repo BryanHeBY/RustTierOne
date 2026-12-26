@@ -261,11 +261,19 @@ impl PacketDelivery {
 
     pub(crate) async fn invalidated(&self, ip_length: Option<usize>) {
         let mut configuration = self.configuration.clone();
-        tokio::select! {
-            () = self.token.retired.notified() => {},
-            () = async {
-                while self.is_valid(ip_length) && configuration.changed().await.is_ok() {}
-            } => {},
+        loop {
+            // Subscribe before checking the generation. A host may replace a
+            // device without changing any controller configuration.
+            let retired = self.token.retired.notified();
+            let rebound = self.token.rebound.notified();
+            if !self.is_valid(ip_length) {
+                return;
+            }
+            tokio::select! {
+                () = retired => return,
+                () = rebound => {},
+                result = configuration.changed() => if result.is_err() { return; },
+            }
         }
     }
 }
@@ -358,6 +366,7 @@ pub(crate) struct PortToken {
     generation: AtomicU64,
     mtu: RwLock<MtuLimits>,
     pub(crate) retired: Notify,
+    rebound: Notify,
 }
 
 impl PortToken {
@@ -369,6 +378,7 @@ impl PortToken {
             generation: AtomicU64::new(u64::from(authorized)),
             mtu: RwLock::new(MtuLimits::default()),
             retired: Notify::new(),
+            rebound: Notify::new(),
         }
     }
 
@@ -380,16 +390,35 @@ impl PortToken {
     }
 
     fn advance_authorization(&self) {
-        let generation = self.generation.load(Ordering::Relaxed);
-        if generation != Self::RETIRED {
-            // Only the runtime advances this value. A concurrent retirement
-            // can win the exchange and must remain permanent.
-            let _ = self.generation.compare_exchange(
-                generation,
-                generation + 1,
-                Ordering::Release,
-                Ordering::Relaxed,
-            );
+        // Retry across concurrent host rebinds, never across retirement.
+        self.advance_generation(1);
+    }
+
+    pub(crate) fn invalidate_queued_packets(&self) {
+        // Preserve the controller's authorization bit. The same generation
+        // guards frame delivery, IP queues and pending neighbor resolution.
+        self.advance_generation(2);
+        self.rebound.notify_waiters();
+    }
+
+    fn advance_generation(&self, step: u64) {
+        let mut current = self.generation.load(Ordering::Acquire);
+        while current != Self::RETIRED {
+            let next = (current + step).min(Self::RETIRED);
+            match self.generation.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if next == Self::RETIRED {
+                        self.retired.notify_waiters();
+                    }
+                    return;
+                }
+                Err(actual) => current = actual,
+            }
         }
     }
 

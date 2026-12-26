@@ -209,12 +209,11 @@ async fn guarded_frames_expire_even_if_authorization_is_restored_before_delivery
     assert!(replacement.receive_guarded().await.is_none());
 }
 
-#[tokio::test]
-async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
-    let network = 0x123456789a000006;
-    let mut config = network_config(network);
-    config.mtu = 1800;
-    let ports = PortRegistry::default();
+fn test_ip_port(
+    ports: &PortRegistry,
+    config: &NetworkConfig,
+) -> (IpPort, Arc<PortToken>, tokio::task::JoinHandle<()>) {
+    let network = config.id;
     let PortChannels {
         token,
         frames,
@@ -242,7 +241,7 @@ async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
         commands,
         events: Arc::new(events),
     };
-    let mut port = IpPort::from_frame_port(FramePort {
+    let port = IpPort::from_frame_port(FramePort {
         sender: FrameSender {
             node,
             network,
@@ -251,6 +250,89 @@ async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
         frames,
         configuration,
     });
+    (port, token, responder)
+}
+
+#[tokio::test]
+async fn replacing_a_tun_with_the_same_addresses_drops_both_internal_queues() {
+    let network = 0x123456789a00000a;
+    let mut config = network_config(network);
+    config.assigned_addresses.push(crate::AddressPrefix {
+        address: "192.0.2.2".parse().unwrap(),
+        prefix_len: 24,
+    });
+    let ports = PortRegistry::default();
+    let (mut port, token, responder) = test_ip_port(&ports, &config);
+    let sender = port.sender();
+    let deliver = |mark| {
+        let mut packet = [0; 21];
+        packet[0] = 0x45;
+        packet[3] = 21;
+        packet[12..20].copy_from_slice(&[192, 0, 2, 1, 192, 0, 2, 2]);
+        packet[20] = mark;
+        ports.deliver_frame(
+            network,
+            EthernetFrame {
+                source: [2, 0, 0, 0, 0, 2],
+                destination: config.mac,
+                ether_type: 0x0800,
+                vlan_id: 0,
+                payload: &packet,
+            },
+        );
+    };
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let previous = token.authorization();
+        deliver(1);
+        let held = port.receive_guarded().await.unwrap();
+        let invalidated = held.invalidated();
+        tokio::pin!(invalidated);
+        tokio::select! {
+            biased;
+            () = &mut invalidated => panic!("packet already invalid"),
+            () = std::future::ready(()) => {}
+        }
+        // Leave one decoded packet waiting in the IP queue, then place
+        // another in the frame queue without yielding to the adapter.
+        deliver(2);
+        while ports.bindings.borrow()[&network].frames.capacity() != FRAME_QUEUE_CAPACITY {
+            tokio::task::yield_now().await;
+        }
+        deliver(3);
+        sender.invalidate_queued_packets();
+        assert!(!held.is_deliverable());
+        assert!(
+            ports
+                .validate_sender(network, &token, previous, Some(21))
+                .is_err()
+        );
+        assert!(token.authorization().is_some());
+        deliver(4);
+        invalidated.await;
+        assert_eq!(port.receive_guarded().await.unwrap().packet()[20], 4);
+
+        let mut denied = config.clone();
+        denied.status = NetworkStatus::AccessDenied;
+        ports.update(denied);
+        sender.invalidate_queued_packets();
+        assert!(token.authorization().is_none());
+        drop(port);
+        sender.invalidate_queued_packets();
+        assert!(token.is_retired());
+        responder.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
+    let network = 0x123456789a000006;
+    let mut config = network_config(network);
+    config.mtu = 1800;
+    let ports = PortRegistry::default();
+    let (mut port, token, responder) = test_ip_port(&ports, &config);
     // Holding all permits simulates one saturated overlay without copying
     // a packet. A released permit immediately makes capacity available.
     let sender = port.sender();

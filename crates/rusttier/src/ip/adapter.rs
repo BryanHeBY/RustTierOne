@@ -153,7 +153,13 @@ pub(super) async fn run(
                     adapter.configure(link, &port).await?;
                 }
                 request = requests.recv() => match request {
-                    Some(Command::Send(packet)) => adapter.send(packet, &port).await,
+                    Some(Command::Send(packet)) => {
+                        if packet.authorization != adapter.authorization {
+                            let link = Link::current(&mut configuration, local.as_deref());
+                            adapter.configure(link, &port).await?;
+                        }
+                        adapter.send(packet, &port).await;
+                    }
                     Some(Command::Multicast(address, subscribe, reply)) => {
                         if subscribe { adapter.groups.insert(address); } else { adapter.groups.remove(&address); }
                         let _ = reply.send(adapter.sync_groups(&port).await.map_err(runtime_io));
@@ -177,9 +183,21 @@ pub(super) async fn run(
                 },
                 packet = port.receive_authorized() => {
                     let Some(packet) = packet else { return Ok(()) };
+                    // A host device can change independently of controller
+                    // configuration. Do not discard the first fresh packet.
+                    if Some(packet.authorization) != adapter.authorization {
+                        let link = Link::current(&mut configuration, local.as_deref());
+                        adapter.configure(link, &port).await?;
+                    }
                     adapter.receive(packet, &port, &received).await?;
                 }
-                _ = timer.tick(), if !adapter.pending.is_empty() => adapter.retry(&port).await?,
+                _ = timer.tick(), if !adapter.pending.is_empty() => {
+                    if port.authorization() != adapter.authorization {
+                        let link = Link::current(&mut configuration, local.as_deref());
+                        adapter.configure(link, &port).await?;
+                    }
+                    adapter.retry(&port).await?;
+                }
             }
         }
     }.await;

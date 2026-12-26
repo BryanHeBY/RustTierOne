@@ -230,6 +230,15 @@ pub struct IpSender {
 }
 
 impl IpSender {
+    /// Invalidate packets queued for a previous host device, including guarded
+    /// packets already held by its writer. Use this when replacing a TUN even
+    /// if its overlay addresses stay the same. The port stays open, and its
+    /// network authorization is unchanged. Packets already handed to the
+    /// network or host cannot be recalled.
+    pub fn invalidate_queued_packets(&self) {
+        self.token.invalidate_queued_packets();
+    }
+
     /// Send a complete IPv4 or IPv6 packet to an on-link destination.
     pub async fn send(&self, packet: Vec<u8>) -> io::Result<()> {
         self.request(|reply| {
