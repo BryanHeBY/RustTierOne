@@ -283,9 +283,8 @@ internal object DaemonMappers {
         val out = JSONObject()
             .put("enabled", config.enabled)
             .put("rules", rules)
-        if (config.allowedSources.isNotEmpty()) {
-            out.put("allowedSources", JSONArray(config.allowedSources))
-        }
+        require(config.allowedSources.none(String::isBlank)) { "Blank port forwarding source" }
+        out.put("allowedSources", JSONArray(config.allowedSources))
         return out
     }
 

@@ -44,7 +44,9 @@ internal object DaemonController {
     private val speedExecutor = Executors.newSingleThreadExecutor()
     private val speedTasks = SpeedTaskCoordinator<LocalSocket>(speedExecutor)
     private val activeSupportToken = AtomicReference<String?>(null)
-    private val portForwardingEtag = AtomicReference<String?>(null)
+    private val policies = DaemonPolicies { config, method, path, body, headers ->
+        UnixDaemonClient.request(config, method, path, body, extraHeaders = headers)
+    }
 
     private var appContext: Context? = null
     private var prefs: DaemonPrefs? = null
@@ -64,15 +66,8 @@ internal object DaemonController {
     private val linkState = MutableStateFlow(DaemonLinkStatus())
     val linkStatus = linkState.asStateFlow()
 
-    private val perAppSummaryState = MutableStateFlow(
-        PerAppRuntimeSummary(supported = false, liveAppliesImmediately = true),
-    )
-    val perAppSummary = perAppSummaryState.asStateFlow()
-
-    private val portForwardingSummaryState = MutableStateFlow(
-        PortForwardSummary(supported = false),
-    )
-    val portForwardingSummary = portForwardingSummaryState.asStateFlow()
+    val perAppSummary = policies.perAppSummary
+    val portForwardingSummary = policies.portSummary
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -83,11 +78,12 @@ internal object DaemonController {
         }
     }
 
+    @Synchronized
     fun init(context: Context) {
         if (appContext == null) {
             val app = context.applicationContext
             appContext = app
-            prefs = DaemonPrefs(app)
+            prefs = DaemonPrefs(app).also { policies.connect(it.load()) }
         }
     }
 
@@ -103,6 +99,10 @@ internal object DaemonController {
             return
         }
         checkNotNull(prefs).save(checked)
+        val session = policies.connect(checked)
+        networkError = null
+        pendingNetworks.set(null)
+        networkRevision.incrementAndGet()
         linkState.value = linkState.value.copy(testing = true, error = null)
         actionExecutor.execute {
             val result = runCatching {
@@ -119,6 +119,7 @@ internal object DaemonController {
                 DaemonLinkStatus(error = error.message ?: error.javaClass.simpleName)
             }
             main.post {
+                if (policies.connection !== session) return@post
                 linkState.value = result
                 if (result.connected && visible) pollOnce()
             }
@@ -151,9 +152,10 @@ internal object DaemonController {
     fun pollOnce() {
         val context = appContext ?: return
         val store = prefs ?: return
-        val cfg = store.load()
-        val fetchPeers = observePeers
         polls.submit {
+            val session = policies.connection
+            val cfg = session.config
+            val fetchPeers = observePeers
             val revision = networkRevision.get()
             try {
                 val statusResp = UnixDaemonClient.request(cfg, "GET", "/status")
@@ -188,31 +190,12 @@ internal object DaemonController {
 
                 val capsResp = UnixDaemonClient.request(cfg, "GET", "/capabilities")
                 val capsJson = if (capsResp.statusCode == 200) JSONObject(capsResp.body) else JSONObject()
-                val perAppSupported = capsJson.optBoolean("perAppRouting", false)
-                val perAppSummaryUpdate = if (perAppSupported) {
-                    val perAppResp = UnixDaemonClient.request(cfg, "GET", "/config/per-app-routing")
-                    if (perAppResp.statusCode == 200) {
-                        DaemonMappers.mapPerAppStatus(JSONObject(perAppResp.body), supported = true)
-                    } else {
-                        PerAppRuntimeSummary(supported = false, liveAppliesImmediately = true)
-                    }
-                } else {
-                    PerAppRuntimeSummary(supported = false, liveAppliesImmediately = true)
-                }
-                val portForwardSupported = capsJson.optBoolean("portForwarding", false)
-                val portForwardSummaryUpdate = if (portForwardSupported) {
-                    val pfResp = UnixDaemonClient.request(cfg, "GET", "/config/port-forwarding")
-                    if (pfResp.statusCode == 200) {
-                        DaemonMappers.mapPortForwardingStatus(JSONObject(pfResp.body), supported = true)
-                    } else {
-                        PortForwardSummary(supported = false)
-                    }
-                } else {
-                    PortForwardSummary(supported = false)
-                }
+                policies.readApps(session, capsJson.optBoolean("perAppRouting", false))
+                policies.readPorts(session, capsJson.optBoolean("portForwarding", false))
 
                 val labels = store.loadLabels()
                 main.post {
+                    if (session !== policies.connection) return@post
                     val (mappedProfiles, mappedState) = DaemonMappers.mapSnapshot(
                         statusJson, networksJson, peersJson, labels, connectionState.value,
                     )
@@ -227,8 +210,6 @@ internal object DaemonController {
                         peerUid = statusResp.peerUid,
                     )
                     if (responderEnabled != null) responderState.value = responderEnabled
-                    perAppSummaryState.value = perAppSummaryUpdate
-                    portForwardingSummaryState.value = portForwardSummaryUpdate
                     if (moonsJson != null) {
                         val (moons, choices) = DaemonMappers.mapManagedMoons(moonsJson)
                         AppBackend.moonStore(context).applyDaemonSnapshot(moons, choices)
@@ -240,6 +221,8 @@ internal object DaemonController {
             } catch (error: Exception) {
                 val message = error.message ?: error.javaClass.simpleName
                 main.post {
+                    if (session !== policies.connection) return@post
+                    policies.disconnected(session, message)
                     linkState.value = DaemonLinkStatus(error = message)
                     connectionState.value = connectionState.value.copy(error = message)
                 }
@@ -512,30 +495,8 @@ internal object DaemonController {
 
     suspend fun loadPerAppSummary(context: Context): PerAppRuntimeSummary {
         init(context)
-        val cfg = checkNotNull(prefs).load()
-        return withContext(Dispatchers.IO) {
-            val response = runCatching {
-                UnixDaemonClient.request(cfg, "GET", "/config/per-app-routing")
-            }.getOrNull()
-            val mapped = when {
-                response == null -> PerAppRuntimeSummary(
-                    supported = false,
-                    liveAppliesImmediately = true,
-                    lastError = "Daemon unavailable",
-                )
-                response.statusCode == 200 ->
-                    DaemonMappers.mapPerAppStatus(JSONObject(response.body), supported = true)
-                response.statusCode == 404 || response.statusCode == 501 ->
-                    PerAppRuntimeSummary(supported = false, liveAppliesImmediately = true)
-                else -> PerAppRuntimeSummary(
-                    supported = false,
-                    liveAppliesImmediately = true,
-                    lastError = "HTTP ${response.statusCode}",
-                )
-            }
-            main.post { perAppSummaryState.value = mapped }
-            mapped
-        }
+        val session = policies.connection
+        return withContext(Dispatchers.IO) { policies.readApps(session) }
     }
 
     suspend fun savePerAppPolicy(
@@ -543,47 +504,14 @@ internal object DaemonController {
         policy: PerAppPolicy,
     ): Result<PerAppRuntimeSummary> {
         init(context)
-        val cfg = checkNotNull(prefs).load()
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                val payload = policy.normalized().toJson().toString()
-                val response = UnixDaemonClient.request(cfg, "PUT", "/config/per-app-routing", payload)
-                check(response.statusCode in 200..299) {
-                    "PUT /config/per-app-routing returned HTTP ${response.statusCode}"
-                }
-                val mapped = DaemonMappers.mapPerAppStatus(JSONObject(response.body), supported = true)
-                main.post { perAppSummaryState.value = mapped }
-                mapped
-            }
-        }
+        val session = policies.connection
+        return withContext(Dispatchers.IO) { runCatching { policies.saveApps(session, policy) } }
     }
 
     suspend fun loadPortForwardingSummary(context: Context): PortForwardSummary {
         init(context)
-        val cfg = checkNotNull(prefs).load()
-        return withContext(Dispatchers.IO) {
-            val response = runCatching {
-                UnixDaemonClient.request(cfg, "GET", "/config/port-forwarding")
-            }.getOrNull()
-            val mapped = when {
-                response == null -> PortForwardSummary(
-                    supported = false,
-                    lastError = "Daemon unavailable",
-                )
-                response.statusCode == 200 -> {
-                    portForwardingEtag.set(response.headers["etag"])
-                    DaemonMappers.mapPortForwardingStatus(JSONObject(response.body), supported = true)
-                }
-                response.statusCode == 404 || response.statusCode == 501 ->
-                    PortForwardSummary(supported = false)
-                else -> PortForwardSummary(
-                    supported = false,
-                    lastError = "HTTP ${response.statusCode}",
-                )
-            }
-            main.post { portForwardingSummaryState.value = mapped }
-            mapped
-        }
+        val session = policies.connection
+        return withContext(Dispatchers.IO) { policies.readPorts(session) }
     }
 
     suspend fun savePortForwardingConfig(
@@ -591,43 +519,8 @@ internal object DaemonController {
         config: PortForwardConfig,
     ): Result<PortForwardSummary> {
         init(context)
-        val cfg = checkNotNull(prefs).load()
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                val payload = DaemonMappers.encodePortForwardingConfig(config).toString()
-                val headers = portForwardingEtag.get()?.let { mapOf("If-Match" to it) }.orEmpty()
-                val response = UnixDaemonClient.request(
-                    cfg,
-                    "PUT",
-                    "/config/port-forwarding",
-                    payload,
-                    extraHeaders = headers,
-                )
-                if (response.statusCode == 409) {
-                    runCatching {
-                        val refreshed = UnixDaemonClient.request(cfg, "GET", "/config/port-forwarding")
-                        if (refreshed.statusCode == 200) {
-                            portForwardingEtag.set(refreshed.headers["etag"])
-                            val latest = DaemonMappers.mapPortForwardingStatus(
-                                JSONObject(refreshed.body),
-                                supported = true,
-                            )
-                            main.post { portForwardingSummaryState.value = latest }
-                        }
-                    }
-                }
-                if (response.statusCode !in 200..299) {
-                    val detail = runCatching { JSONObject(response.body).optString("error") }
-                        .getOrNull()
-                        ?.takeIf(String::isNotBlank)
-                    error(detail ?: "HTTP ${response.statusCode}")
-                }
-                portForwardingEtag.set(response.headers["etag"])
-                val mapped = DaemonMappers.mapPortForwardingStatus(JSONObject(response.body), supported = true)
-                main.post { portForwardingSummaryState.value = mapped }
-                mapped
-            }
-        }
+        val session = policies.connection
+        return withContext(Dispatchers.IO) { runCatching { policies.savePorts(session, config) } }
     }
 
     private fun reportError(error: Throwable) {

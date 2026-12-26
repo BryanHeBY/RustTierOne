@@ -78,7 +78,7 @@ class PortForwardingDaemonMappingTest {
             ),
         )
         assertFalse(encoded.getBoolean("enabled"))
-        assertFalse(encoded.has("allowedSources"))
+        assertEquals(0, encoded.getJSONArray("allowedSources").length())
         val encodedRule = encoded.getJSONArray("rules").getJSONObject(0)
         assertEquals("tcp", encodedRule.getString("protocol"))
         assertFalse(encodedRule.has("listenPortEnd"))
