@@ -562,6 +562,7 @@ jobs:
     env:
       NDK_VERSION: "28.2.13676358"
       RUST_TARGET: ${{ matrix.target }}
+      APP_ABI: ${{ matrix.arch == 'arm64' && 'arm64-v8a' || 'x86_64' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -630,26 +631,21 @@ jobs:
             ~/.gradle/wrapper/dists
           key: android-gradle-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('apps/android/**/*.gradle.kts', 'apps/android/gradle.properties', 'apps/android/gradle/wrapper/gradle-wrapper.properties') }}
       - name: Package and verify the Android Bionic KernelSU module
-        if: matrix.arch == 'arm64'
         run: |
-          cargo build --locked --release -p rusttier-daemon --bin rusttier-one --no-default-features --features android-ksu --target aarch64-linux-android
-          python3 tests/android-elf.py --executable target/aarch64-linux-android/release/rusttier-one
+          cargo build --locked --release -p rusttier-daemon --bin rusttier-one --no-default-features --features android-ksu --target "$RUST_TARGET"
           python3 -B -m unittest discover -s packaging -p test_android_kernelsu.py
           version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
           bash packaging/android-kernelsu/build.sh "$version" \
-            target/aarch64-linux-android/release/rusttier-one \
-            target/android-kernelsu
+            "target/$RUST_TARGET/release/rusttier-one" \
+            target/android-kernelsu "$APP_ABI"
       - name: Upload the Android KernelSU module
-        if: matrix.arch == 'arm64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rusttier-one-android-arm64-kernelsu-module
+          name: rusttier-one-android-${{ matrix.arch }}-kernelsu-module
           path: target/android-kernelsu/*.zip
           compression-level: 0
           if-no-files-found: error
       - name: Build the Android app
-        env:
-          APP_ABI: ${{ matrix.arch == 'arm64' && 'arm64-v8a' || 'x86_64' }}
         run: |
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" < <(yes)
           python3 -B -m unittest discover -s tests -p 'test_android_jni_symbols.py'
@@ -663,61 +659,37 @@ jobs:
           fi
           std_apk=apps/android/app/build/outputs/apk/standard/debug/app-standard-debug.apk
           ksu_apk=apps/android/app/build/outputs/apk/ksu/debug/app-ksu-debug.apk
-          libraries=$(unzip -Z1 "$std_apk")
-          grep -Fx "lib/$APP_ABI/libRustTierOneJNI.so" <<< "$libraries"
-          if grep -Eq '(^|/)(librusttier_android|librusttierone)\.so$' <<< "$libraries"; then
-            echo 'The standard APK contains an unexpected RustTier library' >&2
-            exit 1
-          fi
-          ksu_libs=$(unzip -Z1 "$ksu_apk" | grep -E '\.so$' || true)
-          if [[ -n "$ksu_libs" ]] && grep -Ev "^lib/$APP_ABI/libandroidx\.[^/]+\.so$" <<< "$ksu_libs" >&2; then
-            echo 'The pure-daemon KSU APK contains unexpected native libraries' >&2
-            exit 1
-          fi
-          if [[ "$APP_ABI" == arm64-v8a ]]; then
-            python3 tests/android-elf.py --apk "$std_apk"
-            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$std_apk"
-            if [[ -n "$ksu_libs" ]]; then
-              python3 tests/android-elf.py --apk "$ksu_apk"
-            fi
-            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$ksu_apk"
-            mkdir -p target/android-apk
-            cp "$std_apk" target/android-apk/rusttier-one-android-arm64.apk
-            cp "$ksu_apk" target/android-apk/rusttier-one-android-arm64-ksu.apk
-          fi
+          bash tests/android-apks.sh "$APP_ABI" "$std_apk" "$ksu_apk"
+          mkdir -p target/android-apk
+          cp "$std_apk" target/android-apk/rusttier-one-android-${{ matrix.arch }}.apk
+          cp "$ksu_apk" target/android-apk/rusttier-one-android-${{ matrix.arch }}-ksu.apk
       - name: Build and verify the official hosted JNI library
-        env:
-          APP_ABI: ${{ matrix.arch == 'arm64' && 'arm64-v8a' || 'x86_64' }}
         run: |
           sh apps/android/build-native.sh --hosted "$APP_ABI"
           hosted_so="apps/android/sdk/build/rusttier/jniLibs/$APP_ABI/libRustTierOneJNI.so"
           python3 tests/android-elf.py --abi "$APP_ABI" "$hosted_so"
           python3 tests/android-jni-symbols.py --mode hosted "$hosted_so"
-          mkdir -p "target/android-hosted-jni/$APP_ABI"
-          cp "$hosted_so" "target/android-hosted-jni/$APP_ABI/libRustTierOneJNI.so"
       - name: Upload the official hosted JNI library
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rusttier-one-android-hosted-jni-${{ matrix.arch }}
-          path: target/android-hosted-jni/*/*.so
+          path: apps/android/sdk/build/rusttier/jniLibs/${{ env.APP_ABI }}/libRustTierOneJNI.so
           compression-level: 0
           if-no-files-found: error
       - name: Verify VPN lifecycle on the emulator
         if: matrix.arch == 'x86_64'
         run: bash tests/android-app.sh
-      - name: Upload the ARM64 Android development APK
-        if: matrix.arch == 'arm64'
+      - name: Upload the Android development APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rusttier-one-android-arm64-apk
-          path: target/android-apk/rusttier-one-android-arm64.apk
+          name: rusttier-one-android-${{ matrix.arch }}-apk
+          path: target/android-apk/rusttier-one-android-${{ matrix.arch }}.apk
           if-no-files-found: error
-      - name: Upload the ARM64 Android KSU development APK
-        if: matrix.arch == 'arm64'
+      - name: Upload the Android KSU development APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rusttier-one-android-arm64-ksu-apk
-          path: target/android-apk/rusttier-one-android-arm64-ksu.apk
+          name: rusttier-one-android-${{ matrix.arch }}-ksu-apk
+          path: target/android-apk/rusttier-one-android-${{ matrix.arch }}-ksu.apk
           if-no-files-found: error
       - name: Upload the ARM64 Android C SDK
         if: matrix.arch == 'arm64'
@@ -737,12 +709,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Collect both Hosted JNI libraries from this run
+      - name: Collect ARM64 Hosted JNI
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: rusttier-one-android-hosted-jni-*
-          merge-multiple: true
-          path: target/android-hosted-jni
+          name: rusttier-one-android-hosted-jni-arm64
+          path: target/android-hosted-jni/arm64-v8a
+      - name: Collect x86_64 Hosted JNI
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rusttier-one-android-hosted-jni-x86_64
+          path: target/android-hosted-jni/x86_64
       - name: Cache Android Gradle dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

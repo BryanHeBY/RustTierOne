@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and verify local ARM64 Android release artifacts (KSU ZIP + fixed-key release APKs).
+# Build and verify single-ABI Android release artifacts (KSU ZIP + fixed-key release APKs).
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -10,6 +10,12 @@ export ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-$ANDROID_HOME}
 NDK_VERSION=${NDK_VERSION:-28.2.13676358}
 export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/$NDK_VERSION}
 SIGNING_ENV=${RUSTTIER_SIGNING_ENV:-$HOME/.config/rusttier/android-signing.env}
+abi=${2:-arm64-v8a}
+case "$abi" in
+    arm64-v8a) arch=arm64; target=aarch64-linux-android ;;
+    x86_64) arch=x86_64; target=x86_64-linux-android ;;
+    *) echo "Unsupported Android ABI: $abi" >&2; exit 2 ;;
+esac
 out_dir=${1:-$root/target/local-release}
 mkdir -p "$out_dir"
 out_dir=$(realpath "$out_dir")
@@ -39,8 +45,8 @@ for required in \
     "$build_tools/zipalign" \
     "$build_tools/apksigner" \
     "$build_tools/aapt2" \
-    "$ndk_bin/aarch64-linux-android24-clang" \
-    "$ndk_bin/aarch64-linux-android24-clang++" \
+    "$ndk_bin/${target}24-clang" \
+    "$ndk_bin/${target}24-clang++" \
     "$ndk_bin/llvm-ar"; do
     if [ ! -e "$required" ]; then
         echo "Missing required Android SDK/NDK component: $required" >&2
@@ -48,10 +54,11 @@ for required in \
     fi
 done
 
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android24-clang"
-export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android24-clang"
-export CXX_aarch64_linux_android="$ndk_bin/aarch64-linux-android24-clang++"
-export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
+target_var=${target//-/_}
+export "CARGO_TARGET_${target_var^^}_LINKER=$ndk_bin/${target}24-clang"
+export "CC_${target_var}=$ndk_bin/${target}24-clang"
+export "CXX_${target_var}=$ndk_bin/${target}24-clang++"
+export "AR_${target_var}=$ndk_bin/llvm-ar"
 
 version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
 if [ -z "$version" ]; then
@@ -59,22 +66,21 @@ if [ -z "$version" ]; then
     exit 2
 fi
 
-echo "==> Building ARM64 Bionic daemon (rusttier-one v$version)"
+echo "==> Building $abi Bionic daemon (rusttier-one v$version)"
 cargo build --locked --release -p rusttier-daemon --bin rusttier-one \
-    --no-default-features --features android-ksu --target aarch64-linux-android
-python3 tests/android-elf.py --executable target/aarch64-linux-android/release/rusttier-one
+    --no-default-features --features android-ksu --target "$target"
 bash packaging/android-kernelsu/build.sh "$version" \
-    target/aarch64-linux-android/release/rusttier-one \
-    "$out_dir"
+    "target/$target/release/rusttier-one" \
+    "$out_dir" "$abi"
 
-echo "==> Building ARM64 Android JNI library"
-sh apps/android/build-native.sh arm64-v8a
+echo "==> Building $abi Android JNI library"
+sh apps/android/build-native.sh "$abi"
 
 echo "==> Running unit tests and assembling signed release APKs"
 gradle_args=(
     -p apps/android
     --no-daemon
-    -PrusttierAbi=arm64-v8a
+    "-PrusttierAbi=$abi"
     :perapp:testDebugUnitTest
     :sdk:testDebugUnitTest
     :ui:testDebugUnitTest
@@ -90,33 +96,16 @@ fi
 
 std_src="apps/android/app/build/outputs/apk/standard/release/app-standard-release.apk"
 ksu_src="apps/android/app/build/outputs/apk/ksu/release/app-ksu-release.apk"
-std_name="rusttier-one-v$version-android-arm64-release.apk"
-ksu_name="rusttier-one-v$version-android-arm64-ksu-release.apk"
-zip_name="rusttier-one-v$version-android-arm64-kernelsu.zip"
+std_name="rusttier-one-v$version-android-$arch-release.apk"
+ksu_name="rusttier-one-v$version-android-$arch-ksu-release.apk"
+zip_name="rusttier-one-v$version-android-$arch-kernelsu.zip"
 std_out="$out_dir/$std_name"
 ksu_out="$out_dir/$ksu_name"
 cp "$std_src" "$std_out"
 cp "$ksu_src" "$ksu_out"
 
 echo "==> Verifying APK contents, alignment, non-debuggable flag, and signing certificates"
-std_libs=$(unzip -Z1 "$std_out")
-grep -Fx "lib/arm64-v8a/libRustTierOneJNI.so" <<< "$std_libs" >/dev/null
-if grep -Eq '(^|/)(librusttier_android|librusttierone)\.so$' <<< "$std_libs"; then
-    echo "The standard APK contains an unexpected RustTier library" >&2
-    exit 1
-fi
-python3 tests/android-elf.py --apk "$std_out"
-"$build_tools/zipalign" -c -P 16 4 "$std_out"
-
-ksu_libs=$(unzip -Z1 "$ksu_out" | grep -E '\.so$' || true)
-if [ -n "$ksu_libs" ] && grep -Ev '^lib/arm64-v8a/libandroidx\.[^/]+\.so$' <<< "$ksu_libs" >&2; then
-    echo "The pure-daemon KSU APK contains unexpected native libraries" >&2
-    exit 1
-fi
-if [ -n "$ksu_libs" ]; then
-    python3 tests/android-elf.py --apk "$ksu_out"
-fi
-"$build_tools/zipalign" -c -P 16 4 "$ksu_out"
+bash tests/android-apks.sh "$abi" "$std_out" "$ksu_out"
 
 verify_apk_meta() {
     local apk=$1
@@ -153,7 +142,8 @@ fi
 
 (
     cd "$out_dir"
-    sha256sum "$zip_name" "$std_name" "$ksu_name" > SHA256SUMS.txt
+    sha256sum "$zip_name" "$std_name" "$ksu_name" > "SHA256SUMS-$arch.txt"
+    if [[ $arch == arm64 ]]; then cp SHA256SUMS-arm64.txt SHA256SUMS.txt; fi
 )
 echo "==> Release artifacts ready in $out_dir"
-cat "$out_dir/SHA256SUMS.txt"
+cat "$out_dir/SHA256SUMS-$arch.txt"

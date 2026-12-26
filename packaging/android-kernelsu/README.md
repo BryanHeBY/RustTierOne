@@ -1,6 +1,6 @@
 # RustTierOne KernelSU Daemon Module
 
-Runs the Android Bionic (`aarch64-linux-android`) `rusttier-one` daemon under KernelSU so the
+Runs the Android Bionic (`aarch64-linux-android` or `x86_64-linux-android`) `rusttier-one` daemon under KernelSU so the
 separate `RustTierOne KSU` APK (`org.rusttier.android.ksu`) can control it over a
 peer-authenticated Unix domain socket with **zero root permissions**.
 
@@ -16,7 +16,11 @@ bash packaging/android-kernelsu/build.sh \
     target/local-release
 ```
 
-Output: `target/local-release/rusttier-one-v0.1.0-android-arm64-kernelsu.zip`.
+The default output is `target/local-release/rusttier-one-v0.1.0-android-arm64-kernelsu.zip`.
+For x86_64, use `target/x86_64-linux-android/release/rusttier-one` and pass `x86_64` after the output directory.
+The packager verifies the ELF architecture and the installer checks the device architecture.
+Use `bash packaging/android-local-release.sh OUTPUT_DIR ABI` with local signing configured
+to build both APKs and the module for one ABI (`arm64-v8a` by default or `x86_64`).
 
 ## Runtime layout
 

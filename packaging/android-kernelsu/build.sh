@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
-# Package an Android ARM64 Bionic rusttier-one binary into a deterministic KernelSU module ZIP.
+# Package one Android Bionic rusttier-one binary into a deterministic KernelSU module ZIP.
 set -euo pipefail
 export LC_ALL=C
 
-if (( $# != 3 )); then
-    echo "Usage: $0 VERSION ANDROID_ARM64_BIN OUTPUT_DIR" >&2
+if (( $# < 3 || $# > 4 )); then
+    echo "Usage: $0 VERSION ANDROID_BIN OUTPUT_DIR [arm64-v8a|x86_64]" >&2
     exit 2
 fi
 
 version=$1
+abi=${4:-arm64-v8a}
+case "$abi" in
+    arm64-v8a) arch=arm64 ;;
+    x86_64) arch=x86_64 ;;
+    *) echo "Unsupported Android ABI: $abi" >&2; exit 2 ;;
+esac
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version: $version" >&2; exit 2; }
 binary_src=$(realpath "$2")
 mkdir -p "$3"
@@ -20,7 +26,7 @@ trap 'rm -rf "$scratch"' EXIT
 
 binary="$scratch/rusttier-one"
 cp "$binary_src" "$binary"
-python3 "$project/tests/android-elf.py" --executable "$binary"
+python3 "$project/tests/android-elf.py" --abi "$abi" --executable "$binary"
 
 IFS=. read -r major minor patch <<< "$version"
 version_code=$(( major * 10000 + minor * 100 + patch ))
@@ -33,7 +39,9 @@ sed -e "s/@VERSION@/$version/g" -e "s/@VERSION_CODE@/$version_code/g" \
 chmod 0644 "$stage/skip_mount"
 install -m 0755 "$binary" "$stage/bin/rusttier-one"
 install -m 0755 "$source_dir/rusttier-cli" "$stage/bin/rusttier-cli"
-for script in customize.sh common.sh service.sh action.sh uninstall.sh; do
+sed "s/@ARCH@/$arch/g" "$source_dir/customize.sh" > "$stage/customize.sh"
+chmod 0755 "$stage/customize.sh"
+for script in common.sh service.sh action.sh uninstall.sh; do
     install -m 0755 "$source_dir/$script" "$stage/$script"
 done
 install -m 0644 "$source_dir/sepolicy.rule" "$stage/sepolicy.rule"
@@ -62,7 +70,7 @@ chmod 0755 "$stage/META-INF/com/google/android/update-binary"
 printf '%s\n' '#MAGISK' > "$stage/META-INF/com/google/android/updater-script"
 chmod 0644 "$stage/META-INF/com/google/android/updater-script"
 
-out_zip="$output/rusttier-one-v$version-android-arm64-kernelsu.zip"
+out_zip="$output/rusttier-one-v$version-android-$arch-kernelsu.zip"
 python3 - "$stage" "$out_zip" <<'PY'
 from pathlib import Path
 import stat

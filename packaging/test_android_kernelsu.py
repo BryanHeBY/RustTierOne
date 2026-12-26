@@ -273,6 +273,31 @@ class AndroidKernelSuPackagingTests(TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
 
+    def test_module_abi_must_match_both_binary_and_installer(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "rusttier-one"
+            build = ["bash", str(MODULE_DIR / "build.sh"), "0.1.0", str(binary), str(root)]
+            for abi, arch, machine, wrong in [
+                ("arm64-v8a", "arm64", 183, "x86_64"),
+                ("x86_64", "x86_64", 62, "arm64-v8a"),
+            ]:
+                with self.subTest(abi=abi):
+                    elf = bytearray(make_arm64_bionic_elf())
+                    struct.pack_into("<H", elf, 18, machine)
+                    binary.write_bytes(elf)
+                    self.assertNotEqual(subprocess.run([*build, wrong], capture_output=True).returncode, 0)
+                    subprocess.run([*build, abi], check=True, capture_output=True)
+                    with ZipFile(root / f"rusttier-one-v0.1.0-android-{arch}-kernelsu.zip") as archive:
+                        self.assertEqual(archive.read("bin/rusttier-one"), elf)
+                        script = archive.read("customize.sh").decode()
+                    # Run only the installer's architecture gate, before it touches device state.
+                    gate = script.split('MODDIR=', 1)[0]
+                    for device in ("arm64", "x64", "x86_64", "arm", "unknown"):
+                        result = subprocess.run(["sh", "-c", "abort() { exit 17; }\n" + gate], env={"ARCH": device})
+                        ok = device == arch or (device == "x64" and arch == "x86_64")
+                        self.assertEqual(result.returncode, 0 if ok else 17)
+
     def test_build_script_creates_expected_module_zip(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

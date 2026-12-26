@@ -18,7 +18,7 @@ Choose a [workflow run](https://github.com/BryanHeBY/RustTierOne/actions/workflo
 | OpenWrt x86_64, aarch64_generic and aarch64_cortex-a53 | `rusttier-one-openwrt-packages` | IPK and APK service packages |
 | Windows x64 | `rusttier-one-windows-x64-msi` for English and Chinese installers | MSVC C SDK ZIP |
 | macOS ARM64 | `rusttier-one-macos-arm64-pkg` | C SDK ZIP |
-| Android ARM64 | `rusttier-one-android-arm64-apk`, `rusttier-one-android-arm64-ksu-apk`, `rusttier-one-android-arm64-kernelsu-module`, `rusttier-one-android-hosted-jni-arm64` | C SDK ZIP |
+| Android (`ARCH` = `arm64` or `x86_64`) | `rusttier-one-android-ARCH-apk`, `rusttier-one-android-ARCH-ksu-apk`, `rusttier-one-android-ARCH-kernelsu-module`, `rusttier-one-android-hosted-jni-ARCH` | ARM64 C SDK ZIP |
 | Android Hosted SDK | `rusttier-one-android-sdk-arm64-v8a`, `rusttier-one-android-sdk-x86_64` | One [Kotlin SDK ZIP](android-sdk/README.md) per ABI with a local Maven repository, JNI, sources and examples |
 | iOS ARM64 | Build and simulator checks only | None |
 

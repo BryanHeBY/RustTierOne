@@ -40,7 +40,15 @@ Gradle writes both APKs under `apps/android/app/build/outputs/apk/`.
 | Standard | `standard/debug/app-standard-debug.apk` | Android VPN service and bundled JNI library, API 24 or later |
 | KernelSU | `ksu/debug/app-ksu-debug.apk` | A separate KernelSU module runs the daemon. The app manages it over the local socket. |
 
-[CI artifacts](testing.md#downloads-and-source-revisions) include both ARM64 APKs and the KernelSU module. The x86-64 emulator tests concurrent networks, individual and bulk switches, identity persistence, and foreground service shutdown in the standard app.
+[CI artifacts](testing.md#downloads-and-source-revisions) provide a standard APK, KSU APK and matching KernelSU module separately for ARM64 and x86_64. For an x86_64 build use the Rust target `x86_64-linux-android`, pass `x86_64` to the native build and add `-PrusttierAbi=x86_64` to Gradle. The x86_64 emulator tests concurrent networks, individual and bulk switches, profile replacement, identity persistence and foreground service shutdown in the standard app.
+
+### Shared operations
+
+The standard app stores profiles locally and uses JNI. KSU uses an authenticated Unix socket and ships no RustTier JNI. Both use the same UI contract.
+
+- Confirm removal against the displayed profile. KSU retains the `profileRevision` from `GET /network` and sends it as a quoted `If-Match` on `DELETE /network/{id}/profile`. Missing and stale versions return 428 and 412 respectively. Refresh after a conflict or daemon restart and ask again. Never retry with an unconditional delete.
+- When `GET /capabilities` advertises `moonFileInspection`, KSU sends a hex-encoded `definition` to `POST /moon/inspect`. Success returns the 16-digit hex `id`. This uses the same parser as JNI, leaves orbits unchanged and still requires user approval for import. Manual seed entry remains available without inspection.
+- For port forwarding, keep the ETag with the draft and read the listener count from the current daemon response. A saved disable remains unconfirmed until the daemon reports inactive listeners and a zero count. Hosted clients should follow the [SDK ownership rules](android-sdk/README.md).
 
 ## Integration
 

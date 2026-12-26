@@ -3,8 +3,13 @@
 
 SKIPUNZIP=0
 
-if [ "$ARCH" != "arm64" ]; then
-    abort "! RustTierOne KernelSU module requires arm64 (got ${ARCH:-unknown})"
+case "${ARCH:-unknown}" in
+    arm64|arm64-v8a) device_arch=arm64 ;;
+    x64|x86_64) device_arch=x86_64 ;;
+    *) device_arch=unknown ;;
+esac
+if [ "$device_arch" != "@ARCH@" ]; then
+    abort "! RustTierOne KernelSU module requires @ARCH@ (got ${ARCH:-unknown})"
 fi
 
 MODDIR="$MODPATH"

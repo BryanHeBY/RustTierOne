@@ -30,7 +30,15 @@ Gradle 在 `apps/android/app/build/outputs/apk/` 目录下生成两个调试包�
 | 标准版 | `standard/debug/app-standard-debug.apk` | Android VPN 服务与内置 JNI 库，支持 API 24 及以上 |
 | KernelSU 版 | `ksu/debug/app-ksu-debug.apk` | 需另装 KernelSU 模块。应用通过本地 socket 管理模块启动的守护进程。 |
 
-[CI 构建产物](testing.md#downloads-and-source-revisions)包括两个 ARM64 APK 和 KernelSU 模块。标准版另用 x86-64 模拟器验收多网络共享 TUN、单独及批量开关、身份保留和服务关闭。
+[CI 构建产物](testing.md#downloads-and-source-revisions)按 ARM64 和 x86_64 分开提供标准版 APK、KSU APK 和配套的 KernelSU 模块。构建 x86_64 时，Rust 目标用 `x86_64-linux-android`，原生构建脚本传入 `x86_64`，Gradle 加上 `-PrusttierAbi=x86_64`。标准版另用 x86_64 模拟器验收多网络共享 TUN、单独及批量开关、同 ID 网络替换、身份保留和服务关闭。
+
+### 共用操作
+
+标准版在本地保存网络并通过 JNI 调用运行时。KSU 版通过经过身份校验的 Unix socket 访问守护进程，APK 不带 RustTier JNI。两者共用 UI 接口。
+
+- 删除网络时始终使用用户确认的那一版。KSU 保留 `GET /network` 返回的 `profileRevision`，加双引号后作为 `If-Match` 发给 `DELETE /network/{id}/profile`。缺少条件返回 428，版本过期返回 412。冲突或守护进程重启后需要刷新并重新确认，禁止降级为无条件删除。
+- 当 `GET /capabilities` 声明 `moonFileInspection` 时，KSU 将文件内容编码为十六进制，以 `definition` 字段提交给 `POST /moon/inspect`。成功后返回 16 位十六进制 `id`。检查和 JNI 使用同一个解析器，不会更改入轨状态，导入仍需用户确认来源。缺少检查能力时仍可手动填写种子。
+- 端口转发草稿与 ETag 绑定，监听数读自当前守护进程回执。保存关闭设置后，只有回执明确报告已停用且监听数为零才显示已关闭。嵌入方还需遵守 [SDK 运行归属约定](android-sdk/README.zh-CN.md)。
 
 ## 嵌入
 
