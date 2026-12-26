@@ -3,6 +3,7 @@ package org.rusttier.android
 
 import android.Manifest
 import android.app.UiAutomation
+import android.content.Context
 import android.content.Intent
 import android.graphics.Rect
 import android.graphics.drawable.AdaptiveIconDrawable
@@ -171,18 +172,12 @@ class VpnLifecycleTest {
             automation.clickControl(preferLabel)
             val clearLabel = context.getString(UiR.string.rusttier_moon_endpoint_restore_description, first, root)
             automation.waitForControl(clearLabel)
-            assertEquals(MoonEndpointRow(root, first), settings.view.value.single().preferred)
-            fun savedEndpoint(): String? {
-                val raw = context.getSharedPreferences("moon-orbits", 0).getString("endpoint-preferences", "[]")
-                val choices = org.json.JSONArray(raw)
-                return (0 until choices.length()).map(choices::getJSONObject)
-                    .firstOrNull { it.getString("world") == moon.id }?.getString("endpoint")
-            }
-            assertEquals(first, savedEndpoint())
+            assertEquals(MoonEndpointRow(root, first), settings.view.value.single { it.id == moon.id }.preferred)
+            assertEquals(listOf(first), context.savedMoonEndpoints(moon.id))
             automation.clickControl(clearLabel)
             automation.waitForControl(preferLabel)
-            assertNull(settings.view.value.single().preferred)
-            assertNull(savedEndpoint())
+            assertNull(settings.view.value.single { it.id == moon.id }.preferred)
+            assertTrue(context.savedMoonEndpoints(moon.id).isEmpty())
             assertNull("Preference action must not open endpoint details", openedDetails)
             assertTrue("Speed action must have a 48dp touch target",
                 firstButton.height() >= (48 * context.resources.displayMetrics.density).toInt() - 1)
@@ -256,14 +251,12 @@ class VpnLifecycleTest {
             openEndpoint("after closing the speed-test picker")
             automation.clickControl(context.getString(UiR.string.rusttier_moon_prefer_endpoint))
             automation.waitForControl(context.getString(UiR.string.rusttier_moon_restore_automatic))
-            assertEquals(MoonEndpointRow(root, endpoint), settings.view.value.single().preferred)
-            val saved = context.getSharedPreferences("moon-orbits", 0).getString("endpoint-preferences", null)
-            assertTrue(saved.orEmpty().contains("moon.example.net"))
+            assertEquals(MoonEndpointRow(root, endpoint), settings.view.value.single { it.id == id }.preferred)
+            assertEquals(listOf(endpoint), context.savedMoonEndpoints(id))
             automation.clickControl(context.getString(UiR.string.rusttier_moon_restore_automatic))
             automation.waitForControl(context.getString(UiR.string.rusttier_moon_prefer_endpoint))
-            assertNull(settings.view.value.single().preferred)
-            val cleared = context.getSharedPreferences("moon-orbits", 0).getString("endpoint-preferences", null)
-            assertTrue(!cleared.orEmpty().contains(endpoint))
+            assertNull(settings.view.value.single { it.id == id }.preferred)
+            assertTrue(context.savedMoonEndpoints(id).isEmpty())
             val detailBounds = Rect().also { automation.waitForControl(peers, clickable = false).getBoundsInScreen(it) }
             assertEquals(tabBounds, detailBounds)
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
@@ -454,7 +447,12 @@ class VpnLifecycleTest {
             connectivity.waitForVpnAddresses(shared.addresses)
             assertTrue(moons.view.value.any { it.id == world && it.seed == seed })
             instrumentation.runOnMainSync { moons.remove(world) }
-            withTimeout(15_000) { moons.probes.first { world !in it } }
+            // Probes disappear immediately. Keep the VPN alive until native
+            // confirms this edit and the new snapshot no longer has the Moon.
+            withTimeout(15_000) {
+                moons.view.first { entries -> entries.none { it.id == world } }
+            }
+            assertTrue(world !in moons.probes.value)
 
             automation.clickControl(firstSwitch)
             val remaining = withTimeout(15_000) {
@@ -500,13 +498,23 @@ class VpnLifecycleTest {
             connectivity.waitForVpnAddresses(emptyList())
             assertEquals(listOf(first, second), LocalProfileStore(context).entries.value)
         } finally {
-            instrumentation.runOnMainSync { moons.remove(world) }
+            // A second, offline removal would persist into the next test.
+            instrumentation.runOnMainSync {
+                if (moons.view.value.any { it.id == world && !it.removing }) moons.remove(world)
+            }
             RustTierVpnService.disconnect(context)
             profiles.remove(first.id)
             profiles.remove(second.id)
             instrumentation.runOnMainSync { activity.finish() }
         }
     }
+}
+
+private fun Context.savedMoonEndpoints(world: String): List<String> {
+    val raw = getSharedPreferences("moon-orbits", 0).getString("endpoint-preferences", "[]")
+    val choices = org.json.JSONArray(raw)
+    return (0 until choices.length()).map(choices::getJSONObject)
+        .filter { it.getString("world") == world }.map { it.getString("endpoint") }
 }
 
 @Suppress("DEPRECATION") // Use a snapshot to find each VPN network independently of the default route.
