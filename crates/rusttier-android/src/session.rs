@@ -484,23 +484,78 @@ async fn apply_addresses(
     Ok(())
 }
 
+#[derive(Clone)]
+struct StatusContext {
+    selection_generation: i64,
+    configs: BTreeMap<u64, Option<NetworkConfig>>,
+    installed: Option<SharedTunnel>,
+    conflicts: BTreeSet<u64>,
+    interface_error: Option<String>,
+    include_peers: bool,
+    refresh_generation: u64,
+}
+
+/// Advance the published revision only after both the SDK snapshot and the
+/// host callback succeed. Coalesce changes during backoff into the newest view.
+async fn maintain_status<Read, Publish>(
+    mut rx: watch::Receiver<StatusContext>,
+    mut read: impl FnMut(StatusContext, bool) -> Read,
+    mut publish: impl FnMut(String) -> Publish,
+) where
+    Read: Future<Output = io::Result<Value>>,
+    Publish: Future<Output = io::Result<()>>,
+{
+    const MIN_RETRY: Duration = Duration::from_millis(250);
+    const PERIOD: Duration = Duration::from_secs(2);
+    let mut retry = MIN_RETRY;
+    let mut previous = Value::Null;
+    let mut last_refresh = None;
+    loop {
+        let ctx = rx.borrow_and_update().clone();
+        let refresh = ctx.include_peers && Some(ctx.refresh_generation) != last_refresh;
+        let generation = ctx.selection_generation;
+        let refresh_generation = ctx.refresh_generation;
+        let attempt: io::Result<()> = async {
+            let mut status = read(ctx, refresh).await?;
+            status["selectionGeneration"] = json!(generation);
+            if status != previous {
+                publish(status.to_string()).await?;
+                previous = status;
+            }
+            if refresh {
+                last_refresh = Some(refresh_generation);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = attempt {
+            if retry == MIN_RETRY {
+                eprintln!("rusttier-android could not publish status, retrying: {error}");
+            }
+            if rx.has_changed().is_err() {
+                return;
+            }
+            tokio::time::sleep(retry).await;
+            retry = (retry * 2).min(PERIOD);
+            continue;
+        }
+        retry = MIN_RETRY;
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() { return; }
+            }
+            _ = tokio::time::sleep(PERIOD) => {}
+        }
+    }
+}
+
 async fn tunnel(
     host: &Arc<Host>,
     node: &NodeHandle,
     mut profiles: watch::Receiver<String>,
     mut peers: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error>> {
-    #[derive(Clone)]
-    struct StatusContext {
-        selection_generation: i64,
-        configs: BTreeMap<u64, Option<NetworkConfig>>,
-        installed: Option<SharedTunnel>,
-        conflicts: BTreeSet<u64>,
-        interface_error: Option<String>,
-        include_peers: bool,
-        refresh_generation: u64,
-    }
-    struct StatusTask(tokio::task::JoinHandle<io::Result<()>>);
+    struct StatusTask(tokio::task::JoinHandle<()>);
     impl Drop for StatusTask {
         fn drop(&mut self) {
             self.0.abort();
@@ -587,62 +642,34 @@ async fn tunnel(
                 refresh_generation,
             };
             if let Some(tx) = &status_tx {
-                let _ = tx.send(ctx);
+                tx.send(ctx).map_err(|_| io::Error::other("status worker stopped"))?;
             } else {
-                let (tx, mut rx) = watch::channel(ctx);
+                let (tx, rx) = watch::channel(ctx);
                 let status_host = host.clone();
                 let status_node = node.clone();
                 status_task = Some(StatusTask(tokio::spawn(async move {
-                    let mut previous = Value::Null;
-                    let mut last_refresh = 0u64;
-                    let mut tick = tokio::time::interval_at(
-                        tokio::time::Instant::now() + Duration::from_secs(2),
-                        Duration::from_secs(2),
-                    );
-                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    loop {
-                        let ctx = rx.borrow_and_update().clone();
-                        let refresh_addresses =
-                            ctx.include_peers && ctx.refresh_generation != last_refresh;
-                        if refresh_addresses {
-                            last_refresh = ctx.refresh_generation;
-                        }
-                        let mut status = session_view(
-                            &status_node,
-                            &ctx.configs,
-                            ctx.installed.as_ref(),
-                            &ctx.conflicts,
-                            ctx.interface_error.as_deref(),
-                            ctx.include_peers,
-                            refresh_addresses,
-                        )
-                        .await
-                        .map_err(|error| io::Error::other(error.to_string()))?;
-                        // The same set of IDs can be selected again. Echo the exact request
-                        // that produced this view even if the policies and installed TUN match.
-                        status["selectionGeneration"] = json!(ctx.selection_generation);
-                        if status != previous {
-                            let encoded = status.to_string();
-                            let publish_host = status_host.clone();
-                            tokio::task::spawn_blocking(move || publish_host.publish(&encoded))
-                                .await
-                                .map_err(io::Error::other)??;
-                            previous = status;
-                        }
-                        tokio::select! {
-                            changed = rx.changed() => {
-                                if changed.is_err() {
-                                    return Ok(());
-                                }
-                            }
-                            _ = tick.tick() => {}
-                        }
-                    }
+                    maintain_status(
+                        rx,
+                        |ctx, refresh| {
+                            let status_node = status_node.clone();
+                            async move { session_view(
+                                &status_node, &ctx.configs, ctx.installed.as_ref(), &ctx.conflicts,
+                                ctx.interface_error.as_deref(), ctx.include_peers, refresh,
+                            ).await.map_err(|error| io::Error::other(error.to_string())) }
+                        },
+                        |encoded| {
+                            let host = status_host.clone();
+                            async move { tokio::task::spawn_blocking(move || host.publish(&encoded))
+                                .await.map_err(io::Error::other)? }
+                        },
+                    ).await
                 })));
                 status_tx = Some(tx);
             }
+            let status = status_tx.as_ref().expect("status sender initialized");
             loop {
                 tokio::select! {
+                    _ = status.closed() => return Err(io::Error::other("status worker stopped").into()),
                     changed = profiles.changed() => { changed?; break; }
                     _ = changes.recv() => break,
                     changed = peers.changed() => {
@@ -838,16 +865,8 @@ async fn session_view(
     if refresh_addresses {
         // Refresh missing addresses for already verified memberships. A lookup
         // on an unverified network requires the user to select the peer and network.
-        let missing = speed_networks.iter().filter_map(|(&peer, networks)| {
-            let known = addresses.get(&peer);
-            let network = networks.iter().find(|&&network| {
-                !known.is_some_and(|ips| ips.iter().any(|entry| entry.network_id == network))
-            })?;
-            Some((peer, *network))
-        });
-        for (peer, network) in missing.take(8) {
-            let _ = node.request_peer_network_credentials(peer, network).await;
-        }
+        node.request_missing_peer_network_ips(&speed_networks, &addresses)
+            .await;
     }
     let peers: Vec<_> = peers
         .iter()
@@ -883,6 +902,54 @@ async fn session_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn status_retries_failed_snapshot_and_callback_with_the_latest_context() {
+        let context = StatusContext {
+            selection_generation: 1,
+            configs: BTreeMap::new(),
+            installed: None,
+            conflicts: BTreeSet::new(),
+            interface_error: None,
+            include_peers: true,
+            refresh_generation: 1,
+        };
+        let (tx, rx) = watch::channel(context);
+        let mut sender = Some(tx);
+        let mut reads = 0;
+        let mut writes = 0;
+        let task = maintain_status(
+            rx,
+            |_, refresh| {
+                assert!(refresh);
+                reads += 1;
+                std::future::ready(if reads == 1 {
+                    Err(io::Error::other("test snapshot"))
+                } else {
+                    Ok(json!({"online":true}))
+                })
+            },
+            |encoded| {
+                writes += 1;
+                std::future::ready(if writes == 1 {
+                    sender
+                        .as_ref()
+                        .unwrap()
+                        .send_modify(|ctx| ctx.selection_generation += 1);
+                    Err(io::Error::other("test host callback"))
+                } else {
+                    let view: Value = serde_json::from_str(&encoded).unwrap();
+                    assert_eq!(view["selectionGeneration"], 2);
+                    drop(sender.take());
+                    Ok(())
+                })
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap();
+        assert_eq!((reads, writes), (3, 2));
+    }
 
     #[test]
     fn retained_tunnel_does_not_hide_a_replacement_error() {
