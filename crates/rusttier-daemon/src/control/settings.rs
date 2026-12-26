@@ -73,6 +73,7 @@ async fn capabilities(State(control): State<Control>) -> Json<Capabilities> {
         (false, false)
     };
     Json(Capabilities {
+        moon_file_inspection: true,
         moon_endpoints: cfg!(feature = "moon-endpoints"),
         peer_display_names: cfg!(feature = "peer-display-names"),
         peer_network_ips: cfg!(feature = "peer-network-ips"),

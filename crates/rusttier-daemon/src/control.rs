@@ -99,6 +99,8 @@ struct Control {
     version: (i32, i32, i32),
     // Serialize mutations that pair native node state with local policy or caches.
     mutations: Mutations,
+    // Shared by the HTTP and local-socket routers, never restored across restarts.
+    profile_revisions: Arc<Mutex<networks::ProfileRevisions>>,
     taps: TapStates,
     policies: NetworkPolicies,
     transport: TransportStatus,
@@ -158,6 +160,7 @@ pub fn router(
             node,
             version: rusttier::core_version(),
             mutations: local.mutations,
+            profile_revisions: Arc::default(),
             taps,
             policies,
             transport,

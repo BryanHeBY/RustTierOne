@@ -17,6 +17,10 @@ pub(super) fn routes() -> Router<Control> {
     let routes = Router::new()
         .route("/moon", get(moons))
         .route(
+            "/moon/inspect",
+            post(inspect_moon).layer(DefaultBodyLimit::max(WORLD_MAX_SIZE * 2 + 128)),
+        )
+        .route(
             "/moon/managed",
             get(managed_moons)
                 .post(add_managed_moon)
@@ -51,6 +55,20 @@ pub(super) fn routes() -> Router<Control> {
             post(speed_test).layer(DefaultBodyLimit::max(4096)),
         );
     routes
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectMoon {
+    definition: String,
+}
+
+/// Match the Android JNI inspector. The host must still approve the initial
+/// trust anchor and submit the exact inspected bytes to /moon/managed.
+async fn inspect_moon(Json(input): Json<InspectMoon>) -> Result {
+    let bytes = hex::decode(input.definition).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let id = rusttier::moon_id(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(Json(json!({"id": format!("{id:016x}")})))
 }
 
 #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]

@@ -39,6 +39,85 @@ async fn call(app: &Router, method: &str, path: &str, body: &str) -> (StatusCode
     (status, serde_json::from_slice(&body).ok())
 }
 
+async fn remove_confirmed(app: &Router, tags: &[&str]) -> StatusCode {
+    let mut request = Request::builder()
+        .method("DELETE")
+        .uri(format!("{NETWORK}/profile"))
+        .header("x-zt1-auth", TOKEN);
+    for tag in tags {
+        request = request.header("if-match", *tag);
+    }
+    app.clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+        .status()
+}
+
+async fn verify_profile_deletion(app: &Router) {
+    let join = || async {
+        let (status, row) = call(app, "POST", NETWORK, "{}").await;
+        assert_eq!(status, StatusCode::OK);
+        let token = row.unwrap()["profileRevision"].as_str().unwrap().to_owned();
+        assert_eq!(token.len(), 32);
+        assert!(
+            token
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        format!("\"{token}\"")
+    };
+    let original = join().await;
+    assert_eq!(
+        remove_confirmed(app, &[]).await,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    for invalid in [
+        vec!["*"],
+        vec![original.trim_matches('"')],
+        vec![&original, &original],
+    ] {
+        assert_eq!(
+            remove_confirmed(app, &invalid).await,
+            StatusCode::PRECONDITION_FAILED
+        );
+    }
+    assert_eq!(remove_confirmed(app, &[&original]).await, StatusCode::OK);
+    let new = join().await;
+    assert_ne!(new, original);
+    assert_eq!(
+        remove_confirmed(app, &[&original]).await,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let listed = call(app, "GET", "/network", "").await.1.unwrap();
+    assert_eq!(listed[0]["profileRevision"].to_string(), new);
+    let (_, updated) = call(app, "POST", NETWORK, r#"{"allowGlobal":true}"#).await;
+    assert_ne!(updated.unwrap()["profileRevision"].to_string(), new);
+    assert_eq!(
+        remove_confirmed(app, &[&new]).await,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let (_, paused) = call(
+        app,
+        "PUT",
+        &format!("{NETWORK}/enabled"),
+        r#"{"enabled":false}"#,
+    )
+    .await;
+    let paused = paused.unwrap()["profileRevision"].to_string();
+    assert_eq!(
+        call(app, "GET", NETWORK, "").await.1.unwrap()["profileRevision"].to_string(),
+        paused
+    );
+    let tags = [paused.as_str()];
+    let (a, b) = tokio::join!(remove_confirmed(app, &tags), remove_confirmed(app, &tags));
+    assert!(matches!(
+        (a, b),
+        (StatusCode::OK, StatusCode::PRECONDITION_FAILED)
+            | (StatusCode::PRECONDITION_FAILED, StatusCode::OK)
+    ));
+}
+
 #[tokio::test]
 async fn control_authenticates_and_manages_native_membership() {
     let dir = tempfile::tempdir().unwrap();
@@ -200,6 +279,7 @@ async fn control_authenticates_and_manages_native_membership() {
             StatusCode::OK,
             Some(json!({
                 "moonEndpoints": cfg!(feature = "moon-endpoints"),
+                "moonFileInspection": true,
                 "peerDisplayNames": cfg!(feature = "peer-display-names"),
                 "peerNetworkIps": cfg!(feature = "peer-network-ips"),
                 "networkProbe": cfg!(feature = "network-probe"),
@@ -396,6 +476,7 @@ async fn control_authenticates_and_manages_native_membership() {
         (StatusCode::OK, Some(json!({})))
     );
 
+    verify_profile_deletion(&app).await;
     runtime.shutdown().await.unwrap();
 }
 
@@ -737,7 +818,37 @@ async fn moon_operations_report_pending_seed_requests() {
         }],
     )
     .unwrap();
-    let request = json!({"definition": hex::encode(definition), "name": "Testing Moon"});
+    let inspect = "/moon/inspect";
+    let encoded = hex::encode(definition);
+    let preview = json!({"definition": encoded});
+    assert_eq!(
+        call(&app, "POST", inspect, &preview.to_string()).await,
+        (StatusCode::OK, Some(json!({"id": format!("{world:016x}")})))
+    );
+    for invalid in ["xyz", "", &encoded[..encoded.len() - 2]] {
+        let bad = json!({"definition": invalid});
+        assert_eq!(
+            call(&app, "POST", inspect, &bad.to_string()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let oversized = json!({"definition": "00".repeat(rusttier::WORLD_MAX_SIZE + 128)});
+    assert_eq!(
+        call(&app, "POST", inspect, &oversized.to_string()).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(call(&app, "GET", "/moon", "").await.1, Some(json!([])));
+    assert_eq!(
+        call(&app, "GET", managed, "")
+            .await
+            .1
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let request = json!({"definition": encoded, "name": "Testing Moon"});
     let (status, imported) = call(&app, "POST", managed, &request.to_string()).await;
     assert_eq!(status, StatusCode::OK);
     let imported = imported.unwrap();

@@ -11,6 +11,8 @@ use crate::{ManagementClient, success_body};
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Capabilities {
+    /// Inspect a binary Moon definition before requesting installation.
+    pub moon_file_inspection: bool,
     /// Extended Moon endpoint configuration and connectivity probes.
     pub moon_endpoints: bool,
     /// Reported peer names and local aliases.
