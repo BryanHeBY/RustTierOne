@@ -117,7 +117,7 @@ pub(super) fn generate(template: &Path, out: &mut impl Write) -> Result<(), Box<
     )?;
     let filename = format!("{id:016x}.moon");
     let path = Path::new(&filename);
-    super::files::replace(path, &world)?;
+    publish_from_template(template, path, &world)?;
     writeln!(
         out,
         "wrote {filename} (signed world with timestamp {timestamp})"
@@ -135,11 +135,24 @@ pub(super) fn export_zerotier(
     let mut encoded = serde_json::to_vec_pretty(&projected)?;
     encoded.push(b'\n');
     if let Some(output) = output {
-        super::files::replace(output, &encoded)?;
+        publish_from_template(template, output, &encoded)?;
     } else {
         out.write_all(&encoded)?;
     }
     Ok(())
+}
+
+// A projection drops RustTier-only endpoints. Never publish either kind of
+// generated file over its source, even through a filesystem alias.
+fn publish_from_template(
+    template: &Path,
+    output: &Path,
+    data: &[u8],
+) -> Result<(), Box<dyn Error>> {
+    if output.try_exists()? && same_file::is_same_file(template, output)? {
+        return Err("output would overwrite the input world template".into());
+    }
+    super::files::replace(output, data)
 }
 
 fn project_zerotier(mut file: WorldFile) -> Result<WorldFile, Box<dyn Error>> {
@@ -246,6 +259,21 @@ mod tests {
         let target = temp.path().join("zerotier.json");
         fs::write(&source, serde_json::to_vec(&input).unwrap()).unwrap();
         let mut stdout = Vec::new();
+        let original = fs::read(&source).unwrap();
+        let alias = temp.path().join("alias.json");
+        fs::hard_link(&source, &alias).unwrap();
+        for destination in [&source, &source.with_file_name("./moon.json"), &alias] {
+            let err = export_zerotier(&source, Some(destination), &mut stdout).unwrap_err();
+            assert!(err.to_string().contains("overwrite"));
+            assert_eq!(fs::read(destination).unwrap(), original);
+        }
+        #[cfg(unix)]
+        {
+            let symlink = temp.path().join("linked.json");
+            std::os::unix::fs::symlink(&source, &symlink).unwrap();
+            assert!(export_zerotier(&symlink, Some(&source), &mut stdout).is_err());
+            assert_eq!(fs::read(&source).unwrap(), original);
+        }
         export_zerotier(&source, Some(&target), &mut stdout).unwrap();
         assert!(stdout.is_empty());
         let exported: serde_json::Value =
