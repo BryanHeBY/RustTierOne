@@ -89,6 +89,29 @@ impl Binding {
 
 pub(super) struct Underlay(pub(super) watch::Receiver<Arc<Binding>>);
 
+/// OutgoingPacket::send_udp issues nonblocking writes only while polled. Keep
+/// the watch read guard through each such poll, including TTL/ENOBUFS retries,
+/// but release it before sleeping so a network switch can retire this socket.
+async fn send_current<T>(
+    mut changes: watch::Receiver<Arc<T>>,
+    selected: &Arc<T>,
+    send: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let current = changes.clone();
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        _ = changes.changed() => Err(io::ErrorKind::AddrNotAvailable.into()),
+        result = std::future::poll_fn(|cx| {
+            let guard = current.borrow();
+            if !Arc::ptr_eq(&guard, selected) {
+                return std::task::Poll::Ready(Err(io::ErrorKind::AddrNotAvailable.into()));
+            }
+            send.as_mut().poll(cx)
+        }) => result,
+    }
+}
+
 impl WireTransport for Underlay {
     async fn receive(&self, buffer: &mut [u8]) -> io::Result<IncomingPacket> {
         let mut bindings = self.0.clone();
@@ -118,7 +141,8 @@ impl WireTransport for Underlay {
     }
 
     async fn send(&self, mut packet: OutgoingPacket) -> io::Result<()> {
-        let binding = self.0.borrow().clone();
+        let mut bindings = self.0.clone();
+        let binding = bindings.borrow_and_update().clone();
         if packet.socket != -1 && packet.socket != binding.id {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
@@ -126,52 +150,27 @@ impl WireTransport for Underlay {
             packet.remote = SocketAddr::new(address.to_ipv6_mapped().into(), packet.remote.port());
         }
         let socket = binding.async_socket()?;
-        packet.send_udp(&socket).await
+        send_current(bindings, &binding, packet.send_udp(&socket)).await
     }
 
     async fn send_direct(&self, packet: OutgoingPacket) -> io::Result<()> {
-        let mut bindings = self.0.clone();
-        bindings.borrow_and_update();
-        tokio::select! {
-            biased;
-            _ = bindings.changed() => Err(io::ErrorKind::AddrNotAvailable.into()),
-            result = self.send(packet) => result,
-        }
+        self.send(packet).await
     }
 
     #[cfg(feature = "hosted-service-ports")]
     async fn send_service(
         &self,
-        mut packet: OutgoingPacket,
+        packet: OutgoingPacket,
         authority: Arc<rusttier::ServiceReplyAuthority>,
     ) -> io::Result<()> {
-        let binding = self.0.borrow().clone();
-        if packet.socket != -1 && packet.socket != binding.id {
-            return Err(io::ErrorKind::AddrNotAvailable.into());
-        }
-        if let IpAddr::V4(address) = packet.remote.ip() {
-            packet.remote = SocketAddr::new(address.to_ipv6_mapped().into(), packet.remote.port());
-        }
-        let socket = binding.async_socket()?;
-        loop {
-            if authority.with_current(|| ()).is_err() {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            socket.writable().await?;
-            match authority.with_current(|| socket.try_send_to(&packet.payload, packet.remote))? {
-                Ok(size) if size == packet.payload.len() => return Ok(()),
-                Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        let send = self.send(packet);
+        tokio::pin!(send);
+        std::future::poll_fn(|cx| {
+            authority
+                .with_current(|| send.as_mut().poll(cx))
+                .unwrap_or_else(|error| std::task::Poll::Ready(Err(error)))
+        })
+        .await
     }
 
     fn allow_path(&self, _peer: Option<NodeId>, socket: i64, _remote: SocketAddr) -> bool {
@@ -180,5 +179,47 @@ impl WireTransport for Underlay {
 
     fn accepts_received(&self, packet: &IncomingPacket) -> bool {
         self.allow_path(None, packet.socket, packet.remote)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn switching_twice_cancels_pending_send_and_releases_retired_binding() {
+        let (tx, mut rx) = watch::channel(Arc::new(1));
+        let old = rx.borrow_and_update().clone();
+        let weak = Arc::downgrade(&old);
+        let (ready, stalled) = tokio::sync::oneshot::channel();
+        let (_writable, resumed) = tokio::sync::oneshot::channel::<()>();
+        let attempt = tokio::spawn(async move {
+            send_current(rx, &old, async {
+                ready.send(()).unwrap();
+                resumed.await.unwrap();
+                panic!("retired socket was used")
+            })
+            .await
+        });
+        stalled.await.unwrap();
+        tx.send_replace(Arc::new(2));
+        tx.send_replace(Arc::new(3));
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), attempt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.unwrap_err().kind(), io::ErrorKind::AddrNotAvailable);
+        assert!(weak.upgrade().is_none());
+
+        // Even if the watch notification was already consumed, identity must match.
+        let mut rx = tx.subscribe();
+        let current = rx.borrow_and_update().clone();
+        let stale = Arc::new(3);
+        assert!(
+            send_current(rx.clone(), &stale, async { panic!("stale send") })
+                .await
+                .is_err()
+        );
+        send_current(rx, &current, async { Ok(()) }).await.unwrap();
     }
 }
