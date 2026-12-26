@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 
 use crate::{
     IncomingPacket, NodeId, OutgoingPacket, PathFamily, ResolvedMoonEndpoint, SocketInfo,
@@ -86,6 +86,59 @@ struct Shared {
     incoming: mpsc::Sender<Datagram>,
     closed: broadcast::Sender<i64>,
     connections: RwLock<HashMap<i64, Connection>>,
+    // Dropping the sole receiver retires this listener and all outstanding
+    // handshakes, even when its address is rebound before they finish.
+    listeners: std::sync::Mutex<HashMap<SocketAddr, watch::Receiver<()>>>,
+}
+
+struct ListenerRegistration<'a> {
+    shared: &'a Shared,
+    local: SocketAddr,
+    lifetime: watch::Sender<()>,
+}
+
+impl Shared {
+    fn register_listener(&self, local: SocketAddr) -> io::Result<ListenerRegistration<'_>> {
+        let mut listeners = self.listeners.lock().unwrap();
+        if self.capacity.is_closed() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if listeners.contains_key(&local) {
+            return Err(io::ErrorKind::AddrInUse.into());
+        }
+        let (lifetime, retired) = watch::channel(());
+        listeners.insert(local, retired);
+        Ok(ListenerRegistration {
+            shared: self,
+            local,
+            lifetime,
+        })
+    }
+
+    fn register_connection(
+        &self,
+        socket: i64,
+        connection: Connection,
+        listener: Option<&watch::Sender<()>>,
+    ) -> io::Result<()> {
+        // Serialize the last generation check with close_listener's sweep.
+        let mut connections = self.connections.write().unwrap();
+        if self.capacity.is_closed() || listener.is_some_and(watch::Sender::is_closed) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        connections.insert(socket, connection);
+        Ok(())
+    }
+}
+
+impl Drop for ListenerRegistration<'_> {
+    fn drop(&mut self) {
+        let mut listeners = self.shared.listeners.lock().unwrap();
+        // A canceled task may run its destructor after a replacement started.
+        if !self.lifetime.is_closed() {
+            listeners.remove(&self.local);
+        }
+    }
 }
 
 /// A wire transport that handles direct Moon TCP paths alongside a host's UDP transport.
@@ -110,6 +163,7 @@ impl<T> MoonTcpTransport<T> {
             incoming: sender,
             closed,
             connections: RwLock::new(HashMap::new()),
+            listeners: std::sync::Mutex::new(HashMap::new()),
         });
         let manager = MoonTcpStreams(shared.clone());
         (
@@ -356,6 +410,7 @@ impl<T: WireTransport> WireTransport for MoonTcpTransport<T> {
 impl<T> Drop for MoonTcpTransport<T> {
     fn drop(&mut self) {
         self.shared.capacity.close();
+        self.shared.listeners.lock().unwrap().clear();
         self.shared.connections.write().unwrap().clear();
     }
 }
@@ -383,15 +438,18 @@ impl MoonTcpStreams {
     /// Accept connections from a pre-bound listener for as long as this future is polled.
     pub async fn listen(&self, listener: TcpListener) -> io::Result<()> {
         let local = listener.local_addr()?;
+        let registration = self.0.register_listener(local)?;
         let mut sessions = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
+                _ = registration.lifetime.closed() => return Ok(()),
                 accepted = listener.accept() => {
                     let (stream, remote) = accepted?;
                     if let Ok(permit) = self.0.capacity.clone().try_acquire_owned() {
                         let shared = self.0.clone();
+                        let lifetime = registration.lifetime.clone();
                         sessions.spawn(async move {
-                            let _ = attach(shared, stream, remote, None, Some(local), permit).await;
+                            let _ = attach(shared, stream, remote, None, Some((local, lifetime)), permit).await;
                         });
                     }
                 }
@@ -430,9 +488,11 @@ impl MoonTcpStreams {
         self.0.connections.write().unwrap().remove(&socket);
     }
 
-    /// Close inbound sessions when their listener configuration is retired.
+    /// Stop accepting connections, retire pending handshakes and close inbound
+    /// sessions for this listener. Returns the attached sockets to retire.
     pub fn close_listener(&self, local: SocketAddr) -> Vec<i64> {
         let mut connections = self.0.connections.write().unwrap();
+        self.0.listeners.lock().unwrap().remove(&local);
         let mut retired = Vec::new();
         connections.retain(|socket, connection| {
             if connection.listener == Some(local) {
@@ -451,7 +511,7 @@ async fn attach(
     mut stream: TcpStream,
     remote: SocketAddr,
     expected: Option<u64>,
-    listener: Option<SocketAddr>,
+    listener: Option<(SocketAddr, watch::Sender<()>)>,
     permit: OwnedSemaphorePermit,
 ) -> io::Result<i64> {
     stream.set_nodelay(true)?;
@@ -471,18 +531,19 @@ async fn attach(
     #[cfg(feature = "speed-diagnostics")]
     let observations = Observations::default();
     let (stop, stopped) = oneshot::channel();
-    shared.connections.write().unwrap().insert(
+    shared.register_connection(
         socket,
         Connection {
             remote,
             expected,
-            listener,
+            listener: listener.as_ref().map(|(local, _)| *local),
             outgoing,
             #[cfg(feature = "speed-diagnostics")]
             observations: observations.clone(),
             _stop: stop,
         },
-    );
+        listener.as_ref().map(|(_, lifetime)| lifetime),
+    )?;
     let (reader, writer) = stream.into_split();
     tokio::spawn(async move {
         let _permit = permit;
@@ -741,6 +802,52 @@ mod tests {
         async fn send(&self, _: OutgoingPacket) -> io::Result<()> {
             Err(io::ErrorKind::NotConnected.into())
         }
+    }
+
+    #[test]
+    fn listener_retirement_fences_handshakes_even_after_rebinding_the_address() {
+        let (wire, streams) = MoonTcpTransport::new(NoUdp);
+        let local = "192.0.2.3:9993".parse().unwrap();
+        let connection = || Connection {
+            remote: "192.0.2.4:23456".parse().unwrap(),
+            expected: None,
+            listener: Some(local),
+            outgoing: mpsc::channel(1).0,
+            #[cfg(feature = "speed-diagnostics")]
+            observations: Observations::default(),
+            _stop: oneshot::channel().0,
+        };
+
+        let old = streams.0.register_listener(local).unwrap();
+        let pending = old.lifetime.clone();
+        streams
+            .0
+            .register_connection(1, connection(), Some(&pending))
+            .unwrap();
+        assert_eq!(streams.close_listener(local), vec![1]);
+        let replacement = streams.0.register_listener(local).unwrap();
+        drop(old);
+        // An already accepted socket can complete the preface after retirement.
+        assert_eq!(
+            streams
+                .0
+                .register_connection(2, connection(), Some(&pending))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotConnected
+        );
+        streams
+            .0
+            .register_connection(3, connection(), Some(&replacement.lifetime))
+            .unwrap();
+        assert_eq!(streams.close_listener(local), vec![3]);
+        drop(wire);
+        assert!(
+            streams
+                .0
+                .register_connection(4, connection(), None)
+                .is_err()
+        );
     }
 
     #[test]
