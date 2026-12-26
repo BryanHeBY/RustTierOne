@@ -38,7 +38,6 @@ impl HostedOwnedIpGate {
         self.0.read().is_ok_and(|active| *active)
     }
 
-    #[cfg(feature = "hosted-service-ports")]
     pub(crate) fn with_current<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
         let active = self.0.read().ok()?;
         (*active).then(action)
@@ -219,6 +218,16 @@ impl SharedState {
         {
             return false;
         }
+        if active.transport_local.is_some_and(|old| old != local) {
+            // Route and selection can stay unchanged across a host TUN rebind.
+            // Revoke every writer that captured the old address before publishing the new one.
+            active.gate.retire();
+            active.gate = HostedOwnedIpGate::new();
+            self.rx_queue.clear();
+            if let Some(inbox) = &self.inbox {
+                inbox.advance();
+            }
+        }
         active.transport_local = Some(local);
         true
     }
@@ -228,6 +237,7 @@ impl SharedState {
         route: i64,
         network: u64,
         entrance: Ipv4Addr,
+        local: Option<Ipv4Addr>,
     ) -> Option<HostedOwnedIpGate> {
         if self.stopped {
             return None;
@@ -237,6 +247,7 @@ impl SharedState {
             || !active.acknowledged
             || !active.gate.is_active()
             || active.transport_local.is_none()
+            || (local.is_some() && active.transport_local != local)
         {
             return None;
         }
@@ -316,9 +327,10 @@ impl HostedSessionHandle {
         route: i64,
         network: u64,
         entrance: Ipv4Addr,
+        local: Option<Ipv4Addr>,
     ) -> Option<HostedOwnedIpGate> {
         let state = self.state.lock().ok()?;
-        state.owned_ip_gate(route, network, entrance)
+        state.owned_ip_gate(route, network, entrance, local)
     }
 
     pub(super) fn publish_retired(&self, retired: Vec<(i64, i64)>) {
@@ -503,7 +515,12 @@ impl HostedSessionHandle {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        state.acknowledge_transport(route, selection, physical, local)
+        let accepted = state.acknowledge_transport(route, selection, physical, local);
+        drop(state);
+        if accepted {
+            self.ack_watch.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        accepted
     }
 
     pub(crate) fn private_peer_credential(
@@ -544,7 +561,7 @@ impl HostedSessionHandle {
     }
 
     pub(crate) fn submit(&self, route: i64, packet: Vec<u8>) -> i32 {
-        let (sender, gateway) = {
+        let (sender, gateway, gate) = {
             let Ok(state) = self.state.lock() else {
                 return -1;
             };
@@ -566,17 +583,17 @@ impl HostedSessionHandle {
             let Some(sender) = state.senders.get(&id).cloned() else {
                 return -1;
             };
-            (sender, gateway)
+            (sender, gateway, active.gate.clone())
         };
-        match sender.enqueue(packet, gateway) {
-            Ok(()) => 1,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
-            Err(_) => -1,
+        match gate.with_current(|| sender.enqueue(packet, gateway)) {
+            Some(Ok(())) => 1,
+            Some(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => 0,
+            _ => -1,
         }
     }
 
     pub(crate) fn write_next(&self, route: i64) -> i32 {
-        let packet = loop {
+        let (packet, gate) = loop {
             let Ok(mut state) = self.state.lock() else {
                 return -1;
             };
@@ -597,17 +614,22 @@ impl HostedSessionHandle {
                 && packet_endpoints(candidate.packet())
                     .is_some_and(|(_, dst)| active.plan.accepts_local_address(id, dst))
             {
-                break candidate;
+                break (candidate, active.gate.clone());
             }
         };
-        if !packet.is_deliverable() {
-            return -2;
-        }
-        let expected = packet.packet().len();
-        match self.host.write_hosted_packet(packet.packet()) {
-            Ok(written) if written as usize == expected => written,
-            _ => -2,
-        }
+        // No session mutex across JNI. The nonblocking final-write callback
+        // cannot reenter RustTier, and retirement waits for this guard.
+        gate.with_current(|| {
+            if !packet.is_deliverable() {
+                return -2;
+            }
+            let expected = packet.packet().len();
+            match self.host.write_hosted_packet(packet.packet()) {
+                Ok(written) if written as usize == expected => written,
+                _ => -2,
+            }
+        })
+        .unwrap_or(-1)
     }
 
     pub(crate) fn refresh(&self) -> bool {
@@ -740,7 +762,7 @@ mod tests {
         assert!(!old_gate.is_active());
         assert!(
             state
-                .owned_ip_gate(route, 0x1111_2222_3333_4444, ip)
+                .owned_ip_gate(route, 0x1111_2222_3333_4444, ip, Some(ip))
                 .is_none()
         );
 
@@ -752,7 +774,7 @@ mod tests {
         assert!(accepted);
         assert!(state.acknowledge_transport(route, 1, 1, ip));
         let new_gate = state
-            .owned_ip_gate(route, 0x1111_2222_3333_4444, ip)
+            .owned_ip_gate(route, 0x1111_2222_3333_4444, ip, Some(ip))
             .expect("retry must restore owned_ip_gate");
         assert!(new_gate.is_active());
         assert!(!old_gate.is_active());
@@ -761,6 +783,30 @@ mod tests {
         let (accepted, _) = state.acknowledge(route, 1, 1, 1);
         assert!(accepted);
         assert!(new_gate.is_active());
+    }
+
+    #[test]
+    fn transport_change_invalidates_queued_and_borrowed_writes() {
+        let mut state = SharedState::default();
+        let ip = Ipv4Addr::new(10, 2, 0, 1);
+        let local = Ipv4Addr::new(10, 3, 0, 1);
+        let replacement = Ipv4Addr::new(10, 3, 0, 2);
+        state.inbox = Some(Arc::new(OwnedIpInbox::default()));
+        assert!(state.install_proposal(&AtomicI64::new(1), 1, Some(sample_plan(3, ip)), 1));
+        assert!(state.acknowledge(1, 1, 1, 1).0);
+        assert!(state.acknowledge_transport(1, 1, 1, local));
+        let gate = state.owned_ip_gate(1, 3, ip, Some(local)).unwrap();
+        let epoch = state.inbox.as_ref().unwrap().epoch();
+        assert!(state.acknowledge_transport(1, 1, 1, local));
+        assert!(gate.is_active());
+        assert!(state.acknowledge_transport(1, 1, 1, replacement));
+        assert_ne!(state.inbox.as_ref().unwrap().epoch(), epoch);
+        assert_eq!(gate.with_current(|| 1), None);
+        assert!(state.owned_ip_gate(1, 3, ip, Some(local)).is_none());
+        let next = state.owned_ip_gate(1, 3, ip, Some(replacement)).unwrap();
+        assert_eq!(next.with_current(|| 1), Some(1));
+        state.retire_active();
+        assert_eq!(next.with_current(|| 1), None);
     }
 
     #[test]

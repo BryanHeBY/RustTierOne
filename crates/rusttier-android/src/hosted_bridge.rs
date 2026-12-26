@@ -206,8 +206,9 @@ pub(super) fn owned_ip_gate(
     route: i64,
     network: u64,
     entrance: Ipv4Addr,
+    local: Ipv4Addr,
 ) -> Option<HostedOwnedIpGate> {
-    lookup_session(session)?.owned_ip_gate(route, network, entrance)
+    lookup_session(session)?.owned_ip_gate(route, network, entrance, Some(local))
 }
 
 #[cfg(feature = "hosted-service-ports")]
@@ -434,7 +435,7 @@ extern "system" fn Java_org_rusttier_android_RustTierHostedNative_serviceEvidenc
     }
     let entrance_addr = Ipv4Addr::from((entrance as u32).to_be_bytes());
     if handle
-        .owned_ip_gate(route, network as u64, entrance_addr)
+        .owned_ip_gate(route, network as u64, entrance_addr, None)
         .is_some()
     {
         1

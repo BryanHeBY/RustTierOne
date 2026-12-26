@@ -5,7 +5,7 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rusttier::{IpSender, NetworkConfig, NetworkStatus, NodeHandle, ReceivedIpPacket};
+use rusttier::{IpSender, NetworkConfig, NetworkStatus, NodeHandle};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
@@ -34,9 +34,9 @@ pub(super) async fn run(
 ) -> Result<(), Box<dyn Error>> {
     let mut overlays = BTreeMap::<u64, Overlay>::new();
     let mut applied_addresses = BTreeMap::<u64, Vec<rusttier::AddressPrefix>>::new();
-    let mut current_policies = BTreeMap::new();
+    // The node may have restored enabled memberships even when the first selection is empty.
+    let mut current_policies = None;
     let (change_tx, mut changes) = mpsc::channel::<()>(1);
-    let (rx_tx, mut rx_rx) = mpsc::channel::<(u64, ReceivedIpPacket)>(MAX_RX_QUEUE);
     let mut status_tick = tokio::time::interval(Duration::from_secs(2));
     status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_status = Value::Null;
@@ -45,7 +45,7 @@ pub(super) async fn run(
 
     loop {
         let (selection_id, desired) = profiles.borrow_and_update().clone();
-        if current_policies != desired {
+        if current_policies.as_ref() != Some(&desired) {
             for membership in node.network_memberships().await? {
                 if membership.enabled && !desired.contains_key(&membership.id) {
                     node.set_network_enabled(membership.id, false).await?;
@@ -64,11 +64,23 @@ pub(super) async fn run(
                 let sender = port.sender();
                 let mut updates = config.clone();
                 let change_tx = change_tx.clone();
-                let rx_tx = rx_tx.clone();
+                let reader_handle = handle.clone();
+                let mut installation = handle.ack_watch.subscribe();
                 let reader = tokio::spawn(async move {
+                    let handle = reader_handle;
                     loop {
+                        installation.borrow_and_update();
+                        let gate = handle
+                            .state
+                            .lock()
+                            .unwrap()
+                            .active
+                            .as_ref()
+                            .filter(|active| active.acknowledged)
+                            .map(|active| active.gate.clone());
                         tokio::select! {
                             biased;
+                            _ = installation.changed() => continue,
                             update = updates.changed() => {
                                 if update.is_err() {
                                     break;
@@ -79,7 +91,17 @@ pub(super) async fn run(
                                 let Some(packet) = packet else {
                                     break;
                                 };
-                                let _ = rx_tx.try_send((id, packet));
+                                // Do not let a packet sit in an unversioned queue between
+                                // the IP port and a replacement TUN (even with the same IP).
+                                let Some(gate) = gate else { continue };
+                                {
+                                    let mut state = handle.state.lock().unwrap();
+                                    if !gate.is_active() || state.rx_queue.len() >= MAX_RX_QUEUE {
+                                        continue;
+                                    }
+                                    state.rx_queue.push_back((id, packet));
+                                }
+                                let _ = handle.host.hosted_changed();
                             }
                         }
                     }
@@ -99,7 +121,7 @@ pub(super) async fn run(
                     },
                 );
             }
-            current_policies = desired;
+            current_policies = Some(desired);
         }
 
         let configs: BTreeMap<u64, Option<NetworkConfig>> = overlays
@@ -108,7 +130,7 @@ pub(super) async fn run(
             .collect();
         ack_rx.borrow_and_update();
         let binding_id = binding_watch.borrow_and_update().id();
-        let plan = HostedRoutePlan::build(&configs, &current_policies);
+        let plan = HostedRoutePlan::build(&configs, current_policies.as_ref().unwrap());
         handle.install_proposal(selection_id, plan, binding_id);
         let ack_plan = {
             let state = handle.state.lock().unwrap();
@@ -137,8 +159,12 @@ pub(super) async fn run(
         {
             let encoded = status.to_string();
             let host = handle.host.clone();
-            let _ = tokio::task::spawn_blocking(move || host.publish_status(&encoded)).await;
-            last_status = status;
+            if matches!(
+                tokio::task::spawn_blocking(move || host.publish_status(&encoded)).await,
+                Ok(Ok(_))
+            ) {
+                last_status = status;
+            }
         }
 
         loop {
@@ -153,28 +179,13 @@ pub(super) async fn run(
                     break;
                 }
                 _ = changes.recv() => break,
-                Some((id, packet)) = rx_rx.recv() => {
-                    let notify = {
-                        let mut state = handle.state.lock().unwrap();
-                        if state.rx_queue.len() < MAX_RX_QUEUE {
-                            state.rx_queue.push_back((id, packet));
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if notify {
-                        let _ = handle.host.hosted_changed();
-                    }
-                }
                 _ = status_tick.tick() => {
                     if let Some(status) = build_status(node, handle, selection_id, &configs).await?
                         && status != last_status
                     {
                         let encoded = status.to_string();
                         let host = handle.host.clone();
-                        let _ = tokio::task::spawn_blocking(move || host.publish_status(&encoded)).await;
-                        last_status = status;
+                        if matches!(tokio::task::spawn_blocking(move || host.publish_status(&encoded)).await, Ok(Ok(_))) { last_status = status; }
                     }
                 }
             }

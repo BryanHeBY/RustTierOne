@@ -503,8 +503,13 @@ fn open(
     let entrance_bytes = (entrance as u32).to_be_bytes();
     let inbox = hosted_bridge::owned_ip_inbox(session)?;
     let node = hosted_bridge::node_handle_for_session(session)?;
-    let route_gate =
-        hosted_bridge::owned_ip_gate(session, route, network as u64, entrance_bytes.into())?;
+    let route_gate = hosted_bridge::owned_ip_gate(
+        session,
+        route,
+        network as u64,
+        entrance_bytes.into(),
+        local.into(),
+    )?;
     let epoch = inbox.epoch();
     if epoch == 0 {
         return None;
