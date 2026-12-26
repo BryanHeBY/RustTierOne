@@ -70,6 +70,8 @@ import kotlinx.coroutines.withContext
 import org.rusttier.android.perapp.AppBulkAction
 import org.rusttier.android.perapp.InstalledApp
 import org.rusttier.android.perapp.InstalledAppsRepository
+import org.rusttier.android.perapp.ParsedPerAppList
+import org.rusttier.android.perapp.PerAppImport
 import org.rusttier.android.perapp.PerAppListCodec
 import org.rusttier.android.perapp.PerAppMode
 import org.rusttier.android.perapp.PerAppPickerState
@@ -89,6 +91,7 @@ data class PerAppPickerNotice(
     val warnings: List<String> = emptyList(),
     val lastError: String? = null,
     val loadFailed: Boolean = false,
+    val blockSave: Boolean = false,
 )
 
 @Composable
@@ -148,8 +151,10 @@ fun RustTierPerAppRoute(
     var saving by remember { mutableStateOf(false) }
     var reload by remember { mutableStateOf(0) }
     var resetRequested by remember { mutableStateOf(false) }
+    var clearRequested by remember { mutableStateOf(false) }
 
     val saveFailedText = stringResource(R.string.rusttier_perapp_save_failed)
+    val mismatchText = stringResource(R.string.rusttier_perapp_mismatch)
 
     BackHandler(onBack = onBack)
 
@@ -166,10 +171,10 @@ fun RustTierPerAppRoute(
             val census = catalog.installedPackageNames()
             summary = loadedSummary
             installedPackages = census
-            val initialSelected = if (host.pruneUninstalledOnOpen) {
-                PerAppSelection.pruneUninstalled(loadedSummary.policy.packages, census)
-            } else {
-                loadedSummary.policy.packages
+            // A missing package must remain visible and removable, never become an implicit clear.
+            val initialSelected = loadedSummary.policy.packages
+            val missingRows = (initialSelected - apps.map { it.packageName }.toSet()).map {
+                InstalledApp(it, it, isSystem = true)
             }
             state = PerAppPickerState(
                 loading = false,
@@ -177,7 +182,7 @@ fun RustTierPerAppRoute(
                 selected = initialSelected,
                 includeRoot = loadedSummary.policy.includeRoot,
                 allUsers = loadedSummary.policy.allUsers,
-                apps = apps,
+                apps = apps + missingRows,
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -199,24 +204,41 @@ fun RustTierPerAppRoute(
         }
     }
 
-    val saveAction: () -> Unit = {
-        if (!saving && !state.loading && !summary.loadFailed) {
-            saving = true
-            scope.launch {
-                val targetPolicy = state.toPolicy()
-                val result = host.savePolicy(targetPolicy)
-                saving = false
-                result.onSuccess { updated ->
-                    summary = updated
-                    onBack()
-                }.onFailure { error ->
-                    val detail = error.message?.takeIf(String::isNotBlank)
-                    snackbarHostState.showSnackbar(
-                        if (detail != null) "$saveFailedText: $detail" else saveFailedText,
-                    )
+    fun saveDraft() {
+        if (saving || state.loading || summary.loadFailed || inspection?.lastError != null) return
+        saving = true
+        val draft = state
+        scope.launch {
+            try {
+                summary = savePerAppDraft(host, draft, mismatchText)
+                onBack()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val detail = error.message?.takeIf(String::isNotBlank)
+                scope.launch {
+                    snackbarHostState.showSnackbar(if (detail != null) "$saveFailedText: $detail" else saveFailedText)
                 }
+            } finally {
+                saving = false
             }
         }
+    }
+
+    if (clearRequested) {
+        AlertDialog(
+            onDismissRequest = { clearRequested = false },
+            text = { Text(stringResource(R.string.rusttier_perapp_clear_confirm)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    clearRequested = false
+                    saveDraft()
+                }) { Text(stringResource(R.string.rusttier_perapp_reset)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { clearRequested = false }) { Text(stringResource(R.string.rusttier_perapp_cancel)) }
+            },
+        )
     }
 
     if (resetRequested) {
@@ -252,7 +274,10 @@ fun RustTierPerAppRoute(
         state = state,
         installedPackages = installedPackages,
         onStateChange = { state = it },
-        onSave = saveAction,
+        onSave = {
+            if (state.selected.isEmpty() && summary.policy.mode != PerAppMode.All) clearRequested = true
+            else saveDraft()
+        },
         onBack = onBack,
         loadIcon = { pkg ->
             if (iconCache.containsKey(pkg)) {
@@ -280,6 +305,7 @@ fun RustTierPerAppRoute(
             warnings = currentInspection?.warnings ?: summary.warnings,
             lastError = summary.lastError ?: currentInspection?.lastError,
             loadFailed = summary.loadFailed,
+            blockSave = currentInspection?.lastError != null,
         ),
         onRetry = { reload++ },
         onReset = if (summary.canReset) ({ resetRequested = true }) else null,
@@ -315,11 +341,51 @@ fun PerAppPickerScreen(
     val scheme = RustTierTheme.colorScheme
     val extended = RustTierTheme.colors
     var menuOpen by remember { mutableStateOf(false) }
+    var pendingImport by remember { mutableStateOf<ParsedPerAppList?>(null) }
 
     val importedFormat = stringResource(R.string.rusttier_perapp_imported)
     val importInvalidText = stringResource(R.string.rusttier_perapp_import_invalid)
     val unsupportedText = stringResource(R.string.rusttier_perapp_unsupported)
+    val tooLarge = stringResource(R.string.rusttier_perapp_too_large, PerAppPolicy.MAX_PACKAGES)
+    val noCatalog = stringResource(R.string.rusttier_perapp_no_catalog)
     val editing = !state.loading && !saving && notice.supported && !notice.loadFailed
+
+    fun notify(message: String) {
+        scope.launch { snackbarHostState.showSnackbar(message) }
+    }
+
+    fun change(next: PerAppPickerState) {
+        if (next.selected.size > PerAppPolicy.MAX_PACKAGES) notify(tooLarge) else onStateChange(next)
+    }
+
+    fun applyImport(list: ParsedPerAppList) {
+        if (list.packages.isEmpty()) return
+        change(state.copy(selectionMode = list.selectionMode ?: state.selectionMode, selected = list.packages))
+        notify(String.format(importedFormat, list.packages.size, list.invalid + list.duplicates + list.uninstalled))
+    }
+
+    pendingImport?.let { list ->
+        AlertDialog(
+            onDismissRequest = { pendingImport = null },
+            text = {
+                Text(stringResource(
+                    R.string.rusttier_perapp_import_review,
+                    list.packages.size, list.invalid, list.duplicates, list.uninstalled,
+                ))
+            },
+            confirmButton = {
+                if (list.packages.isNotEmpty()) {
+                    TextButton(
+                        enabled = editing,
+                        onClick = { pendingImport = null; applyImport(list) },
+                    ) { Text(stringResource(R.string.rusttier_perapp_replace)) }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingImport = null }) { Text(stringResource(R.string.rusttier_perapp_cancel)) }
+            },
+        )
+    }
 
     Scaffold(
         modifier = modifier,
@@ -370,7 +436,7 @@ fun PerAppPickerScreen(
                                     } else {
                                         AppBulkAction.SelectVisibleThirdParty
                                     }
-                                    onStateChange(
+                                    change(
                                         state.copy(
                                             selected = PerAppSelection.applyBulkAction(
                                                 state.selected,
@@ -386,7 +452,7 @@ fun PerAppPickerScreen(
                                 enabled = visible.isNotEmpty(),
                                 onClick = {
                                     menuOpen = false
-                                    onStateChange(
+                                    change(
                                         state.copy(
                                             selected = PerAppSelection.applyBulkAction(
                                                 state.selected,
@@ -412,7 +478,16 @@ fun PerAppPickerScreen(
                                 },
                             )
                             DropdownMenuItem(
+                                text = { Text(stringResource(R.string.rusttier_perapp_clear)) },
+                                enabled = state.selected.isNotEmpty(),
+                                onClick = {
+                                    menuOpen = false
+                                    change(state.copy(selected = emptySet()))
+                                },
+                            )
+                            DropdownMenuItem(
                                 text = { Text(stringResource(R.string.rusttier_perapp_export)) },
+                                enabled = state.selected.isNotEmpty(),
                                 onClick = {
                                     menuOpen = false
                                     val encoded = PerAppListCodec.encode(state.selectionMode, state.selected)
@@ -431,39 +506,30 @@ fun PerAppPickerScreen(
                                 text = { Text(stringResource(R.string.rusttier_perapp_import)) },
                                 onClick = {
                                     menuOpen = false
-                                    val text = if (readClipboardText != null) {
-                                        readClipboardText()
-                                    } else {
-                                        val clipboard = context.getSystemService(ClipboardManager::class.java)
-                                        clipboard?.primaryClip
-                                            ?.takeIf { it.itemCount > 0 }
-                                            ?.getItemAt(0)
-                                            ?.coerceToText(context)
-                                            ?.toString()
+                                    val text = try {
+                                        if (readClipboardText != null) readClipboardText()
+                                        else context.getSystemService(ClipboardManager::class.java)
+                                            ?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text
+                                    } catch (_: Exception) {
+                                        null
                                     }
-                                    val parsed = text?.let(PerAppListCodec::parse)
-                                    if (parsed == null) {
-                                        scope.launch { snackbarHostState.showSnackbar(importInvalidText) }
+                                    if (text == null) {
+                                        notify(importInvalidText)
+                                    } else if (text.length > PerAppListCodec.MAX_TEXT_CHARS) {
+                                        notify(tooLarge)
                                     } else {
-                                        val applied = if (pruneUninstalled) {
-                                            PerAppSelection.pruneUninstalled(
-                                                parsed.packages,
-                                                installedPackages,
-                                            )
-                                        } else {
-                                            parsed.packages
-                                        }
-                                        val skipped = parsed.packages.size - applied.size
-                                        onStateChange(
-                                            state.copy(
-                                                selectionMode = parsed.selectionMode ?: state.selectionMode,
-                                                selected = applied,
-                                            ),
-                                        )
-                                        scope.launch {
-                                            snackbarHostState.showSnackbar(
-                                                String.format(importedFormat, applied.size, skipped),
-                                            )
+                                        val census = installedPackages.takeIf { pruneUninstalled }
+                                        when (val result = PerAppListCodec.preview(text.toString(), census)) {
+                                            PerAppImport.TooLarge -> notify(tooLarge)
+                                            PerAppImport.CatalogUnavailable -> notify(noCatalog)
+                                            is PerAppImport.Preview -> {
+                                                val list = result.list
+                                                when {
+                                                    list.needsConfirmation -> pendingImport = list
+                                                    list.packages.isEmpty() -> notify(importInvalidText)
+                                                    else -> applyImport(list)
+                                                }
+                                            }
                                         }
                                     }
                                 },
@@ -472,7 +538,7 @@ fun PerAppPickerScreen(
                     }
                     IconButton(
                         onClick = onSave,
-                        enabled = editing,
+                        enabled = editing && !notice.blockSave && state.selected.size <= PerAppPolicy.MAX_PACKAGES,
                     ) {
                         Icon(
                             painter = painterResource(R.drawable.ic_rusttier_check),
@@ -665,7 +731,7 @@ fun PerAppPickerScreen(
                         checked = app.packageName in state.selected,
                         enabled = editing,
                         onToggle = {
-                            onStateChange(
+                            change(
                                 state.copy(
                                     selected = PerAppSelection.toggleApp(state.selected, app.packageName),
                                 ),

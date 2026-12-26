@@ -5,4 +5,11 @@
     <string name="rusttier_perapp_reset">重置为全部应用</string>
     <string name="rusttier_perapp_reset_confirm">要丢弃无法读取的规则吗？下次连接 VPN 时，全部应用都将使用 RustTier。</string>
     <string name="rusttier_perapp_cancel">取消</string>
+    <string name="rusttier_perapp_clear">清空选择</string>
+    <string name="rusttier_perapp_clear_confirm">要移除分应用限制吗？全部应用都将使用 RustTier。</string>
+    <string name="rusttier_perapp_mismatch">保存后未能核实规则，已保留当前编辑内容。</string>
+    <string name="rusttier_perapp_too_large">列表过大。最多 %1$d 个不同应用、16384 行和 2097152 个字符。</string>
+    <string name="rusttier_perapp_no_catalog">无法核实安装情况，请重新打开分应用页面后重试。</string>
+    <string name="rusttier_perapp_import_review">可用 %1$d 个，无效 %2$d 行，重复 %3$d 行，未安装 %4$d 个。只有可用应用可以替换现有选择。</string>
+    <string name="rusttier_perapp_replace">替换选择</string>
 </resources>

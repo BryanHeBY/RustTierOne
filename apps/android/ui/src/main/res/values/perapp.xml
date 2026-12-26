@@ -5,4 +5,11 @@
     <string name="rusttier_perapp_reset">Reset to all apps</string>
     <string name="rusttier_perapp_reset_confirm">Discard the unreadable rules? All apps will use RustTier on the next VPN connection.</string>
     <string name="rusttier_perapp_cancel">Cancel</string>
+    <string name="rusttier_perapp_clear">Clear selection</string>
+    <string name="rusttier_perapp_clear_confirm">Remove the per-app filter? All apps will use RustTier.</string>
+    <string name="rusttier_perapp_mismatch">Could not verify the saved policy. Your draft is still open.</string>
+    <string name="rusttier_perapp_too_large">List too large. Limit the input to %1$d distinct apps, 16384 lines and 2097152 characters.</string>
+    <string name="rusttier_perapp_no_catalog">Cannot verify installed apps. Reopen the picker and try again.</string>
+    <string name="rusttier_perapp_import_review">%1$d available, %2$d invalid, %3$d duplicates, %4$d uninstalled. Only available apps can replace the selection.</string>
+    <string name="rusttier_perapp_replace">Replace selection</string>
 </resources>
