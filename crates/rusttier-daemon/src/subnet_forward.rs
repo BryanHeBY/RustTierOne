@@ -86,7 +86,9 @@ pub(crate) fn resolve_local_subnet_target(
     link_names: &HashMap<u32, String>,
 ) -> Option<ResolvedLocalTarget> {
     let subnet = subnet.trunc();
-    if subnet.prefix_len() == 0 {
+    // The standard Linux client manages addresses and routes in main. Subnet
+    // forwarding needs a separately configured policy-routing table.
+    if rt_table.is_main() || subnet.prefix_len() == 0 {
         return None;
     }
     let expected_family = match subnet {
@@ -512,7 +514,8 @@ impl SysctlForwarding {
             .unwrap_or_else(|| Path::new("/proc/sys/net"))
     }
 
-    fn reconcile(&mut self, grants: &BTreeSet<ForwardingGrant>) {
+    fn reconcile(&mut self, grants: &BTreeSet<ForwardingGrant>) -> io::Result<()> {
+        let mut first_error = None;
         let mut needed = BTreeSet::new();
         let mut needed_v4 = BTreeSet::new();
         for grant in grants {
@@ -528,19 +531,28 @@ impl SysctlForwarding {
         let to_restore: Vec<_> = self.saved.difference(&needed).cloned().collect();
         for key in to_restore {
             let path = sysctl_path(&base, key.0, &key.1, "forwarding");
-            let _ = fs::write(&path, "0\n");
-            self.saved.remove(&key);
+            match update_sysctl(&path, "1", "0\n", true) {
+                Ok(_) => {
+                    self.saved.remove(&key);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
         }
         for key in needed {
             if self.saved.contains(&key) {
                 continue;
             }
             let path = sysctl_path(&base, key.0, &key.1, "forwarding");
-            if let Ok(current) = fs::read_to_string(&path)
-                && current.trim() == "0"
-                && fs::write(&path, "1\n").is_ok()
-            {
-                self.saved.insert(key);
+            match update_sysctl(&path, "0", "1\n", false) {
+                Ok(true) => {
+                    self.saved.insert(key);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
         let rp_to_restore: Vec<_> = self
@@ -550,37 +562,44 @@ impl SysctlForwarding {
             .collect();
         for iface in rp_to_restore {
             let path = sysctl_path(&base, FirewallFamily::V4, &iface, "rp_filter");
-            let _ = fs::write(&path, "1\n");
-            self.rp_filter_relaxed.remove(&iface);
+            match update_sysctl(&path, "2", "1\n", true) {
+                Ok(_) => {
+                    self.rp_filter_relaxed.remove(&iface);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
         }
         for iface in needed_v4 {
             if self.rp_filter_relaxed.contains(&iface) {
                 continue;
             }
             let path = sysctl_path(&base, FirewallFamily::V4, &iface, "rp_filter");
-            if let Ok(current) = fs::read_to_string(&path)
-                && current.trim() == "1"
-                && fs::write(&path, "2\n").is_ok()
-            {
-                self.rp_filter_relaxed.insert(iface);
+            match update_sysctl(&path, "1", "2\n", true) {
+                Ok(true) => {
+                    self.rp_filter_relaxed.insert(iface);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
+        first_error.map_or(Ok(()), Err)
     }
+}
 
-    fn restore_all(&mut self) {
-        let base = self.base_dir().to_path_buf();
-        let keys: Vec<_> = self.saved.iter().cloned().collect();
-        for key in keys {
-            let path = sysctl_path(&base, key.0, &key.1, "forwarding");
-            let _ = fs::write(&path, "0\n");
-            self.saved.remove(&key);
+/// Only undo values we still own. A removed interface no longer needs cleanup.
+fn update_sysctl(path: &Path, expected: &str, value: &str, missing_ok: bool) -> io::Result<bool> {
+    match fs::read_to_string(path) {
+        Ok(current) if current.trim() == expected => {
+            fs::write(path, value)?;
+            Ok(true)
         }
-        let rp_keys: Vec<_> = self.rp_filter_relaxed.iter().cloned().collect();
-        for iface in rp_keys {
-            let path = sysctl_path(&base, FirewallFamily::V4, &iface, "rp_filter");
-            let _ = fs::write(&path, "1\n");
-            self.rp_filter_relaxed.remove(&iface);
-        }
+        Ok(_) => Ok(false),
+        Err(error) if missing_ok && error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -801,33 +820,30 @@ impl FirewallExecutor for SystemFirewallExecutor {
                 "iptables binary unavailable",
             ));
         };
-        let result = (|| -> io::Result<()> {
-            let cmds = iptables_apply_commands(grants, family);
-            for cmd in &cmds {
-                let is_create = cmd.iter().any(|arg| arg == "-N");
-                if is_create {
-                    let _ = Self::run_iptables(bin, cmd);
-                } else {
-                    Self::run_iptables(bin, cmd)?;
-                }
+        let cmds = iptables_apply_commands(grants, family);
+        for cmd in &cmds {
+            let is_create = cmd.iter().any(|arg| arg == "-N");
+            if is_create {
+                let _ = Self::run_iptables(bin, cmd);
+            } else {
+                Self::run_iptables(bin, cmd)?;
             }
-            // Best-effort TCPMSS clamping ahead of ACCEPT; skip silently if xt_TCPMSS is absent.
-            for cmd in iptables_tcpmss_commands(grants, family) {
-                let _ = Self::run_iptables(bin, &cmd);
-            }
-            Self::ensure_jump(bin, None, "FORWARD", IPTABLES_FILTER_CHAIN)?;
-            Self::ensure_jump(bin, Some("nat"), "POSTROUTING", IPTABLES_NAT_CHAIN)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = self.cleanup_iptables(family);
         }
-        result
+        // Best-effort TCPMSS clamping ahead of ACCEPT; skip silently if xt_TCPMSS is absent.
+        for cmd in iptables_tcpmss_commands(grants, family) {
+            let _ = Self::run_iptables(bin, &cmd);
+        }
+        Self::ensure_jump(bin, None, "FORWARD", IPTABLES_FILTER_CHAIN)?;
+        Self::ensure_jump(bin, Some("nat"), "POSTROUTING", IPTABLES_NAT_CHAIN)?;
+        Ok(())
     }
 
     fn cleanup_iptables(&mut self, family: FirewallFamily) -> io::Result<()> {
         let Some(bin) = self.iptables_bin(family) else {
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "iptables binary unavailable for cleanup",
+            ));
         };
         let mut first_error = Self::remove_jumps(bin, None, "FORWARD", IPTABLES_FILTER_CHAIN).err();
         if let Err(error) = Self::remove_jumps(bin, Some("nat"), "POSTROUTING", IPTABLES_NAT_CHAIN)
@@ -877,7 +893,10 @@ impl FirewallExecutor for SystemFirewallExecutor {
 
     fn cleanup_nft(&mut self) -> io::Result<()> {
         let Some(bin) = self.backends.nft.as_deref() else {
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "nft binary unavailable for cleanup",
+            ));
         };
         let output = Command::new(bin)
             .args(["delete", "table", "inet", NFT_TABLE_NAME])
@@ -970,10 +989,11 @@ fn apply_firewall_grants(
                     applied_any_v4 = true;
                 }
                 Err(error) => {
-                    if was_ipt_v4 {
-                        if executor.cleanup_iptables(FirewallFamily::V4).is_ok() {
-                            state.iptables_v4_applied = false;
-                        }
+                    // iptables installs several commands. A first attempt can
+                    // partially succeed too, so retain failed cleanup for retry.
+                    state.iptables_v4_applied =
+                        executor.cleanup_iptables(FirewallFamily::V4).is_err();
+                    if was_ipt_v4 || state.iptables_v4_applied {
                         mandatory_error.get_or_insert(error);
                     } else {
                         first_error.get_or_insert(error);
@@ -1005,10 +1025,11 @@ fn apply_firewall_grants(
                     applied_any_v6 = true;
                 }
                 Err(error) => {
-                    if was_ipt_v6 {
-                        if executor.cleanup_iptables(FirewallFamily::V6).is_ok() {
-                            state.iptables_v6_applied = false;
-                        }
+                    // iptables installs several commands. A first attempt can
+                    // partially succeed too, so retain failed cleanup for retry.
+                    state.iptables_v6_applied =
+                        executor.cleanup_iptables(FirewallFamily::V6).is_err();
+                    if was_ipt_v6 || state.iptables_v6_applied {
                         mandatory_error.get_or_insert(error);
                     } else {
                         first_error.get_or_insert(error);
@@ -1112,37 +1133,74 @@ impl SubnetForwardController {
     ) -> io::Result<BTreeSet<ForwardingGrant>>
     where
         F: FnOnce() -> E + Send + 'static,
-        E: FirewallExecutor + 'static,
+        E: FirewallExecutor + Send + 'static,
     {
         let op_gate = self.op_lock.clone().lock_owned().await;
-        {
+        let retained = {
             let state = self.state.lock().unwrap();
             if !state.dirty && state.applied_grants == grants {
                 return Ok(grants);
             }
-        }
-        if let Some(policy_rules) = &self.policy_rules {
-            policy_rules.set_forwarding_grants(grants.clone()).await?;
-        }
+            // Never roll back to a grant that the current update revoked.
+            state
+                .applied_grants
+                .intersection(&grants)
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
         let shared = self.state.clone();
-        let grants_for_task = grants.clone();
-        tokio::task::spawn_blocking(move || {
+        let policy = self.policy_rules.clone();
+        // The transaction outlives a cancelled sync task. Shutdown waits for its
+        // gate before issuing cleanup, including if cancellation lands during I/O.
+        tokio::spawn(async move {
             let _gate = op_gate;
-            let mut snapshot = {
-                let mut guard = shared.lock().unwrap();
-                std::mem::take(&mut *guard)
-            };
-            let mut executor = make_executor();
-            snapshot.sysctls.reconcile(&grants_for_task);
-            let result = apply_firewall_grants(&mut snapshot, &mut executor, &grants_for_task);
-            // Commit inside the blocking task before dropping `_gate` so task abort
-            // on shutdown cannot lose applied backend flags before `remove()` runs.
-            *shared.lock().unwrap() = snapshot;
-            result
+            let mut snapshot = std::mem::take(&mut *shared.lock().unwrap());
+            let (mut snapshot, mut executor, grants, mut result) =
+                tokio::task::spawn_blocking(move || {
+                    let mut executor = make_executor();
+                    // Prepare the firewall before expanding policy routing or enabling
+                    // forwarding on any interface. Missing binaries are not success.
+                    let result = apply_firewall_grants(&mut snapshot, &mut executor, &grants);
+                    (snapshot, executor, grants, result)
+                })
+                .await
+                .map_err(io::Error::other)?;
+            if let Some(controller) = &policy {
+                let target = if result.is_ok() { &grants } else { &retained };
+                result = result.and(controller.set_forwarding_grants(target.clone()).await);
+            }
+            let (grants, retained, result) = tokio::task::spawn_blocking(move || {
+                let result = result.and_then(|()| snapshot.sysctls.reconcile(&grants));
+                if result.is_err() {
+                    // Restore only the intersection for mixed expansion/revocation.
+                    // A failed cleanup remains owned and must run on the next tick.
+                    if retained != grants
+                        && let Err(error) =
+                            apply_firewall_grants(&mut snapshot, &mut executor, &retained)
+                    {
+                        eprintln!("rusttier-one could not roll back subnet firewall: {error}");
+                    }
+                    if let Err(error) = snapshot.sysctls.reconcile(&retained) {
+                        eprintln!("rusttier-one could not restore forwarding parameters: {error}");
+                    }
+                    snapshot.applied_grants = retained.clone();
+                    snapshot.dirty = true;
+                }
+                *shared.lock().unwrap() = snapshot;
+                (grants, retained, result)
+            })
+            .await
+            .map_err(io::Error::other)?;
+            if result.is_err()
+                && let Some(controller) = &policy
+                && let Err(error) = controller.set_forwarding_grants(retained).await
+            {
+                eprintln!("rusttier-one could not roll back subnet policy rules: {error}");
+            }
+            result.map(|()| grants)
         })
         .await
-        .map_err(io::Error::other)??;
-        Ok(grants)
+        .map_err(io::Error::other)?
     }
 
     pub(crate) async fn resolve_and_reconcile(
@@ -1151,9 +1209,10 @@ impl SubnetForwardController {
         rt_table: ManagedTable,
         tap_indices: &BTreeSet<u32>,
     ) -> io::Result<BTreeSet<ForwardingGrant>> {
-        let has_requested = tap_entries
-            .iter()
-            .any(|(_, _, subnets)| !subnets.is_empty());
+        let has_requested = !rt_table.is_main()
+            && tap_entries
+                .iter()
+                .any(|(_, _, subnets)| !subnets.is_empty());
         {
             let state = self.state.lock().unwrap();
             if !has_requested
@@ -1244,48 +1303,31 @@ impl SubnetForwardController {
         })
     }
 
-    async fn remove_with<F, E>(&self, make_executor: F)
+    async fn remove_with<F, E>(&self, make_executor: F) -> io::Result<()>
     where
         F: FnOnce() -> E + Send + 'static,
-        E: FirewallExecutor + 'static,
+        E: FirewallExecutor + Send + 'static,
     {
-        let op_gate = self.op_lock.clone().lock_owned().await;
-        let shared = self.state.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _gate = op_gate;
-            let mut snapshot = {
-                let mut guard = shared.lock().unwrap();
-                std::mem::take(&mut *guard)
-            };
-            let mut executor = make_executor();
-            if snapshot.iptables_v4_applied {
-                let _ = executor.cleanup_iptables(FirewallFamily::V4);
-                snapshot.iptables_v4_applied = false;
-            }
-            if snapshot.iptables_v6_applied {
-                let _ = executor.cleanup_iptables(FirewallFamily::V6);
-                snapshot.iptables_v6_applied = false;
-            }
-            if snapshot.nft_applied {
-                let _ = executor.cleanup_nft();
-                snapshot.nft_applied = false;
-            }
-            snapshot.sysctls.restore_all();
-            snapshot.applied_grants.clear();
-            snapshot.dirty = false;
-            *shared.lock().unwrap() = snapshot;
-        })
-        .await;
-        if let Some(policy_rules) = &self.policy_rules {
-            let _ = policy_rules.set_forwarding_grants(BTreeSet::new()).await;
-        }
+        self.apply_grants_with(BTreeSet::new(), make_executor)
+            .await
+            .map(|_| ())
     }
 
     pub(crate) async fn remove(&self) {
-        self.remove_with(|| SystemFirewallExecutor {
-            backends: FirewallBackends::discover(),
-        })
-        .await;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            match self
+                .remove_with(|| SystemFirewallExecutor {
+                    backends: FirewallBackends::discover(),
+                })
+                .await
+            {
+                Ok(()) => break,
+                Err(error) => eprintln!("rusttier-one could not remove subnet forwarding: {error}"),
+            }
+        }
     }
 }
 
@@ -1318,6 +1360,33 @@ fn collect_link_names(routes: &[RouteMessage]) -> HashMap<u32, String> {
 mod tests {
     use super::*;
     use netlink_packet_route::route::RouteScope;
+
+    /// Controller unit tests must never use the host's network sysctls, even as root.
+    fn mock_controller(base: &Path) -> SubnetForwardController {
+        for name in ["zt0", "lan0", "lxcbr0"] {
+            let dir = base.join("ipv4/conf").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("forwarding"), "0\n").unwrap();
+            fs::write(dir.join("rp_filter"), "1\n").unwrap();
+        }
+        let controller = SubnetForwardController::new(None);
+        controller.state.lock().unwrap().sysctls = SysctlForwarding::with_root(base.to_path_buf());
+        controller
+    }
+
+    fn assert_parameters(base: &Path, name: &str, enabled: bool) {
+        let dir = base.join("ipv4/conf").join(name);
+        for (key, expected) in [
+            ("forwarding", if enabled { "1" } else { "0" }),
+            ("rp_filter", if enabled { "2" } else { "1" }),
+        ] {
+            assert_eq!(
+                fs::read_to_string(dir.join(key)).unwrap().trim(),
+                expected,
+                "{name}/{key}"
+            );
+        }
+    }
 
     fn make_route(
         dst: &str,
@@ -1401,6 +1470,22 @@ mod tests {
             self.active_nft = None;
             Ok(())
         }
+    }
+
+    #[test]
+    fn main_table_does_not_implicitly_enable_subnet_forwarding() {
+        let found = resolve_local_subnet_target(
+            "10.10.4.0/24".parse().unwrap(),
+            &[
+                make_route("10.10.4.0", 24, 7, 254, None, 0),
+                make_route("10.10.4.0", 24, 5, 254, None, 0),
+                make_route("10.10.4.0", 24, 8, 1008, None, 0),
+            ],
+            &BTreeSet::from([5]),
+            ManagedTable::default(),
+            &HashMap::from([(5, "zt0".into()), (7, "lan0".into()), (8, "lan1".into())]),
+        );
+        assert!(found.is_none());
     }
 
     #[test]
@@ -1650,7 +1735,7 @@ mod tests {
             local_iface: "lxcbr1".into(),
             ..g1.clone()
         };
-        sysctls.reconcile(&BTreeSet::from([g1]));
+        sysctls.reconcile(&BTreeSet::from([g1])).unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("ipv4/conf/zt0/forwarding"))
                 .unwrap()
@@ -1671,7 +1756,7 @@ mod tests {
         );
 
         // Switch grant from lxcbr0 -> lxcbr1: lxcbr0 wasn't owned so stays untouched.
-        sysctls.reconcile(&BTreeSet::from([g2]));
+        sysctls.reconcile(&BTreeSet::from([g2])).unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("ipv4/conf/lxcbr0/forwarding"))
                 .unwrap()
@@ -1698,7 +1783,7 @@ mod tests {
         );
 
         // Restore all reverts only the values we changed.
-        sysctls.restore_all();
+        sysctls.reconcile(&BTreeSet::new()).unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("ipv4/conf/zt0/forwarding"))
                 .unwrap()
@@ -1884,10 +1969,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_firewall_update_cannot_enable_interfaces_or_revive_revoked_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = mock_controller(dir.path());
+        let g1 = ForwardingGrant {
+            tap_iface: "zt0".into(),
+            local_iface: "lan0".into(),
+            subnet: "10.10.4.0/24".parse().unwrap(),
+            local_table: 1008,
+        };
+        let g2 = ForwardingGrant {
+            local_iface: "lxcbr0".into(),
+            ..g1.clone()
+        };
+        let good = || FaultyFirewall {
+            ipt_v4: true,
+            nft: true,
+            ..Default::default()
+        };
+        let failed = move || FaultyFirewall {
+            fail_apply_ipt_v4: true,
+            fail_apply_nft: true,
+            ..good()
+        };
+        let initial = BTreeSet::from([g1]);
+        assert!(
+            controller
+                .apply_grants_with(initial.clone(), failed)
+                .await
+                .is_err()
+        );
+        for name in ["zt0", "lan0"] {
+            assert_parameters(dir.path(), name, false);
+        }
+        controller.apply_grants_with(initial, good).await.unwrap();
+        for name in ["zt0", "lan0"] {
+            assert_parameters(dir.path(), name, true);
+        }
+
+        // iptables accepts the new subnet, but an existing nft policy failed.
+        let next = BTreeSet::from([g2]);
+        assert!(
+            controller
+                .apply_grants_with(next.clone(), || FaultyFirewall {
+                    ipt_v4: true,
+                    nft: true,
+                    fail_apply_nft: true,
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        );
+        for name in ["zt0", "lan0", "lxcbr0"] {
+            assert_parameters(dir.path(), name, false);
+        }
+        assert!(controller.state.lock().unwrap().dirty);
+        controller.apply_grants_with(next, good).await.unwrap();
+        assert_parameters(dir.path(), "lxcbr0", true);
+        assert_parameters(dir.path(), "lan0", false);
+        assert!(
+            controller
+                .remove_with(|| FaultyFirewall {
+                    fail_cleanup_ipt_v4: true,
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        );
+        assert!(controller.state.lock().unwrap().iptables_v4_applied);
+        for name in ["zt0", "lxcbr0"] {
+            assert_parameters(dir.path(), name, false);
+        }
+        controller.remove_with(good).await.unwrap();
+        assert!(!controller.state.lock().unwrap().iptables_v4_applied);
+    }
+
+    #[tokio::test]
+    async fn failed_parameter_restoration_is_retried_until_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = mock_controller(dir.path());
+        let grant = ForwardingGrant {
+            tap_iface: "zt0".into(),
+            local_iface: "lan0".into(),
+            subnet: "10.10.4.0/24".parse().unwrap(),
+            local_table: 1008,
+        };
+        let good = || FaultyFirewall {
+            ipt_v4: true,
+            ..Default::default()
+        };
+        controller
+            .apply_grants_with(BTreeSet::from([grant]), good)
+            .await
+            .unwrap();
+        let path = dir.path().join("ipv4/conf/lan0/forwarding");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(controller.remove_with(good).await.is_err());
+        assert!(controller.state.lock().unwrap().dirty);
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "1\n").unwrap();
+        controller.remove_with(good).await.unwrap();
+        assert_parameters(dir.path(), "lan0", false);
+    }
+
+    #[tokio::test]
     async fn blocking_firewall_work_does_not_starve_tokio_and_serializes_abort_with_remove() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let controller = SubnetForwardController::new(None);
+        let dir = tempfile::tempdir().unwrap();
+        let controller = mock_controller(dir.path());
         let grant = ForwardingGrant {
             tap_iface: "zt0".into(),
             local_iface: "lxcbr0".into(),
@@ -1967,7 +2158,8 @@ mod tests {
                 timeline: timeline_rm,
                 apply_only: false,
             })
-            .await;
+            .await
+            .unwrap();
         assert_eq!(
             *timeline.lock().unwrap(),
             vec!["apply-done", "cleanup-done"]
