@@ -163,10 +163,17 @@ impl PolicyRules {
             installed: BTreeSet::new(),
             ipv6_supported: true,
         };
-        let count = rules
+        match rules
             .reconcile_all(&target, sources, &BTreeSet::new())
-            .await?;
-        Ok((rules, count))
+            .await
+        {
+            Ok(count) => Ok((rules, count)),
+            Err(error) => {
+                // A failed installation has no future reconciliation tick.
+                rules.remove().await;
+                Err(error)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -244,23 +251,11 @@ impl PolicyRules {
                 self.priority,
                 &rule.selector,
             );
-            match change(RouteNetlinkMessage::DelRule(message), false).await {
-                Ok(()) => {
-                    self.installed.remove(&rule);
-                }
-                Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
-                    self.installed.remove(&rule);
-                }
-                Err(error) => {
-                    eprintln!(
-                        "rusttier-one could not remove policy rule for table {} (priority {}): {error}",
-                        self.table.raw(),
-                        self.priority.raw()
-                    );
-                    // Do not add narrower rules underneath a still-active `from all` rule.
-                    return Err(error);
-                }
-            }
+            // Do not add narrower rules underneath a still-active `from all` rule.
+            self.record_deletion(
+                &rule,
+                change(RouteNetlinkMessage::DelRule(message), false).await,
+            )?;
         }
         let to_add: Vec<InstalledRule> = desired.difference(&self.installed).cloned().collect();
         let mut newly_added = Vec::new();
@@ -297,8 +292,9 @@ impl PolicyRules {
                             self.priority,
                             &added.selector,
                         );
-                        let _ = change(RouteNetlinkMessage::DelRule(rollback), false).await;
-                        self.installed.remove(&added);
+                        let result = change(RouteNetlinkMessage::DelRule(rollback), false).await;
+                        // Return the original failure but retain any failed cleanup for retry.
+                        let _ = self.record_deletion(&added, result);
                     }
                     return Err(error);
                 }
@@ -315,21 +311,9 @@ impl PolicyRules {
                 self.priority,
                 &rule.selector,
             );
-            match change(RouteNetlinkMessage::DelRule(message), false).await {
-                Ok(()) => {
-                    self.installed.remove(&rule);
-                }
-                Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
-                    self.installed.remove(&rule);
-                }
-                Err(error) => {
-                    eprintln!(
-                        "rusttier-one could not remove policy rule for table {} (priority {}): {error}",
-                        self.table.raw(),
-                        self.priority.raw()
-                    );
-                    first_delete_error.get_or_insert(error);
-                }
+            let result = change(RouteNetlinkMessage::DelRule(message), false).await;
+            if let Err(error) = self.record_deletion(&rule, result) {
+                first_delete_error.get_or_insert(error);
             }
         }
         if let Some(error) = first_delete_error {
@@ -338,25 +322,47 @@ impl PolicyRules {
         Ok(final_desired.len())
     }
 
-    pub async fn remove(mut self) {
-        let owned: Vec<InstalledRule> = self.installed.iter().cloned().collect();
-        for rule in owned.into_iter().rev() {
-            let message = rule_message(
-                rule.family.as_address_family(),
-                self.table,
-                self.priority,
-                &rule.selector,
+    /// Keep ownership until the kernel confirms removal or absence, including rollback.
+    fn record_deletion(
+        &mut self,
+        rule: &InstalledRule,
+        result: std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if let Err(error) = result
+            && !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
+        {
+            eprintln!(
+                "rusttier-one could not remove policy rule for table {} (priority {}): {error}",
+                self.table.raw(),
+                self.priority.raw()
             );
-            if let Err(error) = netlink::change(RouteNetlinkMessage::DelRule(message), false).await
-                && !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
-            {
-                eprintln!(
-                    "rusttier-one could not remove policy rule for table {} (priority {}): {error}",
-                    self.table.raw(),
-                    self.priority.raw()
-                );
+            return Err(error);
+        }
+        self.installed.remove(rule);
+        Ok(())
+    }
+
+    pub async fn remove(mut self) {
+        // No worker remains to reconcile after shutdown. Retry transient deletes
+        // briefly while still attempting every owned rule in each pass.
+        for pass in 0..3 {
+            if self.installed.is_empty() {
+                return;
             }
-            self.installed.remove(&rule);
+            if pass > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let owned: Vec<_> = self.installed.iter().rev().cloned().collect();
+            for rule in owned {
+                let message = rule_message(
+                    rule.family.as_address_family(),
+                    self.table,
+                    self.priority,
+                    &rule.selector,
+                );
+                let result = netlink::change(RouteNetlinkMessage::DelRule(message), false).await;
+                let _ = self.record_deletion(&rule, result);
+            }
         }
     }
 }
@@ -1058,9 +1064,9 @@ pub(crate) fn local_gateway_subnets(
         if via.is_ipv4() != target.addr().is_ipv4() {
             continue;
         }
-        let is_local_gateway =
-            addresses.contains(&via) || config.assigned_addresses.iter().any(|p| p.address == via);
-        if is_local_gateway {
+        // A controller assignment is only a request. Do not grant host forwarding
+        // while the TAP address is missing or installation has failed.
+        if addresses.contains(&via) {
             subnets.insert(target);
         }
     }
@@ -1457,6 +1463,7 @@ mod tests {
         let policy = NetworkPolicy::default();
         let table = ManagedTable::custom(250).unwrap();
 
+        assert!(local_gateway_subnets(&config, &policy, &managed, &[]).is_empty());
         let local_subnets = local_gateway_subnets(&config, &policy, &managed, &addresses);
         assert_eq!(
             local_subnets,
@@ -1857,5 +1864,54 @@ mod tests {
             0
         );
         assert_eq!(rules.installed_count(), 0);
+    }
+    #[tokio::test]
+    async fn failed_policy_rollback_is_retried() {
+        let mut rules = PolicyRules {
+            table: ManagedTable::custom(249).unwrap(),
+            priority: ManagedRulePriority::new(9501).unwrap(),
+            installed: BTreeSet::new(),
+            ipv6_supported: false,
+        };
+        let mut attempts = Vec::new();
+        let error = rules
+            .reconcile_all_with(
+                &PolicyRuleTarget::UidRanges(vec![(1000, 1000), (1002, 1002)]),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                |_, add| {
+                    attempts.push(add);
+                    let n = attempts.len();
+                    async move {
+                        match n {
+                            1 => Ok(()),
+                            2 => Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+                            _ => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(attempts, [true, true, false]);
+        let mut retry = Vec::new();
+        rules
+            .reconcile_all_with(
+                &PolicyRuleTarget::UidRanges(Vec::new()),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                |_, add| {
+                    retry.push(add);
+                    async { Ok(()) }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            retry,
+            [false],
+            "retry must remove the first rule whose rollback failed"
+        );
     }
 }
