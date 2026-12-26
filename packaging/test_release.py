@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main, mock
 from zipfile import ZipFile
+import hashlib
 import json
 import tarfile
 
@@ -122,6 +123,158 @@ class SdkProvenanceTests(TestCase):
             with mock.patch.object(release.subprocess, "check_output", return_value=b" M source"):
                 with self.assertRaisesRegex(ValueError, "clean tracked"):
                     release.require_clean_source(COMMIT)
+
+
+class AndroidSdkReleaseTests(TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.incoming = self.root / "incoming"
+        self.ver = release.version()
+        self.paths = {
+            abi: self.incoming / f"rusttier-one-android-sdk-{abi}-v{self.ver}.zip"
+            for abi in ("arm64-v8a", "x86_64")
+        }
+        self.sources = dict.fromkeys((*release.SDK_LICENSES, *release.ANDROID_DOCS), b"fixture")
+        for host in ("minimal-host", "compose-host"):
+            self.sources[f"examples/{host}/build.gradle.kts"] = b"example"
+        self.enterContext(mock.patch.object(release, "android_sources", side_effect=self.sources.copy))
+        self.enterContext(mock.patch.object(release, "require_clean_source"))
+        self.enterContext(mock.patch.object(release, "revision", return_value=COMMIT))
+        self.hosted = self.root / "jni"
+        for abi in release.ANDROID_ABIS:
+            (self.hosted / abi).mkdir(parents=True)
+            (self.hosted / abi / release.ANDROID_JNI).write_bytes(abi.encode())
+        for module in ("sdk", "ui", "sdk-ui", "perapp", "jni-arm64-v8a", "jni-x86_64"):
+            name = f"rusttier-android-{module}"
+            dest = self.root / "maven/org/rusttier" / name / self.ver / f"{name}-{self.ver}"
+            dest.parent.mkdir(parents=True)
+            coords = {"group": "org.rusttier", "module": name, "version": self.ver}
+            Path(f"{dest}.pom").write_text(
+                f"<project><groupId>org.rusttier</groupId><artifactId>{name}</artifactId>"
+                f"<version>{self.ver}</version><packaging>aar</packaging></project>"
+            )
+            with ZipFile(f"{dest}.aar", "w") as aar:
+                aar.writestr("classes.jar", b"classes")
+                if module.startswith("jni-"):
+                    abi = module.removeprefix("jni-")
+                    aar.writestr(f"jni/{abi}/{release.ANDROID_JNI}", abi.encode())
+                else:
+                    Path(f"{dest}-sources.jar").write_bytes(b"sources")
+            refs = [
+                {"url": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                for path in (Path(f"{dest}.aar"), Path(f"{dest}-sources.jar")) if path.exists()
+            ]
+            Path(f"{dest}.module").write_text(json.dumps({"component": coords, "variants": [{"files": refs}]}))
+
+    def package(self):
+        release.package_android_sdk(self.root / "maven", self.hosted, self.incoming)
+
+    def test_reproducible_android_sdk_with_verified_jni_and_checksums(self):
+        self.package()
+        original = {path: path.read_bytes() for path in self.paths.values()}
+        self.package()
+        self.assertEqual(set(self.incoming.iterdir()), set(original))
+        for abi, path in self.paths.items():
+            with self.subTest(abi=abi):
+                self.assertEqual(original[path], path.read_bytes())
+                files = release.read_android_sdk(path, release_source=COMMIT)
+                self.assertEqual(sum(n.endswith(".aar") for n in files), 5)
+                self.assertEqual(sum(n.endswith("-sources.jar") for n in files), 4)
+                manifest = json.loads(files["manifest.json"])
+                self.assertEqual(manifest["abi"], abi)
+                self.assertEqual(manifest["jni_sha256"], hashlib.sha256(abi.encode()).hexdigest())
+                for line in files["SHA256SUMS"].decode().splitlines():
+                    digest, name = line.split("  ")
+                    self.assertEqual(digest, hashlib.sha256(files[name]).hexdigest())
+
+    def test_rejects_jni_and_publication_mismatches(self):
+        jni = self.hosted / "x86_64" / release.ANDROID_JNI
+        jni.write_bytes(b"wrong JNI")
+        with self.assertRaisesRegex(ValueError, "Hosted JNI"):
+            self.package()
+        jni.write_bytes(b"x86_64")
+        next(self.root.rglob("*-sources.jar")).write_bytes(b"another build")
+        with self.assertRaisesRegex(ValueError, "Gradle artifact"):
+            self.package()
+
+    def test_rejects_extra_native_code_even_with_matching_gradle_hashes(self):
+        for module in ("sdk", "jni-arm64-v8a"):
+            with self.subTest(module=module):
+                aar = next(self.root.rglob(f"rusttier-android-{module}-{self.ver}.aar"))
+                metadata = aar.with_suffix(".module")
+                original = aar.read_bytes(), metadata.read_bytes()
+                with ZipFile(aar, "a") as archive:
+                    archive.writestr(f"jni/x86_64/{release.ANDROID_JNI}", b"x86_64")
+                module_data = json.loads(metadata.read_bytes())
+                module_data["variants"][0]["files"][0]["sha256"] = hashlib.sha256(aar.read_bytes()).hexdigest()
+                metadata.write_text(json.dumps(module_data))
+                with self.assertRaisesRegex(ValueError, "native libraries"):
+                    self.package()
+                aar.write_bytes(original[0])
+                metadata.write_bytes(original[1])
+
+    def test_rejects_modified_incomplete_or_unsafe_zip_before_extraction(self):
+        self.package()
+        path = self.paths["arm64-v8a"]
+        files = release.read_android_sdk(path)
+        for name, content in [
+            ("examples/../untrusted", b"extra"), ("README.md", b"changed"),
+            (next(n for n in files if n.endswith(".aar")), None), ("SHA256SUMS", b"wrong"),
+        ]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                changed = dict(files)
+                if content is None:
+                    del changed[name]
+                else:
+                    changed[name] = content
+                release.write_zip(path, changed)
+                release.read_android_sdk(path)
+
+    def test_release_collect_requires_android_sdk_from_the_same_commit(self):
+        for name in (*release.SDK_LICENSES, release.HEADER):
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes((release.ROOT / "crates/rusttier-ffi" / name).read_bytes()
+                             if name == release.HEADER else b"license")
+        for target, libs in release.LIBRARIES.items():
+            for lib in libs:
+                path = self.root / ("lib/librusttierone.so" if target.startswith("android-") else lib)
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"library")
+            release.package_sdk(target, self.root, self.incoming)
+        for target in release.LINUX_TARGETS:
+            (self.incoming / release.linux_name(target)).touch()
+        for arch in release.OPENWRT_ARCHES:
+            (self.incoming / f"rusttier-one_{self.ver}-r1_{arch}.ipk").touch()
+            (self.incoming / f"rusttier-one-{self.ver}-r1-{arch}.apk").touch()
+        dist = self.root / "dist"
+        with mock.patch.object(release, "revision", return_value="b" * 40):
+            self.package()
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            release.collect(self.incoming, dist, f"v{self.ver}", COMMIT)
+        self.package()
+        release.collect(self.incoming, dist, f"v{self.ver}", COMMIT)
+        for path in self.paths.values():
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertIn(f"{digest}  {path.name}\n", (dist / "SHA256SUMS").read_text())
+
+        arm, x86 = self.paths.values()
+        x86.unlink()
+        with self.assertRaisesRegex(ValueError, "missing .*android-sdk-x86_64"):
+            release.collect(self.incoming, dist, f"v{self.ver}", COMMIT)
+        x86.write_bytes(arm.read_bytes())
+        with self.assertRaisesRegex(ValueError, "ABI"):
+            release.collect(self.incoming, dist, f"v{self.ver}", COMMIT)
+        # Both archives can validate independently but still disagree on Kotlin metadata.
+        original = arm.read_bytes()
+        pom = next(self.root.rglob("rusttier-android-sdk-*.pom"))
+        pom.write_bytes(pom.read_bytes() + b"\n")
+        self.package()
+        arm.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "common modules"):
+            release.collect(self.incoming, dist, f"v{self.ver}", COMMIT)
 
 
 if __name__ == "__main__":

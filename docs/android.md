@@ -44,7 +44,7 @@ Gradle writes both APKs under `apps/android/app/build/outputs/apk/`.
 
 ## Integration
 
-The [`RustTierHostedSession` Kotlin entry point](../apps/android/sdk/src/main/java/org/rusttier/android/RustTierHostedSession.kt) requires API 33 or later for Android route verification. Build its JNI library separately with `sh apps/android/build-native.sh --hosted arm64-v8a`. The standard app and the [C SDK](embedding.md#c-sdk) retain their API 24 baseline.
+The [`RustTierHostedSession` Kotlin entry point](../apps/android/sdk/src/main/java/org/rusttier/android/RustTierHostedSession.kt) requires API 33 or later for Android route verification. Use the [Kotlin SDK ZIP](android-sdk/README.md) for your ABI to get Maven artifacts and matching JNI, or build the library from source with `sh apps/android/build-native.sh --hosted arm64-v8a`. The standard app and the [C SDK](embedding.md#c-sdk) retain their API 24 baseline.
 
 Kotlin owns user consent, system routes, notifications, and selection of the physical Android network. It transfers the established TUN descriptor to `rusttier-android` and supplies `VpnService.protect` before a transport socket can carry traffic. Rust forwards IP packets through the SDK's `IpPort`, with the port's authorization checks applied to received packets. An embedded host such as MeowZ can use that same SDK interface with its own TUN and physical transport.
 

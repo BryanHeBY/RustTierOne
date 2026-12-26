@@ -4,6 +4,7 @@
 import argparse
 import gzip
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import re
@@ -11,7 +12,8 @@ from shutil import copyfile
 import subprocess
 import tarfile
 import tomllib
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from xml.etree import ElementTree
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +23,10 @@ LINUX_TARGETS = (*GNU_LINUX_TARGETS, *MUSL_LINUX_TARGETS)
 OPENWRT_ARCHES = ("x86_64", "aarch64_generic", "aarch64_cortex-a53")
 PROGRAMS = ("rusttier-one", "rusttier-cli", "rusttier-idtool")
 SDK_LICENSES = ("LICENSE", "LICENSE-MPL.txt", "UPSTREAM.md")
+ANDROID_ABIS = ("arm64-v8a", "x86_64")
+ANDROID_JNI = "libRustTierOneJNI.so"
+ANDROID_MODULES = ("sdk", "ui", "perapp", "sdk-ui")
+ANDROID_DOCS = ("README.md", "README.zh-CN.md", "THIRD_PARTY_NOTICES")
 HEADER = "include/RustTierOne.h"
 LIBRARIES = {
     **{target: ("lib/librusttierone.so",) for target in GNU_LINUX_TARGETS},
@@ -44,6 +50,10 @@ def revision():
 
 def sdk_name(target):
     return f"rusttier-one-c-sdk-v{version()}-{target}.zip"
+
+
+def android_sdk_name(abi):
+    return f"rusttier-one-android-sdk-{abi}-v{version()}.zip"
 
 
 def linux_name(target):
@@ -105,7 +115,11 @@ def package_sdk(target, staged, output):
     metadata = manifest(target, files, source_commit)
     output.mkdir(parents=True, exist_ok=True)
     files["manifest.json"] = (json.dumps(metadata, indent=2) + "\n").encode("utf-8")
-    with ZipFile(output / sdk_name(target), "w") as archive:
+    write_zip(output / sdk_name(target), files)
+
+
+def write_zip(path, files):
+    with ZipFile(path, "w") as archive:
         for name, data in sorted(files.items()):
             # ZIP's earliest DOS date is 1980. Supplying both date and Unix mode
             # keeps identical staged inputs independent of local time and host OS.
@@ -148,16 +162,153 @@ def read_sdk(target, path, release_source=None):
     return files
 
 
-def unpack_sdk(target, source, output):
+def sdk_archive(source, pattern):
     if source.is_dir():
-        matches = list(source.glob(f"rusttier-one-c-sdk-v*-{target}.zip"))
+        matches = list(source.glob(pattern))
         if len(matches) != 1:
-            raise ValueError(f"{source}: expected exactly one SDK ZIP for {target}; supply a ZIP path")
+            raise ValueError(f"{source}: expected exactly one {pattern}; supply a ZIP path")
         source = matches[0]
-    for name, data in read_sdk(target, source).items():
+    return source
+
+
+def unpack_files(files, output):
+    for name, data in files.items():
         destination = output / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
+
+
+def unpack_sdk(target, source, output):
+    path = sdk_archive(source, f"rusttier-one-c-sdk-v*-{target}.zip")
+    unpack_files(read_sdk(target, path), output)
+
+
+def android_sources():
+    files = {
+        "LICENSE": (ROOT / "LICENSE").read_bytes(),
+        "LICENSE-MPL.txt": (ROOT / "vendor/zerotier-one/LICENSE-MPL.txt").read_bytes(),
+        "UPSTREAM.md": (ROOT / "vendor/zerotier-one/UPSTREAM.md").read_bytes(),
+    }
+    for name in ANDROID_DOCS:
+        files[name] = (ROOT / "docs/android-sdk" / name).read_bytes()
+    # Never copy a host's local.properties, build outputs or signing material.
+    examples = ROOT / "examples/android-kotlin-sdk"
+    tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "."], cwd=examples)
+    for path in tracked.decode().split("\0"):
+        if path:
+            files["examples/" + path] = (examples / path).read_bytes()
+    return files
+
+
+def android_modules(ver, abi=None):
+    modules = (*ANDROID_MODULES, f"jni-{abi}") if abi else ANDROID_MODULES
+    for module in modules:
+        artifact = f"rusttier-android-{module}"
+        payloads = (".aar",) if module.startswith("jni-") else (".aar", "-sources.jar")
+        yield artifact, f"maven/org/rusttier/{artifact}/{ver}/{artifact}-{ver}", payloads
+
+
+def android_maven_files(ver, abi=None):
+    # Versioned releases have no need for mutable maven-metadata.xml snapshots.
+    return {
+        base + suffix
+        for _, base, payloads in android_modules(ver, abi)
+        for suffix in (*payloads, ".pom", ".module")
+    }
+
+
+def android_manifest(files, ver, source, abi, hosted=None):
+    native_path = f"jni/{abi}/{ANDROID_JNI}"
+    library = None
+    hashes = {name: hashlib.sha256(files[name]).hexdigest() for name in sorted(files)}
+    for artifact, base, payloads in android_modules(ver, abi):
+        pom = ElementTree.fromstring(files[base + ".pom"])
+        coords = [pom.findtext("{*}" + key) for key in ("groupId", "artifactId", "version", "packaging")]
+        module = json.loads(files[base + ".module"])
+        component = module["component"]
+        if (
+            coords != ["org.rusttier", artifact, ver, "aar"]
+            or [component.get(k) for k in ("group", "module", "version")] != coords[:3]
+        ):
+            raise ValueError(f"{artifact}: unexpected Android SDK coordinates")
+        # Mixing outputs from different builds of the same version would break Gradle consumers.
+        artifacts = {(Path(base + s).name, hashes[base + s]) for s in payloads}
+        references = {(f["url"], f["sha256"]) for v in module["variants"] for f in v["files"]}
+        if references != artifacts:
+            raise ValueError(f"{artifact}: inconsistent Gradle artifact references")
+        expected = [native_path] if artifact == f"rusttier-android-jni-{abi}" else []
+        with ZipFile(BytesIO(files[base + ".aar"])) as aar:
+            if [n for n in aar.namelist() if n.endswith(".so")] != expected:
+                raise ValueError(f"{artifact}: unexpected Android SDK native libraries")
+            if expected:
+                library = aar.read(native_path)
+    if not library or (hosted is not None and library != (hosted / abi / ANDROID_JNI).read_bytes()):
+        raise ValueError(f"{abi} library missing or differs from the verified Hosted JNI")
+    if not all(f"examples/{example}/build.gradle.kts" in files for example in ("minimal-host", "compose-host")):
+        raise ValueError("missing Android SDK host examples")
+    return {
+        "version": ver,
+        "source_commit": source,
+        "source_state": "clean",
+        "target": "android-kotlin",
+        "minimum_android_api": 24,
+        "minimum_hosted_session_api": 33,
+        "abi": abi,
+        "jni_sha256": hashlib.sha256(library).hexdigest(),
+        "sha256": hashes,
+    }
+
+
+def sdk_checksums(files):
+    return "".join(f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n" for name in sorted(files)).encode()
+
+
+def package_android_sdk(repository, hosted, output):
+    source = revision()
+    require_clean_source(source)
+    ver = version()
+    sources = android_sources()
+    output.mkdir(parents=True, exist_ok=True)
+    for abi in ANDROID_ABIS:
+        files = sources.copy()
+        for name in android_maven_files(ver, abi):
+            files[name] = (repository / name.removeprefix("maven/")).read_bytes()
+        metadata = android_manifest(files, ver, source, abi, hosted)
+        files["manifest.json"] = (json.dumps(metadata, indent=2) + "\n").encode()
+        files["SHA256SUMS"] = sdk_checksums(files)
+        write_zip(output / android_sdk_name(abi), files)
+
+
+def read_android_sdk(path, release_source=None, expected_abi=None):
+    with ZipFile(path) as archive:
+        raw_manifest = archive.read("manifest.json")
+        metadata = json.loads(raw_manifest)
+        if not isinstance(metadata, dict):
+            raise ValueError(f"{path.name}: invalid Android SDK manifest")
+        ver = str(metadata.get("version"))
+        source = str(metadata.get("source_commit"))
+        abi = metadata.get("abi")
+        if abi not in ANDROID_ABIS or (expected_abi is not None and abi != expected_abi):
+            raise ValueError(f"{path.name}: unexpected Android SDK ABI")
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", ver) or not re.fullmatch(r"[0-9a-f]{40}", source):
+            raise ValueError(f"{path.name}: invalid Android SDK version or commit")
+        # Unpacking an older SDK works without its checkout. Only extract safe relative paths.
+        examples = {n for n in archive.namelist() if re.fullmatch(r"examples/(?:[\w-][\w.-]*/)*[\w-][\w.-]*", n)}
+        entries = android_maven_files(ver, abi) | examples | set(SDK_LICENSES + ANDROID_DOCS)
+        if sorted(archive.namelist()) != sorted(entries | {"manifest.json", "SHA256SUMS"}):
+            raise ValueError(f"{path.name}: unexpected Android SDK archive contents")
+        files = {name: archive.read(name) for name in entries}
+        if metadata != android_manifest(files, ver, source, abi):
+            raise ValueError(f"{path.name}: invalid Android SDK manifest or file hashes")
+        if release_source is not None:
+            sources = {k: v for k, v in files.items() if not k.startswith("maven/")}
+            if source != release_source or ver != version() or sources != android_sources():
+                raise ValueError(f"{path.name}: Android SDK provenance differs from the release source")
+        files["manifest.json"] = raw_manifest
+        if sdk_checksums(files) != archive.read("SHA256SUMS"):
+            raise ValueError(f"{path.name}: incorrect SHA256SUMS")
+        files["SHA256SUMS"] = archive.read("SHA256SUMS")
+        return files
 
 
 def package_linux(target, binaries, output):
@@ -200,7 +351,8 @@ def collect(incoming, output, tag, source):
         for arch in OPENWRT_ARCHES
         for name in (f"rusttier-one_{package_version}_{arch}.ipk", f"rusttier-one-{package_version}-{arch}.apk")
     }
-    expected = targets.keys() | {linux_name(target) for target in LINUX_TARGETS} | openwrt
+    android = {android_sdk_name(abi): abi for abi in ANDROID_ABIS}
+    expected = targets.keys() | {linux_name(target) for target in LINUX_TARGETS} | openwrt | android.keys()
     found = {}
     for path in incoming.rglob("*"):
         if path.is_file():
@@ -215,6 +367,13 @@ def collect(incoming, output, tag, source):
 
     for name, target in targets.items():
         read_sdk(target, found[name], release_source=source)
+    shared = None
+    for name, abi in android.items():
+        files = read_android_sdk(found[name], release_source=source, expected_abi=abi)
+        common = {path: files[path] for path in android_maven_files(version())}
+        if shared is not None and common != shared:
+            raise ValueError("Android SDK common modules differ across ABIs")
+        shared = common
     output.mkdir(parents=True, exist_ok=True)
     checksums = []
     for name in sorted(found):
@@ -234,6 +393,13 @@ def main():
         entry.add_argument("target", choices=targets)
         entry.add_argument("input", type=Path)
         entry.add_argument("output", type=Path)
+    android = commands.add_parser("android-sdk")
+    android.add_argument("repository", type=Path)
+    android.add_argument("hosted", type=Path)
+    android.add_argument("output", type=Path)
+    unpack = commands.add_parser("unpack-android-sdk")
+    unpack.add_argument("input", type=Path)
+    unpack.add_argument("output", type=Path)
     gather = commands.add_parser("collect")
     gather.add_argument("input", type=Path)
     gather.add_argument("output", type=Path)
@@ -243,10 +409,14 @@ def main():
     try:
         if args.command == "collect":
             collect(args.input, args.output, args.tag, args.source_commit)
+        elif args.command == "android-sdk":
+            package_android_sdk(args.repository, args.hosted, args.output)
+        elif args.command == "unpack-android-sdk":
+            unpack_files(read_android_sdk(args.input), args.output)
         else:
             actions = {"sdk": package_sdk, "unpack-sdk": unpack_sdk, "linux": package_linux}
             actions[args.command](args.target, args.input, args.output)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, BadZipFile, ElementTree.ParseError, KeyError) as error:
         parser.exit(1, f"{error}\n")
 
 

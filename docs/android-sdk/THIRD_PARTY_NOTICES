@@ -1,0 +1,19 @@
+RustTierOne is an independent project. The original RustTier code and samples
+are provided under Apache-2.0. See LICENSE.
+
+The Hosted JNI library includes a modified ZeroTier One 1.16.2 protocol core.
+The core retains its Mozilla Public License 2.0. See LICENSE-MPL.txt and
+UPSTREAM.md for the upstream revision and changes. Source for the covered
+files is available at the following address. Substitute the source_commit
+from manifest.json for COMMIT.
+
+https://github.com/BryanHeBY/RustTierOne/tree/COMMIT/vendor/zerotier-one
+
+Vendored components retain their own terms and attribution in that source
+tree. The Rust dependencies for the JNI build are pinned in Cargo.lock at
+the same commit. See crates/rusttier-android/Cargo.toml for the direct
+dependencies and the corresponding crate sources for their licenses.
+
+Gradle resolves Kotlin, kotlinx.coroutines, AndroidX (including Compose)
+and Gson separately as needed. Their coordinates and dependency constraints
+are recorded in the Maven POMs and Gradle module metadata.

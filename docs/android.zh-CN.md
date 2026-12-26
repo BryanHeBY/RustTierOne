@@ -34,7 +34,7 @@ Gradle 在 `apps/android/app/build/outputs/apk/` 目录下生成两个调试包�
 
 ## 嵌入
 
-[`RustTierHostedSession` Kotlin 入口](../apps/android/sdk/src/main/java/org/rusttier/android/RustTierHostedSession.kt)使用 Android 路由校验接口，需要 API 33 及以上。其 JNI 库通过 `sh apps/android/build-native.sh --hosted arm64-v8a` 单独构建。标准版和 [C SDK](embedding.md#c-sdk) 的最低版本仍为 API 24。
+[`RustTierHostedSession` Kotlin 入口](../apps/android/sdk/src/main/java/org/rusttier/android/RustTierHostedSession.kt)使用 Android 路由校验接口，需要 API 33 及以上。按架构下载 [Kotlin SDK ZIP](android-sdk/README.zh-CN.md) 可获得本地 Maven 仓库和匹配的 JNI，也可以通过 `sh apps/android/build-native.sh --hosted arm64-v8a` 自行构建 JNI。标准版和 [C SDK](embedding.md#c-sdk) 的最低版本仍为 API 24。
 
 Kotlin 负责授权、系统 VPN 生命周期、通知和底层网络选择。它将 TUN 文件描述符交给 Rust，并在物理套接字开始传输前调用 `VpnService.protect`。Rust 使用 SDK 的 `IpPort` 收发组网流量。MeowZ 等嵌入方可以用同一个 SDK 接口接入自己持有的 TUN。
 

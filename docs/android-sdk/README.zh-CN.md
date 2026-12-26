@@ -1,0 +1,51 @@
+# RustTier Android Kotlin SDK
+
+ARM64 手机下载 `rusttier-one-android-sdk-arm64-v8a-v<版本>.zip`，x86_64 设备或模拟器下载 `rusttier-one-android-sdk-x86_64-v<版本>.zip`。每个 ZIP 都可独立使用。先用发布页的 `SHA256SUMS` 校验下载文件，解压至宿主项目的 `vendor/rusttier`，在解压目录执行 `sha256sum -c SHA256SUMS`。版本、源码提交、ABI 和 JNI 摘要见 `manifest.json`。
+
+## 接入本地 Maven 仓库
+
+将下面的配置加入 `settings.gradle.kts` 的 `dependencyResolutionManagement.repositories`。保留 Google 和 Maven Central，用于解析 AndroidX、Kotlin 等外部依赖。
+
+```kotlin
+exclusiveContent {
+    forRepository {
+        maven {
+            url = uri(settingsDir.resolve("vendor/rusttier/maven"))
+            metadataSources { gradleMetadata() }
+        }
+    }
+    filter { includeGroup("org.rusttier") }
+}
+```
+
+在应用的 `build.gradle.kts` 中按清单填写版本和 ABI。
+
+```kotlin
+val sdkVersion = "0.1.0" // 与 manifest.json 保持一致
+val sdkAbi = "arm64-v8a"
+android {
+    defaultConfig {
+        ndk.abiFilters += sdkAbi
+    }
+}
+dependencies {
+    implementation("org.rusttier:rusttier-android-sdk:$sdkVersion")
+    runtimeOnly("org.rusttier:rusttier-android-jni-$sdkAbi:$sdkVersion")
+}
+```
+
+使用 Compose 时，启用宿主的 Compose 支持，将 `rusttier-android-sdk` 换成 `rusttier-android-sdk-ui`。它会带入 SDK、公共 UI 和分应用策略模块。四个 Kotlin AAR 均配有源码 JAR，只有架构专用的 JNI AAR 携带 `libRustTierOneJNI.so`。改用 AAR 前请移除手动复制的同名库。Android C SDK 使用独立接口。
+
+若一个应用需要同时支持两种 ABI，先确认两个 ZIP 的版本、源码提交相同。只将第二个包中 `maven/org/rusttier/` 下的 JNI 模块目录复制进第一个仓库，同时声明两项 JNI 依赖并允许两种 ABI。两份清单和示例分开保留。
+
+## 验证接入
+
+准备 JDK 17、Android SDK 36 和 Gradle 9.4.1，在解压目录执行以下命令。
+
+```sh
+gradle -p examples :minimal-host:assembleRelease :compose-host:assembleRelease
+```
+
+两个示例均启用 R8 并使用本机调试签名。在架构匹配的隔离设备上授予 VPN 权限后，示例会打开会话、提交空配置列表、验证 JNI 回调并关闭会话，不建隧道也不发送网络流量。
+
+AAR 最低支持 API 24。`RustTierHostedSession.open` 需要 API 33 及以上版本和 VPN 授权。宿主管理 TUN、读包器、路由安装、套接字保护和物理网络选择。阻塞式会话应在工作线程执行，使用完毕后关闭。最小回调示例见 `examples/common/HostedProbe.kt`，实际收发包和生命周期约定见 SDK 源码。

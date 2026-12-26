@@ -3,6 +3,9 @@
 /apps/android/.gradle/
 /apps/android/**/build/
 /apps/android/local.properties
+/examples/android-kotlin-sdk/.gradle/
+/examples/android-kotlin-sdk/**/build/
+/examples/android-kotlin-sdk/local.properties
 *.jks
 *.keystore
 *.p12
