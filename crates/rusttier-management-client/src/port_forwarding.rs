@@ -296,9 +296,6 @@ impl PortForwardConfig {
         }
         let mut prefixes = BTreeSet::new();
         for entry in &self.allowed_sources {
-            if entry.trim().is_empty() {
-                continue;
-            }
             prefixes.insert(SourcePrefix::parse_cidr(entry)?);
         }
         let allowed_sources: Vec<String> = prefixes
@@ -339,7 +336,6 @@ impl PortForwardConfig {
     pub fn parsed_sources(&self) -> Result<Vec<SourcePrefix>, String> {
         self.allowed_sources
             .iter()
-            .filter(|entry| !entry.trim().is_empty())
             .map(|entry| SourcePrefix::parse_cidr(entry))
             .collect()
     }
@@ -430,8 +426,8 @@ pub enum PortForwardEdit {
     },
     /// Replace the optional source CIDR allowlist.
     SetAllowedSources {
-        /// New CIDR allowlist entries (empty allows any source on RustTier interfaces).
-        #[serde(default, rename = "allowedSources")]
+        /// Required list. Only an explicit empty list clears the CIDR filter.
+        #[serde(rename = "allowedSources")]
         allowed_sources: Vec<String>,
     },
     /// Reset port forwarding to disabled with no rules or source restrictions.
@@ -608,6 +604,32 @@ mod tests {
         );
         let decoded: PortForwardStatus = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, status);
+    }
+
+    #[test]
+    fn clearing_sources_requires_an_explicit_empty_list() {
+        for raw in [
+            r#"{"op":"setAllowedSources"}"#,
+            r#"{"op":"setAllowedSources","allowedSources":null}"#,
+            r#"{"op":"setAllowedSources","allowedSource":[]}"#,
+        ] {
+            assert!(serde_json::from_str::<PortForwardEdit>(raw).is_err());
+        }
+        let mut config = PortForwardConfig::default();
+        for entry in ["", "  "] {
+            config.allowed_sources = vec![entry.into()];
+            assert!(config.clone().normalized().is_err());
+            assert!(config.parsed_sources().is_err());
+        }
+        config.allowed_sources = vec!["192.0.2.0/24".into()];
+        let clear = PortForwardEdit::SetAllowedSources {
+            allowed_sources: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(&clear).unwrap(),
+            serde_json::json!({"op": "setAllowedSources", "allowedSources": []})
+        );
+        assert!(clear.apply_to(&config).unwrap().allowed_sources.is_empty());
     }
 
     #[test]
