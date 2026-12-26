@@ -164,14 +164,17 @@ internal object AppBackend {
 
         override val perApp: RustTierPerAppHost = object : RustTierPerAppHost {
             override val summaryFlow: StateFlow<PerAppRuntimeSummary> = DaemonController.perAppSummary
-            override val pruneUninstalledOnOpen: Boolean = true
+            override suspend fun inspectSelection(policy: PerAppPolicy) = inspectPerApp(app, policy)
             override val showIncludeRootOption: Boolean = true
 
             override suspend fun loadSummary(): PerAppRuntimeSummary =
                 DaemonController.loadPerAppSummary(app)
 
-            override suspend fun savePolicy(policy: PerAppPolicy): Result<PerAppRuntimeSummary> =
-                DaemonController.savePerAppPolicy(app, policy)
+            override suspend fun savePolicy(policy: PerAppPolicy): Result<PerAppRuntimeSummary> {
+                val inspection = inspectPerApp(app, policy)
+                inspection.lastError?.let { return Result.failure(IllegalStateException(it)) }
+                return DaemonController.savePerAppPolicy(app, policy)
+            }
         }
 
         override val portForwarding: RustTierPortForwardingHost = object : RustTierPortForwardingHost {

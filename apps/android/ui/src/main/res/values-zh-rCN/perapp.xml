@@ -12,4 +12,7 @@
     <string name="rusttier_perapp_no_catalog">无法核实安装情况，请重新打开分应用页面后重试。</string>
     <string name="rusttier_perapp_import_review">可用 %1$d 个，无效 %2$d 行，重复 %3$d 行，未安装 %4$d 个。只有可用应用可以替换现有选择。</string>
     <string name="rusttier_perapp_replace">替换选择</string>
+    <string name="rusttier_perapp_uid_unverified">无法确认 UID 归属，请在保存或重连前核查这些应用：%1$s</string>
+    <string name="rusttier_perapp_uid_owners">请选择共享该 UID 的全部应用，或取消选择。其他应用包括 %1$s。</string>
+    <string name="rusttier_perapp_uid_changed">应用归属可能已变化，VPN 已停止。请核对分应用规则并重新连接。</string>
 </resources>

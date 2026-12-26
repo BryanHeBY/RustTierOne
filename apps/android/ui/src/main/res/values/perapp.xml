@@ -12,4 +12,7 @@
     <string name="rusttier_perapp_no_catalog">Cannot verify installed apps. Reopen the picker and try again.</string>
     <string name="rusttier_perapp_import_review">%1$d available, %2$d invalid, %3$d duplicates, %4$d uninstalled. Only available apps can replace the selection.</string>
     <string name="rusttier_perapp_replace">Replace selection</string>
+    <string name="rusttier_perapp_uid_unverified">Cannot verify UID ownership. Check these apps before saving or reconnecting — %1$s</string>
+    <string name="rusttier_perapp_uid_owners">Select all apps sharing this UID or remove the selection. Other owners include %1$s.</string>
+    <string name="rusttier_perapp_uid_changed">VPN stopped because app ownership may have changed. Review per-app rules and reconnect.</string>
 </resources>

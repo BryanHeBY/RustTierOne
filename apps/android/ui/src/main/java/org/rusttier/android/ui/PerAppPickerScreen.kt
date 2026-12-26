@@ -303,7 +303,8 @@ fun RustTierPerAppRoute(
             unresolvedPackages = currentInspection?.unresolvedPackages ?: summary.unresolvedPackages,
             sharedUidPackages = currentInspection?.sharedUidPackages ?: summary.sharedUidPackages,
             warnings = currentInspection?.warnings ?: summary.warnings,
-            lastError = summary.lastError ?: currentInspection?.lastError,
+            lastError = listOfNotNull(summary.lastError, currentInspection?.lastError)
+                .distinct().joinToString("\n").ifEmpty { null },
             loadFailed = summary.loadFailed,
             blockSave = currentInspection?.lastError != null,
         ),

@@ -5,8 +5,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -56,6 +58,7 @@ class RustTierVpnService : VpnService() {
         var selection: SelectionRequest,
         val host: TunnelHost,
         var stopping: Boolean = false,
+        var stopError: String? = null,
     )
 
     private fun acceptsLiveCallback(id: Long): Boolean {
@@ -103,6 +106,19 @@ class RustTierVpnService : VpnService() {
         }
     }
 
+    // Android may reuse a UID before a reconnect. Retire only a session using that package/UID.
+    private val packageObserver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val current = running ?: return
+            if (destroyed || current.stopping) return
+            val name = intent.data?.schemeSpecificPart
+            val uid = intent.getIntExtra(Intent.EXTRA_UID, -1)
+            if (!current.host.packageChanged(name, uid)) return
+            current.stopError = getString(org.rusttier.android.ui.R.string.rusttier_perapp_uid_changed)
+            stop(current)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         val request = NetworkRequest.Builder()
@@ -111,6 +127,22 @@ class RustTierVpnService : VpnService() {
             .build()
         connectivity.registerNetworkCallback(request, callback)
         observerRegistered = true
+        val packages = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addDataScheme("package")
+        }
+        // These broadcasts are sent by Android. UID_REMOVED has no package URI.
+        for (filter in listOf(packages, IntentFilter(Intent.ACTION_UID_REMOVED))) {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(packageObserver, filter, RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(packageObserver, filter)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -167,7 +199,10 @@ class RustTierVpnService : VpnService() {
         AppBackend.speedControllerIfInitialized()?.reset()
         AppBackend.moonStore(this).clearProbes()
         worker.shutdown()
-        if (observerRegistered) connectivity.unregisterNetworkCallback(callback)
+        if (observerRegistered) {
+            connectivity.unregisterNetworkCallback(callback)
+            unregisterReceiver(packageObserver)
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
@@ -313,12 +348,13 @@ class RustTierVpnService : VpnService() {
         }
         val visible = currentState.value
         if (visible.selectionGeneration <= current.selection.generation || visible.selectedProfiles.isEmpty()) {
-            currentState.value = if (error == null || current.stopping) {
+            val terminalError = current.stopError ?: error?.takeUnless { current.stopping }
+            currentState.value = if (terminalError == null) {
                 ConnectionState(nodeId = visible.nodeId, selectionGeneration = visible.selectionGeneration)
             } else {
                 ConnectionState(
                     profileId = current.selection.profiles.firstOrNull()?.id,
-                    status = "ERROR", error = error, selectionGeneration = visible.selectionGeneration,
+                    status = "ERROR", error = terminalError, selectionGeneration = visible.selectionGeneration,
                 )
             }
             stopForeground(STOP_FOREGROUND_REMOVE)

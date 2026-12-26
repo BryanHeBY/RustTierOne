@@ -187,7 +187,7 @@ internal object AppBackend {
 
         override val perApp: RustTierPerAppHost = object : RustTierPerAppHost {
             override val summaryFlow: StateFlow<PerAppRuntimeSummary> = perAppSummary.asStateFlow()
-            override val pruneUninstalledOnOpen: Boolean = true
+            override suspend fun inspectSelection(policy: PerAppPolicy) = inspectPerApp(app, policy)
             override val showIncludeRootOption: Boolean = false
 
             override suspend fun loadSummary(): PerAppRuntimeSummary = withContext(Dispatchers.IO) {
@@ -203,6 +203,8 @@ internal object AppBackend {
                 withContext(Dispatchers.IO) {
                     runCatching {
                         val canonical = policy.normalized()
+                        val inspection = inspectPerApp(app, canonical)
+                        check(inspection.lastError == null) { inspection.lastError.orEmpty() }
                         perAppStore.save(canonical)
                         localSummary(canonical).also { perAppSummary.value = it }
                     }

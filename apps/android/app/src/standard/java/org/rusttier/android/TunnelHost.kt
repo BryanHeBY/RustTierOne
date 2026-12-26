@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 import org.json.JSONObject
 import org.rusttier.android.perapp.AtomicPerAppStore
+import org.rusttier.android.perapp.PackageUidAudit
 import org.rusttier.android.perapp.VpnBuilderPolicyHelper
 import org.rusttier.android.ui.ConnectionState
 import org.rusttier.android.ui.Peer
@@ -25,6 +26,12 @@ internal class TunnelHost(
 ) {
     private val permitted = AtomicBoolean(true)
     private val wire = WireGeneration<Network?>()
+
+    @Volatile private var activeApps: PackageUidAudit? = null
+    @Volatile private var pendingApps: PackageUidAudit? = null
+
+    fun packageChanged(name: String?, uid: Int): Boolean =
+        activeApps?.affectedBy(name, uid) == true || pendingApps?.affectedBy(name, uid) == true
 
     fun revoke() {
         permitted.set(false)
@@ -95,13 +102,23 @@ internal class TunnelHost(
             dns.getJSONArray("servers").strings().forEach { builder.addDnsServer(it) }
             builder.addSearchDomain(dns.getString("domain"))
         }
-        val applied = runCatching {
-            val perAppPolicy = AtomicPerAppStore.default(service).load()
-            VpnBuilderPolicyHelper.applyToVpnBuilder(builder, perAppPolicy)
-        }.isSuccess
-        if (!applied) return -1
-        val tunnel = builder.establish() ?: return -1
-        return tunnel.use { if (permitted.get()) it.detachFd() else -1 }
+        // Leave the current descriptor alone until a replacement plan has passed all checks.
+        return try {
+            val policy = AtomicPerAppStore.default(service).load()
+            val checked = PackageUidAudit.inspect(policy, service.packageManager).requireVerified()
+            pendingApps = checked
+            val outcome = VpnBuilderPolicyHelper.applyToVpnBuilder(builder, policy)
+            check(outcome.missingPackages.isEmpty())
+            check(checked == PackageUidAudit.inspect(policy, service.packageManager))
+            if (!permitted.get()) return -1
+            val tunnel = builder.establish() ?: return -1
+            activeApps = checked
+            tunnel.use { if (permitted.get()) it.detachFd() else -1 }
+        } catch (_: Exception) {
+            -1
+        } finally {
+            pendingApps = null
+        }
     }
 
     fun publishStatus(encoded: String) {
