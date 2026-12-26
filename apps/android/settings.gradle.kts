@@ -30,3 +30,7 @@ dependencyResolutionManagement {
 
 rootProject.name = "RustTierOneAndroid"
 include(":app", ":perapp", ":sdk", ":ui", ":sdk-ui")
+// These packaging-only projects need the externally built Hosted libraries.
+if (providers.gradleProperty("rusttierHostedJniDir").isPresent) {
+    include(":jni-arm64-v8a", ":jni-x86_64")
+}
