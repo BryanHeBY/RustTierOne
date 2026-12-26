@@ -19,11 +19,21 @@ Android 支持旧式 HTTPS 授权链接。使用版本 1 OIDC 挑战的网络需
 ```sh
 rustup target add aarch64-linux-android
 sh apps/android/build-native.sh arm64-v8a
-apps/android/gradlew -p apps/android :app:assembleDebug
+apps/android/gradlew -p apps/android :app:assembleStandardDebug :app:assembleKsuDebug
+apps/android/gradlew -p apps/android :app:testStandardDebugUnitTest :app:testKsuDebugUnitTest
 ```
 
-调试 APK 位于 `apps/android/app/build/outputs/apk/debug/app-debug.apk`。CI 上传 ARM64 APK，使用 x86-64 模拟器验收多网络共享 TUN、单独及批量开关、身份保留和服务关闭。
+Gradle 在 `apps/android/app/build/outputs/apk/` 目录下生成两个调试包。
+
+| 版本 | 相对路径 | 运行方式 |
+| --- | --- | --- |
+| 标准版 | `standard/debug/app-standard-debug.apk` | Android VPN 服务与内置 JNI 库，支持 API 24 及以上 |
+| KernelSU 版 | `ksu/debug/app-ksu-debug.apk` | 需另装 KernelSU 模块。应用通过本地 socket 管理模块启动的守护进程。 |
+
+[CI 构建产物](testing.md#downloads-and-source-revisions)包括两个 ARM64 APK 和 KernelSU 模块。标准版另用 x86-64 模拟器验收多网络共享 TUN、单独及批量开关、身份保留和服务关闭。
 
 ## 嵌入
+
+[`RustTierHostedSession` Kotlin 入口](../apps/android/sdk/src/main/java/org/rusttier/android/RustTierHostedSession.kt)使用 Android 路由校验接口，需要 API 33 及以上。其 JNI 库通过 `sh apps/android/build-native.sh --hosted arm64-v8a` 单独构建。标准版和 [C SDK](embedding.md#c-sdk) 的最低版本仍为 API 24。
 
 Kotlin 负责授权、系统 VPN 生命周期、通知和底层网络选择。它将 TUN 文件描述符交给 Rust，并在物理套接字开始传输前调用 `VpnService.protect`。Rust 使用 SDK 的 `IpPort` 收发组网流量。MeowZ 等嵌入方可以用同一个 SDK 接口接入自己持有的 TUN。

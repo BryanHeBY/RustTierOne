@@ -12,7 +12,9 @@ RustTierOne 使用基于 Tokio 的 Rust 宿主和固定版本的 [ZeroTier One 1
 | `rusttier-one` | 运行节点，管理虚拟网卡，并提供本机管理 API。 |
 | `rusttier-cli` | 管理正在运行的节点，支持 `info`、`listpeers`、`listnetworks`、`join` 等命令。 |
 | `rusttier-idtool` | 管理 ZeroTier 设备身份、文件签名和签名后的 Moon、Planet 定义。 |
-| `rusttier-desktop-ui` | 从 Windows 系统托盘管理服务和网络，并打开 SSO 登录页面。 |
+| `rusttier-desktop-ui` | 从 Windows、Linux 和 macOS 的托盘或菜单栏管理服务和网络，并打开 SSO 登录页面。 |
+
+[下载与源码版本](docs/testing.md#downloads-and-source-revisions)列出各平台正式归档、安装程序和开发包的获取方式。
 
 ## Linux 快速开始
 
@@ -50,6 +52,7 @@ sudo ./target/release/rusttier-cli -D "$RUSTTIER_STATE_DIR" listnetworks
 - **Linux x86_64 与 ARM64** 跑原生 CI。SDK 保留 ARMv7、RISC-V 交叉编译路径，以及 Android SDK 和 QEMU/Bionic 验证。[交叉编译](docs/cross-compilation.md)
 - **Windows x64** 提供 MSVC 构建的 SDK 和 MSI 安装器，可安装系统服务、CLI、Wintun 和原生托盘。安装签名的 TAP-Windows6 驱动后可选用二层网卡。[Windows 使用指南](docs/windows.md)
 - **Apple ARM64** 提供 macOS utun 前台客户端，以及 iOS 真机和 Simulator 的 SDK 构建。[Apple 使用指南](docs/apple.md)
+- **Android ARM64** 标准版支持多个网络共享一张 VPN 网卡，KernelSU 版通过本地 socket 管理独立守护进程。[构建与使用](docs/android.zh-CN.md)
 - **验证**包括 Cargo 测试、Rustdoc 严格检查、上游原生自测和与官方客户端的互操作验收。[构建与测试](docs/testing.md)
 
 ## 许可证

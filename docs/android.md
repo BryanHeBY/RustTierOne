@@ -8,7 +8,7 @@ When a controller-certified peer address is known, the peer card shows the first
 
 Use **Check support** to verify that a peer supports speed testing on the selected shared authorized network. The handshake sends no measurement traffic. If the peer does not confirm, you can check again. **Speed test** reports download, upload, and round-trip latency over the current peer path. Use the **Speed test** button at the end of a Moon endpoint row to target that UDP or TCP endpoint. The app measures latency and jitter first, then download and upload in that order. If the peer does not confirm support for independent measurement operations, update the peer or retry. The Moon test stops if Android changes the physical network during the measurement.
 
-On peers that accept the newer test plan, the panel first measures idle round-trip latency and jitter, then measures download followed by upload. Jitter is the mean absolute change between consecutive valid idle RTT samples, not one-way packet delay variation; fewer than two samples leave it blank. Up to three authenticated probes use the same peer path (or exact Moon endpoint). Older peers still run the legacy upload-first test and do not report idle jitter. Live upload shows the local send rate; the completed value is based on what the peer confirms it received. The progress lines indicate each transfer's configured duration, not the fraction of total possible connection capacity.
+Jitter is the mean absolute difference between consecutive idle round-trip samples. The field stays blank with fewer than two valid samples. Up to three authenticated probes use the same peer path or exact Moon endpoint. Live upload shows the local send rate. The completed value uses the payload count confirmed by the peer. The progress lines track elapsed time for each transfer.
 
 On **Peers**, select **Look up IP** to request a peer's signed address credentials without first sending virtual network traffic. Android queries the only active authorized network when you open the dialog. If several networks are active, select which network to query. Any received controller-certified addresses appear in the dialog and on the peer card.
 
@@ -29,11 +29,21 @@ Install Java 17, the Android SDK for API 36, and Android NDK 28.2.13676358 or co
 ```sh
 rustup target add aarch64-linux-android
 sh apps/android/build-native.sh arm64-v8a
-apps/android/gradlew -p apps/android :app:assembleDebug
+apps/android/gradlew -p apps/android :app:assembleStandardDebug :app:assembleKsuDebug
+apps/android/gradlew -p apps/android :app:testStandardDebugUnitTest :app:testKsuDebugUnitTest
 ```
 
-The APK is at `apps/android/app/build/outputs/apk/debug/app-debug.apk`. The ARM64 CI job builds the same APK. The x86-64 APK is used for emulator testing of concurrent networks, individual and bulk switches, identity persistence, and foreground service shutdown.
+Gradle writes both APKs under `apps/android/app/build/outputs/apk/`.
+
+| Variant | Relative path | Runtime |
+| --- | --- | --- |
+| Standard | `standard/debug/app-standard-debug.apk` | Android VPN service and bundled JNI library, API 24 or later |
+| KernelSU | `ksu/debug/app-ksu-debug.apk` | A separate KernelSU module runs the daemon. The app manages it over the local socket. |
+
+[CI artifacts](testing.md#downloads-and-source-revisions) include both ARM64 APKs and the KernelSU module. The x86-64 emulator tests concurrent networks, individual and bulk switches, identity persistence, and foreground service shutdown in the standard app.
 
 ## Integration
+
+The [`RustTierHostedSession` Kotlin entry point](../apps/android/sdk/src/main/java/org/rusttier/android/RustTierHostedSession.kt) requires API 33 or later for Android route verification. Build its JNI library separately with `sh apps/android/build-native.sh --hosted arm64-v8a`. The standard app and the [C SDK](embedding.md#c-sdk) retain their API 24 baseline.
 
 Kotlin owns user consent, system routes, notifications, and selection of the physical Android network. It transfers the established TUN descriptor to `rusttier-android` and supplies `VpnService.protect` before a transport socket can carry traffic. Rust forwards IP packets through the SDK's `IpPort`, with the port's authorization checks applied to received packets. An embedded host such as MeowZ can use that same SDK interface with its own TUN and physical transport.

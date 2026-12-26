@@ -4,9 +4,24 @@ Run these commands from the repository root on Linux. Building requires a Rust t
 
 ## Development CI
 
-The [CI workflow](../.github/workflows/ci.yml) runs on pull requests, pushes to `main` or `dev`, and manual dispatch. Linux x64 and ARM64 run natively, check the Rust workspace and docs, create TAPs in a private network namespace, and run the pinned upstream self-test against the vendored core. Android builds with NDK r28c and executes SDK tests with a pinned AOSP Bionic runtime on x86_64 and on ARM64 through QEMU. Windows exercises Wintun and TAP-Windows6, while macOS tests utun. Their dual-stack tests use a peer built from the pristine ZeroTier One 1.16.2 source archive. Windows also tests the real service and CLI, managed default routes and DNS, and MSI installation, upgrade, and removal. The iOS job links the ARM64 device SDK and executes its tests in the ARM64 iOS Simulator.
+The [CI workflow](../.github/workflows/ci.yml) runs on pull requests, pushes to `main` or `dev`, `v*` tag pushes, and manual dispatch. Linux x64 and ARM64 run natively, check the Rust workspace and docs, create TAPs in a private network namespace, and run the pinned upstream self-test against the vendored core. Android builds with NDK r28c and executes SDK tests with a pinned AOSP Bionic runtime on x86_64 and on ARM64 through QEMU. Windows exercises Wintun and TAP-Windows6, while macOS tests utun. Their dual-stack tests use a peer built from the pristine ZeroTier One 1.16.2 source archive. Windows also tests the real service and CLI, managed default routes and DNS, and MSI installation, upgrade, and removal. The iOS job links the ARM64 device SDK and executes its tests in the ARM64 iOS Simulator.
 
 All jobs treat Clippy warnings as errors for their platform's Rust targets. Windows uses MSVC `/WX` at level 3 for the vendored SDK, with exemptions for the pinned core's existing `C4018`, `C4102`, and `C4244` diagnostics. The pristine 1.16.2 peer builds at MSVC level 1 with `/WX`.
+
+## Downloads and source revisions
+
+Choose a [workflow run](https://github.com/BryanHeBY/RustTierOne/actions/workflows/ci.yml) by commit and open **Artifacts**. For a [tagged release](https://github.com/BryanHeBY/RustTierOne/releases), match the tag to the workspace version and verify downloaded archives against `SHA256SUMS`. The release job checks the tag's commit against the source commit used to assemble the bundle. Each C SDK ZIP records `source_commit` and `c_abi` in `manifest.json`.
+
+| Target | Download from the workflow run | Included in a tagged release |
+| --- | --- | --- |
+| Linux x64 and ARM64 | `rusttier-one-linux-x64` or `rusttier-one-linux-arm64` for deb, rpm and pacman packages | GNU service and CLI tarballs, static musl daemon tarballs, GNU C SDK ZIPs |
+| OpenWrt x86_64, aarch64_generic and aarch64_cortex-a53 | `rusttier-one-openwrt-packages` | IPK and APK service packages |
+| Windows x64 | `rusttier-one-windows-x64-msi` for English and Chinese installers | MSVC C SDK ZIP |
+| macOS ARM64 | `rusttier-one-macos-arm64-pkg` | C SDK ZIP |
+| Android ARM64 | `rusttier-one-android-arm64-apk`, `rusttier-one-android-arm64-ksu-apk`, `rusttier-one-android-arm64-kernelsu-module`, `rusttier-one-android-hosted-jni-arm64` | C SDK ZIP |
+| iOS ARM64 | Build and simulator checks only | None |
+
+The `rusttier-release-assets` artifact contains the [verified release set](../packaging/release.py) and checksums for that run. Installers and Android development APKs are separate CI artifacts. [Speed sequence capture](speed-sequence-capture.md) requires an explicit diagnostic build. Production builds leave `speed-diagnostics` disabled.
 
 ## Native formatting and static analysis
 
