@@ -2,6 +2,7 @@
 
 package org.rusttier.android
 
+import android.net.Network
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -32,14 +33,18 @@ internal object RustTierServiceForwardingNative {
 internal class RustTierHostedSession : HostedServiceForwardingSession {
     private val proposal = HostedRouteOffer()
     @Volatile var allowSecond = true
+    @Volatile var installedVpn = Network()
+    @Volatile var installedInterface = ""
     fun routeProposal(): HostedRouteOffer? = proposal
 
     fun networkPortScope(
         offer: HostedRouteOffer,
         installation: HostedServiceForwardingInstallation,
         valid: () -> Boolean,
+        matchesVpn: (Network, String) -> Boolean,
     ): HostedServiceScope =
-        if (offer === proposal && valid() && (allowSecond || installation.entrance.hostAddress != SECOND))
+        if (offer === proposal && valid() && matchesVpn(installedVpn, installedInterface) &&
+            (allowSecond || installation.entrance.hostAddress != SECOND))
             HostedServiceScope.Current
         else HostedServiceScope.Unverified
 
@@ -75,6 +80,7 @@ internal class HostedPortRelay private constructor(val entrance: Inet4Address) {
 
 /** Native withdrawal and actor release are independently controlled by the test. */
 internal class TestActor : HostedPortActor {
+    @Volatile var beforeRegistration: () -> Unit = {}
     val events = CopyOnWriteArrayList<String>()
     val reserved = AtomicBoolean(false)
     val releaseAllowed = AtomicBoolean(false)
@@ -96,6 +102,7 @@ internal class HostedPortSdkLane private constructor(
     private val actor: TestActor,
     installation: HostedServiceForwardingInstallation,
     private val current: () -> Boolean,
+    private val confirmScope: () -> Boolean,
 ) {
     private val sequence = installation.installationGeneration
     private val request = HostedServiceForwardingRequest(
@@ -120,6 +127,17 @@ internal class HostedPortSdkLane private constructor(
     fun isSettled() = released
 
     fun readReceipt(): HostedServiceForwardingReceipt {
+        if (!activated && !retiring.get()) {
+            actor.beforeRegistration()
+            if (!confirmScope()) {
+                check(actor.reserved.compareAndSet(true, false))
+                released = true
+                actor.events.add("rejected-$sequence")
+                return HostedServiceForwardingReceipt(
+                    request, HostedServiceApplicationState.Disabled, HostedServiceCleanupState.NotInstalled,
+                )
+            }
+        }
         if (!retiring.get()) return HostedServiceForwardingReceipt(
             request, HostedServiceApplicationState.Applied, HostedServiceCleanupState.None,
         )
@@ -146,12 +164,13 @@ internal class HostedPortSdkLane private constructor(
             current: () -> Boolean,
             relay: HostedPortRelay,
             sources: PortSourceSubnets,
+            confirmScope: () -> Boolean,
         ): HostedPortSdkLane? {
             actor as TestActor
             check(installation.entrance == relay.entrance)
             actor.events.add("prepare-${installation.installationGeneration}-${relay.entrance.hostAddress}")
             check(actor.reserved.compareAndSet(false, true)) { "Overlapping reservations" }
-            return HostedPortSdkLane(actor, installation, current)
+            return HostedPortSdkLane(actor, installation, current, confirmScope)
         }
     }
 }

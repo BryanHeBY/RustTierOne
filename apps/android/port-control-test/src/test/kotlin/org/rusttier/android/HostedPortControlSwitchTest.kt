@@ -55,9 +55,10 @@ class HostedPortControlSwitchTest {
         // The Linux CI runner provides two interface indices. The test relay
         // never opens a socket, uses an actual interface address or sends data.
         val iface = NetworkInterface.getNetworkInterfaces().toList().first { !it.isLoopback }
+        session.installedInterface = iface.name
         transport = checkNotNull(HostedPortForwardingControl.Transport.fromInstalledVpn(
             session, 1, ParcelFileDescriptor(71), HostedPrefix.numericAddress(FIRST) as Inet4Address,
-            16, NETWORK, Network(), iface.name, Network(), emptyList(), VpnService(),
+            16, NETWORK, session.installedVpn, iface.name, Network(), emptyList(), VpnService(),
         ) { true })
         owner.set(transport)
         control = HostedPortForwardingControl(drafts, actor, owner::get)
@@ -139,6 +140,35 @@ class HostedPortControlSwitchTest {
         assertEquals(HostedPortControlState.Applied, control.readback(1, generation).state)
         assertEquals(firstApplied, actor.events)
         assertEquals(initial, preferences.load())
+    }
+
+    @Test
+    fun mismatchedInterfaceCannotStartReplacement() = withActiveEntrance {
+        session.installedInterface = "different-vpn"
+        assertEquals("binding_unconfirmed", enable(2, SECOND, initial.revision))
+        assertEquals(firstApplied, actor.events)
+        assertEquals(initial, preferences.load())
+    }
+
+    @Test
+    fun vpnChangedDuringDrainWithSameInterface() = interrupted("binding_unconfirmed") {
+        session.installedVpn = Network()
+    }
+
+    @Test
+    fun installationChangedBeforeActorRegistration() = withActiveEntrance {
+        switching { change ->
+            actor.beforeRegistration = { session.installedInterface = "different-vpn" }
+            actor.releaseAllowed.set(true)
+            assertNull(change.await())
+            until { control.readback(2, generation).retirementConfirmed }
+            val rejected = control.readback(2, generation)
+            assertEquals(HostedPortControlState.Disabled, rejected.state)
+            assertEquals("binding_unconfirmed", rejected.issue)
+            assertEquals(0, rejected.activeListeners)
+            assertEquals(firstReleased + listOf("prepare-2-$SECOND", "rejected-2"), actor.events)
+            assertFalse(actor.reserved.get())
+        }
     }
 
     @Test fun scopeRevokedDuringDrain() = interrupted("binding_unconfirmed") { session.allowSecond = false }

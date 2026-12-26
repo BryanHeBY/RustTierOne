@@ -260,14 +260,17 @@ private class AndroidHostedProof(
 ) {
     fun hasConsent(): Boolean = VpnService.prepare(context) == null
 
-    fun installedInterface(key: HostedRouteKey): String? =
-        currentInstallation()?.takeIf { it.key == key }?.interfaceName
+    fun installation(key: HostedRouteKey): HostedAndroidInstallation? =
+        currentInstallation()?.takeIf { it.key == key && it.interfaceName.isNotBlank() }
 
-    fun observe(key: HostedRouteKey): HostedInstalledEvidence? {
+    fun installedInterface(key: HostedRouteKey): String? = installation(key)?.interfaceName
+
+    fun observe(key: HostedRouteKey, expected: HostedAndroidInstallation? = null): HostedInstalledEvidence? {
         if (!hasConsent()) {
             return HostedInstalledEvidence(key, false, false, 0, emptySet(), emptySet())
         }
-        val installed = currentInstallation()?.takeIf { it.key == key && it.interfaceName.isNotBlank() } ?: return null
+        val installed = installation(key) ?: return null
+        if (expected != null && expected != installed) return null
         val connections = context.getSystemService(ConnectivityManager::class.java) ?: return null
         fun isOwnVpn() = connections.getNetworkCapabilities(installed.network)?.let { capabilities ->
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
@@ -737,6 +740,7 @@ class RustTierHostedSession private constructor(
         offer: HostedRouteOffer,
         installation: HostedServiceForwardingInstallation,
         permanent: () -> Boolean,
+        matchesVpn: (Network, String) -> Boolean,
     ): HostedServiceScope {
         HostedFinalWrite.requireOutside()
         val reader = HostedServiceEvidenceOwnerRead { owns(offer) && permanent() }
@@ -749,8 +753,9 @@ class RustTierHostedSession private constructor(
             !installation.local.isServiceHost(installation.prefixLength, privateOnly = false)
         ) return HostedServiceScope.Unverified
         val entranceWord = java.nio.ByteBuffer.wrap(installation.entrance.address).int
-        val interfaceName = proof.installedInterface(current.key) ?: return HostedServiceScope.Unverified
-        val evidence = runCatching { proof.observe(current.key) }.getOrNull() ?: return HostedServiceScope.Unverified
+        val vpn = proof.installation(current.key)?.takeIf { matchesVpn(it.network, it.interfaceName) }
+            ?: return HostedServiceScope.Unverified
+        val evidence = runCatching { proof.observe(current.key, vpn) }.getOrNull() ?: return HostedServiceScope.Unverified
         val local = HostedPrefix.fromAddress(installation.local.address, installation.prefixLength)
             ?: return HostedServiceScope.Unverified
         if (HostedRouteAdmission.check(current.key, current.plan, evidence) != HostedRouteVerdict.Installed ||
@@ -758,9 +763,9 @@ class RustTierHostedSession private constructor(
         ) return HostedServiceScope.Unverified
         val result = reader.networkMappingScope {
             RustTierHostedNative.serviceEvidenceScope(id, offer.key.token, installation.signedNetwork,
-                entranceWord, installation.tunFd, interfaceName)
+                entranceWord, installation.tunFd, vpn.interfaceName)
         }
-        return if (proof.installedInterface(current.key) == interfaceName) result else HostedServiceScope.Unverified
+        return if (proof.installation(current.key) == vpn) result else HostedServiceScope.Unverified
     }
 
     @Synchronized

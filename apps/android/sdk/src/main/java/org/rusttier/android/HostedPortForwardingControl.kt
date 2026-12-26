@@ -215,7 +215,12 @@ class HostedPortForwardingControl(
 
     private fun scopeConfirmed(next: Attempt, valid: () -> Boolean): Boolean =
         runCatching {
-            next.transport.session.networkPortScope(next.transport.offer, next.installation, valid)
+            val transport = next.transport
+            // The host's socket binding and listener ifindex must belong to the
+            // same installed Android VPN whose TUN descriptor native verifies.
+            transport.session.networkPortScope(transport.offer, next.installation, valid) { network, name ->
+                network == transport.tunNetwork && name == transport.interfaceName
+            }
         }.getOrNull() == HostedServiceScope.Current
 
     private inline fun runStart(
@@ -321,7 +326,7 @@ class HostedPortForwardingControl(
         }
         val lane = runCatching {
             HostedPortSdkLane.prepare(actor, transport.session, transport.offer, next.installation,
-                ::valid, relay, saved.sources)
+                ::valid, relay, saved.sources) { scopeConfirmed(next, ::valid) }
         }.getOrNull() ?: return fail("binding_unconfirmed")
         next.lane.set(lane)
         // A stop that arrived before reservation publication must still fence this lane.

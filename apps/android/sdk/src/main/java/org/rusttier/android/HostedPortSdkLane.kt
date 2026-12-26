@@ -119,6 +119,7 @@ internal class HostedPortSdkLane private constructor(
             current: () -> Boolean,
             relay: HostedPortRelay,
             sources: PortSourceSubnets,
+            confirmScope: () -> Boolean,
         ): HostedPortSdkLane? {
             var owned = false
             try {
@@ -134,8 +135,7 @@ internal class HostedPortSdkLane private constructor(
                     // The actor revalidates the same TUN policy used during preparation.
                     // Local debug state must not split these two checks.
                     verifyRegistration = {
-                        session.networkPortScope(route, installation, current) == HostedServiceScope.Current &&
-                            relay.bindings.all { it.borrowed.fileDescriptor.valid() }
+                        confirmScope() && relay.bindings.all { it.borrowed.fileDescriptor.valid() }
                     },
                     nativeOpen = native::open,
                     actorEntered = {}, beginRetire = {}, actorExited = {},
