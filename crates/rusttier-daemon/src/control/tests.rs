@@ -903,6 +903,43 @@ async fn port_forwarding_endpoint_persists_validates_and_reports_status() {
         let (status, readback) = call(&app, "GET", path, "").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(readback.unwrap(), saved);
+        // The generic settings endpoint and the dedicated PUT both preserve an
+        // existing filter on omission. Typos and null must not publish a change.
+        for uri in [path, "/config/settings"] {
+            let wrap = |value: Value| {
+                if uri == path {
+                    value
+                } else {
+                    json!({"portForwarding": value})
+                }
+            };
+            for invalid in [json!({"allowedSource":[]}), json!({"allowedSources":null})] {
+                let (status, _) = call(&app, "PUT", uri, &wrap(invalid).to_string()).await;
+                assert!(status.is_client_error());
+            }
+            let (status, _) = call(
+                &app,
+                "PUT",
+                uri,
+                &wrap(json!({"enabled":false,"rules":[]})).to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let (_, readback) = call(&app, "GET", path, "").await;
+            assert_eq!(
+                readback.unwrap()["allowedSources"],
+                json!(["10.244.4.0/24"])
+            );
+        }
+        let (status, cleared) = call(
+            &app,
+            "PUT",
+            path,
+            r#"{"enabled":false,"rules":[],"allowedSources":[]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cleared.unwrap()["allowedSources"], json!([]));
         let (cap_status, caps) = call(&app, "GET", "/capabilities", "").await;
         assert_eq!(cap_status, StatusCode::OK);
         assert_eq!(caps.unwrap()["portForwarding"], true);

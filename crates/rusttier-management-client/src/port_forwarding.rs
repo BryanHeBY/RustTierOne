@@ -274,8 +274,9 @@ impl SourcePrefix {
 pub struct PortForwardConfig {
     /// Master switch enabling or disabling all forwarding listeners.
     pub enabled: bool,
-    /// Optional source CIDR allowlist; empty allows any source reaching a RustTier interface.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// An explicit empty list allows any authorized source reaching a RustTier interface.
+    /// Always serialize it so a deliberate clear differs from a legacy omitted filter.
+    #[serde(default)]
     pub allowed_sources: Vec<String>,
     /// Configured forwarding rules.
     pub rules: Vec<PortForwardRule>,
@@ -410,7 +411,7 @@ impl Error for PortForwardEditError {}
 
 /// Incremental atomic edit for `PATCH /config/port-forwarding`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "op", rename_all = "camelCase")]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum PortForwardEdit {
     /// Enable or disable all forwarding listeners.
     SetEnabled {
@@ -698,6 +699,16 @@ mod tests {
 
     #[test]
     fn clearing_sources_requires_an_explicit_empty_list() {
+        assert_eq!(
+            serde_json::to_value(PortForwardConfig::default()).unwrap()["allowedSources"],
+            serde_json::json!([])
+        );
+        assert!(
+            serde_json::from_str::<PortForwardEdit>(
+                r#"{"op":"setEnabled","enabled":true,"allowedSource":[]}"#
+            )
+            .is_err()
+        );
         for raw in [
             r#"{"op":"setAllowedSources"}"#,
             r#"{"op":"setAllowedSources","allowedSources":null}"#,

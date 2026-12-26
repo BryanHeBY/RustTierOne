@@ -165,15 +165,48 @@ async fn port_forwarding(
     Err(StatusCode::NOT_IMPLEMENTED.into())
 }
 
+// Keep wire omissions distinct from an intentional [] even when the client
+// replaces the whole config. Missing fields in legacy local.conf still decode.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct ForwardingReplacement {
+    enabled: bool,
+    rules: Vec<rusttier_management_client::port_forwarding::PortForwardRule>,
+    #[serde(deserialize_with = "explicit_sources")]
+    allowed_sources: Option<Vec<String>>,
+}
+
+fn explicit_sources<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    // A present null or wrong type is an error, never an omitted field.
+    <Vec<String> as serde::Deserialize>::deserialize(de).map(Some)
+}
+
+impl ForwardingReplacement {
+    fn merge(self, current: &PortForwardConfig) -> std::result::Result<PortForwardConfig, String> {
+        PortForwardConfig {
+            enabled: self.enabled,
+            rules: self.rules,
+            allowed_sources: self
+                .allowed_sources
+                .unwrap_or_else(|| current.allowed_sources.clone()),
+        }
+        .normalized()
+    }
+}
+
 async fn update_port_forwarding(
     State(control): State<Control>,
     headers: HeaderMap,
-    Json(request): Json<PortForwardConfig>,
+    Json(request): Json<ForwardingReplacement>,
 ) -> std::result::Result<Response, super::ApiError> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        save_port_forwarding(control, headers, move |_| {
-            request.normalized().map_err(PortForwardEditError::Invalid)
+        save_port_forwarding(control, headers, move |current| {
+            request
+                .merge(current)
+                .map_err(PortForwardEditError::Invalid)
         })
         .await
     }
@@ -312,6 +345,23 @@ async fn update_settings(State(control): State<Control>, body: Bytes) -> Result 
         }
         let mut changes = changes;
         let settings = settings_mut(config)?;
+        if let Some(replacement) = changes.get_mut("portForwarding") {
+            let previous = settings
+                .get("portForwarding")
+                .filter(|value| !value.is_null())
+                .map(|value| serde_json::from_value::<PortForwardConfig>(value.clone()))
+                .transpose()
+                .map_err(|_| StatusCode::BAD_REQUEST)?
+                .unwrap_or_default();
+            let request: ForwardingReplacement =
+                serde_json::from_value(replacement.take()).map_err(|_| StatusCode::BAD_REQUEST)?;
+            *replacement = serde_json::to_value(
+                request
+                    .merge(&previous)
+                    .map_err(|_| StatusCode::BAD_REQUEST)?,
+            )
+            .map_err(config_error)?;
+        }
         // GET /config omits this credential from the settings clients round-trip.
         if let Some(vault) = changes.get_mut("vault").and_then(Value::as_object_mut) {
             crate::vault::merge_token(
