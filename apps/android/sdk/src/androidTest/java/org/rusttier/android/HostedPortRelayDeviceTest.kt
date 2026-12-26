@@ -175,6 +175,19 @@ class HostedPortRelayDeviceTest {
             confirmRelease(relay, switched, request)
             assertClosed(second, udp)
         }
+        // Reuse the original public port before a server-initiated close has
+        // expired from TCP TIME_WAIT. A switch back must not need a delay.
+        val back = installation(3, first)
+        val restored = HostedPortAttemptState(9, 2)
+        open(back, restored).use { relay ->
+            val request = activate(back, relay, restored)
+            assertEcho(first, tcp, udp)
+            assertClosed(second, udp)
+            assertTrue(restored.stop(null))
+            relay.retire()
+            confirmRelease(relay, restored, request)
+            assertClosed(first, udp)
+        }
     }
 
     /** A remote packet may only enter via the port assigned by native translation. */
@@ -299,6 +312,10 @@ class HostedPortRelayDeviceTest {
                 val reply = ByteArray(payload.size)
                 DataInputStream(client.getInputStream()).readFully(reply)
                 assertArrayEquals(payload, reply)
+                server.shutdownOutput()
+                assertEquals(-1, client.getInputStream().read())
+                client.shutdownOutput()
+                assertEquals(-1, server.getInputStream().read())
             }
         }
         udp.soTimeout = TIMEOUT_MS

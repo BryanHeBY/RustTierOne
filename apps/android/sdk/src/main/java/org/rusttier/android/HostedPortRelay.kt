@@ -397,6 +397,9 @@ internal class HostedPortRelay private constructor(
         try {
             // Linux UAPI asm-generic/socket.h. Set before bind and never fall back to an IP-only listener.
             Os.setsockoptInt(fd, SOL_SOCKET, BIND_TO_INTERFACE_INDEX, index)
+            // A target can close first, leaving an accepted stream in TIME_WAIT
+            // when the user switches back. Live TCP listeners remain exclusive.
+            if (tcp && !registered) Os.setsockoptInt(fd, SOL_SOCKET, SO_REUSEADDR, 1)
             Os.bind(fd, address, port)
             if (tcp) Os.listen(fd, 16)
             return Listener(fd, target, allowed, protocol, registered)
