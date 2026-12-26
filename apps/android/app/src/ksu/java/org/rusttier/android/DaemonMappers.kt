@@ -110,8 +110,9 @@ internal object DaemonMappers {
             val id = item.optString("address").lowercase()
             if (id.isBlank()) continue
             val paths = item.optJSONArray("paths").objects()
-            val direct = paths.any { it.optBoolean("active") && it.optBoolean("preferred") } ||
-                paths.any { it.optBoolean("active") }
+            val direct = paths.any {
+                it.optBoolean("active") && it.optBoolean("preferred") && !it.optBoolean("expired")
+            }
             val latency = item.optInt("latency", -1).takeIf { it >= 0 }
             val networkIps = item.optJSONArray("networkIps").objects().mapNotNull { entry ->
                 val netId = entry.optString("networkId").lowercase().ifBlank { return@mapNotNull null }
@@ -329,7 +330,7 @@ internal object DaemonMappers {
         }
     }
 
-    fun mapMeasurementFrame(token: String, line: String): String? {
+    fun mapMeasurementFrame(token: String, line: String, moonTcp: Boolean = false): String? {
         val frame = runCatching { JSONObject(line) }.getOrNull() ?: return null
         return when (frame.optString("event")) {
             "progress" -> {
@@ -364,7 +365,7 @@ internal object DaemonMappers {
                         out.put("downloadDurationMs", download.optDouble("durationMs"))
                         copyOptionalLong(upload, "bytesSent", out, "uploadBytesSent")
                         copyOptionalLong(upload, "bytesReceived", out, "uploadBytesReceived")
-                        copyOptionalLong(download, "bytesSent", out, "downloadBytesSent")
+                        copyOptionalLong(download, "bytesSent", out, "downloadBytesSent", moonTcp)
                         copyOptionalLong(download, "bytesReceived", out, "downloadBytesReceived")
                         out.put("latencyMs", report.optDouble("rttMs"))
                         if (!report.isNull("jitterMs")) out.put("jitterMs", report.optDouble("jitterMs"))
@@ -388,7 +389,7 @@ internal object DaemonMappers {
                                     if (!download.isNull("bitsPerSecond")) {
                                         out.put("confirmedDownloadMbps", download.optDouble("bitsPerSecond") / 1_000_000.0)
                                     }
-                                    copyOptionalLong(download, "bytesSent", out, "downloadBytesSent")
+                                    copyOptionalLong(download, "bytesSent", out, "downloadBytesSent", moonTcp)
                                     copyOptionalLong(download, "bytesReceived", out, "downloadBytesReceived")
                                     if (!download.isNull("durationMs")) {
                                         out.put("downloadDurationMs", download.optDouble("durationMs"))
@@ -433,10 +434,21 @@ internal object DaemonMappers {
         return "udp://$formattedHost:$port"
     }
 
-    private fun copyOptionalLong(from: JSONObject, fromKey: String, to: JSONObject, toKey: String) {
-        if (from.has(fromKey) && !from.isNull(fromKey)) {
-            to.put(toKey, from.optLong(fromKey))
+    private fun copyOptionalLong(
+        from: JSONObject,
+        fromKey: String,
+        to: JSONObject,
+        toKey: String,
+        moonTcpDownload: Boolean = false,
+    ) {
+        val value = (from.opt(fromKey) as? Number)?.toLong() ?: return
+        if (value < 0) return
+        if (fromKey == "bytesSent") {
+            // Older Moon TCP receiver-only windows used 0 as "sender not measured".
+            if (from.opt("bytesSentKnown") == false) return
+            if (moonTcpDownload && value == 0L && from.opt("bytesSentKnown") != true) return
         }
+        to.put(toKey, value)
     }
 
     private fun JSONArray?.objects(): List<JSONObject> =

@@ -206,4 +206,31 @@ class DaemonMappersTest {
         assertFalse(unconfirmed.has("confirmedLatencyMs"))
         assertFalse(unconfirmed.has("confirmedJitterMs"))
     }
+
+    @Test
+    fun directRequiresAnActivePreferredUnexpiredPath() {
+        fun direct(paths: String) = DaemonMappers.mapPeers(
+            JSONArray("""[{"address":"aabbccddee","paths":[$paths]}]"""),
+        ).single().direct
+        assertTrue(direct("""{"active":true,"preferred":true,"expired":false}"""))
+        assertFalse(direct("""{"active":true,"preferred":true,"expired":true}"""))
+        assertFalse(direct("""{"active":true},{"preferred":true}"""))
+        assertFalse(direct("""{"active":true,"preferred":false}"""))
+    }
+
+    @Test
+    fun moonTcpUnknownSenderCountsStayAbsentButConfirmedZeroIsPreserved() {
+        fun result(bytes: String) = JSONObject(
+            DaemonMappers.mapMeasurementFrame(
+                "tok",
+                """{"event":"result","reply":{"outcome":"timed-out"},"confirmed":{"download":{"bytesReceived":2,$bytes}}}""",
+                moonTcp = true,
+            )!!,
+        )
+        assertFalse(result(""""bytesSent":0""").has("downloadBytesSent"))
+        assertFalse(result(""""bytesSent":null""").has("downloadBytesSent"))
+        assertFalse(result(""""bytesSent":9,"bytesSentKnown":false""").has("downloadBytesSent"))
+        assertEquals(0L, result(""""bytesSent":0,"bytesSentKnown":true""").getLong("downloadBytesSent"))
+        assertEquals(2L, result(""""bytesSent":0""").getLong("downloadBytesReceived"))
+    }
 }

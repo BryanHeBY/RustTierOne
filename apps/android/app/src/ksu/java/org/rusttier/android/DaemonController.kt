@@ -463,6 +463,7 @@ internal object DaemonController {
         val request = runCatching { JSONObject(requestJson) }.getOrNull() ?: return false
         val token = request.optString("token").ifBlank { return false }
         val (path, payload) = DaemonMappers.mapMeasurementRequest(request) ?: return false
+        val moonTcp = request.optJSONObject("moon")?.optString("endpoint")?.startsWith("tcp://", true) == true
         speedTasks.start(token) { isCurrent, onSocketOpened ->
             var sawResult = false
             runCatching {
@@ -473,7 +474,7 @@ internal object DaemonController {
                     onSocketOpened = onSocketOpened,
                     onLine = { line ->
                         if (!isCurrent()) return@streamNdjson false
-                        val mapped = DaemonMappers.mapMeasurementFrame(token, line) ?: return@streamNdjson true
+                        val mapped = DaemonMappers.mapMeasurementFrame(token, line, moonTcp) ?: return@streamNdjson true
                         if (JSONObject(mapped).optString("kind") == "result") sawResult = true
                         main.post { AppBackend.speedController(context).receive(mapped) }
                         !sawResult
