@@ -71,7 +71,7 @@ pub(super) fn compact_choice(button: Button, selected: bool, cx: &App) -> Button
 }
 
 pub(super) fn authorized_for_speed_test(network: &Network) -> bool {
-    network.enabled.unwrap_or(true) && network.status == "OK"
+    network.authorized_for_speed_test()
 }
 
 struct Selection {
@@ -118,19 +118,11 @@ impl DesktopView {
         retry: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(snapshot) = self.snapshot().filter(|snapshot| {
-            snapshot.peer_speed_test && snapshot.networks.iter().any(authorized_for_speed_test)
-        }) else {
+        let Some(snapshot) = self.snapshot() else {
             return;
         };
         targets.retain(|target| {
-            target.peer != snapshot.status.address
-                && target.network.as_ref().is_none_or(|id| {
-                    snapshot
-                        .networks
-                        .iter()
-                        .any(|network| &network.id == id && authorized_for_speed_test(network))
-                })
+            target.allowed(snapshot)
                 && match self.data.speed_support_state(target) {
                     Some(SpeedSupportState::Checking(_)) => false,
                     Some(SpeedSupportState::Complete(_)) => retry,

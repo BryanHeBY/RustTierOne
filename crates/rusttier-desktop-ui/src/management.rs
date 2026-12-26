@@ -26,6 +26,8 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+mod speed_support;
+
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Status {
@@ -178,7 +180,7 @@ pub(crate) struct View {
     pub probe: Option<Result<ProbeResult, String>>,
     pub moon_probes: BTreeMap<(String, u64), MoonProbeState>,
     pub speed_test: Option<SpeedTestRun>,
-    pub speed_support: BTreeMap<SpeedSupportTarget, SpeedSupportState>,
+    pub speed_support: speed_support::Cache,
     pub peers_refreshing: bool,
     pub administrator_busy: bool,
     pub service_operation: Option<Operation>,
@@ -415,7 +417,7 @@ impl View {
         &self,
         target: &SpeedSupportTarget,
     ) -> Option<SpeedSupportState> {
-        self.speed_support.get(target).copied()
+        self.speed_support.get(target)
     }
 
     fn speed_run_mut(&mut self, id: u64) -> Option<&mut SpeedTestRun> {
@@ -587,6 +589,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
             let mut action = Action::Refresh;
             let mut observation = Observation::None;
             let mut peer_cache = PeerCache::default();
+            let mut checks = speed_support::Checker::default();
             let mut probe = None;
             let mut network_revision = 0;
             #[cfg(target_os = "linux")]
@@ -665,14 +668,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                     retry,
                 } = action
                 {
-                    start_speed_support(
-                        state.clone(),
-                        service,
-                        node.clone(),
-                        targets,
-                        retry,
-                        published.clone(),
-                    );
+                    checks.request(&state, service, node, targets, retry, &published);
                 }
                 if let Action::Observe(next) = action {
                     observation = next;
@@ -728,7 +724,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                     probe: probe.clone(),
                     moon_probes: BTreeMap::new(),
                     speed_test: None,
-                    speed_support: BTreeMap::new(),
+                    speed_support: speed_support::Cache::default(),
                     peers_refreshing: false,
                     administrator_busy: false,
                     service_operation: None,
@@ -754,7 +750,7 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
                     next.moon_probes.clone_from(&previous.moon_probes);
                     if next.node_id().is_some() && next.node_id() == previous.node_id() {
                         next.speed_test.clone_from(&previous.speed_test);
-                        next.speed_support.clone_from(&previous.speed_support);
+                        next.retain_speed_support(previous);
                     }
                     if let Some(Ok(snapshot)) = &next.result
                         && let Some(Ok(moons)) = &snapshot.moons
@@ -779,126 +775,6 @@ pub(crate) fn start(state: PathBuf) -> std::io::Result<Worker> {
             }
         })?;
     Ok((send, view))
-}
-
-fn start_speed_support(
-    state: PathBuf,
-    service: Option<ServiceStatus>,
-    node: String,
-    targets: &[SpeedSupportTarget],
-    retry: bool,
-    published: watch::Sender<Arc<View>>,
-) {
-    const MAX_PENDING: usize = 8;
-    const MAX_CACHED: usize = 64;
-    const DEADLINE: Duration = Duration::from_secs(4);
-    let pending = SpeedSupportState::Checking(Instant::now());
-    let mut queued = Vec::new();
-    if !published.send_if_modified(|view| {
-        if view.node_id() != Some(node.as_str()) {
-            return false;
-        }
-        let checks = &mut Arc::make_mut(view).speed_support;
-        let mut available = MAX_PENDING.saturating_sub(
-            checks
-                .values()
-                .filter(|state| matches!(state, SpeedSupportState::Checking(_)))
-                .count(),
-        );
-        for target in targets {
-            if available == 0 {
-                break;
-            }
-            if matches!(checks.get(target), Some(SpeedSupportState::Checking(_)))
-                || (!retry && checks.contains_key(target))
-            {
-                continue;
-            }
-            if checks.len() == MAX_CACHED
-                && !checks.contains_key(target)
-                && let Some(expired) = checks.iter().find_map(|(id, state)| {
-                    matches!(state, SpeedSupportState::Complete(_)).then(|| id.clone())
-                })
-            {
-                checks.remove(&expired);
-            }
-            checks.insert(target.clone(), pending);
-            queued.push(target.clone());
-            available -= 1;
-        }
-        !queued.is_empty()
-    }) {
-        return;
-    }
-    let worker = std::thread::Builder::new().name("rusttier-desktop-speed-support".into());
-    let host = published.clone();
-    let jobs = queued.clone();
-    let requester = node.clone();
-    if worker
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            for target in jobs {
-                let observed = host.borrow();
-                if observed.node_id() != Some(requester.as_str())
-                    || observed.speed_support.get(&target) != Some(&pending)
-                {
-                    continue;
-                }
-                drop(observed);
-                let support = runtime
-                    .as_ref()
-                    .ok()
-                    .and_then(|runtime| {
-                        runtime.block_on(async {
-                            tokio::time::timeout(DEADLINE, async {
-                                connect(&state, service)?
-                                    .peer_speed_test_support(
-                                        &target.peer,
-                                        target.network.as_deref(),
-                                    )
-                                    .await
-                            })
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                        })
-                    })
-                    .unwrap_or(PeerSpeedTestSupport::Unconfirmed);
-                finish_speed_support(&host, &requester, &target, pending, support);
-            }
-        })
-        .is_err()
-    {
-        for target in queued {
-            finish_speed_support(
-                &published,
-                &node,
-                &target,
-                pending,
-                PeerSpeedTestSupport::Unconfirmed,
-            );
-        }
-    }
-}
-
-fn finish_speed_support(
-    published: &watch::Sender<Arc<View>>,
-    requester: &str,
-    target: &SpeedSupportTarget,
-    pending: SpeedSupportState,
-    support: PeerSpeedTestSupport,
-) {
-    published.send_if_modified(|view| {
-        if view.node_id() != Some(requester) || view.speed_support.get(target) != Some(&pending) {
-            return false;
-        }
-        Arc::make_mut(view)
-            .speed_support
-            .insert(target.clone(), SpeedSupportState::Complete(support));
-        true
-    });
 }
 
 fn start_speed_test(
@@ -1845,7 +1721,7 @@ mod live_desktop_tests {
         assert_eq!(run.completed_report(), Some(&report));
     }
 
-    fn network(id: &str, enabled: bool) -> Network {
+    pub(super) fn network(id: &str, enabled: bool) -> Network {
         Network {
             enabled: Some(enabled),
             id: id.into(),

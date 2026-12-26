@@ -4,6 +4,8 @@ The same RustTierOne interface is available on Windows x64, Linux x64 and ARM64,
 
 Peers lists discovered node IDs and display names. Names may be shared by several nodes. Drag a header divider to change its column width, or double-click it to fit the content. A row without a preferred direct path does not establish that the peer is currently reachable by relay.
 
+A peer or Moon capability check sends only a handshake. The desktop app remembers a positive reply for up to one minute and other results for up to ten seconds. Changing network authorization invalidates affected results on refresh. Expiry alone sends no probes. Use **Check support** to retry.
+
 Set the name your node reports from **Settings → Node display name**. Select a peer and choose **Set local alias** for a label visible only on this device. Clear an alias to use the peer's reported name again.
 
 **Network IP** shows the first known controller-certified address. An ellipsis indicates additional addresses. Select the address chip to see the full addresses and their network IDs. A blank entry means the client has no currently valid address credential for that peer.
