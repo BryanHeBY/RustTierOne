@@ -92,8 +92,14 @@ internal class HostedPortRelay private constructor(
     internal val udpTargetFailed = AtomicLong()
     internal val udpReplyFailed = AtomicLong()
     private val listeners = mutableListOf<Listener>()
-    private class LocalEntry(val address: Inet4Address, val port: Int, val target: InetSocketAddress,
-        val sources: Set<InetAddress>, val protocol: MappedTransport)
+    private class LocalEntry(
+        val address: Inet4Address,
+        val port: Int,
+        val target: InetSocketAddress,
+        val tunnelAddress: Inet4Address,
+        val sources: Set<InetAddress>,
+        val protocol: MappedTransport,
+    )
     private val localEntries = mutableListOf<LocalEntry>()
     val bindings = mutableListOf<HostedServiceForwardingBinding>()
     val rules = mutableListOf<NetworkPortBinding>()
@@ -108,7 +114,15 @@ internal class HostedPortRelay private constructor(
         if (active.get()) return true
         try {
             for (entry in localEntries) {
-                listeners += listen(entry.address, entry.port, entry.target, entry.sources::contains, entry.protocol, registered = false)
+                listeners += listen(entry.address, entry.port, entry.target, entry.sources::contains,
+                    entry.protocol, registered = false, index = loopbackIndex)
+                // Android can deliver same-device connections using the address-owning
+                // TUN's ifindex even when the route says lo. Admit only our own two
+                // addresses here. Peers must still go through native authorization
+                // and port translation to the separate registered listener.
+                listeners += listen(entry.address, entry.port, entry.target, { source ->
+                    (source == entry.address || source == entry.tunnelAddress) && source in entry.sources
+                }, entry.protocol, registered = false, index = tunnelIndex)
             }
         } catch (_: Exception) {
             retire()
@@ -375,13 +389,12 @@ internal class HostedPortRelay private constructor(
 
     private fun listen(
         address: Inet4Address, port: Int, target: InetSocketAddress, allowed: (InetAddress) -> Boolean, protocol: MappedTransport,
-        registered: Boolean,
+        registered: Boolean, index: Int = tunnelIndex,
     ): Listener {
         check(current() && !retired.get())
         val tcp = protocol == MappedTransport.TCP
         val fd = Os.socket(AF_INET, (if (tcp) SOCK_STREAM else SOCK_DGRAM) or SOCK_CLOEXEC or SOCK_NONBLOCK, 0)
         try {
-            val index = if (registered) tunnelIndex else loopbackIndex
             // Linux UAPI asm-generic/socket.h. Set before bind and never fall back to an IP-only listener.
             Os.setsockoptInt(fd, SOL_SOCKET, BIND_TO_INTERFACE_INDEX, index)
             Os.bind(fd, address, port)
@@ -424,6 +437,15 @@ internal class HostedPortRelay private constructor(
     companion object {
         private const val BIND_TO_INTERFACE_INDEX = 62 // SO_BINDTOIFINDEX
 
+        // The private listener stays on the transport address when the entrance
+        // moves. Do not let an ephemeral assignment reopen the old public port.
+        internal fun reservedPorts(local: Inet4Address, rules: List<PortMappingDraft>): Set<Int> = buildSet {
+            for (rule in rules) {
+                addAll(rule.entry)
+                if (rule.targetAddress == local.hostAddress) addAll(rule.service)
+            }
+        }
+
         fun prepare(
             local: Inet4Address,
             entrance: Inet4Address,
@@ -436,20 +458,21 @@ internal class HostedPortRelay private constructor(
             tcp: (Socket, InetSocketAddress) -> Boolean,
             udp: (DatagramSocket, InetSocketAddress) -> Boolean,
         ): HostedPortRelay? {
-            if (tunnelIndex <= 0 || loopbackIndex <= 0) return null
+            if (local.isAnyLocalAddress || entrance.isAnyLocalAddress ||
+                tunnelIndex <= 0 || loopbackIndex <= 0 || tunnelIndex == loopbackIndex
+            ) return null
             val relay = HostedPortRelay(current, tunnelIndex, loopbackIndex, tcp, udp)
             return try {
                 val expanded = drafts.filter(PortMappingDraft::enabled).flatMap(PortMappingDraft::expandTransports)
+                val reserved = expanded.groupBy { it.transport }.mapValues { reservedPorts(local, it.value) }
                 for (draft in expanded) {
                     val address = checkNotNull(draft.targetAddress?.let(PortMappingDraft::parseTarget))
                     val targets = draft.service.map { InetSocketAddress(address, it) }
                     val proto = if (draft.transport == MappedTransport.TCP) HostedServiceProtocol.Tcp else HostedServiceProtocol.Udp
                     for ((offset, port) in draft.entry.withIndex()) {
-                        relay.localEntries += LocalEntry(entrance, port, targets[offset], localSources, draft.transport)
+                        relay.localEntries += LocalEntry(entrance, port, targets[offset], local, localSources, draft.transport)
                     }
-                    val forbidden = expanded.filter {
-                        it.transport == draft.transport && it.targetAddress == local.hostAddress
-                    }.flatMap { it.service.toList() }.toSet()
+                    val forbidden = reserved.getValue(draft.transport)
                     val remote = relay.reserveRemote(local, targets, sources::permits, draft.transport, forbidden)
                     relay.listeners += remote
                     for (listener in remote) {

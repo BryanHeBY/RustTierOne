@@ -8,6 +8,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -16,6 +17,34 @@ import org.junit.rules.TemporaryFolder
 class HostedPortRelayRetirementTest {
     @get:Rule
     val folder = TemporaryFolder()
+
+    @Test
+    fun rejectsWildcardAddressesAndAliasedInterfaceIndicesBeforeAllocating() {
+        val local = InetAddress.getByName("10.0.0.1") as Inet4Address
+        val any = InetAddress.getByName("0.0.0.0") as Inet4Address
+        fun prepare(ip: Inet4Address, entry: Inet4Address, index: Int = 2) = HostedPortRelay.prepare(
+            ip, entry, index, 1, setOf(local), PortSourceSubnets.AllAuthorized, emptyList(),
+            { true }, { _, _ -> error("unexpected TCP") }, { _, _ -> error("unexpected UDP") },
+        )
+        assertNull(prepare(any, local))
+        assertNull(prepare(local, any))
+        assertNull(prepare(local, local, 1))
+    }
+
+    @Test
+    fun privateRangeCannotClaimAnOldEntranceOrLocalTargetPort() {
+        val local = InetAddress.getByName("10.0.0.1") as Inet4Address
+        val rules = listOf(
+            checkNotNull(PortMappingDraft.validate(MappedTransport.TCP, "49152-49153", "8100-8101", "127.0.0.1")),
+            checkNotNull(PortMappingDraft.validate(MappedTransport.TCP, "49155", "49158", local.hostAddress)),
+        )
+        val reserved = HostedPortRelay.reservedPorts(local, rules)
+        assertFalse(relayRangeAvailable(49151, 2, reserved))
+        assertFalse(relayRangeAvailable(49153, 1, reserved))
+        assertFalse(relayRangeAvailable(49155, 1, reserved))
+        assertFalse(relayRangeAvailable(49158, 1, reserved))
+        assertTrue(relayRangeAvailable(49156, 2, reserved))
+    }
 
     // Empty rules run the real receiver without opening Android sockets.
     private fun relay(current: () -> Boolean): HostedPortRelay {

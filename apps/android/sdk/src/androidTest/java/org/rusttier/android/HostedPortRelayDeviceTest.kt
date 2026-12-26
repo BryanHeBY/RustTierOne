@@ -4,10 +4,15 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.net.ConnectivityManager
+import android.net.IpPrefix
+import android.net.NetworkCapabilities
+import android.net.RouteInfo
 import android.net.VpnService
 import android.os.Binder
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
@@ -106,6 +111,20 @@ class HostedPortRelayDeviceTest {
     ) = runBlocking {
         val tunnel = checkNotNull(NetworkInterface.getByInetAddress(first))
         assertEquals(tunnel.index, NetworkInterface.getByInetAddress(second).index)
+        // establish() returns a valid fd before Android has published the VPN's
+        // routes. Match the installation evidence required by AndroidHostedProof.
+        val connectivity = checkNotNull(vpn.getSystemService(ConnectivityManager::class.java))
+        val prefix = IpPrefix(first, 24)
+        @Suppress("DEPRECATION")
+        fun installed() = connectivity.allNetworks.any { network ->
+            val capabilities = connectivity.getNetworkCapabilities(network) ?: return@any false
+            val link = connectivity.getLinkProperties(network) ?: return@any false
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                capabilities.ownerUid == Process.myUid() && link.interfaceName == tunnel.name &&
+                link.linkAddresses.map { it.address }.containsAll(listOf(first, second)) &&
+                link.routes.any { it.destination == prefix && it.type == RouteInfo.RTN_UNICAST }
+        }
+        withTimeout(10_000) { while (!installed()) delay(25) }
         val lo = checkNotNull(NetworkInterface.getByName("lo"))
         assertTrue(lo.isLoopback && lo.index != tunnel.index)
         val drafts = listOf(
@@ -158,8 +177,7 @@ class HostedPortRelayDeviceTest {
         }
     }
 
-    /** Model the packet *after* native port translation. Local clients hit the public
-     * entrance on lo, whereas an injected packet must reach the device-bound listener. */
+    /** A remote packet may only enter via the port assigned by native translation. */
     private fun assertTunEcho(
         tun: ParcelFileDescriptor,
         installation: HostedServiceForwardingInstallation,
@@ -170,17 +188,22 @@ class HostedPortRelayDeviceTest {
         val destination = installation.local.address
         val port = relay.bindings.single { it.protocol == HostedServiceProtocol.Udp }.port
         val payload = "tun-${installation.installationGeneration}".toByteArray()
-        val request = ByteBuffer.allocate(28 + payload.size).apply {
+        fun requestTo(address: ByteArray, targetPort: Int) = ByteBuffer.allocate(28 + payload.size).apply {
             // IPv4 header, then UDP. A zero UDP checksum is valid for IPv4 only.
             put(0x45).put(0).putShort(capacity().toShort()).putInt(0)
-            put(64).put(17).putShort(0).put(source).put(destination)
+            put(64).put(17).putShort(0).put(source).put(address)
             var sum = (0 until 20 step 2).sumOf { getShort(it).toInt() and 0xffff }
             while (sum > 0xffff) sum = (sum and 0xffff) + (sum ushr 16)
             putShort(10, sum.inv().toShort())
-            putShort(ENTRY_PORT.toShort()).putShort(port.toShort())
+            putShort(ENTRY_PORT.toShort()).putShort(targetPort.toShort())
             putShort((8 + payload.size).toShort()).putShort(0).put(payload)
         }.array()
         val descriptor = tun.fileDescriptor
+        val direct = requestTo(installation.entrance.address, ENTRY_PORT)
+        assertEquals(direct.size, Os.write(descriptor, direct, 0, direct.size))
+        assertNoDatagram(udp, "The local entrance accepted a remote source without port translation")
+
+        val request = requestTo(destination, port)
         assertEquals(request.size, Os.write(descriptor, request, 0, request.size))
         udp.soTimeout = TIMEOUT_MS
         val packet = DatagramPacket(ByteArray(256), 256)
@@ -306,13 +329,17 @@ class HostedPortRelayDeviceTest {
         }
         DatagramSocket(InetSocketAddress(first, 0)).use { client ->
             client.send(DatagramPacket(byteArrayOf(1), 1, endpoint))
-            udp.soTimeout = 400
-            try {
-                udp.receive(DatagramPacket(ByteArray(256), 256))
-                fail("Unexpected UDP forwarding from $endpoint")
-            } catch (_: SocketTimeoutException) {
-                // Verify absence at the target, not just absence of a reply.
-            }
+            assertNoDatagram(udp, "Unexpected UDP forwarding from $endpoint")
+        }
+    }
+
+    private fun assertNoDatagram(udp: DatagramSocket, reason: String) {
+        udp.soTimeout = 400
+        try {
+            udp.receive(DatagramPacket(ByteArray(256), 256))
+            fail(reason)
+        } catch (_: SocketTimeoutException) {
+            // Verify absence at the target, not just absence of a reply.
         }
     }
 }
