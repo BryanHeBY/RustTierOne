@@ -76,11 +76,7 @@ pub struct Reload {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub policy_rules: Option<crate::per_app::PolicyRuleController>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub per_app_routing: rusttier_management_client::per_app_routing::PerAppRoutingConfig,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub port_forward: Option<crate::port_forward::PortForwardController>,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub port_forwarding: rusttier_management_client::port_forwarding::PortForwardConfig,
 }
 
 impl Reload {
@@ -108,7 +104,7 @@ impl Reload {
         }
     }
 
-    async fn refresh(
+    pub(crate) async fn refresh(
         &mut self,
         observed: &mut Option<(Option<FileVersion>, Option<FileVersion>)>,
     ) -> io::Result<()> {
@@ -202,28 +198,20 @@ impl Reload {
             true
         });
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if next.per_app_routing != self.per_app_routing {
-            if let Some(controller) = &self.policy_rules {
-                controller
-                    .apply(next.per_app_routing.clone())
-                    .await
-                    .map_err(|boxed| boxed.0)?;
-            }
-            self.per_app_routing = next.per_app_routing;
+        if let Some(controller) = &self.port_forward {
+            // Compare to the live controller: a PUT can change it between polls.
+            controller
+                .apply_if_changed(next.port_forwarding)
+                .await
+                .map_err(io::Error::other)?;
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(controller) = &self.policy_rules {
+            controller
+                .apply_if_changed(next.per_app_routing)
+                .await
+                .map_err(|boxed| boxed.0)?;
             controller.refresh_if_catalog_changed().await?;
-        }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if next.port_forwarding != self.port_forwarding {
-            if let Some(controller) = &self.port_forward {
-                controller
-                    .apply(next.port_forwarding.clone())
-                    .await
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            }
-            self.port_forwarding = next.port_forwarding;
         }
         if *current != source {
             *current = source;

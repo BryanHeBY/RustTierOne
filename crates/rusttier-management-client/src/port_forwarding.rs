@@ -380,6 +380,15 @@ pub struct PortForwardStatus {
     pub active: PortForwardActive,
 }
 
+/// Configuration and its revision taken from a single management response.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PortForwardSnapshot {
+    /// Returned configuration and listener information.
+    pub status: PortForwardStatus,
+    /// Quoted HTTP entity tag for conditional writes, absent on older daemons.
+    pub etag: Option<String>,
+}
+
 /// Error returned when applying a [`PortForwardEdit`] delta to a configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PortForwardEditError {
@@ -491,6 +500,17 @@ impl ManagementClient {
     ///
     /// Returns `None` when the daemon does not expose this endpoint or does not support it.
     pub async fn port_forwarding(&self) -> Result<Option<PortForwardStatus>, Box<dyn Error>> {
+        Ok(self
+            .port_forwarding_snapshot()
+            .await?
+            .map(|snapshot| snapshot.status))
+    }
+
+    /// Read the forwarding status and ETag together. Keep this ETag with the
+    /// edited draft when using [`Self::set_port_forwarding_if_match`].
+    pub async fn port_forwarding_snapshot(
+        &self,
+    ) -> Result<Option<PortForwardSnapshot>, Box<dyn Error>> {
         let response = self
             .send(self.request(Method::GET, "/config/port-forwarding", None)?)
             .await?;
@@ -500,9 +520,13 @@ impl ManagementClient {
         ) {
             return Ok(None);
         }
-        Ok(Some(serde_json::from_slice(
-            &success_body(response).await?,
-        )?))
+        let etag = response
+            .headers()
+            .get(hyper::header::ETAG)
+            .map(|header| header.to_str().map(str::to_owned))
+            .transpose()?;
+        let status = serde_json::from_slice(&success_body(response).await?)?;
+        Ok(Some(PortForwardSnapshot { status, etag }))
     }
 
     /// Persist and immediately reconcile a port-forwarding configuration on the daemon.
@@ -535,10 +559,23 @@ impl ManagementClient {
         &self,
         edit: &PortForwardEdit,
     ) -> Result<PortForwardStatus, Box<dyn Error>> {
+        self.edit_port_forwarding_if_match(edit, None).await
+    }
+
+    /// Submit a delta conditional on an optional revision from [`Self::port_forwarding_snapshot`].
+    pub async fn edit_port_forwarding_if_match(
+        &self,
+        edit: &PortForwardEdit,
+        if_match: Option<&str>,
+    ) -> Result<PortForwardStatus, Box<dyn Error>> {
         let body = Bytes::from(serde_json::to_vec(edit)?);
-        let response = self
-            .send(self.request(Method::PATCH, "/config/port-forwarding", Some(body))?)
-            .await?;
+        let mut request = self.request(Method::PATCH, "/config/port-forwarding", Some(body))?;
+        if let Some(etag) = if_match {
+            request
+                .headers_mut()
+                .insert(hyper::header::IF_MATCH, etag.parse()?);
+        }
+        let response = self.send(request).await?;
         Ok(serde_json::from_slice(&success_body(response).await?)?)
     }
 }
@@ -546,6 +583,59 @@ impl ManagementClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn forwarding_revision_stays_with_the_retrieved_config() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let client = ManagementClient::from_credentials(
+            address.ip(),
+            std::path::Path::new("."),
+            std::num::NonZeroU16::new(address.port()),
+            Some("test"),
+        )
+        .unwrap();
+        let task = tokio::spawn(async move {
+            for method in ["GET", "PATCH", "PUT"] {
+                let (mut stream, _) = server.accept().await.unwrap();
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    buf.push(stream.read_u8().await.unwrap());
+                }
+                let header = String::from_utf8(buf).unwrap();
+                assert!(header.starts_with(&format!("{method} /config/port-forwarding ")));
+                if method != "GET" {
+                    assert!(header.to_ascii_lowercase().contains("if-match: \"v1\""));
+                    let length = header
+                        .lines()
+                        .find_map(|h| {
+                            h.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(|n| n.parse::<usize>().unwrap())
+                        })
+                        .unwrap();
+                    stream.read_exact(&mut vec![0; length]).await.unwrap();
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 16\r\n\r\n{\"enabled\":true}").await.unwrap();
+            }
+        });
+        let snapshot = client.port_forwarding_snapshot().await.unwrap().unwrap();
+        assert!(snapshot.status.config.enabled);
+        assert_eq!(snapshot.etag.as_deref(), Some("\"v1\""));
+        client
+            .edit_port_forwarding_if_match(
+                &PortForwardEdit::SetEnabled { enabled: true },
+                snapshot.etag.as_deref(),
+            )
+            .await
+            .unwrap();
+        client
+            .set_port_forwarding_if_match(&snapshot.status.config, snapshot.etag.as_deref())
+            .await
+            .unwrap();
+        task.await.unwrap();
+    }
 
     #[test]
     fn round_trips_camel_case_wire_contract_and_canonicalizes() {

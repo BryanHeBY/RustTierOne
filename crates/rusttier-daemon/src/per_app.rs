@@ -342,6 +342,18 @@ impl PolicyRuleController {
         self.inner.lock().await.status.clone()
     }
 
+    /// A failed resolution can leave the requested config visible but not enforced.
+    pub(crate) async fn apply_if_changed(
+        &self,
+        config: PerAppRoutingConfig,
+    ) -> Result<PerAppRoutingStatus, Box<(io::Error, PerAppRoutingStatus)>> {
+        let status = self.status().await;
+        if status.config == config && status.active.last_error.is_none() {
+            return Ok(status);
+        }
+        self.apply(config).await
+    }
+
     pub(crate) async fn apply(
         &self,
         config: PerAppRoutingConfig,

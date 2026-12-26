@@ -392,11 +392,7 @@ pub(super) async fn run(
         #[cfg(any(target_os = "linux", target_os = "android"))]
         policy_rules: policy_rules.clone(),
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        per_app_routing: live.per_app_routing,
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         port_forward: port_forward.clone(),
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        port_forwarding: live.port_forwarding,
     };
     let sso = sso::Sso::new(runtime.handle(), port, home)
         .inspect_err(|error| eprintln!("rusttier-one could not initialize OIDC: {error}"))

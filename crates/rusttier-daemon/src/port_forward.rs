@@ -101,6 +101,18 @@ impl PortForwardController {
         }
     }
 
+    /// Callers serialize settings changes with the shared local.conf lock.
+    pub(crate) async fn apply_if_changed(
+        &self,
+        config: PortForwardConfig,
+    ) -> Result<PortForwardStatus, String> {
+        let status = self.status().await;
+        if status.config == config && status.active.rule_errors.is_empty() {
+            return Ok(status);
+        }
+        self.apply(config).await
+    }
+
     pub(crate) async fn apply(
         &self,
         config: PortForwardConfig,

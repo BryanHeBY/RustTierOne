@@ -101,22 +101,18 @@ async fn update_per_app_routing(
     let normalized = request.normalized().map_err(|_| StatusCode::BAD_REQUEST)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let Some(controller) = control.policy_rules.clone() else {
+        if control.policy_rules.is_none() {
             return Err(StatusCode::NOT_IMPLEMENTED.into());
-        };
+        }
         let persisted = serde_json::to_value(&normalized).map_err(config_error)?;
-        let _ = write_settings(control, move |config| {
+        let published = commit_settings(control, move |_, config| {
             settings_mut(config)?.insert("perAppRouting".into(), persisted);
             Ok(())
         })
         .await?;
-        match controller.apply(normalized).await {
-            Ok(status) => Ok(Json(json!(status))),
-            Err(boxed) => Err(super::ApiError::JsonStatus(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!(boxed.1),
-            )),
-        }
+        Ok(Json(json!(
+            published.routing.ok_or(StatusCode::NOT_IMPLEMENTED)?
+        )))
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
@@ -176,47 +172,10 @@ async fn update_port_forwarding(
 ) -> std::result::Result<Response, super::ApiError> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let normalized = request.normalized().map_err(|message| {
-            super::ApiError::JsonStatus(StatusCode::BAD_REQUEST, json!({ "error": message }))
-        })?;
-        let Some(controller) = control.port_forward.clone() else {
-            return Err(StatusCode::NOT_IMPLEMENTED.into());
-        };
-        let if_match = headers
-            .get(header::IF_MATCH)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        control
-            .mutations
-            .clone()
-            .run(Key::Settings, async move {
-                if let Some(expected) = if_match.as_deref() {
-                    let current = controller.status().await.config;
-                    let current_etag = port_forwarding_etag(&current);
-                    if !etag_matches(expected, &current_etag) {
-                        return Err(super::ApiError::JsonStatus(
-                            StatusCode::CONFLICT,
-                            json!({
-                                "error": "port forwarding configuration changed concurrently; reload and retry"
-                            }),
-                        ));
-                    }
-                }
-                let persisted = serde_json::to_value(&normalized).map_err(config_error)?;
-                let _ = persist_settings(control, move |config| {
-                    settings_mut(config)?.insert("portForwarding".into(), persisted);
-                    Ok(())
-                })
-                .await?;
-                match controller.apply(normalized).await {
-                    Ok(status) => Ok(port_forwarding_response(&status)),
-                    Err(message) => Err(super::ApiError::JsonStatus(
-                        StatusCode::BAD_REQUEST,
-                        json!({ "error": message }),
-                    )),
-                }
-            })
-            .await?
+        save_port_forwarding(control, headers, move |_| {
+            request.normalized().map_err(PortForwardEditError::Invalid)
+        })
+        .await
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
@@ -227,58 +186,61 @@ async fn update_port_forwarding(
 
 async fn edit_port_forwarding(
     State(control): State<Control>,
+    headers: HeaderMap,
     Json(edit): Json<PortForwardEdit>,
 ) -> std::result::Result<Response, super::ApiError> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let Some(controller) = control.port_forward.clone() else {
-            return Err(StatusCode::NOT_IMPLEMENTED.into());
-        };
-        control
-            .mutations
-            .clone()
-            .run(Key::Settings, async move {
-                let current_config = {
-                    let source = control.local_config.lock().await.clone();
-                    let parsed = LocalConfig::from_source(source).map_err(config_error)?;
-                    parsed.settings.port_forwarding().unwrap_or_default()
-                };
-                let normalized = match edit.apply_to(&current_config) {
-                    Ok(next) => next,
-                    Err(PortForwardEditError::NotFound(message)) => {
-                        return Err(super::ApiError::JsonStatus(
-                            StatusCode::NOT_FOUND,
-                            json!({ "error": message }),
-                        ));
-                    }
-                    Err(PortForwardEditError::Invalid(message)) => {
-                        return Err(super::ApiError::JsonStatus(
-                            StatusCode::BAD_REQUEST,
-                            json!({ "error": message }),
-                        ));
-                    }
-                };
-                let persisted = serde_json::to_value(&normalized).map_err(config_error)?;
-                let _ = persist_settings(control, move |config| {
-                    settings_mut(config)?.insert("portForwarding".into(), persisted);
-                    Ok(())
-                })
-                .await?;
-                match controller.apply(normalized).await {
-                    Ok(status) => Ok(port_forwarding_response(&status)),
-                    Err(message) => Err(super::ApiError::JsonStatus(
-                        StatusCode::BAD_REQUEST,
-                        json!({ "error": message }),
-                    )),
-                }
-            })
-            .await?
+        save_port_forwarding(control, headers, move |current| edit.apply_to(current)).await
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        let _ = (&control, edit);
+        let _ = (&control, headers, edit);
         Err(StatusCode::NOT_IMPLEMENTED.into())
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn save_port_forwarding(
+    control: Control,
+    headers: HeaderMap,
+    edit: impl FnOnce(
+        &PortForwardConfig,
+    ) -> std::result::Result<PortForwardConfig, PortForwardEditError>
+    + Send
+    + 'static,
+) -> std::result::Result<Response, super::ApiError> {
+    if control.port_forward.is_none() {
+        return Err(StatusCode::NOT_IMPLEMENTED.into());
+    }
+    let published = commit_settings(control, move |previous, config| {
+        // A filesystem edit may be newer than both GET and the last reload. Compare
+        // the version and apply the delta to the same snapshot that we are staging.
+        let current = previous.settings.port_forwarding().map_err(|_| StatusCode::BAD_REQUEST)?;
+        if headers.contains_key(header::IF_MATCH) {
+            let etag = port_forwarding_etag(&current);
+            if !headers.get_all(header::IF_MATCH).iter().any(|v| {
+                v.to_str().is_ok_and(|value| etag_matches(value, &etag))
+            }) {
+                return Err(super::ApiError::JsonStatus(
+                    StatusCode::CONFLICT,
+                    json!({"error": "port forwarding configuration changed concurrently; reload and retry"}),
+                ));
+            }
+        }
+        let next = edit(&current).map_err(|error| {
+            let status = match error {
+                PortForwardEditError::NotFound(_) => StatusCode::NOT_FOUND,
+                PortForwardEditError::Invalid(_) => StatusCode::BAD_REQUEST,
+            };
+            super::ApiError::JsonStatus(status, json!({"error": error.to_string()}))
+        })?;
+        settings_mut(config)?.insert("portForwarding".into(), serde_json::to_value(next).map_err(config_error)?);
+        Ok(())
+    }).await?;
+    Ok(port_forwarding_response(
+        &published.forwarding.ok_or(StatusCode::NOT_IMPLEMENTED)?,
+    ))
 }
 
 async fn status(State(control): State<Control>) -> Result {
@@ -460,6 +422,24 @@ async fn write_settings(
     control: Control,
     edit: impl FnOnce(&mut Map<String, Value>) -> std::result::Result<(), StatusCode> + Send + 'static,
 ) -> Result {
+    commit_settings(control, |_, config| edit(config).map_err(Into::into)).await?;
+    Ok(Json(json!({})))
+}
+
+/// Exact controller snapshots from the commit, before another update can win.
+struct Published {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    forwarding: Option<rusttier_management_client::port_forwarding::PortForwardStatus>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    routing: Option<rusttier_management_client::per_app_routing::PerAppRoutingStatus>,
+}
+
+async fn commit_settings(
+    control: Control,
+    edit: impl FnOnce(&LocalConfig, &mut Map<String, Value>) -> std::result::Result<(), super::ApiError>
+    + Send
+    + 'static,
+) -> std::result::Result<Published, super::ApiError> {
     control
         .mutations
         .clone()
@@ -469,16 +449,18 @@ async fn write_settings(
 
 async fn persist_settings(
     control: Control,
-    edit: impl FnOnce(&mut Map<String, Value>) -> std::result::Result<(), StatusCode> + Send + 'static,
-) -> Result {
+    edit: impl FnOnce(&LocalConfig, &mut Map<String, Value>) -> std::result::Result<(), super::ApiError>
+    + Send
+    + 'static,
+) -> std::result::Result<Published, super::ApiError> {
     let mut current = control.local_config.clone().lock_owned().await;
     #[cfg(any(feature = "peer-speed-test", feature = "peer-display-names"))]
     let node = control.node.clone();
-    let (current, parsed, directory_sync) = tokio::task::spawn_blocking(move || {
+    let (current, live, directory_sync) = tokio::task::spawn_blocking(move || {
         let path = control.home_dir.join("local.conf");
         let version = FileVersion::read(&path).map_err(config_error)?;
         // Merge into the latest on-disk state, including edits made between poll ticks.
-        let (_, mut config) =
+        let (previous, mut config) =
             LocalConfig::load(&control.home_dir, Some(&current)).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::InvalidData {
                     StatusCode::BAD_REQUEST
@@ -486,20 +468,20 @@ async fn persist_settings(
                     config_error(error)
                 }
             })?;
-        edit(&mut config)?;
+        edit(&previous, &mut config)?;
         let parsed =
             LocalConfig::from_source(config.clone()).map_err(|_| StatusCode::BAD_REQUEST)?;
-        LiveSettings::parse(&parsed, &control.home_dir, control.bind_override)
+        let live = LiveSettings::parse(&parsed, &control.home_dir, control.bind_override)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         let bytes = serde_json::to_vec_pretty(&config).map_err(config_error)?;
         if bytes.len() as u64 > LocalConfig::MAX_FILE_BYTES {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            return Err(StatusCode::PAYLOAD_TOO_LARGE.into());
         }
         #[cfg(unix)]
         let directory = fs::File::open(control.home_dir.as_path()).map_err(config_error)?;
         let staging = crate::credentials::stage_private(&path, &bytes).map_err(config_error)?;
         if FileVersion::read(&path).map_err(config_error)? != version {
-            return Err(StatusCode::CONFLICT);
+            return Err(StatusCode::CONFLICT.into());
         }
         staging.persist(path).map_err(config_error)?;
         // persist() published this version. A subsequent directory sync error
@@ -510,35 +492,67 @@ async fn persist_settings(
         let directory_sync = Some(directory.sync_all());
         #[cfg(not(unix))]
         let directory_sync = None;
-        Ok::<_, StatusCode>((current, parsed, directory_sync))
+        Ok::<_, super::ApiError>((current, live, directory_sync))
     })
     .await
     .map_err(config_error)??;
     // Keep the same source lock as the reload loop. A concurrent reload cannot
     // apply an older value after the authenticated settings edit has returned.
     #[cfg(feature = "peer-display-names")]
-    if let Ok(names) = parsed.settings.peer_display_names()
-        && let Err(error) = node.configure_peer_display_names(names).await
+    if let Err(error) = node
+        .configure_peer_display_names(live.peer_display_names)
+        .await
     {
         eprintln!("rusttier-one could not immediately apply peer display names: {error}");
     }
     #[cfg(feature = "peer-speed-test")]
     let responder = node
-        .set_peer_speed_test_responder(parsed.settings.peer_speed_test_responder())
+        .set_peer_speed_test_responder(live.options.peer_speed_test_responder)
         .await
         .map_err(node_error);
     #[cfg(not(feature = "peer-speed-test"))]
-    let responder = {
-        #[cfg(not(feature = "peer-display-names"))]
-        let _ = parsed;
-        Ok(())
+    let responder = Ok(());
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let forwarding = if let Some(controller) = &control.port_forward {
+        Some(
+            controller
+                .apply_if_changed(live.port_forwarding)
+                .await
+                .map_err(config_error)?,
+        )
+    } else {
+        None
     };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let routing = if let Some(controller) = &control.policy_rules {
+        Some(
+            controller
+                .apply_if_changed(live.per_app_routing)
+                .await
+                .map_err(|boxed| {
+                    super::ApiError::JsonStatus(StatusCode::INTERNAL_SERVER_ERROR, json!(boxed.1))
+                })?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        feature = "peer-speed-test",
+        feature = "peer-display-names"
+    )))]
+    let _ = live;
     drop(current);
-    publication_result(directory_sync, responder)
+    let _ = publication_result(directory_sync, responder)?;
+    Ok(Published {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        forwarding,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        routing,
+    })
 }
 
-// Keep the existing status codes. Only describe the immediate responder
-// update here. The remaining live settings follow the normal reload cycle.
 fn publication_result(
     directory_sync: Option<std::io::Result<()>>,
     responder: std::result::Result<(), StatusCode>,

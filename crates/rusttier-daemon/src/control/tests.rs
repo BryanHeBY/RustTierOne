@@ -1034,6 +1034,200 @@ async fn port_forwarding_patch_and_etag_prevent_lost_updates() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replaced.unwrap()["rules"].as_array().unwrap().len(), 0);
 
+    // An external editor changed the filter before the next file poll. Both
+    // conditional verbs must compare with disk, and an unconditional delta merges.
+    let file = dir.path().join("local.conf");
+    let external = r#"{"settings":{"portForwarding":{"enabled":false,"allowedSources":["192.0.2.0/24"],"rules":[]}}}"#;
+    fs::write(&file, external).unwrap();
+    for (verb, body) in [
+        ("PUT", r#"{"enabled":true}"#),
+        ("PATCH", r#"{"op":"setEnabled","enabled":true}"#),
+    ] {
+        let (status, _, _) = call_with_headers(verb, body, Some(etag0.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(fs::read_to_string(&file).unwrap(), external);
+    }
+    let (status, tag, updated) =
+        call_with_headers("PATCH", r#"{"op":"setEnabled","enabled":true}"#, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let updated = updated.unwrap();
+    assert_eq!(updated["allowedSources"], json!(["192.0.2.0/24"]));
+    assert_eq!(updated["enabled"], true);
+    let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        saved["settings"]["portForwarding"]["allowedSources"],
+        updated["allowedSources"]
+    );
+    for invalid in [
+        r#"{"op":"setAllowedSources"}"#,
+        r#"{"op":"setAllowedSources","allowedSources":["  "]}"#,
+    ] {
+        assert!(
+            call_with_headers("PATCH", invalid, None)
+                .await
+                .0
+                .is_client_error()
+        );
+        let (_, again, readback) = call_with_headers("GET", "", None).await;
+        assert_eq!(again, tag);
+        assert_eq!(readback.as_ref(), Some(&updated));
+    }
+    // Two writers starting from the same revision cannot both replace it.
+    let (one, two) = tokio::join!(
+        call_with_headers(
+            "PATCH",
+            r#"{"op":"setAllowedSources","allowedSources":[]}"#,
+            tag.clone()
+        ),
+        call_with_headers("PUT", r#"{"enabled":false}"#, tag),
+    );
+    assert!(matches!(
+        (one.0, two.0),
+        (StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)
+    ));
+
+    // An invalid previous config must not silently become an unrestricted default.
+    let invalid = r#"{"settings":{"portForwarding":{"allowedSources":["wrong"]}}}"#;
+    fs::write(&file, invalid).unwrap();
+    assert_eq!(
+        call_with_headers("PATCH", r#"{"op":"setEnabled","enabled":true}"#, None)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), invalid);
+    controller.remove().await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn port_forwarding_generic_and_file_disables_close_listeners_between_polls() {
+    use crate::reload::{LiveSettings, Reload};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirectoryStateStore::open(dir.path()).unwrap();
+    let runtime = NodeRuntime::start(store, Detached, NodeOptions::default())
+        .await
+        .unwrap();
+    let taps = TapStates::default();
+    let controller = crate::port_forward::PortForwardController::new(taps.clone());
+    let source = Arc::new(Mutex::new(Map::new()));
+    let app = router(
+        runtime.handle(),
+        TOKEN,
+        taps,
+        NetworkPolicies::open(dir.path()).unwrap(),
+        TransportStatus::test_fixture(9993),
+        LocalManagement {
+            home_dir: dir.path().to_owned(),
+            config: source.clone(),
+            bind_override: None,
+            sso: None,
+            mutations: Default::default(),
+            #[cfg(feature = "moon-endpoints")]
+            moon_probe: None,
+            policy_rules: None,
+            port_forward: Some(controller.clone()),
+        },
+    );
+    let live =
+        LiveSettings::parse(&crate::config::LocalConfig::default(), dir.path(), None).unwrap();
+    let mut reload = Reload {
+        home: dir.path().to_path_buf(),
+        source,
+        node: runtime.handle(),
+        bind: None,
+        transport: TransportStatus::test_fixture(9993),
+        options: live.options,
+        paths: live.paths,
+        metrics: watch::channel(false).0,
+        bonding: live.bonding,
+        management: crate::management::Access::new(live.management_sources),
+        #[cfg(feature = "moon-endpoints")]
+        moon_endpoints: watch::channel(live.moon_endpoints).0,
+        policy_rules: None,
+        port_forward: Some(controller.clone()),
+    };
+    let mut observed = None;
+    reload.refresh(&mut observed).await.unwrap();
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    controller
+        .set_endpoints(vec![crate::tap::TapListenEndpoint {
+            ifindex: 0,
+            iface: "lo".into(),
+            address: "127.0.0.1".parse().unwrap(),
+        }])
+        .await;
+    let path = "/config/port-forwarding";
+    let file = dir.path().join("local.conf");
+    for disable_by in ["generic", "file", "dedicated"] {
+        let local = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let enabled = json!({"enabled":true,"rules":[{"listenPort":local.port(),"targetPort":target.local_addr().unwrap().port()}]});
+        let disabled = json!({"enabled":false,"rules":[]});
+        let (route, body) = if disable_by == "dedicated" {
+            ("/config/settings", json!({"portForwarding":enabled}))
+        } else {
+            (path, enabled)
+        };
+        assert_eq!(
+            call(&app, "PUT", route, &body.to_string()).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(controller.status().await.active.active_listeners, 1);
+        let open = TcpStream::connect(local).await.unwrap();
+        let _upstream = tokio::time::timeout(std::time::Duration::from_secs(2), target.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        match disable_by {
+            "file" => fs::write(
+                &file,
+                json!({"settings":{"portForwarding": disabled}}).to_string(),
+            )
+            .unwrap(),
+            "generic" => assert_eq!(
+                call(
+                    &app,
+                    "PUT",
+                    "/config/settings",
+                    &json!({"portForwarding": disabled}).to_string()
+                )
+                .await
+                .0,
+                StatusCode::OK
+            ),
+            _ => assert_eq!(
+                call(&app, "PUT", path, &disabled.to_string()).await.0,
+                StatusCode::OK
+            ),
+        }
+        if disable_by != "file" {
+            assert!(!controller.status().await.config.enabled, "{disable_by}");
+        }
+        reload.refresh(&mut observed).await.unwrap();
+        reload.refresh(&mut observed).await.unwrap();
+        let (_, status) = call(&app, "GET", path, "").await;
+        let status = status.unwrap();
+        assert_eq!(status["enabled"], false);
+        assert_eq!(status["active"]["activeListeners"], 0);
+        let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["settings"]["portForwarding"]["enabled"], false);
+        assert!(TcpStream::connect(local).await.is_err(), "{disable_by}");
+        tokio::time::timeout(std::time::Duration::from_secs(2), open.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(open.try_read(&mut [0]), Ok(0) | Err(_)),
+            "{disable_by}"
+        );
+    }
     controller.remove().await;
     runtime.shutdown().await.unwrap();
 }
