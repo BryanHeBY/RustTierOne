@@ -21,7 +21,8 @@ pub struct OwnedIpOrigin {
     pub member: u64,
     /// The node for which this address acceptance was made.
     pub receiver: u64,
-    /// The exact signed IPv4 source.
+    /// The authenticated IPv4 source. Exact routes require direct ownership.
+    /// Service policies may also accept a signed gateway for a managed subnet.
     pub source: Ipv4Addr,
     /// The exact current local IPv4 assignment.
     pub destination: Ipv4Addr,
@@ -114,7 +115,6 @@ impl OwnedIpFrame {
         &self.packet
     }
 
-    #[cfg(feature = "hosted-service-ports")]
     pub(crate) fn uses_managed_route(&self) -> bool {
         // SAFETY: The retained native receipt owns this immutable property.
         unsafe { ffi::ZT_RustTier_ownedIpUsesManagedRoute(self.permit.0.as_ptr()) != 0 }

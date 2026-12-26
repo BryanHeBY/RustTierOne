@@ -53,8 +53,11 @@ impl OwnedIpRoute {
         (self.network, self.destination)
     }
 
-    fn allows(self, origin: OwnedIpOrigin) -> bool {
-        self.network == origin.network
+    fn allows(self, origin: OwnedIpOrigin, uses_managed_route: bool) -> bool {
+        // A gateway's ownership of its next hop does not certify the exact
+        // source requested by an exclusive subscription.
+        !uses_managed_route
+            && self.network == origin.network
             && self.network >> 24 == origin.controller
             && self.member == origin.member
             && self.source == origin.source
@@ -307,13 +310,7 @@ impl OwnedIpInbox {
             && self.wire_revision.load(Ordering::Acquire) == state.revision
             && let Some(installed) = &claim.installed
             && match &installed.admission {
-                Admission::Exact(route) => {
-                    #[cfg(feature = "hosted-service-ports")]
-                    let direct = !frame.uses_managed_route();
-                    #[cfg(not(feature = "hosted-service-ports"))]
-                    let direct = true;
-                    direct && route.allows(origin)
-                }
+                Admission::Exact(route) => route.allows(origin, frame.uses_managed_route()),
                 #[cfg(feature = "hosted-service-ports")]
                 Admission::Service(policy) => {
                     (!frame.uses_managed_route() || policy.accepts_managed_route_source())
@@ -451,6 +448,26 @@ impl Drop for OwnedIpSubscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_route_always_requires_direct_source_ownership() {
+        let route = OwnedIpRoute {
+            network: 0x1234_5678_9a00_0001,
+            member: 0x0011_2233_4455,
+            source: Ipv4Addr::new(10, 244, 9, 2),
+            destination: Ipv4Addr::new(10, 244, 4, 1),
+        };
+        let origin = OwnedIpOrigin {
+            network: route.network,
+            member: route.member,
+            controller: route.network >> 24,
+            receiver: 1,
+            source: route.source,
+            destination: route.destination,
+        };
+        assert!(route.allows(origin, false));
+        assert!(!route.allows(origin, true));
+    }
 
     #[test]
     fn inbox_epoch_advance_and_close_invalidate_subscriptions() {
