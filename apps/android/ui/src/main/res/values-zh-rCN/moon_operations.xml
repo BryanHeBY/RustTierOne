@@ -1,0 +1,10 @@
+<resources>
+    <string name="rusttier_moon_removing">等待确认退轨</string>
+    <string name="rusttier_moon_removal_failed">退轨未确认</string>
+    <string name="rusttier_moon_unconfirmed">服务尚未确认这项更改，请重试。</string>
+    <string name="rusttier_moon_submission_failed">服务未受理请求，请检查连接后重试。</string>
+    <string name="rusttier_moon_changed">当前 Moon 定义或端点不可用，请刷新后重试。</string>
+    <string name="rusttier_moon_underlay_changed">探测期间底层网络发生变化，请重试。</string>
+    <string name="rusttier_moon_speed_unsupported">当前宿主不支持 Moon 深度测速。</string>
+    <string name="rusttier_moon_probe_unsupported">当前宿主不支持 Moon 端点探测。</string>
+</resources>

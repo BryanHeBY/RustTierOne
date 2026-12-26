@@ -1,0 +1,10 @@
+<resources>
+    <string name="rusttier_moon_removing">Removal pending</string>
+    <string name="rusttier_moon_removal_failed">Removal unconfirmed</string>
+    <string name="rusttier_moon_unconfirmed">The service has not confirmed this change. Retry to check again.</string>
+    <string name="rusttier_moon_submission_failed">The service did not accept this request. Check the connection and retry.</string>
+    <string name="rusttier_moon_changed">This Moon definition or endpoint is unavailable. Refresh and try again.</string>
+    <string name="rusttier_moon_underlay_changed">The connection changed while probing. Try again.</string>
+    <string name="rusttier_moon_speed_unsupported">This host does not support Moon speed tests.</string>
+    <string name="rusttier_moon_probe_unsupported">This host does not support Moon probes.</string>
+</resources>

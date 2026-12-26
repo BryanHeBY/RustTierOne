@@ -82,6 +82,7 @@ internal fun MoonPeerList(
     val speedSupport by host.speedSupport.collectAsState()
     val speedTestState by host.speedTestState.collectAsState()
     val busy = refreshing || probes.values.any(MoonProbeState::running)
+    var rejected by remember(navigation, connection.selectionGeneration) { mutableStateOf(false) }
     var showAdd by rememberSaveable { mutableStateOf(false) }
     var removing by rememberSaveable { mutableStateOf<String?>(null) }
     val scrollState = rememberLazyListState()
@@ -104,7 +105,11 @@ internal fun MoonPeerList(
             busy = busy,
             modifier = modifier,
             openEndpoint = { navigate(MoonNavigation(viewedMoon.id, it.root, it.url)) },
-            test = { host.probeMoon(viewedMoon.id, endpoint) },
+            test = { rejected = !host.probeMoon(viewedMoon.id, endpoint) },
+            rejected = rejected,
+            retry = { rejected = !host.retryMoonEdit(viewedMoon.id) },
+            supportsProbe = host.capabilities.supportsMoonProbe,
+            supportsManagement = host.capabilities.supportsMoonManagement,
             remove = { removing = viewedMoon.id },
             prefer = { host.preferMoonEndpoint(viewedMoon.id, it) },
             speedSupport = speedSupport,
@@ -114,7 +119,7 @@ internal fun MoonPeerList(
             onStartSpeedTest = host::startPeerSpeedTest,
             onCancelSpeedTest = host::cancelPeerSpeedTest,
             onClearSpeedTest = host::clearPeerSpeedTest,
-            supportsPeerSpeedTest = host.capabilities.supportsPeerSpeedTest,
+            supportsPeerSpeedTest = host.capabilities.supportsMoonSpeedTest && !viewedMoon.removing,
             captureSpeedSequence = host.capabilities.captureSpeedSequence,
             sequenceFile = host::speedSequenceFile,
             copyStyle = copyStyle,
@@ -136,15 +141,18 @@ internal fun MoonPeerList(
                     val accent = RustTierTheme.colors.moonAccent
                     val refreshEnabled = sessionActive && !busy
                     OutlinedButton(
-                        onClick = { host.refreshPeers() },
+                        onClick = { rejected = !host.refreshPeers() },
                         enabled = refreshEnabled,
                         border = BorderStroke(1.dp, if (refreshEnabled) accent else scheme.outlineVariant),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = accent),
                     ) {
                         Text(stringResource(if (busy && sessionActive) R.string.rusttier_peers_refreshing else R.string.rusttier_peers_refresh))
                     }
-                    Button(onClick = { showAdd = true }) { Text(stringResource(R.string.rusttier_moon_add)) }
+                    if (host.capabilities.supportsMoonManagement) {
+                        Button(onClick = { showAdd = true }) { Text(stringResource(R.string.rusttier_moon_add)) }
+                    }
                 }
+                if (rejected) Text(stringResource(R.string.rusttier_moon_submission_failed), color = scheme.error)
                 Text(
                     stringResource(
                         if (copyStyle == RustTierCopyStyle.Daemon) R.string.rusttier_moon_shared_daemon
@@ -235,6 +243,8 @@ data class MoonNavigation(val world: String? = null, val root: String? = null, v
 @Composable
 private fun MoonStatus(moon: MoonEntry, sessionActive: Boolean, copyStyle: RustTierCopyStyle) {
     val (label, tone) = when {
+        moon.removing && moon.error != null -> R.string.rusttier_moon_removal_failed to StatusTone.Negative
+        moon.removing -> R.string.rusttier_moon_removing to StatusTone.Warning
         moon.error != null -> R.string.rusttier_moon_failed to StatusTone.Negative
         moon.queued && !sessionActive -> (
             if (copyStyle == RustTierCopyStyle.Daemon) R.string.rusttier_moon_wait_daemon
@@ -291,12 +301,16 @@ fun MoonDetail(
     captureSpeedSequence: Boolean = false,
     sequenceFile: (String) -> File? = { null },
     copyStyle: RustTierCopyStyle = RustTierCopyStyle.Vpn,
+    supportsProbe: Boolean = true,
+    supportsManagement: Boolean = true,
+    retry: (() -> Unit)? = null,
+    rejected: Boolean = false,
 ) {
     val colors = RustTierTheme.colorScheme
     val monospace = FontFamily.Monospace
     val sessionActive = connection.selectedProfiles.isNotEmpty()
     val hasEndpoints = moon.revision != null && moon.roots.any { it.endpoints.isNotEmpty() }
-    val canTest = sessionActive && !busy && hasEndpoints
+    val canTest = supportsProbe && sessionActive && !busy && hasEndpoints && !moon.removing
     var choosingSpeedEndpoint by rememberSaveable(moon.id) { mutableStateOf(false) }
     var speedEndpoint by rememberSaveable(moon.id) { mutableStateOf<String?>(null) }
     val endpoints = moon.endpoints()
@@ -381,10 +395,17 @@ fun MoonDetail(
                         )
                     }
                 }
-                moon.error?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodySmall) }
+                moon.error?.let {
+                    val message = if (it == "unconfirmed") stringResource(R.string.rusttier_moon_unconfirmed) else it
+                    Text(message, color = colors.error, style = MaterialTheme.typography.bodySmall)
+                    if (supportsManagement && retry != null) {
+                        OutlinedButton(onClick = retry) { Text(stringResource(R.string.rusttier_route_review_retry)) }
+                    }
+                }
+                if (rejected) Text(stringResource(R.string.rusttier_moon_submission_failed), color = colors.error)
             }
         }
-        item(key = "path-preference") {
+        if (supportsManagement && !moon.removing) item(key = "path-preference") {
             OutlinedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     val selected = moon.preferred
@@ -447,7 +468,12 @@ fun MoonDetail(
                         )
                     }
                 }
-                if (!sessionActive) {
+                if (!supportsPeerSpeedTest && !moon.removing) {
+                    Text(stringResource(R.string.rusttier_moon_speed_unsupported), color = colors.onSurfaceVariant)
+                }
+                if (!supportsProbe) {
+                    Text(stringResource(R.string.rusttier_moon_probe_unsupported), color = colors.onSurfaceVariant)
+                } else if (!sessionActive) {
                     Text(
                         stringResource(
                             if (copyStyle == RustTierCopyStyle.Daemon) R.string.rusttier_moon_probe_requires_daemon
@@ -458,7 +484,14 @@ fun MoonDetail(
                 } else if (probe?.running == true) {
                     Text(stringResource(R.string.rusttier_moon_probe_running), color = colors.onSurfaceVariant)
                 } else if (probe?.unavailable == true) {
-                    Text(stringResource(R.string.rusttier_moon_probe_unavailable), color = colors.error)
+                    val message = when (probe.errorStage) {
+                        "timeout" -> R.string.rusttier_moon_probe_timeout
+                        "target", "definition" -> R.string.rusttier_moon_changed
+                        "binding" -> R.string.rusttier_moon_underlay_changed
+                        "submission" -> R.string.rusttier_moon_submission_failed
+                        else -> R.string.rusttier_moon_probe_unavailable
+                    }
+                    Text(stringResource(message), color = colors.error)
                 }
             }
         }
@@ -485,7 +518,7 @@ fun MoonDetail(
                     )
                 }
             }
-            item(key = "remove") {
+            if (supportsManagement && !moon.removing) item(key = "remove") {
                 OutlinedButton(onClick = remove, colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.error)) {
                     Text(stringResource(R.string.rusttier_moon_remove))
                 }
