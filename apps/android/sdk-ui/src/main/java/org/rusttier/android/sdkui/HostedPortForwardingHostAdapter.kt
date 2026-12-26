@@ -93,6 +93,12 @@ private fun HostedPortForwardingRuntimeSnapshot?.stopping(preference: HostedPort
     this?.readback?.state == HostedPortControlState.WithdrawalPending ||
         (preference.desired == null && preference.revision > 0 && this?.retired != true)
 
+// Reconnecting on the same network can preserve both the rules and the
+// preference revision. A click from the previous installation must still expire.
+private fun PortDraftSnapshot.editTag(owner: HostedPortRuntimeOwner?): String =
+    if (owner == null) generation.toString()
+    else "$generation:${owner.ownerGeneration}:${owner.installationGeneration}:${owner.runtimeInstance}"
+
 private val activeReadbackStates = setOf(
     HostedPortControlState.ReadyForAdmission,
     HostedPortControlState.Prepared,
@@ -112,6 +118,9 @@ interface HostedPortForwardingRuntimeBridge {
     val currentOwner: StateFlow<HostedPortRuntimeOwner?>
     val runtimeState: StateFlow<HostedPortForwardingRuntimeSnapshot>
 
+    /** Also used to change an active entrance. Allocate a fresh installation
+     * sequence, keep the packet actor running and await the SDK's decision.
+     * Never relabel the retiring attempt's receipts with the new identity. */
     suspend fun enablePersistent(
         configurationGeneration: Long,
         entrance: String?,
@@ -258,7 +267,7 @@ object HostedPortForwardingMapper {
                 allowedSources = allowedSources,
                 rules = rules,
                 entranceAddress = entrance,
-                etag = drafts?.generation?.toString(),
+                etag = drafts?.editTag(observed?.owner),
                 connectionGeneration = preference.revision,
                 ownerNetwork = observed?.activeNetworkId,
             ),
@@ -400,7 +409,7 @@ class HostedPortForwardingHostAdapter(
             val pending = currentEntranceDraft(runtime, currentPreference, currentDrafts)
             val initial = config.etag == null && config.connectionGeneration == null &&
                 currentDrafts.generation == 0L && currentPreference.revision == 0L && pending?.address == null
-            if (!initial && (config.etag != (pending?.tag ?: currentDrafts.generation.toString()) ||
+            if (!initial && (config.etag != (pending?.tag ?: currentDrafts.editTag(runtime.owner)) ||
                     (runtime.activeNetworkId != null && config.ownerNetwork != runtime.activeNetworkId))
             ) error(strings.portForwardChangedDrafts)
             val targetDrafts = config.rules.map { rule ->
@@ -486,11 +495,11 @@ class HostedPortForwardingHostAdapter(
             if (desired == null || preference.revision != config.connectionGeneration) {
                 error(strings.portForwardIssue("preference_changed"))
             }
-            if (config.etag != drafts.generation.toString()) error(strings.portForwardChangedDrafts)
+            val runtime = currentRuntime(preference)
+            if (config.etag != drafts.editTag(runtime.owner)) error(strings.portForwardChangedDrafts)
             if (drafts.rules.none(PortMappingDraft::enabled)) {
                 error(strings.portForwardNoEnabledRules)
             }
-            val runtime = currentRuntime(preference)
             if (runtime.stopping(preference)) error(strings.portForwardIssue("request_pending"))
             if (runtime.activeNetworkId == null || runtime.activeNetworkId != config.ownerNetwork ||
                 desired.network.toULong() != runtime.activeNetworkId.toULongOrNull(16)

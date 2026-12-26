@@ -83,6 +83,19 @@ Recompile host adapters and update any IPC messages carrying profiles or port st
   available address can be chosen automatically. Clear or replace a stale
   selection explicitly. The host must recheck the installation and its signed
   addresses when accepting the command.
+- **Switching a live entrance.** For an `Applied` mapping, save a copy of the
+  current config with the new `entranceAddress` and keep `enabled = true`.
+  Forward a single `enablePersistent` call to the same controller with the
+  same installed transport, the current preference revision and a strictly
+  increasing listener sequence. Keep the packet actor running during the call.
+  The SDK checks the target before draining the old listeners, then rechecks
+  authorization and ownership before installing the replacement. Existing
+  flows can break during this gap. Keep old receipts tied to their original
+  installation. Show success only on a matching new `Applied` readback.
+  An in-flight operation or unconfirmed cleanup after five seconds can still
+  return `request_pending`. Refresh the readback before retrying. A timeout
+  does not queue a late restart. The old preference can remain saved even
+  when its listeners have already stopped.
 - **Moon files.** On API 33+, delegate `RustTierHost.inspectMoon` to
   `RustTierHostedSession.inspectMoon(bytes)`. It returns a 16-digit hex world ID
   or `null` offline, before consent or session creation. Enable

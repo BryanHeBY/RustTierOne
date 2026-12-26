@@ -15,8 +15,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** One manual mapping set tied to the current hosted installation. */
@@ -86,14 +90,17 @@ class HostedPortForwardingControl(
     }
 
     private val attempt = AtomicReference<Attempt?>()
-    private val revision = AtomicLong()
+    private val stopGeneration = AtomicLong()
     private val resumeGate = HostedPortResumeGate()
-    private val persistentStarts = Any()
+    private val starts = Mutex()
     private val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /**
      * Persist an explicit On only after validating the active RT transport and the
      * exact draft generation. A successful command still awaits the apply receipt.
+     * To switch an Applied listener, pass a newer installation sequence and an
+     * explicit signed entrance. Keep servicing the packet actor while suspended.
+     * The previous listener drains first, so existing flows may be interrupted.
      */
     suspend fun enablePersistent(
         sequence: Long,
@@ -103,19 +110,24 @@ class HostedPortForwardingControl(
         confirmedTransport: Transport? = null,
     ): String? {
         if (sequence <= 0) return "stale_owner"
+        val operation = stopGeneration.get()
         // Callers that checked installation on another dispatcher can supply the
         // exact Transport they saw instead of adopting the replacement reader.
         val installed = current()?.takeIf { confirmedTransport == null || it === confirmedTransport }
             ?: return "stale_owner"
         val stamp = persistentAuthority.stamp()
         return withContext(Dispatchers.IO) {
-            synchronized(persistentStarts) {
-                if (persistentAuthority.stamp() !== stamp) return@synchronized "superseded"
-                runStart(sequence, selected, installed) { transport, drafts, valid ->
+            starts.withLock {
+                val caller = currentCoroutineContext()
+                if (persistentAuthority.stamp() !== stamp) return@withLock "superseded"
+                runStart(sequence, selected, operation, installed, replace = { old, next, drafts, rules ->
+                    if (selected.entrance == null) "request_pending"
+                    else replaceEntrance(old, next, drafts, rules, operation, preferences, expectedRevision)
+                }) { transport, drafts, valid ->
                     persistentAuthority.enable(
                         stamp, preferences, expectedRevision, transport.network.toLong(),
                         drafts.generation, selected.entrance,
-                    ) { preferenceContextIssue(drafts, valid) }
+                    ) { preferenceContextIssue(drafts) { caller.isActive && valid() } }
                 }
             }
         }
@@ -132,18 +144,19 @@ class HostedPortForwardingControl(
         completed: (String?) -> Unit = {},
     ): Boolean {
         val stamp = persistentAuthority.stamp()
+        val operation = stopGeneration.get()
         if (!resumeGate.claim(sequence, current() === installed)) return false
         worker.launch {
-            val result = synchronized(persistentStarts) {
-                if (persistentAuthority.stamp() !== stamp) return@synchronized "superseded"
-                if (current() !== installed) return@synchronized "stale_owner"
+            val result = starts.withLock {
+                if (persistentAuthority.stamp() !== stamp) return@withLock "superseded"
+                if (current() !== installed) return@withLock "stale_owner"
                 val snapshot = preferences.load()
-                snapshot.issue?.let { return@synchronized HostedPortPreferenceAuthority.issue(it) }
-                val desired = snapshot.desired ?: return@synchronized null
-                if (desired.network != installed.network.toLong()) return@synchronized "stale_owner"
+                snapshot.issue?.let { return@withLock HostedPortPreferenceAuthority.issue(it) }
+                val desired = snapshot.desired ?: return@withLock null
+                if (desired.network != installed.network.toLong()) return@withLock "stale_owner"
                 val selected = Selection.create(desired.configurationGeneration, desired.entrance)
-                    ?: return@synchronized "invalid_selection"
-                runStart(sequence, selected, installed) { _, drafts, valid ->
+                    ?: return@withLock "invalid_selection"
+                runStart(sequence, selected, operation, installed) { _, drafts, valid ->
                     persistentAuthority.resume(stamp, preferences, snapshot) {
                         preferenceContextIssue(drafts, valid)
                     }
@@ -161,19 +174,66 @@ class HostedPortForwardingControl(
         return if (valid()) null else "superseded"
     }
 
-    fun start(sequence: Long, selected: Selection): String? = runStart(sequence, selected)
+    fun start(sequence: Long, selected: Selection): String? {
+        val operation = stopGeneration.get()
+        if (!starts.tryLock()) return "request_pending"
+        return try {
+            runStart(sequence, selected, operation)
+        } finally {
+            starts.unlock()
+        }
+    }
 
-    private fun runStart(
+    // Keep the original preference and permit until the replacement passes
+    // verification. An explicit Off can invalidate both while we await cleanup.
+    private suspend fun replaceEntrance(
+        old: Attempt,
+        next: Attempt,
+        drafts: PortDraftSnapshot,
+        rules: List<PortMappingDraft>,
+        operation: Long,
+        preferences: HostedPortPreferenceStore,
+        expectedRevision: Long,
+    ): String? {
+        val transport = next.transport
+        if (old.transport !== transport) return "stale_owner"
+        val permit = old.preference.get() ?: return "request_pending"
+        val lane = old.lane.get() ?: return "request_pending"
+        fun valid() = stopGeneration.get() == operation && attempt.get() === old &&
+            current() === transport && permit.current() && store.permits(rules)
+        return old.lifecycle.prepareReplacement(old.installation, next.installation, validate = {
+            val snapshot = preferences.load()
+            when {
+                snapshot.issue != null -> HostedPortPreferenceAuthority.issue(snapshot.issue)
+                snapshot.revision != expectedRevision || !permit.matches(snapshot) -> "preference_changed"
+                !valid() -> "superseded"
+                !scopeConfirmed(next, ::valid) -> "binding_unconfirmed"
+                else -> preferenceContextIssue(drafts, ::valid)
+            }
+        }, retireLane = lane::retire)
+    }
+
+    private fun scopeConfirmed(next: Attempt, valid: () -> Boolean): Boolean =
+        runCatching {
+            next.transport.session.networkPortScope(next.transport.offer, next.installation, valid)
+        }.getOrNull() == HostedServiceScope.Current
+
+    private inline fun runStart(
         sequence: Long,
         selected: Selection,
+        operation: Long,
         expectedTransport: Transport? = null,
-        persistAfterVerification: ((Transport, PortDraftSnapshot, () -> Boolean) -> HostedPortPreferenceAuthority.Grant)? = null,
+        replace: (Attempt, Attempt, PortDraftSnapshot, List<PortMappingDraft>) -> String? =
+            { _, _, _, _ -> "request_pending" },
+        noinline persistAfterVerification: ((Transport, PortDraftSnapshot, () -> Boolean) -> HostedPortPreferenceAuthority.Grant)? = null,
     ): String? {
         val previous = attempt.get()
-        if (previous != null && !previous.lifecycle.settled) return "request_pending"
-        val operation = revision.incrementAndGet()
+        if (stopGeneration.get() != operation) return "superseded"
         val transport = current()?.takeIf { expectedTransport == null || it === expectedTransport }
             ?: return "stale_owner"
+        if (previous != null && previous.transport === transport &&
+            sequence <= previous.installation.installationGeneration
+        ) return "stale_owner"
         if (!runCatching(RustTierServiceForwardingNative::hasNetworkRules).getOrDefault(false))
             return "source_subnets_unavailable"
         val signed = transport.offer.signedNetworks.singleOrNull()?.takeIf {
@@ -205,9 +265,25 @@ class HostedPortForwardingControl(
         val next = Attempt(transport, HostedServiceForwardingInstallation(
             sequence, saved.generation, authorization, transport.network.toLong(), fd, entrance, transport.local, transport.prefix,
         ), listeners)
-        if (revision.get() != operation || !attempt.compareAndSet(previous, next)) return "superseded"
+        if (previous != null && !previous.lifecycle.settled) {
+            replace(previous, next, saved, activeDrafts)?.let { return it }
+            if (!previous.lifecycle.settled) return "request_pending"
+        }
+        if (stopGeneration.get() != operation || !attempt.compareAndSet(previous, next)) return "superseded"
+        return install(next, saved, activeDrafts, operation, persistAfterVerification)
+    }
+
+    private fun install(
+        next: Attempt,
+        saved: PortDraftSnapshot,
+        activeDrafts: List<PortMappingDraft>,
+        operation: Long,
+        persistAfterVerification: ((Transport, PortDraftSnapshot, () -> Boolean) -> HostedPortPreferenceAuthority.Grant)?,
+    ): String? {
+        val transport = next.transport
+        val entrance = next.installation.entrance
         // Check the same scoped intent at preparation, actor entry and the final relay write.
-        fun valid() = revision.get() == operation && attempt.get() === next && next.lifecycle.enabled &&
+        fun valid() = stopGeneration.get() == operation && attempt.get() === next && next.lifecycle.enabled &&
             current() === transport && next.preference.get()?.current() != false && store.permits(activeDrafts)
         fun fail(issue: String): String {
             next.lifecycle.preparationFailed(issue)
@@ -216,12 +292,7 @@ class HostedPortForwardingControl(
         if (!valid()) return fail("superseded")
 
         // No listeners are opened until the current RT and actual installed TUN are confirmed.
-        when (runCatching {
-            transport.session.networkPortScope(transport.offer, next.installation, ::valid)
-        }.getOrNull()) {
-            HostedServiceScope.Current -> Unit
-            else -> return fail("binding_unconfirmed")
-        }
+        if (!scopeConfirmed(next, ::valid)) return fail("binding_unconfirmed")
 
         if (persistAfterVerification != null) {
             when (val result = persistAfterVerification(transport, saved, ::valid)) {
@@ -263,7 +334,7 @@ class HostedPortForwardingControl(
     }
 
     fun stop() {
-        revision.incrementAndGet()
+        stopGeneration.incrementAndGet()
         attempt.get()?.let { retire(it, null) }
     }
 
@@ -394,6 +465,7 @@ internal class HostedPortPreferenceAuthority {
         private val snapshot: HostedPortPreferenceStore.Snapshot,
     ) {
         fun current(): Boolean = authority.activeStamp.get() === stamp
+        fun matches(expected: HostedPortPreferenceStore.Snapshot) = snapshot == expected && stillDesired()
         fun stillDesired(): Boolean = current() && preferences.load() == snapshot && current()
     }
 

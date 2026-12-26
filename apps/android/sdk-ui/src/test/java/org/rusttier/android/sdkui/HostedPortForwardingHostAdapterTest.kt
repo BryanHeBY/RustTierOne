@@ -62,8 +62,14 @@ class HostedPortForwardingHostAdapterTest {
             lastEnabledGen = configurationGeneration
             lastEntrance = entrance
             val current = prefStore.load()
+            if (current.revision != expectedPreferenceRevision) return "preference_changed"
             val saved = prefStore.enable(current, networkId, configurationGeneration, entrance)
             check(saved is HostedPortPreferenceStore.WriteResult.Saved)
+            if (current.desired != null) {
+                // The host allocates a fresh installation on replacement, even within one VPN.
+                val owner = checkNotNull(currentOwner.value)
+                currentOwner.value = owner.copy(installationGeneration = owner.installationGeneration + 1)
+            }
             runtimeState.value = runtimeState.value.copy(
                 owner = currentOwner.value,
                 preferenceRevision = saved.snapshot.revision,
@@ -236,6 +242,8 @@ class HostedPortForwardingHostAdapterTest {
         bridge.runtimeState.value = receipt.copy(owner = replacement, boundInterfaceName = "tun1")
         runCurrent()
         assertEquals(PortForwardPhase.Active, adapter.summaryFlow.value.effectivePhase)
+        assertTrue(adapter.saveConfig(enabled.config.copy(entranceAddress = "10.244.4.11")).isFailure)
+        assertEquals(1, bridge.enableCalls)
         bridge.runtimeState.value = receipt
         runCurrent()
         assertEquals("tun1", adapter.summaryFlow.value.active.boundEndpoints.single().interfaceName)
@@ -529,6 +537,75 @@ class HostedPortForwardingHostAdapterTest {
         assertEquals(1, bridge.enableCalls)
         adapter.saveConfig(other.config.copy(enabled = false)).getOrThrow()
         assertEquals(1, bridge.disableCalls)
+        adapter.close()
+    }
+
+    @Test
+    fun activeEntranceSwitchUsesOneEnableAndIgnoresTheOldInstallation() = runTest {
+        val dir = tempFolder.newFolder("active-switch")
+        val prefs = HostedPortPreferenceStore.inStorage(dir)
+        val bridge = FakeBridge(prefs)
+        val adapter = HostedPortForwardingHostAdapter(
+            RustTierPortDraftStore.inStorage(dir), prefs, bridge, StandardTestDispatcher(testScheduler), backgroundScope,
+        )
+        val rule = PortForwardRule(PortForwardProtocol.Tcp, 31022, null, "127.0.0.1", 22022)
+        val first = adapter.saveConfig(adapter.loadSummary().config.copy(
+            enabled = true, rules = listOf(rule), entranceAddress = "10.244.4.10",
+        )).getOrThrow()
+        val previous = bridge.runtimeState.value
+        val before = prefs.load()
+        val switched = adapter.saveConfig(first.config.copy(entranceAddress = "10.244.4.11")).getOrThrow()
+        assertEquals(2, bridge.enableCalls)
+        assertEquals(0, bridge.disableCalls)
+        assertEquals("10.244.4.11", bridge.lastEntrance)
+        assertEquals(previous.activeConfigurationGeneration, bridge.lastEnabledGen)
+        assertEquals(checkNotNull(previous.owner).installationGeneration + 1, bridge.currentOwner.value?.installationGeneration)
+        assertEquals(before.revision + 1, prefs.load().revision)
+        assertEquals("10.244.4.11", prefs.load().desired?.entrance)
+        assertEquals("10.244.4.11", switched.config.entranceAddress)
+        assertEquals("10.244.4.11", switched.active.boundEndpoints.single().address)
+        assertEquals(PortForwardPhase.Active, switched.effectivePhase)
+
+        for (late in listOf(previous, previous.copy(
+            readback = HostedPortControlReadback(HostedPortControlState.Withdrawn),
+        ))) {
+            bridge.runtimeState.value = late
+            runCurrent()
+            assertEquals(switched, adapter.summaryFlow.value)
+            assertEquals(switched, adapter.loadSummary())
+        }
+        assertTrue(adapter.saveConfig(first.config).isFailure)
+        assertEquals(2, bridge.enableCalls)
+        assertEquals(0, bridge.disableCalls)
+        adapter.close()
+    }
+
+    @Test
+    fun activeEntranceRejectsUnknownAddressAndPreservesCurrentBindingWhenBridgeIsBusy() = runTest {
+        val dir = tempFolder.newFolder("active-rejected")
+        val prefs = HostedPortPreferenceStore.inStorage(dir)
+        val bridge = FakeBridge(prefs)
+        val adapter = HostedPortForwardingHostAdapter(
+            RustTierPortDraftStore.inStorage(dir), prefs, bridge, StandardTestDispatcher(testScheduler), backgroundScope,
+        )
+        val rule = PortForwardRule(PortForwardProtocol.Tcp, 31022, null, "127.0.0.1", 22022)
+        val active = adapter.saveConfig(adapter.loadSummary().config.copy(
+            enabled = true, rules = listOf(rule), entranceAddress = "10.244.4.10",
+        )).getOrThrow()
+        val original = prefs.load()
+        val owner = bridge.currentOwner.value
+        assertTrue(adapter.saveConfig(active.config.copy(entranceAddress = "10.244.4.99")).isFailure)
+        assertEquals(1, bridge.enableCalls)
+        assertEquals(original, prefs.load())
+
+        bridge.failEnableWith = "request_pending"
+        val refused = adapter.saveConfig(active.config.copy(entranceAddress = "10.244.4.11"))
+        assertEquals(HostedUiStrings.English.portForwardIssue("request_pending"), refused.exceptionOrNull()?.message)
+        assertEquals(2, bridge.enableCalls)
+        assertEquals(0, bridge.disableCalls)
+        assertEquals(owner, bridge.currentOwner.value)
+        assertEquals(original, prefs.load())
+        assertEquals(active, adapter.loadSummary())
         adapter.close()
     }
 

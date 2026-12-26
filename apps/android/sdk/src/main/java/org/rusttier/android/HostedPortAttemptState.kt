@@ -1,6 +1,8 @@
 package org.rusttier.android
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -30,6 +32,35 @@ internal class HostedPortAttemptState(private val authorization: Long, private v
         if (state.settled) return true
         if (state.enabled || timeoutMs <= 0) return false
         return withTimeoutOrNull(timeoutMs) { retired.await() } != null
+    }
+
+    /** Only an explicit switch of a live entrance may drain a working lane.
+     * The receipt poller retains the old attempt until native and relay cleanup
+     * have both completed. Timing out or cancelling never schedules a later On. */
+    suspend fun prepareReplacement(
+        previous: HostedServiceForwardingInstallation,
+        replacement: HostedServiceForwardingInstallation,
+        validate: () -> String?,
+        retireLane: () -> Unit,
+        timeoutMs: Long = 5_000,
+    ): String? {
+        if (replacement.installationGeneration <= previous.installationGeneration ||
+            replacement.signedNetwork != previous.signedNetwork ||
+            replacement.authorizationGeneration != previous.authorizationGeneration ||
+            replacement.tunFd != previous.tunFd
+        ) return "stale_owner"
+        if (replacement.entrance == previous.entrance ||
+            observation().state != HostedPortControlState.Applied
+        ) return "request_pending"
+        validate()?.let { return it }
+        currentCoroutineContext().ensureActive()
+        if (!stop(null)) return "request_pending"
+        retireLane()
+        if (!awaitRetirement(timeoutMs)) return "request_pending"
+        currentCoroutineContext().ensureActive()
+        validate()?.let { return it }
+        currentCoroutineContext().ensureActive()
+        return null
     }
 
     /** The caller fences the relay and actor after this intent becomes visible. */
