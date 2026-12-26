@@ -1,12 +1,14 @@
 //! Drive the selected overlays, a shared TUN, and protected socket replacement.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use rusttier::{DirectoryStateStore, ManagedIpPlan, NetworkConfig, NetworkStatus, NodeHandle};
@@ -484,9 +486,102 @@ async fn apply_addresses(
     Ok(())
 }
 
+// Only congested networks use this extra queue. Bound both per-network and
+// total staging, independent of each SDK port's own queue. At the maximum TUN
+// read size these 64 slots hold less than 4 MiB of packet payload.
+const TX_PER_NETWORK: usize = 16;
+const TX_TOTAL: usize = 64;
+
+struct NetworkBacklog {
+    id: u64,
+    packets: VecDeque<(Vec<u8>, Option<IpAddr>)>,
+}
+
+#[derive(Default)]
+struct PendingTx {
+    queues: VecDeque<NetworkBacklog>,
+    total: usize,
+    dropped: Arc<AtomicU64>,
+}
+
+impl PendingTx {
+    fn clear(&mut self) {
+        self.queues.clear();
+        self.total = 0;
+    }
+
+    fn push(&mut self, id: u64, packet: &[u8], gateway: Option<IpAddr>) {
+        let queue = self.queues.iter_mut().find(|queue| queue.id == id);
+        if self.total == TX_TOTAL
+            || queue
+                .as_ref()
+                .is_some_and(|q| q.packets.len() == TX_PER_NETWORK)
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let entry = match queue {
+            Some(entry) => entry,
+            None => {
+                self.queues.push_back(NetworkBacklog {
+                    id,
+                    packets: VecDeque::new(),
+                });
+                self.queues.back_mut().unwrap()
+            }
+        };
+        entry.packets.push_back((packet.to_vec(), gateway));
+        self.total += 1;
+    }
+
+    fn submit(
+        &mut self,
+        id: u64,
+        sender: &IpSender,
+        packet: &[u8],
+        gateway: Option<IpAddr>,
+    ) -> io::Result<()> {
+        // Never bypass older packets queued for the same overlay.
+        if !self.queues.iter().any(|queue| queue.id == id) {
+            match sender.try_reserve_enqueue() {
+                Ok(permit) => {
+                    permit.send(packet.to_vec(), gateway);
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.push(id, packet, gateway);
+        Ok(())
+    }
+
+    fn poll_ready<T>(&self, mut poll: impl FnMut(u64) -> Poll<T>) -> Poll<(usize, T)> {
+        for (index, queue) in self.queues.iter().enumerate() {
+            if let Poll::Ready(slot) = poll(queue.id) {
+                return Poll::Ready((index, slot));
+            }
+        }
+        Poll::Pending
+    }
+
+    // One packet per turn. A blocked queue has no effect on another queue's turn.
+    fn pop(&mut self, index: usize) -> (u64, Vec<u8>, Option<IpAddr>) {
+        let mut queue = self.queues.remove(index).unwrap();
+        let id = queue.id;
+        let (packet, gateway) = queue.packets.pop_front().unwrap();
+        self.total -= 1;
+        if !queue.packets.is_empty() {
+            self.queues.push_back(queue);
+        }
+        (id, packet, gateway)
+    }
+}
+
 #[derive(Clone)]
 struct StatusContext {
     selection_generation: i64,
+    tx_dropped: Arc<AtomicU64>,
     configs: BTreeMap<u64, Option<NetworkConfig>>,
     installed: Option<SharedTunnel>,
     conflicts: BTreeSet<u64>,
@@ -514,10 +609,12 @@ async fn maintain_status<Read, Publish>(
         let ctx = rx.borrow_and_update().clone();
         let refresh = ctx.include_peers && Some(ctx.refresh_generation) != last_refresh;
         let generation = ctx.selection_generation;
+        let tx_dropped = ctx.tx_dropped.load(Ordering::Relaxed);
         let refresh_generation = ctx.refresh_generation;
         let attempt: io::Result<()> = async {
             let mut status = read(ctx, refresh).await?;
             status["selectionGeneration"] = json!(generation);
+            status["tunTxQueueDrops"] = json!(tx_dropped);
             if status != previous {
                 publish(status.to_string()).await?;
                 previous = status;
@@ -568,7 +665,7 @@ async fn tunnel(
     let (change_tx, mut changes) = mpsc::channel(1);
     let mut device: Option<(AsyncDevice, SharedTunnel)> = None;
     let mut pending_rx: Option<(u64, rusttier::ReceivedIpPacket)> = None;
-    let mut pending_tx: Option<(u64, Vec<u8>, Option<IpAddr>)> = None;
+    let mut pending_tx = PendingTx::default();
     let mut buffer = vec![0; u16::MAX as usize];
     let mut refresh_generation = 1u64;
     let mut status_tx: Option<watch::Sender<StatusContext>> = None;
@@ -577,9 +674,13 @@ async fn tunnel(
         loop {
             let (selection_generation, desired) = selections(&profiles.borrow_and_update())?;
             if policies != desired {
-                pending_tx = None;
+                pending_tx.clear();
                 reconcile(node, &mut overlays, &desired, &packet_tx, &change_tx).await?;
                 policies = desired;
+            }
+            if configs_changed(&overlays) {
+                // Never carry staged packets across an authorization or MTU change.
+                pending_tx.clear();
             }
             let configs: BTreeMap<_, _> = overlays
                 .iter_mut()
@@ -600,7 +701,7 @@ async fn tunnel(
                 {
                     device = None;
                     pending_rx = None;
-                    pending_tx = None;
+                    pending_tx.clear();
                     apply_addresses(&overlays, None).await?;
                 }
                 if let Some(plan) = desired {
@@ -609,7 +710,7 @@ async fn tunnel(
                             // Android already switched away from the previous TUN.
                             device = None;
                             pending_rx = None;
-                            pending_tx = None;
+                            pending_tx.clear();
                             // SAFETY: VpnService detached and transferred this nonblocking descriptor.
                             let tun = unsafe { AsyncDevice::from_fd(fd) };
                             if profiles.has_changed()? || configs_changed(&overlays) {
@@ -634,6 +735,7 @@ async fn tunnel(
             let include_peers = *peers.borrow_and_update();
             let ctx = StatusContext {
                 selection_generation,
+                tx_dropped: pending_tx.dropped.clone(),
                 configs,
                 installed: device.as_ref().map(|(_, plan)| plan.clone()),
                 conflicts,
@@ -667,6 +769,9 @@ async fn tunnel(
                 status_tx = Some(tx);
             }
             let status = status_tx.as_ref().expect("status sender initialized");
+            // Keep one reservation future per blocked network across unrelated
+            // reads. Dropping the map cancels all waiters before reconfiguration.
+            let mut waiters = BTreeMap::new();
             loop {
                 tokio::select! {
                     _ = status.closed() => return Err(io::Error::other("status worker stopped").into()),
@@ -682,34 +787,32 @@ async fn tunnel(
                             Some((tun, _)) => tun.recv(&mut buffer).await,
                             None => std::future::pending().await,
                         }
-                    }, if pending_tx.is_none() => {
+                    } => {
                         if profiles.has_changed()? || configs_changed(&overlays) {
-                            pending_tx = None;
+                            pending_tx.clear();
                             break;
                         }
                         let (_, plan) = device.as_ref().expect("read requires an installed TUN");
                         let packet = &buffer[..received?];
                         if let Some((id, gateway)) = plan.route(packet) {
-                            match overlays[&id].sender.enqueue(packet.to_vec(), gateway) {
-                                Ok(()) => {}
-                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                    pending_tx = Some((id, packet.to_vec(), gateway));
-                                }
-                                Err(error) => return Err(error.into()),
-                            }
+                            pending_tx.submit(id, &overlays[&id].sender, packet, gateway)?;
                         }
                     }
-                    permit = async {
-                        let (id, _, _) = pending_tx.as_ref().expect("pending tx present");
-                        overlays[id].sender.reserve_enqueue().await
-                    }, if pending_tx.is_some() => {
+                    (index, permit) = std::future::poll_fn(|cx| {
+                        pending_tx.poll_ready(|id| {
+                            let waiter = waiters.entry(id).or_insert_with(|| {
+                                Box::pin(overlays[&id].sender.reserve_enqueue())
+                            });
+                            waiter.as_mut().poll(cx)
+                        })
+                    }), if pending_tx.total != 0 => {
                         if profiles.has_changed()? || configs_changed(&overlays) {
-                            pending_tx = None;
+                            pending_tx.clear();
                             break;
                         }
-                        let permit = permit?;
-                        let (_, packet, gateway) = pending_tx.take().expect("pending tx present");
-                        permit.send(packet, gateway);
+                        let (id, packet, gateway) = pending_tx.pop(index);
+                        waiters.remove(&id);
+                        permit?.send(packet, gateway);
                     }
                     Some((id, packet)) = packets.recv(), if pending_rx.is_none() => {
                         if profiles.has_changed()? || configs_changed(&overlays) { break; }
@@ -903,10 +1006,48 @@ async fn session_view(
 mod tests {
     use super::*;
 
+    #[test]
+    fn congested_network_does_not_block_others_or_grow_unbounded() {
+        let mut queue = PendingTx::default();
+        for byte in 0..=TX_PER_NETWORK {
+            queue.push(1, &[byte as u8], None);
+        }
+        assert_eq!(queue.dropped.load(Ordering::Relaxed), 1);
+        queue.push(2, &[21], None);
+        queue.push(2, &[22], None);
+        queue.push(3, &[31], None);
+        // Network 1 is full. The two writable networks make progress in turn.
+        for (expected_id, expected_packet) in [(2, 21), (3, 31), (2, 22)] {
+            let Poll::Ready((index, ())) = queue.poll_ready(|id| {
+                if id == 1 {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            }) else {
+                panic!("writable network starved");
+            };
+            let (id, packet, _) = queue.pop(index);
+            assert_eq!((id, packet[0]), (expected_id, expected_packet));
+        }
+        for byte in 0..TX_PER_NETWORK {
+            assert_eq!(queue.pop(0).1, [byte as u8]);
+        }
+        for id in 1..=TX_TOTAL + 1 {
+            queue.push(id as u64, &[1], None);
+        }
+        assert_eq!(queue.total, TX_TOTAL);
+        assert_eq!(queue.dropped.load(Ordering::Relaxed), 2);
+        queue.clear();
+        assert_eq!(queue.total, 0);
+        assert!(queue.queues.is_empty());
+    }
+
     #[tokio::test]
     async fn status_retries_failed_snapshot_and_callback_with_the_latest_context() {
         let context = StatusContext {
             selection_generation: 1,
+            tx_dropped: Arc::default(),
             configs: BTreeMap::new(),
             installed: None,
             conflicts: BTreeSet::new(),

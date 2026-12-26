@@ -251,6 +251,21 @@ async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
         frames,
         configuration,
     });
+    // Holding all permits simulates one saturated overlay without copying
+    // a packet. A released permit immediately makes capacity available.
+    let sender = port.sender();
+    let mut held = Vec::new();
+    while let Ok(permit) = sender.try_reserve_enqueue() {
+        held.push(permit);
+    }
+    assert!(!held.is_empty());
+    assert!(
+        matches!(sender.try_reserve_enqueue(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    );
+    held.pop();
+    assert!(sender.try_reserve_enqueue().is_ok());
+    drop(held);
+
     let deliver = |size: u16| {
         let mut packet = vec![0; usize::from(size)];
         packet[0] = 0x45;

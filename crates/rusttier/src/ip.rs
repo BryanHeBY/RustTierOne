@@ -267,6 +267,21 @@ impl IpSender {
         self.enqueue_with_authorization(packet, gateway, self.token.authorization())
     }
 
+    /// Try to reserve one outgoing slot without waiting or taking packet ownership.
+    ///
+    /// On `WouldBlock`, a shared TUN can queue this packet locally and keep
+    /// reading other networks. A closed port returns `BrokenPipe`.
+    pub fn try_reserve_enqueue(&self) -> io::Result<IpSendPermit<'_>> {
+        let permit = self.outgoing.try_reserve().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock,
+            mpsc::error::TrySendError::Closed(_) => io::ErrorKind::BrokenPipe,
+        })?;
+        Ok(IpSendPermit {
+            permit,
+            token: &self.token,
+        })
+    }
+
     /// Reserve a slot in the outgoing queue so a caller can await backpressure
     /// inside `tokio::select!` without losing the packet on cancellation.
     pub async fn reserve_enqueue(&self) -> io::Result<IpSendPermit<'_>> {
