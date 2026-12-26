@@ -36,7 +36,7 @@ ABI 1.4 adds `RT_Runtime_setDisplayName`, `RT_Runtime_setPeerAlias`, `RT_Runtime
 
 ABI 1.5 adds `RT_Node_peerNetworkIps` and `RT_Runtime_peerNetworkIps`. Pass the node IDs to query and free the returned snapshot with `RT_PeerNetworkIpList_free`. Each entry identifies the peer and network and contains one controller-certified IP address with port zero. An empty list means the node has no applicable address claims for the requested peers.
 
-ABI 1.6 exposes Moon path candidates through `RT_Node_replaceMoonEndpoints` and `RT_Runtime_replaceMoonEndpoints`. Pass a complete list of resolved addresses for approved roots. Mark the preferred candidate and retain its alternatives. Use socket `-1` for UDP. A C runtime host attaches a protected, connected TCP descriptor with `RT_Runtime_attachMoonStream` and uses the returned socket ID in the candidate list. The SDK owns a duplicate. Change of the UDP generation closes those streams and requires the host to attach new ones. Use `RT_Runtime_closeMoonStream` when retiring an individual stream.
+ABI 1.6 exposes Moon path candidates through `RT_Node_replaceMoonEndpoints` and `RT_Runtime_replaceMoonEndpoints`. Pass a complete list of resolved addresses for approved roots. Mark the preferred candidate and retain its alternatives. Use socket `-1` for UDP. A C runtime host attaches a protected, connected TCP descriptor with `RT_Runtime_attachMoonStream` and uses the returned socket ID in the candidate list. The SDK owns a duplicate. Change of the UDP generation closes those streams and requires the host to attach new ones. Use `RT_Runtime_closeMoonStream` when retiring an individual stream. A disconnect also retires its paths and candidates automatically. Repeated closes are safe.
 
 Refresh candidate paths periodically with `RT_Node_refreshMoonEndpoint` or `RT_Runtime_refreshMoonEndpoint`. A preferred path takes priority while it has fresh authenticated direct replies, then automatic routing resumes. The candidate list is live state. The host stores its own preference and rebuilds the list when the active network, Moon definition or DNS answers change. When probing separately, use `RT_Runtime_probeMoonEndpointAtGeneration` with the generation the host used for DNS and connection setup. Rust hosts use `ResolvedMoonEndpoint::with_preference`, `NodeHandle::replace_moon_endpoints` and `NodeHandle::probe_moon_endpoint`.
 
@@ -48,7 +48,21 @@ ABI 1.7 adds `RT_Runtime_peerSpeedTestSupport` for a bounded capability check be
 
 ABI 1.8 adds `RT_Node_requestPeerNetworkCredentials` and `RT_Runtime_requestPeerNetworkCredentials`. Request a known peer's signed credentials on an active local network and read the results through the existing peer IP snapshot. The Node variant requires the host to continue driving packet I/O. `RT_Runtime_selectPeerSpeedTestNetwork` uses the same automatic network choice as the daemon. Rust exposes these operations through `NodeHandle::request_peer_network_credentials` and `NodeHandle::select_peer_speed_test_network`.
 
-ABI 1.9 adds `RT_Runtime_startPeerMeasurement` and `RT_Runtime_startMoonMeasurement`. Use mode `PING`, `DOWNLOAD`, `UPLOAD`, or `BOTH`. The initiating SDK runs `BOTH` in the order latency/jitter, download, upload. `PING` measures the authenticated peer path, not ICMP; leave all transfer fields zero. For transfer modes, zero rate and byte caps request an uncapped, duration-bounded test on the authenticated shared path. Positive caps preserve the earlier bounded mode; a zero counterpart takes its bounded default. Check the result's `available` bits before reading jitter or transfer counters. Keep each handle until it completes, or cancel and free it. The Moon path is pinned through all requested operations. Unsupported peers return `RT_ERROR_MEASUREMENT_UNCONFIRMED` without a second request using the older protocol. The older ABI symbols preserve their original two-way compatibility behavior.
+ABI 1.9 adds `RT_Runtime_startPeerMeasurement` and `RT_Runtime_startMoonMeasurement`. Use mode `PING`, `DOWNLOAD`, `UPLOAD`, or `BOTH`. The initiating SDK runs `BOTH` in the order latency/jitter, download, upload. `PING` measures the authenticated peer path and requires all transfer fields to be zero. The Moon path is pinned through all requested operations. Unsupported peers return `RT_ERROR_MEASUREMENT_UNCONFIRMED` without a second request using the older protocol.
+
+**Traffic on metered links.** Passing `NULL` options to either ABI 1.9 function selects `BOTH`, with two seconds per direction and no application rate or byte cap. A zero rate and zero byte limit also request time-only measurements. Setting just one limit gives the other its ABI 1.6 default. To match the legacy traffic budget, pass both limits explicitly.
+
+```c
+RT_PeerMeasurementOptions options = {
+    .struct_size = sizeof(RT_PeerMeasurementOptions),
+    .mode = RT_PEER_MEASUREMENT_BOTH,
+    .duration_ms = 2000,
+    .max_bytes_per_second = 512 * 1024,
+    .max_bytes_per_direction = 1024 * 1024,
+};
+```
+
+`RT_PeerMeasurement_poll` returns `RT_ERROR_WOULD_BLOCK` while active and clears the output. The C API reports terminal results only. On `RT_OK`, check the result's `available` bits before reading jitter or transfer counters. Keep the handle until completion or cancel it, then free it. Rust hosts that need live samples can use `NodeHandle::peer_measurement_with_progress` or `NodeHandle::moon_measurement_with_progress`.
 
 Receivers count unique payloads from the first accepted data packet up to, and excluding, the end of the requested interval. A sender report can arrive later. The 150 ms settlement grace allows reordering inside this interval and never extends the sample. A transfer ending early at its volume limit retains the sender-reported duration. Interoperating with an older receiver can still produce its legacy count.
 

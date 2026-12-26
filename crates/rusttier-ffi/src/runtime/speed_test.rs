@@ -136,9 +136,13 @@ mod measurement_options_tests {
 
     #[test]
     fn independent_measurement_defaults_are_unpaced_and_explicit_caps_still_work() {
-        let (_, default) = unsafe { RtPeerMeasurementOptions::parse(std::ptr::null()) }.unwrap();
-        assert_eq!(default.max_bytes_per_second, 0);
-        assert_eq!(default.max_bytes_per_direction, 0);
+        let legacy = limits(None).unwrap();
+        assert_eq!(legacy.duration_ms, 2_000);
+        assert_eq!(legacy.max_bytes_per_second, 512 * 1024);
+        assert_eq!(legacy.max_bytes_per_direction, 1024 * 1024);
+        let (mode, default) = unsafe { RtPeerMeasurementOptions::parse(std::ptr::null()) }.unwrap();
+        assert_eq!(mode, PeerMeasurementMode::Both);
+        assert_eq!(default, PeerSpeedTestOptions::unpaced(2_000));
         let mut input = RtPeerMeasurementOptions {
             struct_size: std::mem::size_of::<RtPeerMeasurementOptions>() as u32,
             mode: 2,
@@ -155,7 +159,15 @@ mod measurement_options_tests {
         assert_eq!(explicit.max_bytes_per_second, input.max_bytes_per_second);
         assert_eq!(
             explicit.max_bytes_per_direction,
-            PeerSpeedTestOptions::default().max_bytes_per_direction
+            legacy.max_bytes_per_direction
+        );
+        input.max_bytes_per_direction = 32 * 1024;
+        input.max_bytes_per_second = 0;
+        let (_, bytes_only) = unsafe { RtPeerMeasurementOptions::parse(&input) }.unwrap();
+        assert_eq!(bytes_only.max_bytes_per_second, legacy.max_bytes_per_second);
+        assert_eq!(
+            bytes_only.max_bytes_per_direction,
+            input.max_bytes_per_direction
         );
         input.duration_ms = 10_001;
         assert!(unsafe { RtPeerMeasurementOptions::parse(&input) }.is_err());
@@ -624,6 +636,36 @@ unsafe extern "C" fn RT_Runtime_setPeerSpeedTestResponder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measurement_poll_only_returns_terminal_results_and_keeps_them_readable() {
+        let (sender, status) = watch::channel(None);
+        let test = RtPeerMeasurement {
+            cancel: watch::channel(false).0,
+            status,
+        };
+        let mut output = RtPeerMeasurementResult {
+            available: u32::MAX,
+            ..Default::default()
+        };
+        // SAFETY: The test and output live through each synchronous poll.
+        unsafe {
+            assert_eq!(RT_PeerMeasurement_poll(&test, &mut output), WOULD_BLOCK);
+            assert_eq!(output.available, 0);
+            sender.send_replace(Some(Ok(RtPeerMeasurementResult {
+                available: MEASUREMENT_DOWNLOAD,
+                ..Default::default()
+            })));
+            drop(sender);
+            for _ in 0..2 {
+                assert_eq!(
+                    RT_PeerMeasurement_poll(&test, &mut output),
+                    crate::types::OK
+                );
+                assert_eq!(output.available, MEASUREMENT_DOWNLOAD);
+            }
+        }
+    }
 
     #[test]
     fn measurement_availability_distinguishes_omitted_from_zero() {

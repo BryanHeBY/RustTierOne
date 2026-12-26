@@ -599,10 +599,10 @@ enum {
 typedef struct RT_PeerMeasurementOptions {
 	uint32_t struct_size; /* Initialize to sizeof(RT_PeerMeasurementOptions). */
 	uint32_t mode;		  /* A RT_PEER_MEASUREMENT_* mode above. */
-	/* Zero duration selects the default. Both traffic limits zero measure without
-	 * an application rate or byte cap. With one positive traffic limit, a zero
-	 * counterpart takes its bounded default. Nonzero values use the legacy
-	 * units and bounds. All three fields must be zero in PING mode. */
+	/* Zero duration selects 2 seconds per transfer direction. If both traffic
+	 * limits are zero, only time limits the transfer. With one positive limit,
+	 * the other defaults to 512 KiB/s or 1 MiB per direction. Nonzero values
+	 * use the legacy units and bounds. PING requires all three fields zero. */
 	uint32_t duration_ms;
 	uint32_t max_bytes_per_second;
 	uint32_t max_bytes_per_direction;
@@ -624,8 +624,10 @@ typedef struct RT_PeerMeasurementResult {
 	uint32_t reserved;	/* Ignore. */
 } RT_PeerMeasurementResult;
 
-/* NULL options select BOTH and default limits. Both nodes must be authorized
- * for network. The caller owns the returned handle. */
+/* For both start functions below, NULL options select BOTH with 2 seconds per
+ * transfer direction and no application rate or byte cap. Set explicit limits
+ * on metered links. Both nodes must be authorized for the shared network.
+ * The caller owns the returned handle. */
 RT_API RT_ResultCode RT_CALL RT_Runtime_startPeerMeasurement(const RT_Runtime *runtime, uint64_t peer, uint64_t network,
 															 const RT_PeerMeasurementOptions *options,
 															 RT_PeerMeasurement **out);
@@ -635,7 +637,9 @@ RT_API RT_ResultCode RT_CALL RT_Runtime_startMoonMeasurement(const RT_Runtime *r
 															 const RT_MoonSpeedTestTarget *target,
 															 const RT_PeerMeasurementOptions *options,
 															 RT_PeerMeasurement **out);
-/* Same polling and ownership rules as RT_PeerSpeedTest.
+/* Same polling and ownership rules as RT_PeerSpeedTest. Only RT_OK supplies
+ * a result. RT_ERROR_WOULD_BLOCK clears out and carries no live progress
+ * or partial measurements. Terminal results can be read repeatedly.
  * RT_ERROR_MEASUREMENT_UNCONFIRMED means the authenticated peer did not
  * confirm the independent measurement protocol; no legacy retry occurred. */
 RT_API RT_ResultCode RT_CALL RT_PeerMeasurement_poll(const RT_PeerMeasurement *test, RT_PeerMeasurementResult *out);
