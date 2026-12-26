@@ -1086,6 +1086,9 @@ impl NodeHandle {
         network: u64,
         token: &PortToken,
     ) -> Result<(), RuntimeError> {
+        // notify_waiters wakes notifications created before retirement, even
+        // before their first poll. Subscribe before reading the generation.
+        let retired = token.retired.notified();
         if token.is_retired() {
             return Err(RuntimeError::PortClosed(network));
         }
@@ -1094,7 +1097,7 @@ impl NodeHandle {
         }
         tokio::select! {
             biased;
-            () = token.retired.notified() => Err(RuntimeError::PortClosed(network)),
+            () = retired => Err(RuntimeError::PortClosed(network)),
             () = self.wait_for_stop() => Err(RuntimeError::Closed),
             () = self.tx_gate.wait_ready() => Ok(()),
         }

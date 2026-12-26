@@ -368,6 +368,48 @@ async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
 }
 
 #[tokio::test]
+async fn retiring_a_port_interrupts_backpressure_without_draining_the_wire_queue() {
+    let network = 0x123456789a000008;
+    let ports = PortRegistry::default();
+    let channels = ports
+        .open(
+            network,
+            Some(network_config(network)),
+            Arc::new(Notify::new()),
+        )
+        .unwrap();
+    let (_, memberships) = watch::channel(BTreeSet::from([network]));
+    let (_, events) = broadcast::channel(1);
+    let (commands, _requests) = mpsc::channel(COMMAND_CAPACITY);
+    let node = NodeHandle {
+        queues: ports.queues.clone(),
+        tx_gate: Arc::new(crate::runtime::worker::TxGate::default()),
+        id: NodeId(1),
+        memberships,
+        commands,
+        events: Arc::new(events),
+    };
+    node.tx_gate.add(256);
+    let waiting = node.wait_tx_ready(network, &channels.token);
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        _ = &mut waiting => panic!("TX gate was not saturated"),
+        () = std::future::ready(()) => {}
+    }
+    ports.close(network);
+    for result in [
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap(),
+        node.wait_tx_ready(network, &channels.token).await,
+    ] {
+        assert!(matches!(result, Err(RuntimeError::PortClosed(id)) if id == network));
+    }
+    assert!(node.tx_gate.is_congested());
+}
+
+#[tokio::test]
 async fn packet_queue_reports_saturation_revocation_and_closure_without_waiting() {
     let network = 0x123456789a000008;
     let config = network_config(network);
