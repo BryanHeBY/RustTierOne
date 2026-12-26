@@ -30,13 +30,10 @@ internal class HostedPortSdkLane private constructor(
     fun readReceipt(): HostedServiceForwardingReceipt? {
         val receipt = terminal ?: adapter.readReceipt()
         if (receipt.request !== adapter.request) return null
-        if (receipt.cleanup in setOf(HostedServiceCleanupState.Withdrawn, HostedServiceCleanupState.NotInstalled)) {
+        if (!settled && receipt.cleanup in setOf(HostedServiceCleanupState.Withdrawn, HostedServiceCleanupState.NotInstalled)) {
             terminal = receipt
             retire()
-            if (reservation.settle()) {
-                relay.close()
-                settled = true
-            }
+            settled = relay.tryRelease(reservation::settle)
         }
         return receipt
     }

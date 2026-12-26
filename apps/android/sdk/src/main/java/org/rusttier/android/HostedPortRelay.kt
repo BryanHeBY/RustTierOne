@@ -19,7 +19,6 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
@@ -78,7 +77,8 @@ internal class HostedPortRelay private constructor(
         }
     }
 
-    private val workers = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(65))
+    private val workerJob = SupervisorJob()
+    private val workers = CoroutineScope(workerJob + Dispatchers.IO.limitedParallelism(65))
     private val active = AtomicBoolean()
     private val retired = AtomicBoolean()
     private val stopped = AtomicBoolean()
@@ -133,7 +133,16 @@ internal class HostedPortRelay private constructor(
         listeners.filterNot { it.registered }.forEach(Listener::close)
         val stale = synchronized(lock) { flows.toList().also { flows.clear() } }
         stale.forEach { runCatching(it::close) }
-        workers.cancel()
+        workerJob.cancel()
+    }
+
+    /** Called after native cleanup. A cancelled poll or pump can still hold a
+     * descriptor lease until its finally block runs. Keep the actor reservation
+     * until then and let the receipt poller retry without blocking the actor. */
+    fun tryRelease(settleReservation: () -> Boolean): Boolean {
+        if (!workerJob.isCompleted || !settleReservation()) return false
+        close()
+        return true
     }
 
     /** Use only after a terminal SDK cleanup receipt or before any request was made. */
