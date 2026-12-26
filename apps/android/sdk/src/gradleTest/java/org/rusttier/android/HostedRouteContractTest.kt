@@ -13,6 +13,17 @@ class HostedRouteContractTest {
     private fun prefix(value: String): HostedPrefix = checkNotNull(HostedPrefix.parse(value))
 
     @Test
+    fun peerManagementRequiresBothExactNonzeroIds() {
+        val network = "11223344AAEECCBB"
+        assertTrue(validPeerTarget("ABCDEF0123", network))
+        assertTrue(validPeerTarget("abcdef0123", network))
+        assertFalse(validPeerTarget("0000000000", network))
+        assertFalse(validPeerTarget("12345", network))
+        assertFalse(validPeerTarget("abcdef0123", "0000000000000000"))
+        assertFalse(validPeerTarget("abcdef0123", "11223344AAEECCB!"))
+    }
+
+    @Test
     fun signedAndInstalledHostChecksRespectPrefixAndPrivateScope() {
         fun checkHost(ip: String, width: Int, expected: Boolean) {
             val address = HostedPrefix.numericAddress(ip) as Inet4Address

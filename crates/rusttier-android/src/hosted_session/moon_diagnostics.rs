@@ -193,26 +193,75 @@ pub(super) async fn handle_probe_moon(
             "state": state,
         })
     };
-    let Some((world, root, endpoint, _network)) = verify_signed_moon_target(node, &target).await
+    match verified_endpoint(
+        handle,
+        node,
+        streams,
+        bindings,
+        epoch,
+        binding,
+        &target,
+        record_stages,
+        cancel,
+    )
+    .await
+    {
+        Ok((_, elapsed)) => {
+            let mut reply = base("verified");
+            reply["elapsedMs"] = json!(elapsed);
+            reply["terminalReceipt"] = json!({
+                "version": 1, "binding": binding.to_string(), "phase": "probe", "reason": "verified",
+            });
+            reply
+        }
+        Err(failure) => {
+            let mut reply = base("unavailable");
+            reply["state"] = failure["state"].clone();
+            reply["terminalReceipt"] = failure["terminalReceipt"].clone();
+            reply
+        }
+    }
+}
+
+// Probe and measurement must agree on root identity, protocol, port and DNS
+// candidate. A successful TCP connect alone says nothing about the Moon.
+#[allow(clippy::too_many_arguments)]
+async fn verified_endpoint(
+    handle: &Arc<HostedSessionHandle>,
+    node: &NodeHandle,
+    streams: &MoonTcpStreams,
+    bindings: &watch::Receiver<Arc<Binding>>,
+    epoch: i64,
+    binding: i64,
+    target: &MoonTargetKey,
+    record_stages: bool,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<(SocketAddr, u64), Value> {
+    let base = |state: &str| {
+        json!({"state":state,"terminalReceipt":{
+            "version":1,"binding":binding.to_string(),"phase":if state=="dns-failed" {"resolve"} else {"lifecycle"},"reason":state
+        }})
+    };
+    let Some((world, root, endpoint, _network)) = verify_signed_moon_target(node, target).await
     else {
-        return base("target-changed");
+        return Err(base("target-changed"));
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     let resolved = tokio::select! {
         biased;
-        _ = cancel.changed() => return base("cancelled"),
+        _ = cancel.changed() => return Err(base("cancelled")),
         res = tokio::time::timeout_at(deadline, moon_paths::resolve_addresses(&handle.host, binding, &endpoint)) => res,
     };
     let addresses = match resolved {
         Ok(Ok(list)) if !list.is_empty() => list,
-        _ => return base("dns-failed"),
+        _ => return Err(base("dns-failed")),
     };
     let mut last_failure = ProbeFailure::Probe {
         state: "unavailable",
     };
     for address in addresses {
         if handle.management_epoch() != epoch || bindings.borrow().id() != binding {
-            return base("retired");
+            return Err(base("retired"));
         }
         if tokio::time::Instant::now() >= deadline {
             break;
@@ -220,7 +269,7 @@ pub(super) async fn handle_probe_moon(
         if endpoint.transport() == MoonTransport::Tcp {
             let connected = tokio::select! {
                 biased;
-                _ = cancel.changed() => return base("cancelled"),
+                _ = cancel.changed() => return Err(base("cancelled")),
                 res = tokio::time::timeout_at(
                     deadline.min(tokio::time::Instant::now() + Duration::from_secs(3)),
                     connect_tcp_with_receipt(&handle.host, binding, address, record_stages),
@@ -252,24 +301,14 @@ pub(super) async fn handle_probe_moon(
             };
             let probed = tokio::select! {
                 biased;
-                _ = cancel.changed() => return base("cancelled"),
+                _ = cancel.changed() => return Err(base("cancelled")),
                 res = tokio::time::timeout_at(
                     deadline.min(tokio::time::Instant::now() + Duration::from_secs(3)),
                     streams.probe_moon_path(node, world, root, address, Some(stream)),
                 ) => res,
             };
             match probed {
-                Ok(Ok(elapsed)) => {
-                    let mut reply = base("verified");
-                    reply["elapsedMs"] = json!(elapsed);
-                    reply["terminalReceipt"] = json!({
-                        "version": 1,
-                        "binding": binding.to_string(),
-                        "phase": "probe",
-                        "reason": "verified",
-                    });
-                    return reply;
-                }
+                Ok(Ok(elapsed)) => return Ok((address, elapsed)),
                 Ok(Err(MoonDiagnosticError::Transport(err)))
                     if err.kind() == io::ErrorKind::ConnectionRefused =>
                 {
@@ -295,24 +334,14 @@ pub(super) async fn handle_probe_moon(
             };
             let probed = tokio::select! {
                 biased;
-                _ = cancel.changed() => return base("cancelled"),
+                _ = cancel.changed() => return Err(base("cancelled")),
                 res = tokio::time::timeout_at(
                     deadline.min(tokio::time::Instant::now() + Duration::from_secs(3)),
                     node.probe_moon_path(path),
                 ) => res,
             };
             match probed {
-                Ok(Ok(elapsed)) => {
-                    let mut reply = base("verified");
-                    reply["elapsedMs"] = json!(elapsed);
-                    reply["terminalReceipt"] = json!({
-                        "version": 1,
-                        "binding": binding.to_string(),
-                        "phase": "probe",
-                        "reason": "verified",
-                    });
-                    return reply;
-                }
+                Ok(Ok(elapsed)) => return Ok((address, elapsed)),
                 Err(_) => {
                     last_failure = ProbeFailure::Probe { state: "timeout" };
                 }
@@ -324,7 +353,7 @@ pub(super) async fn handle_probe_moon(
             }
         }
     }
-    last_failure.into_reply(base("unavailable"), binding)
+    Err(last_failure.into_reply(base("unavailable"), binding))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -400,10 +429,10 @@ pub(super) async fn handle_qualify_moon(
     }
 }
 
-fn encode_direction(direction: rusttier::PeerSpeedTestDirection) -> Value {
+fn encode_direction(direction: rusttier::PeerSpeedTestDirection, sender_reported: bool) -> Value {
     json!({
         "bytesReceived": direction.bytes_received,
-        "bytesSent": direction.bytes_sent,
+        "bytesSent": sender_reported.then_some(direction.bytes_sent),
         "durationMs": direction.duration.as_secs_f64() * 1000.0,
     })
 }
@@ -475,63 +504,44 @@ pub(super) async fn handle_measure_moon(
         MoonTransport::Tcp => "tcp",
         MoonTransport::Udp => "udp",
     };
-    let resolved = tokio::select! {
-        biased;
-        _ = cancel.changed() => return base("cancelled", "lifecycle", None),
-        res = tokio::time::timeout(
-            Duration::from_secs(4),
-            moon_paths::resolve_addresses(&handle.host, binding, &endpoint),
-        ) => res,
-    };
-    let addresses = match resolved {
-        Ok(Ok(list)) if !list.is_empty() => list,
-        _ => return base("dns-failed", "connect", None),
-    };
-    let mut address = addresses[0];
-    let mut tcp_stream = None;
-    if endpoint.transport() == MoonTransport::Tcp {
-        let mut last_err = None;
-        for candidate in addresses {
-            let connected = tokio::select! {
-                biased;
-                _ = cancel.changed() => return base("cancelled", "lifecycle", None),
-                res = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    connect_tcp_with_receipt(&handle.host, binding, candidate, record_stages),
-                ) => res,
-            };
-            match connected {
-                Ok(Ok(stream)) => {
-                    address = candidate;
-                    tcp_stream = Some(stream);
-                    break;
-                }
-                Ok(Err(err)) => {
-                    last_err = Some(err);
-                }
-                Err(_) => {
-                    last_err = Some(io::Error::from(io::ErrorKind::TimedOut));
-                }
-            }
+    let (address, _) = match verified_endpoint(
+        handle,
+        node,
+        streams,
+        bindings,
+        epoch,
+        binding,
+        &target,
+        record_stages,
+        cancel,
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(failure) => {
+            let mut reply = base("unavailable", "probe", None);
+            reply["state"] = failure["state"].clone();
+            reply["terminalReceipt"] = failure["terminalReceipt"].clone();
+            return reply;
         }
-        if tcp_stream.is_none() {
-            let err_kind = last_err.as_ref().map_or("unavailable", |e| {
-                if e.kind() == io::ErrorKind::TimedOut {
-                    "timeout"
-                } else {
-                    "unavailable"
-                }
-            });
-            let err_json = last_err.as_ref().map(connect_error_json);
-            return base(err_kind, "connect", err_json);
-        }
+    };
+    if bindings.borrow().id() != binding || verify_signed_moon_target(node, &target).await.is_none()
+    {
+        return base("target-changed", "lifecycle", None);
     }
-
-    let (progress_tx, mut progress_rx) = mpsc::channel(16);
-    let (confirmed_tx, confirmed_rx) = watch::channel::<Option<PeerMeasurementResult>>(None);
-    let observer = PeerMeasurementObserver {
-        progress: live_progress.then_some(progress_tx),
-        confirmed: Some(confirmed_tx),
+    let tcp_stream = if endpoint.transport() == MoonTransport::Tcp {
+        match tokio::time::timeout(
+            Duration::from_secs(3),
+            connect_tcp_with_receipt(&handle.host, binding, address, record_stages),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => Some(stream),
+            Ok(Err(err)) => return base("unavailable", "connect", Some(connect_error_json(&err))),
+            Err(_) => return base("timeout", "connect", None),
+        }
+    } else {
+        None
     };
     let speed_target = MoonSpeedTestTarget {
         world,
@@ -539,25 +549,160 @@ pub(super) async fn handle_measure_moon(
         address,
         network_id: network,
     };
-    let measure = async {
-        if let Some(stream) = tcp_stream {
-            streams
-                .measurement_moon_path_with_observer(
-                    node,
-                    speed_target,
-                    Some(stream),
-                    options,
-                    mode,
-                    observer,
-                )
-                .await
-        } else {
-            let path = rusttier::ResolvedMoonEndpoint::udp_on_socket(world, root, address, binding)
-                .ok_or(PeerSpeedTestError::Unavailable)?;
-            node.moon_measurement_with_observer(path, network, options, mode, observer)
-                .await
-        }
+    observe_measurement(
+        handle,
+        node,
+        bindings,
+        epoch,
+        token,
+        binding,
+        Some(&target),
+        transport_name,
+        mode,
+        live_progress,
+        cancel,
+        base,
+        |observer| async move {
+            if let Some(stream) = tcp_stream {
+                streams
+                    .measurement_moon_path_with_observer(
+                        node,
+                        speed_target,
+                        Some(stream),
+                        options,
+                        mode,
+                        observer,
+                    )
+                    .await
+            } else {
+                let path =
+                    rusttier::ResolvedMoonEndpoint::udp_on_socket(world, root, address, binding)
+                        .ok_or(PeerSpeedTestError::Unavailable)?;
+                node.moon_measurement_with_observer(path, network, options, mode, observer)
+                    .await
+            }
+            .map(|report| report.measurement)
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_peer(
+    handle: &Arc<HostedSessionHandle>,
+    node: &NodeHandle,
+    bindings: &watch::Receiver<Arc<Binding>>,
+    epoch: i64,
+    token: i64,
+    request: &Value,
+    cancel: &mut watch::Receiver<bool>,
+) -> Option<Value> {
+    let kind = request["kind"].as_str()?;
+    let peer = hex_id(request["peer"].as_str()?, 10).ok()?;
+    let network = hex_id(request["network"].as_str()?, 16).ok()?;
+    let binding = bindings.borrow().id();
+    let base = |state: &str, phase: &str, _: Option<Value>| {
+        json!({
+            "kind":kind, "token":token.to_string(), "epoch":epoch.to_string(),
+            "peer":format!("{peer:010x}"), "network":format!("{network:016x}"), "state":state,
+            "terminalReceipt":{"version":1,"phase":phase,"reason":state,"binding":binding.to_string()},
+        })
     };
+    if kind == "request_peer_ips" {
+        let state = match node.request_peer_network_credentials(peer, network).await {
+            Ok(true) => "requested",
+            Ok(false) => "unconfirmed",
+            Err(_) => "unavailable",
+        };
+        return Some(base(state, "credentials", None));
+    }
+    // Even after a previous capability query, recheck the authenticated
+    // responder on this network before committing measurement traffic.
+    let moon_endpoint = match node.peer_speed_test_support(peer, network).await {
+        Ok(PeerSpeedTestSupport::Confirmed { moon_endpoint }) => moon_endpoint,
+        Ok(PeerSpeedTestSupport::Unconfirmed) => {
+            return Some(base("unconfirmed", "qualification", None));
+        }
+        Err(error) => return Some(base(error_state(&error), "qualification", None)),
+    };
+    if kind == "qualify_peer_speed" {
+        let mut reply = base("confirmed", "qualification", None);
+        reply["moonEndpoint"] = json!(moon_endpoint);
+        return Some(reply);
+    }
+    let duration = u32::try_from(request["durationMs"].as_u64()?).ok()?;
+    let options = PeerSpeedTestOptions::unpaced(duration)
+        .validate_measurement()
+        .ok()?;
+    let mode = match request["mode"].as_str()? {
+        "upload" => PeerMeasurementMode::Upload,
+        "download" => PeerMeasurementMode::Download,
+        "both" => PeerMeasurementMode::Both,
+        _ => return None,
+    };
+    Some(
+        observe_measurement(
+            handle,
+            node,
+            bindings,
+            epoch,
+            token,
+            binding,
+            None,
+            "peer",
+            mode,
+            request["liveProgress"] == 1,
+            cancel,
+            base,
+            |observer| node.peer_measurement_with_observer(peer, network, options, mode, observer),
+        )
+        .await,
+    )
+}
+
+fn error_state(error: &PeerSpeedTestError) -> &'static str {
+    match error {
+        PeerSpeedTestError::Unauthorized => "unauthorized",
+        PeerSpeedTestError::Busy => "busy",
+        PeerSpeedTestError::MeasurementUnconfirmed => "measurement-unconfirmed",
+        PeerSpeedTestError::Timeout => "timeout",
+        PeerSpeedTestError::Cancelled => "cancelled",
+        PeerSpeedTestError::InvalidOptions
+        | PeerSpeedTestError::Unavailable
+        | PeerSpeedTestError::Runtime(_) => "unavailable",
+    }
+}
+
+/// Ordinary peers and fixed Moon paths share the same terminal accounting.
+/// Live upload is submitted traffic. Only the receiver confirms goodput.
+#[allow(clippy::too_many_arguments)]
+async fn observe_measurement<
+    F: Future<Output = Result<PeerMeasurementResult, PeerSpeedTestError>>,
+>(
+    handle: &Arc<HostedSessionHandle>,
+    node: &NodeHandle,
+    bindings: &watch::Receiver<Arc<Binding>>,
+    epoch: i64,
+    token: i64,
+    binding: i64,
+    target: Option<&MoonTargetKey>,
+    transport_name: &str,
+    mode: PeerMeasurementMode,
+    live_progress: bool,
+    cancel: &mut watch::Receiver<bool>,
+    base: impl Fn(&str, &str, Option<Value>) -> Value,
+    start: impl FnOnce(PeerMeasurementObserver) -> F,
+) -> Value {
+    if handle.management_epoch() != epoch || bindings.borrow().id() != binding {
+        return base("retired", "lifecycle", None);
+    }
+    let (progress_tx, mut progress_rx) = mpsc::channel(16);
+    let (confirmed_tx, confirmed_rx) = watch::channel::<Option<PeerMeasurementResult>>(None);
+    let observer = PeerMeasurementObserver {
+        progress: live_progress.then_some(progress_tx),
+        confirmed: Some(confirmed_tx),
+    };
+    let measure = start(observer);
     tokio::pin!(measure);
     let mut seq = 0u64;
     let mut last_phase_order = 0u8;
@@ -586,7 +731,7 @@ pub(super) async fn handle_measure_moon(
                 last_elapsed = elapsed_ms;
                 seq += 1;
                 let mut event = json!({
-                    "kind": "moon_speed_progress",
+                    "kind": if target.is_some() { "moon_speed_progress" } else { "peer_speed_progress" },
                     "version": 1,
                     "epoch": epoch.to_string(),
                     "binding": binding.to_string(),
@@ -618,14 +763,13 @@ pub(super) async fn handle_measure_moon(
     };
 
     match result {
-        Ok(report) => {
-            let m = report.measurement;
+        Ok(m) => {
             let mut reply = base("complete", "measurement", None);
             if let Some(upload) = m.upload {
-                reply["upload"] = encode_direction(upload);
+                reply["upload"] = encode_direction(upload, true);
             }
             if let Some(download) = m.download {
-                reply["download"] = encode_direction(download);
+                reply["download"] = encode_direction(download, transport_name != "tcp");
             }
             reply["latencyMs"] = json!(m.rtt.as_secs_f64() * 1000.0);
             if let Some(jitter) = m.jitter {
@@ -634,16 +778,7 @@ pub(super) async fn handle_measure_moon(
             reply
         }
         Err(error) => {
-            let state_name = match error {
-                PeerSpeedTestError::Unauthorized => "unauthorized",
-                PeerSpeedTestError::Busy => "busy",
-                PeerSpeedTestError::MeasurementUnconfirmed => "measurement-unconfirmed",
-                PeerSpeedTestError::Timeout => "timeout",
-                PeerSpeedTestError::Cancelled => "cancelled",
-                PeerSpeedTestError::InvalidOptions
-                | PeerSpeedTestError::Unavailable
-                | PeerSpeedTestError::Runtime(_) => "unavailable",
-            };
+            let state_name = error_state(&error);
             let mut reply = base(state_name, "measurement", None);
             if mode == PeerMeasurementMode::Both
                 && matches!(
@@ -652,11 +787,14 @@ pub(super) async fn handle_measure_moon(
                 )
                 && handle.management_epoch() == epoch
                 && bindings.borrow().id() == binding
-                && verify_signed_moon_target(node, &target).await.is_some()
+                && match target {
+                    Some(t) => verify_signed_moon_target(node, t).await.is_some(),
+                    None => true,
+                }
                 && let Some(confirmed) = confirmed_rx.borrow().as_ref()
                 && let Some(download) = confirmed.download
             {
-                let mut partial = encode_direction(download);
+                let mut partial = encode_direction(download, transport_name != "tcp");
                 partial["version"] = json!(1);
                 reply["confirmedDownload"] = partial;
             }
@@ -668,6 +806,26 @@ pub(super) async fn handle_measure_moon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_download_preserves_unknown_sender_even_for_an_empty_window() {
+        let measurement = rusttier::PeerSpeedTestDirection {
+            bytes_sent: 0,
+            bytes_received: 0,
+            duration: Duration::from_millis(2000),
+        };
+        assert!(encode_direction(measurement, false)["bytesSent"].is_null());
+        assert_eq!(encode_direction(measurement, true)["bytesSent"], 0);
+        let measured = encode_direction(
+            rusttier::PeerSpeedTestDirection {
+                bytes_received: 13,
+                ..measurement
+            },
+            false,
+        );
+        assert_eq!(measured["bytesReceived"], 13);
+        assert_eq!(measured["durationMs"], 2000.0);
+    }
 
     #[test]
     fn probe_failure_overwrites_previous_address_error_atomically() {

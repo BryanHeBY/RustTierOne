@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use super::moon_diagnostics::{
-    MoonTargetKey, handle_measure_moon, handle_probe_moon, handle_qualify_moon,
+    MoonTargetKey, handle_measure_moon, handle_peer, handle_probe_moon, handle_qualify_moon,
 };
 use super::state::HostedSessionHandle;
 use crate::moons::hex_id;
@@ -236,6 +236,15 @@ async fn execute_management(
     let epoch_str = epoch.to_string();
     let token_str = token.to_string();
     match kind {
+        "capabilities" => Some(json!({
+            "kind":"capabilities", "epoch":epoch_str, "token":token_str, "state":"supported", "version":1,
+            "observePeers":true, "requestPeerIps":true, "qualifyPeerSpeed":true, "measurePeerSpeed":true,
+            "manageMoons":true, "probeMoon":true, "qualifyMoonSpeed":true, "measureMoonSpeed":true,
+            "cancel":true, "liveProgress":true, "terminalReceipts":true,
+        })),
+        "request_peer_ips" | "qualify_peer_speed" | "measure_peer_speed" => {
+            handle_peer(handle, node, bindings, epoch, token, request, &mut cancel).await
+        }
         "peers" => {
             let peers = node.peers().await.ok()?;
             let ids: Vec<_> = peers.iter().map(|p| p.id).collect();

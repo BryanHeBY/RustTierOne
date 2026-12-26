@@ -81,6 +81,12 @@ data class HostedMoonTarget(
         .put("root", root).put("endpoint", endpoint).put("network", network)
 }
 
+internal fun validPeerTarget(peer: String, network: String): Boolean {
+    fun hexId(value: String, width: Int) = value.length == width &&
+        value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' } && value.any { it != '0' }
+    return hexId(peer, 10) && hexId(network, 16)
+}
+
 enum class HostedMoonMeasurementMode(internal val wire: String) {
     Upload("upload"), Download("download"), Both("both"),
 }
@@ -369,6 +375,44 @@ class RustTierHostedSession private constructor(
         }
         return if (epoch > 0 && !closed.get()) HostedManagement.Ready(epoch, identity)
         else HostedManagement.Unavailable
+    }
+
+    /**
+     * Versioned operations supported by this runtime. A token only confirms
+     * admission. Match publishManagement replies by session, epoch and token.
+     */
+    @WorkerThread
+    fun capabilities(scope: HostedManagement.Ready): Long? =
+        requestManagement(scope, JSONObject().put("kind", "capabilities"))
+
+    /** Requests signed credentials. Read a later observation to obtain confirmed addresses. */
+    @WorkerThread
+    fun requestPeerIps(scope: HostedManagement.Ready, peer: String, network: String): Long? =
+        peerCommand(scope, "request_peer_ips", peer, network)
+
+    @WorkerThread
+    fun qualifyPeerSpeed(scope: HostedManagement.Ready, peer: String, network: String): Long? =
+        peerCommand(scope, "qualify_peer_speed", peer, network)
+
+    /** Measure the active overlay path. A fixed Moon path uses [measureMoonSpeed]. */
+    @WorkerThread
+    fun measurePeerSpeed(
+        scope: HostedManagement.Ready, peer: String, network: String, durationMs: Int,
+        mode: HostedMoonMeasurementMode = HostedMoonMeasurementMode.Both, liveProgress: Boolean = false,
+    ): Long? {
+        if (durationMs !in 250..10_000) return null
+        return peerCommand(scope, "measure_peer_speed", peer, network) {
+            put("durationMs", durationMs).put("mode", mode.wire).put("liveProgress", if (liveProgress) 1 else 0)
+        }
+    }
+
+    private fun peerCommand(
+        scope: HostedManagement.Ready, kind: String, peer: String, network: String,
+        configure: JSONObject.() -> Unit = {},
+    ): Long? {
+        if (!validPeerTarget(peer, network)) return null
+        return requestManagement(scope, JSONObject().put("kind", kind)
+            .put("peer", peer).put("network", network).apply(configure))
     }
 
     /** One observation. Repeat while the Peers view is active to refresh its snapshot. */
