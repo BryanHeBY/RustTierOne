@@ -279,10 +279,19 @@ jobs:
           name: linux-interop-summary-${{ matrix.suite }}
           path: target/client-suite/run-*/summary.tsv
           if-no-files-found: error
-      - name: Test dual-stack Moon endpoints and peer names in isolated namespaces
+      - name: Verify identity migration with Vault fixtures and an isolated OpenBao server
         if: matrix.suite == 'protocols'
         run: |
           python3 tests/vault-identity.py
+          archive="$RUNNER_TEMP/openbao.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/openbao/openbao/releases/download/v2.7.4/openbao_2.7.4_linux_amd64.tar.gz -o "$archive"
+          printf '%s  %s\n' 07da74902ea02b35acf06dd5e446e02fd8dd982f82ca06a0ae6c4e27a38d0cd4 "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" bao
+          python3 tests/vault-identity.py --openbao "$RUNNER_TEMP/bao"
+      - name: Test dual-stack Moon endpoints and peer names in isolated namespaces
+        if: matrix.suite == 'protocols'
+        run: |
           python3 tests/linux-interop.py --moon-endpoints --rusttier-idtool target/debug/rusttier-idtool
       - name: Test signed Moon updates and exported templates with stock ZeroTier
         if: matrix.suite == 'protocols'
@@ -837,6 +846,28 @@ jobs:
           if ! apps/android/gradlew "${gradle_args[@]}" -PrusttierCentralMirror=true; then
             apps/android/gradlew "${gradle_args[@]}" --info
           fi
+          # Gradle can exit successfully when a test task has no sources.
+          python3 - "${gradle_args[@]}" <<'PY'
+          from pathlib import Path
+          import sys
+          from xml.etree import ElementTree as ET
+
+          total = 0
+          for arg in sys.argv[1:]:
+              if not arg.startswith(':') or ':test' not in arg:
+                  continue
+              _, module, task = arg.split(':')
+              directory = Path('apps/android') / module / 'build/test-results' / task
+              suites = [ET.parse(file).getroot() for file in directory.glob('TEST-*.xml')]
+              count = sum(int(s.attrib['tests']) for s in suites)
+              if not count or any(int(s.attrib[k]) for s in suites for k in ('skipped', 'failures', 'errors')):
+                  sys.exit(f'{arg} has missing, skipped or failed JVM tests')
+              total += count
+              print(f'{arg} passed {count} tests')
+          if not total:
+              sys.exit('No Android JVM tests scheduled')
+          print(f'{total} Android JVM tests passed')
+          PY
           std_apk=apps/android/app/build/outputs/apk/standard/debug/app-standard-debug.apk
           ksu_apk=apps/android/app/build/outputs/apk/ksu/debug/app-ksu-debug.apk
           bash tests/android-apks.sh "$APP_ABI" "$std_apk" "$ksu_apk"

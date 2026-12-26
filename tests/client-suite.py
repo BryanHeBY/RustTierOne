@@ -21,12 +21,45 @@ def loopback(*command):
     return ["unshare", "-Urn", "sh", "-c", 'ip link set lo up && exec "$@"', "rusttier-test", *command]
 
 
+def isolated_rust_checks(logs, controller):
+    # Capture the launcher's namespaces before unshare. Each fixture checks
+    # that it has a fresh loopback-only network and its own user namespace.
+    outer = [f"RTO_OUTER_{kind.upper()}NS={os.readlink('/proc/self/ns/' + kind)}" for kind in ("net", "user")]
+    veth = "real_linux_private_veth"
+    moon = "temporary_measurement_real_signed_moon_opening_cut"
+    yield "rust-privileged", loopback(
+        "env", *outer, "cargo", "test", "--workspace", "--all-features", "--locked", "--",
+        "--ignored", "--test-threads=1", "--skip", veth, "--skip", moon,
+        "--skip", "system_resolver_applies_and_removes_tap_configuration",
+        # The namespace maps only the invoking UID. CI runs the ownership test as real root.
+        "--skip", "imported_state_is_accessible_to_the_target_service_account",
+    )
+    # A renamed test would otherwise produce a successful zero-test result.
+    check_one = """ "$@" | awk '{print} /test result: ok[.] 1 passed;/ {passed++} END {exit passed != 1}' """
+    yield "rust-veth", loopback(
+        "env", *outer, "bash", "-eo", "pipefail", "-c", check_one,
+        "rusttier-veth", "cargo", "test", "--locked", "-p", "rusttier-daemon",
+        "--lib", veth, "--", "--ignored",
+    )
+    yield "signed-moon-opening", loopback(
+        "env", *outer, f"RTO_FIXTURE_ROOT={logs}", f"RUSTTIER_SPEED_SEQUENCE_FILE={logs / 'moon.trace'}",
+        f"RTO_FIXTURE_IDTOOL={TARGET / 'debug/rusttier-idtool'}", f"RTO_FIXTURE_CONTROLLER={controller}",
+        "bash", "-eo", "pipefail", "-c", """
+for suffix in 1 2 3; do ip addr add "198.18.40.$suffix/32" dev lo; done
+test -z "$(ip route show default)"
+test -z "$(ip -6 route show default)"
+""" + check_one, "rusttier-moon", "cargo", "test", "--locked", "-p", "rusttier",
+        "--all-features", "--lib", moon, "--", "--ignored",
+    )
+
+
 def interop_cases(upstream, relay, user, controller):
     base = [*PYTHON, "tests/linux-interop.py", "--upstream", upstream]
     idtool = TARGET / "debug/rusttier-idtool"
     tun = ("--ip-port", TARGET / "debug/examples/tun-client")
 
     yield "relay-resume", [*base, "--tcp-relay", relay, "--relay-resume"]
+    yield "relay", [*base, "--tcp-relay", relay]
     for option in ("bonding-quality", "bonding-loss", "multicore", "nat-rendezvous",
                    "secondary-recovery", "daemon-lifecycle", "bonding", "bonding-custom", "bonding-reload",
                    "bonding-ip-preference"):
@@ -159,12 +192,7 @@ def main():
         ("rust-tests", ["cargo", "test", "--workspace", "--all-features", "--locked"]),
         ("rustdoc", ["env", "RUSTDOCFLAGS=-D warnings", "cargo", "doc", "--workspace",
                      "--all-features", "--no-deps", "--locked"]),
-        ("rust-privileged", loopback(
-            "cargo", "test", "--workspace", "--all-features", "--locked", "--",
-            "--ignored", "--skip", "system_resolver_applies_and_removes_tap_configuration",
-            # The namespace maps only the invoking UID. CI runs the ownership test as real root.
-            "--skip", "imported_state_is_accessible_to_the_target_service_account", "--test-threads=1",
-        )),
+        *isolated_rust_checks(logs, controller),
         ("clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--all-features", "--locked", "--", "-D", "warnings"]),
         ("upstream-selftest", loopback("sh", "tests/upstream-selftest.sh", args.source_archive.resolve())),
         ("idtool", [*PYTHON, "tests/idtool-interop.py", "--upstream", args.upstream.resolve()]),
