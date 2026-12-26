@@ -36,4 +36,5 @@
     <string name="rusttier_sdkui_route_conflict_duplicate_physical">duplicates a physical interface address</string>
     <string name="rusttier_sdkui_route_conflict_in_host_transport">overlaps the host transport address range</string>
     <string name="rusttier_sdkui_route_conflict_host_on_lan">host transport address overlaps the physical LAN</string>
+    <string name="rusttier_sdkui_pf_issue_target_disallowed">The host does not permit this forwarding destination.</string>
 </resources>

@@ -39,6 +39,7 @@ interface HostedUiStrings {
                 "configuration_changed" -> "Rules changed while applying. Review and reapply."
                 "configuration_unreadable" -> "Could not read saved port-forwarding rules."
                 "invalid_rules" -> "Check that enabled rules are valid and within limits."
+                "target_disallowed" -> "The host does not permit this forwarding destination."
                 "enter_target_address" -> "Every forwarding rule requires a target IP address."
                 "mapping_targets_own_entry" -> "A forwarding rule cannot target its own entrance port."
                 "select_signed_address" -> "Select which signed IPv4 entrance address to listen on."
@@ -111,6 +112,7 @@ interface HostedUiStrings {
                         "configuration_changed" -> R.string.rusttier_sdkui_pf_issue_configuration_changed
                         "configuration_unreadable" -> R.string.rusttier_sdkui_pf_issue_configuration_unreadable
                         "invalid_rules" -> R.string.rusttier_sdkui_pf_issue_invalid_rules
+                        "target_disallowed" -> R.string.rusttier_sdkui_pf_issue_target_disallowed
                         "enter_target_address" -> R.string.rusttier_sdkui_pf_issue_enter_target_address
                         "mapping_targets_own_entry" -> R.string.rusttier_sdkui_pf_issue_mapping_targets_own_entry
                         "select_signed_address" -> R.string.rusttier_sdkui_pf_issue_select_signed_address

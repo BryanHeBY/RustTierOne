@@ -15,6 +15,32 @@ class SdkHostedPortDraftsTest {
     val tempFolder = TemporaryFolder()
 
     @Test
+    fun hostRestrictionIsAppliedToExistingRulesBothProtocolsAndLiveTargetChanges() {
+        val dir = tempFolder.newFolder("target-policy")
+        val rule = checkNotNull(PortMappingDraft.validate(MappedTransport.BOTH, "9000", "8000", "10.2.3.4"))
+        val unrestricted = RustTierPortDraftStore.inStorage(dir)
+        val saved = unrestricted.save(unrestricted.load(), listOf(rule)) as PortDraftSaveResult.Saved
+        var address: String? = "10.2.3.4"
+        var allowUdp = false
+        val policy = HostedPortTargetPolicy.tunOnly({
+            address?.let { HostedPrefix.numericAddress(it) as java.net.Inet4Address }
+        }) { transport, port -> port == 8000 && (allowUdp || transport == MappedTransport.TCP) }
+        val restricted = RustTierPortDraftStore.inStorage(dir, policy)
+        val expanded = rule.expandTransports()
+        assertFalse(restricted.permits(expanded))
+        assertEquals(PortDraftSaveResult.Invalid, restricted.save(saved.snapshot, listOf(rule)))
+        assertEquals(saved.snapshot, restricted.load())
+        allowUdp = true
+        assertTrue(restricted.permits(expanded))
+        assertFalse(restricted.permits(listOf(rule.copy(targetAddress = "127.0.0.1"))))
+        assertFalse(restricted.permits(listOf(rule.copy(targetAddress = "192.168.1.1"))))
+        address = "10.2.3.5"
+        assertFalse(restricted.permits(expanded))
+        address = null
+        assertFalse(restricted.permits(expanded))
+    }
+
+    @Test
     fun v1DraftStoreRoundTripsBothEnabledAndLabelAndRejectsOverlapsAndControlChars() {
         val dir = tempFolder.newFolder("drafts")
         val store = RustTierPortDraftStore.inStorage(dir)

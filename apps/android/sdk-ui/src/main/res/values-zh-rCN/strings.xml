@@ -36,4 +36,5 @@
     <string name="rusttier_sdkui_route_conflict_duplicate_physical">与物理网卡地址重复</string>
     <string name="rusttier_sdkui_route_conflict_in_host_transport">与宿主传输地址段重叠</string>
     <string name="rusttier_sdkui_route_conflict_host_on_lan">宿主传输地址与物理局域网重叠</string>
+    <string name="rusttier_sdkui_pf_issue_target_disallowed">宿主不允许转发至此目标。</string>
 </resources>

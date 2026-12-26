@@ -18,6 +18,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** One manual mapping set tied to the current hosted installation. */
 class HostedPortForwardingControl(
@@ -191,6 +192,7 @@ class HostedPortForwardingControl(
         if (activeDrafts.isEmpty() || activeDrafts.size > PortMappingDraft.MAX_RULES ||
             activeDrafts.sumOf { it.entry.last - it.entry.first + 1 } > PortMappingDraft.MAX_TOTAL_PORTS
         ) return "invalid_rules"
+        if (!store.permits(activeDrafts)) return "target_disallowed"
         if (activeDrafts.any { it.targetAddress == null }) return "enter_target_address"
         if (activeDrafts.any { draft ->
                 draft.targetAddress == entrance.hostAddress && activeDrafts.any { other ->
@@ -206,7 +208,7 @@ class HostedPortForwardingControl(
         if (revision.get() != operation || !attempt.compareAndSet(previous, next)) return "superseded"
         // Check the same scoped intent at preparation, actor entry and the final relay write.
         fun valid() = revision.get() == operation && attempt.get() === next && next.lifecycle.enabled &&
-            current() === transport && next.preference.get()?.current() != false
+            current() === transport && next.preference.get()?.current() != false && store.permits(activeDrafts)
         fun fail(issue: String): String {
             next.lifecycle.preparationFailed(issue)
             return issue
@@ -256,7 +258,7 @@ class HostedPortForwardingControl(
             next.lifecycle.stop("configuration_or_owner_changed")
             lane.retire()
         }
-        worker.launch { observe(next, lane) }
+        worker.launch { observe(next, lane, activeDrafts) }
         return null
     }
 
@@ -265,18 +267,34 @@ class HostedPortForwardingControl(
         attempt.get()?.let { retire(it, null) }
     }
 
+    /** A timeout leaves withdrawal pending. Call again to wait on the same
+     * attempt. Only a matching native cleanup and reservation settlement count. */
+    suspend fun awaitRetirement(timeoutMs: Long): Boolean {
+        val retiring = attempt.get() ?: return true
+        if (retiring.lifecycle.settled) return true
+        if (retiring.lifecycle.enabled || timeoutMs <= 0) return false
+        return withTimeoutOrNull(timeoutMs) {
+            while (!retiring.lifecycle.settled) delay(25)
+            true
+        } ?: false
+    }
+
     private fun retire(value: Attempt, issue: String?) {
         if (value.lifecycle.stop(issue)) value.lane.get()?.retire()
     }
 
-    private suspend fun observe(value: Attempt, lane: HostedPortSdkLane) {
+    private suspend fun observe(value: Attempt, lane: HostedPortSdkLane, rules: List<PortMappingDraft>) {
         val sdk = value.installation
         while (attempt.get() === value) {
+            if (!store.permits(rules)) retire(value, "target_disallowed")
             if (value.lifecycle.enabled && (current() !== value.transport ||
                     value.preference.get()?.stillDesired() == false ||
                     runCatching { store.load().generation }.getOrNull() != sdk.configurationGeneration
                 )) retire(value, "configuration_or_owner_changed")
-            val receipt = runCatching(lane::readReceipt).getOrNull()
+            val receipt = runCatching(lane::readReceipt).getOrElse {
+                retire(value, "binding_unconfirmed")
+                null
+            }
             val request = receipt?.request
             if (receipt != null && request != null && request.installationGeneration == sdk.installationGeneration &&
                 request.configurationGeneration == sdk.configurationGeneration && request.authorizationGeneration == sdk.authorizationGeneration
@@ -299,11 +317,14 @@ class HostedPortForwardingControl(
 
     fun readback(installation: Long, configuration: Long): HostedPortControlReadback {
         val reading = attempt.get()?.takeIf {
-            it.transport === current() && it.installation.installationGeneration == installation &&
+            it.installation.installationGeneration == installation &&
                 it.installation.configurationGeneration == configuration
         } ?: return HostedPortControlReadback()
         val observed = reading.lifecycle.observation()
-        if (attempt.get() !== reading || current() !== reading.transport) return HostedPortControlReadback()
+        if (attempt.get() !== reading) return HostedPortControlReadback()
+        if (current() !== reading.transport && !reading.lifecycle.settled) {
+            return observed.copy(state = HostedPortControlState.WithdrawalPending, issue = "stale_owner")
+        }
         // Off can close a preference permit before the actor acknowledges cleanup.
         if (reading.preference.get()?.current() == false &&
             observed.state != HostedPortControlState.Disabled && observed.state != HostedPortControlState.Withdrawn
