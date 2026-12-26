@@ -122,6 +122,7 @@ async fn guarded_frames_expire_even_if_authorization_is_restored_before_delivery
     let (_, events) = broadcast::channel(1);
     let (commands, _requests) = mpsc::channel(1);
     let node = NodeHandle {
+        peer_ip_cursor: Arc::default(),
         queues: ports.queues.clone(),
         tx_gate: Arc::new(crate::runtime::worker::TxGate::default()),
         id: NodeId(0x123456789a),
@@ -233,6 +234,7 @@ async fn ip_port_rechecks_packets_in_runtime_and_host_queues() {
         }
     });
     let node = NodeHandle {
+        peer_ip_cursor: Arc::default(),
         queues: ports.queues.clone(),
         tx_gate: Arc::new(crate::runtime::worker::TxGate::default()),
         id: NodeId(0x123456789a),
@@ -382,6 +384,7 @@ async fn retiring_a_port_interrupts_backpressure_without_draining_the_wire_queue
     let (_, events) = broadcast::channel(1);
     let (commands, _requests) = mpsc::channel(COMMAND_CAPACITY);
     let node = NodeHandle {
+        peer_ip_cursor: Arc::default(),
         queues: ports.queues.clone(),
         tx_gate: Arc::new(crate::runtime::worker::TxGate::default()),
         id: NodeId(1),
@@ -421,6 +424,7 @@ async fn packet_queue_reports_saturation_revocation_and_closure_without_waiting(
     let (_, events) = broadcast::channel(1);
     let (commands, _requests) = mpsc::channel(COMMAND_CAPACITY);
     let node = NodeHandle {
+        peer_ip_cursor: Arc::default(),
         queues: ports.queues.clone(),
         tx_gate: Arc::new(crate::runtime::worker::TxGate::default()),
         id: crate::NodeId(1),
@@ -517,6 +521,7 @@ async fn host_owned_ip_port_only_answers_and_subscribes_for_installed_addresses(
         }
     });
     let node = NodeHandle {
+        peer_ip_cursor: Arc::default(),
         queues: ports.queues.clone(),
         tx_gate: Arc::new(crate::runtime::worker::TxGate::default()),
         id: NodeId(0x123456789a),

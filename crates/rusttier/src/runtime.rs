@@ -201,6 +201,7 @@ impl NodeRuntime {
         Ok(Self {
             handle: NodeHandle {
                 id: ready.id,
+                peer_ip_cursor: Arc::default(),
                 queues: ready.queues,
                 tx_gate: ready.tx_gate,
                 memberships: ready.memberships,
@@ -239,6 +240,7 @@ impl NodeRuntime {
 /// A cloneable command and event interface for a running node.
 #[derive(Clone)]
 pub struct NodeHandle {
+    peer_ip_cursor: Arc<AtomicU64>,
     queues: Arc<RuntimeQueueStats>,
     tx_gate: Arc<worker::TxGate>,
     id: NodeId,
@@ -290,6 +292,29 @@ impl RuntimeQueueStats {
     pub fn transmit_errors(&self) -> u64 {
         self.transmit_errors.load(Ordering::Relaxed)
     }
+}
+
+/// Reserve a bounded round-robin batch across both peers and network IDs.
+/// An unanswered request must not block another member or another shared network.
+fn missing_peer_ip_batch(
+    cursor: &AtomicU64,
+    networks: &BTreeMap<u64, Vec<u64>>,
+    addresses: &BTreeMap<u64, Vec<crate::PeerNetworkIp>>,
+) -> Vec<(u64, u64)> {
+    const BATCH: usize = 8;
+    let missing = networks.iter().flat_map(|(&peer, networks)| {
+        let known = addresses.get(&peer);
+        networks.iter().filter_map(move |&network| {
+            let present = known.is_some_and(|ips| ips.iter().any(|ip| ip.network_id == network));
+            (!present).then_some((peer, network))
+        })
+    });
+    let count = missing.clone().count();
+    if count <= BATCH {
+        return missing.collect();
+    }
+    let offset = cursor.fetch_add(BATCH as u64, Ordering::Relaxed) as usize % count;
+    missing.cycle().skip(offset).take(BATCH).collect()
 }
 
 impl NodeHandle {
@@ -457,6 +482,22 @@ impl NodeHandle {
     ) -> Result<BTreeMap<u64, Vec<crate::PeerNetworkIp>>, RuntimeError> {
         self.request(|reply| Command::PeerNetworkIps(peers, reply))
             .await
+    }
+
+    /// Best-effort refresh of up to eight missing peer addresses per call.
+    ///
+    /// Supply shared, already verified network IDs and the address snapshot for
+    /// those peers. Cloned handles share a cursor. Requests only ask the peer
+    /// for signed credentials. Check a later [`Self::peer_network_ips`] snapshot
+    /// to see newly learned addresses.
+    pub async fn request_missing_peer_network_ips(
+        &self,
+        networks: &BTreeMap<u64, Vec<u64>>,
+        addresses: &BTreeMap<u64, Vec<crate::PeerNetworkIp>>,
+    ) {
+        for (peer, network) in missing_peer_ip_batch(&self.peer_ip_cursor, networks, addresses) {
+            let _ = self.request_peer_network_credentials(peer, network).await;
+        }
     }
 
     /// Request signed credentials for a known peer on one active local network.

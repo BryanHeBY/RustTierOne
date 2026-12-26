@@ -386,3 +386,31 @@ async fn signed_moon_metadata_failure_remains_readable_and_retryable() {
         runtime.shutdown().await.unwrap();
     }
 }
+
+#[test]
+fn missing_ip_requests_rotate_past_unresponsive_peers_and_networks() {
+    let cursor = AtomicU64::new(0);
+    let mut networks = (1..=9)
+        .map(|peer| (peer, vec![10]))
+        .collect::<BTreeMap<_, _>>();
+    networks.insert(9, vec![10, 11, 12]);
+    let addresses = BTreeMap::from([(
+        9,
+        vec![crate::PeerNetworkIp {
+            network_id: 11,
+            address: "192.0.2.9".parse().unwrap(),
+        }],
+    )]);
+    let first = missing_peer_ip_batch(&cursor, &networks, &addresses);
+    assert_eq!(first.len(), 8);
+    let second = missing_peer_ip_batch(&cursor, &networks, &addresses);
+    assert_eq!(second.len(), 8);
+    assert_eq!(&second[..2], &[(9, 10), (9, 12)]);
+    assert!(!second.contains(&(9, 11)));
+    networks.retain(|&peer, _| peer == 9);
+    assert_eq!(
+        missing_peer_ip_batch(&cursor, &networks, &addresses),
+        [(9, 10), (9, 12)]
+    );
+    assert!(missing_peer_ip_batch(&cursor, &BTreeMap::new(), &addresses).is_empty());
+}

@@ -145,19 +145,10 @@ async fn peer_views(
     };
     #[cfg(all(feature = "peer-network-ips", feature = "peer-speed-test"))]
     if query.ips {
-        let missing = speed_networks.iter().filter_map(|(&peer, networks)| {
-            let known = addresses.get(&peer);
-            let network = networks.iter().find(|&&network| {
-                !known.is_some_and(|ips| ips.iter().any(|entry| entry.network_id == network))
-            })?;
-            Some((peer, *network))
-        });
-        for (peer, network) in missing.take(8) {
-            let _ = control
-                .node
-                .request_peer_network_credentials(peer, network)
-                .await;
-        }
+        control
+            .node
+            .request_missing_peer_network_ips(&speed_networks, &addresses)
+            .await;
     }
 
     Ok(peers
