@@ -37,3 +37,16 @@ Gradle 在 `apps/android/app/build/outputs/apk/` 目录下生成两个调试包�
 [`RustTierHostedSession` Kotlin 入口](../apps/android/sdk/src/main/java/org/rusttier/android/RustTierHostedSession.kt)使用 Android 路由校验接口，需要 API 33 及以上。其 JNI 库通过 `sh apps/android/build-native.sh --hosted arm64-v8a` 单独构建。标准版和 [C SDK](embedding.md#c-sdk) 的最低版本仍为 API 24。
 
 Kotlin 负责授权、系统 VPN 生命周期、通知和底层网络选择。它将 TUN 文件描述符交给 Rust，并在物理套接字开始传输前调用 `VpnService.protect`。Rust 使用 SDK 的 `IpPort` 收发组网流量。MeowZ 等嵌入方可以用同一个 SDK 接口接入自己持有的 TUN。
+
+### 宿主接入检查
+
+- 先调用 `management()`，再用 `capabilities(scope)` 查询当前会话的能力。按会话、epoch 和返回的 token 匹配 `publishManagement` 回调。token 只代表请求已受理，执行结果以终态回执为准。丢弃已退出会话的观察结果。
+- 分别判断对端枚举、IP 查询、普通对端测速、Moon 探测和指定端点测速能力。调用 `requestPeerIps` 后，从新快照读取已验证地址。指定 Moon 端点时，资格确认与测量必须使用同一签名目标和物理网络绑定。最终报告使用接收端确认的计数，缺失值保留为未知。
+- 只开放指定 TUN 服务的宿主应在每个进程调用 `RustTierPortDraftStore.inStorage` 时传入 `HostedPortTargetPolicy.tunOnly`。从非阻塞快照提供当前已安装的 IPv4 地址与协议、端口允许名单。无法确认安装状态时返回空地址。默认的 `General` 策略保留通用目标选择。
+- 调用 `HostedPortForwardingControl.stop()` 后，用 `awaitRetirement(timeoutMs)` 确认资源退出。返回 false 表示尚未确认，可再次等待，确认后再替换监听。Android VPN、读包器、套接字保护及物理网络绑定仍由宿主管理。
+
+### 分应用策略存储
+
+标准版将 `per_app_routing.json` 保存在 `noBackupFilesDir`。沿用原有无版本号的 UTF-8 对象格式，必填字段为 `mode` 和 `packages`，数组最多包含 4096 个合法包名。`all` 使用空数组，`allow` 和 `exclude` 要求非空数组。可选布尔字段 `includeRoot` 和 `allUsers` 分别默认为 false 和 true。
+
+只有确认文件不存在时才使用首次安装默认值。建立新 VPN 前先处理 `AtomicPerAppStore.read()` 返回的 `Corrupt` 或 `Unavailable`，保留原文件供恢复，重置损坏策略前须由用户明确确认。宿主自行迁移其历史配置。导入名单应先校验再转换，只有用户主动清空时才提交空选择。

@@ -47,3 +47,16 @@ Gradle writes both APKs under `apps/android/app/build/outputs/apk/`.
 The [`RustTierHostedSession` Kotlin entry point](../apps/android/sdk/src/main/java/org/rusttier/android/RustTierHostedSession.kt) requires API 33 or later for Android route verification. Build its JNI library separately with `sh apps/android/build-native.sh --hosted arm64-v8a`. The standard app and the [C SDK](embedding.md#c-sdk) retain their API 24 baseline.
 
 Kotlin owns user consent, system routes, notifications, and selection of the physical Android network. It transfers the established TUN descriptor to `rusttier-android` and supplies `VpnService.protect` before a transport socket can carry traffic. Rust forwards IP packets through the SDK's `IpPort`, with the port's authorization checks applied to received packets. An embedded host such as MeowZ can use that same SDK interface with its own TUN and physical transport.
+
+### Host integration checks
+
+- Query `management()` and then `capabilities(scope)` for the current session. Match each `publishManagement` callback to the session, epoch and returned token. A token confirms admission. Check the terminal receipt for the outcome. Discard observations from retired sessions.
+- Treat peer enumeration, IP lookup, peer measurement, Moon probing and fixed-endpoint measurement as separate capabilities. After `requestPeerIps`, read a fresh observation for verified addresses. For a fixed Moon endpoint, keep qualification and measurement on the same signed target and physical binding. Use receiver-confirmed totals for the final report. Leave unavailable counters unknown.
+- For a host that only exposes selected TUN services, pass `HostedPortTargetPolicy.tunOnly` to `RustTierPortDraftStore.inStorage` in every process. Supply the currently installed IPv4 address and a protocol/port allowlist from a nonblocking snapshot. Return no address while the installation is uncertain. The default `General` policy retains the general-purpose target choices.
+- After `HostedPortForwardingControl.stop()`, call `awaitRetirement(timeoutMs)`. A false result means cleanup is unconfirmed. Wait again before replacing the listener. The host still owns the Android VPN, its reader, socket protection and physical network binding.
+
+### Per-app policy storage
+
+The standard app stores `per_app_routing.json` in `noBackupFilesDir`. The existing unversioned UTF-8 object requires `mode` and a `packages` array of up to 4096 valid package names. Use an empty array for `all` and a nonempty array for `allow` or `exclude`. The optional booleans `includeRoot` and `allUsers` default to false and true respectively.
+
+Only a confirmed missing file gets first-run defaults. Handle `AtomicPerAppStore.read()` results `Corrupt` and `Unavailable` before establishing a new VPN. Retain the file for recovery and require explicit confirmation before resetting a corrupt policy. Hosts own the migration of their old settings. Validate imports before converting a selection, and reserve an empty selection for an intentional clear.
