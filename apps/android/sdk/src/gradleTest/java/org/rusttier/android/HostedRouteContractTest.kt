@@ -13,6 +13,29 @@ class HostedRouteContractTest {
     private fun prefix(value: String): HostedPrefix = checkNotNull(HostedPrefix.parse(value))
 
     @Test
+    fun signedAndInstalledHostChecksRespectPrefixAndPrivateScope() {
+        fun checkHost(ip: String, width: Int, expected: Boolean) {
+            val address = HostedPrefix.numericAddress(ip) as Inet4Address
+            val signed = HostedSignedNetwork(1u, 1u, listOf("$ip/$width"), emptyList())
+            assertEquals(expected, address.isServiceHost(width, privateOnly = true))
+            assertEquals(expected, signed.hasServiceHost(address, privateOnly = true))
+            assertEquals(expected, signed.hasServiceHost(address, privateOnly = false))
+            assertFalse(signed.copy(assigned = emptyList()).hasServiceHost(address, privateOnly = false))
+        }
+        checkHost("10.244.4.0", 16, true)
+        checkHost("10.244.4.255", 16, true)
+        checkHost("10.244.4.127", 25, false)
+        checkHost("10.244.4.128", 25, false)
+        checkHost("10.244.4.0", 31, true)
+        checkHost("10.244.4.255", 32, true)
+        checkHost("10.244.4.1", 0, false)
+        checkHost("10.244.4.1", 33, false)
+        val carrier = HostedPrefix.numericAddress("100.64.0.1") as Inet4Address
+        assertFalse(carrier.isServiceHost(10, privateOnly = true))
+        assertTrue(carrier.isServiceHost(10, privateOnly = false))
+    }
+
+    @Test
     fun prefixCidrNumericAddressOverlapsAndExcluding() {
         val v4 = prefix("10.244.4.10/16")
         assertEquals("10.244.4.10/16", v4.cidr())

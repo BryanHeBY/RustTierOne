@@ -171,6 +171,21 @@ data class HostedSignedNetwork(
     val managed: List<HostedManagedRoute>,
 )
 
+/** Validate the actual signed or installed prefix, including point-to-point links. */
+internal fun Inet4Address.isServiceHost(width: Int, privateOnly: Boolean): Boolean {
+    if (width !in 1..32 || (privateOnly && !isSiteLocalAddress)) return false
+    val mask = (1L shl (32 - width)) - 1
+    val host = java.nio.ByteBuffer.wrap(address).int.toLong() and mask
+    return width >= 31 || (host != 0L && host != mask)
+}
+
+internal fun HostedSignedNetwork.hasServiceHost(address: Inet4Address, privateOnly: Boolean): Boolean {
+    val assignedAddress = assigned.singleOrNull { it.substringBefore('/') == address.hostAddress }
+        ?: return false
+    val width = assignedAddress.substringAfter('/', "").toIntOrNull() ?: return false
+    return address.isServiceHost(width, privateOnly)
+}
+
 data class HostedUnsupportedProfile(
     val network: String,
     val global: Boolean,
@@ -555,14 +570,11 @@ class RustTierHostedSession private constructor(
         local: Inet4Address, prefixLength: Int, installedTun: () -> HostedServiceTun?,
     ): HostedServicePortEvidence<ParcelFileDescriptor>? {
         HostedFinalWrite.requireOutside()
-        if (!owns(offer) || network == 0uL || offer.signedNetworks.none { it.network == network }) return null
-        fun usableServiceIp(address: Inet4Address): Boolean {
-            val raw = address.address.map { it.toInt() and 255 }
-            val private = raw[0] == 10 || (raw[0] == 172 && raw[1] in 16..31) ||
-                (raw[0] == 192 && raw[1] == 168)
-            return private && raw[3] !in setOf(0, 255)
-        }
-        if (!usableServiceIp(entrance) || !usableServiceIp(local)) return null
+        if (!owns(offer) || network == 0uL) return null
+        val signed = offer.signedNetworks.singleOrNull { it.network == network } ?: return null
+        if (!signed.hasServiceHost(entrance, privateOnly = true) ||
+            !local.isServiceHost(prefixLength, privateOnly = true)
+        ) return null
         val initial = installedTun()?.takeIf { it.generation > 0 && it.fd >= 0 && it.key == offer.key }
             ?: return null
         val prefix = HostedPrefix.fromAddress(local.address, prefixLength) ?: return null
@@ -625,15 +637,10 @@ class RustTierHostedSession private constructor(
         val signed = current.signedNetworks.singleOrNull()?.takeIf {
             it.network == installation.signedNetwork.toULong() && it.revision.toLong() == installation.authorizationGeneration
         } ?: return HostedServiceScope.Unverified
-        val entrance = installation.entrance.hostAddress
-        val signedPrefix = signed.assigned.singleOrNull { it.substringBefore('/') == entrance }
-            ?: return HostedServiceScope.Unverified
-        val width = signedPrefix.substringAfter('/', "").toIntOrNull()?.takeIf { it in 1..32 }
-            ?: return HostedServiceScope.Unverified
+        if (!signed.hasServiceHost(installation.entrance, privateOnly = false) ||
+            !installation.local.isServiceHost(installation.prefixLength, privateOnly = false)
+        ) return HostedServiceScope.Unverified
         val entranceWord = java.nio.ByteBuffer.wrap(installation.entrance.address).int
-        val hostMask = (1L shl (32 - width)) - 1
-        if (width < 31 && (entranceWord.toLong() and hostMask) in setOf(0L, hostMask))
-            return HostedServiceScope.Unverified
         val interfaceName = proof.installedInterface(current.key) ?: return HostedServiceScope.Unverified
         val evidence = runCatching { proof.observe(current.key) }.getOrNull() ?: return HostedServiceScope.Unverified
         val local = HostedPrefix.fromAddress(installation.local.address, installation.prefixLength)
