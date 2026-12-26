@@ -78,12 +78,43 @@ adb shell wm density 420
 adb shell wm size
 adb shell wm density
 adb shell input keyevent 82
-adb install -r apps/android/app/build/outputs/apk/standard/debug/app-standard-debug.apk
-adb install -r apps/android/app/build/outputs/apk/androidTest/standard/debug/app-standard-debug-androidTest.apk
-result=$(adb shell am instrument -w org.rusttier.android.test/androidx.test.runner.AndroidJUnitRunner)
-printf '%s\n' "$result"
-# JUnit uses the singular for one test and the plural as the suite grows.
-if ! grep -Eq '^OK \([1-9][0-9]* tests?\)[[:space:]]*$' <<<"$result"; then
-    adb logcat -d -s AndroidRuntime RustTierOne >&2
-    exit 1
-fi
+
+instrument() {
+    local package=$1 result
+    echo "Running $package on $ANDROID_SERIAL"
+    result=$(timeout 300 adb shell am instrument -w "$package/androidx.test.runner.AndroidJUnitRunner") || {
+        printf '%s\n' "$result" >&2
+        adb logcat -d -t 180 >&2
+        return 1
+    }
+    printf '%s\n' "$result"
+    # am instrument can exit successfully even when the runner failed or ran zero tests.
+    if ! grep -Eq '^OK \([1-9][0-9]* tests?\)[[:space:]]*$' <<<"$result"; then
+        adb logcat -d -t 180 >&2
+        return 1
+    fi
+}
+
+# Use the test-only VPN before the app tests. Uninstall each owner before
+# starting the next one so a failed teardown cannot be hidden by another VPN.
+hosted=org.rusttier.android.sdk.test
+adb install -t apps/android/sdk/build/outputs/apk/androidTest/debug/sdk-debug-androidTest.apk
+adb shell appops set "$hosted" ACTIVATE_VPN allow
+instrument "$hosted"
+adb uninstall "$hosted"
+
+for flavor in standard ksu; do
+    package=org.rusttier.android
+    if [[ $flavor == ksu ]]; then package+=.ksu; fi
+    directory=apps/android/app/build/outputs/apk
+    apk="$directory/$flavor/debug/app-$flavor-debug.apk"
+    adb install -t "$apk"
+    # Same-signature replacement must keep the app's private data.
+    adb shell run-as "$package" touch reinstall.marker
+    adb install -t -r "$apk"
+    adb shell run-as "$package" ls reinstall.marker
+    adb install -t "$directory/androidTest/$flavor/debug/app-$flavor-debug-androidTest.apk"
+    instrument "$package.test"
+    adb uninstall "$package.test"
+    adb uninstall "$package"
+done

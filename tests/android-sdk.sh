@@ -29,10 +29,36 @@ if "$emulator" && [[ $abi != x86_64 ]]; then
 fi
 export ANDROID_USER_HOME="$work/android-user"
 mkdir -p "$ANDROID_USER_HOME"
-args=(-p "$work/examples" --no-daemon :minimal-host:assembleRelease :compose-host:assembleRelease)
+# Run the bridge and lifetime contracts against the actual classes in each
+# archive. Copy only tests. The production source tree stays out of this build.
+contract="$work/examples/aar-contract"
+mkdir -p "$contract/libs" "$contract/src/test/kotlin"
+cp tests/android-aar/build.gradle.kts "$contract/"
+printf '\ninclude(":aar-contract")\n' >> "$work/examples/settings.gradle.kts"
+for module in perapp ui sdk sdk-ui; do
+    unzip -p "$work/maven/org/rusttier/rusttier-android-$module/"*/*.aar classes.jar > "$contract/libs/$module.jar"
+done
+cp apps/android/sdk-ui/src/test/java/org/rusttier/android/sdkui/*Test.kt \
+   apps/android/sdk/src/gradleTest/java/org/rusttier/android/HostedPort{EntranceSwitch,RelayRetirement}Test.kt \
+   "$contract/src/test/kotlin/"
+args=(-p "$work/examples" --no-daemon :aar-contract:test :minimal-host:assembleRelease :compose-host:assembleRelease)
 if [[ ${GITHUB_ACTIONS:-} != true ]] || ! apps/android/gradlew "${args[@]}" "$@" -PrusttierCentralMirror=true; then
     apps/android/gradlew "${args[@]}" "$@"
 fi
+python3 - "$contract" <<'PY'
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+root = Path(sys.argv[1])
+results = {suite.attrib["name"].split(".")[-1]: suite for suite in
+           (ET.parse(file).getroot() for file in (root / "build/test-results/test").glob("TEST-*.xml"))}
+for test in sorted((root / "src/test/kotlin").glob("*Test.kt")):
+    suite = results.get(test.stem)
+    if suite is None or int(suite.attrib["tests"]) == 0 or int(suite.attrib["skipped"]):
+        sys.exit(f"Missing or skipped AAR tests for {test.stem}")
+    print(f'{test.stem}: {suite.attrib["tests"]} AAR checks passed')
+PY
 for example in minimal-host compose-host; do
     outputs="$work/examples/$example/build/outputs"
     apk="$outputs/apk/release/$example-release.apk"
