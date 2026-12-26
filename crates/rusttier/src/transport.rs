@@ -234,18 +234,16 @@ pub trait WireTransport: Send + Sync + 'static {
     }
 
     /// Send a reverse-mapped hosted service reply under its dual flow-revocation authority.
+    /// The default rejects this traffic. Implementations must use
+    /// [`crate::ServiceReplyAuthority::with_current`] for each nonblocking write,
+    /// including retries and any writes delayed by a transport-owned queue.
     #[cfg(feature = "hosted-service-ports")]
     fn send_service(
         &self,
-        packet: OutgoingPacket,
-        authority: std::sync::Arc<crate::ServiceReplyAuthority>,
+        _packet: OutgoingPacket,
+        _authority: std::sync::Arc<crate::ServiceReplyAuthority>,
     ) -> impl Future<Output = io::Result<()>> + Send {
-        async move {
-            if !authority.current() {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            self.send(packet).await
-        }
+        std::future::ready(Err(io::ErrorKind::Unsupported.into()))
     }
 
     /// Send all fragments belonging to one local frame. Stream or relay transports
@@ -365,6 +363,32 @@ impl WireTransport for UdpTransport {
     async fn send_direct(&self, packet: OutgoingPacket) -> io::Result<()> {
         self.send(packet).await
     }
+
+    #[cfg(feature = "hosted-service-ports")]
+    async fn send_service(
+        &self,
+        packet: OutgoingPacket,
+        authority: std::sync::Arc<crate::ServiceReplyAuthority>,
+    ) -> io::Result<()> {
+        guarded_udp_send(self.send(packet), || authority.acquire()).await
+    }
+}
+
+// UdpTransport issues synchronous nonblocking syscalls only while polled.
+// Keep platform TTL handling and ENOBUFS backoff intact, releasing both
+// leases whenever Tokio parks the write and reacquiring before each retry.
+// This does not apply to arbitrary transports, which may defer actual I/O.
+#[cfg(feature = "hosted-service-ports")]
+async fn guarded_udp_send<Lease>(
+    send: impl Future<Output = io::Result<()>>,
+    acquire: impl Fn() -> io::Result<Lease>,
+) -> io::Result<()> {
+    tokio::pin!(send);
+    std::future::poll_fn(|cx| {
+        let _lease = acquire()?;
+        send.as_mut().poll(cx)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -377,6 +401,47 @@ mod tests {
     use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg, setsockopt, sockopt};
 
     use super::*;
+
+    #[cfg(feature = "hosted-service-ports")]
+    #[tokio::test]
+    async fn udp_rechecks_service_lease_after_writable_wait() {
+        use std::sync::RwLock;
+        for revoke in [false, true] {
+            let active = RwLock::new(true);
+            let (ready, writable) = tokio::sync::oneshot::channel();
+            let committed = std::cell::Cell::new(false);
+            let sending = guarded_udp_send(
+                async {
+                    writable.await.unwrap();
+                    assert!(active.try_write().is_err(), "unprotected write");
+                    committed.set(true);
+                    Ok(())
+                },
+                || {
+                    active
+                        .try_read()
+                        .ok()
+                        .filter(|lease| **lease)
+                        .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+                },
+            );
+            tokio::pin!(sending);
+            tokio::select! {
+                biased;
+                _ = &mut sending => panic!("write ran before readiness"),
+                () = std::future::ready(()) => {}
+            }
+            *active.try_write().expect("lease held while parked") = !revoke;
+            ready.send(()).unwrap();
+            let result = sending.await;
+            if revoke {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(committed.get(), !revoke);
+        }
+    }
 
     #[cfg(all(unix, not(target_vendor = "apple")))]
     #[tokio::test]

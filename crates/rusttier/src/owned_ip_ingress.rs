@@ -199,6 +199,14 @@ pub struct ServiceReplyAuthority {
     gate: Arc<WriteGate>,
 }
 
+/// Hold both generations for one synchronous write. Release the native
+/// flow lock before the host can retire its subscription.
+#[cfg(feature = "hosted-service-ports")]
+pub(crate) struct ServiceWriteLease<'a> {
+    _flow: WriteLease<'a>,
+    _host: std::sync::RwLockReadGuard<'a, bool>,
+}
+
 // C++ serializes every acquisition via its shared gate. The retained pointer
 // has immutable metadata and only this Rust owner destroys it.
 #[cfg(feature = "hosted-service-ports")]
@@ -217,13 +225,20 @@ impl ServiceReplyAuthority {
     /// Run a synchronous nonblocking transport submission under both generations.
     /// The action must not await or reenter the SDK.
     pub fn with_current<T>(&self, action: impl FnOnce() -> T) -> io::Result<T> {
-        let _owner = self.gate.acquire()?;
+        let _lease = self.acquire()?;
+        Ok(action())
+    }
+
+    pub(crate) fn acquire(&self) -> io::Result<ServiceWriteLease<'_>> {
+        let owner = self.gate.acquire()?;
         // SAFETY: `self.permit` stays retained for the lifetime of `self`.
         if unsafe { ffi::ZT_RustTier_acquireOwnedIpFlow(self.permit.0.as_ptr()) } == 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let _flow = WriteLease(&self.permit);
-        Ok(action())
+        Ok(ServiceWriteLease {
+            _flow: WriteLease(&self.permit),
+            _host: owner,
+        })
     }
 }
 
