@@ -7,7 +7,6 @@ mod speed_test;
 mod underlay;
 
 use std::{
-    collections::BTreeMap,
     io,
     path::PathBuf,
     ptr,
@@ -17,7 +16,7 @@ use std::{
 
 use rusttier::{
     DirectoryStateStore, MoonTcpStreams, MoonTcpTransport, NodeHandle, NodeOptions, NodeRuntime,
-    ResolvedMoonEndpoint, RuntimeError,
+    RuntimeError,
 };
 use serde_json::json;
 use tokio::{runtime::Runtime, sync::watch};
@@ -42,7 +41,7 @@ struct Session {
     runtime: NodeRuntime,
     terminal: Option<RtResult>,
     stopping: bool,
-    moon_streams: BTreeMap<i64, ResolvedMoonEndpoint>,
+    moon_paths: Arc<tokio::sync::Mutex<moon::RegisteredPaths>>,
 }
 
 pub struct RtRuntime {
@@ -158,13 +157,21 @@ unsafe extern "C" fn RT_Runtime_new(directory: RtBytes, output: *mut *mut RtRunt
             let runtime = executor
                 .block_on(NodeRuntime::start(store, transport, NodeOptions::default()))
                 .map_err(runtime_status)?;
+            let moon_paths = Arc::default();
+            // Subscribe before exposing the handle. EOF can immediately follow the handshake.
+            executor.spawn(moon::reap_streams(
+                runtime.handle(),
+                streams.clone(),
+                streams.closed_streams(),
+                Arc::clone(&moon_paths),
+            ));
             Ok(RtRuntime {
                 node: runtime.handle(),
                 session: Mutex::new(Session {
                     runtime,
                     terminal: None,
                     stopping: false,
-                    moon_streams: BTreeMap::new(),
+                    moon_paths,
                 }),
                 binding,
                 streams,
@@ -194,7 +201,7 @@ unsafe extern "C" fn RT_Runtime_updateUdp(
                 return Err(INVALID_ARGUMENT);
             }
             let generation = generation as i64;
-            let mut session = host.session.try_lock().map_err(lock_status)?;
+            let session = host.session.try_lock().map_err(lock_status)?;
             if session.stopping || host.node.memberships().has_changed().is_err() {
                 return Err(HALTED);
             }
@@ -223,12 +230,11 @@ unsafe extern "C" fn RT_Runtime_updateUdp(
                 pending.register(generation).map_err(io_status)?
             };
             // Withdraw the previous network's DNS answers before making the new socket usable.
+            let mut paths = session.moon_paths.blocking_lock();
             host.executor
                 .block_on(host.node.replace_moon_endpoints(Vec::new()))
                 .map_err(runtime_status)?;
-            let mut retired: Vec<_> = std::mem::take(&mut session.moon_streams)
-                .into_keys()
-                .collect();
+            let mut retired = paths.clear();
             for &socket in &retired {
                 host.streams.close(socket);
             }

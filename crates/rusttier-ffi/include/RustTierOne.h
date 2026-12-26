@@ -470,6 +470,8 @@ RT_API RT_ResultCode RT_CALL RT_Runtime_deorbit(const RT_Runtime *runtime, uint6
  * sets the connection to nonblocking. Invoke on a control worker. */
 RT_API RT_ResultCode RT_CALL RT_Runtime_attachMoonStream(const RT_Runtime *runtime, uint64_t generation, uint64_t world,
 														 uint64_t root, int32_t tcp_fd, int64_t *socket);
+/* An I/O disconnect automatically retires the stream and its candidates.
+ * Explicit close is idempotent, including after such a disconnect. */
 RT_API RT_ResultCode RT_CALL RT_Runtime_closeMoonStream(const RT_Runtime *runtime, int64_t socket);
 /* Operate on the current generation. Use attached stream IDs for TCP.
  * Borrow input only until the call returns. NULL and zero clears the list. */

@@ -1,10 +1,14 @@
 //! Expose Moon management and authenticated probes over host-selected paths.
 
-use std::{net::TcpStream, time::Duration};
+use std::{collections::BTreeMap, net::TcpStream, sync::Arc, time::Duration};
 
-use rusttier::{ManagedMoon, MoonDiagnosticError, MoonEndpoint, ResolvedMoonEndpoint};
+use rusttier::{
+    ManagedMoon, MoonDiagnosticError, MoonEndpoint, MoonTcpStreams, NodeHandle,
+    ResolvedMoonEndpoint,
+};
 use serde_json::{Value, json};
 use socket2::{Protocol, Type};
+use tokio::sync::{Mutex, broadcast};
 
 use crate::{
     boundary,
@@ -124,6 +128,73 @@ unsafe extern "C" fn RT_Runtime_deorbit(handle: *const RtRuntime, world: u64) ->
     }
 }
 
+/// Keep the last accepted candidates so EOF can withdraw only the expired
+/// stream. Native socket retirement alone leaves the preferred candidates intact.
+#[derive(Default)]
+pub(super) struct RegisteredPaths {
+    attached: BTreeMap<i64, ResolvedMoonEndpoint>,
+    installed: Vec<ResolvedMoonEndpoint>,
+}
+
+impl RegisteredPaths {
+    pub(super) fn clear(&mut self) -> Vec<i64> {
+        self.installed.clear();
+        std::mem::take(&mut self.attached).into_keys().collect()
+    }
+
+    async fn retire(&mut self, node: &NodeHandle, sockets: Vec<i64>) -> Result<(), RtResult> {
+        if sockets.is_empty() {
+            return Ok(());
+        }
+        let mut retained = self.installed.clone();
+        retained.retain(|path| !path.stream_socket().is_some_and(|id| sockets.contains(&id)));
+        if retained.len() != self.installed.len() {
+            node.replace_moon_endpoints(retained.clone())
+                .await
+                .map_err(runtime_status)?;
+            self.installed = retained;
+        }
+        node.retire_moon_streams(sockets.clone())
+            .await
+            .map_err(runtime_status)?;
+        for id in sockets {
+            self.attached.remove(&id);
+        }
+        Ok(())
+    }
+}
+
+/// Serialize EOF with candidate installation, including the final native
+/// update. The executor worker must never block on the C session mutex.
+pub(super) async fn reap_streams(
+    node: NodeHandle,
+    streams: MoonTcpStreams,
+    mut closed: broadcast::Receiver<i64>,
+    paths: Arc<Mutex<RegisteredPaths>>,
+) {
+    loop {
+        let event = tokio::select! {
+            _ = node.wait_for_stop() => return,
+            event = closed.recv() => event,
+        };
+        let mut paths = paths.lock().await;
+        let retired = match event {
+            Ok(id) if paths.attached.contains_key(&id) => vec![id],
+            Ok(_) => continue, // A temporary probe, or a stream already retired by the host.
+            Err(broadcast::error::RecvError::Closed) => return,
+            Err(broadcast::error::RecvError::Lagged(_)) => paths
+                .attached
+                .keys()
+                .copied()
+                .filter(|id| !streams.is_connected(*id))
+                .collect(),
+        };
+        if paths.retire(&node, retired).await == Err(HALTED) {
+            return;
+        }
+    }
+}
+
 impl RtRuntime {
     pub(super) fn moon_session(
         &self,
@@ -141,14 +212,14 @@ impl RtRuntime {
 
     fn checked_moon_path(
         &self,
-        session: &Session,
+        paths: &RegisteredPaths,
         candidate: ResolvedMoonEndpoint,
     ) -> Result<ResolvedMoonEndpoint, RtResult> {
         let Some(socket) = candidate.stream_socket() else {
             return Ok(candidate);
         };
-        let attached = session
-            .moon_streams
+        let attached = paths
+            .attached
             .get(&socket)
             .copied()
             .filter(|_| self.streams.is_connected(socket))
@@ -206,13 +277,15 @@ unsafe extern "C" fn RT_Runtime_attachMoonStream(
             let socket = endpoint
                 .stream_socket()
                 .expect("attached Moon connection has a stream socket ID");
-            let mut session = host
+            let session = host
                 .moon_session(generation)
                 .inspect_err(|_| host.streams.close(socket))?;
-            session
-                .moon_streams
-                .retain(|&socket, _| host.streams.is_connected(socket));
-            session.moon_streams.insert(socket, endpoint);
+            let mut paths = session.moon_paths.blocking_lock();
+            // If the reaper saw EOF before publication it had nothing to remove.
+            if !host.streams.is_connected(socket) {
+                return Err(NOT_FOUND);
+            }
+            paths.attached.insert(socket, endpoint);
             output.write(socket);
             Ok(())
         })
@@ -224,13 +297,15 @@ unsafe extern "C" fn RT_Runtime_closeMoonStream(handle: *const RtRuntime, socket
     // SAFETY: The caller keeps the handle live.
     unsafe {
         with_runtime(handle, |host| {
-            let mut session = host.session.try_lock().map_err(lock_status)?;
-            if session.moon_streams.remove(&socket).is_some() {
+            let session = host.session.try_lock().map_err(lock_status)?;
+            let mut paths = session.moon_paths.blocking_lock();
+            if paths.attached.contains_key(&socket) {
                 host.streams.close(socket);
-                if !session.stopping {
+                if session.stopping {
+                    paths.attached.remove(&socket);
+                } else {
                     host.executor
-                        .block_on(host.node.retire_moon_streams(vec![socket]))
-                        .map_err(runtime_status)?;
+                        .block_on(paths.retire(&host.node, vec![socket]))?;
                 }
             }
             Ok(())
@@ -250,12 +325,15 @@ unsafe extern "C" fn RT_Runtime_replaceMoonEndpoints(
         with_runtime(handle, |host| {
             let session = host.moon_session(generation)?;
             let mut paths = moon_paths::read(endpoints, count)?;
+            let mut registry = session.moon_paths.blocking_lock();
             for path in &mut paths {
-                *path = host.checked_moon_path(&session, *path)?;
+                *path = host.checked_moon_path(&registry, *path)?;
             }
             host.executor
-                .block_on(host.node.replace_moon_endpoints(paths))
-                .map_err(runtime_status)
+                .block_on(host.node.replace_moon_endpoints(paths.clone()))
+                .map_err(runtime_status)?;
+            registry.installed = paths;
+            Ok(())
         })
     }
 }
@@ -271,7 +349,8 @@ unsafe extern "C" fn RT_Runtime_refreshMoonEndpoint(
         with_runtime(handle, |host| {
             let session = host.moon_session(generation)?;
             let path = endpoint.as_ref().ok_or(INVALID_ARGUMENT)?.path()?;
-            let path = host.checked_moon_path(&session, path)?;
+            let registry = session.moon_paths.blocking_lock();
+            let path = host.checked_moon_path(&registry, path)?;
             host.executor
                 .block_on(host.node.probe_moon_endpoint(path))
                 .map_err(runtime_status)
@@ -404,5 +483,74 @@ unsafe fn probe(
             output.write(result);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusttier::{MoonTcpTransport, NodeOptions, NodeRuntime, StateKey, StateStore};
+    use std::io;
+    use tokio::sync::watch;
+
+    struct NoStore;
+    impl StateStore for NoStore {
+        fn load(&mut self, _: StateKey) -> io::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn save(&mut self, _: StateKey, _: Option<&[u8]>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_and_lag_reap_only_detached_streams_and_keep_udp_candidates() {
+        let (_tx, rx) = watch::channel(Arc::new(underlay::Binding::offline(0)));
+        let (transport, streams) = MoonTcpTransport::new(underlay::Underlay(rx));
+        let runtime = NodeRuntime::start(NoStore, transport, NodeOptions::default())
+            .await
+            .unwrap();
+        let node = runtime.handle();
+        let address = "192.168.1.30:9993".parse().unwrap();
+        let udp = ResolvedMoonEndpoint::udp(1, 2, address);
+        let first = 1 << 62;
+        let first_path = ResolvedMoonEndpoint::stream(1, 2, address, first)
+            .unwrap()
+            .with_preference(true);
+        let second_path = ResolvedMoonEndpoint::stream(1, 2, address, first + 1).unwrap();
+        let installed = vec![udp, first_path, second_path];
+        node.replace_moon_endpoints(installed.clone())
+            .await
+            .unwrap();
+        let paths = Arc::new(Mutex::new(RegisteredPaths {
+            attached: BTreeMap::from([(first, first_path), (first + 1, second_path)]),
+            installed,
+        }));
+        // Drive the same bounded broadcast as closed_streams without networking.
+        let (events, closed) = broadcast::channel(1);
+        let task = tokio::spawn(reap_streams(node, streams, closed, paths.clone()));
+        let wait_for = async |count| {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while paths.lock().await.attached.len() != count {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap()
+        };
+        events.send(first).unwrap();
+        wait_for(1).await;
+        assert_eq!(paths.lock().await.installed, [udp, second_path]);
+        // Lose the second socket's event to unrelated diagnostic traffic.
+        events.send(first + 1).unwrap();
+        events.send(first + 2).unwrap();
+        wait_for(0).await;
+        assert_eq!(paths.lock().await.installed, [udp]);
+        runtime.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
