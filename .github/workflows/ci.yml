@@ -63,13 +63,14 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &linux-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang libclang-dev gdb iptables nftables libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev
+          sudo apt-get install -y build-essential clang libclang-dev gdb iptables nftables dbus-daemon uidmap systemd-resolved libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -84,8 +85,98 @@ jobs:
         run: |
           cargo test --workspace --all-features --locked
           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
-      - name: Test optional client feature combinations
+      - &linux-isolation
+        name: Prepare isolated network tests
+        run: |
+          if ! unshare -Urn true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if [[ ! -c /dev/net/tun ]]; then
+            sudo modprobe tun
+          fi
+          test -c /dev/net/tun
+          sudo modprobe veth
+          if ! getsubids "$(id -un)" | grep -q .; then
+            sudo usermod --add-subuids 1000000-1065535 "$(id -un)"
+          fi
+          if ! getsubids -g "$(id -un)" | grep -q .; then
+            sudo usermod --add-subgids 1000000-1065535 "$(id -un)"
+          fi
+      - name: Exercise loopback, TCP, UDP, TAP, netlink, firewall and private D-Bus tests
+        run: |
+          export RTO_OUTER_NETNS=$(readlink /proc/self/ns/net)
+          export RTO_OUTER_USERNS=$(readlink /proc/self/ns/user)
+          # These cases each need their own resolver, identity or network namespace.
+          unshare -Urn sh -c 'ip link set lo up && exec "$@"' rusttier-test \
+            cargo test --locked -p rusttier -p rusttier-daemon -p rusttier-oidc --lib -- \
+              --ignored --test-threads=1 --skip real_linux_private_veth \
+              --skip system_resolver_applies_and_removes_tap_configuration \
+              --skip imported_state_is_accessible_to_the_target_service_account
+          unshare -Urn sh -c 'ip link set lo up && exec "$@"' rusttier-test \
+            cargo test --locked -p rusttier-daemon --lib real_linux_private_veth -- --ignored --test-threads=1
+      - name: Check private systemd-resolved integration
+        run: sh tests/linux-dns.sh
+      - name: Verify imported state as a separate service account
         if: matrix.arch == 'x64'
+        run: |
+          migration_tests=$(cargo test --locked -p rusttier-daemon --lib --no-run --message-format=json | jq -r \
+            'select(.reason == "compiler-artifact" and .target.name == "rusttier_daemon" and .executable != null) | .executable')
+          test -x "$migration_tests"
+          sudo -n "$migration_tests" --ignored imported_state_is_accessible_to_the_target_service_account
+      - name: Verify the signed Moon opening failure in an isolated network
+        if: matrix.arch == 'x64'
+        run: |
+          export RTO_OUTER_NETNS=$(readlink /proc/self/ns/net)
+          export RTO_OUTER_USERNS=$(readlink /proc/self/ns/user)
+          export RTO_FIXTURE_ROOT="$RUNNER_TEMP/moon-fixture"
+          mkdir -m 700 "$RTO_FIXTURE_ROOT"
+          export RUSTTIER_SPEED_SEQUENCE_FILE="$RTO_FIXTURE_ROOT/trace"
+          export RTO_FIXTURE_CONTROLLER="$RTO_FIXTURE_ROOT/controller"
+          export RTO_FIXTURE_IDTOOL="$PWD/target/debug/rusttier-idtool"
+          cargo build --locked -p rusttier-idtool
+          MAKEFLAGS=-j4 sh tests/build-sso-controller.sh "$RTO_FIXTURE_CONTROLLER"
+          unshare -Urn sh -ec '
+            ip link set lo up
+            for suffix in 1 2 3; do ip addr add 198.18.40.$suffix/32 dev lo; done
+            test -z "$(ip route show default)"
+            test -z "$(ip -6 route show default)"
+            exec cargo test --locked -p rusttier --all-features --lib \
+              temporary_measurement_real_signed_moon_opening_cut -- --ignored
+          ' | tee "$RTO_FIXTURE_ROOT/result"
+          grep -F '1 passed' "$RTO_FIXTURE_ROOT/result"
+      - name: Run upstream and RustTier native self-tests
+        env:
+          MAKEFLAGS: -j2
+        run: |
+          source_sha=fc5c3ec22090b5b2a0f274e863651fe9ca489bf4
+          archive="$RUNNER_TEMP/zerotier-one.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://codeload.github.com/zerotier/ZeroTierOne/tar.gz/$source_sha" -o "$archive"
+          unshare -Urn sh -c 'ip link set lo up && exec sh tests/upstream-selftest.sh "$1"' \
+            rusttier-test "$archive"
+
+  linux-features:
+    name: Linux feature combinations ${{ matrix.slice }}/3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3]
+    steps:
+      - *linux-checkout
+      - &linux-client-tools
+        name: Install client build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-features-${{ matrix.slice }}
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Test optional client feature combinations
         run: |
           packages=(-p rusttier -p rusttier-daemon -p rusttier-cli)
           configurations=(
@@ -103,40 +194,34 @@ jobs:
             rusttier/hosted-sdk
             rusttier/hosted-service-ports
           )
-          for features in "${configurations[@]}"; do
+          for ((i=${{ matrix.slice }}-1; i<${#configurations[@]}; i+=3)); do
+            features=${configurations[i]}
             printf 'Testing optional client features %s\n' "${features:-none}"
             cargo test --locked "${packages[@]}" --lib --no-default-features --features "$features"
           done
+      - name: Check default features and lint the minimal build
+        if: matrix.slice == 2
+        run: |
           cargo test --locked -p rusttier-daemon -p rusttier-cli --lib
           cargo clippy --locked -p rusttier-daemon -p rusttier-cli --all-targets --no-default-features -- -D warnings
-      - name: Prepare isolated network tests
-        run: |
-          if ! unshare -Urn true; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          if [[ ! -c /dev/net/tun ]]; then
-            sudo modprobe tun
-          fi
-          test -c /dev/net/tun
-      - name: Test kernel TAP and managed routes
-        run: |
-          unshare -Urn sh -c 'ip link set lo up && exec "$@"' rusttier-test \
-            cargo test --locked -p rusttier-daemon -- --ignored --test-threads=1 \
-            kernel_ recovers_unconfirmed_route_ownership superseded_plan_stops ipv4_point_to_point_prefix
-      - name: Verify imported state as a separate service account
-        if: matrix.arch == 'x64'
-        run: |
-          migration_tests=$(cargo test --locked -p rusttier-daemon --lib --no-run --message-format=json | jq -r \
-            'select(.reason == "compiler-artifact" and .target.name == "rusttier_daemon" and .executable != null) | .executable')
-          test -x "$migration_tests"
-          sudo -n "$migration_tests" --ignored imported_state_is_accessible_to_the_target_service_account
-      - name: Test dual-stack Moon endpoints and peer names in isolated namespaces
-        if: matrix.arch == 'x64'
+
+  linux-fixtures:
+    name: Build Linux interoperability fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *linux-checkout
+      - *linux-client-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-interop
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Build clients, TUN example and private controller once
         run: |
           cargo build --locked -p rusttier-daemon -p rusttier-cli -p rusttier-idtool
-          python3 tests/linux-interop.py --moon-endpoints --rusttier-idtool target/debug/rusttier-idtool
-      - name: Test signed Moon updates and exported templates with stock ZeroTier
-        if: matrix.arch == 'x64'
+          cargo build --locked -p rusttier --example tun-client
+          MAKEFLAGS=-j4 sh tests/build-sso-controller.sh "$RUNNER_TEMP/private-controller"
+      - name: Collect pinned upstream binaries and source
         run: |
           archive="$RUNNER_TEMP/zerotier-one_1.16.2_amd64.deb"
           curl --fail --silent --show-error --location --retry 3 \
@@ -144,27 +229,78 @@ jobs:
           printf '%s  %s\n' fe78e8d3b03fe77d1607bffd67dcd6723e2bacc4ac063afb5e311400fda12ea6 "$archive" |
             sha256sum --check
           dpkg-deb --extract "$archive" "$RUNNER_TEMP/stock-zerotier"
+          source_sha=fc5c3ec22090b5b2a0f274e863651fe9ca489bf4
+          archive="$RUNNER_TEMP/zerotier-one.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://codeload.github.com/zerotier/ZeroTierOne/tar.gz/$source_sha" -o "$archive"
+          printf '%s  %s\n' 5f48e6a9492cc2a31f28f9f15e7fad5e1b4a82e95fe451464ff2b32d6bed9fa4 "$archive" | sha256sum --check
+          tar czf target/interop.tar.gz target/debug/{rusttier-one,rusttier-cli,rusttier-idtool,examples/tun-client} \
+            -C "$RUNNER_TEMP" private-controller stock-zerotier/usr/sbin/zerotier-one zerotier-one.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-interop-fixtures
+          path: target/interop.tar.gz
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
+
+  linux-interop:
+    name: Linux interoperability ${{ matrix.suite }}
+    needs: linux-fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [protocols, '1', '2', '3']
+    steps:
+      - *linux-checkout
+      - name: Install network test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential iproute2 iputils-ping iptables nftables procps util-linux uidmap dbus-daemon systemd-resolved openssl
+          sudo modprobe sch_netem
+      - *linux-isolation
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-interop-fixtures
+          path: ${{ runner.temp }}
+      - name: Restore clients and private test assets
+        run: |
+          tar xzf "$RUNNER_TEMP/interop.tar.gz" target
+          tar xzf "$RUNNER_TEMP/interop.tar.gz" -C "$RUNNER_TEMP" private-controller stock-zerotier zerotier-one.tar.gz
+      - name: Run the Linux client acceptance matrix
+        if: matrix.suite != 'protocols'
+        run: bash tests/linux-interop-shard.sh '${{ matrix.suite }}/3' 3
+      - name: Save per-case timings and exit codes
+        if: always() && matrix.suite != 'protocols'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-interop-summary-${{ matrix.suite }}
+          path: target/client-suite/run-*/summary.tsv
+          if-no-files-found: error
+      - name: Test dual-stack Moon endpoints and peer names in isolated namespaces
+        if: matrix.suite == 'protocols'
+        run: |
+          python3 tests/vault-identity.py
+          python3 tests/linux-interop.py --moon-endpoints --rusttier-idtool target/debug/rusttier-idtool
+      - name: Test signed Moon updates and exported templates with stock ZeroTier
+        if: matrix.suite == 'protocols'
+        run: |
           stock="$RUNNER_TEMP/stock-zerotier/usr/sbin/zerotier-one"
           python3 tests/linux-interop.py --stock-moon-seed --upstream "$stock" \
             --rusttier-idtool target/debug/rusttier-idtool
           python3 tests/idtool-interop.py --upstream "$stock"
-      - name: Verify caller-owned TUN with stock ZeroTier
-        if: matrix.arch == 'x64'
-        run: |
-          cargo build --locked -p rusttier --example tun-client
-          python3 tests/linux-interop.py --ip-port target/debug/examples/tun-client \
-            --upstream "$RUNNER_TEMP/stock-zerotier/usr/sbin/zerotier-one"
       - name: Verify controller-certified peer addresses with stock ZeroTier
-        if: matrix.arch == 'x64'
+        if: matrix.suite == 'protocols'
         run: |
-          MAKEFLAGS=-j4 sh tests/build-sso-controller.sh "$RUNNER_TEMP/private-controller"
           for underlay in 4 6; do
             python3 tests/linux-interop.py --peer-network-ips-only --underlay-family "$underlay" \
               --private-controller "$RUNNER_TEMP/private-controller" \
               --upstream "$RUNNER_TEMP/stock-zerotier/usr/sbin/zerotier-one"
           done
       - name: Test authorized peer and exact Moon speed measurements
-        if: matrix.arch == 'x64'
+        if: matrix.suite == 'protocols'
         run: |
           for underlay in 4 6; do
             python3 tests/linux-interop.py --peer-speed-test --underlay-family "$underlay" \
@@ -172,16 +308,6 @@ jobs:
               --private-controller "$RUNNER_TEMP/private-controller" \
               --upstream "$RUNNER_TEMP/stock-zerotier/usr/sbin/zerotier-one"
           done
-      - name: Run upstream and RustTier native self-tests
-        env:
-          MAKEFLAGS: -j2
-        run: |
-          source_sha=fc5c3ec22090b5b2a0f274e863651fe9ca489bf4
-          archive="$RUNNER_TEMP/zerotier-one.tar.gz"
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://codeload.github.com/zerotier/ZeroTierOne/tar.gz/$source_sha" -o "$archive"
-          unshare -Urn sh -c 'ip link set lo up && exec sh tests/upstream-selftest.sh "$1"' \
-            rusttier-test "$archive"
 
   linux-packages:
     name: Linux packages ${{ matrix.arch }}
@@ -549,7 +675,7 @@ jobs:
     name: Android ${{ matrix.arch }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    strategy:
+    strategy: &android-targets
       fail-fast: false
       matrix:
         include:
@@ -559,23 +685,20 @@ jobs:
           - arch: arm64
             target: aarch64-linux-android
             runner: qemu-aarch64-static
-    env:
+    env: &android-ndk
       NDK_VERSION: "28.2.13676358"
       RUST_TARGET: ${{ matrix.target }}
       APP_ABI: ${{ matrix.arch == 'arm64' && 'arm64-v8a' || 'x86_64' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &android-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install native toolchain and Bionic test tools
-        env:
-          QEMU: ${{ matrix.runner }}
+      - &android-install
+        name: Install Android toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libclang-dev e2fsprogs unzip
-          if [[ -n "$QEMU" ]]; then
-            sudo apt-get install -y qemu-user-static
-          fi
+          sudo apt-get install -y clang libclang-dev unzip
           rustup toolchain install stable --profile minimal --component clippy --target "$RUST_TARGET"
           rustup default stable
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" < <(yes)
@@ -591,6 +714,10 @@ jobs:
         with:
           key: android-ndk-28.2-${{ matrix.arch }}
           save-if: ${{ github.event_name == 'push' }}
+      - name: Install Bionic test tools
+        run: |
+          sudo apt-get install -y e2fsprogs
+          if [[ -n "${{ matrix.runner }}" ]]; then sudo apt-get install -y qemu-user-static; fi
       - name: Lint the Android SDK and Bionic daemon
         run: |
           cargo clippy --locked -p rusttier-sys -p rusttier -p rusttier-android -p rusttier-ffi --lib --tests --all-features --target "$RUST_TARGET" -- -D warnings
@@ -623,13 +750,6 @@ jobs:
             args+=(--runner "$QEMU")
           fi
           python3 tests/android-bionic.py "${args[@]}"
-      - name: Cache Android Gradle dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper/dists
-          key: android-gradle-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('apps/android/**/*.gradle.kts', 'apps/android/gradle.properties', 'apps/android/gradle/wrapper/gradle-wrapper.properties') }}
       - name: Package and verify the Android Bionic KernelSU module
         run: |
           cargo build --locked --release -p rusttier-daemon --bin rusttier-one --no-default-features --features android-ksu --target "$RUST_TARGET"
@@ -645,24 +765,28 @@ jobs:
           path: target/android-kernelsu/*.zip
           compression-level: 0
           if-no-files-found: error
-      - name: Build the Android app
-        run: |
-          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" < <(yes)
-          python3 -B -m unittest discover -s tests -p 'test_android_jni_symbols.py'
-          sh apps/android/build-native.sh "$APP_ABI"
-          python3 tests/android-elf.py --abi "$APP_ABI" "apps/android/app/build/rusttier/jniLibs/$APP_ABI/libRustTierOneJNI.so"
-          python3 tests/android-jni-symbols.py --mode standalone "apps/android/app/build/rusttier/jniLibs/$APP_ABI/libRustTierOneJNI.so"
-          gradle_args=(-p apps/android --no-daemon "-PrusttierAbi=$APP_ABI" :perapp:testDebugUnitTest :sdk:testDebugUnitTest :ui:testDebugUnitTest :sdk-ui:testDebugUnitTest :app:assembleStandardDebug :app:assembleStandardDebugAndroidTest :app:assembleKsuDebug :app:testStandardDebugUnitTest :app:testKsuDebugUnitTest)
-          # Hosted runners sometimes receive HTTP 429 from Maven Central.
-          if ! apps/android/gradlew "${gradle_args[@]}" -PrusttierCentralMirror=true; then
-            apps/android/gradlew "${gradle_args[@]}" --info
-          fi
-          std_apk=apps/android/app/build/outputs/apk/standard/debug/app-standard-debug.apk
-          ksu_apk=apps/android/app/build/outputs/apk/ksu/debug/app-ksu-debug.apk
-          bash tests/android-apks.sh "$APP_ABI" "$std_apk" "$ksu_apk"
-          mkdir -p target/android-apk
-          cp "$std_apk" target/android-apk/rusttier-one-android-${{ matrix.arch }}.apk
-          cp "$ksu_apk" target/android-apk/rusttier-one-android-${{ matrix.arch }}-ksu.apk
+      - name: Upload the ARM64 Android C SDK
+        if: matrix.arch == 'arm64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusttier-one-android-arm64-c-sdk
+          path: target/sdk-zip/*.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  android-hosted:
+    name: Android Hosted JNI ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy: *android-targets
+    env: *android-ndk
+    steps:
+      - *android-checkout
+      - *android-install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: android-hosted-${{ matrix.arch }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Build and verify the official hosted JNI library
         run: |
           sh apps/android/build-native.sh --hosted "$APP_ABI"
@@ -676,7 +800,50 @@ jobs:
           path: apps/android/sdk/build/rusttier/jniLibs/${{ env.APP_ABI }}/libRustTierOneJNI.so
           compression-level: 0
           if-no-files-found: error
-      - name: Verify VPN lifecycle on the emulator
+
+  android-app:
+    name: Android app ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy: *android-targets
+    env: *android-ndk
+    steps:
+      - *android-checkout
+      - *android-install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: android-app-${{ matrix.arch }}
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Cache Android Gradle dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: android-gradle-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('apps/android/**/*.gradle.kts', 'apps/android/gradle.properties', 'apps/android/gradle/wrapper/gradle-wrapper.properties') }}
+      - name: Build the Android app
+        run: |
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" < <(yes)
+          python3 -B -m unittest discover -s tests -p 'test_android_jni_symbols.py'
+          sh apps/android/build-native.sh "$APP_ABI"
+          python3 tests/android-elf.py --abi "$APP_ABI" "apps/android/app/build/rusttier/jniLibs/$APP_ABI/libRustTierOneJNI.so"
+          python3 tests/android-jni-symbols.py --mode standalone "apps/android/app/build/rusttier/jniLibs/$APP_ABI/libRustTierOneJNI.so"
+          gradle_args=(-p apps/android --no-daemon --parallel "-PrusttierAbi=$APP_ABI" :perapp:testDebugUnitTest :sdk:testDebugUnitTest :ui:testDebugUnitTest :sdk-ui:testDebugUnitTest :app:assembleStandardDebug :app:assembleKsuDebug :app:testStandardDebugUnitTest :app:testKsuDebugUnitTest)
+          if [[ "$APP_ABI" == x86_64 ]]; then
+            gradle_args+=(:port-control-test:test :sdk:assembleDebugAndroidTest
+                          :app:assembleStandardDebugAndroidTest :app:assembleKsuDebugAndroidTest)
+          fi
+          # Hosted runners sometimes receive HTTP 429 from Maven Central.
+          if ! apps/android/gradlew "${gradle_args[@]}" -PrusttierCentralMirror=true; then
+            apps/android/gradlew "${gradle_args[@]}" --info
+          fi
+          std_apk=apps/android/app/build/outputs/apk/standard/debug/app-standard-debug.apk
+          ksu_apk=apps/android/app/build/outputs/apk/ksu/debug/app-ksu-debug.apk
+          bash tests/android-apks.sh "$APP_ABI" "$std_apk" "$ksu_apk"
+          mkdir -p target/android-apk
+          cp "$std_apk" target/android-apk/rusttier-one-android-${{ matrix.arch }}.apk
+          cp "$ksu_apk" target/android-apk/rusttier-one-android-${{ matrix.arch }}-ksu.apk
+      - name: Verify SDK forwarding, APK replacement, VPN lifecycle and KSU UI on the emulator
         if: matrix.arch == 'x86_64'
         run: bash tests/android-app.sh
       - name: Upload the Android development APK
@@ -691,18 +858,10 @@ jobs:
           name: rusttier-one-android-${{ matrix.arch }}-ksu-apk
           path: target/android-apk/rusttier-one-android-${{ matrix.arch }}-ksu.apk
           if-no-files-found: error
-      - name: Upload the ARM64 Android C SDK
-        if: matrix.arch == 'arm64'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rusttier-one-android-arm64-c-sdk
-          path: target/sdk-zip/*.zip
-          compression-level: 0
-          if-no-files-found: error
 
   android-sdk:
     name: Android Kotlin SDK and R8 consumers
-    needs: android
+    needs: android-hosted
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -732,7 +891,7 @@ jobs:
         run: |
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" < <(yes)
           bash packaging/android-sdk.sh target/android-hosted-jni target/android-sdk
-      - name: Build both R8 consumers from each ZIP and exercise x86_64 JNI
+      - name: Run AAR regressions and R8 consumers for each ZIP and exercise x86_64 JNI
         run: |
           bash tests/android-sdk.sh target/android-sdk/*-arm64-v8a-v*.zip
           bash tests/android-sdk.sh target/android-sdk/*-x86_64-v*.zip --emulator
@@ -975,7 +1134,7 @@ jobs:
 
   release-assets:
     name: Verify release assets
-    needs: [linux-packages, linux-musl, openwrt-packages, macos-packages, android, android-sdk, windows-installer]
+    needs: [linux-packages, linux-musl, openwrt-packages, macos-packages, android, android-app, android-sdk, windows-installer]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -1016,7 +1175,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [native, linux, macos, ios, windows, release-assets]
+    needs: [native, linux, linux-features, linux-interop, macos, ios, windows, release-assets]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
