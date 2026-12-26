@@ -17,6 +17,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.rusttier.android.perapp.PerAppPolicy
 import org.rusttier.android.ui.ConnectionState
+import org.rusttier.android.ui.PeerObservation
+import org.rusttier.android.ui.PeerObservationStatus
 import org.rusttier.android.ui.MoonEndpointRow
 import org.rusttier.android.ui.PerAppRuntimeSummary
 import org.rusttier.android.ui.PortForwardConfig
@@ -101,6 +103,7 @@ internal object DaemonController {
         }
         checkNotNull(prefs).save(checked)
         val session = policies.connect(checked)
+        connectionState.value = ConnectionState()
         AppBackend.moonStore(context).apply {
             clearProbes()
             markInterruptedEdits()
@@ -171,13 +174,8 @@ internal object DaemonController {
                 check(networksResp.statusCode == 200) { "GET /network returned HTTP ${networksResp.statusCode}" }
                 val networksJson = JSONArray(networksResp.body)
 
-                val peersJson = if (fetchPeers) {
-                    val peersResp = UnixDaemonClient.request(
-                        cfg,
-                        "GET",
-                        "/peer?names=true&ips=true&speedTestNetworks=true",
-                    )
-                    if (peersResp.statusCode == 200) JSONArray(peersResp.body) else null
+                val peerRead = if (fetchPeers) DaemonMappers.readPeers {
+                    UnixDaemonClient.request(cfg, "GET", "/peer?names=true&ips=true&speedTestNetworks=true")
                 } else null
 
                 val moonVersion = moonRevision.get()
@@ -203,7 +201,7 @@ internal object DaemonController {
                 main.post {
                     if (session !== policies.connection) return@post
                     val (mappedProfiles, mappedState) = DaemonMappers.mapSnapshot(
-                        statusJson, networksJson, peersJson, labels, connectionState.value,
+                        statusJson, networksJson, peerRead, labels, connectionState.value, capsJson,
                     )
                     if (revision == networkRevision.get() && pendingNetworks.get() == null) {
                         profilesState.value = mappedProfiles
@@ -230,7 +228,12 @@ internal object DaemonController {
                     if (session !== policies.connection) return@post
                     policies.disconnected(session, message)
                     linkState.value = DaemonLinkStatus(error = message)
-                    connectionState.value = connectionState.value.copy(error = message)
+                    connectionState.value = connectionState.value.copy(
+                        error = message,
+                        peersObserved = false,
+                        peers = emptyList(),
+                        peerObservation = PeerObservation(PeerObservationStatus.Disconnected),
+                    )
                 }
             }
         }
@@ -388,21 +391,32 @@ internal object DaemonController {
 
     fun requestPeerIps(context: Context, peer: String, network: String) {
         init(context)
-        val peerId = nodeId(peer) ?: return
-        val networkId = network.trim().lowercase().takeIf(Profile::validId) ?: return
-        val cfg = checkNotNull(prefs).load()
-        actionExecutor.execute {
-            runCatching {
-                val body = JSONObject().put("networkId", networkId).toString()
-                val response = UnixDaemonClient.request(cfg, "POST", "/peer/$peerId/network-ips", body)
-                if (response.statusCode !in 200..299 && response.statusCode != 404 && response.statusCode != 405) {
-                    error("POST /peer/$peerId/network-ips returned HTTP ${response.statusCode}")
-                }
-            }.onFailure { reportError(it) }
+        val request = preparePeerIpRequest(peer, network) ?: return
+        actionExecutor.execute { runCatching(request).onFailure(::reportError) }
+    }
+
+    suspend fun submitPeerIpRequest(context: Context, peer: String, network: String): Boolean {
+        init(context)
+        val request = preparePeerIpRequest(peer, network) ?: return false
+        return withContext(actionDispatcher) { runCatching(request).getOrDefault(false) }
+    }
+
+    private fun preparePeerIpRequest(peer: String, network: String): (() -> Boolean)? {
+        val peerId = nodeId(peer) ?: return null
+        val networkId = network.trim().lowercase().takeIf(Profile::validId) ?: return null
+        val session = policies.connection
+        return {
+            check(session === policies.connection)
+            val body = JSONObject().put("networkId", networkId).toString()
+            val response = UnixDaemonClient.request(session.config, "POST", "/peer/$peerId/network-ips", body)
+            check(session === policies.connection)
+            check(response.statusCode in 200..299) { "POST /peer/$peerId/network-ips returned HTTP ${response.statusCode}" }
+            val accepted = JSONObject(response.body).getBoolean("requested")
             pollOnce()
             main.postDelayed({
-                if (visible && observePeers) pollOnce()
+                if (session === policies.connection && visible && observePeers) pollOnce()
             }, 400L)
+            accepted
         }
     }
 
@@ -439,7 +453,9 @@ internal object DaemonController {
 
     fun checkPeerSpeedSupport(context: Context?, requestJson: String): Boolean {
         if (context != null) init(context)
-        val cfg = prefs?.load() ?: return false
+        if (prefs == null) return false
+        val session = policies.connection
+        val cfg = session.config
         val request = runCatching { JSONObject(requestJson) }.getOrNull() ?: return false
         val peer = request.optString("peer")
         val network = request.optString("network")
@@ -449,17 +465,24 @@ internal object DaemonController {
         actionExecutor.execute {
             if (activeSupportToken.get() != token) return@execute
             val mapped = runCatching {
+                check(session === policies.connection)
                 val body = JSONObject().put("networkId", network).toString()
                 val response = UnixDaemonClient.request(cfg, "POST", "/peer/$peer/speed-test/support", body, timeoutMs = 10_000)
-                check(response.statusCode in 200..299) { "HTTP ${response.statusCode}" }
-                DaemonMappers.mapSpeedSupport(token, JSONObject(response.body))
+                val reply = when (response.statusCode) {
+                    in 200..299 -> JSONObject(response.body)
+                    404, 405, 501 -> JSONObject().put("status", "unsupported")
+                    else -> JSONObject().put("status", "service")
+                }
+                DaemonMappers.mapSpeedSupport(token, reply)
             }.getOrElse {
-                JSONObject().put("kind", "support").put("token", token).put("supported", false).toString()
+                DaemonMappers.mapSpeedSupport(token, JSONObject().put("status", "service"))
             }
             main.post {
                 if (activeSupportToken.get() == token) {
                     activeSupportToken.set(null)
-                    AppBackend.speedController(checkNotNull(appContext)).receiveSupport(JSONObject(mapped))
+                    val result = if (session === policies.connection) mapped
+                        else DaemonMappers.mapSpeedSupport(token, JSONObject().put("status", "service"))
+                    AppBackend.speedController(checkNotNull(appContext)).receiveSupport(JSONObject(result))
                 }
             }
         }

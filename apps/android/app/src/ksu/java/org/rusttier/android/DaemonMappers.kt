@@ -10,6 +10,8 @@ import org.rusttier.android.ui.MoonEntry
 import org.rusttier.android.ui.MoonRoot
 import org.rusttier.android.ui.Peer
 import org.rusttier.android.ui.PeerIp
+import org.rusttier.android.ui.PeerObservation
+import org.rusttier.android.ui.PeerObservationStatus
 import org.rusttier.android.ui.PeerNameSettings
 import org.rusttier.android.ui.PerAppRuntimeSummary
 import org.rusttier.android.ui.PortForwardActiveStatus
@@ -22,13 +24,34 @@ import org.rusttier.android.ui.Profile
 import org.rusttier.android.ui.moonId
 import org.rusttier.android.ui.nodeId
 
+/** null means observing was not requested. A failed read is always explicit. */
+internal data class DaemonPeerRead(val observation: PeerObservation, val peers: List<Peer> = emptyList())
+
 internal object DaemonMappers {
+    fun readPeers(fetch: () -> DaemonHttpResponse): DaemonPeerRead = try {
+        val response = fetch()
+        when (response.statusCode) {
+            200 -> {
+                val rows = JSONArray(response.body)
+                val peers = mapPeers(rows)
+                // Do not turn a malformed response into "no peers" or crash LazyColumn on duplicate keys.
+                check(peers.size == rows.length() && peers.distinctBy(Peer::id).size == peers.size)
+                DaemonPeerRead(PeerObservation.success(peers), peers)
+            }
+            404, 405, 501 -> DaemonPeerRead(PeerObservation(PeerObservationStatus.Unsupported))
+            else -> DaemonPeerRead(PeerObservation(PeerObservationStatus.Failed))
+        }
+    } catch (_: Exception) {
+        DaemonPeerRead(PeerObservation(PeerObservationStatus.Failed))
+    }
+
     fun mapSnapshot(
         statusJson: JSONObject,
         networksJson: JSONArray,
-        peersJson: JSONArray?,
+        peerRead: DaemonPeerRead?,
         labels: Map<String, String>,
         previous: ConnectionState,
+        capabilities: JSONObject = JSONObject(),
     ): Pair<List<Profile>, ConnectionState> {
         val nodeId = statusJson.optString("address").ifBlank { null }
         val nodeOnline = statusJson.optBoolean("online", false)
@@ -81,7 +104,20 @@ internal object DaemonMappers {
             )
         }
 
-        val peers = if (peersJson != null) mapPeers(peersJson) else previous.peers
+        val prior = previous.takeIf { nodeId != null && it.nodeId == nodeId }
+        val observation = when {
+            peerRead == null -> prior?.peerObservation ?: PeerObservation(PeerObservationStatus.Loading)
+            peerRead.observation.status == PeerObservationStatus.Failed ->
+                PeerObservation(PeerObservationStatus.Failed, prior?.peerObservation?.updatedAtMillis)
+            else -> peerRead.observation
+        }.copy(
+            supportsIpRequest = capabilities.optBoolean("peerNetworkIps", true),
+            supportsSpeedTest = capabilities.optBoolean("peerSpeedTest", true),
+        )
+        val peers = when {
+            peerRead == null || observation.status == PeerObservationStatus.Failed -> prior?.peers.orEmpty()
+            else -> peerRead.peers
+        }
         val primary = selected.mapNotNull(states::get).firstOrNull { it.interfaceReady }
             ?: selected.mapNotNull(states::get).firstOrNull()
         val combined = ConnectionState(
@@ -95,7 +131,8 @@ internal object DaemonMappers {
             authUrl = primary?.authUrl,
             hostedOidcRequired = primary?.hostedOidcRequired == true,
             addresses = addresses,
-            peersObserved = peersJson != null || previous.peersObserved,
+            peersObserved = observation.current,
+            peerObservation = observation,
             peers = peers,
             selectedProfiles = selected,
             profiles = states,
@@ -292,8 +329,11 @@ internal object DaemonMappers {
         val out = JSONObject().put("kind", "support").put("token", token)
         when (reply.optString("status")) {
             "confirmed" -> out.put("supported", true).put("moonEndpoint", reply.optBoolean("moonEndpoint", false))
-            "unauthorized" -> out.put("supported", false).put("error", "unauthorized")
-            else -> out.put("supported", false)
+            "unauthorized", "shared-network-required" -> out.put("supported", false).put("error", "unauthorized")
+            "busy" -> out.put("supported", false).put("error", "busy")
+            "unconfirmed" -> out.put("supported", false)
+            "unsupported" -> out.put("supported", false).put("error", "unsupported")
+            else -> out.put("supported", false).put("error", "service")
         }
         return out.toString()
     }

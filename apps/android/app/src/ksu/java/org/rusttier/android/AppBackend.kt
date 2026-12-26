@@ -208,6 +208,9 @@ internal object AppBackend {
             DaemonController.requestPeerIps(app, peer, network)
         }
 
+        override suspend fun submitPeerIpRequest(peer: String, network: String): Boolean =
+            DaemonController.submitPeerIpRequest(app, peer, network)
+
         override fun savePeerName(peer: String?, name: String?) {
             peerNameStore.save(peer, name)
         }

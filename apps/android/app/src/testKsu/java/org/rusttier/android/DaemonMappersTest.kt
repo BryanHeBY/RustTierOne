@@ -10,9 +10,49 @@ import org.junit.Test
 import org.rusttier.android.ui.ConnectionState
 import org.rusttier.android.ui.MoonEndpointRow
 import org.rusttier.android.ui.PeerIp
+import org.rusttier.android.ui.PeerObservationStatus
 import org.rusttier.android.ui.SpeedDiagnostics
 
 class DaemonMappersTest {
+    @Test
+    fun peerReadsDistinguishUnsupportedFailedEmptyAndCachedData() {
+        fun read(code: Int, body: String = "[]") = DaemonMappers.readPeers { DaemonHttpResponse(code, body, 0) }
+        val node = JSONObject().put("address", "1122334455")
+        fun state(read: DaemonPeerRead?, prior: ConnectionState = ConnectionState()) =
+            DaemonMappers.mapSnapshot(node, JSONArray(), read, emptyMap(), prior,
+                JSONObject().put("peerNetworkIps", false).put("peerSpeedTest", false)).second
+        val valid = read(200, """[{"address":"aabbccddee","role":"LEAF"}]""")
+        val first = state(valid)
+        assertEquals(PeerObservationStatus.Observed, first.peerObservation?.status)
+        assertFalse(first.peerObservation!!.supportsIpRequest)
+        assertFalse(first.peerObservation!!.supportsSpeedTest)
+        assertTrue(first.peersObserved)
+        assertEquals(first.peerObservation, state(null, first).peerObservation)
+        assertEquals(PeerObservationStatus.Loading, state(null).peerObservation?.status)
+        for (failure in listOf(read(500), read(200, "invalid"), read(200, "[{}]"),
+            DaemonMappers.readPeers { throw java.io.IOException("timeout") })) {
+            val failed = state(failure, first)
+            assertEquals(PeerObservationStatus.Failed, failed.peerObservation?.status)
+            assertFalse(failed.peersObserved)
+            assertEquals(first.peers, failed.peers)
+            assertEquals(first.peerObservation?.updatedAtMillis, failed.peerObservation?.updatedAtMillis)
+        }
+        assertEquals(PeerObservationStatus.Unsupported, state(read(404), first).peerObservation?.status)
+        assertEquals(PeerObservationStatus.Empty, state(read(200), first).peerObservation?.status)
+        node.put("address", "ffeeddccbb")
+        assertTrue(state(read(500), first).peers.isEmpty())
+    }
+
+    @Test
+    fun speedSupportErrorsStayDistinctFromAnUnansweredHandshake() {
+        fun map(status: String) = JSONObject(DaemonMappers.mapSpeedSupport("token", JSONObject().put("status", status)))
+        assertFalse(map("unconfirmed").has("error"))
+        assertEquals("unauthorized", map("shared-network-required").getString("error"))
+        assertEquals("busy", map("busy").getString("error"))
+        assertEquals("service", map("unrecognized").getString("error"))
+        assertEquals("unsupported", map("unsupported").getString("error"))
+    }
+
     @Test
     fun mapsStatusNetworksAndPeersIntoConnectionState() {
         val status = JSONObject().put("address", "1234567890").put("online", true)
@@ -56,7 +96,8 @@ class DaemonMappersTest {
                 .put("paths", JSONArray())
         )
         val (profiles, state) = DaemonMappers.mapSnapshot(
-            status, networks, peers, mapOf("aabbccddee000001" to "My Home"), ConnectionState(),
+            status, networks, DaemonMappers.readPeers { DaemonHttpResponse(200, peers.toString(), 0) },
+            mapOf("aabbccddee000001" to "My Home"), ConnectionState(),
         )
         assertEquals(2, profiles.size)
         assertEquals("My Home", profiles[0].title)
