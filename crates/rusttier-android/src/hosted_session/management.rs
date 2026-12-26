@@ -46,23 +46,31 @@ pub(super) async fn manage_requests(
                 let streams = streams.clone();
                 let bindings = bindings.clone();
                 tasks.spawn(async move {
-                    let result = execute_management(
-                        &handle,
-                        &node,
-                        &streams,
-                        &bindings,
-                        cmd.epoch,
-                        cmd.token,
-                        cmd.request,
-                        cmd.cancel,
-                    )
-                    .await;
-                    let mut state = handle.state.lock().unwrap();
-                    state.active_requests.remove(&cmd.token);
-                    drop(state);
-                    if let Some(reply) = result {
-                        let _ = handle.host.publish_management(&reply.to_string());
-                    }
+                    let mut cancelled = cmd.cancel.clone();
+                    let run = execute_management(
+                        &handle, &node, &streams, &bindings, cmd.epoch, cmd.token,
+                        &cmd.request, cmd.cancel,
+                    );
+                    // Covers multi-address resolution, qualification and both
+                    // measurement directions (at most ten seconds each).
+                    let deadline = std::time::Duration::from_secs(60);
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancelled.wait_for(|v| *v) => None,
+                        answer = tokio::time::timeout(deadline, run) => match answer {
+                            Ok(answer) => answer,
+                            Err(_) => Some(command_status(cmd.epoch, cmd.token, &cmd.request, "timeout")),
+                        },
+                    };
+                    let Some(cancelled) = handle.state.lock().unwrap().finish_request(cmd.epoch, cmd.token) else {
+                        return;
+                    };
+                    let reply = if cancelled {
+                        command_status(cmd.epoch, cmd.token, &cmd.request, "cancelled")
+                    } else {
+                        result.unwrap_or_else(|| command_status(cmd.epoch, cmd.token, &cmd.request, "unavailable"))
+                    };
+                    let _ = handle.host.publish_management(&reply.to_string());
                 });
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
@@ -218,7 +226,7 @@ async fn execute_management(
     bindings: &watch::Receiver<Arc<Binding>>,
     epoch: i64,
     token: i64,
-    request: Value,
+    request: &Value,
     mut cancel: watch::Receiver<bool>,
 ) -> Option<Value> {
     if *cancel.borrow() || handle.management_epoch() != epoch {
@@ -380,8 +388,20 @@ async fn execute_management(
                 .await,
             )
         }
-        _ => None,
+        _ => Some(command_status(epoch, token, request, "unsupported")),
     }
+}
+
+fn command_status(epoch: i64, token: i64, request: &Value, state: &str) -> Value {
+    // Only return the routing fields. A command can contain large signed definitions.
+    let mut reply = json!({
+        "epoch": epoch.to_string(), "token": token.to_string(),
+        "kind": request.get("kind").and_then(Value::as_str).unwrap_or("unknown"), "state": state,
+    });
+    if let Some(target) = request.get("target").and_then(MoonTargetKey::from_json) {
+        reply["target"] = target.json();
+    }
+    reply
 }
 
 #[cfg(test)]
@@ -391,6 +411,18 @@ mod tests {
         DisplayedPeerName, Identity, ManagedMoon, Moon, MoonRoot, PeerInfo, PeerNameSource,
         PeerNetworkIp, PeerPath, PeerRole,
     };
+
+    #[test]
+    fn fallback_status_retains_ticket_and_target_without_command_data() {
+        let target =
+            json!({"world":"1","root":"2","network":"3","revision":"4","endpoint":"host/9993"});
+        let request = json!({"kind":"probe_moon","target":target,"definition":"private"});
+        let reply = command_status(5, 6, &request, "timeout");
+        assert_eq!(
+            reply,
+            json!({"epoch":"5","token":"6","kind":"probe_moon","target":target,"state":"timeout"})
+        );
+    }
 
     #[test]
     fn peers_reply_reports_state_latency_ms_and_paths() {

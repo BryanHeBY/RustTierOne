@@ -107,6 +107,23 @@ impl SharedState {
         inbox
     }
 
+    /// Retirement and completion race for the same entry. Only the winner
+    /// owns a terminal receipt. Never publish callbacks while holding state.
+    pub(super) fn finish_request(&mut self, epoch: i64, token: i64) -> Option<bool> {
+        if self.stopped
+            || self.management_epoch != epoch
+            || self.active_requests.get(&token)?.epoch != epoch
+        {
+            return None;
+        }
+        let entry = self.active_requests.remove(&token)?;
+        let cancelled = *entry.cancel.borrow();
+        if cancelled {
+            self.qualifications.remove(&token);
+        }
+        Some(cancelled)
+    }
+
     pub(super) fn bump_management_epoch(&mut self) -> Vec<(i64, i64)> {
         let retired: Vec<(i64, i64)> = std::mem::take(&mut self.active_requests)
             .into_iter()
@@ -435,54 +452,46 @@ impl HostedSessionHandle {
         };
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        // Reserve before making the request visible to epoch retirement. A
+        // rejected submission must never produce a callback for a phantom token.
+        let Ok(slot) = tx.try_reserve() else { return 0 };
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        if token <= 0
+            || state.stopped
+            || state.management_epoch != epoch
+            || state.active_requests.len() >= MAX_MANAGEMENT_REQUESTS
         {
-            let Ok(mut state) = self.state.lock() else {
-                return 0;
-            };
-            if state.stopped
-                || state.management_epoch != epoch
-                || state.active_requests.len() >= MAX_MANAGEMENT_REQUESTS
-            {
-                return 0;
-            }
-            state.active_requests.insert(
-                token,
-                ActiveManagementRequest {
-                    epoch,
-                    cancel: cancel_tx,
-                },
-            );
-        }
-        if tx
-            .try_send(ManagementCommand {
-                epoch,
-                token,
-                request,
-                cancel: cancel_rx,
-            })
-            .is_err()
-        {
-            if let Ok(mut state) = self.state.lock() {
-                state.active_requests.remove(&token);
-            }
             return 0;
         }
+        state.active_requests.insert(
+            token,
+            ActiveManagementRequest {
+                epoch,
+                cancel: cancel_tx,
+            },
+        );
+        slot.send(ManagementCommand {
+            epoch,
+            token,
+            request,
+            cancel: cancel_rx,
+        });
         token
     }
 
     pub(crate) fn cancel_management(&self, epoch: i64, token: i64) -> bool {
-        let Ok(mut state) = self.state.lock() else {
+        let Ok(state) = self.state.lock() else {
             return false;
         };
         if state.stopped || state.management_epoch != epoch {
             return false;
         }
-        if let Some(entry) = state.active_requests.remove(&token) {
-            let _ = entry.cancel.send(true);
-            true
-        } else {
-            false
-        }
+        state
+            .active_requests
+            .get(&token)
+            .is_some_and(|entry| entry.epoch == epoch && !entry.cancel.send_replace(true))
     }
 
     pub(crate) fn acknowledge(
@@ -783,6 +792,26 @@ mod tests {
         let (accepted, _) = state.acknowledge(route, 1, 1, 1);
         assert!(accepted);
         assert!(new_gate.is_active());
+    }
+
+    #[test]
+    fn cancellation_retirement_and_completion_have_one_terminal_owner() {
+        let mut state = SharedState::default();
+        let request = || ActiveManagementRequest {
+            epoch: 1,
+            cancel: watch::channel(false).0,
+        };
+        for token in 1..=3 {
+            state.active_requests.insert(token, request());
+        }
+        assert_eq!(state.finish_request(2, 1), None);
+        assert_eq!(state.finish_request(1, 1), Some(false));
+        assert_eq!(state.finish_request(1, 1), None);
+        state.active_requests[&2].cancel.send_replace(true);
+        assert_eq!(state.finish_request(1, 2), Some(true));
+        assert_eq!(state.bump_management_epoch(), vec![(3, 1)]);
+        assert_eq!(state.finish_request(1, 3), None);
+        assert_eq!(state.finish_request(2, 3), None);
     }
 
     #[test]
