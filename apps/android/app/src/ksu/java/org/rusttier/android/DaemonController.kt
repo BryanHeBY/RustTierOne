@@ -19,6 +19,7 @@ import org.rusttier.android.perapp.PerAppPolicy
 import org.rusttier.android.ui.ConnectionState
 import org.rusttier.android.ui.PeerObservation
 import org.rusttier.android.ui.PeerObservationStatus
+import org.rusttier.android.ui.MoonEditFailure
 import org.rusttier.android.ui.MoonEndpointRow
 import org.rusttier.android.ui.PerAppRuntimeSummary
 import org.rusttier.android.ui.PortForwardConfig
@@ -51,6 +52,9 @@ internal object DaemonController {
         UnixDaemonClient.request(config, method, path, body, extraHeaders = headers)
     }
     private val moonInspector = DaemonMoonInspector({ policies.connection }) { config, method, path, body ->
+        UnixDaemonClient.request(config, method, path, body)
+    }
+    private val moonEdits = DaemonMoonEdits(actionExecutor, { main.post(it) }, { policies.connection }) { config, method, path, body ->
         UnixDaemonClient.request(config, method, path, body)
     }
     val supportsMoonFileImport: Boolean get() = moonInspector.available
@@ -110,13 +114,11 @@ internal object DaemonController {
         }
         checkNotNull(prefs).save(checked)
         val session = policies.connect(checked)
+        moonEdits.revokeStale()
         moonInspector.clear()
         connectionState.value = ConnectionState()
         profilesState.value = emptyList()
-        AppBackend.moonStore(context).apply {
-            clearProbes()
-            markInterruptedEdits()
-        }
+        AppBackend.moonStore(context).clearProbes()
         networkError = null
         pendingNetworks.set(null)
         networkRevision.incrementAndGet()
@@ -237,6 +239,8 @@ internal object DaemonController {
                 main.post {
                     if (session !== policies.connection) return@post
                     policies.disconnected(session, message)
+                    moonEdits.revokeStale()
+                    AppBackend.moonStore(context).clearProbes()
                     moonInspector.clear()
                     linkState.value = DaemonLinkStatus(error = message)
                     connectionState.value = connectionState.value.copy(
@@ -330,29 +334,17 @@ internal object DaemonController {
 
     private fun editMoon(context: Context, id: String, body: String?) {
         init(context)
-        val session = policies.connection
         val store = AppBackend.moonStore(context)
         val token = store.operationId(id) ?: return
-        actionExecutor.execute {
-            val result = runCatching {
-                check(policies.connection === session)
-                val response = if (body != null) {
-                    UnixDaemonClient.request(session.config, "POST", "/moon/managed", body)
-                } else {
-                    UnixDaemonClient.request(session.config, "DELETE", "/moon/$id")
-                }
-                check(response.statusCode in 200..299 || (body == null && response.statusCode == 404))
-                val readback = UnixDaemonClient.request(session.config, "GET", "/moon/managed")
-                check(readback.statusCode == 200)
-                DaemonMappers.mapManagedMoons(JSONArray(readback.body))
+        if (!store.markSubmitted(token)) return
+        moonEdits.submit(id, token, body) { receipt ->
+            if (store.operationId(id) != token || !store.isPending(token)) return@submit
+            moonRevision.incrementAndGet()
+            when (receipt) {
+                is MoonEditReceipt.Confirmed -> store.applyDaemonSnapshot(receipt.moons, receipt.choices, token)
+                is MoonEditReceipt.Failed -> store.rejectEdit(token, receipt.reason)
             }
-            main.post {
-                if (session !== policies.connection || store.operationId(id) != token) return@post
-                moonRevision.incrementAndGet()
-                result.onSuccess { (moons, choices) -> store.applyDaemonSnapshot(moons, choices, token) }
-                    .onFailure { store.rejectEdit(token) }
-                pollOnce()
-            }
+            if (receipt !is MoonEditReceipt.Failed || receipt.reason != MoonEditFailure.Revoked) pollOnce()
         }
     }
 

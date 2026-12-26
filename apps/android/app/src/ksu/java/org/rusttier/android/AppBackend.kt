@@ -222,10 +222,7 @@ internal object AppBackend {
             moonStore.add(id, seed, name.orEmpty(), definitionHex)
         }
 
-        override fun retryMoonEdit(id: String): Boolean {
-            moonStore.retry(id)
-            return true
-        }
+        override fun retryMoonEdit(id: String): Boolean = moonStore.retry(id)
 
         override fun removeMoon(id: String) {
             moonStore.remove(id)
