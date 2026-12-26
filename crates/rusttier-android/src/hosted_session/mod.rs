@@ -25,7 +25,7 @@ const QUALIFICATION_TTL: Duration = Duration::from_secs(120);
 
 #[cfg(feature = "hosted-service-ports")]
 pub(super) use state::HostedOwnedIpGate;
-pub(super) use state::HostedSessionHandle;
+pub(super) use state::{HostedSessionHandle, ManagementRefusal};
 
 pub(super) async fn run(
     handle: Arc<HostedSessionHandle>,

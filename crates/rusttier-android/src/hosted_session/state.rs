@@ -20,6 +20,17 @@ use super::{MAX_JSON_BYTES, MAX_MANAGEMENT_REQUESTS};
 use crate::hosted_bridge::HostedHost;
 use crate::moons::hex_id;
 
+/// JNI callers only accept positive tokens. Zero preserves the original,
+/// unspecified failure and negative values never own a callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i64)]
+pub(crate) enum ManagementRefusal {
+    Unconfirmed = 0,
+    Busy = -1,
+    Revoked = -2,
+    Rejected = -3,
+}
+
 #[derive(Clone)]
 pub(crate) struct HostedOwnedIpGate(Arc<RwLock<bool>>);
 
@@ -95,6 +106,45 @@ impl Default for SharedState {
 }
 
 impl SharedState {
+    fn admit_request(
+        &mut self,
+        tx: &mpsc::Sender<ManagementCommand>,
+        epoch: i64,
+        token: i64,
+        request: serde_json::Value,
+    ) -> Result<i64, ManagementRefusal> {
+        if self.stopped || self.management_epoch != epoch {
+            return Err(ManagementRefusal::Revoked);
+        }
+        if token <= 0 {
+            return Err(ManagementRefusal::Unconfirmed);
+        }
+        // Reserve before registration. A rejected submission cannot produce
+        // a phantom callback when this epoch retires.
+        let slot = tx.try_reserve().map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => ManagementRefusal::Busy,
+            mpsc::error::TrySendError::Closed(_) => ManagementRefusal::Revoked,
+        })?;
+        if self.active_requests.len() >= MAX_MANAGEMENT_REQUESTS {
+            return Err(ManagementRefusal::Busy);
+        }
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_requests.insert(
+            token,
+            ActiveManagementRequest {
+                epoch,
+                cancel: cancel_tx,
+            },
+        );
+        slot.send(ManagementCommand {
+            epoch,
+            token,
+            request,
+            cancel: cancel_rx,
+        });
+        Ok(token)
+    }
+
     fn invalidate_packets(&mut self) {
         // A packet may still be waiting in the frame or IP channel when
         // ack_watch wakes a reader with the replacement installation's gate.
@@ -448,51 +498,29 @@ impl HostedSessionHandle {
             .map_or(0, |state| state.management_epoch)
     }
 
-    pub(crate) fn request_management(&self, epoch: i64, encoded: String) -> i64 {
-        if epoch <= 0 || encoded.len() > MAX_JSON_BYTES || self.stopped.load(Ordering::Acquire) {
-            return 0;
+    pub(crate) fn request_management(
+        &self,
+        epoch: i64,
+        encoded: String,
+    ) -> Result<i64, ManagementRefusal> {
+        if epoch <= 0 || self.stopped.load(Ordering::Acquire) {
+            return Err(ManagementRefusal::Revoked);
         }
-        let Ok(request) = serde_json::from_str::<serde_json::Value>(&encoded) else {
-            return 0;
-        };
-        let tx = {
-            let Ok(guard) = self.mgmt_tx.lock() else {
-                return 0;
-            };
-            guard.clone()
-        };
-        let Some(tx) = tx else {
-            return 0;
-        };
+        if encoded.len() > MAX_JSON_BYTES {
+            return Err(ManagementRefusal::Rejected);
+        }
+        let request = serde_json::from_str(&encoded).map_err(|_| ManagementRefusal::Rejected)?;
+        let tx = self
+            .mgmt_tx
+            .lock()
+            .map_err(|_| ManagementRefusal::Unconfirmed)?
+            .clone()
+            .ok_or(ManagementRefusal::Revoked)?;
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        // Reserve before making the request visible to epoch retirement. A
-        // rejected submission must never produce a callback for a phantom token.
-        let Ok(slot) = tx.try_reserve() else { return 0 };
-        let Ok(mut state) = self.state.lock() else {
-            return 0;
-        };
-        if token <= 0
-            || state.stopped
-            || state.management_epoch != epoch
-            || state.active_requests.len() >= MAX_MANAGEMENT_REQUESTS
-        {
-            return 0;
-        }
-        state.active_requests.insert(
-            token,
-            ActiveManagementRequest {
-                epoch,
-                cancel: cancel_tx,
-            },
-        );
-        slot.send(ManagementCommand {
-            epoch,
-            token,
-            request,
-            cancel: cancel_rx,
-        });
-        token
+        self.state
+            .lock()
+            .map_err(|_| ManagementRefusal::Unconfirmed)?
+            .admit_request(&tx, epoch, token, request)
     }
 
     pub(crate) fn cancel_management(&self, epoch: i64, token: i64) -> bool {
@@ -806,6 +834,36 @@ mod tests {
         let (accepted, _) = state.acknowledge(route, 1, 1, 1);
         assert!(accepted);
         assert!(new_gate.is_active());
+    }
+
+    #[test]
+    fn management_refusals_never_register_a_callback_or_return_a_token() {
+        use ManagementRefusal::{Busy, Rejected, Revoked, Unconfirmed};
+        assert_eq!(
+            [Busy, Revoked, Rejected, Unconfirmed].map(|r| r as i64),
+            [-1, -2, -3, 0]
+        );
+        let mut state = SharedState::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let read = json!({"kind":"moons"});
+        assert_eq!(state.admit_request(&tx, 1, 1, read.clone()), Ok(1));
+        assert_eq!(state.admit_request(&tx, 1, 2, read.clone()), Err(Busy));
+        assert_eq!(state.admit_request(&tx, 2, 3, read.clone()), Err(Revoked));
+        assert_eq!(rx.try_recv().unwrap().token, 1);
+        assert!(rx.try_recv().is_err());
+        for token in 2..=MAX_MANAGEMENT_REQUESTS as i64 {
+            assert_eq!(state.admit_request(&tx, 1, token, read.clone()), Ok(token));
+            assert_eq!(rx.try_recv().unwrap().token, token);
+        }
+        // The queue drained, but the outstanding-work limit still applies.
+        let next = MAX_MANAGEMENT_REQUESTS as i64 + 1;
+        assert_eq!(state.admit_request(&tx, 1, next, read.clone()), Err(Busy));
+        assert_eq!(state.finish_request(1, next), None);
+        assert_eq!(state.finish_request(1, 1), Some(false));
+        assert_eq!(state.admit_request(&tx, 1, next, read.clone()), Ok(next));
+        drop(rx);
+        assert_eq!(state.admit_request(&tx, 1, next + 1, read), Err(Revoked));
+        assert_eq!(state.bump_management_epoch().len(), MAX_MANAGEMENT_REQUESTS);
     }
 
     #[test]

@@ -82,6 +82,31 @@ Recompile host adapters and update any IPC messages carrying profiles or port st
   Ask the user to confirm the source, then pass the same bytes as `definitionHex`
   to `applyMoon` with a ready management scope. Inspection alone grants no trust.
 
+### Moon edits and selective retry
+
+The existing `applyMoon`, `deorbit` and `readMoons` methods still return nullable tokens.
+Use `submitApplyMoon`, `submitDeorbit` and `submitReadMoons` to distinguish admission failures.
+
+1. On the main thread, capture the local edit token from `LocalMoonStore.operationId(id)`.
+   Keep offline changes queued. At dispatch, call `store.markSubmitted(editToken)` and
+   stop if it returns false. The confirmation deadline runs once for 30 seconds.
+2. Submit on a worker. Keep the `HostedMoonAdmission.Accepted` handle with the original
+   session, epoch and local edit token. Serialize admission and `publishManagement`
+   delivery so early callbacks wait for the handle. Pass callbacks from that session
+   to `accepted.terminal(origin, encoded)`. Ignore null results.
+3. After `HostedMoonEditResult.Applied`, submit a fresh `submitReadMoons` request and
+   associate its handle with the same local edit. On its matching `Readback`, call
+   `store.confirmEdit(editToken, result.entriesJson)` on the main thread. Removal requires
+   confirmed absence. Never substitute an empty list for a failed read.
+4. For `Refused` or `Failed`, call
+   `store.rejectEdit(editToken, MoonEditFailure.fromCode(reason.code))` on the main thread.
+   Codes cover busy, timeout, rejection, cancellation, revoked management and unconfirmed
+   outcomes. Refresh after timeout or cancellation to determine what took effect.
+   An older JNI library returning zero leaves the change unconfirmed.
+5. Show `MoonEntry.editFailure` and retry one change with `store.retry(id, entry.editToken)`.
+   Each retry has a new token. Other failed edits stay out of subsequent submissions.
+   After a process restart, submitted changes without terminal receipts remain unconfirmed.
+
 ## Check the integration
 
 Use JDK 17, Android SDK 36 and Gradle 9.4.1. Run from the extracted directory.

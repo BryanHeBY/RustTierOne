@@ -469,18 +469,36 @@ class RustTierHostedSession private constructor(
 
     @WorkerThread
     fun readMoons(scope: HostedManagement.Ready): Long? =
-        requestManagement(scope, JSONObject().put("kind", "moons"))
+        (submitReadMoons(scope) as? HostedMoonAdmission.Accepted)?.token
+
+    /** A readback has its own token, independent of the edit it confirms. */
+    @WorkerThread
+    fun submitReadMoons(scope: HostedManagement.Ready): HostedMoonAdmission =
+        submitMoon(scope, JSONObject().put("kind", "moons"))
 
     /** definitionHex may be supplied only for a signed file the user chose to trust. */
     @WorkerThread
     fun applyMoon(
         scope: HostedManagement.Ready, world: String, seed: String?, name: String?, definitionHex: String?,
-    ): Long? = requestManagement(scope, JSONObject().put("kind", "apply").put("world", world)
+    ): Long? = (submitApplyMoon(scope, world, seed, name, definitionHex) as? HostedMoonAdmission.Accepted)?.token
+
+    /** Like [applyMoon], only pass a user-confirmed signed file. Admission does not confirm the edit. */
+    @WorkerThread
+    fun submitApplyMoon(
+        scope: HostedManagement.Ready, world: String, seed: String?, name: String?, definitionHex: String?,
+    ): HostedMoonAdmission = submitMoon(scope, JSONObject().put("kind", "apply").put("world", world)
         .put("seed", seed).put("name", name).put("definition", definitionHex))
 
     @WorkerThread
     fun deorbit(scope: HostedManagement.Ready, world: String): Long? =
-        requestManagement(scope, JSONObject().put("kind", "deorbit").put("world", world))
+        (submitDeorbit(scope, world) as? HostedMoonAdmission.Accepted)?.token
+
+    @WorkerThread
+    fun submitDeorbit(scope: HostedManagement.Ready, world: String): HostedMoonAdmission =
+        submitMoon(scope, JSONObject().put("kind", "deorbit").put("world", world))
+
+    private fun submitMoon(scope: HostedManagement.Ready, request: JSONObject): HostedMoonAdmission =
+        moonAdmission(scope, request, managementCode(scope, request))
 
     /** Query locally before enabling the optional diagnostics; this sends no network traffic. */
     @WorkerThread
@@ -571,7 +589,7 @@ class RustTierHostedSession private constructor(
         if (closed.get() || scope.owner !== identity || !runCatching { proof.hasConsent() }.getOrDefault(false)) return null
         return moonRequests.submit(target, scope.epoch, binding, request, leg) { qualification ->
             val encoded = encodeTrackedMoonRequest(target, request, leg, qualification, liveProgress) ?: return@submit null
-            if (closed.get()) null else enqueueManagement(scope, encoded)
+            if (closed.get()) null else enqueueManagement(scope, encoded).takeIf { it > 0 }
         }
     }
 
@@ -604,16 +622,20 @@ class RustTierHostedSession private constructor(
         }.getOrDefault(false)
     }
 
-    private fun requestManagement(scope: HostedManagement.Ready, request: JSONObject): Long? {
+    private fun requestManagement(scope: HostedManagement.Ready, request: JSONObject): Long? =
+        managementCode(scope, request).takeIf { it > 0 }
+
+    private fun managementCode(scope: HostedManagement.Ready, request: JSONObject): Long {
         HostedFinalWrite.requireOutside()
-        if (closed.get() || scope.owner !== identity ||
-            !runCatching { proof.hasConsent() }.getOrDefault(false) || closed.get()) return null
+        if (closed.get() || scope.owner !== identity) return MANAGEMENT_REVOKED
+        val consent = runCatching { proof.hasConsent() }.getOrNull() ?: return 0
+        if (!consent || closed.get()) return MANAGEMENT_REVOKED
         return enqueueManagement(scope, request)
     }
 
-    private fun enqueueManagement(scope: HostedManagement.Ready, request: JSONObject): Long? = runCatching {
+    private fun enqueueManagement(scope: HostedManagement.Ready, request: JSONObject): Long = runCatching {
         RustTierHostedNative.requestManagement(id, scope.epoch, request.toString())
-    }.getOrNull()?.takeIf { it > 0 }
+    }.getOrDefault(0L)
 
     fun acknowledge(offer: HostedRouteOffer): Boolean {
         HostedFinalWrite.requireOutside()

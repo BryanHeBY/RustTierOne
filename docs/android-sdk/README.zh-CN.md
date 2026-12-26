@@ -46,6 +46,16 @@ dependencies {
 - **端口状态。** 由宿主生命周期独立维护 `HostedPortForwardingRuntimeBridge.currentOwner`。每次服务启动为 `HostedPortRuntimeOwner` 分配新实例 ID，代号均使用正数。每次尝试安装监听都要更新 `installationGeneration`。记录本次操作的 `owner` 和保存后的 `preferenceRevision`，通过 `HostedPortForwardingRuntimeSnapshot` 原样传回。即使草稿已变更，也从实际安装的配置取得 `activeNetworkId`、`activeConfigurationGeneration` 和 `readback.activeListeners`。撤出期间保留原所有者直到最终回执，失联时发布 `null`。关闭偏好保存后仍可能显示 `Stopping`。只有匹配的 `Withdrawn` 或 `Disabled` 回执带有 `retirementConfirmed = true` 才能确认资源已释放。
 - **Moon 文件。** API 33 及以上可将 `RustTierHost.inspectMoon` 委托给 `RustTierHostedSession.inspectMoon(bytes)`。它可在 VPN 授权和会话创建前离线返回 16 位十六进制世界 ID 或 `null`。仅当 `RustTierHostedSession.supportsMoonFileImport` 为真且宿主能提交文件时开启 `RustTierHostCapabilities.supportsMoonFileImport`。该开关默认关闭，保留 `supportsMoonManagement` 即可手动添加。检查文件不会建立初始信任。请用户确认来源后，在管理会话就绪时将原字节转成十六进制，作为 `definitionHex` 传给 `applyMoon`。
 
+### Moon 编辑与单项重试
+
+原来的 `applyMoon`、`deorbit` 和 `readMoons` 仍返回可空的请求编号。需要区分受理失败原因时，改用 `submitApplyMoon`、`submitDeorbit` 和 `submitReadMoons`。宿主保留自己的配色、权限和线程调度。
+
+1. 在主线程从 `LocalMoonStore.operationId(id)` 捕获编辑编号，随本次操作保存。离线草稿等待连接。真正提交时调用 `store.markSubmitted(editToken)`，若返回 false 则停止。此时开始一次 30 秒的确认计时。重复通知不会延长期限。
+2. 在工作线程发出请求。将 `HostedMoonAdmission.Accepted` 与原会话、管理代、原编辑编号一起保存。串行处理受理和 `publishManagement` 回调，避免漏掉早到的消息。将原会话的回调传入 `accepted.terminal(origin, encoded)`，返回 null 时忽略这条消息。
+3. 收到 `HostedMoonEditResult.Applied` 后另发 `submitReadMoons`，按新的管理请求编号关联到同一个本地编辑。收到匹配的 `Readback` 后在主线程调用 `store.confirmEdit(editToken, result.entriesJson)`。退轨必须确认该 Moon 已从列表消失，读回失败不能用空列表代替。
+4. 对于受理阶段的 `Refused` 和执行阶段的 `Failed`，在主线程调用 `store.rejectEdit(editToken, MoonEditFailure.fromCode(reason.code))`。支持繁忙、超时、拒绝、取消、管理会话撤销和未确认。超时或取消后仍需刷新实际状态。旧版 JNI 仅返回零时按未确认处理。
+5. 详情页可用 `MoonEntry.editFailure` 显示原因，使用 `store.retry(id, entry.editToken)` 只重试选中项。重试会生成新编号，旧回执无法结束新请求。已失败项不会随其他编辑重发。进程中断前已提交但未收到终态的操作会保留为未确认。
+
 ## 验证接入
 
 准备 JDK 17、Android SDK 36 和 Gradle 9.4.1，在解压目录执行以下命令。

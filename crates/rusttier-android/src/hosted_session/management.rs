@@ -12,7 +12,7 @@ use super::moon_diagnostics::{
     MoonTargetKey, handle_measure_moon, handle_peer, handle_probe_moon, handle_qualify_moon,
 };
 use super::state::HostedSessionHandle;
-use crate::moons::hex_id;
+use crate::moons::{Edit, EditFailure};
 use crate::wire::Binding;
 
 pub(super) struct ActiveManagementRequest {
@@ -191,7 +191,7 @@ fn encode_moon_mutation_reply(
     epoch: i64,
     token: i64,
     world: &str,
-    err: Option<String>,
+    err: Option<EditFailure>,
 ) -> Value {
     json!({
         "kind": kind,
@@ -270,58 +270,32 @@ async fn execute_management(
                 &speed_networks,
             ))
         }
-        "moons" => {
-            let moons = node.managed_moons().await.ok()?;
-            Some(encode_moons_reply(epoch, token, moons))
-        }
-        "apply" => {
+        "moons" => Some(match node.managed_moons().await {
+            Ok(moons) => encode_moons_reply(epoch, token, moons),
+            Err(err) => json!({
+                "kind": kind, "epoch": epoch_str, "token": token_str,
+                "state": "error", "error": EditFailure::from(err),
+            }),
+        }),
+        "apply" | "deorbit" => {
             let world = request
                 .get("world")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let err = match hex_id(world, 16) {
-                Ok(world_id) => {
-                    let seed = request
-                        .get("seed")
-                        .and_then(Value::as_str)
-                        .map(|s| hex_id(s, 10))
-                        .transpose();
-                    let definition = request
-                        .get("definition")
-                        .and_then(Value::as_str)
-                        .map(hex::decode)
-                        .transpose()
-                        .map_err(|e| e.to_string());
-                    let name = request
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    match (seed, definition) {
-                        (Ok(seed), Ok(definition)) => node
-                            .configure_moon(world_id, seed, name, definition)
-                            .await
-                            .err()
-                            .map(|e| e.to_string()),
-                        (Err(e), _) | (_, Err(e)) => Some(e),
-                    }
-                }
-                Err(e) => Some(e),
+            let field = |key: &str| request.get(key).and_then(Value::as_str).map(str::to_owned);
+            let edit = Edit {
+                id: world.to_owned(),
+                seed: field("seed"),
+                name: field("name"),
+                definition: field("definition"),
+                remove: kind == "deorbit",
             };
             Some(encode_moon_mutation_reply(
-                "apply", epoch, token, world, err,
-            ))
-        }
-        "deorbit" => {
-            let world = request
-                .get("world")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let err = match hex_id(world, 16) {
-                Ok(world_id) => node.deorbit(world_id).await.err().map(|e| e.to_string()),
-                Err(e) => Some(e),
-            };
-            Some(encode_moon_mutation_reply(
-                "deorbit", epoch, token, world, err,
+                kind,
+                epoch,
+                token,
+                world,
+                edit.apply(node).await.err(),
             ))
         }
         "moon_diagnostics" => Some(encode_moon_diagnostics_reply(epoch, token)),
@@ -591,16 +565,23 @@ mod tests {
             assert_eq!(ok["world"], "1122334455667788");
             assert!(ok["error"].is_null());
 
-            let failed = encode_moon_mutation_reply(
-                kind,
-                4,
-                11,
-                "1122334455667788",
-                Some("invalid Moon".to_owned()),
-            );
-            assert_eq!(failed["kind"], kind);
-            assert_eq!(failed["state"], "error");
-            assert_eq!(failed["error"], "invalid Moon");
+            for (failure, code) in [
+                (EditFailure::Rejected, "rejected"),
+                (EditFailure::Busy, "busy"),
+                (EditFailure::Timeout, "timeout"),
+                (EditFailure::Cancelled, "cancelled"),
+                (EditFailure::Unconfirmed, "unconfirmed"),
+            ] {
+                let failed =
+                    encode_moon_mutation_reply(kind, 4, 11, "1122334455667788", Some(failure));
+                assert_eq!(
+                    failed,
+                    json!({
+                        "kind": kind, "epoch": "4", "token": "11", "state": "error",
+                        "world": "1122334455667788", "error": code,
+                    })
+                );
+            }
         }
     }
 

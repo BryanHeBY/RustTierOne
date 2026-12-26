@@ -18,7 +18,7 @@ use rusttier::{NodeHandle, OwnedIpInbox};
 use crate::hosted_evidence::{socket_matches_binding, tun_matches_name};
 #[cfg(feature = "hosted-service-ports")]
 use crate::hosted_session::HostedOwnedIpGate;
-use crate::hosted_session::{self, HostedSessionHandle};
+use crate::hosted_session::{self, HostedSessionHandle, ManagementRefusal};
 use crate::moon_paths::MoonHost;
 
 struct SessionRegistry<T> {
@@ -354,12 +354,14 @@ extern "system" fn Java_org_rusttier_android_RustTierHostedNative_requestManagem
     encoded: JString<'_>,
 ) -> jlong {
     let Some(handle) = lookup_session(session) else {
-        return 0;
+        return ManagementRefusal::Revoked as jlong;
     };
     let Ok(encoded) = env.get_string(&encoded).map(String::from) else {
-        return 0;
+        return ManagementRefusal::Rejected as jlong;
     };
-    handle.request_management(epoch, encoded)
+    handle
+        .request_management(epoch, encoded)
+        .unwrap_or_else(|reason| reason as jlong)
 }
 
 #[unsafe(no_mangle)]
