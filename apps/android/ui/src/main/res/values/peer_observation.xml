@@ -1,0 +1,16 @@
+<resources>
+    <string name="rusttier_peers_disconnected">Not connected. Connect to view peers.</string>
+    <string name="rusttier_peers_loading">Loading peers…</string>
+    <string name="rusttier_peers_unsupported">Peer discovery is unavailable on this host.</string>
+    <string name="rusttier_peers_failed">Could not refresh peers. Any previous results may be outdated.</string>
+    <string name="rusttier_peers_observed">Peers observed</string>
+    <string name="rusttier_peers_stale">Peer data is out of date. Refresh to continue.</string>
+    <string name="rusttier_peers_updated">%1$s · Last updated %2$s</string>
+    <string name="rusttier_peer_ips_disabled">This host cannot request peer IP addresses.</string>
+    <string name="rusttier_peer_ips_queued">Address request accepted. Only signed replies can appear here.</string>
+    <string name="rusttier_peer_ips_failed">Could not submit the address request. Check the connection and try again.</string>
+    <string name="rusttier_peer_speed_unsupported">This host does not support peer speed tests.</string>
+    <string name="rusttier_peer_speed_planet">Planet nodes cannot run speed tests.</string>
+    <string name="rusttier_peer_speed_no_network">An authorized network is required for testing.</string>
+    <string name="rusttier_peer_speed_check_failed">Could not check speed-test support. Check the service and retry.</string>
+</resources>

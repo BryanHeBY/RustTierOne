@@ -119,6 +119,7 @@ data class ConnectionState(
     val selectedProfiles: Set<String> = emptySet(),
     val profiles: Map<String, ConnectionState> = emptyMap(),
     val managedRoutes: List<String> = emptyList(),
+    val peerObservation: PeerObservation? = null,
 )
 
 // Native readiness and root connectivity arrive independently. Retain the first

@@ -1,0 +1,16 @@
+<resources>
+    <string name="rusttier_peers_disconnected">尚未连接，连接后可查看对端。</string>
+    <string name="rusttier_peers_loading">正在加载对端…</string>
+    <string name="rusttier_peers_unsupported">当前宿主不支持查看对端。</string>
+    <string name="rusttier_peers_failed">刷新对端失败，之前的结果可能已过期。</string>
+    <string name="rusttier_peers_observed">已获取对端列表</string>
+    <string name="rusttier_peers_stale">对端数据已过期，请刷新后再操作。</string>
+    <string name="rusttier_peers_updated">%1$s · 上次更新于 %2$s</string>
+    <string name="rusttier_peer_ips_disabled">当前宿主不支持主动查询对端 IP 地址。</string>
+    <string name="rusttier_peer_ips_queued">已受理地址查询，收到签名回复后将显示地址。</string>
+    <string name="rusttier_peer_ips_failed">未能提交地址查询，请检查连接后重试。</string>
+    <string name="rusttier_peer_speed_unsupported">当前宿主不支持对端测速。</string>
+    <string name="rusttier_peer_speed_planet">Planet 节点不支持测速。</string>
+    <string name="rusttier_peer_speed_no_network">测速需要已授权的网络。</string>
+    <string name="rusttier_peer_speed_check_failed">无法检查测速支持情况，请检查服务后重试。</string>
+</resources>

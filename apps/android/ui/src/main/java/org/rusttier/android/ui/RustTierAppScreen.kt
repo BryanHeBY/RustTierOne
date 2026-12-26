@@ -287,7 +287,7 @@ fun RustTierAppScreen(
                 }
             }
             1 -> Peers(host, connection, Modifier.padding(inset), moonNavigation) { moonNavigation = it }
-            2 -> Diagnostics(connection, capabilities.copyStyle, Modifier.padding(inset))
+            2 -> Diagnostics(connection, capabilities, Modifier.padding(inset))
             3 -> SettingsScreen(
                 host = host,
                 appearance = appearance,
@@ -465,17 +465,26 @@ private fun Peers(
     val nameSettings by host.peerNames.collectAsState()
     val speedCapabilities by host.speedSupport.collectAsState()
     val speedTestState by host.speedTestState.collectAsState()
-    val supportsSpeedTest = host.capabilities.supportsPeerSpeedTest
+    val observation = connection.observePeerAge(host.capabilities.supportsPeerObservation)
+    val supportsSpeedTest = host.capabilities.supportsPeerSpeedTest && observation.supportsSpeedTest
+    val supportsIpRequest = host.capabilities.supportsPeerIpRequest && observation.supportsIpRequest
+    val activeNetworks = connection.profiles.values.filter { it.status == "OK" && it.profileId != null }
     var aliasPeer by rememberSaveable { mutableStateOf<String?>(null) }
     var addressPeer by rememberSaveable { mutableStateOf<String?>(null) }
     var speedPeer by rememberSaveable { mutableStateOf<String?>(null) }
 
     MoonPeerList(host, connection, modifier, moonNavigation, navigate) {
-        if (connection.peers.isEmpty()) item {
-            Text(stringResource(R.string.rusttier_no_peers), Modifier.padding(vertical = 10.dp), color = colors.onSurfaceVariant)
+        item { PeerObservationLabel(observation) }
+        if (!host.capabilities.supportsPeerObservation) return@MoonPeerList
+        if (connection.peers.isNotEmpty() && (!supportsSpeedTest || !supportsIpRequest)) item {
+            Column {
+                if (!supportsSpeedTest) Text(stringResource(R.string.rusttier_peer_speed_unsupported), style = MaterialTheme.typography.bodySmall)
+                if (!supportsIpRequest) Text(stringResource(R.string.rusttier_peer_ips_disabled), style = MaterialTheme.typography.bodySmall)
+            }
         }
         items(connection.peers, key = Peer::id) { peer ->
             val sharedNetworks = speedNetworks(peer, connection)
+            val availability = peer.speedAvailability(host.capabilities, observation, sharedNetworks)
             val speedSupported = sharedNetworks.any { entry ->
                 entry.profileId?.let { speedCapabilities[SpeedSupportTarget(peer.id, it)]?.supports(moon = false) } == true
             }
@@ -547,8 +556,8 @@ private fun Peers(
                             val readable = stringResource(R.string.rusttier_peer_ips)
                             val entry = peer.networkIps.firstOrNull()
                             if (entry == null) {
-                                if (!peer.role.equals("planet", ignoreCase = true) &&
-                                    connection.profiles.values.any { it.status == "OK" }
+                                if (supportsIpRequest && observation.current &&
+                                    !peer.role.equals("planet", ignoreCase = true) && activeNetworks.isNotEmpty()
                                 ) {
                                     TextButton(onClick = { addressPeer = peer.id }) {
                                         Text(stringResource(R.string.rusttier_peer_ips_lookup))
@@ -580,8 +589,8 @@ private fun Peers(
                                 }
                             }
                         }
-                        if (supportsSpeedTest) {
-                            if (!speedSupported && sharedNetworks.isNotEmpty()) {
+                        if (availability == PeerSpeedAvailability.Available) {
+                            if (!speedSupported) {
                                 TextButton(onClick = { speedPeer = peer.id }) {
                                     Text(stringResource(R.string.rusttier_peer_speed_support_check))
                                 }
@@ -589,13 +598,19 @@ private fun Peers(
                             TextButton(onClick = { speedPeer = peer.id }, enabled = speedSupported) {
                                 Text(stringResource(R.string.rusttier_peer_speed_test))
                             }
+                        } else if (supportsSpeedTest && observation.current) {
+                            Text(
+                                stringResource(if (availability == PeerSpeedAvailability.Planet)
+                                    R.string.rusttier_peer_speed_planet else R.string.rusttier_peer_speed_no_network),
+                                color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                            )
                         }
                     }
                 }
             }
         }
     }
-    if (supportsSpeedTest) {
+    if (supportsSpeedTest && observation.current) {
         connection.peers.firstOrNull { it.id == speedPeer }?.let { peer ->
             SpeedTestDialog(
                 peerId = peer.id,
@@ -621,11 +636,6 @@ private fun Peers(
         }
     }
     connection.peers.firstOrNull { it.id == addressPeer }?.let { peer ->
-        val active = connection.profiles.values.filter { it.status == "OK" }
-        val single = active.singleOrNull()?.profileId
-        LaunchedEffect(peer.id, single) {
-            if (peer.networkIps.isEmpty() && single != null) host.requestPeerIps(peer.id, single)
-        }
         AlertDialog(
             onDismissRequest = { addressPeer = null },
             title = { Text(stringResource(R.string.rusttier_peer_ips)) },
@@ -643,13 +653,8 @@ private fun Peers(
                         Text(network, fontFamily = FontFamily.Monospace, color = colors.onSurfaceVariant)
                         addresses.forEach { Text(it.address, fontFamily = FontFamily.Monospace) }
                     }
-                    active.forEach { network ->
-                        network.profileId?.let { id ->
-                            val name = network.networkName?.takeIf(String::isNotBlank) ?: id
-                            TextButton(onClick = { host.requestPeerIps(peer.id, id) }) {
-                                Text(stringResource(R.string.rusttier_peer_ips_lookup_on, name))
-                            }
-                        }
+                    if (observation.current && !peer.role.equals("planet", true)) {
+                        PeerIpRequests(host, peer, activeNetworks, supportsIpRequest)
                     }
                 }
             },
@@ -661,9 +666,11 @@ private fun Peers(
 @Composable
 private fun Diagnostics(
     connection: ConnectionState,
-    copyStyle: RustTierCopyStyle,
+    capabilities: RustTierHostCapabilities,
     modifier: Modifier,
 ) {
+    val copyStyle = capabilities.copyStyle
+    val observation = connection.observePeerAge(capabilities.supportsPeerObservation)
     val context = LocalContext.current
     val clipboardLabel = stringResource(R.string.rusttier_diagnostics)
     val colors = RustTierTheme.colorScheme
@@ -696,6 +703,7 @@ private fun Diagnostics(
                 }
             }
         }
+        item { PeerObservationLabel(observation) }
         connection.error?.let { error -> item { Text(error, color = colors.error) } }
         item {
             FilledTonalButton(onClick = {
@@ -706,7 +714,9 @@ private fun Diagnostics(
                     .put("status", connection.status)
                     .put("online", connection.online)
                     .put("addresses", JSONArray(connection.addresses))
-                    .put("peerCount", connection.peers.size.takeIf { connection.peersObserved })
+                    .put("peerObservation", observation.status.name)
+                    .put("peersUpdatedAtMillis", observation.updatedAtMillis)
+                    .put("peerCount", connection.peers.size.takeIf { observation.current })
                     .toString(2)
                 copySensitiveText(context, clipboardLabel, report)
             }) { Text(stringResource(R.string.rusttier_copy_diagnostics)) }
