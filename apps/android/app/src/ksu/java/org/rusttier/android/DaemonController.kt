@@ -50,6 +50,13 @@ internal object DaemonController {
     private val policies = DaemonPolicies { config, method, path, body, headers ->
         UnixDaemonClient.request(config, method, path, body, extraHeaders = headers)
     }
+    private val moonInspector = DaemonMoonInspector({ policies.connection }) { config, method, path, body ->
+        UnixDaemonClient.request(config, method, path, body)
+    }
+    val supportsMoonFileImport: Boolean get() = moonInspector.available
+
+    fun inspectMoon(bytes: ByteArray): String? =
+        if (Looper.myLooper() == Looper.getMainLooper()) null else moonInspector.inspect(bytes)
 
     private var appContext: Context? = null
     private var prefs: DaemonPrefs? = null
@@ -103,7 +110,9 @@ internal object DaemonController {
         }
         checkNotNull(prefs).save(checked)
         val session = policies.connect(checked)
+        moonInspector.clear()
         connectionState.value = ConnectionState()
+        profilesState.value = emptyList()
         AppBackend.moonStore(context).apply {
             clearProbes()
             markInterruptedEdits()
@@ -214,6 +223,7 @@ internal object DaemonController {
                         peerUid = statusResp.peerUid,
                     )
                     if (responderEnabled != null) responderState.value = responderEnabled
+                    moonInspector.update(session, capsJson)
                     if (moonsJson != null && moonVersion == moonRevision.get()) {
                         val (moons, choices) = DaemonMappers.mapManagedMoons(moonsJson)
                         AppBackend.moonStore(context).applyDaemonSnapshot(moons, choices)
@@ -227,6 +237,7 @@ internal object DaemonController {
                 main.post {
                     if (session !== policies.connection) return@post
                     policies.disconnected(session, message)
+                    moonInspector.clear()
                     linkState.value = DaemonLinkStatus(error = message)
                     connectionState.value = connectionState.value.copy(
                         error = message,

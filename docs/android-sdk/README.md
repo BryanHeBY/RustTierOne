@@ -52,6 +52,36 @@ Copy the second JNI module directory under `maven/org/rusttier/` into the first
 repository, add both JNI dependencies and allow both ABIs. Keep each archive's
 manifest and examples separate. The Android C SDK uses a separate native API.
 
+## Upgrade an existing host
+
+Update the Kotlin and JNI dependencies together from the same source commit.
+Recompile host adapters and update any IPC messages carrying profiles or port status.
+
+- **Network removal.** Implement `suspend fun removeProfile(profile: Profile, isActive: Boolean): Boolean`
+  on `RustTierHost`. Keep the confirmed profile across waits. Recheck the active
+  selection before stopping and pass that exact profile to `LocalProfileStore.remove(profile)`.
+  On conflict, return `false` and ask for confirmation again. A custom store must
+  persist a fresh `Profile.revision` on every save or re-add and compare it atomically
+  at deletion. `Profile.json()` omits it. The UI disables removal without a revision.
+- **Port status.** Expose `HostedPortForwardingRuntimeBridge.currentOwner` independently
+  of callbacks. Give `HostedPortRuntimeOwner` a fresh instance ID per service start
+  and positive generations. Advance `installationGeneration` for each listener attempt.
+  Capture `owner` and the saved `preferenceRevision` for each operation and carry
+  them unchanged in `HostedPortForwardingRuntimeSnapshot`.
+  Report `activeNetworkId`, `activeConfigurationGeneration` and `readback.activeListeners`
+  from that installation, even after draft edits. Keep the retiring owner until
+  its final receipt, or publish `null` on disconnect. Saving Off can leave the UI
+  in `Stopping`. Only a matching `Withdrawn` or `Disabled` readback with
+  `retirementConfirmed` confirms cleanup.
+- **Moon files.** On API 33+, delegate `RustTierHost.inspectMoon` to
+  `RustTierHostedSession.inspectMoon(bytes)`. It returns a 16-digit hex world ID
+  or `null` offline, before consent or session creation. Enable
+  `RustTierHostCapabilities.supportsMoonFileImport` only when
+  `RustTierHostedSession.supportsMoonFileImport` is true and the host can apply
+  files. The default is off. Leave `supportsMoonManagement` on for manual entry.
+  Ask the user to confirm the source, then pass the same bytes as `definitionHex`
+  to `applyMoon` with a ready management scope. Inspection alone grants no trust.
+
 ## Check the integration
 
 Use JDK 17, Android SDK 36 and Gradle 9.4.1. Run from the extracted directory.
@@ -60,7 +90,8 @@ Use JDK 17, Android SDK 36 and Gradle 9.4.1. Run from the extracted directory.
 gradle -p examples :minimal-host:assembleRelease :compose-host:assembleRelease
 ```
 
-Both examples use R8 and a local debug signing key. On an isolated matching
+Both examples use R8 and a local debug signing key. They inspect a test Moon
+and reject its truncated copy before VPN consent. On an isolated matching
 device, grant VPN permission to exercise a native call, a callback and session
 close. The samples submit an empty profile list and create no tunnel or traffic.
 

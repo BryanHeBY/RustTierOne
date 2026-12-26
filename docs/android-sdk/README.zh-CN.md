@@ -38,6 +38,14 @@ dependencies {
 
 若一个应用需要同时支持两种 ABI，先确认两个 ZIP 的版本、源码提交相同。只将第二个包中 `maven/org/rusttier/` 下的 JNI 模块目录复制进第一个仓库，同时声明两项 JNI 依赖并允许两种 ABI。两份清单和示例分开保留。
 
+## 已接入宿主的升级步骤
+
+用同一源码提交的产物一起更新 Kotlin 和 JNI 依赖，重新编译宿主适配器。若跨进程传递网络条目或端口状态，同步更新 IPC 消息。
+
+- **网络删除。** 在 `RustTierHost` 实现 `suspend fun removeProfile(profile: Profile, isActive: Boolean): Boolean`。异步等待期间保留用户确认的原条目，停网前重新核对当前选择，删除时把原条目传给 `LocalProfileStore.remove(profile)`。冲突时返回 `false` 并请用户重新确认。自建存储要在每次保存或重新加入时生成并持久化新的 `Profile.revision`，删除时原子校验版本。`Profile.json()` 不含此字段，缺少版本时 UI 会禁用删除。
+- **端口状态。** 由宿主生命周期独立维护 `HostedPortForwardingRuntimeBridge.currentOwner`。每次服务启动为 `HostedPortRuntimeOwner` 分配新实例 ID，代号均使用正数。每次尝试安装监听都要更新 `installationGeneration`。记录本次操作的 `owner` 和保存后的 `preferenceRevision`，通过 `HostedPortForwardingRuntimeSnapshot` 原样传回。即使草稿已变更，也从实际安装的配置取得 `activeNetworkId`、`activeConfigurationGeneration` 和 `readback.activeListeners`。撤出期间保留原所有者直到最终回执，失联时发布 `null`。关闭偏好保存后仍可能显示 `Stopping`。只有匹配的 `Withdrawn` 或 `Disabled` 回执带有 `retirementConfirmed = true` 才能确认资源已释放。
+- **Moon 文件。** API 33 及以上可将 `RustTierHost.inspectMoon` 委托给 `RustTierHostedSession.inspectMoon(bytes)`。它可在 VPN 授权和会话创建前离线返回 16 位十六进制世界 ID 或 `null`。仅当 `RustTierHostedSession.supportsMoonFileImport` 为真且宿主能提交文件时开启 `RustTierHostCapabilities.supportsMoonFileImport`。该开关默认关闭，保留 `supportsMoonManagement` 即可手动添加。检查文件不会建立初始信任。请用户确认来源后，在管理会话就绪时将原字节转成十六进制，作为 `definitionHex` 传给 `applyMoon`。
+
 ## 验证接入
 
 准备 JDK 17、Android SDK 36 和 Gradle 9.4.1，在解压目录执行以下命令。
@@ -46,6 +54,6 @@ dependencies {
 gradle -p examples :minimal-host:assembleRelease :compose-host:assembleRelease
 ```
 
-两个示例均启用 R8 并使用本机调试签名。在架构匹配的隔离设备上授予 VPN 权限后，示例会打开会话、提交空配置列表、验证 JNI 回调并关闭会话，不建隧道也不发送网络流量。
+两个示例均启用 R8 并使用本机调试签名。示例先检查测试 Moon 并拒绝截断的副本。在架构匹配的隔离设备上授予 VPN 权限后，示例会打开会话、提交空配置列表、验证 JNI 回调并关闭会话，不建隧道也不发送网络流量。
 
 AAR 最低支持 API 24。`RustTierHostedSession.open` 需要 API 33 及以上版本和 VPN 授权。宿主管理 TUN、读包器、路由安装、套接字保护和物理网络选择。阻塞式会话应在工作线程执行，使用完毕后关闭。最小回调示例见 `examples/common/HostedProbe.kt`，实际收发包和生命周期约定见 SDK 源码。

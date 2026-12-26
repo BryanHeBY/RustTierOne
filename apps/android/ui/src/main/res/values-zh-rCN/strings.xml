@@ -99,6 +99,7 @@
     <string name="rusttier_moon_probe_dns_failed">DNS 解析失败</string>
     <string name="rusttier_moon_probe_unavailable">路径不可用</string>
     <string name="rusttier_moon_choose_file">选择已签名 .moon 文件</string>
+    <string name="rusttier_moon_file_trust">请确认你信任文件来源后再添加这个 Moon。</string>
     <string name="rusttier_moon_invalid_file">这不是有效的 Moon 定义文件。</string>
     <string name="rusttier_moon_duplicate">已添加此 Moon。</string>
     <string name="rusttier_moon_failed">操作失败</string>

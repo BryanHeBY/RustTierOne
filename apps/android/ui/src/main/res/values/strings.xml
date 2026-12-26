@@ -99,6 +99,7 @@
     <string name="rusttier_moon_probe_dns_failed">DNS lookup failed</string>
     <string name="rusttier_moon_probe_unavailable">Path unavailable</string>
     <string name="rusttier_moon_choose_file">Choose signed .moon file</string>
+    <string name="rusttier_moon_file_trust">Only add this Moon if you trust the source of the file.</string>
     <string name="rusttier_moon_invalid_file">This file is not a valid Moon definition.</string>
     <string name="rusttier_moon_duplicate">This Moon has already been added.</string>
     <string name="rusttier_moon_failed">Action failed</string>

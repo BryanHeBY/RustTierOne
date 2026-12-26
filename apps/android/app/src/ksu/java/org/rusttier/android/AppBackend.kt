@@ -143,7 +143,7 @@ internal object AppBackend {
     ) : RustTierHost {
         override val connection: StateFlow<ConnectionState> = DaemonController.connection
         override val profiles: StateFlow<List<Profile>> = DaemonController.profiles
-        override val capabilities: RustTierHostCapabilities = RustTierHostCapabilities(
+        private val baseCapabilities = RustTierHostCapabilities(
             supportsMultiNetwork = true,
             supportsSpeedResponderToggle = true,
             supportsPeerSpeedTest = true,
@@ -154,6 +154,9 @@ internal object AppBackend {
             captureSpeedSequence = false,
             copyStyle = RustTierCopyStyle.Daemon,
         )
+        private val importCapabilities = baseCapabilities.copy(supportsMoonFileImport = true)
+        override val capabilities: RustTierHostCapabilities
+            get() = if (DaemonController.supportsMoonFileImport) importCapabilities else baseCapabilities
         override val peerNames: StateFlow<PeerNameSettings> = peerNameStore.view
         override val moons: StateFlow<List<MoonEntry>> = moonStore.view
         override val moonProbes: StateFlow<Map<String, MoonProbeState>> = moonStore.probes
@@ -235,7 +238,7 @@ internal object AppBackend {
         override fun probeMoon(id: String, endpoint: MoonEndpointRow?): Boolean =
             moonStore.probe(id, endpoint)
 
-        override fun inspectMoon(bytes: ByteArray): String? = MoonBinaryInspector.inspectWorldId(bytes)
+        override fun inspectMoon(bytes: ByteArray): String? = DaemonController.inspectMoon(bytes)
 
         override fun setSpeedResponder(enabled: Boolean) {
             DaemonController.setPeerSpeedResponder(app, enabled)

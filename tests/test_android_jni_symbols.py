@@ -113,7 +113,9 @@ Symbol table '.dynsym' contains 5 entries:
     def test_real_repo_declarations_have_expected_counts(self):
         sdk = jni_symbols.collect_declared_symbols(jni_symbols.SDK_SRC)
         standalone = jni_symbols.collect_declared_symbols(jni_symbols.STANDALONE_SRC)
-        self.assertEqual(len(sdk["RustTierHostedNative"]), 17)
+        self.assertEqual(len(sdk["RustTierHostedNative"]), 18)
+        self.assertIn("Java_org_rusttier_android_RustTierHostedNative_inspectMoon", sdk["RustTierHostedNative"])
+        self.assertIn("Java_org_rusttier_android_NativeVpn_inspectMoon", standalone["NativeVpn"])
         self.assertEqual(len(sdk["RustTierServiceForwardingNative"]), 9)
         self.assertEqual(len(standalone["NativeVpn"]), 15)
 

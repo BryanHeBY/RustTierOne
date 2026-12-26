@@ -177,6 +177,7 @@ internal object AppBackend {
             requiresNotificationPermissionPrompt = true,
             captureSpeedSequence = BuildConfig.RUSTTIER_SPEED_DIAGNOSTICS,
             copyStyle = RustTierCopyStyle.Vpn,
+            supportsMoonFileImport = true,
         )
         override val peerNames: StateFlow<PeerNameSettings> = peerNameStore.view
         override val moons: StateFlow<List<MoonEntry>> = moonStore.view

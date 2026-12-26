@@ -223,6 +223,15 @@ fn to_jstring(env: &JNIEnv<'_>, value: Option<String>) -> jstring {
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_org_rusttier_android_RustTierHostedNative_inspectMoon(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    definition: JByteArray<'_>,
+) -> jstring {
+    crate::bridge::inspect_moon(env, definition)
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_org_rusttier_android_RustTierHostedNative_create(
     env: JNIEnv<'_>,
     _this: JObject<'_>,

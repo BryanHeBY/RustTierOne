@@ -114,6 +114,7 @@ private object RustTierHostedNative {
     init {
         System.loadLibrary("RustTierOneJNI")
     }
+    external fun inspectMoon(definition: ByteArray): String?
     external fun create(owner: HostedCallbackBridge, responder: Boolean): Long
     external fun run(session: Long, directory: String): String?
     external fun replaceProfiles(session: Long, encoded: String): String?
@@ -320,6 +321,34 @@ class RustTierHostedSession private constructor(
     fun privateSdkOwnerId(): Long = if (closed.get()) 0 else id
 
     companion object {
+        /** Safe to query before VPN consent. Older JNI builds lack the offline inspector. */
+        val supportsMoonFileImport: Boolean
+            get() {
+                HostedFinalWrite.requireOutside()
+                return try {
+                    // An empty definition resolves the JNI method without decoding a world.
+                    RustTierHostedNative.inspectMoon(ByteArray(0))
+                    true
+                } catch (_: LinkageError) {
+                    false
+                }
+            }
+
+        /**
+         * Check a binary .moon definition and its public roots offline. Returns the
+         * 16-digit world ID or null for invalid data or an unavailable inspector.
+         * Opening a session and installing the file are separate operations. Ask
+         * the user to trust the source before passing these same bytes to [applyMoon].
+         */
+        fun inspectMoon(bytes: ByteArray): String? {
+            HostedFinalWrite.requireOutside()
+            return try {
+                RustTierHostedNative.inspectMoon(bytes)
+            } catch (_: LinkageError) {
+                null
+            }
+        }
+
         fun open(
             context: Context,
             host: HostedRuntimeCallbacks,

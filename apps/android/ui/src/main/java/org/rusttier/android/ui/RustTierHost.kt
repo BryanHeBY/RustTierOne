@@ -43,6 +43,8 @@ data class RustTierHostCapabilities(
     val supportsMoonManagement: Boolean = true,
     val supportsPeerIpRequest: Boolean = true,
     val supportsPeerObservation: Boolean = true,
+    /** Enable only when the host can inspect and submit a user-confirmed binary .moon file. */
+    val supportsMoonFileImport: Boolean = false,
 )
 
 interface RustTierPerAppHost {
@@ -117,7 +119,8 @@ interface RustTierHost {
     fun retryMoonEdit(id: String): Boolean = false
     fun preferMoonEndpoint(id: String, endpoint: MoonEndpointRow?)
     fun probeMoon(id: String, endpoint: MoonEndpointRow?): Boolean
-    fun inspectMoon(bytes: ByteArray): String?
+    /** Preview a file offline without installing it. Return its 16-digit world ID or null. */
+    fun inspectMoon(bytes: ByteArray): String? = null
 
     fun setSpeedResponder(enabled: Boolean)
     fun checkPeerSpeedSupport(target: SpeedSupportTarget, repeat: Boolean = false)

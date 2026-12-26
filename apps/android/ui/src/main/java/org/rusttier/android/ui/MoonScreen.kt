@@ -44,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -62,6 +63,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import java.io.File
+import java.io.InputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -201,12 +203,15 @@ internal fun MoonPeerList(
             peers()
         }
     }
-    if (showAdd) {
+    if (showAdd && host.capabilities.supportsMoonManagement) {
         AddMoon(
             existing = entries.mapTo(HashSet(), MoonEntry::id),
-            inspectMoon = host::inspectMoon,
+            inspectMoon = if (host.capabilities.supportsMoonFileImport) host::inspectMoon else null,
             dismiss = { showAdd = false },
         ) { id, seed, name, file ->
+            if (!host.capabilities.supportsMoonManagement ||
+                (file != null && !host.capabilities.supportsMoonFileImport)
+            ) return@AddMoon
             host.addMoon(id, seed, name, file)
             navigate(MoonNavigation(id))
             showAdd = false
@@ -754,76 +759,42 @@ private fun MoonEndpointCard(
 @Composable
 internal fun AddMoon(
     existing: Set<String>,
-    inspectMoon: (ByteArray) -> String?,
+    inspectMoon: ((ByteArray) -> String?)?,
     dismiss: () -> Unit,
     save: (String, String?, String, String?) -> Unit,
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val scheme = RustTierTheme.colorScheme
     var seed by rememberSaveable { mutableStateOf("") }
     var world by rememberSaveable { mutableStateOf("") }
     var name by rememberSaveable { mutableStateOf("") }
-    var importing by rememberSaveable { mutableStateOf(false) }
-    var fileId by remember { mutableStateOf<String?>(null) }
-    var definition by remember { mutableStateOf<String?>(null) }
-    var fileError by remember { mutableStateOf(false) }
-    var reading by remember { mutableStateOf(false) }
+    var fileTab by rememberSaveable { mutableStateOf(false) }
+    val importing = fileTab && inspectMoon != null
+    var preview by remember(importing, inspectMoon) { mutableStateOf<MoonFilePreview?>(null) }
     val expected = defaultMoonId(seed)
-    val selectedWorld = if (importing) fileId else if (world.isBlank()) expected else moonId(world)
+    val selectedWorld = if (importing) preview?.id else if (world.isBlank()) expected else moonId(world)
     val duplicate = !importing && selectedWorld != null && selectedWorld in existing
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            reading = true
-            fileId = null
-            definition = null
-            fileError = false
-            val validated = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        val bytes = ByteArray(16_384)
-                        var used = 0
-                        while (used < bytes.size) {
-                            val count = stream.read(bytes, used, bytes.size - used)
-                            if (count <= 0) break
-                            used += count
-                        }
-                        if (used == 0 || used == bytes.size) return@use null
-                        val payload = bytes.copyOf(used)
-                        inspectMoon(payload)?.let { it to payload.toHex() }
-                    }
-                }.getOrNull()
-            }
-            fileId = validated?.first
-            definition = validated?.second
-            fileError = validated == null
-            reading = false
-        }
-    }
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text(stringResource(R.string.rusttier_moon_add)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (inspectMoon != null) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(
                         selected = !importing,
-                        onClick = { importing = false },
+                        onClick = { fileTab = false },
                         label = { Text(stringResource(R.string.rusttier_moon_enter_ids)) },
                     )
                     FilterChip(
                         selected = importing,
-                        onClick = { importing = true },
+                        onClick = { fileTab = true },
                         label = { Text(stringResource(R.string.rusttier_moon_import_file)) },
                     )
                 }
                 if (importing) {
-                    TextButton(enabled = !reading, onClick = { picker.launch(arrayOf("*/*")) }) {
-                        Text(stringResource(R.string.rusttier_moon_choose_file))
+                    // Leaving this tab or losing the capability cancels in-flight inspection.
+                    key(inspectMoon) {
+                        MoonFilePicker(inspectMoon, preview) { preview = it }
                     }
-                    fileId?.let { Text(it, fontFamily = FontFamily.Monospace) }
-                    if (fileError) Text(stringResource(R.string.rusttier_moon_invalid_file), color = scheme.error)
                 } else {
                     OutlinedTextField(
                         seed,
@@ -858,12 +829,13 @@ internal fun AddMoon(
             }
         },
         confirmButton = {
-            val enabled = selectedWorld != null && !duplicate && !reading &&
-                (if (importing) definition != null else expected != null) && name.none(Char::isISOControl)
+            val enabled = selectedWorld != null && !duplicate &&
+                (importing || expected != null) && name.none(Char::isISOControl)
             Button(
                 enabled = enabled,
                 onClick = {
-                    selectedWorld?.let { save(it, if (importing) null else nodeId(seed), name.trim(), if (importing) definition else null) }
+                    if (importing) preview?.let { save(it.id, null, name.trim(), it.definitionHex) }
+                    else selectedWorld?.let { save(it, nodeId(seed), name.trim(), null) }
                 },
             ) { Text(stringResource(R.string.rusttier_moon_add_action)) }
         },
@@ -871,11 +843,56 @@ internal fun AddMoon(
     )
 }
 
-private fun ByteArray.toHex(): String = buildString(size * 2) {
-    val hex = "0123456789abcdef"
-    for (byte in this@toHex) {
-        val value = byte.toInt() and 0xff
-        append(hex[value ushr 4])
-        append(hex[value and 0xf])
+@Composable
+private fun MoonFilePicker(
+    inspectMoon: (ByteArray) -> String?,
+    preview: MoonFilePreview?,
+    onPreview: (MoonFilePreview?) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var reading by remember { mutableStateOf(false) }
+    var fileError by remember { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            reading = true
+            onPreview(null)
+            fileError = false
+            val validated = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { readMoonFile(it, inspectMoon) }
+                }.getOrNull()
+            }
+            onPreview(validated)
+            fileError = validated == null
+            reading = false
+        }
     }
+    TextButton(enabled = !reading, onClick = { picker.launch(arrayOf("*/*")) }) {
+        Text(stringResource(R.string.rusttier_moon_choose_file))
+    }
+    preview?.let {
+        Text(it.id, fontFamily = FontFamily.Monospace)
+        Text(stringResource(R.string.rusttier_moon_file_trust), style = MaterialTheme.typography.bodySmall)
+    }
+    if (fileError) Text(stringResource(R.string.rusttier_moon_invalid_file), color = RustTierTheme.colorScheme.error)
+}
+
+internal data class MoonFilePreview(val id: String, val definitionHex: String)
+
+/** Bound document-provider input and retain the inspected bytes for explicit confirmation. */
+internal fun readMoonFile(stream: InputStream, inspectMoon: (ByteArray) -> String?): MoonFilePreview? {
+    val buffer = ByteArray(16_384)
+    var used = 0
+    while (used < buffer.size) {
+        val count = stream.read(buffer, used, buffer.size - used)
+        if (count < 0) break
+        if (count == 0) return null
+        used += count
+    }
+    if (used == 0 || used == buffer.size) return null
+    val payload = buffer.copyOf(used)
+    val id = inspectMoon(payload)?.takeIf { it.length == 16 && moonId(it) == it } ?: return null
+    return MoonFilePreview(id, buffer.toHexString(0, used))
 }

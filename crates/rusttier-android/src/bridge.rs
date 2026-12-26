@@ -277,11 +277,21 @@ extern "system" fn Java_org_rusttier_android_NativeVpn_inspectMoon(
     _this: JObject<'_>,
     definition: JByteArray<'_>,
 ) -> jstring {
-    let id = env
-        .convert_byte_array(definition)
+    inspect_moon(env, definition)
+}
+
+// Both Android entry points preview the exact same bytes without a session.
+// Bound the JNI copy before allocating. Applying the confirmed file separately
+// rechecks the world ID and enforces the installed world's update policy.
+pub(super) fn inspect_moon(env: JNIEnv<'_>, definition: JByteArray<'_>) -> jstring {
+    if !matches!(env.get_array_length(&definition), Ok(n) if n > 0 && n as usize <= rusttier::WORLD_MAX_SIZE)
+    {
+        return std::ptr::null_mut();
+    }
+    env.convert_byte_array(definition)
         .ok()
-        .and_then(|bytes| rusttier::moon_id(&bytes).ok());
-    id.and_then(|id| env.new_string(format!("{id:016x}")).ok())
+        .and_then(|bytes| rusttier::moon_id(&bytes).ok())
+        .and_then(|id| env.new_string(format!("{id:016x}")).ok())
         .map_or(std::ptr::null_mut(), JString::into_raw)
 }
 
