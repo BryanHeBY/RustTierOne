@@ -102,7 +102,29 @@ data class PortForwardConfig(
     val allowedSources: List<String> = emptyList(),
     val rules: List<PortForwardRule> = emptyList(),
     val entranceAddress: String? = null,
+    // Local concurrency metadata travels with edits and is never serialized as a rule.
+    val etag: String? = null,
+    val connectionGeneration: Long? = null,
+    val ownerNetwork: String? = null,
 )
+
+/** Listeners are unique by protocol and port range. Retain both the original
+ * rule and its complete revision, so a reorder or ABA edit must be reloaded. */
+internal class PortRuleEdit(config: PortForwardConfig, private val index: Int?) {
+    private val snapshot = config.copy(rules = config.rules.toList(), allowedSources = config.allowedSources.toList())
+    val original = index?.let(snapshot.rules::get)
+
+    fun applyTo(current: PortForwardConfig, replacement: PortForwardRule?): PortForwardConfig? {
+        if (current != snapshot) return null
+        val updated = snapshot.rules.toMutableList()
+        when {
+            index == null -> updated.add(replacement ?: return null)
+            replacement == null -> updated.removeAt(index)
+            else -> updated[index] = replacement
+        }
+        return snapshot.copy(rules = updated)
+    }
+}
 
 data class PortForwardBoundEndpoint(
     val interfaceName: String,

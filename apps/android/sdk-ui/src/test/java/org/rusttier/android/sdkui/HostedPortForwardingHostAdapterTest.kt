@@ -80,6 +80,35 @@ class HostedPortForwardingHostAdapterTest {
     }
 
     @Test
+    fun staleDraftCannotOverwriteOrReactivateAndBrokenDraftCannotPreventStop() = runTest {
+        val dir = tempFolder.newFolder("stale-draft")
+        val drafts = RustTierPortDraftStore.inStorage(dir)
+        val preferences = HostedPortPreferenceStore.inStorage(dir)
+        val bridge = FakeBridge(preferences)
+        val adapter = HostedPortForwardingHostAdapter(
+            drafts, preferences, bridge, StandardTestDispatcher(testScheduler), backgroundScope,
+        )
+        val rule = PortForwardRule(PortForwardProtocol.Tcp, 31022, null, "127.0.0.1", 22022)
+        val enabled = adapter.saveConfig(adapter.loadSummary().config.copy(
+            enabled = true, rules = listOf(rule), entranceAddress = "10.244.4.11",
+        )).getOrThrow()
+        val other = RustTierPortDraftStore.inStorage(dir)
+        val old = other.load()
+        other.save(old, old.rules, "10.244.0.0/16")
+        assertTrue(adapter.saveConfig(enabled.config).isFailure)
+        assertEquals("10.244.0.0/16", drafts.load().sources.text)
+        val latest = adapter.loadSummary()
+        val file = dir.resolve("rusttier-port-drafts")
+        file.writeText("damaged")
+        adapter.saveConfig(latest.config.copy(enabled = false)).getOrThrow()
+        assertEquals(1, bridge.disableCalls)
+        assertEquals("damaged", file.readText())
+        assertTrue(adapter.saveConfig(latest.config).isFailure)
+        assertEquals(1, bridge.enableCalls)
+        adapter.close()
+    }
+
+    @Test
     fun savesV1RulesEnablesDetectsNeedsReapplyAndReapplies() = runTest {
         val dir = tempFolder.newFolder("adapter")
         val draftStore = RustTierPortDraftStore.inStorage(dir)

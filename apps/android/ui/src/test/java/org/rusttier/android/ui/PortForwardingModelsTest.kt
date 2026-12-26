@@ -9,6 +9,24 @@ import org.junit.Test
 
 class PortForwardingModelsTest {
     @Test
+    fun editDeleteAndInsertRejectChangedSnapshots() {
+        val rules = (1..3).map { PortForwardRule(PortForwardProtocol.Tcp, 31000 + it, null, "127.0.0.1", 8080) }
+        val config = PortForwardConfig(rules = rules, etag = "a", connectionGeneration = 3L)
+        val edit = PortRuleEdit(config, 1)
+        val replacement = rules[1].copy(label = "B")
+        assertEquals(replacement, edit.applyTo(config, replacement)?.rules?.get(1))
+        for (changed in listOf(
+            config.copy(rules = rules.drop(1)), config.copy(rules = rules.reversed()),
+            config.copy(etag = "b"), config.copy(connectionGeneration = 4L),
+            config.copy(ownerNetwork = "new"),
+        )) {
+            assertNull(edit.applyTo(changed, replacement))
+            assertNull(edit.applyTo(changed, null))
+            assertNull(PortRuleEdit(config, null).applyTo(changed, replacement))
+        }
+    }
+
+    @Test
     fun validatesRangesArbitraryTargetsAndOverlaps() {
         val (tcpRule, tcpErr) = PortForwardValidation.validateRule(
             protocol = PortForwardProtocol.Both,

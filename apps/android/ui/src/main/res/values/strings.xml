@@ -319,4 +319,5 @@
     <string name="rusttier_pf_err_debug_forbidden">Debug ports (5037/5554/5555) cannot be mapped in hosted mode.</string>
     <string name="rusttier_pf_err_rules_required">Add at least one enabled rule before enabling port forwarding.</string>
     <string name="rusttier_pf_err_self_loop">This rule forwards traffic back into its own entrance listener port.</string>
+    <string name="rusttier_pf_edit_conflict">Forwarding rules changed. Reopen the rule and try again.</string>
 </resources>

@@ -313,4 +313,5 @@
     <string name="rusttier_pf_err_debug_forbidden">托管模式禁止映射调试端口（5037/5554/5555）。</string>
     <string name="rusttier_pf_err_rules_required">请先添加至少一条启用的规则后再开启端口映射。</string>
     <string name="rusttier_pf_err_self_loop">该规则会把流量转回自身的入口监听端口。</string>
+    <string name="rusttier_pf_edit_conflict">转发配置已变更，请重新打开规则后再编辑。</string>
 </resources>

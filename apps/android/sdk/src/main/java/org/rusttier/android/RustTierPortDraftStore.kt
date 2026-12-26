@@ -3,6 +3,7 @@ package org.rusttier.android
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.net.InetAddress
 
 enum class MappedTransport {
@@ -159,8 +160,16 @@ class RustTierPortDraftStore(private val file: File) {
     fun save(expected: PortDraftSnapshot, drafts: List<PortMappingDraft>): PortDraftSaveResult =
         save(expected, drafts, expected.sources.text)
 
-    @Synchronized
-    fun save(expected: PortDraftSnapshot, drafts: List<PortMappingDraft>, sourceText: String): PortDraftSaveResult {
+    fun save(expected: PortDraftSnapshot, drafts: List<PortMappingDraft>, sourceText: String): PortDraftSaveResult =
+        synchronized(writes) {
+            // Separate store objects and the VPN process must share the same
+            // compare-and-replace lock. Never lock the renamed data inode.
+            RandomAccessFile(File(file.absolutePath + ".lock"), "rw").use { lock ->
+                lock.channel.lock().use { saveLocked(expected, drafts, sourceText) }
+            }
+        }
+
+    private fun saveLocked(expected: PortDraftSnapshot, drafts: List<PortMappingDraft>, sourceText: String): PortDraftSaveResult {
         val sources = PortSourceSubnets.parse(sourceText) ?: return PortDraftSaveResult.Invalid
         val normalized = drafts.map { draft -> draft.copy(label = draft.label.trim()) }
         if (normalized.any { !it.isValid } || !withinLimits(normalized)) return PortDraftSaveResult.Invalid
@@ -204,6 +213,7 @@ class RustTierPortDraftStore(private val file: File) {
             .any { (first, second) -> first.conflictsWith(second) }
 
     companion object {
+        private val writes = Any()
         internal const val FORMAT_VERSION = "v1"
 
         /** Each host supplies its existing app-private, no-backup directory. */

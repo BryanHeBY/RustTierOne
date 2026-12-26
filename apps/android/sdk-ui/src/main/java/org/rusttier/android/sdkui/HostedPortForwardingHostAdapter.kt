@@ -5,6 +5,8 @@ import android.content.Context
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -197,6 +199,9 @@ object HostedPortForwardingMapper {
                 allowedSources = allowedSources,
                 rules = rules,
                 entranceAddress = entrance,
+                etag = drafts?.generation?.toString(),
+                connectionGeneration = preference.revision,
+                ownerNetwork = runtime.activeNetworkId,
             ),
             supported = runtime.supported,
             active = PortForwardActiveStatus(
@@ -230,7 +235,7 @@ class HostedPortForwardingHostAdapter(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
     private val strings: HostedUiStrings = HostedUiStrings.English,
-) : RustTierPortForwardingHost {
+) : RustTierPortForwardingHost, AutoCloseable {
     constructor(
         context: Context,
         draftStore: RustTierPortDraftStore,
@@ -249,100 +254,117 @@ class HostedPortForwardingHostAdapter(
     private val summaryState = MutableStateFlow(readSummary(bridge.runtimeState.value))
     override val summaryFlow: StateFlow<PortForwardSummary> = summaryState.asStateFlow()
 
-    init {
-        scope.launch {
-            bridge.runtimeState.collectLatest { runtime ->
-                val updated = withContext(ioDispatcher) { readSummary(runtime) }
-                summaryState.value = updated
-            }
+    private val edits = Mutex()
+    private val observer = scope.launch {
+        bridge.runtimeState.collectLatest {
+            loadSummary()
         }
     }
 
+    override fun close() { observer.cancel() }
+
     override suspend fun loadSummary(): PortForwardSummary = withContext(ioDispatcher) {
-        readSummary(bridge.runtimeState.value).also { summaryState.value = it }
+        edits.withLock { readSummary(bridge.runtimeState.value).also { summaryState.value = it } }
     }
 
     override suspend fun saveConfig(config: PortForwardConfig): Result<PortForwardSummary> =
         withContext(ioDispatcher) {
-            runCatching {
-                val currentDrafts = draftStore.load()
-                val currentPreference = preferenceStore.load()
-                val targetDrafts = config.rules.map { rule ->
-                    HostedPortForwardingMapper.toDraft(rule)
-                        ?: error(strings.portForwardInvalidRule(rule.listenDisplay(), rule.targetDisplay()))
-                }
-                val targetSources = config.allowedSources.joinToString(", ")
-                val draftsChanged = targetDrafts != currentDrafts.rules ||
-                    targetSources != currentDrafts.sources.text
-                val updatedDrafts = if (draftsChanged) {
-                    when (val saved = draftStore.save(currentDrafts, targetDrafts, targetSources)) {
-                        is PortDraftSaveResult.Saved -> saved.snapshot
-                        PortDraftSaveResult.Invalid -> error(strings.portForwardInvalidDrafts)
-                        PortDraftSaveResult.Conflict -> error(strings.portForwardConflictDrafts)
-                        PortDraftSaveResult.Changed -> error(strings.portForwardChangedDrafts)
-                    }
-                } else {
-                    currentDrafts
-                }
+            edits.withLock { saveUnderLock(config) }
+        }
 
-                val runtime = bridge.runtimeState.value
-                val wasEnabled = currentPreference.desired != null
-                if (!config.enabled) {
-                    if (wasEnabled || runtime.readback.state in activeReadbackStates) {
-                        val issue = bridge.disablePersistent(currentPreference.revision)
+    private suspend fun saveUnderLock(config: PortForwardConfig): Result<PortForwardSummary> =
+        runCatching {
+            val currentPreference = preferenceStore.load()
+            val runtime = bridge.runtimeState.value
+            if ((config.connectionGeneration ?: 0) != currentPreference.revision) {
+                error(strings.portForwardIssue("preference_changed"))
+            }
+            // Stopping must remain possible even if rules cannot be read.
+            // Never use a stop request to replace or repair a damaged file.
+            if (!config.enabled && (currentPreference.desired != null || runtime.readback.state in activeReadbackStates)) {
+                val issue = bridge.disablePersistent(currentPreference.revision)
+                if (issue != null) error(strings.portForwardIssue(issue))
+                return@runCatching readSummary(bridge.runtimeState.value).also { summaryState.value = it }
+            }
+            val currentDrafts = draftStore.load()
+            val initial = config.etag == null && config.connectionGeneration == null &&
+                currentDrafts.generation == 0L && currentPreference.revision == 0L
+            if (!initial && (config.etag != currentDrafts.generation.toString() ||
+                    (runtime.activeNetworkId != null && config.ownerNetwork != runtime.activeNetworkId))
+            ) error(strings.portForwardChangedDrafts)
+            val targetDrafts = config.rules.map { rule ->
+                HostedPortForwardingMapper.toDraft(rule)
+                    ?: error(strings.portForwardInvalidRule(rule.listenDisplay(), rule.targetDisplay()))
+            }
+            val targetSources = config.allowedSources.joinToString(", ")
+            val draftsChanged = targetDrafts != currentDrafts.rules ||
+                targetSources != currentDrafts.sources.text
+            val updatedDrafts = if (draftsChanged) {
+                when (val saved = draftStore.save(currentDrafts, targetDrafts, targetSources)) {
+                    is PortDraftSaveResult.Saved -> saved.snapshot
+                    PortDraftSaveResult.Invalid -> error(strings.portForwardInvalidDrafts)
+                    PortDraftSaveResult.Conflict -> error(strings.portForwardConflictDrafts)
+                    PortDraftSaveResult.Changed -> error(strings.portForwardChangedDrafts)
+                }
+            } else {
+                currentDrafts
+            }
+
+            val wasEnabled = currentPreference.desired != null
+            if (config.enabled) {
+                if (updatedDrafts.rules.none(PortMappingDraft::enabled)) {
+                    error(strings.portForwardNoEnabledRules)
+                }
+                val entrance = if (!wasEnabled) {
+                    config.entranceAddress ?: runtime.availableEntrances.singleOrNull()
+                } else {
+                    config.entranceAddress
+                }
+                val needEnable = !wasEnabled || currentPreference.desired?.entrance != entrance
+                if (needEnable) {
+                    val savedDesired = currentPreference.desired
+                    val canClearOffline = wasEnabled &&
+                        savedDesired != null &&
+                        entrance == null &&
+                        runtime.activeNetworkId == null &&
+                        runtime.readback.state !in activeReadbackStates
+                    if (canClearOffline) {
+                        when (val write = preferenceStore.enable(
+                            expected = currentPreference,
+                            network = savedDesired.network,
+                            configurationGeneration = savedDesired.configurationGeneration,
+                            entrance = null,
+                        )) {
+                            is HostedPortPreferenceStore.WriteResult.Saved -> Unit
+                            is HostedPortPreferenceStore.WriteResult.Changed ->
+                                error(strings.portForwardIssue("preference_changed"))
+                            HostedPortPreferenceStore.WriteResult.InvalidSelection ->
+                                error(strings.portForwardIssue("invalid_selection"))
+                            is HostedPortPreferenceStore.WriteResult.Failed ->
+                                error(
+                                    strings.portForwardIssue(
+                                        HostedPortForwardingMapper.preferenceIssueCode(write.issue),
+                                    ),
+                                )
+                        }
+                    } else {
+                        val issue = bridge.enablePersistent(
+                            configurationGeneration = updatedDrafts.generation,
+                            entrance = entrance,
+                            expectedPreferenceRevision = currentPreference.revision,
+                        )
                         if (issue != null) error(strings.portForwardIssue(issue))
                     }
-                } else {
-                    if (updatedDrafts.rules.none(PortMappingDraft::enabled)) {
-                        error(strings.portForwardNoEnabledRules)
-                    }
-                    val entrance = if (!wasEnabled) {
-                        config.entranceAddress ?: runtime.availableEntrances.singleOrNull()
-                    } else {
-                        config.entranceAddress
-                    }
-                    val needEnable = !wasEnabled || currentPreference.desired?.entrance != entrance
-                    if (needEnable) {
-                        val savedDesired = currentPreference.desired
-                        val canClearOffline = wasEnabled &&
-                            savedDesired != null &&
-                            entrance == null &&
-                            runtime.activeNetworkId == null &&
-                            runtime.readback.state !in activeReadbackStates
-                        if (canClearOffline) {
-                            when (val write = preferenceStore.enable(
-                                expected = currentPreference,
-                                network = savedDesired.network,
-                                configurationGeneration = savedDesired.configurationGeneration,
-                                entrance = null,
-                            )) {
-                                is HostedPortPreferenceStore.WriteResult.Saved -> Unit
-                                is HostedPortPreferenceStore.WriteResult.Changed ->
-                                    error(strings.portForwardIssue("preference_changed"))
-                                HostedPortPreferenceStore.WriteResult.InvalidSelection ->
-                                    error(strings.portForwardIssue("invalid_selection"))
-                                is HostedPortPreferenceStore.WriteResult.Failed ->
-                                    error(
-                                        strings.portForwardIssue(
-                                            HostedPortForwardingMapper.preferenceIssueCode(write.issue),
-                                        ),
-                                    )
-                            }
-                        } else {
-                            val issue = bridge.enablePersistent(
-                                configurationGeneration = updatedDrafts.generation,
-                                entrance = entrance,
-                                expectedPreferenceRevision = currentPreference.revision,
-                            )
-                            if (issue != null) error(strings.portForwardIssue(issue))
-                        }
-                    }
                 }
-                readSummary(bridge.runtimeState.value).also { summaryState.value = it }
             }
+            readSummary(bridge.runtimeState.value).also { summaryState.value = it }
         }
 
     override suspend fun reapply(): Result<PortForwardSummary> = withContext(ioDispatcher) {
+        edits.withLock { reapplyUnderLock() }
+    }
+
+    private suspend fun reapplyUnderLock(): Result<PortForwardSummary> =
         runCatching {
             val drafts = draftStore.load()
             val preference = preferenceStore.load()
@@ -359,7 +381,6 @@ class HostedPortForwardingHostAdapter(
             if (issue != null) error(strings.portForwardIssue(issue))
             readSummary(bridge.runtimeState.value).also { summaryState.value = it }
         }
-    }
 
     private fun readSummary(runtime: HostedPortForwardingRuntimeSnapshot): PortForwardSummary {
         var draftError: String? = null
