@@ -56,7 +56,10 @@ internal fun ConnectionState.failedVpnStart(generation: Long, message: String) =
 /** A network may have authorization before its address has been installed. */
 internal fun ConnectionState.withVerifiedVpnInterface(): ConnectionState {
     val verified = profiles.mapValues { (_, profile) ->
-        profile.copy(interfaceReady = profile.interfaceReady && profile.status == "OK" && profile.addresses.isNotEmpty())
+        profile.copy(
+            interfaceReady = interfaceReady && profile.interfaceReady &&
+                profile.status == "OK" && profile.addresses.isNotEmpty(),
+        )
     }
     return copy(interfaceReady = interfaceReady && verified.values.any { it.interfaceReady }, profiles = verified)
 }

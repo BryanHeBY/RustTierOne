@@ -38,6 +38,18 @@ internal class VpnConsentRequest(
             connection.status != "DISCONNECTING" &&
             flags.keys == target &&
             profiles.filter { it.id in target }.associate { it.id to it.flags } == flags
+
+    fun denialReason(
+        granted: Boolean,
+        connection: ConnectionState,
+        profiles: List<Profile>,
+        verifyPermission: () -> Boolean,
+    ): Int? = when {
+        !granted -> R.string.rusttier_consent_denied
+        !matches(connection, profiles) -> R.string.rusttier_consent_changed
+        runCatching(verifyPermission).getOrDefault(false) -> null
+        else -> R.string.rusttier_consent_denied
+    }
 }
 
 internal class VpnConsentGate {
@@ -146,14 +158,12 @@ internal fun rememberNetworkSelection(
                 ActivityResultContracts.StartActivityForResult(),
             ) { result ->
                 if (!clear(request)) return@register
-                issue = when {
-                    result.resultCode != Activity.RESULT_OK -> context.getString(R.string.rusttier_consent_denied)
-                    !request.matches(host.connection.value, host.profiles.value) ->
-                        context.getString(R.string.rusttier_consent_changed)
-                    runCatching { host.prepareVpnConsent(context, request.target) == null }.getOrDefault(false) ->
-                        null
-                    else -> context.getString(R.string.rusttier_consent_denied)
-                }
+                val denial = request.denialReason(
+                    result.resultCode == Activity.RESULT_OK,
+                    host.connection.value,
+                    host.profiles.value,
+                ) { host.prepareVpnConsent(context, request.target) == null }
+                issue = denial?.let(context::getString)
                 if (issue == null) start(request.target)
             }
             checkNotNull(launcher).launch(intent)

@@ -52,14 +52,15 @@ class VpnSelectionTest {
     @Test
     fun readinessRequiresAuthorizationAndInstalledAddresses() {
         val profile = ConnectionState(status = "OK", interfaceReady = true, addresses = listOf("10.0.0.2/24"))
-        fun ready(value: ConnectionState): Boolean {
+        fun ready(value: ConnectionState, tunnelReady: Boolean = true): Boolean {
             val verified = ConnectionState(
-                interfaceReady = true, profiles = mapOf(ids.single() to value),
+                interfaceReady = tunnelReady, profiles = mapOf(ids.single() to value),
             ).withVerifiedVpnInterface()
             assertEquals(verified.interfaceReady, verified.profiles.getValue(ids.single()).interfaceReady)
             return verified.interfaceReady
         }
         assertTrue(ready(profile))
+        assertFalse(ready(profile, tunnelReady = false))
         assertFalse(ready(profile.copy(status = "REQUESTING_CONFIGURATION")))
         assertFalse(ready(profile.copy(addresses = emptyList())))
         assertFalse(ready(profile.copy(interfaceReady = false)))

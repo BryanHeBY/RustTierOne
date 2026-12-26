@@ -43,6 +43,20 @@ class VpnConsentTest {
     }
 
     @Test
+    fun aSuccessfulResultRequiresAnotherPermissionCheckBeforeDispatch() {
+        val request = request()
+        val denied = R.string.rusttier_consent_denied
+        val changed = R.string.rusttier_consent_changed
+        var verifications = 0
+        assertEquals(denied, request.denialReason(false, connection, profiles) { verifications++; true })
+        assertEquals(changed, request.denialReason(true, connection, emptyList()) { verifications++; true })
+        assertEquals(0, verifications)
+        assertEquals(denied, request.denialReason(true, connection, profiles) { false })
+        assertEquals(denied, request.denialReason(true, connection, profiles) { throw SecurityException() })
+        assertNull(request.denialReason(true, connection, profiles) { true })
+    }
+
+    @Test
     fun consentAndAuthorizationDoNotImplyInstalledAddresses() {
         val waiting = ConnectionState(status = "REQUESTING_CONFIGURATION", online = true)
         assertEquals(R.string.rusttier_connecting, statusLabel(waiting))
