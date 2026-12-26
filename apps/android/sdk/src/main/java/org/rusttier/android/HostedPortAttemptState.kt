@@ -8,7 +8,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * user intent and the displayed phase in a single snapshot so a late native
  * Applied cannot override a concurrent stop. This class performs no I/O.
  */
-internal class HostedPortAttemptState(private val authorization: Long) {
+internal class HostedPortAttemptState(private val authorization: Long, private val listeners: Int) {
     private data class Snapshot(
         val enabled: Boolean,
         val settled: Boolean,
@@ -44,7 +44,7 @@ internal class HostedPortAttemptState(private val authorization: Long) {
     @Synchronized
     fun preparationFailed(failure: String) {
         val reason = snapshot.readback.issue ?: failure.takeIf { snapshot.enabled }
-        snapshot = Snapshot(false, true, readback(HostedPortControlState.Disabled, reason))
+        snapshot = Snapshot(false, true, readback(HostedPortControlState.Disabled, reason, settled = true))
         retired.complete(Unit)
     }
 
@@ -78,10 +78,14 @@ internal class HostedPortAttemptState(private val authorization: Long) {
                 HostedServiceApplicationState.Applied -> HostedPortControlState.Applied
             }
         }
-        snapshot = Snapshot(enabled, terminal, readback(phase, issue))
+        snapshot = Snapshot(enabled, terminal, readback(phase, issue, terminal))
         if (terminal) retired.complete(Unit)
     }
 
-    private fun readback(phase: HostedPortControlState, issue: String? = null) =
-        HostedPortControlReadback(phase, authorization, issue)
+    private fun readback(phase: HostedPortControlState, issue: String? = null, settled: Boolean = false) =
+        HostedPortControlReadback(
+            phase, authorization, issue,
+            activeListeners = if (phase == HostedPortControlState.Applied) listeners else 0,
+            retirementConfirmed = settled,
+        )
 }

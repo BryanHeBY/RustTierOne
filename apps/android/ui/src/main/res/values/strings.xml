@@ -269,6 +269,7 @@
     <string name="rusttier_pf_state_waiting">Waiting</string>
     <string name="rusttier_pf_state_applying">Applying</string>
     <string name="rusttier_pf_state_stopping">Stopping</string>
+    <string name="rusttier_pf_off_unconfirmed">Off saved. Waiting for confirmation that listeners have stopped.</string>
     <string name="rusttier_pf_state_needs_reapply">Needs reapply</string>
     <string name="rusttier_pf_state_off">Off</string>
     <string name="rusttier_pf_state_unavailable">Unavailable</string>

@@ -67,6 +67,12 @@ import kotlinx.coroutines.launch
 @Composable
 fun portForwardingSummary(summary: PortForwardSummary): String {
     if (!summary.supported) return stringResource(R.string.rusttier_pf_unsupported)
+    if (summary.effectivePhase == PortForwardPhase.Stopping) {
+        return stringResource(
+            if (summary.config.enabled) R.string.rusttier_pf_state_stopping else R.string.rusttier_pf_off_unconfirmed,
+        )
+    }
+    if (summary.effectivePhase == PortForwardPhase.Unavailable) return stringResource(R.string.rusttier_pf_state_unavailable)
     if (summary.effectivePhase == PortForwardPhase.NeedsReapply) {
         return stringResource(R.string.rusttier_pf_summary_needs_reapply)
     }
@@ -299,15 +305,17 @@ fun PortForwardingScreen(
                                     text = stringResource(R.string.rusttier_pf_enable),
                                     style = MaterialTheme.typography.titleMedium,
                                 )
-                                Text(
-                                    text = pluralStringResource(
-                                        R.plurals.rusttier_pf_active_listeners,
-                                        summary.active.activeListeners,
-                                        summary.active.activeListeners,
-                                    ),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = scheme.onSurfaceVariant,
-                                )
+                                if (phase != PortForwardPhase.Stopping && phase != PortForwardPhase.Unavailable) {
+                                    Text(
+                                        text = pluralStringResource(
+                                            R.plurals.rusttier_pf_active_listeners,
+                                            summary.active.activeListeners,
+                                            summary.active.activeListeners,
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = scheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                             StatusBadge(
                                 label = stringResource(phaseLabel(phase)),
@@ -326,7 +334,10 @@ fun PortForwardingScreen(
                             )
                         }
 
-                        summary.active.statusDetail?.takeIf(String::isNotBlank)?.let { detail ->
+                        val statusDetail = if (phase == PortForwardPhase.Stopping && !config.enabled) {
+                            stringResource(R.string.rusttier_pf_off_unconfirmed)
+                        } else summary.active.statusDetail
+                        statusDetail?.takeIf(String::isNotBlank)?.let { detail ->
                             Text(
                                 text = detail,
                                 style = MaterialTheme.typography.bodySmall,

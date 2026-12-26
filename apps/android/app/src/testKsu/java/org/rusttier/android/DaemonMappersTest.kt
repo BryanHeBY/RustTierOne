@@ -11,9 +11,28 @@ import org.rusttier.android.ui.ConnectionState
 import org.rusttier.android.ui.MoonEndpointRow
 import org.rusttier.android.ui.PeerIp
 import org.rusttier.android.ui.PeerObservationStatus
+import org.rusttier.android.ui.PortForwardPhase
 import org.rusttier.android.ui.SpeedDiagnostics
 
 class DaemonMappersTest {
+    @Test
+    fun savedDisableNeedsAnExplicitIdleDaemonReadback() {
+        val status = JSONObject().put("enabled", false)
+        fun phase() = DaemonMappers.mapPortForwardingStatus(status).effectivePhase
+        assertEquals(PortForwardPhase.Stopping, phase())
+        val active = JSONObject().put("active", false).put("activeListeners", 1)
+        status.put("active", active)
+        assertEquals(PortForwardPhase.Stopping, phase())
+        active.put("activeListeners", "0")
+        assertEquals(PortForwardPhase.Stopping, phase())
+        active.put("activeListeners", 0).put("active", true)
+        assertEquals(PortForwardPhase.Stopping, phase())
+        active.put("active", false)
+        assertEquals(PortForwardPhase.Off, phase())
+        status.remove("enabled")
+        assertEquals(PortForwardPhase.Unavailable, phase())
+    }
+
     @Test
     fun peerReadsDistinguishUnsupportedFailedEmptyAndCachedData() {
         fun read(code: Int, body: String = "[]") = DaemonMappers.readPeers { DaemonHttpResponse(code, body, 0) }

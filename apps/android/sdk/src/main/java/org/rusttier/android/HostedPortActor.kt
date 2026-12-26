@@ -25,4 +25,8 @@ data class HostedPortControlReadback(
     val state: HostedPortControlState = HostedPortControlState.Disabled,
     val authorizationGeneration: Long? = null,
     val issue: String? = null,
+    /** Count of applied protocol/port pairs, captured from this installation. */
+    val activeListeners: Int = 0,
+    /** An empty readback (unknown attempt) cannot acknowledge an Off request. */
+    val retirementConfirmed: Boolean = state == HostedPortControlState.Withdrawn,
 )

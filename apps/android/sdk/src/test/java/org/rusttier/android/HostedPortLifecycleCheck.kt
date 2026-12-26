@@ -26,7 +26,7 @@ private class PortFixture(
     var native = HostedServiceApplicationStatus(11, Prepared, None)
     val owner = HostedServiceEvidenceOwnerRead { current }
     private val requested = HostedServiceForwardingRequest(HostedServiceForwardingOwnerId(), 11, 5, 23, listOf(1))
-    val state = HostedPortAttemptState(requested.authorizationGeneration)
+    val state = HostedPortAttemptState(requested.authorizationGeneration, listeners = 4)
     private val engine = object : HostedServiceForwardingEngine.EngineLane {
         override fun claimsReply(packet: ByteArray) = true
         override fun dispatch(): HostedServiceForwardingWrite {
@@ -72,6 +72,7 @@ fun main() {
         rt.markApplied()
         check(rt.receive().application == Applied)
         check(rt.state.observation().state == HostedPortControlState.Applied)
+        check(rt.state.observation().activeListeners == 4 && !rt.state.observation().retirementConfirmed)
         check(lane.dispatch() == HostedServiceForwardingWrite.Wrote && rt.writes == 1 && rt.opens == 1)
         lane.close()
     }
@@ -91,7 +92,9 @@ fun main() {
         rejected.release = true
         rejected.receive()
         check(rejected.state.settled)
-        check(rejected.state.observation() == HostedPortControlReadback(HostedPortControlState.Disabled, 23, "binding_unconfirmed"))
+        check(rejected.state.observation() == HostedPortControlReadback(
+            HostedPortControlState.Disabled, 23, "binding_unconfirmed", retirementConfirmed = true,
+        ))
     }
     println("PASS wrong TUN, missing JNI and changed owner fail closed without stale applying text")
 
@@ -112,7 +115,9 @@ fun main() {
     check(!slot.stage(plan))
     beforeOpen.release = slot.settled(plan)
     beforeOpen.receive()
-    check(beforeOpen.state.settled && beforeOpen.state.observation() == HostedPortControlReadback(HostedPortControlState.Disabled, 23))
+    check(beforeOpen.state.settled && beforeOpen.state.observation() ==
+        HostedPortControlReadback(HostedPortControlState.Disabled, 23, retirementConfirmed = true))
+    check(!HostedPortControlReadback().retirementConfirmed)
     println("PASS stop before the actor enters never opens and waits for reservation release")
 
     val live = PortFixture()
@@ -128,11 +133,13 @@ fun main() {
     live.markWithdrawn()
     live.receive()
     check(!live.state.settled && live.state.observation().state == HostedPortControlState.WithdrawalPending)
+    check(live.state.observation().activeListeners == 0 && !live.state.observation().retirementConfirmed)
     // A Native Withdrawn receipt without actor settlement is still pending.
     check(!runBlocking { live.state.awaitRetirement(1) })
     live.release = true
     live.receive()
     check(live.state.settled && live.state.observation().state == HostedPortControlState.Withdrawn)
+    check(live.state.observation().retirementConfirmed)
     check(runBlocking { live.state.awaitRetirement(0) })
     live.state.observe(lateApplied, reservationReleased = false)
     check(live.state.observation().state == HostedPortControlState.Withdrawn)

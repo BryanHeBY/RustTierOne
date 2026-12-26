@@ -79,8 +79,8 @@ class HostedPortForwardingControl(
         }
     }
 
-    private class Attempt(val transport: Transport, val installation: HostedServiceForwardingInstallation) {
-        val lifecycle = HostedPortAttemptState(installation.authorizationGeneration)
+    private class Attempt(val transport: Transport, val installation: HostedServiceForwardingInstallation, listeners: Int) {
+        val lifecycle = HostedPortAttemptState(installation.authorizationGeneration, listeners)
         val lane = AtomicReference<HostedPortSdkLane?>()
         val preference = AtomicReference<HostedPortPreferenceAuthority.Permit?>()
     }
@@ -188,8 +188,9 @@ class HostedPortForwardingControl(
         val saved = runCatching { store.load() }.getOrNull() ?: return "configuration_unreadable"
         if (saved.generation != selected.configuration) return "configuration_changed"
         val activeDrafts = saved.rules.filter(PortMappingDraft::enabled).flatMap(PortMappingDraft::expandTransports)
+        val listeners = activeDrafts.sumOf { it.entry.last - it.entry.first + 1 }
         if (activeDrafts.isEmpty() || activeDrafts.size > PortMappingDraft.MAX_RULES ||
-            activeDrafts.sumOf { it.entry.last - it.entry.first + 1 } > PortMappingDraft.MAX_TOTAL_PORTS
+            listeners > PortMappingDraft.MAX_TOTAL_PORTS
         ) return "invalid_rules"
         if (!store.permits(activeDrafts)) return "target_disallowed"
         if (activeDrafts.any { it.targetAddress == null }) return "enter_target_address"
@@ -203,7 +204,7 @@ class HostedPortForwardingControl(
         val fd = runCatching { transport.descriptor.fd }.getOrNull() ?: return "stale_owner"
         val next = Attempt(transport, HostedServiceForwardingInstallation(
             sequence, saved.generation, authorization, transport.network.toLong(), fd, entrance, transport.local, transport.prefix,
-        ))
+        ), listeners)
         if (revision.get() != operation || !attempt.compareAndSet(previous, next)) return "superseded"
         // Check the same scoped intent at preparation, actor entry and the final relay write.
         fun valid() = revision.get() == operation && attempt.get() === next && next.lifecycle.enabled &&
@@ -314,13 +315,13 @@ class HostedPortForwardingControl(
         } ?: return HostedPortControlReadback()
         val observed = reading.lifecycle.observation()
         if (attempt.get() !== reading) return HostedPortControlReadback()
-        if (current() !== reading.transport && !reading.lifecycle.settled) {
-            return observed.copy(state = HostedPortControlState.WithdrawalPending, issue = "stale_owner")
+        if (current() !== reading.transport && !observed.retirementConfirmed) {
+            return observed.copy(state = HostedPortControlState.WithdrawalPending, issue = "stale_owner", activeListeners = 0)
         }
         // Off can close a preference permit before the actor acknowledges cleanup.
         if (reading.preference.get()?.current() == false &&
             observed.state != HostedPortControlState.Disabled && observed.state != HostedPortControlState.Withdrawn
-        ) return observed.copy(state = HostedPortControlState.WithdrawalPending)
+        ) return observed.copy(state = HostedPortControlState.WithdrawalPending, activeListeners = 0)
         return observed
     }
 

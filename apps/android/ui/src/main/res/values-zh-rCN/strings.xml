@@ -263,6 +263,7 @@
     <string name="rusttier_pf_state_waiting">等待网卡</string>
     <string name="rusttier_pf_state_applying">应用中</string>
     <string name="rusttier_pf_state_stopping">停用中</string>
+    <string name="rusttier_pf_off_unconfirmed">已保存关闭设置，等待确认监听已停止。</string>
     <string name="rusttier_pf_state_needs_reapply">待重应用</string>
     <string name="rusttier_pf_state_off">已关闭</string>
     <string name="rusttier_pf_state_unavailable">不可用</string>

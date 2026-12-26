@@ -2,6 +2,7 @@
 package org.rusttier.android.sdkui
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.rusttier.android.HostedPortControlReadback
@@ -33,6 +35,14 @@ import org.rusttier.android.ui.PortForwardRule
 import org.rusttier.android.ui.PortForwardSummary
 import org.rusttier.android.ui.RustTierPortForwardingHost
 
+/** IPC-safe identity allocated by the host. Use positive generations and a new
+ * instance ID on every service restart. Each listener attempt has a fresh installation. */
+data class HostedPortRuntimeOwner(
+    val runtimeInstance: String,
+    val ownerGeneration: Long,
+    val installationGeneration: Long,
+)
+
 data class HostedPortForwardingRuntimeSnapshot(
     val supported: Boolean = true,
     val activeNetworkId: String? = null,
@@ -42,6 +52,46 @@ data class HostedPortForwardingRuntimeSnapshot(
     val boundInterfaceName: String? = null,
     val boundEntranceAddress: String? = null,
     val lastError: String? = null,
+    /** Capture these values with the operation. Never stamp a queued callback at delivery time. */
+    val owner: HostedPortRuntimeOwner? = null,
+    val preferenceRevision: Long? = null,
+) {
+    internal fun matches(expected: HostedPortRuntimeOwner?, preference: HostedPortPreferenceStore.Snapshot): Boolean {
+        if (owner == null || owner != expected || owner.runtimeInstance.isBlank() ||
+            owner.ownerGeneration <= 0 || owner.installationGeneration <= 0 ||
+            preference.issue != null || preferenceRevision != preference.revision
+        ) return false
+        if (readback.retirementConfirmed && !retired) return false
+        if (readback.state !in activeReadbackStates) return true
+        val desired = preference.desired ?: return false
+        if (readback.state == HostedPortControlState.Applied &&
+            readback.activeListeners !in 1..PortMappingDraft.MAX_TOTAL_PORTS
+        ) return false
+        return desired.network.toULong() == activeNetworkId?.toULongOrNull(16) &&
+            activeConfigurationGeneration == desired.configurationGeneration &&
+            (desired.entrance == null || boundEntranceAddress == null || boundEntranceAddress == desired.entrance)
+    }
+
+    internal val retired: Boolean
+        get() = readback.retirementConfirmed && readback.activeListeners == 0 &&
+            (readback.state == HostedPortControlState.Withdrawn || readback.state == HostedPortControlState.Disabled)
+
+    // A new attempt requires a fresh installation. Earlier admission snapshots
+    // and empty reads cannot undo a successful installation on this one.
+    internal fun supersedes(next: HostedPortForwardingRuntimeSnapshot): Boolean = when {
+        next.retired -> false
+        retired || readback.state == HostedPortControlState.WithdrawalPending -> true
+        readback.state != HostedPortControlState.Applied || !next.supported -> false
+        next.readback.state == HostedPortControlState.Disabled -> next.readback.issue == null && next.lastError == null
+        else -> next.readback.state == HostedPortControlState.ReadyForAdmission ||
+            next.readback.state == HostedPortControlState.Prepared
+    }
+}
+
+private val activeReadbackStates = setOf(
+    HostedPortControlState.ReadyForAdmission,
+    HostedPortControlState.Prepared,
+    HostedPortControlState.Applied,
 )
 
 /**
@@ -49,6 +99,12 @@ data class HostedPortForwardingRuntimeSnapshot(
  * VPN process that owns [HostedPortForwardingControl]).
  */
 interface HostedPortForwardingRuntimeBridge {
+    /**
+     * Authoritative owner from the host lifecycle, independent of readback delivery.
+     * Publish a new identity before replacing an installation. Retain a retiring
+     * identity until its final receipt is observed. Publish null on loss of contact.
+     */
+    val currentOwner: StateFlow<HostedPortRuntimeOwner?>
     val runtimeState: StateFlow<HostedPortForwardingRuntimeSnapshot>
 
     suspend fun enablePersistent(
@@ -66,6 +122,7 @@ class InProcessHostedPortForwardingBridge(
     private val control: () -> HostedPortForwardingControl?,
     private val sequence: () -> Long,
     override val runtimeState: StateFlow<HostedPortForwardingRuntimeSnapshot>,
+    override val currentOwner: StateFlow<HostedPortRuntimeOwner?>,
 ) : HostedPortForwardingRuntimeBridge {
     override suspend fun enablePersistent(
         configurationGeneration: Long,
@@ -148,6 +205,7 @@ object HostedPortForwardingMapper {
         runtime: HostedPortForwardingRuntimeSnapshot,
         draftError: String? = null,
         strings: HostedUiStrings = HostedUiStrings.English,
+        currentOwner: HostedPortRuntimeOwner? = null,
     ): PortForwardSummary {
         val desired = preference.desired
         val enabled = desired != null
@@ -158,41 +216,38 @@ object HostedPortForwardingMapper {
             ?.filter(String::isNotEmpty)
             .orEmpty()
         val entrance = desired?.entrance
-        val readbackState = runtime.readback.state
+        val observed = runtime.takeIf { it.matches(currentOwner, preference) }
+        val supported = observed?.supported ?: (runtime.owner != null || runtime.supported)
+        val readbackState = observed?.readback?.state
+        val applied = supported && readbackState == HostedPortControlState.Applied
         val generationMismatch = desired != null && drafts != null &&
-            (desired.configurationGeneration != drafts.generation ||
-                (readbackState == HostedPortControlState.Applied &&
-                    runtime.activeConfigurationGeneration != null &&
-                    runtime.activeConfigurationGeneration != drafts.generation))
+            desired.configurationGeneration != drafts.generation
         val phase = when {
-            !runtime.supported -> PortForwardPhase.Unavailable
+            !supported || preference.issue != null -> PortForwardPhase.Unavailable
             readbackState == HostedPortControlState.WithdrawalPending -> PortForwardPhase.Stopping
+            // Saving Off fences intent. Only a matching, settled receipt proves cleanup.
+            !enabled && preference.revision > 0 && observed?.retired != true -> PortForwardPhase.Stopping
             generationMismatch -> PortForwardPhase.NeedsReapply
-            readbackState == HostedPortControlState.Applied -> PortForwardPhase.Active
+            applied -> PortForwardPhase.Active
             readbackState == HostedPortControlState.Prepared ||
                 readbackState == HostedPortControlState.ReadyForAdmission -> PortForwardPhase.Applying
             enabled -> PortForwardPhase.Waiting
             else -> PortForwardPhase.Off
         }
-        val boundEndpoints = if (runtime.boundInterfaceName != null && runtime.boundEntranceAddress != null &&
-            (readbackState == HostedPortControlState.Applied || phase == PortForwardPhase.NeedsReapply)
+        val boundEndpoints = if (
+            applied && observed.boundInterfaceName != null && observed.boundEntranceAddress != null
         ) {
-            listOf(PortForwardBoundEndpoint(runtime.boundInterfaceName, runtime.boundEntranceAddress))
+            listOf(PortForwardBoundEndpoint(observed.boundInterfaceName, observed.boundEntranceAddress))
         } else {
             emptyList()
         }
-        val activeListeners = if (readbackState == HostedPortControlState.Applied && drafts != null) {
-            drafts.rules.filter(PortMappingDraft::enabled)
-                .flatMap(PortMappingDraft::expandTransports)
-                .sumOf { it.entry.last - it.entry.first + 1 }
-        } else {
-            0
-        }
+        // The editable draft can already describe an entirely different listener set.
+        val activeListeners = if (applied) observed.readback.activeListeners else 0
         val statusDetail = strings.portForwardPhaseDetail(phase)
         val lastError = draftError
             ?: preference.issue?.let { describeIssue(preferenceIssueCode(it), strings) }
-            ?: runtime.readback.issue?.let { describeIssue(it, strings) }
-            ?: runtime.lastError
+            ?: observed?.readback?.issue?.let { describeIssue(it, strings) }
+            ?: observed?.lastError
         return PortForwardSummary(
             config = PortForwardConfig(
                 enabled = enabled,
@@ -201,11 +256,11 @@ object HostedPortForwardingMapper {
                 entranceAddress = entrance,
                 etag = drafts?.generation?.toString(),
                 connectionGeneration = preference.revision,
-                ownerNetwork = runtime.activeNetworkId,
+                ownerNetwork = observed?.activeNetworkId,
             ),
-            supported = runtime.supported,
+            supported = supported,
             active = PortForwardActiveStatus(
-                active = readbackState == HostedPortControlState.Applied,
+                active = applied,
                 activeListeners = activeListeners,
                 boundEndpoints = boundEndpoints,
                 lastError = lastError,
@@ -214,7 +269,7 @@ object HostedPortForwardingMapper {
             ),
             lastError = lastError,
             capabilities = hostedCapabilities,
-            availableEntrances = runtime.availableEntrances,
+            availableEntrances = observed?.availableEntrances.orEmpty(),
         )
     }
 
@@ -251,12 +306,13 @@ class HostedPortForwardingHostAdapter(
         scope = scope,
         strings = HostedUiStrings.from(context),
     )
-    private val summaryState = MutableStateFlow(readSummary(bridge.runtimeState.value))
+    private var accepted: HostedPortForwardingRuntimeSnapshot? = null
+    private val summaryState = MutableStateFlow(readSummary())
     override val summaryFlow: StateFlow<PortForwardSummary> = summaryState.asStateFlow()
 
     private val edits = Mutex()
     private val observer = scope.launch {
-        bridge.runtimeState.collectLatest {
+        combine(bridge.currentOwner, bridge.runtimeState) { _, _ -> Unit }.collectLatest {
             loadSummary()
         }
     }
@@ -264,18 +320,25 @@ class HostedPortForwardingHostAdapter(
     override fun close() { observer.cancel() }
 
     override suspend fun loadSummary(): PortForwardSummary = withContext(ioDispatcher) {
-        edits.withLock { readSummary(bridge.runtimeState.value).also { summaryState.value = it } }
+        edits.withLock { readSummary().also { summaryState.value = it } }
     }
 
-    override suspend fun saveConfig(config: PortForwardConfig): Result<PortForwardSummary> =
+    // A host can lose the Binder reply or be cancelled after persisting a change.
+    // Refresh from disk even then, before releasing the edit lock.
+    private suspend fun edit(action: suspend () -> Unit): Result<PortForwardSummary> =
         withContext(ioDispatcher) {
-            edits.withLock { saveUnderLock(config) }
+            edits.withLock {
+                val result = runCatching { action() }
+                val summary = readSummary().also { summaryState.value = it }
+                result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+                result.map { summary }
+            }
         }
 
-    private suspend fun saveUnderLock(config: PortForwardConfig): Result<PortForwardSummary> =
-        runCatching {
+    override suspend fun saveConfig(config: PortForwardConfig): Result<PortForwardSummary> =
+        edit {
             val currentPreference = preferenceStore.load()
-            val runtime = bridge.runtimeState.value
+            val runtime = currentRuntime(currentPreference)
             if ((config.connectionGeneration ?: 0) != currentPreference.revision) {
                 error(strings.portForwardIssue("preference_changed"))
             }
@@ -284,7 +347,7 @@ class HostedPortForwardingHostAdapter(
             if (!config.enabled && (currentPreference.desired != null || runtime.readback.state in activeReadbackStates)) {
                 val issue = bridge.disablePersistent(currentPreference.revision)
                 if (issue != null) error(strings.portForwardIssue(issue))
-                return@runCatching readSummary(bridge.runtimeState.value).also { summaryState.value = it }
+                return@edit
             }
             val currentDrafts = draftStore.load()
             val initial = config.etag == null && config.connectionGeneration == null &&
@@ -348,6 +411,7 @@ class HostedPortForwardingHostAdapter(
                                 )
                         }
                     } else {
+                        if (runtime.activeNetworkId == null) error(strings.portForwardIssue("stale_owner"))
                         val issue = bridge.enablePersistent(
                             configurationGeneration = updatedDrafts.generation,
                             entrance = entrance,
@@ -357,21 +421,24 @@ class HostedPortForwardingHostAdapter(
                     }
                 }
             }
-            readSummary(bridge.runtimeState.value).also { summaryState.value = it }
         }
 
-    override suspend fun reapply(): Result<PortForwardSummary> = withContext(ioDispatcher) {
-        edits.withLock { reapplyUnderLock() }
-    }
-
-    private suspend fun reapplyUnderLock(): Result<PortForwardSummary> =
-        runCatching {
+    override suspend fun reapply(): Result<PortForwardSummary> =
+        edit {
             val drafts = draftStore.load()
             val preference = preferenceStore.load()
+            val config = summaryState.value.config
+            if (preference.desired == null || preference.revision != config.connectionGeneration) {
+                error(strings.portForwardIssue("preference_changed"))
+            }
+            if (config.etag != drafts.generation.toString()) error(strings.portForwardChangedDrafts)
             if (drafts.rules.none(PortMappingDraft::enabled)) {
                 error(strings.portForwardNoEnabledRules)
             }
-            val runtime = bridge.runtimeState.value
+            val runtime = currentRuntime(preference)
+            if (runtime.activeNetworkId == null || runtime.activeNetworkId != config.ownerNetwork) {
+                error(strings.portForwardIssue("stale_owner"))
+            }
             val entrance = preference.desired?.entrance ?: runtime.availableEntrances.singleOrNull()
             val issue = bridge.enablePersistent(
                 configurationGeneration = drafts.generation,
@@ -379,24 +446,35 @@ class HostedPortForwardingHostAdapter(
                 expectedPreferenceRevision = preference.revision,
             )
             if (issue != null) error(strings.portForwardIssue(issue))
-            readSummary(bridge.runtimeState.value).also { summaryState.value = it }
         }
 
-    private fun readSummary(runtime: HostedPortForwardingRuntimeSnapshot): PortForwardSummary {
+    /** Read under edits. A late Binder callback cannot evict a newer accepted
+     * receipt. Only a settled Off survives owner teardown, for that exact revision. */
+    private fun currentRuntime(preference: HostedPortPreferenceStore.Snapshot): HostedPortForwardingRuntimeSnapshot {
+        val candidate = bridge.runtimeState.value
+        val owner = bridge.currentOwner.value
+        val previous = accepted?.takeIf { it.preferenceRevision == preference.revision && preference.issue == null }
+        accepted = when {
+            previous?.retired == true && preference.desired == null && owner == null ->
+                previous.copy(activeNetworkId = null, availableEntrances = emptyList(), lastError = null)
+            owner == null -> null
+            previous != null && previous.owner == owner && previous.supersedes(candidate) -> previous
+            candidate.matches(owner, preference) -> candidate
+            else -> previous?.takeIf { it.owner == owner }
+        }
+        return accepted ?: HostedPortForwardingRuntimeSnapshot(supported = candidate.owner != null || candidate.supported)
+    }
+
+    private fun readSummary(): PortForwardSummary {
         var draftError: String? = null
         val drafts = runCatching { draftStore.load() }.getOrElse { error ->
             draftError = error.message ?: strings.portForwardIssue("configuration_unreadable")
             null
         }
         val preference = preferenceStore.load()
-        return HostedPortForwardingMapper.buildSummary(drafts, preference, runtime, draftError, strings)
-    }
-
-    private companion object {
-        val activeReadbackStates = setOf(
-            HostedPortControlState.ReadyForAdmission,
-            HostedPortControlState.Prepared,
-            HostedPortControlState.Applied,
+        val runtime = currentRuntime(preference)
+        return HostedPortForwardingMapper.buildSummary(
+            drafts, preference, runtime, draftError, strings, currentOwner = runtime.owner,
         )
     }
 }

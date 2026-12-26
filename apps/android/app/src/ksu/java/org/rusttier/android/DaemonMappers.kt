@@ -17,6 +17,7 @@ import org.rusttier.android.ui.PerAppRuntimeSummary
 import org.rusttier.android.ui.PortForwardActiveStatus
 import org.rusttier.android.ui.PortForwardBoundEndpoint
 import org.rusttier.android.ui.PortForwardConfig
+import org.rusttier.android.ui.PortForwardPhase
 import org.rusttier.android.ui.PortForwardProtocol
 import org.rusttier.android.ui.PortForwardRule
 import org.rusttier.android.ui.PortForwardSummary
@@ -284,16 +285,27 @@ internal object DaemonMappers {
             val address = ep.optString("address").ifBlank { return@mapNotNull null }
             PortForwardBoundEndpoint(iface, address)
         }
+        // The daemon waits for listener termination before returning a disabled
+        // status. A partial response or an old live count cannot confirm it.
+        val enabled = json.opt("enabled") as? Boolean
+        val listeners = activeJson.opt("activeListeners") as? Int
+        val phase = when {
+            !supported || enabled == null -> PortForwardPhase.Unavailable
+            !enabled && (activeJson.opt("active") != false || listeners != 0 || endpoints.isNotEmpty()) ->
+                PortForwardPhase.Stopping
+            else -> null
+        }
         return PortForwardSummary(
             config = PortForwardConfig(
-                enabled = json.optBoolean("enabled", false),
+                enabled = enabled == true,
                 allowedSources = json.optJSONArray("allowedSources").strings(),
                 rules = rules,
             ),
             supported = supported,
             active = PortForwardActiveStatus(
                 active = activeJson.optBoolean("active", false),
-                activeListeners = activeJson.optInt("activeListeners", 0),
+                activeListeners = listeners?.coerceAtLeast(0) ?: 0,
+                phase = phase,
                 boundEndpoints = endpoints,
                 ruleErrors = activeJson.optJSONArray("ruleErrors").strings(),
                 warnings = activeJson.optJSONArray("warnings").strings(),
