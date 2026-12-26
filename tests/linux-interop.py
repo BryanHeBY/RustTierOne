@@ -252,8 +252,13 @@ class NetworkNamespace:
     def attach(self, bridge, address, prefix="node", *, index=None):
         host_end = f"{prefix}-{self.label}-br"
         child_end = f"{prefix}-{self.label}"
-        peer_options = [] if index is None else ["netns", str(self.pid), "index", str(index)]
-        ip("link", "add", host_end, "type", "veth", "peer", "name", child_end, *peer_options)
+        if index is None:
+            ip("link", "add", host_end, "type", "veth", "peer", "name", child_end)
+        else:
+            # A veth peer's nested index can be silently ignored. Make the
+            # endpoint that must reuse its ifindex the primary link instead.
+            ip("link", "add", child_end, "index", str(index), "netns", str(self.pid),
+               "type", "veth", "peer", "name", host_end, "netns", str(os.getpid()))
         ip("link", "set", host_end, "master", bridge)
         ip("link", "set", host_end, "up")
         if index is None:
@@ -2775,6 +2780,12 @@ def test_path_policy(args, cleanup, rust, stock, root, moon_id, base, stock_id):
     print("The live physical blacklist sent outbound traffic through the Moon and restored the direct path", flush=True)
 
 
+def stock_bond_setmtu(node, stock_cli, mtu, interface, remote, *, check=True):
+    # ZeroTier 1.16.2 reads setmtu operands at fixed argv positions. Supply
+    # exactly -D and -p for both daemons, or it posts /bond/setmtu/<remote>//.
+    return run(*node.command_for(stock_cli, port=PORT), "bond", "setmtu", mtu, interface, remote, check=check)
+
+
 def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_addresses, paths, family):
     def active_path():
         peer = rust.request("peer", stock_id)
@@ -2839,7 +2850,7 @@ def test_bonding(rust, stock, stock_cli, stock_id, rust_addresses, stock_address
             raise RuntimeError(f"{error}: {rust.request('peer', stock_id)}") from error
 
     remote = paths[first]
-    original_mtu = stock_command("-j", "bond", "setmtu", "850", first, remote).stdout
+    original_mtu = stock_bond_setmtu(rust, stock_cli, "850", first, remote).stdout
     verify_wire_mtu(rust, stock, first, remote, stock_addresses[4], "850")
     if rust.command("bond", "setmtu", "900", first, remote).stdout != original_mtu:
         raise RuntimeError("bond setmtu text differs from the original CLI")
@@ -3770,11 +3781,13 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
         for command in (("bond", "list"), ("listbonds",)):
             if run(*rust_cli, *command).stdout != run(*native, *command).stdout:
                 raise RuntimeError(f"{node.label} empty bond list differs between the clients")
-        original = run(*native, "-j", "bond", "setmtu", "900", "lo", "127.0.0.1", check=False)
+        original = stock_bond_setmtu(node, stock_cli, "900", "lo", "127.0.0.1", check=False)
         result = run(*rust_cli, "bond", "setmtu", "900", "lo", "127.0.0.1", check=False)
-        expected_mtu_error = "400 Failed to set MTU: Bonding layer isn't active yet\n"
-        if (original.returncode != 1 or (not node.rust and original.stdout != expected_mtu_error)
-            or (result.returncode, result.stdout, result.stderr) != (1, expected_mtu_error, "")):
+        message = "Bonding layer isn't active yet"
+        # The stock CLI prints the raw response. RustTier serves a JSON string.
+        raw_message = json.dumps(message) if node.rust else message
+        if ((original.returncode, original.stdout, original.stderr) != (1, f"400 Failed to set MTU: {raw_message}\n", "")
+            or (result.returncode, result.stdout, result.stderr) != (1, f"400 Failed to set MTU: {message}\n", "")):
             raise RuntimeError(f"{node.label} CLI did not report that bonding is disabled")
         check_cli_auth_discovery(node, (stock_cli, rust.cli), run(*native, "info").stdout)
         for command in (
@@ -3903,13 +3916,29 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
                   lambda: set(assigned).issubset(interface_addresses(node, device)))
         except RuntimeError as error:
             raise RuntimeError(f"{error}: expected {assigned}, assigned {interface_addresses(node, device)}") from error
-        updated = run(*rust_cli, "set", network, "allowManaged=true").stdout
-        original = run(*native, "set", network, "allowManaged=true").stdout
-        if updated != original:
+        path = f"/network/{network}"
+        responses = []
+        revisions = set()
+        for cli in (rust_cli, native):
+            raw = run(*cli, "set", network, "allowManaged=true").stdout
+            if node.rust:
+                # Even an idempotent edit invalidates old deletion confirmations.
+                # Verify each CLI against its own unmodified HTTP snapshot before
+                # comparing the two responses with only the revision normalized.
+                code, _, snapshot = local_http(node, "GET", path)
+                if code != 200 or raw != snapshot:
+                    raise RuntimeError(f"{node.label} CLI did not preserve the network-setting response")
+                revision = json.loads(snapshot)["profileRevision"]
+                if (len(revision) != 32 or any(c not in "0123456789abcdef" for c in revision)
+                        or revision in revisions):
+                    raise RuntimeError(f"{node.label} network-setting edit did not issue a fresh profile revision")
+                revisions.add(revision)
+                raw = raw.replace(json.dumps(revision), '""', 1)
+            responses.append(raw)
+        if responses[0] != responses[1]:
             raise RuntimeError(f"{node.label} CLI reformatted the network-setting response")
 
         # Some management clients send an edited network snapshot back in full.
-        path = f"/network/{network}"
         for method, enabled in (("POST", True), ("PUT", False)):
             snapshot = {
                 **port, "allowDNS": enabled, "allowManaged": "not a boolean",
@@ -4744,10 +4773,12 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
     replace_file(config)
     until("original source policy restored", lambda: listening() == {original, extra})
 
+    # Wait for this particular invalid edit, not a prior binding error or a
+    # generic reload message. Then verify the active settings and sockets.
+    log = rust.home / "daemon.log"
+    offset = log.stat().st_size
     replace_file({"physical": {"not-a-prefix": {"mtu": 900}}, "settings": {"bind": [alias]}})
-    until("invalid local config rejected", lambda: "kept the active local.conf settings" in (
-        rust.home / "daemon.log"
-    ).read_text(encoding="utf-8"))
+    until("invalid physical prefix rejected", lambda: b"not-a-prefix" in log.read_bytes()[offset:])
     if read_config() != config or listening() != {original, extra}:
         raise RuntimeError("an invalid reload changed the active settings")
     verify_wire_mtu(rust, stock, "node-rust", remote, overlay, "880")
@@ -4813,8 +4844,9 @@ def test_underlay_reconnect(rust, stock, namespace, peer_id, local, remote, over
     with persistent_tcp(rust, stock, overlays[4]) as exchange:
         drop_interface()
         namespace.attach("underlay", local, index=index)
-        if interface_index() != index:
-            raise RuntimeError("the recreated interface did not reuse the original index")
+        recreated = interface_index()
+        if recreated != index:
+            raise RuntimeError(f"the recreated interface got index {recreated}, expected {index}")
         current = check_reconnected(first)
         exchange()
 

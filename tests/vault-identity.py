@@ -274,14 +274,19 @@ def test(root, vault):
         invalid["settings"]["enableMetrics"] = True
         candidate = config.with_suffix(".next")
         candidate.write_text(json.dumps(invalid))
+        # A previous rejected PUT can report the same validation error. Only
+        # use a fresh diagnostic to synchronize with the asynchronous reload.
+        log = home / "daemon.log"
+        offset = log.stat().st_size
         candidate.replace(config)
         deadline = time.monotonic() + 5
-        while "kept the active local.conf settings: Vault address and token are required" not in (home / "daemon.log").read_text():
+        while b"Vault address and token are required" not in log.read_bytes()[offset:]:
             if time.monotonic() >= deadline:
-                raise RuntimeError("file reload accepted an incomplete Vault configuration")
+                raise RuntimeError("timed out waiting for the Vault credential rejection during file reload")
             time.sleep(0.05)
         if cli(home, "/config")["settings"] != settings:
             raise RuntimeError("file reload published settings alongside an incomplete Vault configuration")
+        assert_identity(home, identity)
         candidate.write_text('{"settings":{"vault":{"vaultToken":' + json.dumps(CONFIG_TOKEN) + '}},"settings":{}}')
         candidate.replace(config)
         report_file = home / "diagnostic.txt"
