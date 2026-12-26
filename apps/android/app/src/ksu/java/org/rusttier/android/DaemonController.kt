@@ -6,8 +6,10 @@ import android.net.LocalSocket
 import android.os.Handler
 import android.os.Looper
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
@@ -33,8 +35,12 @@ internal data class DaemonLinkStatus(
 
 internal object DaemonController {
     private val main = Handler(Looper.getMainLooper())
-    private val pollExecutor = Executors.newSingleThreadExecutor()
+    private val polls = CoalescingPoll(Executors.newSingleThreadExecutor())
+    private val networkRevision = AtomicLong()
+    private val pendingNetworks = AtomicReference<Set<String>?>(null)
+    @Volatile private var networkError: String? = null
     private val actionExecutor = Executors.newSingleThreadExecutor()
+    private val actionDispatcher = actionExecutor.asCoroutineDispatcher()
     private val speedExecutor = Executors.newSingleThreadExecutor()
     private val speedTasks = SpeedTaskCoordinator<LocalSocket>(speedExecutor)
     private val activeSupportToken = AtomicReference<String?>(null)
@@ -43,7 +49,7 @@ internal object DaemonController {
     private var appContext: Context? = null
     private var prefs: DaemonPrefs? = null
     private var visible = false
-    private var observePeers = false
+    @Volatile private var observePeers = false
     private var pollScheduled = false
 
     private val connectionState = MutableStateFlow(ConnectionState())
@@ -147,7 +153,8 @@ internal object DaemonController {
         val store = prefs ?: return
         val cfg = store.load()
         val fetchPeers = observePeers
-        pollExecutor.execute {
+        polls.submit {
+            val revision = networkRevision.get()
             try {
                 val statusResp = UnixDaemonClient.request(cfg, "GET", "/status")
                 check(statusResp.statusCode == 200) { "GET /status returned HTTP ${statusResp.statusCode}" }
@@ -209,8 +216,10 @@ internal object DaemonController {
                     val (mappedProfiles, mappedState) = DaemonMappers.mapSnapshot(
                         statusJson, networksJson, peersJson, labels, connectionState.value,
                     )
-                    profilesState.value = mappedProfiles
-                    connectionState.value = mappedState
+                    if (revision == networkRevision.get() && pendingNetworks.get() == null) {
+                        profilesState.value = mappedProfiles
+                        connectionState.value = mappedState.copy(error = networkError)
+                    }
                     linkState.value = DaemonLinkStatus(
                         connected = true,
                         version = statusJson.optString("version").ifBlank { null },
@@ -238,35 +247,35 @@ internal object DaemonController {
         }
     }
 
+    private fun networkMutations(config: DaemonConnectionConfig) = NetworkMutations { method, path, body ->
+        UnixDaemonClient.request(config, method, path, body)
+    }
+
     fun configureNetworks(context: Context, ids: Set<String>) {
         init(context)
-        val cfg = checkNotNull(prefs).load()
-        val current = connectionState.value.selectedProfiles
-        val known = connectionState.value.profiles.keys
+        val store = checkNotNull(prefs)
+        val cfg = store.load()
+        // Publish the requested selection now, so a second click builds on the first.
+        val target = LinkedHashSet(ids)
+        pendingNetworks.set(target)
+        networkRevision.incrementAndGet()
+        connectionState.value = connectionState.value.copy(selectedProfiles = target, error = null)
         actionExecutor.execute {
-            runCatching {
-                for (id in (known + ids)) {
-                    val want = id in ids
-                    val have = id in current
-                    if (want && !have) {
-                        if (id in known) {
-                            UnixDaemonClient.request(cfg, "PUT", "/network/$id/enabled", JSONObject().put("enabled", true).toString())
-                        } else {
-                            UnixDaemonClient.request(cfg, "POST", "/network/$id", "{}")
-                        }
-                    } else if (!want && have) {
-                        UnixDaemonClient.request(cfg, "PUT", "/network/$id/enabled", JSONObject().put("enabled", false).toString())
-                    }
-                }
-            }.onFailure { reportError(it) }
-            pollOnce()
+            val result = runCatching {
+                networkMutations(cfg).configure(target) { pendingNetworks.get() === target && store.load() == cfg }
+            }
+            if (pendingNetworks.compareAndSet(target, null)) {
+                networkError = result.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
+                networkRevision.incrementAndGet()
+                result.onFailure(::reportError)
+                pollOnce()
+            }
         }
     }
 
     fun saveProfile(context: Context, profile: Profile) {
         init(context)
         val store = checkNotNull(prefs)
-        store.saveLabel(profile.id, profile.title)
         val cfg = store.load()
         val body = JSONObject()
             .put("allowManaged", profile.managed)
@@ -278,24 +287,26 @@ internal object DaemonController {
             runCatching {
                 val response = UnixDaemonClient.request(cfg, "POST", "/network/${profile.id}", body)
                 check(response.statusCode in 200..299) { "POST /network/${profile.id} returned HTTP ${response.statusCode}" }
+                store.saveLabel(profile.id, profile.title)
+                networkRevision.incrementAndGet()
             }.onFailure { reportError(it) }
             pollOnce()
         }
     }
 
-    fun removeProfile(context: Context, id: String) {
+    suspend fun removeProfile(context: Context, id: String): Boolean {
         init(context)
         val store = checkNotNull(prefs)
-        store.removeLabel(id)
         val cfg = store.load()
-        actionExecutor.execute {
-            runCatching {
-                val response = UnixDaemonClient.request(cfg, "DELETE", "/network/$id")
-                check(response.statusCode in 200..299 || response.statusCode == 404) {
-                    "DELETE /network/$id returned HTTP ${response.statusCode}"
-                }
-            }.onFailure { reportError(it) }
+        return withContext(actionDispatcher) {
+            val result = runCatching {
+                check(store.load() == cfg) { "Daemon connection changed" }
+                networkMutations(cfg).remove(id, store::removeLabel)
+                networkRevision.incrementAndGet()
+            }
+            result.onFailure(::reportError)
             pollOnce()
+            result.isSuccess
         }
     }
 

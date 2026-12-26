@@ -199,10 +199,8 @@ internal object AppBackend {
             DaemonController.saveProfile(app, profile)
         }
 
-        override suspend fun removeProfile(id: String, isActive: Boolean): Boolean {
+        override suspend fun removeProfile(id: String, isActive: Boolean): Boolean =
             DaemonController.removeProfile(app, id)
-            return true
-        }
 
         override fun refreshPeers(): Boolean {
             DaemonController.pollOnce()
