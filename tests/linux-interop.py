@@ -5926,6 +5926,7 @@ def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address):
     tcp = f"tcp://{listen}"
     hostname = "moon-speed-test.example"
     tcp_name = f"tcp://{hostname}:18443"
+    udp_name = f"udp://{hostname}:{PORT}"
     # The enclosing mount namespace is private to the test. The earlier
     # address sorts first and has no TCP listener on the selected port.
     unserved = str(ipaddress.ip_address(root_address) - 1)
@@ -5934,7 +5935,7 @@ def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address):
     hosts.write_text(f"{Path('/etc/hosts').read_text()}\n{unserved} {hostname}\n{root_address} {hostname}\n")
     run("mount", "-n", "--bind", hosts, "/etc/hosts")
     template["roots"][0]["stableEndpoints"] = [f"{root_address}/{PORT}"]
-    template["roots"][0]["rusttierEndpoints"] = [tcp, tcp_name]
+    template["roots"][0]["rusttierEndpoints"] = [tcp, tcp_name, udp_name]
     path = fixture / "moon.json"
     path.write_text(json.dumps(template), encoding="utf-8")
     run(idtool, "genmoon", path, cwd=fixture)
@@ -5973,9 +5974,74 @@ def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address):
                                      receiver_owned_download=not capped and endpoint.startswith("tcp://"))
             if report.get("moonEndpoint") != {"moonId": world, "endpoint": endpoint, "address": address}:
                 raise RuntimeError(f"exact Moon speed test reported a different physical path: {report}")
+            if endpoint.startswith("udp://"):
+                diagnostics = data["diagnostics"]
+                selected = diagnostics["selectedPath"]
+                if not (diagnostics["reason"] == "complete"
+                        and 0 < diagnostics["attemptedCount"] <= min(8, diagnostics["candidateCount"])
+                        and selected == diagnostics["attemptedPath"]
+                        and selected["remote"] == address and selected["socketId"] >= 0
+                        and int(selected["local"].rsplit(":", 1)[1]) > 0):
+                    raise RuntimeError(f"exact UDP measurement lacked a pinned path: {diagnostics}")
             return True
 
         until(f"successful exact speed test on {endpoint}", complete, seconds=8)
+
+    def interrupt_udp():
+        # Run inside the client's private namespace. Cut only the synthetic
+        # root's host route, after a live download sample proves data arrived.
+        script = """
+import http.client
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+home, port, world, request, target = sys.argv[1:]
+headers = {"X-ZT1-Auth": (Path(home) / "authtoken.secret").read_text().strip(),
+           "Content-Type": "application/json", "Accept": "application/x-ndjson"}
+conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=8)
+conn.request("POST", f"/moon/{world}/measurement", request, headers)
+response = conn.getresponse()
+if response.status != 200 or response.getheader("Content-Type") != headers["Accept"]:
+    raise RuntimeError("expected a Moon measurement progress stream")
+cut = False
+results = []
+try:
+    for line in response:
+        event = json.loads(line)
+        if event["event"] == "progress":
+            sample = event["sample"]
+            if not cut and sample["phase"] == "download" and (sample["bitsPerSecond"] or 0) > 0:
+                subprocess.run(["ip", "route", "add", "blackhole", target], check=True)
+                cut = True
+        else:
+            results.append(event)
+finally:
+    if cut:
+        subprocess.run(["ip", "route", "del", "blackhole", target], check=True)
+    conn.close()
+print(json.dumps([cut, results]))
+"""
+        request = {"mode": "download", "request": {
+            "root": root_id, "endpoint": udp,
+            "options": {"networkId": network, "durationMs": 3000, "maxBytesPerSecond": 131072},
+        }}
+        target = ipaddress.ip_network(root_address)
+        result = run(*client.prefix, sys.executable, "-c", script, client.home, PORT,
+                     world, json.dumps(request), str(target), timeout=15)
+        cut, events = json.loads(result.stdout)
+        if len(events) != 1 or events[0]["event"] != "result":
+            raise RuntimeError(f"expected exactly one terminal Moon measurement: {events}")
+        terminal = events[0]
+        if not cut and terminal["reply"]["outcome"] == "busy":
+            return False
+        diagnostics = terminal.get("diagnostics") or {}
+        if not (cut and terminal["reply"] == {"outcome": "unavailable"}
+                and terminal.get("confirmed") is None and diagnostics.get("reason") == "path-changed"
+                and diagnostics["stage"] == "download" and diagnostics["selectedPath"]["remote"] == f"{host}:{PORT}"):
+            raise RuntimeError(f"Moon UDP route loss did not abort a live download: {terminal}")
+        return True
 
     listen_on([listen])
     until("exact speed test TCP listener authenticates on its dedicated port",
@@ -5992,6 +6058,11 @@ def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address):
         raise RuntimeError(f"RustTier responder did not confirm both test modes: {support.stdout} {support.stderr}")
     print("Headless peers exchanged membership credentials and measured throughput", flush=True)
     assert_test(udp, f"{host}:{PORT}")
+    assert_test(udp_name, f"{host}:{PORT}")
+    assert_test(udp_name, f"{host}:{PORT}", "--address", f"{host}:{PORT}")
+    status, data = measure(udp_name, "--address", f"{unserved_host}:{PORT}")
+    if status != 1 or data.get("outcome") != "unavailable" or data["diagnostics"]["selectedPath"] is not None:
+        raise RuntimeError(f"an unauthenticated UDP address fell back to another path: {status} {data}")
     assert_test(tcp, listen, "--network", network, "--address", listen)
     assert_test(tcp_name, listen)
     assert_test(udp, f"{host}:{PORT}", "--network", network, capped=False)
@@ -6004,7 +6075,9 @@ def test_exact_moon_speed(idtool, client, moon, root_id, network, root_address):
     status, data = measure(tcp, "--address", listen)
     if status != 1 or data.get("outcome") != "unavailable":
         raise RuntimeError(f"the closed TCP endpoint did not fail independently: {status} {data}")
+    until("Moon UDP path loss during live transfer", interrupt_udp, seconds=8)
     assert_test(udp, f"{host}:{PORT}")
+    print("Moon UDP reported path-changed during download and a fresh measurement completed after route restoration", flush=True)
     print("Exact Moon UDP and TCP tests measured their selected ports, and closing TCP did not fall back", flush=True)
 
 
