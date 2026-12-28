@@ -83,7 +83,7 @@ On Windows, run the packaging script with the .NET 10 SDK and the DLL and licens
 
 The script builds the English installer by default. Pass `-Culture zh-CN` for the Simplified Chinese MSI. The language suffix identifies the installer language.
 
-The MSI in `target/windows-package` installs the service, CLI, identity tool, Wintun, and native desktop app. It starts the service and adds Start Menu and login shortcuts for the tray. For a silent service-only install, replace `0.1.0` with the version of the MSI you built or downloaded.
+The MSI in `target/windows-package` installs the service, CLI, identity tool, Wintun, and native desktop app. It starts the service and adds a Start menu shortcut. Both this shortcut and the optional desktop shortcut use the icon embedded in the desktop executable. Each user can enable tray startup at login in the app. For a silent service-only install, replace `0.1.0` with the version of the MSI you built or downloaded.
 
 ```powershell
 msiexec /i "RustTierOne-0.1.0-x64-en-US.msi" ZTHEADLESS=Yes /qn

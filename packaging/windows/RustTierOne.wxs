@@ -8,8 +8,8 @@
     <MajorUpgrade Schedule="afterInstallInitialize" IgnoreLanguage="yes" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="!(loc.NewerVersion)" />
     <MediaTemplate EmbedCab="yes" />
-    <Icon Id="RustTierIcon" SourceFile="$(var.Icon)" />
-    <Property Id="ARPPRODUCTICON" Value="RustTierIcon" />
+    <Icon Id="RustTierIcon.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="RustTierIcon.ico" />
     <Property Id="ZTHEADLESS" Value="No" Secure="yes" />
     <Property Id="RUSTTIERADAPTER" Secure="yes" />
     <Property Id="RUSTTIERSERVICEAUTO" Secure="yes" />
@@ -96,21 +96,26 @@
           <File Name="Source-and-licenses.txt" Source="$(var.Repository)\packaging\windows\Source-and-licenses.txt" />
         </Component>
         <Component Id="Desktop" Guid="*">
-          <File Id="DesktopExe" Source="$(var.Binaries)\rusttier-desktop-ui.exe" KeyPath="yes">
-            <Shortcut Id="OpenRustTier" Name="RustTierOne" Directory="RustTierPrograms"
-                      WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="RustTierIcon" />
-          </File>
-          <RemoveFolder Id="RemoveRustTierPrograms" Directory="RustTierPrograms" On="uninstall" />
+          <File Id="DesktopExe" Source="$(var.Binaries)\rusttier-desktop-ui.exe" KeyPath="yes" />
         </Component>
       </Directory>
     </StandardDirectory>
+    <!-- Both shortcuts inherit the installed executable's icon. Keep the ICO for Apps & Features only. -->
     <StandardDirectory Id="ProgramMenuFolder">
-      <Directory Id="RustTierPrograms" Name="RustTierOne" />
+      <Directory Id="RustTierPrograms" Name="RustTierOne">
+        <Component Id="StartMenuShortcut" Guid="{E9033D5D-B3A1-400E-B14E-B2BB6B8E9FF7}">
+          <Shortcut Id="OpenRustTier" Name="RustTierOne" Target="[#DesktopExe]"
+                    WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="RemoveRustTierPrograms" On="uninstall" />
+          <RegistryValue Root="HKMU" Key="Software\RustTierOne" Name="StartMenuShortcut"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
     </StandardDirectory>
     <StandardDirectory Id="DesktopFolder">
       <Component Id="DesktopShortcut" Guid="{34D0FF51-3C4A-4081-A060-FFD017BAA2EE}">
         <Shortcut Id="RustTierDesktopShortcut" Name="RustTierOne" Target="[#DesktopExe]"
-                  WorkingDirectory="INSTALLFOLDER" Icon="RustTierIcon" />
+                  WorkingDirectory="INSTALLFOLDER" />
         <RegistryValue Root="HKMU" Key="Software\RustTierOne" Name="DesktopShortcut"
                        Type="integer" Value="1" KeyPath="yes" />
       </Component>
@@ -144,10 +149,11 @@
         <Level Value="0" Condition='RUSTTIERSERVICEAUTO = "0"' />
         <ComponentRef Id="AutomaticStartup" />
       </Feature>
-      <Feature Id="DesktopFeature" Title="!(loc.DesktopFeature)" Level="1">
+      <Feature Id="DesktopFeature" Title="!(loc.DesktopFeature)" Level="1" AllowAdvertise="no">
         <Level Value="0" Condition='ZTHEADLESS = "Yes"' />
         <ComponentRef Id="Desktop" />
-        <Feature Id="DesktopShortcutFeature" Title="!(loc.DesktopShortcut)" Level="2">
+        <ComponentRef Id="StartMenuShortcut" />
+        <Feature Id="DesktopShortcutFeature" Title="!(loc.DesktopShortcut)" Level="2" AllowAdvertise="no">
           <Level Value="1" Condition='RUSTTIERDESKTOPSHORTCUT = "1"' />
           <ComponentRef Id="DesktopShortcut" />
         </Feature>

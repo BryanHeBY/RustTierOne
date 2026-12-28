@@ -26,13 +26,75 @@ $defaultUdp = $null
 $preservedState = $null
 $legacy = Join-Path $env:RUNNER_TEMP ('zerotier-import-' + [Guid]::NewGuid().ToString('N'))
 Add-Type @'
+using System;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class RustTierMsiRegistry {
     [DllImport("msi.dll", CharSet = CharSet.Unicode)]
     public static extern uint MsiEnumRelatedProducts(string upgrade, uint reserved, uint index, StringBuilder product);
 }
+
+public static class RustTierShell {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Size { public int Width, Height; }
+
+    [ComImport, Guid("BCC18B79-BA16-442F-80C4-8A59C30C463B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellItemImageFactory {
+        void GetImage(Size size, uint flags, out IntPtr bitmap);
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, PreserveSig = false)]
+    static extern void SHCreateItemFromParsingName(string path, IntPtr context, ref Guid iid,
+        out IShellItemImageFactory factory);
+    [DllImport("gdi32.dll")]
+    public static extern bool DeleteObject(IntPtr handle);
+
+    public static IntPtr GetIcon(string path) {
+        var iid = typeof(IShellItemImageFactory).GUID;
+        SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out var factory);
+        try {
+            const uint SIIGBF_ICONONLY = 4;
+            factory.GetImage(new Size { Width = 32, Height = 32 }, SIIGBF_ICONONLY, out var bitmap);
+            return bitmap;
+        } finally {
+            Marshal.ReleaseComObject(factory);
+        }
+    }
+}
 '@
+
+function Assert-DesktopShortcut([string] $path) {
+    if (!(Test-Path -LiteralPath $path)) { throw "Missing shortcut: $path" }
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
+    if ($link.TargetPath -ne $desktop -or $link.WorkingDirectory.TrimEnd('\') -ne $install) {
+        throw "Unexpected shortcut target or working directory: $path"
+    }
+    # A working link can still render as a blank document. Ask the shell for
+    # the installed link's image. Sample the opaque upper center to avoid the
+    # shortcut arrow and rounded edges. Allow some variation from scaling.
+    $ico = Join-Path $PSScriptRoot '../crates/rusttier-desktop-ui/assets/rusttier.ico'
+    $icon = [Drawing.Icon]::new($ico, 32, 32)
+    $expected = $actual = $null
+    $handle = [IntPtr]::Zero
+    try {
+        $expected = $icon.ToBitmap()
+        $handle = [RustTierShell]::GetIcon($path)
+        $actual = [Drawing.Image]::FromHbitmap($handle)
+        $matchingPixels = 0
+        for ($y = 4; $y -lt 16; $y++) {
+            for ($x = 4; $x -lt 28; $x++) {
+                if ($expected.GetPixel($x, $y).ToArgb() -eq $actual.GetPixel($x, $y).ToArgb()) { $matchingPixels++ }
+            }
+        }
+        if ($matchingPixels -lt 240) { throw "Shell did not render the RustTierOne icon for $path ($matchingPixels/288 pixels matched)" }
+        Write-Host "Verified shell icon for $path ($matchingPixels/288 pixels matched)"
+    } finally {
+        if ($actual) { $actual.Dispose() }
+        if ($handle -ne [IntPtr]::Zero) { $null = [RustTierShell]::DeleteObject($handle) }
+        if ($expected) { $expected.Dispose() }
+        $icon.Dispose()
+    }
+}
 
 function Get-MsiStrings([string] $path, [string] $sql) {
     $installer = New-Object -ComObject WindowsInstaller.Installer
@@ -187,6 +249,7 @@ try {
     Invoke-Installer 'chinese-maintenance' '/i' $chinese 'ADDLOCAL=Client,DesktopFeature'
     $active = $chinese
     Assert-RegisteredProduct $chinese
+    Assert-DesktopShortcut $shortcuts[0]
     if ((Get-Service $service).Status -ne 'Stopped' -or (Get-Service $service).StartType -ne 'Manual') {
         throw 'English to Chinese same-version upgrade disturbed the stopped manual service'
     }
@@ -195,6 +258,7 @@ try {
     Invoke-Installer 'english-maintenance' '/i' $original 'ADDLOCAL=Client,DesktopFeature'
     $active = $original
     Assert-RegisteredProduct $original
+    Assert-DesktopShortcut $shortcuts[0]
     if ((Get-Service $service).Status -ne 'Stopped' -or (Get-Service $service).StartType -ne 'Automatic') {
         throw 'Chinese to English same-version upgrade disturbed the stopped automatic service'
     }
@@ -209,9 +273,7 @@ try {
     if ((Get-Service -Name $service).StartType -ne 'Manual') { throw 'The upgrade reset the administrator startup policy' }
     if (!(Test-Path $desktop)) { throw 'The MSI upgrade did not install the requested desktop UI' }
     if (Test-Path -LiteralPath $commonStartup) { throw 'The MSI created a shared desktop login item' }
-    foreach ($shortcut in $shortcuts) {
-        if (!(Test-Path -LiteralPath $shortcut)) { throw "Missing desktop shortcut: $shortcut" }
-    }
+    foreach ($shortcut in $shortcuts) { Assert-DesktopShortcut $shortcut }
     $serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$service"
     if ((Get-ItemPropertyValue $serviceKey -Name ImagePath) -notmatch '--adapter tap$') {
         throw 'The upgrade changed the previously selected TAP backend'
@@ -241,6 +303,8 @@ try {
     Invoke-Installer 'default-install' '/i' $original
     $active = $original
     Assert-RegisteredProduct $original
+    Assert-DesktopShortcut $shortcuts[0]
+    if (Test-Path -LiteralPath $shortcuts[1]) { throw 'Default install added an unrequested desktop shortcut' }
     $null = Get-RustTierNodeId
     $port = [int](Get-Content -Raw -LiteralPath (Join-Path $state 'rusttier-one.port'))
     if ($port -le 0 -or $port -eq 9993) {
