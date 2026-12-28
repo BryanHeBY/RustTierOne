@@ -16,9 +16,9 @@ use rusttier_management_client::ManagementClient;
 use rusttier_management_client::moon_probe::{MoonPreference, MoonProbeRequest, MoonProbeResult};
 use rusttier_management_client::peer_names::{PeerNameEdit, PeerNameSettings};
 use rusttier_management_client::peer_speed_test::{
-    MoonSpeedTestRequest, PeerMeasurementMode, PeerMeasurementReply, PeerMeasurementReport,
-    PeerSpeedTestPhase, PeerSpeedTestProgress, PeerSpeedTestRequest, PeerSpeedTestSupport,
-    SpeedTestResponderSetting,
+    MeasurementResult, MoonMeasurementDiagnostics, MoonSpeedTestRequest, PeerMeasurementMode,
+    PeerMeasurementReply, PeerMeasurementReport, PeerSpeedTestPhase, PeerSpeedTestProgress,
+    PeerSpeedTestRequest, PeerSpeedTestSupport, SpeedTestResponderSetting,
 };
 use rusttier_management_client::probe::{ProbeResult, ProbeTarget};
 use rusttier_management_client::service::{self, Operation, Status as ServiceStatus};
@@ -208,14 +208,11 @@ pub(crate) enum PeerSpeedTestState {
 pub(crate) struct SpeedTestRun {
     id: u64,
     pub destination: SpeedTestDestination,
-    pub network: Option<String>,
+    pub options: PeerSpeedTestRequest,
     pub state: PeerSpeedTestState,
-    pub duration_ms: u32,
     pub trace: SpeedTrace,
     confirmed_partial: Option<PeerMeasurementReport>,
 }
-
-type SpeedMeasurement = (PeerMeasurementReply, Option<PeerMeasurementReport>);
 
 impl SpeedTestRun {
     pub(crate) fn completed_report(&self) -> Option<&PeerMeasurementReport> {
@@ -231,15 +228,19 @@ impl SpeedTestRun {
         self.completed_report().or(self.confirmed_partial.as_ref())
     }
 
-    fn finish(&mut self, result: Result<SpeedMeasurement, String>) {
+    fn finish(&mut self, result: Result<MeasurementResult, String>) {
         // A transport failure has no terminal frame of its own. Clear the
         // previous snapshot even when the result cannot be decoded.
         self.confirmed_partial = None;
-        let reply = result.map(|(reply, partial)| {
-            if reply.allows_partial() {
-                self.confirmed_partial = partial;
+        self.trace.diagnostics = None;
+        let reply = result.map(|result| {
+            if result.reply.allows_partial() {
+                self.confirmed_partial = result.confirmed;
             }
-            reply
+            if matches!(self.destination, SpeedTestDestination::Moon { .. }) {
+                self.trace.diagnostics = result.diagnostics;
+            }
+            result.reply
         });
         self.state = PeerSpeedTestState::Complete(reply);
     }
@@ -247,18 +248,16 @@ impl SpeedTestRun {
     pub(crate) fn matches_selection(
         &self,
         destination: Option<&SpeedTestDestination>,
-        network: Option<&str>,
-        duration_ms: u32,
+        options: &PeerSpeedTestRequest,
     ) -> bool {
-        Some(&self.destination) == destination
-            && self.network.as_deref() == network
-            && self.duration_ms == duration_ms
+        Some(&self.destination) == destination && &self.options == options
     }
 }
 
 /// Bounded UI history kept through completion; a final report remains authoritative.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SpeedTrace {
+    pub diagnostics: Option<MoonMeasurementDiagnostics>,
     pub phase: Option<PeerSpeedTestPhase>,
     pub rtt_ms: Option<f64>,
     pub loaded_latency_ms: Option<f64>,
@@ -799,9 +798,8 @@ fn start_speed_test(
         Arc::make_mut(view).speed_test = Some(SpeedTestRun {
             id,
             destination: target.clone(),
-            network: options.network_id.clone(),
+            options: options.clone(),
             state: PeerSpeedTestState::Running,
-            duration_ms: options.duration_ms.unwrap_or(2_000),
             trace: SpeedTrace::default(),
             confirmed_partial: None,
         });
@@ -827,7 +825,7 @@ fn start_speed_test(
                         match &destination {
                             SpeedTestDestination::Peer(peer) => {
                                 client
-                                    .peer_measurement_with_partial(
+                                    .peer_measurement_with_diagnostics(
                                         peer,
                                         &options,
                                         PeerMeasurementMode::Both,
@@ -841,7 +839,7 @@ fn start_speed_test(
                                 endpoint,
                             } => {
                                 client
-                                    .moon_measurement_with_partial(
+                                    .moon_measurement_with_diagnostics(
                                         world,
                                         &MoonSpeedTestRequest {
                                             root: root.clone(),
@@ -870,15 +868,15 @@ fn start_speed_test(
 
 async fn measurement_until_dismissed(
     mut dismissal: watch::Receiver<()>,
-    measure: impl Future<Output = Result<SpeedMeasurement, Box<dyn Error>>>,
-) -> Result<SpeedMeasurement, String> {
+    measure: impl Future<Output = Result<MeasurementResult, Box<dyn Error>>>,
+) -> Result<MeasurementResult, String> {
     tokio::select! {
         biased;
         // Each popup owns its own sender; dropping it cancels only this popup's request.
-        _ = dismissal.changed() => Ok((PeerMeasurementReply::Cancelled, None)),
+        _ = dismissal.changed() => Ok(MeasurementResult::new(PeerMeasurementReply::Cancelled)),
         result = measure => match result {
             Err(error) if error.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::TimedOut) =>
-                Ok((PeerMeasurementReply::TimedOut, None)),
+                Ok(MeasurementResult::new(PeerMeasurementReply::TimedOut)),
             result => result.map_err(|error| error.to_string()),
         }
     }
@@ -1620,22 +1618,36 @@ mod tests {
 #[cfg(test)]
 mod live_desktop_tests {
     #[test]
-    fn a_completed_run_only_matches_its_selected_duration_path_and_network() {
-        let destination = super::SpeedTestDestination::Peer("peer".into());
-        let run = super::SpeedTestRun {
+    fn a_completed_run_only_matches_its_selected_path_network_and_limits() {
+        let destination = SpeedTestDestination::Peer("peer".into());
+        let mut options = PeerSpeedTestRequest {
+            network_id: Some("network".into()),
+            duration_ms: Some(2_000),
+            ..Default::default()
+        };
+        let run = SpeedTestRun {
             id: 1,
             destination: destination.clone(),
-            network: Some("network".into()),
-            state: super::PeerSpeedTestState::Complete(Ok(super::PeerMeasurementReply::TimedOut)),
-            duration_ms: 2_000,
-            trace: super::SpeedTrace::default(),
+            options: options.clone(),
+            state: PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::TimedOut)),
+            trace: SpeedTrace::default(),
             confirmed_partial: None,
         };
-        assert!(run.matches_selection(Some(&destination), Some("network"), 2_000));
-        assert!(!run.matches_selection(Some(&destination), Some("network"), 5_000));
-        assert!(!run.matches_selection(Some(&destination), Some("network"), 10_000));
-        assert!(!run.matches_selection(Some(&destination), None, 2_000));
-        assert!(!run.matches_selection(None, Some("network"), 2_000));
+        assert!(run.matches_selection(Some(&destination), &options));
+        assert!(!run.matches_selection(None, &options));
+        for duration in [5_000, 10_000] {
+            options.duration_ms = Some(duration);
+            assert!(!run.matches_selection(Some(&destination), &options));
+        }
+        options.duration_ms = Some(2_000);
+        options.max_bytes_per_second = Some(1 << 20);
+        assert!(!run.matches_selection(Some(&destination), &options));
+        options.max_bytes_per_second = None;
+        options.max_bytes_per_direction = Some(2 << 20);
+        assert!(!run.matches_selection(Some(&destination), &options));
+        options.max_bytes_per_direction = None;
+        options.network_id = None;
+        assert!(!run.matches_selection(Some(&destination), &options));
     }
 
     #[tokio::test]
@@ -1647,7 +1659,11 @@ mod live_desktop_tests {
             super::measurement_until_dismissed(first_request, std::future::pending()).await;
         assert!(matches!(
             cancelled,
-            Ok((super::PeerMeasurementReply::Cancelled, None))
+            Ok(MeasurementResult {
+                reply: PeerMeasurementReply::Cancelled,
+                confirmed: None,
+                diagnostics: None
+            })
         ));
         let timed_out = super::measurement_until_dismissed(second_request, async {
             Err(Box::<dyn std::error::Error>::from(std::io::Error::from(
@@ -1657,7 +1673,11 @@ mod live_desktop_tests {
         .await;
         assert!(matches!(
             timed_out,
-            Ok((super::PeerMeasurementReply::TimedOut, None))
+            Ok(MeasurementResult {
+                reply: PeerMeasurementReply::TimedOut,
+                confirmed: None,
+                diagnostics: None
+            })
         ));
     }
 
@@ -1669,9 +1689,8 @@ mod live_desktop_tests {
         let mut run = SpeedTestRun {
             id: 8,
             destination: SpeedTestDestination::Peer("peer".into()),
-            network: None,
+            options: PeerSpeedTestRequest::default(),
             state: PeerSpeedTestState::Running,
-            duration_ms: 2_000,
             trace: SpeedTrace::default(),
             confirmed_partial: None,
         };
@@ -1689,34 +1708,30 @@ mod live_desktop_tests {
             }),
             moon_endpoint: None,
         };
-        run.finish(Ok((PeerMeasurementReply::TimedOut, Some(report.clone()))));
+        let partial = |reply| MeasurementResult {
+            reply,
+            confirmed: Some(report.clone()),
+            diagnostics: None,
+        };
+        run.finish(Ok(partial(PeerMeasurementReply::TimedOut)));
         assert!(matches!(
             run.state,
             PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::TimedOut))
         ));
         assert_eq!(run.confirmed_report(), Some(&report));
         assert!(run.completed_report().is_none());
-        run.finish(Ok((
-            PeerMeasurementReply::MeasurementUnconfirmed,
-            Some(report.clone()),
-        )));
+        run.finish(Ok(partial(PeerMeasurementReply::MeasurementUnconfirmed)));
         assert_eq!(run.confirmed_report(), Some(&report));
         assert!(run.completed_report().is_none());
         run.finish(Err("stream closed".into()));
         assert!(run.confirmed_report().is_none());
-        run.finish(Ok((
-            PeerMeasurementReply::Unauthorized,
-            Some(report.clone()),
-        )));
+        run.finish(Ok(partial(PeerMeasurementReply::Unauthorized)));
         assert!(run.confirmed_report().is_none());
-        run.finish(Ok((PeerMeasurementReply::Cancelled, Some(report.clone()))));
+        run.finish(Ok(partial(PeerMeasurementReply::Cancelled)));
         assert!(run.confirmed_report().is_none());
-        run.finish(Ok((
-            PeerMeasurementReply::Complete {
-                report: Box::new(report.clone()),
-            },
-            None,
-        )));
+        run.finish(Ok(MeasurementResult::new(PeerMeasurementReply::Complete {
+            report: Box::new(report.clone()),
+        })));
         assert_eq!(run.confirmed_report(), Some(&report));
         assert_eq!(run.completed_report(), Some(&report));
     }
@@ -1801,9 +1816,8 @@ mod live_desktop_tests {
             speed_test: Some(SpeedTestRun {
                 id: 42,
                 destination: SpeedTestDestination::Peer("peer".into()),
-                network: None,
+                options: PeerSpeedTestRequest::default(),
                 state: PeerSpeedTestState::Running,
-                duration_ms: 2_000,
                 trace: SpeedTrace::default(),
                 confirmed_partial: None,
             }),

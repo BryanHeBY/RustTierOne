@@ -8,8 +8,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rusttier_i18n::Language;
 use rusttier_management_client::peer_speed_test::{
-    PeerMeasurementReply, PeerMeasurementReport, PeerSpeedTestPhase, PeerSpeedTestRequest,
-    PeerSpeedTestSupport, PeerSpeedTestTransfer, displayed_metric,
+    MoonMeasurementFailure, PeerMeasurementReply, PeerMeasurementReport, PeerSpeedTestPhase,
+    PeerSpeedTestRequest, PeerSpeedTestSupport, PeerSpeedTestTransfer, displayed_metric,
 };
 
 use super::DesktopView;
@@ -20,6 +20,7 @@ use crate::management::{
 use crate::strings::localized;
 
 const DURATIONS: [u32; 3] = [2, 5, 10];
+const MIB: u32 = 1024 * 1024;
 // Keep graph, legends, and gauges in the same two columns even for legacy upload-first peers.
 const SPEED_COLUMNS: [PeerSpeedTestPhase; 2] =
     [PeerSpeedTestPhase::Download, PeerSpeedTestPhase::Upload];
@@ -77,8 +78,23 @@ pub(super) fn authorized_for_speed_test(network: &Network) -> bool {
 struct Selection {
     network: Option<String>,
     seconds: u32,
+    limited: bool,
     endpoint: Option<usize>,
     cancellation: Option<tokio::sync::watch::Sender<()>>,
+}
+
+fn measurement_options(
+    network_id: Option<String>,
+    seconds: u32,
+    limited: bool,
+) -> PeerSpeedTestRequest {
+    PeerSpeedTestRequest {
+        network_id,
+        duration_ms: Some(seconds * 1000),
+        max_bytes_per_second: limited.then_some(MIB),
+        // Match PeerSpeedTestOptions::with_duration_ms and its 8 MiB per-direction ceiling.
+        max_bytes_per_direction: limited.then_some(seconds.min(8) * MIB),
+    }
 }
 
 #[derive(Clone)]
@@ -195,6 +211,7 @@ impl DesktopView {
         let selection = cx.new(|_| Selection {
             network: None,
             seconds: DURATIONS[0],
+            limited: false,
             endpoint: (choices.len() == 1).then_some(0),
             cancellation: Some(tokio::sync::watch::channel(()).0),
         });
@@ -226,9 +243,13 @@ impl DesktopView {
                                 PeerSpeedTestSupport::Unconfirmed,
                             )));
                 let duration_ms = current.seconds * 1000;
-                let run = view.data.speed_test.as_ref().filter(|run| {
-                    run.matches_selection(target, current.network.as_deref(), duration_ms)
-                });
+                let options =
+                    measurement_options(current.network.clone(), current.seconds, current.limited);
+                let run = view
+                    .data
+                    .speed_test
+                    .as_ref()
+                    .filter(|run| run.matches_selection(target, &options));
                 let status = run.map(|run| &run.state);
                 let empty_trace = SpeedTrace::default();
                 let trace = run.map_or(&empty_trace, |run| &run.trace);
@@ -251,12 +272,6 @@ impl DesktopView {
                         ),
                 );
                 let theme = cx.theme();
-                let options = PeerSpeedTestRequest {
-                    network_id: current.network.clone(),
-                    duration_ms: Some(duration_ms),
-                    max_bytes_per_second: None,
-                    max_bytes_per_direction: None,
-                };
                 let target = target.cloned();
                 let dismissal = selection.clone();
                 let start_selection = selection.clone();
@@ -296,7 +311,7 @@ impl DesktopView {
                         cx,
                     ))
                     .child(div().text_sm().child(
-                        test_message(view, status, busy, trace.phase, report).unwrap_or_else(
+                        test_message(view.language, status, busy, trace, report).unwrap_or_else(
                             || {
                                 if active {
                                     match trace.phase {
@@ -321,6 +336,29 @@ impl DesktopView {
                             },
                         ),
                     ))
+                    .when_some(trace.diagnostics.as_ref(), |dialog, diagnostics| {
+                        let path = diagnostics
+                            .selected_path
+                            .as_ref()
+                            .map(|p| (view.local("Selected path", "选定路径"), p))
+                            .or_else(|| {
+                                diagnostics.attempted_path.as_ref().map(|p| {
+                                    (view.local("Last attempted path", "最后尝试的路径"), p)
+                                })
+                            });
+                        dialog.when_some(path, |dialog, (label, path)| {
+                            dialog.child(div().text_xs().text_color(theme.muted_foreground).child(
+                                format!(
+                                    "{label} · {} · {} → {}",
+                                    path.interface.as_deref().unwrap_or_else(|| {
+                                        view.local("Unknown interface", "未知接口")
+                                    }),
+                                    path.local,
+                                    path.remote
+                                ),
+                            ))
+                        })
+                    })
                     .when_some(trace.loaded_latency_ms, |dialog, ms| {
                         dialog.child(div().text_xs().text_color(theme.muted_foreground).child(
                             format!(
@@ -521,6 +559,51 @@ impl DesktopView {
                                 })
                             })),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .mt_2()
+                            .child(view.local("Speed limit", "速率上限"))
+                            .children(
+                                [
+                                    (false, view.local("Unlimited", "不限速")),
+                                    (true, "1 MiB/s"),
+                                ]
+                                .into_iter()
+                                .map(|(limited, label)| {
+                                    let form = selection.clone();
+                                    compact_choice(
+                                        Button::new(("speed-limit", usize::from(limited))),
+                                        limited == current.limited,
+                                        cx,
+                                    )
+                                    .disabled(busy)
+                                    .label(label)
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            form.update(cx, |form, cx| {
+                                                form.limited = limited;
+                                                cx.notify();
+                                            });
+                                            window.refresh();
+                                        },
+                                    )
+                                }),
+                            )
+                            .when_some(options.max_bytes_per_direction, |row, bytes| {
+                                row.child(div().text_xs().text_color(theme.muted_foreground).child(
+                                    format!(
+                                        "{} {} MiB",
+                                        view.local("Per direction", "单向上限"),
+                                        bytes / MIB
+                                    ),
+                                ))
+                            }),
+                    )
                     .footer(
                         div()
                             .flex()
@@ -578,7 +661,7 @@ impl DesktopView {
 fn speed_diagnostics(run: &SpeedTestRun) -> String {
     encode_speed_diagnostics(
         &run.destination,
-        run.duration_ms,
+        &run.options,
         &run.state,
         &run.trace,
         run.confirmed_report(),
@@ -587,7 +670,7 @@ fn speed_diagnostics(run: &SpeedTestRun) -> String {
 
 fn encode_speed_diagnostics(
     destination: &SpeedTestDestination,
-    duration_ms: u32,
+    options: &PeerSpeedTestRequest,
     state: &PeerSpeedTestState,
     trace: &SpeedTrace,
     report: Option<&PeerMeasurementReport>,
@@ -642,13 +725,21 @@ fn encode_speed_diagnostics(
     let settled = terminal_unconfirmed(Some(state));
     let latency_ms = displayed_metric(report.map(|r| r.rtt_ms), trace.rtt_ms, settled);
     let jitter_ms = displayed_metric(report.and_then(|r| r.jitter_ms), trace.jitter_ms, settled);
+    // A failed physical-path check may never emit a latency or transfer sample.
+    let last_phase = match trace.phase {
+        Some(phase) => json!(phase),
+        None => json!(trace.diagnostics.as_ref().map(|d| &d.stage)),
+    };
     let bundle = json!({
         "schemaVersion": 1,
         "platform": "desktop",
         "transport": transport,
-        "directionDurationMs": duration_ms,
-        "lastPhase": trace.phase,
-        "lastPhaseElapsedMs": trace.phase_elapsed_ms,
+        "directionDurationMs": options.duration_ms,
+        "maxBytesPerSecond": options.max_bytes_per_second,
+        "maxBytesPerDirection": options.max_bytes_per_direction,
+        "lastPhase": last_phase,
+        "lastPhaseElapsedMs": trace.phase.map(|_| trace.phase_elapsed_ms),
+        "diagnostics": trace.diagnostics,
         "latencyMs": latency_ms,
         "jitterMs": jitter_ms,
         "liveLatencyMs": trace.rtt_ms,
@@ -715,8 +806,8 @@ fn status_message(
                 "测速需要双方已获授权的共享网络。",
             ),
             Reply::MeasurementUnconfirmed => local(
-                "Could not confirm that the peer supports independent measurements. Update the peer or retry.",
-                "未能确认对端支持独立测速。请升级对端或重试。",
+                "The peer did not confirm the independent measurement.",
+                "未收到对端的独立测速确认。",
             ),
             Reply::Unavailable => local(
                 "The peer's speed test responder is unavailable.",
@@ -737,13 +828,30 @@ fn status_message(
 }
 
 fn test_message(
-    view: &DesktopView,
+    language: Language,
     status: Option<&PeerSpeedTestState>,
     busy: bool,
-    phase: Option<PeerSpeedTestPhase>,
+    trace: &SpeedTrace,
     report: Option<&PeerMeasurementReport>,
 ) -> Option<String> {
-    status_message(view.language, status, busy, phase, report)
+    if let Some(PeerSpeedTestState::Complete(Ok(reply))) = status
+        && !matches!(reply, PeerMeasurementReply::Complete { .. })
+        && let Some(failure) = trace.diagnostics.as_ref().and_then(|d| d.path_failure())
+    {
+        use MoonMeasurementFailure::*;
+        let chinese = match failure {
+            ResolveFailed => "无法解析 Moon 端点地址。",
+            Unsupported => "此 Moon 不支持独立测速。",
+            NoDirectPath => "没有可用的 Moon 直连路径。",
+            PathAuthenticationFailed => "已尝试的路径均未通过 Moon 身份验证。",
+            PathChanged => "选定的 Moon 路径已改变或失效。",
+            HandshakeTimeout => "Moon 测速握手超时。",
+            HandshakeUnconfirmed => "未收到 Moon 的测速握手确认。",
+            TransferFailed => "Moon 测速数据传输失败。",
+        };
+        return Some(localized(language, failure.message(), chinese).to_owned());
+    }
+    status_message(language, status, busy, trace.phase, report)
 }
 
 fn download_color(cx: &App) -> Hsla {
@@ -1278,6 +1386,134 @@ mod tests {
     }
 
     #[test]
+    fn optional_rate_limit_sets_a_valid_budget_for_each_duration_and_exports_only_limits() {
+        use super::{
+            PeerSpeedTestState, SpeedTestDestination, SpeedTrace, encode_speed_diagnostics,
+            measurement_options,
+        };
+        for (seconds, cap) in [(2, 2_097_152), (5, 5_242_880), (10, 8_388_608)] {
+            for limited in [false, true] {
+                let options = measurement_options(Some("private-network".into()), seconds, limited);
+                assert_eq!(options.duration_ms, Some(seconds * 1000));
+                assert_eq!(options.max_bytes_per_second, limited.then_some(1_048_576));
+                assert_eq!(options.max_bytes_per_direction, limited.then_some(cap));
+                let logged = encode_speed_diagnostics(
+                    &SpeedTestDestination::Peer("node".into()),
+                    &options,
+                    &PeerSpeedTestState::Running,
+                    &SpeedTrace::default(),
+                    None,
+                );
+                assert!(!logged.contains("private-network"));
+                let json: serde_json::Value = serde_json::from_str(&logged).unwrap();
+                assert_eq!(json["directionDurationMs"], seconds * 1000);
+                assert_eq!(
+                    json["maxBytesPerSecond"],
+                    serde_json::json!(options.max_bytes_per_second)
+                );
+                assert_eq!(
+                    json["maxBytesPerDirection"],
+                    serde_json::json!(options.max_bytes_per_direction)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moon_handshake_export_distinguishes_an_attempt_from_an_authenticated_path() {
+        use super::{
+            PeerMeasurementReply, PeerSpeedTestState, SpeedTestDestination, SpeedTrace,
+            encode_speed_diagnostics,
+        };
+        use rusttier_management_client::peer_speed_test::{
+            MoonMeasurementDiagnostics, MoonMeasurementPath,
+        };
+        let destination = SpeedTestDestination::Moon {
+            world: "world-secret".into(),
+            root: "root-secret".into(),
+            endpoint: "udp://selected.example:9993".into(),
+        };
+        let path = MoonMeasurementPath {
+            local: "192.0.2.1:40000".parse().unwrap(),
+            remote: "198.51.100.2:9993".parse().unwrap(),
+            socket_id: 13,
+            interface: Some("test0".into()),
+        };
+        for (stage, reason, authenticated) in [
+            ("verify-endpoint", "path-authentication-failed", false),
+            ("handshake", "handshake-timeout", true),
+        ] {
+            let trace = SpeedTrace {
+                diagnostics: Some(MoonMeasurementDiagnostics {
+                    candidate_count: 5,
+                    attempted_count: 2,
+                    attempted_path: Some(path.clone()),
+                    selected_path: authenticated.then(|| path.clone()),
+                    stage: stage.into(),
+                    reason: reason.into(),
+                }),
+                ..Default::default()
+            };
+            let state =
+                PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::MeasurementUnconfirmed));
+            let logged = encode_speed_diagnostics(
+                &destination,
+                &super::measurement_options(None, 2, false),
+                &state,
+                &trace,
+                None,
+            );
+            let json: serde_json::Value = serde_json::from_str(&logged).unwrap();
+            assert_eq!(json["lastPhase"], stage);
+            assert!(json["lastPhaseElapsedMs"].is_null());
+            assert!(json["terminal"]["download"].is_null());
+            assert!(json["terminal"]["upload"].is_null());
+            assert!(json["latencyMs"].is_null());
+            assert_eq!(json["events"], serde_json::json!([]));
+            let diagnostics = &json["diagnostics"];
+            assert_eq!(diagnostics["reason"], reason);
+            assert_eq!(diagnostics["candidateCount"], 5);
+            assert_eq!(diagnostics["attemptedPath"]["local"], "192.0.2.1:40000");
+            assert_eq!(diagnostics["attemptedPath"]["remote"], "198.51.100.2:9993");
+            assert_eq!(diagnostics["selectedPath"].is_object(), authenticated);
+            assert!(!logged.contains("-secret"));
+            assert!(!logged.contains("selected.example"));
+        }
+    }
+
+    #[test]
+    fn moon_failure_explanations_do_not_infer_unsupported_from_an_unconfirmed_reply() {
+        use super::{Language, PeerMeasurementReply, PeerSpeedTestState, SpeedTrace, test_message};
+        use rusttier_management_client::peer_speed_test::MoonMeasurementDiagnostics;
+        let status = PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::MeasurementUnconfirmed));
+        for (code, zh) in [
+            ("no-direct-path", "没有可用"),
+            ("path-authentication-failed", "身份验证"),
+            ("handshake-timeout", "握手超时"),
+            ("handshake-unconfirmed", "握手确认"),
+            ("path-changed", "失效"),
+            ("transfer-failed", "传输失败"),
+            ("unsupported", "不支持"),
+            ("future-reason", "未收到对端"),
+        ] {
+            let trace = SpeedTrace {
+                diagnostics: Some(MoonMeasurementDiagnostics {
+                    reason: code.to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let message =
+                |language| test_message(language, Some(&status), false, &trace, None).unwrap();
+            assert!(message(Language::SimplifiedChinese).contains(zh));
+            assert_eq!(
+                message(Language::English).contains("does not support"),
+                code == "unsupported"
+            );
+        }
+    }
+
+    #[test]
     fn diagnostics_keep_timeout_and_zero_without_endpoint_or_private_error() {
         use super::{
             PeerMeasurementReply, PeerSpeedTestPhase, PeerSpeedTestState, RateSample,
@@ -1298,14 +1534,26 @@ mod tests {
             ..Default::default()
         };
         let state = PeerSpeedTestState::Complete(Ok(PeerMeasurementReply::TimedOut));
-        let logged = encode_speed_diagnostics(&destination, 2000, &state, &trace, None);
+        let logged = encode_speed_diagnostics(
+            &destination,
+            &super::measurement_options(None, 2, false),
+            &state,
+            &trace,
+            None,
+        );
         let json: serde_json::Value = serde_json::from_str(&logged).unwrap();
         assert_eq!(json["transport"], "moon-tcp");
         assert_eq!(json["directionDurationMs"], 2000);
         assert_eq!(json["terminal"]["outcome"], "timeout");
         assert_eq!(json["events"][0]["mbps"].as_f64(), Some(0.));
         let state = PeerSpeedTestState::Complete(Err("controller-secret".into()));
-        let errored = encode_speed_diagnostics(&destination, 2000, &state, &trace, None);
+        let errored = encode_speed_diagnostics(
+            &destination,
+            &super::measurement_options(None, 2, false),
+            &state,
+            &trace,
+            None,
+        );
         for secret in [
             "192.0.2.11",
             "world-secret",
@@ -1654,7 +1902,7 @@ mod tests {
         );
         let json: serde_json::Value = serde_json::from_str(&encode_speed_diagnostics(
             &destination,
-            2000,
+            &super::measurement_options(None, 2, false),
             &complete,
             &trace,
             Some(&report_without_jitter),
@@ -1673,7 +1921,7 @@ mod tests {
         assert_eq!(displayed_metric(None, trace.jitter_ms, true), None);
         let json: serde_json::Value = serde_json::from_str(&encode_speed_diagnostics(
             &destination,
-            2000,
+            &super::measurement_options(None, 2, false),
             &cancelled,
             &trace,
             None,

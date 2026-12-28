@@ -13,19 +13,30 @@ mod peer;
 
 #[cfg(feature = "peer-speed-test")]
 pub(super) fn speed_test(
-    reply: rusttier_management_client::peer_speed_test::PeerMeasurementReply,
-    partial: Option<&rusttier_management_client::peer_speed_test::PeerMeasurementReport>,
+    result: rusttier_management_client::peer_speed_test::MeasurementResult,
     json: bool,
     mode: rusttier_management_client::peer_speed_test::PeerMeasurementMode,
 ) -> Result<std::process::ExitCode, Box<dyn Error>> {
-    use rusttier_management_client::peer_speed_test::PeerMeasurementReply as Reply;
+    use rusttier_management_client::peer_speed_test::{
+        MeasurementResult, PeerMeasurementReply as Reply,
+    };
     use std::process::ExitCode;
 
+    let MeasurementResult {
+        reply,
+        confirmed,
+        diagnostics,
+    } = result;
+    let partial = confirmed.as_ref();
     if json {
-        println!("{}", measurement_json(&reply, mode, partial)?);
+        println!(
+            "{}",
+            measurement_json(&reply, mode, partial, diagnostics.as_ref())?
+        );
     } else {
-        match &reply {
-            Reply::Complete { report } => {
+        let failure = diagnostics.as_ref().and_then(|d| d.path_failure());
+        match (&reply, failure) {
+            (Reply::Complete { report }, _) => {
                 let path = report.moon_endpoint.as_ref().map_or_else(
                     || format!("{} current peer path", report.peer_id),
                     |target| {
@@ -45,23 +56,44 @@ pub(super) fn speed_test(
                 print_transfers(report);
                 println!();
             }
-            Reply::SharedNetworkRequired => {
+            (_, Some(failure)) => println!("{}", failure.message()),
+            (Reply::SharedNetworkRequired, _) => {
                 println!("Specify a shared authorized network with --network.")
             }
-            Reply::Unauthorized => {
+            (Reply::Unauthorized, _) => {
                 println!("Could not verify both peers' credentials on the selected network.")
             }
-            Reply::Unavailable => {
+            (Reply::Unavailable, _) => {
                 println!("The selected path or speed test responder is unavailable.")
             }
-            Reply::Busy => println!("The peer speed test is busy."),
-            Reply::TimedOut => println!("The peer speed test timed out."),
-            Reply::Cancelled => println!("The peer speed test was cancelled."),
-            Reply::InvalidOptions => println!("The speed test limits are invalid."),
-            Reply::MeasurementUnconfirmed => {
+            (Reply::Busy, _) => println!("The peer speed test is busy."),
+            (Reply::TimedOut, _) => println!("The peer speed test timed out."),
+            (Reply::Cancelled, _) => println!("The peer speed test was cancelled."),
+            (Reply::InvalidOptions, _) => println!("The speed test limits are invalid."),
+            (Reply::MeasurementUnconfirmed, _) => {
+                println!("The peer did not confirm the independent measurement.")
+            }
+        }
+        if let Some(diagnostics) = diagnostics {
+            println!(
+                "Moon stage: {}, reason: {}, attempts: {} of {} candidates",
+                terminal_text(&diagnostics.stage),
+                terminal_text(&diagnostics.reason),
+                diagnostics.attempted_count,
+                diagnostics.candidate_count
+            );
+            if let Some((label, path)) = diagnostics
+                .selected_path
+                .map(|p| ("Selected", p))
+                .or_else(|| diagnostics.attempted_path.map(|p| ("Last attempted", p)))
+            {
                 println!(
-                    "Could not confirm independent measurement support; update the peer or retry."
-                )
+                    "{label} path: {} -> {} (interface {}, socket {})",
+                    path.local,
+                    path.remote,
+                    terminal_text(path.interface.as_deref().unwrap_or("unknown")),
+                    path.socket_id
+                );
             }
         }
         if let Some(report) = partial.filter(|_| reply.allows_partial()) {
@@ -95,37 +127,42 @@ fn measurement_json(
     reply: &rusttier_management_client::peer_speed_test::PeerMeasurementReply,
     mode: rusttier_management_client::peer_speed_test::PeerMeasurementMode,
     partial: Option<&rusttier_management_client::peer_speed_test::PeerMeasurementReport>,
+    diagnostics: Option<&rusttier_management_client::peer_speed_test::MoonMeasurementDiagnostics>,
 ) -> Result<String, Box<dyn Error>> {
     use rusttier_management_client::peer_speed_test::{
         PeerMeasurementMode, PeerMeasurementReply, PeerSpeedTestReply, PeerSpeedTestReport,
     };
-    // Preserve the established JSON schema for an unqualified or explicit both test.
+    // Preserve the established both-direction schema for peers and older services.
     if let (PeerMeasurementMode::Both, PeerMeasurementReply::Complete { report }) = (mode, reply) {
-        let upload = report.upload.clone().ok_or("Missing upload measurement")?;
+        let upload = report.upload.as_ref().ok_or("Missing upload measurement")?;
         let download = report
             .download
-            .clone()
+            .as_ref()
             .ok_or("Missing download measurement")?;
-        let legacy = PeerSpeedTestReply::Complete {
-            report: PeerSpeedTestReport {
-                peer_id: report.peer_id.clone(),
-                network_id: report.network_id.clone(),
-                rtt_ms: report.rtt_ms,
-                upload,
-                download,
-                moon_endpoint: report.moon_endpoint.clone(),
-            },
-        };
-        return Ok(serde_json::to_string_pretty(&legacy)?);
+        if diagnostics.is_none() {
+            let legacy = PeerSpeedTestReply::Complete {
+                report: PeerSpeedTestReport {
+                    peer_id: report.peer_id.clone(),
+                    network_id: report.network_id.clone(),
+                    rtt_ms: report.rtt_ms,
+                    upload: upload.clone(),
+                    download: download.clone(),
+                    moon_endpoint: report.moon_endpoint.clone(),
+                },
+            };
+            return Ok(serde_json::to_string_pretty(&legacy)?);
+        }
     }
     // A confirmed direction is supplementary. Keep the terminal failure
     // and unsuccessful exit status, even when the download was measured.
+    let mut value = serde_json::to_value(reply)?;
     if let Some(report) = partial.filter(|_| reply.allows_partial()) {
-        let mut value = serde_json::to_value(reply)?;
         value["confirmed"] = serde_json::to_value(report)?;
-        return Ok(serde_json::to_string_pretty(&value)?);
     }
-    Ok(serde_json::to_string_pretty(reply)?)
+    if let Some(diagnostics) = diagnostics {
+        value["diagnostics"] = serde_json::to_value(diagnostics)?;
+    }
+    Ok(serde_json::to_string_pretty(&value)?)
 }
 
 #[cfg(all(test, feature = "peer-speed-test"))]
@@ -156,6 +193,7 @@ fn full_json_keeps_legacy_report_and_ping_omits_unmeasured_rates() {
         },
         PeerMeasurementMode::Both,
         None,
+        None,
     )
     .unwrap();
     let PeerSpeedTestReply::Complete { report: legacy } = serde_json::from_str(&full).unwrap()
@@ -166,6 +204,35 @@ fn full_json_keeps_legacy_report_and_ping_omits_unmeasured_rates() {
     assert_eq!(legacy.download, transfer);
     assert!(!full.contains("jitterMs"));
 
+    let diagnostics = rusttier_management_client::peer_speed_test::MoonMeasurementDiagnostics {
+        candidate_count: 3,
+        attempted_count: 1,
+        selected_path: Some(
+            rusttier_management_client::peer_speed_test::MoonMeasurementPath {
+                remote: "192.0.2.2:9993".parse().unwrap(),
+                local: "192.0.2.1:4444".parse().unwrap(),
+                socket_id: 11,
+                interface: Some("test0".into()),
+            },
+        ),
+        stage: "complete".into(),
+        reason: "complete".into(),
+        ..Default::default()
+    };
+    let moon = measurement_json(
+        &PeerMeasurementReply::Complete {
+            report: Box::new(report.clone()),
+        },
+        PeerMeasurementMode::Both,
+        None,
+        Some(&diagnostics),
+    )
+    .unwrap();
+    let value: Value = serde_json::from_str(&moon).unwrap();
+    assert_eq!(value["report"]["jitterMs"], 0.25);
+    assert_eq!(value["diagnostics"]["selectedPath"]["socketId"], 11);
+    assert_eq!(value["diagnostics"]["selectedPath"]["interface"], "test0");
+
     report.upload = None;
     for reply in [
         PeerMeasurementReply::TimedOut,
@@ -173,7 +240,8 @@ fn full_json_keeps_legacy_report_and_ping_omits_unmeasured_rates() {
         PeerMeasurementReply::Unauthorized,
         PeerMeasurementReply::Cancelled,
     ] {
-        let json = measurement_json(&reply, PeerMeasurementMode::Both, Some(&report)).unwrap();
+        let json =
+            measurement_json(&reply, PeerMeasurementMode::Both, Some(&report), None).unwrap();
         assert_eq!(
             serde_json::from_str::<PeerMeasurementReply>(&json).unwrap(),
             reply
@@ -193,12 +261,40 @@ fn full_json_keeps_legacy_report_and_ping_omits_unmeasured_rates() {
         },
         PeerMeasurementMode::Ping,
         None,
+        None,
     )
     .unwrap();
     let value: Value = serde_json::from_str(&ping).unwrap();
     assert_eq!(value["report"]["jitterMs"], 0.25);
     assert!(value["report"].get("download").is_none());
     assert!(value["report"].get("upload").is_none());
+}
+
+#[cfg(all(test, feature = "peer-speed-test"))]
+#[test]
+fn moon_failure_json_keeps_the_daemon_reason_without_inventing_a_report() {
+    use rusttier_management_client::peer_speed_test::{
+        MoonMeasurementDiagnostics, PeerMeasurementMode, PeerMeasurementReply,
+    };
+    let diagnostics = MoonMeasurementDiagnostics {
+        stage: "verify-endpoint".into(),
+        reason: "no-direct-path".into(),
+        ..Default::default()
+    };
+    let json = measurement_json(
+        &PeerMeasurementReply::Unavailable,
+        PeerMeasurementMode::Both,
+        None,
+        Some(&diagnostics),
+    )
+    .unwrap();
+    let value: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["outcome"], "unavailable");
+    assert_eq!(value["diagnostics"]["reason"], "no-direct-path");
+    assert_eq!(value["diagnostics"]["selectedPath"], Value::Null);
+    assert_eq!(value["diagnostics"]["candidateCount"], 0);
+    assert!(value.get("report").is_none());
+    assert!(value.get("confirmed").is_none());
 }
 
 #[cfg(feature = "peer-speed-test")]
@@ -429,10 +525,16 @@ fn print_response(
 }
 
 fn field(value: &Value) -> String {
+    terminal_text(
+        value
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .unwrap_or("-"),
+    )
+}
+
+fn terminal_text(value: &str) -> String {
     value
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .unwrap_or("-")
         .chars()
         .map(|character| {
             if character.is_control() {

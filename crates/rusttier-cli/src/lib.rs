@@ -262,15 +262,10 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     #[cfg(feature = "peer-speed-test")]
     if let Command::SpeedTest { peer, limits } = &command {
         let mode = limits.measurement_mode()?;
-        let (reply, partial) = client
-            .peer_measurement_with_partial(peer, &limits.request(), mode, |_| {})
+        let result = client
+            .peer_measurement_with_diagnostics(peer, &limits.request(), mode, |_| {})
             .await?;
-        return output::speed_test(
-            reply,
-            partial.as_ref(),
-            options.json || options.upstream_json,
-            mode,
-        );
+        return output::speed_test(result, options.json || options.upstream_json, mode);
     }
     #[cfg(feature = "peer-speed-test")]
     if let Command::SpeedTestResponder { enabled } = &command {
@@ -306,8 +301,8 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         use rusttier_management_client::peer_speed_test::MoonSpeedTestRequest;
 
         let mode = limits.measurement_mode()?;
-        let (reply, partial) = client
-            .moon_measurement_with_partial(
+        let result = client
+            .moon_measurement_with_diagnostics(
                 id,
                 &MoonSpeedTestRequest {
                     root: root.clone(),
@@ -319,12 +314,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
                 |_| {},
             )
             .await?;
-        return output::speed_test(
-            reply,
-            partial.as_ref(),
-            options.json || options.upstream_json,
-            mode,
-        );
+        return output::speed_test(result, options.json || options.upstream_json, mode);
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
