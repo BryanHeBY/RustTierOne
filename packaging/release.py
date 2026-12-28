@@ -36,7 +36,7 @@ LIBRARIES = {
     "windows-x64-msvc": ("bin/rusttierone.dll", "lib/rusttierone.lib"),
 }
 RELEASE_C_SDK_TARGETS = (*GNU_LINUX_TARGETS, "android-arm64-v8a", "windows-x64-msvc")
-RUST_SDK_CRATES = ("rusttier", "rusttier-sys", "rusttier-linux", "rusttier-macos")
+RUST_SDK_CRATES = ("rusttier-sys", "rusttier-linux", "rusttier", "rusttier-macos")
 
 
 def version():
@@ -371,11 +371,16 @@ def check_crate(path, name, source):
         if (
             metadata["package"]["name"] != name
             or metadata["package"]["version"] != version()
-            or vcs["git"]["sha1"] != source
+            or not re.fullmatch(r"[0-9a-f]{40}", vcs["git"]["sha1"])
+            or (source is not None and vcs["git"]["sha1"] != source)
             or vcs["git"].get("dirty", False)
             or vcs["path_in_vcs"] != f"crates/{name}"
         ):
             raise ValueError(f"{path.name}: invalid crate provenance")
+        return {
+            relative: (member.mode, archive.extractfile(member).read())
+            for relative, member in files.items()
+        }
 
 
 def linux_installer_names(files, release_version):
@@ -456,14 +461,20 @@ def collect(incoming, output, tag, source, *, unsigned_android=False):
             raise ValueError("Android SDK common modules differ across ABIs")
         shared = common
     output.mkdir(parents=True, exist_ok=True)
-    checksums = []
     for name in sorted(found):
-        destination = output / name
-        copyfile(found[name], destination)
-        with destination.open("rb") as stream:
+        copyfile(found[name], output / name)
+    write_checksums(output)
+
+
+def write_checksums(directory):
+    checksums = []
+    for path in sorted(directory.iterdir()):
+        if path.name == "SHA256SUMS":
+            continue
+        with path.open("rb") as stream:
             checksum = hashlib.file_digest(stream, "sha256").hexdigest()
-        checksums.append(f"{checksum}  {name}\n")
-    (output / "SHA256SUMS").write_text("".join(checksums), encoding="ascii")
+        checksums.append(f"{checksum}  {path.name}\n")
+    (directory / "SHA256SUMS").write_text("".join(checksums), encoding="ascii")
 
 
 def main():
